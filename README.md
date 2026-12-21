@@ -1,2 +1,23 @@
-# industrial-complex-mod
-Industrial Complex - Minecraft 1.21.1 NeoForge mod: run a machine shop and defense company. CNC machines, contracts, nations, trains, ships, guns.
+# Industrial Complex (Minecraft mod)
+
+Minecraft Java Edition 1.21.1, NeoForge. Run your own machine shop and defense company in a world of made-up nations.
+
+- CNC lathes and mills, 5-axis machines, wire EDM, waterjet, plasma, presses, robots and full production lines
+- Ores for aluminum, titanium, nickel and Inconel
+- Contracts, exports, hiring workers and robots, power plants
+- Nations with their own towns and architecture, trains, ships, vehicles, guns and a crime side
+
+## Download
+
+Get the latest zip from **[Releases](https://github.com/vincentmacielag/industrial-complex-mod/releases/latest)**.
+
+## Install
+
+1. Install NeoForge for Minecraft 1.21.1 (21.1.268 or newer) from https://neoforged.net and choose "Install client".
+2. Put the .jar from the zip in your mods folder (Windows: press Win+R, type `%appdata%\.minecraft\mods`, Enter).
+3. Give the game at least 6 GB: Minecraft Launcher > Installations > NeoForge > Edit > More options, change `-Xmx2G` to `-Xmx6G`.
+4. Play the NeoForge profile, make a new world and open the Tablet you start with. The Guide app walks you through everything.
+
+Prism Launcher, Modrinth App or CurseForge: make a NeoForge 1.21.1 profile and drop the jar in its mods folder.
+
+Multiplayer: the server needs the same jar (NeoForge server, 6 GB or more).
