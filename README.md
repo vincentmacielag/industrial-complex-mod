@@ -1,5 +1,7 @@
 # Industrial Complex (Minecraft mod)
 
+**Created by Vincent Macielag** · [GitHub](https://github.com/vincentmacielag) · [X: @JoyfulDynamics](https://x.com/JoyfulDynamics) · [Portfolio](https://vincentmacielag.github.io)
+
 Minecraft Java Edition 1.21.1, NeoForge. Run your own machine shop and defense company in a world of made-up nations.
 
 - CNC lathes and mills, 5-axis machines, wire EDM, waterjet, plasma, presses, robots and full production lines
@@ -44,8 +46,10 @@ On Windows use `gradlew.bat build`. The jar ends up in `build/libs`. To start a 
 
 LGPL-3.0, see [LICENSE](LICENSE) and [COPYING](COPYING). You can use, change and share this mod. If you share a changed version, share its source code under the same license.
 
+Copyright (C) 2026 Vincent Macielag. Every copy, port and changed version must keep the credit to Vincent Macielag with the GitHub and X links. The exact terms are in [NOTICE](NOTICE).
+
 The Gradle project setup comes from the NeoForged MDK template (MIT, see [TEMPLATE_LICENSE.txt](TEMPLATE_LICENSE.txt)). Minecraft belongs to Mojang and is not included. This is not an official Minecraft product.
 
 ## Contributing
 
-Pull requests are welcome. By sending one you agree that your changes are under the same license.
+Pull requests are welcome. By sending one you agree that your changes are under the same license and that the credit in [NOTICE](NOTICE) stays. You get credit for your own changes.

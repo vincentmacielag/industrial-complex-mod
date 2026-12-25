@@ -1,3 +1,11 @@
+/*
+ * Industrial Complex, created by Vincent Macielag
+ * Copyright (C) 2026 Vincent Macielag
+ * https://github.com/vincentmacielag | https://x.com/JoyfulDynamics
+ *
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
+ */
 package net.indcomplex.rail;
 
 /** Rolling stock catalogue. Real sizes (1 block = 1 m). Cars are listed from the +s end of the train. */
