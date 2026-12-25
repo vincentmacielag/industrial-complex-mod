@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.shop;
 
 import net.indcomplex.client.news.TabletApps;
@@ -164,11 +165,13 @@ public class ShopScreen extends Screen {
         if (!greyWhy.isEmpty() && net.indcomplex.core.Lanes.on("menus")) g.renderTooltip(font, Component.literal(greyWhy), mx, my);
     }
     private void drawFooter(GuiGraphics g) {
-        g.fill(px, py + ph - 22, px + pw, py + ph, 0xFF0C1016);
         boolean fresh = System.currentTimeMillis() - lastMsgAt < 12000;
         String fm = fresh ? lastMsg : "Esc: " + (fromTablet && auto == null ? "back to the Tablet" : "close");
         var fl = font.split(Component.literal(fm), pw - 12);
-        for (int i = 0; i < Math.min(2, fl.size()); i++) g.drawString(font, fl.get(i), px + 6, py + ph - 19 + i * 10, fresh ? AMBER : DIM, false);
+        int fh = Math.max(22, fl.size() * 10 + 4), fy = py + ph - fh;
+        g.fill(px, fy, px + pw, py + ph, 0xFF0C1016);
+        for (int i = 0; i < fl.size(); i++) g.drawString(font, fl.get(i), px + 6, fy + 3 + i * 10, fresh ? AMBER : DIM, false);
+        if (fh > 22) zones.add(mk(px, fy, pw, fh, () -> lastMsgAt = 0));
     }
 
     // ---- machines
@@ -279,7 +282,7 @@ public class ShopScreen extends Screen {
             CompoundTag c = cs.get(i);
             boolean npc = c.getString("kind").equals("npc");
             boolean cf = c.getBoolean("crewfix");
-            String what = cf && c.getBoolean("canAuto") ? (c.getBoolean("auto") ? "Auto" : "Manual") : c.getString("role");
+            String what = cf && c.getBoolean("canAuto") ? (c.getBoolean("auto") ? "Auto" : "Manual") : net.indcomplex.chips.FabRole.of(c.getString("role")) != null ? net.indcomplex.chips.FabRole.of(c.getString("role")).title : c.getString("role");
             names.add(font.split(Component.literal(c.getString("name") + "  (" + what + (npc ? ", $" + c.getInt("wage") + "/day" : ", battery " + c.getInt("bat") + "%") + ")"), w - 194));
             stats.add(new ArrayList<>(font.split(Component.literal(c.getString("status")), w - 14)));
             if (!c.getString("order").isEmpty()) stats.get(i).addAll(0, font.split(Component.literal(c.getString("order")), w - 14));
@@ -305,9 +308,8 @@ public class ShopScreen extends Screen {
             g.fill(x + 1, y, x + w - 1, y + hs[i], ROW);
             boolean npc = c.getString("kind").equals("npc");
             for (int li = 0; li < names.get(i).size(); li++) g.drawString(font, names.get(i).get(li), x + 6, y + 3 + li * 9, 0xFFFFFFFF, false);
-            String s = c.getString("status");
-            int sc = c.getBoolean("far") ? 0xFF6B7788 : s.startsWith("Waiting") || s.startsWith("Needs") || s.startsWith("No ") || s.startsWith("Idle")
-                    || s.startsWith("Stopped") || s.startsWith("Can't") ? AMBER : GREEN;
+            boolean farBot = c.getBoolean("farbot");
+            int sc = c.getBoolean("far") ? 0xFF6B7788 : farBot && c.getInt("mode") == 0 || waits(farBot ? c.getString("last") : c.getString("status")) ? AMBER : GREEN;
             for (int li = 0; li < stats.get(i).size() && y + nameH[i] + li * 9 + 9 <= bot; li++) g.drawString(font, stats.get(i).get(li), x + 6, y + nameH[i] + li * 9, sc, false);
             int bx = x + w - 182;
             if (c.getBoolean("far")) { txt(g, "far away", bx, y + 10, 0xFF6B7788, 170); continue; }
@@ -333,6 +335,10 @@ public class ShopScreen extends Screen {
                 if (cf) btn(g, mx, my, bx + 3 * step, y + 16, bw, 11, "Clear", true, false, () -> robot(d, "clear"));
             }
         }
+    }
+    /** Status texts that mean the robot or worker is not getting anything done. */
+    static boolean waits(String s) {
+        return s.startsWith("Waiting") || s.startsWith("Needs") || s.startsWith("No ") || s.startsWith("Idle") || s.startsWith("Stopped") || s.startsWith("Can't");
     }
     private long clearArmed;
     private void allRobots(String act) { CompoundTag e = new CompoundTag(); e.putString("act", act); send("robots", e); }

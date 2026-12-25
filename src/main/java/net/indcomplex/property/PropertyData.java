@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.property;
 
 import net.minecraft.core.BlockPos;
@@ -27,6 +28,7 @@ public final class PropertyData extends SavedData {
     public int parkState = STATE_NONE;
     public int ox, oz, groundY;                       // park origin (rel 0,0) in world, ground surface Y
     public final ArrayDeque<Long> pendingChunks = new ArrayDeque<>();
+    public int groundStep;                            // how far the first pending chunk is built
     public final Map<Integer, Claim> lots = new LinkedHashMap<>();
     public final List<Claim> deeds = new ArrayList<>();
     public final List<Claim> exts = new ArrayList<>();
@@ -103,6 +105,7 @@ public final class PropertyData extends SavedData {
         long[] pc = new long[pendingChunks.size()]; int i = 0;
         for (long l : pendingChunks) pc[i++] = l;
         t.putLongArray("pending", pc);
+        t.putInt("groundStep", groundStep);
         { ListTag ml = new ListTag(); for (double v : mult) ml.add(net.minecraft.nbt.DoubleTag.valueOf(v)); t.put("mult", ml); }
         ListTag ll = new ListTag(); for (Claim c : lots.values()) ll.add(c.save()); t.put("lots", ll);
         ListTag dl = new ListTag(); for (Claim c : deeds) dl.add(c.save()); t.put("deeds", dl);
@@ -115,6 +118,7 @@ public final class PropertyData extends SavedData {
         d.parkState = t.getInt("parkState"); d.ox = t.getInt("ox"); d.oz = t.getInt("oz"); d.groundY = t.getInt("groundY");
         d.extrasPlaced = t.getBoolean("extras"); d.nextDeed = Math.max(1, t.getInt("nextDeed")); d.lastWeek = t.getLong("lastWeek");
         for (long l : t.getLongArray("pending")) d.pendingChunks.add(l);
+        d.groundStep = t.getInt("groundStep");
         ListTag m = t.getList("mult", Tag.TAG_DOUBLE);
         for (int i = 0; i < Math.min(m.size(), d.mult.length); i++) d.mult[i] = m.getDouble(i);
         for (Tag x : t.getList("lots", Tag.TAG_COMPOUND)) { Claim c = Claim.load((CompoundTag) x); d.lots.put(c.id, c); }

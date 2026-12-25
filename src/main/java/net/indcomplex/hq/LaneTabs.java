@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.hq;
 
 import net.indcomplex.business.BizData;
@@ -64,7 +65,7 @@ final class LaneTabs {
         if (!Lanes.on("manage")) return row(key, title, detail, alert);
         CompoundTag args = new CompoundTag();
         args.putString("account", account);
-        return new Row("", key, title, detail, alert, List.of(new Action("client:my", "Open in My businesses", args, false)));
+        return new Row("", key, title, detail, alert, List.of(new Action("client:my", "Open in My Company", args, false)));
     }
 
     private static List<Row> cargo(ServerPlayer p) {

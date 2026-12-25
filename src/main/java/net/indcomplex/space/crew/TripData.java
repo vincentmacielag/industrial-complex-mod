@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.space.crew;
 
 import net.indcomplex.IndComplex;
@@ -46,6 +47,8 @@ public final class TripData extends SavedData {
         public BlockPos shipAt;
         public long arriveAt;
         public int oxygen = Trip.MOON_OXYGEN, methane = Trip.MOON_METHANE;
+        /** told to go home and waiting for the ground to load */
+        public boolean leaving;
     }
 
     /** One shared container per gantry. {@link #open} says who may still use an open screen of it. */
@@ -58,6 +61,8 @@ public final class TripData extends SavedData {
     public final Map<BlockPos, Gantry> gantries = new LinkedHashMap<>();
     public final Map<UUID, Away> away = new LinkedHashMap<>();
     private final ListTag bad = new ListTag();
+    boolean moved, due;
+    int savedAt;
 
     public static TripData get(MinecraftServer s) {
         return s.overworld().getDataStorage().computeIfAbsent(new SavedData.Factory<>(TripData::new, TripData::load, null), "indcomplex_moontrip");
@@ -66,7 +71,7 @@ public final class TripData extends SavedData {
     public Gantry gantry(BlockPos p) {
         return gantries.computeIfAbsent(p.immutable(), k -> {
             Gantry g = new Gantry();
-            g.hold.addListener(c -> setDirty());
+            g.hold.addListener(c -> { setDirty(); moved = true; });
             return g;
         });
     }
@@ -94,6 +99,7 @@ public final class TripData extends SavedData {
             e.putUUID("u", who); e.putString("phase", x.phase.name()); e.putLong("gantry", x.gantry.asLong());
             e.putLong("home", x.home.asLong()); e.putUUID("flight", x.flight); e.putLong("arrive", x.arriveAt); e.putInt("ox", x.oxygen); e.putInt("ch4", x.methane);
             if (x.ship != null) e.putUUID("ship", x.ship);
+            if (x.leaving) e.putBoolean("leaving", true);
             if (x.shipAt != null) e.putLong("shipAt", x.shipAt.asLong());
             a.add(e);
         });
@@ -123,6 +129,7 @@ public final class TripData extends SavedData {
                 x.home = BlockPos.of(e.getLong("home")); x.flight = e.getUUID("flight"); x.arriveAt = e.getLong("arrive");
                 if (e.contains("ox")) { x.oxygen = e.getInt("ox"); x.methane = e.getInt("ch4"); }
                 if (e.hasUUID("ship")) x.ship = e.getUUID("ship");
+                x.leaving = e.getBoolean("leaving");
                 if (e.contains("shipAt")) x.shipAt = BlockPos.of(e.getLong("shipAt"));
                 d.away.put(e.getUUID("u"), x);
             } catch (Exception ex) { IndComplex.LOG.error("moontrip: one traveller entry could not be read; kept", ex); d.bad.add(raw.copy()); }

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -119,6 +120,11 @@ final class FamilyModels {
     }
 
     // ---- common bits
+    /** The lit screen on a mesh console (tools/mesh/heavy_shop.py console), same place as panel(). */
+    static void meshScreen(RenderCtx r, float x, float y, float z) {
+        r.sprite("control_screen").glow(true).box(x + 1, y + 3.5f, z + 3, x + 6, y + 8.5f, z + 3.2f, 8);
+        r.glow(false).noTint();
+    }
     static void cabinet(RenderCtx r, float x0, float z0, float x1, float z1, float h, int body) {
         r.sprite("rubber_black").noTint().box(x0, 0, z0, x1, 1, z1);
         r.sprite("paint_light").tint(body).box(x0, 1, z0, x1, h, z1);
@@ -174,6 +180,24 @@ final class FamilyModels {
         static final float CX = 22, CZ = 28;
         float rad(MultiblockBlockEntity be, float pt) { return be.animActive() ? 12 - 7 * ((be.animProgress(pt) * 3) % 1f) : 12; }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick("vertical_turning_lathe");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                boolean on = be.animActive();
+                float a = on ? t(be, pt) * 400 % 360 : 0;
+                MeshDraw.spun(r, mesh, far, "table", 1, a, 28.5f, 0, 21);
+                MeshDraw.moved(r, mesh, far, "ram", rad(be, pt) - 12, 0, on ? 0.5f + 0.5f * wave(be, pt, 6) : 0);
+                r.push().rotate(1, a, 28.5f, 0, 21);
+                r.sprite(metal(be)).noTint().cylinder(1, 28.5f, 27.5f, 21, 12, 6, 16).cylinder(1, 28.5f, 31, 21, 8, 2, 14);
+                r.pop();
+                MeshDraw.lamps(r, mesh, far, on);
+                meshScreen(r, 38, 8, 44);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             int body = 0xFF5C7A96;
             cabinet(r, 2, 2, 46, 46, 14, body);
             r.sprite("paint_light").tint(body).box(8, 14, 8, 36, 22, 36);
@@ -209,6 +233,26 @@ final class FamilyModels {
             return new float[]{Mth.sin(t(be, pt) * 0.9f) * .5f + .5f, Mth.sin(t(be, pt) * 2.3f) * .5f + .5f};
         }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick(plasma ? "plasma_table" : "waterjet");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                boolean on = be.animActive();
+                float[] uv = pos(be, pt);
+                float dx = uv[0] * 40, dz = uv[1] * 22, x = 8.5f + dx, z = 12 + dz;
+                MeshDraw.moved(r, mesh, far, "bridge", dx, 0, 0);
+                MeshDraw.moved(r, mesh, far, "head", dx, 0, dz);
+                r.sprite(metal(be)).noTint().box(10, 17, 10, 54, 18, 38);
+                if (on && plasma) r.sprite("flame").glow(true).tint(0xFFB0D8FF).box(x - .5f, 17.2f, z - .9f, x + .5f, 18, z + .9f);
+                else if (on) r.sprite("glass").glow(true).tint(0xFFBFE6FF).box(x - .3f, 12.5f, z - .25f, x + .3f, 17.6f, z + .25f);
+                r.glow(false);
+                MeshDraw.lamps(r, mesh, far, on);
+                meshScreen(r, 50, 3, 44.5f);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             boolean on = be.animActive();
             float[] uv = pos(be, pt);
             float bx = 10 + uv[0] * 40, cz = 12 + uv[1] * 22;
@@ -295,6 +339,21 @@ final class FamilyModels {
     // =============================================================== surface grinder
     static final class SurfaceGrinder implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick("surface_grinder");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                boolean on = be.animActive();
+                float tx = on ? 5 * Mth.sin(t(be, pt) * 1.6f) : 0;
+                MeshDraw.moved(r, mesh, far, "table", tx, 0, 0);
+                r.sprite(metal(be)).noTint().box(11 + tx, 14.5f, 16, 21 + tx, 15.5f, 22);
+                MeshDraw.spun(r, mesh, far, "wheel", 2, on ? t(be, pt) * 900 % 360 : 0, 16, 19.5f, 0);
+                meshScreen(r, 22, 1, 28);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             boolean on = be.animActive();
             float tx = on ? 5 * Mth.sin(t(be, pt) * 1.6f) : 0;
             cabinet(r, 2, 4, 30, 28, 10, 0xFF6D8F72);
@@ -320,6 +379,30 @@ final class FamilyModels {
     // =============================================================== cylindrical grinder
     static final class CylGrinder implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick("cylindrical_grinder");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                boolean on = be.animActive();
+                float tx = on ? 6 * Mth.sin(t(be, pt) * 1.4f) : 0, in = on ? 1.2f * Mth.sin(t(be, pt) * 0.5f) : 0;
+                float a = on ? t(be, pt) * 500 % 360 : 0;
+                MeshDraw.moved(r, mesh, far, "table", tx, 0, 0);
+                r.push().translate(tx, 0, 0);
+                MeshDraw.spun(r, mesh, far, "dog", 0, a, 0, 22, 14);
+                r.push().rotate(0, a, 23.2f, 22, 14);
+                r.sprite(metal(be)).noTint().cylinder(0, 23.2f, 22, 14, 2, 15.6f, 10);
+                r.pop();
+                r.pop();
+                MeshDraw.moved(r, mesh, far, "head", 0, 0, in);
+                r.push().translate(0, 0, in);
+                MeshDraw.spun(r, mesh, far, "wheel", 0, on ? t(be, pt) * 800 % 360 : 0, 25, 21, 20);
+                r.pop();
+                meshScreen(r, 38, 12, 27);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             boolean on = be.animActive();
             float tx = on ? 6 * Mth.sin(t(be, pt) * 1.4f) : 0, in = on ? 1.2f * Mth.sin(t(be, pt) * 0.5f) : 0;
             cabinet(r, 1, 2, 47, 30, 12, 0xFF8FA0B2);
@@ -348,6 +431,21 @@ final class FamilyModels {
     // =============================================================== press brake
     static final class PressBrake implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick("press_brake");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                float k = be.animActive() ? 0.5f + 0.5f * Mth.sin(t(be, pt) * 2.2f) : 0;
+                MeshDraw.moved(r, mesh, far, "ram", 0, -5 * k, 0);
+                r.sprite(metal(be)).noTint();
+                r.push().rotate(0, -18 * k, 24, 15.7f, 16); r.box(10, 15.7f, 16, 38, 16.3f, 21.5f); r.pop();
+                r.push().rotate(0, 18 * k, 24, 15.7f, 16); r.box(10, 15.7f, 10.5f, 38, 16.3f, 16); r.pop();
+                meshScreen(r, 2, 18, 26);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             boolean on = be.animActive();
             float k = on ? 0.5f + 0.5f * Mth.sin(t(be, pt) * 2.2f) : 0;
             float ramY = 25 - 9 * k;
@@ -374,6 +472,24 @@ final class FamilyModels {
     // =============================================================== forging press
     static final class ForgePress implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick("forging_press");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                boolean on = be.animActive();
+                float k = on ? 0.5f + 0.5f * Mth.sin(t(be, pt) * 1.5f - 1.2f) : 0;
+                float drop = 20.5f * k, top = 45.5f - drop, bh = 8 - 5.5f * k;
+                MeshDraw.moved(r, mesh, far, "ram", 0, -drop, 0);
+                if (top < 44) r.sprite("chrome").noTint().cylinder(1, 24, (top + 44) / 2, 24, 3.4f, 44 - top, 12);
+                r.sprite("flame").glow(on).tint(on ? 0xFFFF8A20 : 0xFF703010).box(18 - 2 * k, 13, 19 - 1.5f * k, 30 + 2 * k, 13 + bh, 29 + 1.5f * k);
+                r.glow(false);
+                MeshDraw.lamps(r, mesh, far, on);
+                meshScreen(r, 6, 10, 42);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             boolean on = be.animActive();
             float k = on ? 0.5f + 0.5f * Mth.sin(t(be, pt) * 1.5f - 1.2f) : 0;
             float platenY = 40 - 14 * k;
@@ -420,6 +536,24 @@ final class FamilyModels {
     // =============================================================== gear hobber
     static final class Hobber implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick("gear_hobber");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                boolean on = be.animActive();
+                float wa = on ? -t(be, pt) * 90 % 360 : 0;
+                MeshDraw.spun(r, mesh, far, "hob", 0, on ? t(be, pt) * 700 % 360 : 0, 0, 19, 14.5f);
+                MeshDraw.spun(r, mesh, far, "spindle", 1, wa, 14, 0, 21.5f);
+                r.push().rotate(1, wa, 14, 0, 21.5f);
+                r.sprite(metal(be)).noTint().cylinder(1, 14, 18, 21.5f, 3.6f, 3.2f, 16);
+                for (int i = 0; i < 8 && !far; i++) { r.push().rotate(1, i * 45, 14, 0, 21.5f); r.box(17.3f, 16.4f, 21, 18.3f, 19.6f, 22); r.pop(); }
+                r.pop();
+                meshScreen(r, 2, 10, 28);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             boolean on = be.animActive();
             cabinet(r, 2, 2, 30, 30, 10, 0xFF8A6F4A);
             r.sprite("cast_iron").noTint().box(3, 10, 6, 29, 12, 28);
@@ -567,6 +701,24 @@ final class FamilyModels {
     // =============================================================== injection molder
     static final class Molder implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mesh = MeshDraw.pick("injection_molder");
+            if (mesh != null) {
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                boolean on = be.animActive();
+                float cyc = on ? (t(be, pt) * 0.6f) % 1f : 0;
+                float open = on ? (cyc < 0.5f ? 0 : Mth.sin((cyc - 0.5f) * 3.1416f * 2) * 5f) : 0;
+                float x = 37 + Math.max(0, open) * 1.2f;
+                MeshDraw.part(r, mesh, far, "bands", on ? 0xFFFF7A40 : 0xFF8A5A3A, on);
+                MeshDraw.moved(r, mesh, far, "platen", x - 37, 0, 0);
+                r.sprite("chrome").noTint().cylinder(0, (x + 44) / 2, 17, 16, 1.3f, 44 - x, 8);
+                if (on && open > 1.5f) r.sprite("paint_white").box(31.1f, 12 - open, 15, 32.3f, 14 - open, 17);
+                meshScreen(r, 2, 12, 24.5f);
+                r.noTint().glow(false);
+                MeshDebug.drawn(start);
+                return;
+            }
             boolean on = be.animActive();
             float cyc = on ? (t(be, pt) * 0.6f) % 1f : 0;
             float open = on ? (cyc < 0.5f ? 0 : Mth.sin((cyc - 0.5f) * 3.1416f * 2) * 5f) : 0;

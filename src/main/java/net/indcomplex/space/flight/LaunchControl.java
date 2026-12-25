@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.space.flight;
 
 import net.indcomplex.core.Lanes;
@@ -191,7 +192,7 @@ public final class LaunchControl implements SpaceApi.Launch {
         for (UUID id : f.vehicleIds) {
             Vehicle v = d.vehicles.get(id);
             if (v == null || v.state != Vehicle.State.FLYING) continue;
-            v.state = before(f);
+            v.state = Big.isShip(v) ? Vehicle.State.READY : before(f);    // "before" is the booster's; the ship had to be ready
         }
         d.changed();
     }

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import net.indcomplex.property.Claim;
@@ -46,22 +47,30 @@ public final class Helipads {
                 }
             }
             for (int k = 1; k <= 8; k++) { BlockPos a = new BlockPos(x, y + k, z); if (!lv.getBlockState(a).isAir()) lv.setBlock(a, AIR, 2); }
-            boolean border = Math.abs(dx) == 6 || Math.abs(dz) == 6;
-            double r = Math.hypot(dx, dz);
-            BlockState s = GRAY;
-            if (border) {
-                boolean light = (Math.abs(dx) == 6 && dz % 3 == 0) || (Math.abs(dz) == 6 && dx % 3 == 0);
-                s = light ? LAMP : ((dx + dz) & 1) == 0 ? EDGE : BLACK;
-            } else if (r >= 4.4 && r <= 5.3) s = YELLOW;
-            else if ((Math.abs(dx) == 2 && Math.abs(dz) <= 3) || (dz == 0 && Math.abs(dx) <= 2)) s = WHITE;
-            lv.setBlock(new BlockPos(x, y, z), s, 2);
+            lv.setBlock(new BlockPos(x, y, z), deck(dx, dz), 2);
         }
+        return register(lv, base, owner, ownerName);
+    }
+
+    /** puts a laid deck on the list of pads; changes no block */
+    public static BlockPos register(ServerLevel lv, BlockPos base, UUID owner, String ownerName) {
         BlockPos landing = base.above();
         ShipData d = ShipData.get(lv.getServer());
         d.pads.removeIf(p -> BlockPos.of(p.pos()).distSqr(landing) < 36);
         d.pads.add(new ShipData.Pad(landing.asLong(), owner, ownerName));
         d.setDirty();
         return landing;
+    }
+
+    /** the deck block dx, dz (each -6..6) from the centre */
+    public static BlockState deck(int dx, int dz) {
+        if (Math.abs(dx) == 6 || Math.abs(dz) == 6) {
+            boolean light = (Math.abs(dx) == 6 && dz % 3 == 0) || (Math.abs(dz) == 6 && dx % 3 == 0);
+            return light ? LAMP : ((dx + dz) & 1) == 0 ? EDGE : BLACK;
+        }
+        double r = Math.hypot(dx, dz);
+        if (r >= 4.4 && r <= 5.3) return YELLOW;
+        return (Math.abs(dx) == 2 && Math.abs(dz) <= 3) || (dz == 0 && Math.abs(dx) <= 2) ? WHITE : GRAY;
     }
 
     static List<BlockPos> lotPads(MinecraftServer sv, UUID owner) {

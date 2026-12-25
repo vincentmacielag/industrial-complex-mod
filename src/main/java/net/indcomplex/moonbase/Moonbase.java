@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.moonbase;
 
 import net.indcomplex.core.Checks;
@@ -98,7 +99,7 @@ public final class Moonbase {
 
     // ------------------------------------------------------------------ products: station module, rover, telescope
     public static final DeferredBlock<StationCoreBlock> STATION_CORE = Reg.BLOCKS.register("moon_station_core", () -> new StationCoreBlock(
-            BlockBehaviour.Properties.of().strength(4f, 1200f).sound(SoundType.METAL).noLootTable().noOcclusion().lightLevel(s -> 9)
+            BlockBehaviour.Properties.of().strength(-1f, 3_600_000f).sound(SoundType.METAL).noLootTable().noOcclusion().lightLevel(s -> 9)   // packed up, never broken: breaking it lost the module
                     .pushReaction(net.minecraft.world.level.material.PushReaction.BLOCK)));
     public static final DeferredItem<StationItem> STATION = Reg.item("space_station_module", StationItem::new, new Item.Properties().stacksTo(1), Reg.Tab.MACHINES);
     public static final DeferredBlock<TelescopeBlock> TELESCOPE = Reg.BLOCKS.register("space_telescope", () -> new TelescopeBlock(

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.shop;
 
 import net.indcomplex.machine.Job;
@@ -197,6 +198,7 @@ public final class ShopRegistry extends SavedData {
 
     /** last known crew entries per owner (so a worker in an unloaded chunk is still listed after a restart) */
     public final java.util.Map<java.util.UUID, java.util.Map<String, CompoundTag>> last = new java.util.HashMap<>();
+    public final java.util.Map<String, CompoundTag> crews = new java.util.HashMap<>();
 
     // ------------------------------------------------------------------ save
     @Override public CompoundTag save(CompoundTag tag, HolderLookup.Provider reg) {
@@ -216,6 +218,9 @@ public final class ShopRegistry extends SavedData {
         ListTag lc = new ListTag();
         for (var e : last.entrySet()) for (CompoundTag c : e.getValue().values()) { CompoundTag t = c.copy(); t.putUUID("own", e.getKey()); lc.add(t); }
         tag.put("last", lc);
+        CompoundTag cr = new CompoundTag();
+        crews.forEach(cr::put);
+        tag.put("crews", cr);
         return tag;
     }
 
@@ -230,6 +235,8 @@ public final class ShopRegistry extends SavedData {
             for (Tag q : t.getList("queue", Tag.TAG_STRING)) r.queue.add(q.getAsString());
             d.recs.put(r.key(), r);
         }
+        CompoundTag cr = tag.getCompound("crews");
+        for (String k : cr.getAllKeys()) d.crews.put(k, cr.getCompound(k));
         for (Tag x : tag.getList("last", Tag.TAG_COMPOUND)) {
             CompoundTag t = ((CompoundTag) x).copy();
             if (!t.hasUUID("own")) continue;

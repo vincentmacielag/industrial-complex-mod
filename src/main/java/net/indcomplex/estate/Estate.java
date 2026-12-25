@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.estate;
 
 import java.util.ArrayList;
@@ -96,12 +97,12 @@ public final class Estate {
         return out;
     }
 
-    static Area footprint(ConstructData.Site b) {
+    public static Area footprint(ConstructData.Site b) {
         return new Area(Math.min(b.x0b, b.x1b), Math.min(b.z0b, b.z1b), Math.max(b.x0b, b.x1b), Math.max(b.z0b, b.z1b));
     }
 
     /** The ground a building uses as Fit counts it: sides, apron in front (front = south turned by rot), gap behind. */
-    static Area lot(ConstructData.Site b) {
+    public static Area lot(ConstructData.Site b) {
         Area f = footprint(b);
         Direction front = Direction.SOUTH;
         for (int i = 0; i < (b.rot & 3); i++) front = front.getClockWise();
@@ -152,6 +153,45 @@ public final class Estate {
         BizData.Biz mine = holder.holding ? holder : GroupOps.parentOf(bd, cd, holder.id);
         BizData.Biz theirs = GroupOps.parentOf(bd, cd, b.id);
         return mine != null && (theirs == mine || b == mine);
+    }
+
+    /** What a building is called on screen. */
+    static String buildingName(ConstructData.Site b) {
+        Facility f = Facility.ofPiece(b.what);
+        net.indcomplex.construct.Catalogue.Piece piece = net.indcomplex.construct.Catalogue.piece(b.what);
+        return f != null ? f.label : piece != null ? piece.label() : b.what;
+    }
+
+    /**
+     * "Who may use this building" settings that a sale, a close or a move would leave behind: on this land, or given to company biz
+     * (null = none). Returns the buildings' names; clear also takes the settings away, so the land's own rules apply again.
+     */
+    public static List<String> staleRunBy(MinecraftServer s, java.util.Collection<Claim> land, String biz, boolean clear) {
+        List<String> out = new java.util.ArrayList<>();
+        EstateData d = EstateData.get(s);
+        ConstructData data = ConstructData.get(s.overworld());
+        PropertyData claims = PropertyData.get(s.overworld());
+        for (EstateData.Site site : d.sites.values()) {
+            for (var it = site.company.entrySet().iterator(); it.hasNext();) {
+                var e = it.next();
+                ConstructData.Site b = data.sites.get(e.getKey());
+                Claim on = b == null ? null : claims.claimAt((b.x0b + b.x1b) / 2, (b.z0b + b.z1b) / 2);
+                if (!e.getValue().equals(biz) && (on == null || land.stream().noneMatch(c -> c.kind == on.kind && c.id == on.id))) continue;
+                if (b != null) out.add(buildingName(b));
+                if (clear) { it.remove(); d.setDirty(); }
+            }
+        }
+        return out;
+    }
+
+    /** A company was sold or closed: nothing stays shared with it, or shared by someone else on its land. */
+    public static void companyGone(MinecraftServer s, String bizId) {
+        PropertyData d = PropertyData.get(s.overworld());
+        List<Claim> held = new java.util.ArrayList<>(d.lots.values());
+        held.addAll(d.deeds);
+        held.addAll(d.exts);
+        held.removeIf(c -> !bizId.equals(c.biz));
+        staleRunBy(s, held, bizId, true);
     }
 
     /** The company of the building at pos on this claim's site, or "" when it has none. */
@@ -221,6 +261,7 @@ public final class Estate {
     public static void sold(ServerLevel ow, Claim c) {
         if (c.kind != Claim.Kind.DEED) return;
         EstateData d = EstateData.get(ow.getServer());
+        net.indcomplex.land.PlotRoads.sold(ow.getServer(), c);
         EstateData.Site s = d.holding(c.id);
         if (s == null) return;
         s.claims.remove(c.id);

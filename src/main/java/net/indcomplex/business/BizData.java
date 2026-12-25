@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.business;
 
 import net.minecraft.core.HolderLookup;
@@ -27,7 +28,7 @@ public final class BizData extends SavedData {
         public String id = "", name = "";
         public int color = 0x2563EB;
         public long balance;
-        public boolean incomeToBiz = true;           // contract money / shop sales go to the business account while "paying as business"
+        public boolean incomeToBiz = true;           // contract money / shop sales go to the business account while "paying as company"
         public long empLimit = 500;                   // most an employee may spend in one purchase
         public final LinkedHashMap<UUID, Integer> members = new LinkedHashMap<>();
         public final Map<UUID, String> names = new HashMap<>();

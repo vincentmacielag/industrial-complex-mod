@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.moon2;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -58,7 +59,7 @@ public final class ShipModel {
     }
 
     /** The Argosy standing on its own legs, hatch and ladder to the west. */
-    static void argosy(RenderCtx r) {
+    public static void argosy(RenderCtx r) {
         float up = 26;
         r.push().translate(0, up, 0);
         BigModel.draw(r, "argosy_ship", new BigModel.Art(0, 0, 0, 0.25f, 1, -1));

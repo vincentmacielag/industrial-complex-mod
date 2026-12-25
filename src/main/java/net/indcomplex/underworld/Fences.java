@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.underworld;
 
 import net.indcomplex.core.Hooks;
@@ -113,7 +114,7 @@ public final class Fences {
         }
         // job
         CompoundTag job = d.job(u);
-        if (job != null && job.getLong("dl") < gt) { d.jobs.remove(u); d.setDirty(); job = null; sp.sendSystemMessage(Component.literal("Your last job ran out of time.").withStyle(ChatFormatting.GRAY)); }
+        if (job != null && net.indcomplex.manage.AwayClock.due(lv.getServer(), job) < gt) { d.jobs.remove(u); d.setDirty(); job = null; sp.sendSystemMessage(Component.literal("Your last job ran out of time.").withStyle(ChatFormatting.GRAY)); }
         if (job != null) { sp.sendSystemMessage(Component.literal(Underworld.jobText(lv.getServer(), job, gt)).withStyle(ChatFormatting.YELLOW)); return; }
         if (st < 10) { sp.sendSystemMessage(Component.literal("Fence goods here to earn standing. At 10 they start offering jobs.").withStyle(ChatFormatting.GRAY)); return; }
         List<String> targets = new ArrayList<>();
@@ -123,7 +124,7 @@ public final class Fences {
         long pay = Math.round((6000 + 2500 * site.tier) * (st >= Fac.MADE ? 1.5 : 1.0));
         if (sp.isShiftKeyDown()) {
             CompoundTag j = new CompoundTag(); j.putString("f", fac.id()); j.putString("t", tgt); j.putLong("dl", gt + 48000); j.putLong("pay", pay);
-            d.jobs.put(u, j); d.setDirty();
+            net.indcomplex.manage.AwayClock.mark(lv.getServer(), u, j); d.jobs.put(u, j); d.setDirty();
             sp.sendSystemMessage(Component.literal("Job taken. " + Underworld.jobText(lv.getServer(), j, gt) + " Find one with the Underworld app or the rumours.").withStyle(ChatFormatting.GREEN));
             Underworld.sync(sp, false);
         } else sp.sendSystemMessage(Component.literal("Job on offer: rob a " + Fac.get(tgt).name() + " stash for $" + String.format("%,d", pay) + " (40 min). Sneak + right-click to take it.").withStyle(ChatFormatting.YELLOW));

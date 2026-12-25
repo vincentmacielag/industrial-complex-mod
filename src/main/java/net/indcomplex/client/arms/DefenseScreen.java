@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.arms;
 
 import net.indcomplex.arms.Arms;
@@ -34,7 +35,7 @@ public class DefenseScreen extends Screen {
     }
     private final List<Hit> hits = new ArrayList<>();
 
-    public DefenseScreen() { super(Component.literal("Defense")); }
+    public DefenseScreen() { super(Component.literal("Arms deals")); }
 
     public void apply(CompoundTag t) {
         st = t;
@@ -88,9 +89,9 @@ public class DefenseScreen extends Screen {
         px = (width - pw) / 2; py = (height - ph) / 2;
         g.fillGradient(px, py, px + pw, py + ph, 0xFF16263F, 0xFF0B1220);
         g.fill(px, py, px + pw, py + 14, 0xFF0C1016);
-        g.drawString(font, "DEFENSE", px + 6, py + 3, AMBER, false);
+        g.drawString(font, "ARMS DEALS", px + 6, py + 3, AMBER, false);
         g.drawString(font, "$" + st.getLong("balance"), px + 60, py + 3, GREEN, false);
-        button(g, mx, my, px + pw - 40, py + 1, 36, "Back", 0, true, this::onClose);
+        button(g, mx, my, px + pw - 40, py + 1, 36, "Home", 0, true, this::onClose);
         String[][] tabs = {{"buy", "Buyers"}, {"run", "Underground"}, {"rec", "My record"}};
         int tw = Math.min(80, (pw - 12) / 3 - 4);
         top = py + 32;

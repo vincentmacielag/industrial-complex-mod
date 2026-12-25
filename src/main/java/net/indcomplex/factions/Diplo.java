@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.factions;
 
 import net.indcomplex.core.Hooks;
@@ -67,7 +68,7 @@ public final class Diplo {
             CompoundTag f = t.getCompound("fin"); for (String k : f.getAllKeys()) x.fin.put(k, f.getInt(k));
             x.lastWar = t.getString("lastWar");
             CompoundTag ms = t.getCompound("missions");
-            for (String u : ms.getAllKeys()) { CompoundTag m = ms.getCompound(u); try { x.missions.put(UUID.fromString(u), new Mission(m.getString("from"), m.getString("to"), m.getBoolean("peace"), m.getLong("dl"))); } catch (Exception ignored) {} }
+            for (String u : ms.getAllKeys()) { CompoundTag m = ms.getCompound(u); try { x.missions.put(UUID.fromString(u), new Mission(m.getString("from"), m.getString("to"), m.getBoolean("peace"), m.getLong("dl"), m.contains("paused") ? m.getLong("paused") : -1)); } catch (Exception ignored) {} }
             CompoundTag rs = t.getCompound("reasons");
             for (String u : rs.getAllKeys()) {
                 Map<String, List<String>> m = new HashMap<>(); CompoundTag nn = rs.getCompound(u);
@@ -82,7 +83,7 @@ public final class Diplo {
             CompoundTag f = new CompoundTag(); for (var e : fin.entrySet()) f.putInt(e.getKey(), e.getValue()); t.put("fin", f);
             t.putString("lastWar", lastWar);
             CompoundTag ms = new CompoundTag();
-            for (var e : missions.entrySet()) { CompoundTag m = new CompoundTag(); m.putString("from", e.getValue().from()); m.putString("to", e.getValue().to()); m.putBoolean("peace", e.getValue().peace()); m.putLong("dl", e.getValue().deadline()); ms.put(e.getKey().toString(), m); }
+            for (var e : missions.entrySet()) { CompoundTag m = new CompoundTag(); m.putString("from", e.getValue().from()); m.putString("to", e.getValue().to()); m.putBoolean("peace", e.getValue().peace()); m.putLong("dl", e.getValue().deadline()); if (e.getValue().paused() >= 0) m.putLong("paused", e.getValue().paused()); ms.put(e.getKey().toString(), m); }
             t.put("missions", ms);
             CompoundTag rs = new CompoundTag();
             for (var e : reasons.entrySet()) { CompoundTag nn = new CompoundTag(); for (var m : e.getValue().entrySet()) { ListTag lt = new ListTag(); for (String s : m.getValue()) lt.add(StringTag.valueOf(s)); nn.put(m.getKey(), lt); } rs.put(e.getKey().toString(), nn); }
@@ -143,7 +144,8 @@ public final class Diplo {
     static Act act(String id) { for (Act a : ACTS) if (a.id().equals(id)) return a; return null; }
 
     private static final Map<String, Long> COOLDOWN = new ConcurrentHashMap<>();   // uuid:action -> server tick when ready
-    record Mission(String from, String to, boolean peace, long deadline) {}   // deadline = overworld game time
+    record Mission(String from, String to, boolean peace, long deadline, long paused) {}   // deadline = overworld game time, before time away
+    private static long due(MinecraftServer s, UUID who, Mission m) { return net.indcomplex.manage.AwayClock.due(s, who, m.deadline(), m.paused()); }
     private static Map<UUID, Mission> missionMap(MinecraftServer s) { return Rel.get(s.overworld()).missions; }
     private static final Random RNG = new Random();
 
@@ -262,7 +264,7 @@ public final class Diplo {
                 .then(net.minecraft.commands.Commands.literal("dust").executes(c -> { dustSeen = true; return 1; }))
                 .then(net.minecraft.commands.Commands.literal("mission").executes(c -> {
                     var p = c.getSource().getPlayerOrException(); Mission m = missionMap(c.getSource().getServer()).get(p.getUUID());
-                    String o = m == null ? "mission: none" : "mission: " + m.from() + " -> " + m.to() + " left " + (m.deadline() - c.getSource().getServer().overworld().getGameTime()) / 20 + " s";
+                    String o = m == null ? "mission: none" : "mission: " + m.from() + " -> " + m.to() + " left " + (due(c.getSource().getServer(), p.getUUID(), m) - c.getSource().getServer().overworld().getGameTime()) / 20 + " s";
                     c.getSource().sendSuccess(() -> Component.literal(o), false); return 1; }))
                 .then(net.minecraft.commands.Commands.literal("tax").then(net.minecraft.commands.Commands.argument("n", com.mojang.brigadier.arguments.StringArgumentType.word()).executes(c -> {
                     String n = com.mojang.brigadier.arguments.StringArgumentType.getString(c, "n");
@@ -504,7 +506,7 @@ public final class Diplo {
             ServerPlayer p = s.getPlayerList().getPlayer(en.getKey());
             Mission m = en.getValue();
             if (p == null) continue;
-            if (gt > m.deadline()) { it.remove(); Rel.get(s.overworld()).setDirty(); p.sendSystemMessage(Component.literal("The letter went stale. Nobody wants it now.").withStyle(ChatFormatting.GRAY)); continue; }
+            if (gt > due(s, p.getUUID(), m)) { it.remove(); Rel.get(s.overworld()).setDirty(); p.sendSystemMessage(Component.literal("The letter went stale. Nobody wants it now.").withStyle(ChatFormatting.GRAY)); continue; }
             FactionData.Site cap = d.capital(m.to());
             if (cap == null) { it.remove(); Rel.get(s.overworld()).setDirty(); continue; }
             long dx = p.getBlockX() - cap.x(), dz = p.getBlockZ() - cap.z();
@@ -567,7 +569,7 @@ public final class Diplo {
                 FactionData.Site cap = d.capital(b);
                 if (cap == null) { send(p, nb.name() + " has no capital yet."); return; }
                 if (d.atWar() && (d.warA.equals(a) || d.warB.equals(a)) && (d.warA.equals(b) || d.warB.equals(b))) { send(p, "They are at war. Nobody takes letters across that border."); return; }
-                missionMap(s).put(p.getUUID(), new Mission(a, b, action.equals("letter_peace"), s.overworld().getGameTime() + 20L * 60 * 20)); r.setDirty();
+                missionMap(s).put(p.getUUID(), new Mission(a, b, action.equals("letter_peace"), s.overworld().getGameTime() + 20L * 60 * 20, net.indcomplex.manage.AwayClock.mark(s, p.getUUID()))); r.setDirty();
                 msg = "Take the letter to " + nb.name() + "'s capital (" + cap.x() + ", " + cap.z() + ") within 20 minutes.";
             }
             case "trade" -> {
@@ -715,7 +717,7 @@ public final class Diplo {
         Mission m = missionMap(s).get(p.getUUID());
         if (m != null) {
             FactionData.Site cap = d.capital(m.to());
-            t.putString("mission", "Letter from " + Nation.get(m.from()).name() + " to " + Nation.get(m.to()).name() + ", " + Math.max(0, (m.deadline() - s.overworld().getGameTime()) / 1200) + " min left");
+            t.putString("mission", "Letter from " + Nation.get(m.from()).name() + " to " + Nation.get(m.to()).name() + ", " + Math.max(0, (due(s, p.getUUID(), m) - s.overworld().getGameTime()) / 1200) + " min left");
             if (cap != null) { t.putInt("mx", cap.x()); t.putInt("mz", cap.z()); }
         }
         PacketDistributor.sendToPlayer(p, new StatePayload(t));

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -85,9 +86,8 @@ final class Stepper {
         Run run = new Run(lv, false);
         int working = 0;
         if (run.now % 200 == 0 && d.orders.values().removeIf(o -> (o.state == Order.State.SURVEY || o.state == Order.State.REVIEW) && !ownsStill(lv, o))) d.setDirty();
-        for (Order o : d.orders.values()) {
-            if (o.state == Order.State.SURVEY) { Survey.step(run, o); d.setDirty(); break; }
-        }
+        List<Order> surveys = d.orders.values().stream().filter(o -> o.state == Order.State.SURVEY).toList();
+        if (!surveys.isEmpty()) { Survey.step(run, surveys.get((int) (run.now / 40 % surveys.size()))); d.setDirty(); }
         for (Order o : d.orders.values()) {
             if (!o.open()) { if (o.crane.length > 0 && run.now % 40 == 0) { Crew.takeDown(lv, o); d.setDirty(); } continue; }
             if (o.state != Order.State.ACTIVE) continue;
@@ -101,7 +101,7 @@ final class Stepper {
     }
 
     private static int order(String kind) {
-        return switch (kind) { case "clear" -> 0; case "level" -> 1; case "road", "parking", "power" -> 2; case "foundation" -> 3; case "building", "block" -> 4; default -> 5; };
+        return switch (kind) { case "clear" -> 0; case "level", "fill", "smooth" -> 1; case "road", "parking", "power" -> 2; case "foundation" -> 3; case "building", "block" -> 4; default -> 5; };
     }
     static Stage stageOf(String kind) { return Stage.values()[order(kind)]; }
     private static boolean over(Slot s) { return s.state == Slot.State.DONE || s.state == Slot.State.SKIPPED; }
@@ -229,13 +229,23 @@ final class Stepper {
     }
 
     /** Does one column of ground work. A parked vehicle, an animal or a hung item there is returned and the column is not touched. */
-    private static Entity column(Run run, Order o, Memory m, Slot s, int[] c) {
+    static Entity column(Run run, Order o, Memory m, Slot s, int[] c) {
         if (Work.inBox(o, c[0], c[1]) && Work.kept(o, Work.index(o, c[0], c[1]))) return null;
-        Entity e = Ground.inTheWay(run.lv, new AABB(c[0] - 1, o.floorY - 6, c[1] - 1, c[0] + 2, o.floorY + 40, c[1] + 2), false);
+        if (net.indcomplex.ship.heli.PadBuy.keep(run.lv.getServer(), c[0], c[1])) return null;
+        AABB box = new AABB(c[0] - 1, s.floorY - 6, c[1] - 1, c[0] + 2, s.floorY + 40, c[1] + 2);
+        if (o.works() && (s.kind.equals("fill") || s.kind.equals("level") || s.kind.equals("smooth"))) {
+            if (net.indcomplex.land.PlotRoads.onRoad(run.lv, c[0], c[1]) || Work.idle(run.lv, o, s.kind, c[0], c[1])) return null;
+            int top = Ground.top(run.lv, c[0], c[1]), gen = Work.inBox(o, c[0], c[1]) ? o.gen[Work.index(o, c[0], c[1])] : top;
+            box = new AABB(c[0], Math.min(top, gen) - 1, c[1], c[0] + 1, Math.max(top, gen) + 3, c[1] + 1);
+        }
+        Entity e = Ground.clearWay(run.lv, box, false, new AABB(s.x0, s.floorY, s.z0, s.x1 + 1, s.floorY + 1, s.z1 + 1));
         if (e != null) return e;
         run.blocks -= switch (s.kind) {
             case "clear" -> Work.clear(run.lv, o, m.logs, c[0], c[1]);
-            case "level" -> Work.level(run.lv, o, m.logs, c[0], c[1]);
+            case "level" -> Work.level(run.lv, o, m.logs, s, c[0], c[1]);
+            case "fill" -> Work.fillHole(run.lv, o, m.logs, c[0], c[1]);
+            case "smooth" -> Work.smooth(run.lv, o, m.logs, c[0], c[1]);
+            case "lamps" -> Works.lampColumn(run.lv, o, m.logs, c[0], c[1]);
             default -> Work.surface(run.lv, o, m.logs, s, c[0], c[1]);
         };
         return null;
@@ -258,7 +268,9 @@ final class Stepper {
         return null;
     }
 
-    private static Plans.Plan plan(ServerLevel lv, Slot s) { return Builds.piece(lv, s.piece, s.tier, s.style, s.rot, s.cx, s.cz, s.floorY); }
+    static final String NEEDS_TICK = "Waiting: natural ground stands above the land";
+
+    static Plans.Plan plan(ServerLevel lv, Slot s) { return Builds.piece(lv, s.piece, s.tier, s.style, s.rot, s.cx, s.cz, s.floorY); }
 
     private static String building(Run run, Order o, Memory m, Slot s) {
         ServerLevel lv = run.lv;
@@ -270,7 +282,8 @@ final class Stepper {
                 return "Waiting: the design of the " + name(s) + " changed in an update. Press Skip to get its money back and order it again.";
             m.cells.put(s, cells = Work.cells(plan, s.kind.equals("foundation"), o.claimKind == Claim.Kind.EXT));
         }
-        Entity e = Ground.inTheWay(lv, new AABB(s.x0, s.floorY - 4, s.z0, s.x1 + 1, s.floorY + 40, s.z1 + 1), true);
+        AABB plot = new AABB(s.x0, s.floorY - 4, s.z0, s.x1 + 1, s.floorY + 40, s.z1 + 1);
+        Entity e = Ground.clearWay(lv, plot, true, plot);
         if (e instanceof net.minecraft.world.entity.player.Player) {
             if (m.at == null) m.at = new BlockPos(s.cx, s.floorY + 1, s.cz);
             return m.onPlot = "Waiting: " + (e.getUUID().equals(o.account.player()) ? "you are" : e.getName().getString() + " is")
@@ -278,15 +291,15 @@ final class Stepper {
         }
         if (e != null) return "Waiting: " + e.getName().getString() + " is at " + e.blockPosition().toShortString() + " on the plot of the " + name(s) + ". Move it away or press Skip.";
         if (!m.checked.contains(s)) {
-            int left = 0;
-            BlockPos first = null;
-            for (Work.Cell c : cells) {
+            for (Work.Cell c : cells)
                 if (lv.getBlockState(c.pos()).hasBlockEntity() && lv.getBlockState(c.pos()).getBlock() != c.want().getBlock())
                     return "Waiting: there is a " + lv.getBlockState(c.pos()).getBlock().getName().getString() + " at " + c.pos().toShortString() + " on the plot of the " + name(s) + ". Move it or press Skip.";
-                if (Work.blocked(lv, o, m.logs, c)) { left++; if (first == null) first = c.pos(); }
-            }
+            BlockPos[] first = new BlockPos[1];
+            int left = Work.left(lv, o, m.logs, cells, first);
+            if (Work.needsTick(lv, o, m.logs, cells, left))
+                return NEEDS_TICK + " where the " + name(s) + " goes, from " + first[0].toShortString() + ". In Sites press Clear the ground (your own stone or dirt up there goes too), or dig it away.";
             if (left > CrewRates.LEFT_LIMIT)
-                return "Waiting: " + left + " of your own blocks stand where the " + name(s) + " goes, the first at " + first.toShortString() + ". Remove them or press Skip.";
+                return "Waiting: " + left + " blocks that are yours or a ruin's are in the way of the " + name(s) + ", the first at " + first[0].toShortString() + ". Remove them or press Skip.";
             m.checked.add(s);
         }
         pay(o, s);
@@ -339,13 +352,16 @@ final class Stepper {
     private static void finishGround(Run run, Order o, Slot s, List<int[]> cols) {
         s.state = Slot.State.DONE;
         ServerLevel lv = run.lv;
+        if (o.works()) Works.finished(run, o, s, cols);
+        else if (o.claimKind == Claim.Kind.DEED && o.preset.isEmpty() && net.indcomplex.core.Lanes.on("siteworks") && (s.kind.equals("road") || s.kind.equals("parking")))
+            net.indcomplex.land.PlotRoads.yardEdge(lv, o.claimId, new net.indcomplex.landsale.Area(s.x0, s.z0, s.x1, s.z1), o.floorY);
         if (s.kind.equals("level")) { Crew.putUp(lv, o); return; }
         if (!s.kind.equals("fence") && !s.kind.equals("power")) return;
         boolean fence = s.kind.equals("fence");
         List<BlockPos> at = new ArrayList<>();
         for (int[] col : cols) {
             if (!run.ready(col[0] - 16, col[1] - 16, col[0] + 16, col[1] + 16)) continue;
-            int t = Work.target(o, col[0], col[1]);
+            int t = o.works() ? Work.base(lv, col[0], col[1]) : Work.target(o, col[0], col[1]);
             for (var p : Work.pieces(o, s, col[0], col[1])) {
                 if (p.getKey() == 0) continue;
                 BlockPos q = new BlockPos(col[0], t + p.getKey(), col[1]);
@@ -391,7 +407,7 @@ final class Stepper {
     static String leftAlone(Order o) {
         int n = o.hard.cardinality(), i = o.hard.nextSetBit(0), w = o.x1 - o.x0 + 1;
         if (n == 0 || o.claimKind == Claim.Kind.EXT) return "";
-        return n + (n == 1 ? " spot of ground has" : " spots of ground have") + " something of yours, a building or deep water on it and is left as it is, the first at "
+        return n + (n == 1 ? " spot of ground has" : " spots of ground have") + " something the crew leaves (your own blocks, rock or earth you did not tick, a building or deep water), the first at "
                 + (o.x0 + i % w) + ", " + (o.z0 + i / w) + ".";
     }
 

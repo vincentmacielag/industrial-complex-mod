@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import net.indcomplex.business.Business;
@@ -46,7 +47,7 @@ public final class Campus {
         return f != null && f.facilities() ? f : null;
     }
 
-    private static String mayBuild(ServerPlayer p, Claim c) {
+    static String mayBuild(ServerPlayer p, Claim c) {
         if (c == null || !c.isMember(p.getUUID())) return "That is not your land.";
         if (net.indcomplex.oil.site.OilLand.isOilPlot(c)) return "This is an oil plot. Order its refinery in the Refinery app on your tablet.";
         Order o = orderOn(p.server, c.kind, c.id);
@@ -135,13 +136,15 @@ public final class Campus {
     private static boolean isPaving(Slot s) { return s.kind.equals("road") || s.kind.equals("parking") || s.kind.equals("power"); }
     private static double area(Slot s) { return (double) (s.x1 - s.x0 + 1) * (s.z1 - s.z0 + 1); }
 
-    private static Order open(ServerPlayer p, Claim c, Catalogue.Firm f, int front) {
+    static Order open(ServerPlayer p, Claim c, Catalogue.Firm f, int front) {
         Order o = new Order();
         o.claimKind = c.kind; o.claimId = c.id; o.firm = f.id(); o.front = front; o.state = Order.State.SURVEY;
         o.account = new Account(p.getUUID(), "");
         return o;
     }
-    private static Outcome store(ServerPlayer p, Order o) {
+    static Outcome store(ServerPlayer p, Order o) {
+        if (!o.works() && o.slots.stream().anyMatch(s -> !s.kind.equals("clear") && !s.kind.equals("level") && !s.kind.equals("fence")
+                && net.indcomplex.ship.heli.PadBuy.overlaps(p.server, s.x0, s.z0, s.x1, s.z1))) return Outcome.no("A helipad or flight terminal is in the way of this. Choose another spot, or remove the pad first (your land's Helipad screen).");
         CampusData d = CampusData.get(p.server);
         o.id = d.nextId++;
         d.orders.put(o.id, o);
@@ -307,7 +310,7 @@ public final class Campus {
     /** What comes back for a piece the crew has started: nine tenths of the part not done. */
     static long undone(Slot s) {
         if (s.state == Slot.State.DONE || s.state == Slot.State.SKIPPED || s.paid <= 0) return 0;
-        double done = s.size > 0 ? Math.min(1.0, s.cursor / (double) s.size) : 0;
+        double done = s.size > 0 ? Math.min(1.0, (s.cursor - s.left.length) / (double) s.size) : 0;
         return Math.round(s.paid * (1 - done) * CrewRates.UNDONE_BACK);
     }
     /** What Cancel gives back right now. */
@@ -318,11 +321,34 @@ public final class Campus {
         Order o = mine(p, orderId);
         if (o == null) return Outcome.no("That order is not open.");
         if (o.state == Order.State.SURVEY) return Outcome.no("Waiting: the survey is not finished yet.");
+        if (o.state == Order.State.ACTIVE && removeTall && !o.removeTall) {
+            Claim at = claim(p.server, o.claimKind, o.claimId);
+            if (at == null || !at.isMember(p.getUUID())) return Outcome.no("That is not your land any more. Press Cancel.");
+            o.removeTall = true; o.waiting = "";
+            Stepper.memory(o).sleep = 0; Stepper.memory(o).retry.clear();
+            CampusData.get(p.server).setDirty();
+            return Outcome.yes("The builders take the natural ground down too.");
+        }
         if (o.state != Order.State.REVIEW) return Outcome.no("This order is already confirmed.");
         if (!o.seen) return Outcome.no("Waiting: open Sites on your tablet and look at what gets removed, then press Confirm there.");
         Claim c = claim(p.server, o.claimKind, o.claimId);
         if (c == null || !c.isMember(p.getUUID())) return Outcome.no("That is not your land any more. Press Cancel.");
         if (fortPending(p.server.overworld(), o.x0, o.z0, o.x1, o.z1)) return Outcome.no(FORT_BUSY);
+        if (!removeTall) {
+            ServerLevel lv = p.server.overworld();
+            var logs = new it.unimi.dsi.fastutil.longs.LongOpenHashSet(o.logs);
+            o.removeTall = false;
+            for (Slot t : o.slots) {
+                if (!t.kind.equals("building") && !t.kind.equals("foundation")) continue;
+                var plan = Stepper.plan(lv, t);
+                if (plan == null) continue;
+                for (int cx = t.x0 >> 4; cx <= t.x1 >> 4; cx++) for (int cz = t.z0 >> 4; cz <= t.z1 >> 4; cz++) lv.getChunk(cx, cz);
+                var cells = Work.cells(plan, t.kind.equals("foundation"), o.claimKind == Claim.Kind.EXT);
+                if (Work.needsTick(lv, o, logs, cells, Work.left(lv, o, logs, cells, new net.minecraft.core.BlockPos[1])))
+                    return Outcome.no("Natural ground stands above the land where the " + (Catalogue.piece(t.piece) == null ? "building" : Catalogue.piece(t.piece).label().toLowerCase(java.util.Locale.ROOT))
+                            + " goes. Tick Also remove natural blocks, then press Confirm. Plain stone or dirt you laid yourself up there would go too.");
+            }
+        }
         long take = deposit(o);
         Account a = Account.charge(p, take, "Builders: deposit for order " + o.id);
         if (a == null) return Outcome.no("You need " + Stepper.money(take) + " for the deposit.");
@@ -379,7 +405,7 @@ public final class Campus {
         return Outcome.yes("Left out." + (back > 0 ? " " + Stepper.money(back) + " went back to the account that paid." : " Its money is not taken."));
     }
 
-    private static void back(MinecraftServer s, Order o, long amount, String reason) {
+    static void back(MinecraftServer s, Order o, long amount, String reason) {
         if (amount <= 0) return;
         o.account.refund(s, amount, reason);
         o.refunded += amount;
@@ -440,6 +466,7 @@ public final class Campus {
     public static boolean buildingAt(ServerLevel lv, int x0, int z0, int x1, int z1) { return spotTaken(lv, x0, z0, x1, z1) != null; }
     public static String spotTaken(ServerLevel lv, int x0, int z0, int x1, int z1) {
         String out = null;
+        if (net.indcomplex.ship.heli.PadBuy.overlaps(lv.getServer(), x0, z0, x1, z1)) return "A helipad or flight terminal is there (your land's Helipad screen can remove the pad).";
         for (Order o : CampusData.get(lv.getServer()).orders.values()) {
             if (!o.open() || o.x1 < x0 || o.x0 > x1 || o.z1 < z0 || o.z0 > z1) continue;
             if (o.state == Order.State.ACTIVE) return "A builder crew is working there.";

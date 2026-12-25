@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.mining;
 
 import net.minecraft.core.HolderLookup;
@@ -68,7 +69,7 @@ public final class OreData extends SavedData {
     public boolean hasAccess(String account, String siteId) { return access.contains(account + "|" + siteId); }
 
     /** The check's own clean-up: access of its test account. */
-    void revoke(String account, String siteId) { if (access.remove(account + "|" + siteId)) setDirty(); }
+    public void revoke(String account, String siteId) { if (access.remove(account + "|" + siteId)) setDirty(); }
 
     public void grant(String account, String siteId) { if (access.add(account + "|" + siteId)) setDirty(); }
 

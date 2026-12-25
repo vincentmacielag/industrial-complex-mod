@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.machine.brand;
 
 import net.indcomplex.machine.Job;
@@ -34,7 +35,7 @@ public final class Specs {
             case FIVE_AXIS_MILL, FIVE_AXIS_SMALL, FIVE_AXIS_LARGE -> Family.FIVE;
             case LASER_CUTTER, COMPACT_LASER, LASER_CELL, PLASMA_TABLE, WATERJET -> Family.CUT;
             case WIRE_EDM, SINKER_EDM, SURFACE_GRINDER, CYL_GRINDER -> Family.EDM_GRIND;
-            case PRESS_BRAKE, FORGING_PRESS, HEAT_OVEN -> Family.FORM;
+            case PRESS_BRAKE, FORGING_PRESS, HEAT_OVEN, PLATE_MILL -> Family.FORM;
             case BAND_SAW, GEAR_HOBBER, TUBE_BENDER, WELD_CELL -> Family.SAW_GEAR;
             case CNC_ROUTER, INJECTION_MOLDER, DESKTOP_PRINTER, PRINT_FARM, LARGE_PRINTER, METAL_PRINTER -> Family.PLASTIC;
             case ASSEMBLY_BAY, ROBOTIC_LINE, QUALITY_LAB, LAYUP_CELL, AUTOCLAVE, PHARMA_CLEAN_ROOM, MUNITIONS_CELL, VEHICLE_LINE -> Family.LINE;
@@ -78,7 +79,7 @@ public final class Specs {
         String size = switch (max) { case S -> "small"; case M -> "medium"; case L -> "large"; case XL -> "big"; };
         String what = switch (t.kind) {
             case TURNING -> "turned parts"; case MILLING -> "milled parts"; case LASER, PLASMA, JET -> "cut sheet"; case EDM -> "hard, fine shapes";
-            case GRIND -> "ground, precise parts"; case BEND -> "formed sheet"; case FORGE -> "forged blanks"; case TUBE -> "bent tube"; case SAW -> "bar blanks";
+            case GRIND -> "ground, precise parts"; case BEND -> "formed sheet"; case FORGE -> "forged blanks"; case ROLL -> "rolled plate"; case TUBE -> "bent tube"; case SAW -> "bar blanks";
             case GEAR -> "gears"; case WELD -> "welded frames"; case HEAT -> "hardened parts"; case ROUTER -> "wood and plastic panels"; case MOLD -> "molded plastic";
             case PRINT -> "printed parts";
             case PHARMA -> "medicine and lab equipment"; case MUNITIONS -> "missiles, warheads and grenades"; case VEHICLE -> "cars, trucks and armored carriers";

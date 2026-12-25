@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.construct;
 
 import net.indcomplex.compound.Compounds;
@@ -296,7 +297,7 @@ public final class Jobs {
         return b instanceof IronBarsBlock || b instanceof FenceBlock || b instanceof WallBlock;
     }
 
-    private static void finish(ServerLevel lv, Site s) {
+    static void finish(ServerLevel lv, Site s) {
         cleanup(lv, s);
         var record = RECORD.remove(s.id);
         CARRY.remove(s.id);

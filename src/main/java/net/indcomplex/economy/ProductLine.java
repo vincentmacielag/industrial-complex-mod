@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.economy;
 
 import net.indcomplex.core.Hooks;
@@ -206,6 +207,7 @@ public final class ProductLine {
         buyer("stores_guns", 0.85, "gunsmith_bench", "gun_rack", "bolt_cutters", "lockpick");
         buyer("pioneer_petroleum", 0.9, "storage_tank", "aviation_fuel_pump", "fuel_pump", "oil_pumpjack", "refinery", "oil_survey_kit", "jerrycan");
         buyer("meridian_pharma", 1.0, "drug_cabinet", "lab_fridge");
+        Shops.price("indcomplex:steel_door", 24, Shops.BLOCK);   // had no price, so no buyer: builders' yards buy and sell it now
         // nations buy the military hardware (capped at 1.15 by the faction economy)
         for (String p : new String[]{"aa_gun", "sam_launcher", "missile_launcher", "radar_dish", "target_designator", "car_police"}) Hooks.nationBuys.putIfAbsent(p, 1.12);
         Hooks.nationBuys.putIfAbsent("marine_engine", 1.1);

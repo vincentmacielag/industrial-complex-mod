@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex;
 
 import net.neoforged.bus.api.IEventBus;
@@ -140,8 +141,11 @@ public final class Modules {
         net.indcomplex.moonbase.Moonbase.init(modBus);
         net.indcomplex.moon2.Moon2.init(modBus);
         net.indcomplex.rides.Rides.init(modBus);
-        net.indcomplex.goods.Goods.init(modBus);
+        net.indcomplex.goods.Goods.init(modBus);   // workholding, drill, shop and home goods, medical gear
+        net.indcomplex.machine.PlateMill.init();
         net.indcomplex.plants.Plants.init(modBus);
+        net.indcomplex.venue.Venues.init();
+        net.indcomplex.ship.heli.Heli.init(modBus);
         net.indcomplex.progress.Progress.init(modBus);
         net.indcomplex.prog3.Careers.init(modBus);
         net.indcomplex.movers.Movers.init(modBus);
@@ -158,6 +162,7 @@ public final class Modules {
         net.indcomplex.fencerun.FenceRun.init(modBus);
         net.indcomplex.world.CombBuild.init();
         net.indcomplex.minemgmt.MineMgmt.init(modBus);
+        net.indcomplex.world.TerrainMend.init(); // repair of named places in open country
         net.indcomplex.Links.init(); // stays last
     }
 }

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.rules;
 
 import net.indcomplex.IndComplex;
@@ -55,6 +56,7 @@ public final class Rules {
     public static final int LETHAL_TICKS = 6000;   // 5 minutes
 
     public static void init(IEventBus modBus) {
+        net.indcomplex.core.Checks.add("bugs", BugsCheck::run);
         ModLoadingContext.get().getActiveContainer().registerConfig(ModConfig.Type.COMMON, RulesConfig.SPEC, "indcomplex-rules.toml");
         NeoForge.EVENT_BUS.addListener(EventPriority.HIGH, Rules::onDeath);
         NeoForge.EVENT_BUS.addListener(Rules::onDrops);

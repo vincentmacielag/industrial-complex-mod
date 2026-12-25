@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.world.arch;
 
 import java.util.Random;
@@ -369,7 +370,7 @@ public final class House {
         if (nation.equals("sunreach") && ex < 2 && w >= 9 && d >= 10) Props.waterTank(b, w - 6, d - 7, y4 + 1, r.nextLong());
         else if (nation.equals("valemont") || nation.equals("kaldera") || nation.equals("spawn")) { for (int u = 2; u < w - 2; u += 3) b.set(u, d - 3, y4 + 1, Buf.bs(st.potted[r.nextInt(st.potted.length)])); if (nation.equals("valemont")) pergola(y4, fv); }
         else if (nation.equals("ostrand")) { b.set(w / 2, d / 2, y4 + 1, Buf.bs("iron_bars")); b.set(w / 2, d / 2, y4 + 2, Buf.bs("iron_bars")); }
-        else if (nation.equals("red_mesa") || nation.equals("dust_reckoning")) { for (int u = 2; u < w - 2; u += 2) b.set(u, d / 2, y4 + 3, cloth[r.nextInt(cloth.length)].defaultBlockState()); for (int u : new int[]{2, w - 3}) for (int y = 1; y <= 2; y++) b.set(u, d / 2, y4 + y, st.rail); }
+        else if (nation.equals("red_mesa") || nation.equals("dust_reckoning")) { for (int u = 2; u < w - 2; u += 2) b.set(u, d / 2, y4 + 3, cloth[r.nextInt(cloth.length)].defaultBlockState()); for (int u = 2; u <= w - 3; u++) if (u % 2 == 1) b.set(u, d / 2, y4 + 3, st.rail);     for (int u : new int[]{2, w - 3}) for (int y = 1; y <= 2; y++) b.set(u, d / 2, y4 + y, st.rail); }
         if (r.nextInt(100) < 40) { int cu = w - 3, cv = d - 3; for (int y = y4 + 1; y <= y4 + 3; y++) b.set(cu, cv, y, Buf.bs("bricks")); b.set(cu, cv, y4 + 4, Blocks.CAMPFIRE.defaultBlockState().setValue(CampfireBlock.LIT, true).setValue(CampfireBlock.SIGNAL_FIRE, false)); }
     }
     void pergola(int y4, int fv) { int v0 = fv + 2; for (int u : new int[]{2, w - 3}) for (int v : new int[]{v0, v0 + 3}) for (int y = 1; y <= 3; y++) b.set(u, v, y4 + y, st.beam); for (int u = 2; u <= w - 3; u++) for (int v : new int[]{v0, v0 + 2, v0 + 3}) b.set(u, v, y4 + 4, st.trim.slab(false)); }

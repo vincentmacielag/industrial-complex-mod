@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.estate;
 
 import java.util.ArrayList;
@@ -79,6 +80,7 @@ final class BuildScreen extends FitScreen {
         g.drawString(font, "Build on your site", x + 6, y + 5, 0xFFFFFFFF, false);
         hits.clear();
         button(x + W - 46, y + 2, 40, "Close", this::onClose);
+        button(x + W - 90, y + 2, 40, "Home", net.indcomplex.client.news.TabletApps::home);
         if (!st.contains("list")) {
             lines(g, say, x + 6, y + 28, W - 12, 0xFFFCA5A5, 6);
         } else {
@@ -144,7 +146,7 @@ final class BuildScreen extends FitScreen {
             }
             ty = lines(g, why != null ? why : !say.isEmpty() ? say : "Point at one to see why.", x, ty + 2, w, why != null || say.isEmpty() ? 0xFF94A3B8 : 0xFFFFD27F, 4);
         } else {
-            ty = lines(g, entry.getString("size") + " blocks, $" + String.format("%,d", entry.getLong("price")) + " plus ground works", x, ty, w, 0xFFFFFFFF, 2);
+            ty = lines(g, entry.getString("size") + " blocks, $" + String.format("%,d", entry.getLong("price")) + " plus ground works", x, ty, w, 0xFFFFFFFF, 3);
             if (entry.getInt("looks") > 1) {
                 int k = piece.charAt(piece.length() - 1) - 'a';
                 String stem = piece.substring(0, piece.length() - 1);
@@ -179,6 +181,10 @@ final class BuildScreen extends FitScreen {
         double s = Math.min((w - 6.0) / (x1 - x0 + 1), (VIEW - 6.0) / (z1 - z0 + 1));
         int ox = x + (int) (w - (x1 - x0 + 1) * s) / 2, oy = y + (int) (VIEW - (z1 - z0 + 1) * s) / 2;
         for (Tag t : st.getList("land", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), x0, z0, ox, oy, s, 0xFF2F5D3A);
+        for (Tag t : st.getList("lots", Tag.TAG_COMPOUND)) {
+            Area a = Area.fromTag((CompoundTag) t);
+            box(g, new Area(Math.max(a.x0(), x0), Math.max(a.z0(), z0), Math.min(a.x1(), x1), Math.min(a.z1(), z1)), x0, z0, ox, oy, s, 0xFF4F7A58);
+        }
         for (Tag t : st.getList("roads", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), x0, z0, ox, oy, s, 0xFF4B5563);
         for (Tag t : st.getList("built", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), x0, z0, ox, oy, s, 0xFF94A3B8);
         if (st.contains("at")) box(g, Area.fromTag(st.getCompound("at")), x0, z0, ox, oy, s, 0xFFFBBF24);

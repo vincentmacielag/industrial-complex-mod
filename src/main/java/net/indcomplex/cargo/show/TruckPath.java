@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.cargo.show;
 
 import net.indcomplex.traffic.RoadNet;
@@ -42,7 +43,7 @@ public final class TruckPath {
         double[] stop = null;
         if (bay != null) {
             double dx = corner.getX() - bay.getX(), dz = corner.getZ() - bay.getZ(), far = Math.hypot(dx, dz), gap = 3 + length / 2;
-            if (far > gap + 2) stop = new double[]{bay.getX() + dx / far * gap, bay.getZ() + dz / far * gap};
+            if (far >= gap + length / 2 + 3) stop = new double[]{bay.getX() + dx / far * gap, bay.getZ() + dz / far * gap};
         }
         boolean through = on >= MIN;
         List<BlockPos> in = run(road, d - s * back, d), out;

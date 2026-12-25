@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.landsale;
 
 import net.minecraft.core.BlockPos;
@@ -69,6 +70,18 @@ public final class ChunkLook {
                 }
             }
         return new Look(waiting, hits);
+    }
+
+    /** True when part of this land was never generated in full: what will stand there is only known once somebody goes. After a finished look. */
+    static boolean unseen(ServerLevel ow, Area a) {
+        for (int cx = a.x0() >> 4; cx <= a.x1() >> 4; cx++)
+            for (int cz = a.z0() >> 4; cz <= a.z1() >> 4; cz++) {
+                Read r = READS.get(ChunkPos.asLong(cx, cz));
+                if (ow.getChunkSource().getChunkNow(cx, cz) != null || r == null || !r.file.isDone() || r.file.isCompletedExceptionally()) continue;
+                Optional<CompoundTag> saved = r.file.join();
+                if (saved.isEmpty() || !saved.get().getString("Status").endsWith("full")) return true;
+            }
+        return false;
     }
 
     private static boolean inside(Area a, int x, int z) { return x >= a.x0() && x <= a.x1() && z >= a.z0() && z <= a.z1(); }

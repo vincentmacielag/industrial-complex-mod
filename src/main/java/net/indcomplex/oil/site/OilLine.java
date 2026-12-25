@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.core.Lanes;
@@ -41,6 +42,11 @@ public final class OilLine implements Line {
         if (pl == null) return s.plot;
         String c = pl.country().replace('_', ' ');
         return c.isEmpty() ? s.plot : Character.toUpperCase(c.charAt(0)) + c.substring(1);
+    }
+
+    private static java.util.Optional<Action> sellAll(ServerPlayer p, RefinerySite s) {
+        long[] all = OilStaff.everything(p.server, s);
+        return all[0] <= 0 ? java.util.Optional.empty() : java.util.Optional.of(act("sell", "Sell everything: " + all[0] + " for " + money(all[1]), s, false));
     }
 
     private static Action act(String id, String label, RefinerySite s, boolean confirm) {
@@ -88,7 +94,7 @@ public final class OilLine implements Line {
                     StringBuilder tanks = new StringBuilder();
                     for (Product q : Product.values())
                         if (s.amount(q) >= RefinerySite.MB) tanks.append(OilStaff.name(q)).append(' ').append(s.amount(q) / RefinerySite.MB).append(", ");
-                    if (boss && s.facility && depot > 0) site.add(0, act("sell", "Sell now", s, false));
+                    if (boss && s.facility && depot > 0) sellAll(p, s).ifPresent(x -> site.add(0, x));
                     String detail = !s.facility ? "No refinery building yet." : "In tanks (barrels): " + (tanks.isEmpty() ? "nothing, " : tanks) + "depot " + depot + ", pumpjacks " + s.pumpjacks.size();
                     if (!OilStaff.pipeLine(s).isEmpty()) detail += ". " + OilStaff.pipeLine(s);
                     Row r = row(k + "site", name + " refinery", detail, depot >= RefinerySite.DEPOT_CAP ? "The barrel depot is full." : "", site);
@@ -141,7 +147,7 @@ public final class OilLine implements Line {
                     for (Product q : Product.values()) value += s.depot[q.ordinal()] * OilStaff.unitPrice(q, 1.0);
                     out.add(row(k + "wages", name + ": wages " + money(wages) + " a game day", c.has(Role.MANAGER) ? "When you leave the site keeps running (your Site Manager): slower, wages doubled" : "When you leave the site STOPS: hire a Site Manager", "", List.of()));
                     out.add(row(k + "sales", name + ": " + depot + " barrels in the depot", "About " + money(value) + " at usual prices."
-                            + (c.lastSale.isEmpty() ? "" : " Last load: " + c.lastSale + "."), "", boss && depot > 0 ? List.of(act("sell", "Sell now", s, false)) : List.of()));
+                            + (c.lastSale.isEmpty() ? "" : " Last load: " + c.lastSale + "."), "", boss && depot > 0 ? sellAll(p, s).stream().toList() : List.of()));
                 }
             }
         }
@@ -170,9 +176,8 @@ public final class OilLine implements Line {
             }
             case "hireall" -> Outcome.yes(OilStaff.hireAll(p, s));
             case "sell" -> {
-                int n = OilStaff.sell(p.server, s, OilStaff.LOAD);
-                yield n > 0 ? Outcome.yes("Sold " + StaffData.get(p.server).crew(s.plot).lastSale + ".")
-                        : Outcome.no("Nothing to sell: the depot is empty or today's sales limit is reached.");
+                String say = DeskServer.sale(p.server, s, -1);
+                yield say.startsWith("Sold") ? Outcome.yes(say) : Outcome.no(say);
             }
             default -> Outcome.no("That button does nothing here.");
         };

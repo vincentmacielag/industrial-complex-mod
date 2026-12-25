@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.landsale;
 
 import net.indcomplex.core.Checks;
@@ -60,15 +61,25 @@ public final class LandCheck {
         BlockPos town = Hooks.townCenter.get(ow);
         search:
         for (int[] o : new int[][]{{1500, 1500}, {-1500, 1500}, {1500, -1500}, {-1500, -1500}, {3000, 0}, {0, 3000}, {-3000, 0}, {0, -3000}, {4500, 4500}, {-4500, -4500}})
-            for (Area a : Land.findFree(one, LandSize.S, town.offset(o[0], 0, o[1])))
+            for (Area a : Land.findFree(one, LandSize.S, town.offset(o[0], 0, o[1]), true).spots())
                 if (Land.quote(ow, one.getUUID(), LandSize.S, a.cx(), a.cz(), one, true).ok()) { spot = a; break search; }
         if (!r.check("land: a free small parcel is found and can be quoted", spot != null)) return;
+        BlockPos box = new BlockPos(spot.cx(), ow.getMaxBuildHeight() - 3, spot.cz());
+        ow.getChunk(box);
+        ow.setBlock(box, net.minecraft.world.level.block.Blocks.CHEST.defaultBlockState(), 2);
+        Area chested = spot;
+        var found = Land.findFree(one, LandSize.S, new BlockPos(spot.cx(), 0, spot.cz()), true);
+        r.check("land: find free land leaves out a square with a chest, like the price check", !found.spots().contains(chested)
+                && !Land.quote(ow, one.getUUID(), LandSize.S, spot.cx(), spot.cz(), one, true).ok(), found.spots().toString());
+        ow.removeBlock(box, false);
         LandQuote q = Land.quote(ow, one.getUUID(), LandSize.S, spot.cx(), spot.cz(), one, true);
         long b1 = Hooks.balance.balance(one), b2 = Hooks.balance.balance(two);
         var first = Land.buy(one, LandSize.S, spot.cx(), spot.cz(), q.price(), true);
         var second = Land.buy(two, LandSize.S, spot.cx(), spot.cz(), q.price(), true);
         r.check("land: the first of two buyers gets it and pays exactly the price", first.ok() && b1 - Hooks.balance.balance(one) == q.price(), first.say());
         r.check("land: the second buyer of the same land is refused and keeps his money", !second.ok() && Hooks.balance.balance(two) == b2, second.say());
+        var screen = LandNet.quoted(one, LandSize.S, spot.cx(), spot.cz());
+        r.check("land: a quote on his own square keeps the list of his parcels for the screen", !screen.getList("mine", net.minecraft.nbt.Tag.TAG_COMPOUND).isEmpty() && screen.getBoolean("own"), screen.getList("mine", net.minecraft.nbt.Tag.TAG_COMPOUND).size());
         Claim c = null;
         for (Claim x : d.deeds) if (one.getUUID().equals(x.owner) && Area.of(x).equals(spot)) c = x;
         if (!r.check("land: a parcel is one deed claim with its facts", c != null && Land.isParcel(ow, c) && c.paid == q.price())) return;

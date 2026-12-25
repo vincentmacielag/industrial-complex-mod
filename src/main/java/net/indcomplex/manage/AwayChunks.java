@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.manage;
 
 import net.indcomplex.core.Config;
@@ -115,6 +116,16 @@ public final class AwayChunks {
         return new ArrayList<>(out);
     }
 
+    private static boolean quiet;
+
+    public static Set<ChunkPos> planForCheck(MinecraftServer s) {
+        Boolean was = Away.forceShift;
+        Away.forceShift = true;
+        quiet = true;
+        try { return plan(s, Config.offlineChunksPerPlayer(), Config.offlineChunksServer()); }
+        finally { Away.forceShift = was; quiet = false; }
+    }
+
     static Set<ChunkPos> plan(MinecraftServer s, int perPlayer, int server) {
         Set<ChunkPos> all = new LinkedHashSet<>();
         Map<UUID, Integer> used = new HashMap<>();
@@ -127,7 +138,8 @@ public final class AwayChunks {
             List<BlockPos> anchors = new ArrayList<>();
             Long crate = d.crates.get(account);
             if (crate != null && openOrders(s, who)) anchors.add(BlockPos.of(crate));
-            List<BlockPos> robots = RobotList.on() ? RobotList.work(s, who) : List.of();
+            List<BlockPos> robots = new ArrayList<>(RobotList.on() ? RobotList.work(s, who) : List.of());
+            if (openOrders(s, who)) robots.addAll(net.indcomplex.chips.FabCrew.anchors(s, who));
             DcData dc = DcData.get(s);
             for (var n : dc.nodes.entrySet()) {
                 if (n.getValue().kind() != DcBlock.Kind.CONSOLE || !n.getValue().uplink()) continue;
@@ -152,7 +164,7 @@ public final class AwayChunks {
                 if (used.getOrDefault(who, 0) >= most || all.size() >= server) break;
                 if (mine(land, p, who) && all.add(p)) used.merge(who, 1, Integer::sum);
             }
-            if (!anchors.isEmpty() && used.getOrDefault(who, 0) == 0)
+            if (!quiet && !anchors.isEmpty() && used.getOrDefault(who, 0) == 0)
                 Away.stopped(s, account, "no chunks could be kept loaded for your machines (server limit, or not on your land)");
         }
         return all;

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.underworld;
 
 import net.indcomplex.IndComplex;
@@ -184,7 +185,7 @@ public final class Underworld {
     }
     static String jobText(MinecraftServer srv, CompoundTag job, long gt) {
         Fac f = Fac.get(job.getString("f")), tg = Fac.get(job.getString("t"));
-        long left = (job.getLong("dl") - gt) / 1200;
+        long left = (net.indcomplex.manage.AwayClock.due(srv, job) - gt) / 1200;
         return "Job for " + (f == null ? "?" : f.name()) + ": rob a " + (tg == null ? "?" : tg.name()) + " stash. $" + String.format("%,d", job.getLong("pay")) + ", " + Math.max(0, left) + " min left.";
     }
 
@@ -231,7 +232,7 @@ public final class Underworld {
         try { if (haul > 20000) Hooks.postNews.post(lv, "crime", Component.literal((f == null ? "A crime family" : f.name()) + " stash robbed: about $" + String.format("%,d", haul) + " gone"), s.pos()); } catch (Exception ignored) { }
         // job
         CompoundTag job = d.job(p.getUUID());
-        if (job != null && f != null && job.getString("t").equals(f.id()) && job.getLong("dl") > gt) {
+        if (job != null && f != null && job.getString("t").equals(f.id()) && net.indcomplex.manage.AwayClock.due(p.server, job) > gt) {
             Hooks.deposit.deposit(p, job.getLong("pay"), "Underworld job");
             addStanding(p, job.getString("f"), 15, "job done");
             p.sendSystemMessage(Component.literal("Job done: $" + String.format("%,d", job.getLong("pay")) + " from " + Fac.get(job.getString("f")).name() + ".").withStyle(ChatFormatting.GREEN));

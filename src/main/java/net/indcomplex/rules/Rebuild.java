@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.rules;
 
 import net.indcomplex.IndComplex;
@@ -151,7 +152,9 @@ public final class Rebuild {
 
     static void silentRemove(ServerLevel sl, BlockPos p) {
         BlockEntity be = sl.getBlockEntity(p);
-        if (be != null) Clearable.tryClear(be);
+        if (be instanceof net.indcomplex.machine.MachinePartBlockEntity || be instanceof net.indcomplex.energy.parts.ShowpieceBE) Clearable.tryClear(be);
+        // contents live in the saved copy: with the block entity gone first, onRemove has nothing to drop (tanks and other private lists were doubled)
+        else if (be != null) sl.removeBlockEntity(p);
         BlockState fl = sl.getFluidState(p).createLegacyBlock();
         sl.setBlock(p, fl.isAir() ? Blocks.AIR.defaultBlockState() : fl, 2 | 16 | 32);
     }

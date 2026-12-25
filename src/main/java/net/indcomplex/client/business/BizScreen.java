@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.business;
 
 import net.indcomplex.business.BizData;
@@ -79,20 +80,20 @@ public class BizScreen extends PanelScreen {
             int at = 0;
             for (int i = 0; i < mine.size(); i++) if (mine.getCompound(i).getString("id").equals(st.getString("cid"))) at = i;
             final String next = mine.isEmpty() ? "" : mine.getCompound((at + 1) % mine.size()).getString("id");
-            button(g, mx, my, px + 62, py + 3, 74, 18, "Next (" + (at + 1) + "/" + mine.size() + ")", mine.size() > 1, () -> act("select", a -> a.putString("id", next)));
-            button(g, mx, my, px + 140, py + 3, 40, 18, "+ New", !st.getBoolean("full")  , () -> { CompoundTag c = new CompoundTag(); c.putBoolean("newco", true); BizClient.send("refresh", c); });
-        } else if (st.getBoolean("newco")) button(g, mx, my, px + 62, py + 3, 118, 18, "Back to my company", true, () -> BizClient.send("refresh", new CompoundTag()));
+            button(g, mx, my, px + 80, py + 3, 66, 18, "Next (" + (at + 1) + "/" + mine.size() + ")", mine.size() > 1, () -> act("select", a -> a.putString("id", next)));
+            button(g, mx, my, px + 149, py + 3, 36, 18, "+ New", !st.getBoolean("full")  , () -> { CompoundTag c = new CompoundTag(); c.putBoolean("newco", true); BizClient.send("refresh", c); });
+        } else if (st.getBoolean("newco")) button(g, mx, my, px + 80, py + 3, 108, 18, "Back to my company", true, () -> BizClient.send("refresh", new CompoundTag()));
         button(g, mx, my, px + W - 34, py + 3, 30, 18, "Home", true, this::back);
         if (!st.getBoolean("in")) { drawNew(g, mx, my); return; }
         int role = st.getInt("role");
         // tabs
         for (int i = 0; i < TABS.length; i++) {
-            int x = px + 8 + i * 62;
-            button(g, mx, my, x, py + 30, 59, 16, i == 4 && st.getInt("pend") > 0 ? "Papers (" + st.getInt("pend") + ")" : TABS[i], true, i == tab ? BTN_GO : BTN, i == tab ? BTN_GO_HI : BTN_HI, () -> { }) ;
+            int x = px + 8 + i * 56;
+            button(g, mx, my, x, py + 30, 54, 16, i == 4 && st.getInt("pend") > 0 ? "Papers (" + st.getInt("pend") + ")" : TABS[i], true, i == tab ? BTN_GO : BTN, i == tab ? BTN_GO_HI : BTN_HI, () -> { }) ;
             final int ti = i;
-            zones.add(new Zone(x, py + 30, 59, 16, () -> { tab = ti; confirmClose = false; }));
+            zones.add(new Zone(x, py + 30, 54, 16, () -> { tab = ti; confirmClose = false; }));
         }
-        textR(g, font.plainSubstrByWidth(st.getString("name"), 90) + " (" + BizData.ROLE[role].charAt(0) + ")", px + W - 10, py + 34, 0xFF000000 | 0x808080 | st.getInt("color"));
+        textR(g, font.plainSubstrByWidth(st.getString("name"), 72) + " (" + BizData.ROLE[role].charAt(0) + ")", px + W - 10, py + 34, 0xFF000000 | 0x808080 | st.getInt("color"));
         switch (tab) {
             case 0 -> drawAccount(g, mx, my, role);
             case 1 -> drawPeople(g, mx, my, role);
@@ -117,7 +118,7 @@ public class BizScreen extends PanelScreen {
         if (!subSet) { sub = st.getBoolean("papers") || !st.getList("drafts", Tag.TAG_COMPOUND).isEmpty() ? 1 : 0; subSet = true; }
         if (rows.isEmpty() && mc().player != null) rows.add(new Row(mc().player.getGameProfile().getName(), 100, 1000, 0));
         ListTag drafts = st.getList("drafts", Tag.TAG_COMPOUND);
-        button(g, mx, my, px + 10, py + 30, 150, 16, "Start a business", true, sub == 0 ? BTN_GO : BTN, sub == 0 ? BTN_GO_HI : BTN_HI, () -> sub = 0);
+        button(g, mx, my, px + 10, py + 30, 150, 16, "Start a company", true, sub == 0 ? BTN_GO : BTN, sub == 0 ? BTN_GO_HI : BTN_HI, () -> sub = 0);
         button(g, mx, my, px + 164, py + 30, 150, 16, "Papers to sign (" + (drafts.size() + st.getList("invites", Tag.TAG_COMPOUND).size()) + ")", true, sub == 1 ? BTN_GO : BTN, sub == 1 ? BTN_GO_HI : BTN_HI, () -> sub = 1);
         if (sub == 1) { drawPapers(g, mx, my, drafts); return; }
         drawBuilder(g, mx, my, false);
@@ -186,14 +187,14 @@ public class BizScreen extends PanelScreen {
         button(g, mx, my, x + 100, by, 170, 16, weekly ? "Profit: paid out weekly by share" : "Profit: stays in the account", true, weekly ? BTN_GO : BTN, weekly ? BTN_GO_HI : BTN_HI, () -> weekly = !weekly);
         textR(g, "Total " + sum + "%", px + W - 12, by + 4, sum == 100 ? GREEN : RED);
         boolean can = sum == 100 && (amend || (name.getValue().trim().length() >= 3 && rows.get(0).start + st.getLong("fee") <= st.getLong("own")));
-        String lbl = amend ? "Send amendment for signing" : rows.size() == 1 ? "Register sole business (" + money(st.getLong("fee")) + " fee)" : "Send agreement for signing";
+        String lbl = amend ? "Send amendment for signing" : rows.size() == 1 ? "Register sole company (" + money(st.getLong("fee")) + " fee)" : "Send agreement for signing";
         go(g, mx, my, x, by + 22, 210, 18, lbl, can, () -> act(amend ? "amend" : "draft", c -> {
             c.putString("name", name.getValue().trim()); c.putInt("color", COLORS[color]); c.putBoolean("weekly", weekly);
             ListTag l = new ListTag();
             for (Row r : rows) { CompoundTag q = new CompoundTag(); q.putString("n", r.name); q.putInt("s", r.share); q.putLong("st", r.start); q.putLong("l", r.limit); l.add(q); }
             c.put("parts", l);
         }));
-        String hint = sum != 100 ? "Shares must add up to 100%." : amend ? "Every partner signs before it counts." : name.getValue().trim().length() < 3 ? "Type a business name." : !amend && rows.get(0).start + st.getLong("fee") > st.getLong("own") ? "You need " + money(rows.get(0).start + st.getLong("fee")) + " (your start money plus the fee)." : "Each partner signs and pays their start money. Then the account opens.";
+        String hint = sum != 100 ? "Shares must add up to 100%." : amend ? "Every partner signs before it counts." : name.getValue().trim().length() < 3 ? "Type a company name." : !amend && rows.get(0).start + st.getLong("fee") > st.getLong("own") ? "You need " + money(rows.get(0).start + st.getLong("fee")) + " (your start money plus the fee)." : "Each partner signs and pays their start money. Then the account opens.";
         text(g, hint, x + 216, by + 27, can ? DIM : AMBER);
     }
 
@@ -221,8 +222,8 @@ public class BizScreen extends PanelScreen {
         int x = px + 10, w = W - 20, h = py + H - 22 - y0;
         g.fill(x, y0, x + w, y0 + h, PAPER); g.fill(x, y0, x + w, y0 + 1, 0xFF8C826A); g.fill(x, y0 + h - 1, x + w, y0 + h, 0xFF8C826A);
         textC(g, d.getBoolean("am") ? "AMENDMENT TO PARTNERSHIP AGREEMENT" : "PARTNERSHIP AGREEMENT", px + W / 2, y0 + 5, INK);
-        text2(g, "Business: " + d.getString("n") + "      Drawn up by " + d.getString("by") + ", day " + d.getLong("day"), x + 8, y0 + 18, INK);
-        text2(g, d.getBoolean("weekly") ? "Profit above the start money is paid to partners by share every week." : "Profit stays in the business account.", x + 8, y0 + 29, INK2);
+        text2(g, "Company: " + d.getString("n") + "      Drawn up by " + d.getString("by") + ", day " + d.getLong("day"), x + 8, y0 + 18, INK);
+        text2(g, d.getBoolean("weekly") ? "Profit above the start money is paid to partners by share every week." : "Profit stays in the company account.", x + 8, y0 + 29, INK2);
         text2(g, font.plainSubstrByWidth(d.getBoolean("am") ? "Nothing changes until every partner has signed." : "A partner who leaves is paid their share of the account.", w - 16), x + 8, y0 + 40, INK2);
         text2(g, "Partner", x + 8, y0 + 55, INK2); text2(g, "Share", x + 100, y0 + 55, INK2); text2(g, "Puts in", x + 140, y0 + 55, INK2); text2(g, "Spends up to", x + 208, y0 + 55, INK2); text2(g, "Signature", x + 290, y0 + 55, INK2);
         ListTag ps = d.getList("parts", Tag.TAG_COMPOUND);
@@ -249,15 +250,15 @@ public class BizScreen extends PanelScreen {
 
     private void drawAccount(GuiGraphics g, int mx, int my, int role) {
         int x = px + 14, y = py + 54;
-        text(g, "Business account", x, y, DIM);
+        text(g, "Company account", x, y, DIM);
         g.drawString(font, money(st.getLong("bal")), x, y + 12, GREEN, false);
         g.pose().pushPose(); g.pose().popPose();
         text(g, "Used for buying and for earnings.", x, y + 28, DIM);
         text(g, "Pay with", x, y + 50, TEXT);
         boolean pb = st.getBoolean("payBiz");
         button(g, mx, my, x + 50, y + 46, 70, 18, "My money", true, !pb ? BTN_GO : BTN, !pb ? BTN_GO_HI : BTN_HI, () -> act("payas", a -> a.putBoolean("biz", false)));
-        button(g, mx, my, x + 124, y + 46, 100, 18, "Business account", true, pb ? BTN_GO : BTN, pb ? BTN_GO_HI : BTN_HI, () -> act("payas", a -> a.putBoolean("biz", true)));
-        text(g, pb ? "Orders, land and wages: the business pays." : "Everything is paid from your own money.", x, y + 70, pb ? GREEN : DIM);
+        button(g, mx, my, x + 124, y + 46, 100, 18, "Company account", true, pb ? BTN_GO : BTN, pb ? BTN_GO_HI : BTN_HI, () -> act("payas", a -> a.putBoolean("biz", true)));
+        text(g, pb ? "Orders, land and wages: the company pays." : "Everything is paid from your own money.", x, y + 70, pb ? GREEN : DIM);
         text(g, "Move money", x, y + 92, TEXT);
         amount.setVisible(true); amount.setX(x); amount.setY(y + 104);
         long n = parse(amount.getValue());
@@ -297,7 +298,7 @@ public class BizScreen extends PanelScreen {
             player.setVisible(true); player.setX(ix); player.setY(y + 12); player.setWidth(126);
             go(g, mx, my, ix, y + 32, 126, 18, "Send invite", player.getValue().length() >= 2, () -> act("invite", a -> a.putString("name", player.getValue().trim())));
             ListTag on = st.getList("online", Tag.TAG_STRING);
-            text(g, "Online, no business:", ix, y + 58, DIM);
+            text(g, "Online, no company:", ix, y + 58, DIM);
             for (int i = 0; i < on.size() && i < 5; i++) {
                 String nm = on.getString(i);
                 button(g, mx, my, ix, y + 70 + i * 18, 126, 16, nm, true, () -> player.setValue(nm));
@@ -326,11 +327,11 @@ public class BizScreen extends PanelScreen {
     private void drawSettings(GuiGraphics g, int mx, int my, int role) {
         int x = px + 14, y = py + 56;
         boolean owner = role == 2;
-        text(g, "Business name", x, y, DIM);
+        text(g, "Company name", x, y, DIM);
         name.setVisible(true); name.setX(x); name.setY(y + 10); name.setWidth(190); name.setEditable(owner);
         boolean inc = st.getBoolean("income"); long lim = st.getLong("limit");
         text(g, "Contract money and shop sales", x, y + 36, TEXT);
-        button(g, mx, my, x, y + 48, 200, 18, inc ? "Paid into the business: ON" : "Paid into the business: OFF", owner, inc ? BTN_GO : BTN, inc ? BTN_GO_HI : BTN_HI, () -> save(!inc, lim));
+        button(g, mx, my, x, y + 48, 200, 18, inc ? "Paid into the company: ON" : "Paid into the company: OFF", owner, inc ? BTN_GO : BTN, inc ? BTN_GO_HI : BTN_HI, () -> save(!inc, lim));
         text(g, "Most an employee may spend at once: " + money(lim), x, y + 76, TEXT);
         button(g, mx, my, x, y + 88, 40, 16, "-100", owner, () -> save(inc, lim - 100));
         button(g, mx, my, x + 44, y + 88, 40, 16, "+100", owner, () -> save(inc, lim + 100));
@@ -338,8 +339,8 @@ public class BizScreen extends PanelScreen {
         go(g, mx, my, x + 198, y + 8, 70, 18, "Save name", owner, () -> save(inc, lim));
         int cx = px + 250;
         text(g, "Danger zone", cx, y + 52, RED);
-        button(g, mx, my, cx, y + 66, 160, 18, "Leave business", true, () -> act("leave", a -> { }));
-        button(g, mx, my, cx, y + 90, 160, 18, confirmClose ? "Click again to close it" : "Close business", owner, BTN_BAD, BTN_BAD_HI, () -> {
+        button(g, mx, my, cx, y + 66, 160, 18, "Leave company", true, () -> act("leave", a -> { }));
+        button(g, mx, my, cx, y + 90, 160, 18, confirmClose ? "Click again to close it" : "Close company", owner, BTN_BAD, BTN_BAD_HI, () -> {
             if (confirmClose) { act("close", a -> { }); confirmClose = false; } else confirmClose = true; });
         text(g, "Closing splits the balance among owners.", cx, y + 112, DIM);
         if (!owner) text(g, "Only owners change settings.", x, y + 112, DIM);

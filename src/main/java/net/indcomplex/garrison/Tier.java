@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.garrison;
 
 /** Guard tiers and every price of the garrison. One place, so the app, the firm and the guard agree. */

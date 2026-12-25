@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.orders;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -47,6 +48,21 @@ public final class Triggers {
     private static final Set<AutomatonEntity> ROBOTS = new LinkedHashSet<>();
     private static final Set<IndustrialNpc> WORKERS = new LinkedHashSet<>();
 
+    public static List<IndustrialNpc> hired(MinecraftServer s) {
+        List<IndustrialNpc> out = new ArrayList<>();
+        for (IndustrialNpc n : WORKERS) if (n.getServer() == s && !n.isRemoved() && n.isHired()) out.add(n);
+        return out;
+    }
+    public static List<AutomatonEntity> robotsNow(MinecraftServer s, UUID owner) {
+        List<AutomatonEntity> out = new ArrayList<>();
+        for (AutomatonEntity a : ROBOTS) if (a.getServer() == s && !a.isRemoved() && owner.equals(a.owner)) out.add(a);
+        return out;
+    }
+    static boolean holdsStation(MinecraftServer s, UUID id) {
+        for (IndustrialNpc n : WORKERS) if (n.getServer() == s && !n.isRemoved() && n.stationIds().contains(id)) return true;
+        return false;
+    }
+
     /** Hired workers who work on open orders: only the owner's own, never a business mate's. */
     static List<IndustrialNpc> workersOf(MinecraftServer s, UUID owner) {
         List<IndustrialNpc> own = new ArrayList<>();
@@ -55,12 +71,12 @@ public final class Triggers {
     }
     static java.util.Set<BlockPos> pausedMachines(MinecraftServer s, UUID owner) {
         java.util.Set<BlockPos> out = new java.util.HashSet<>();
-        for (IndustrialNpc n : WORKERS) if (n.getServer() == s && !n.isRemoved() && n.isPaused() && n.machinePos() != null && owner.equals(n.owner())) out.add(n.machinePos());
+        for (IndustrialNpc n : WORKERS) if (n.getServer() == s && !n.isRemoved() && n.isPaused() && owner.equals(n.owner())) out.addAll(n.stations());
         return out;
     }
     /** A hired operator stands at this machine. */
     public static boolean attended(ServerLevel lv, BlockPos p) {
-        for (IndustrialNpc n : WORKERS) if (!n.isRemoved() && n.level() == lv && p.equals(n.machinePos())) return true;
+        for (IndustrialNpc n : WORKERS) if (!n.isRemoved() && n.level() == lv && n.stations().contains(p)) return true;
         return false;
     }
 

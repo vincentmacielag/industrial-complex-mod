@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.space.crew;
 
 import net.indcomplex.space.Big;
@@ -45,6 +46,8 @@ public final class Trip {
     public static final BlockPos CABIN = new BlockPos(0, 128, 0);       // floor block under the middle of the cabin
     private static final ResourceLocation FLOAT = ResourceLocation.fromNamespaceAndPath("indcomplex", "orbit_float");
 
+    static final String HOME = "indcTripHome";
+
     public static int oxygenNeed(net.minecraft.server.MinecraftServer s, UUID u) { return net.indcomplex.progress.Effects.of(s, u, "l4b") ? MOON_OXYGEN * 3 / 4 : MOON_OXYGEN; }
     public static int methaneNeed(net.minecraft.server.MinecraftServer s, UUID u) { return net.indcomplex.progress.Effects.of(s, u, "l4b") ? MOON_METHANE * 3 / 4 : MOON_METHANE; }
 
@@ -71,9 +74,24 @@ public final class Trip {
     static void loggedOut(MinecraftServer s, UUID who) {
         TripData d = TripData.get(s);
         TripData.Away a = d.away.get(who);
+        if (d.moved) d.due = true;
         if (a == null || a.ship == null) return;
         a.ship = null;
         d.setDirty();
+    }
+
+    /** The server is starting: nobody is in the game, so nobody holds a ship (a killed server never ran loggedOut). */
+    static void restarted(TripData d) {
+        for (TripData.Away a : d.away.values()) a.ship = null;
+        d.setDirty();
+    }
+
+    /** Back in the game while recorded away, or standing off the Earth with no record: home. */
+    static void loggedIn(ServerPlayer p) {
+        MoonTravel.Where w = MoonTravel.where(p);
+        if (w == MoonTravel.Where.EARTH && !TripData.get(p.server).away.containsKey(p.getUUID())) return;
+        if (w == MoonTravel.Where.ORBIT) toCabin(p);
+        home(p, "Your trip ended when you left, so you are back on the ground.");
     }
 
     private static int holdStacks(TripData.Gantry g) {
@@ -82,6 +100,19 @@ public final class Trip {
         return n;
     }
     public static String holdLine(TripData.Gantry g) { return "Cargo hold: " + holdStacks(g) + " of " + g.hold.getContainerSize() + " slots used."; }
+
+    /** Items moved between a player and the world data: both are written together, at most once a second, so a hard
+     *  stop cannot keep one side of the move only. */
+    static void flush(MinecraftServer s) {
+        TripData d = TripData.get(s);
+        if (!d.due || s.getTickCount() - d.savedAt < 20) return;
+        d.due = d.moved = false;
+        d.savedAt = s.getTickCount();
+        s.getPlayerList().saveAll();
+        s.overworld().getDataStorage().save();
+    }
+
+    public static void itemsMoved(MinecraftServer s) { TripData.get(s).due = true; }
 
     /** The cargo hold as a chest screen. On the ground from the gantry, on the Moon from the hatch. */
     static void openHold(ServerPlayer p, BlockPos gantry) {
@@ -124,9 +155,10 @@ public final class Trip {
     /** The return button: the last of an Argosy crew to come home also brings the ship down, by the ship's own rules. */
     static void returnHome(ServerPlayer p, String msg) {
         TripData.Away a = TripData.get(p.server).away.get(p.getUUID());
+        UUID flew = a == null ? null : a.ship;          // home() lets go of the ship
         home(p, msg);
-        if (a == null || a.ship == null || crewAboard(p.server, a.ship)) return;
-        Vehicle ship = SpaceData.get(p.server).vehicles.get(a.ship);
+        if (flew == null || crewAboard(p.server, flew)) return;
+        Vehicle ship = SpaceData.get(p.server).vehicles.get(flew);
         if (ship == null || !Big.inOrbit(ship)) return;
         String no = net.indcomplex.space.site.ShipReturn.call.go(p, ship.mountPos);
         say(p, no.isEmpty() ? "Your Argosy is coming home to the tower." : "Your Argosy waits in orbit: " + no);
@@ -206,6 +238,7 @@ public final class Trip {
                 int put = 0;
                 while (!fitted(g) && takeOne(p.getInventory(), CrewInit.CAPSULE.get(), out, p) == 1) { g.deck.add(out[0]); put++; }
                 if (put == 0) return "Carry Crew Capsules: the Argosy cabin takes " + ARGOSY_CAPSULES + ".";
+                d.due = true;
                 return fitted(g) ? "Crew cabin fitted: " + ARGOSY_SEATS + " seats. Load propellant, take a seat, launch from the mount."
                         : "Fitted " + g.deck.size() + " of " + ARGOSY_CAPSULES + " Crew Capsules.";
             }
@@ -218,18 +251,21 @@ public final class Trip {
                 if (!g.capsule.isEmpty()) return "A capsule is already fitted.";
                 if (takeOne(p.getInventory(), CrewInit.CAPSULE.get(), out, p) == 0) return "Carry a Crew Capsule to fit it (made on an Assembly Bay).";
                 g.capsule = out[0];
+                d.due = true;
                 return "Capsule fitted. Press Board, then launch a Heron from the mount.";
             }
             case "fit_lander" -> {
                 if (!g.lander.isEmpty()) return "A lander is already fitted.";
                 if (takeOne(p.getInventory(), CrewInit.LANDER_ITEM.get(), out, p) == 0) return "Carry a Moon Lander to fit it (made on an Assembly Bay).";
                 g.lander = out[0];
+                d.due = true;
                 return "Moon Lander fitted. Now load its propellant.";
             }
             case "fuel" -> {
                 int ox = take(p.getInventory(), item(Kits.OXYGEN), Math.max(0, oxygenNeed(p.server, p.getUUID()) * fuel - g.oxygen));
                 int ch = take(p.getInventory(), item(Big.METHANE), Math.max(0, methaneNeed(p.server, p.getUUID()) * fuel - g.methane));
                 g.oxygen += ox; g.methane += ch;
+                if (ox + ch > 0) d.due = true;
                 return ox + ch == 0 ? "Carry liquid oxygen or liquid methane to load it (Bedrock Builders sells both)."
                         : "Loaded " + ox + " liquid oxygen and " + ch + " liquid methane.";
             }
@@ -248,6 +284,7 @@ public final class Trip {
                 if (back.isEmpty()) return "Nothing is fitted or loaded.";
                 clear(g);
                 for (ItemStack s : back) give(p, s);
+                d.due = true;
                 return "You took everything back.";
             }
             default -> { return ""; }
@@ -312,6 +349,7 @@ public final class Trip {
                         boolean room = big || d.away.values().stream().filter(x -> x.flight.equals(f.id)).count() < SEATS;
                         if (p != null && room && board(p, e.getKey(), f)) {
                             d.away.get(u).ship = shipId;
+                            if (big) { aboard(f, u); SpaceData.get(s).changed(); }
                             // an Argosy with people aboard carries no satellites (its cabin is not the Heron capsule checked above)
                             if (big && !f.reveal.getBoolean("capsule")) { f.reveal.putBoolean("capsule", true); SpaceData.get(s).changed(); }
                             say(p, "Liftoff. You are aboard; " + (big ? "the Argosy takes you to orbit." : "engine cutoff puts you in orbit."));
@@ -323,16 +361,22 @@ public final class Trip {
                     break;
                 }
             }
-            case "seco", "done", "in_orbit" -> d.away.forEach((u, a) -> {
-                if (a.phase != TripData.Phase.ASCENT || !a.flight.equals(f.id)) return;
+            case "seco", "done", "in_orbit" -> {
+              // a stack carries no crew job on its flight record (that is the Heavy job's): the Argosy's crew is paid here,
+              // from the flight, because a restart or a log-off lets go of the ship on the traveller's record
+              if (crewFlew(f)) {
+                  net.indcomplex.space.contracts.Payouts.moonJob(s, f.owner, net.indcomplex.moon2.Kinds.CREW_ORBIT);
+                  SpaceData.get(s).changed();
+              }
+              d.away.forEach((u, a) -> {
+                if (!ascending(a, f.id)) return;
                 a.phase = TripData.Phase.ORBIT;
                 d.setDirty();
                 net.indcomplex.moon2.Firsts.crewInOrbit(s, f.owner, u);
-                // a stack carries no crew job on its flight record (that is the Heavy job's): the Argosy's crew is paid here
-                if (a.ship != null) net.indcomplex.space.contracts.Payouts.moonJob(s, f.owner, net.indcomplex.moon2.Kinds.CREW_ORBIT);
                 ServerPlayer p = s.getPlayerList().getPlayer(u);
                 if (p != null) say(p, "Engine cutoff: you are in orbit. Use the cabin panel to go home or on to the Moon.");
-            });
+              });
+            }
             case "ascent_fail", "abort" -> {
                 for (var e : new ArrayList<>(d.away.entrySet())) {
                     if (!e.getValue().flight.equals(f.id)) continue;
@@ -346,6 +390,26 @@ public final class Trip {
         }
     }
 
+    static boolean ascending(TripData.Away a, UUID flight) {
+        return a.phase == TripData.Phase.ASCENT && !a.leaving && a.flight.equals(flight);
+    }
+
+    /** Who is riding an Argosy up, kept on the flight itself. */
+    static void aboard(Flight f, UUID who) {
+        CompoundTag c = f.extra.getCompound("crew");
+        c.putBoolean(who.toString(), true);
+        f.extra.put("crew", c);
+    }
+
+    static void stepOff(Flight f, UUID who) { f.extra.getCompound("crew").remove(who.toString()); }
+
+    /** True once: the flight reached orbit with a crew. */
+    static boolean crewFlew(Flight f) {
+        boolean any = !f.extra.getCompound("crew").isEmpty();
+        f.extra.remove("crew");
+        return any;
+    }
+
     static boolean board(ServerPlayer p, BlockPos gantry, Flight f) {
         if (p.level() != p.server.overworld() || !p.isAlive() || p.isSpectator()
                 || p.blockPosition().distSqr(gantry) > (double) BOARD_RANGE * BOARD_RANGE || !may(p, gantry).isEmpty()) return false;
@@ -354,6 +418,7 @@ public final class Trip {
         a.phase = TripData.Phase.ASCENT; a.gantry = gantry.immutable(); a.home = p.blockPosition().immutable(); a.flight = f.id;
         d.away.put(p.getUUID(), a);
         d.setDirty();
+        p.getPersistentData().putLong(HOME, a.home.asLong());
         toCabin(p);
         SpaceNet.send(p, new SpaceNet.FeedOpen(f.publicTag()));
         return true;
@@ -376,7 +441,7 @@ public final class Trip {
         if (!on()) return "Crewed flights are switched off on this server: take the capsule home.";
         TripData d = TripData.get(p.server);
         TripData.Away a = d.away.get(p.getUUID());
-        if (a == null || a.phase != TripData.Phase.ORBIT) return "You can only set off for the Moon from orbit.";
+        if (a == null || a.leaving || a.phase != TripData.Phase.ORBIT) return "You can only set off for the Moon from orbit.";
         TripData.Gantry g = d.gantries.get(a.gantry);
         int fuel = 1;
         if (a.ship != null) {
@@ -392,7 +457,7 @@ public final class Trip {
             return (a.ship != null ? "The Argosy needs " : "The lander needs ") + needOx + " liquid oxygen and " + needCh + " liquid methane (there and back); "
                     + g.oxygen + " and " + g.methane + " are loaded.";
         if (net.indcomplex.core.Lanes.on("moonbase")) for (var e : d.away.entrySet()) {
-            if (e.getValue().phase != TripData.Phase.ORBIT || !e.getValue().gantry.equals(a.gantry)) continue;
+            if (e.getValue().phase != TripData.Phase.ORBIT || e.getValue().leaving || !e.getValue().gantry.equals(a.gantry)) continue;
             ServerPlayer q = p.server.getPlayerList().getPlayer(e.getKey());
             if (q != null && !q.isCreative() && !net.indcomplex.moonbase.Life.suited(q))
                 return q.getGameProfile().getName() + " is not wearing all four moon suit pieces. Nothing was used up.";
@@ -401,13 +466,35 @@ public final class Trip {
         long at = p.server.overworld().getGameTime() + TRANSIT_TICKS;
         for (var e : d.away.entrySet()) {
             TripData.Away x = e.getValue();
-            if (x.phase != TripData.Phase.ORBIT || !x.gantry.equals(a.gantry) || !Objects.equals(x.ship, a.ship)) continue;
+            if (!goes(x, a, p.server.getPlayerList().getPlayer(e.getKey()) != null)) continue;
             x.phase = TripData.Phase.TRANSIT; x.arriveAt = at; x.oxygen = needOx; x.methane = needCh;
             ServerPlayer q = p.server.getPlayerList().getPlayer(e.getKey());
             if (q != null) say(q, "Leaving orbit for the Moon. Landing in " + TRANSIT_TICKS / 20 + " seconds.");
         }
         d.setDirty();
         return "";
+    }
+
+    static boolean goes(TripData.Away x, TripData.Away lead, boolean online) {
+        return online && x.phase == TripData.Phase.ORBIT && !x.leaving && x.gantry.equals(lead.gantry) && Objects.equals(x.ship, lead.ship);
+    }
+
+    /** Still on the way on the load of the same departure (same gantry, same arrival tick). */
+    private static boolean sameLoad(TripData.Away x, TripData.Away a) {
+        return x.phase == TripData.Phase.TRANSIT && x.gantry.equals(a.gantry) && x.arriveAt == a.arriveAt;
+    }
+
+    /** That load is burnt or handed back: nobody else on it gets it again. */
+    static void spend(TripData d, TripData.Away a) {
+        for (TripData.Away x : d.away.values()) if (sameLoad(x, a)) { x.oxygen = 0; x.methane = 0; }
+    }
+
+    /** a has left the records: the last of a departure that never landed puts its propellant back on the gantry. */
+    static void refund(TripData d, TripData.Away a) {
+        if (a.phase != TripData.Phase.TRANSIT || d.away.values().stream().anyMatch(x -> !x.leaving && sameLoad(x, a))) return;
+        TripData.Gantry g = d.gantry(a.gantry);
+        g.oxygen += a.oxygen; g.methane += a.methane;
+        spend(d, a);
     }
 
     public static boolean toMoon(ServerPlayer p) {
@@ -422,9 +509,10 @@ public final class Trip {
         }
         boolean flew = a.phase == TripData.Phase.TRANSIT;
         a.phase = TripData.Phase.MOON;
+        a.leaving = false;
+        p.getPersistentData().putLong(HOME, a.home.asLong());
         // one of them has landed, so the propellant is burnt: nobody still on the way (or logged off) gets it back
-        if (flew) for (TripData.Away x : d.away.values())
-            if (x.phase == TripData.Phase.TRANSIT && x.gantry.equals(a.gantry)) { x.oxygen = 0; x.methane = 0; }
+        if (flew) spend(d, a);
         d.setDirty();
         BlockPos at = Places.landingSite(moon);
         p.stopRiding();
@@ -455,26 +543,33 @@ public final class Trip {
             ServerLevel moon = s.getLevel(MoonTravel.MOON);
             if (moon != null) unpark(moon, a.shipAt);
         }
-        if (a.phase == TripData.Phase.TRANSIT && d.away.values().stream().noneMatch(x -> x.phase == TripData.Phase.TRANSIT && x.gantry.equals(a.gantry))) {
-            TripData.Gantry g = d.gantry(a.gantry);
-            g.oxygen += a.oxygen; g.methane += a.methane;
-        }
+        refund(d, a);
         return a;
     }
 
     public static void home(ServerPlayer p, String msg) {
-        TripData.Away a = end(p.server, p.getUUID());
+        TripData d = TripData.get(p.server);
+        TripData.Away a = d.away.get(p.getUUID());
         if (a == null && MoonTravel.where(p) == MoonTravel.Where.EARTH) return;
         gravity(p, false);
         p.stopRiding();
         p.fallDistance = 0;
         ServerLevel over = p.server.overworld();
-        BlockPos h = a != null ? a.home : over.getSharedSpawnPos();
+        BlockPos h = a != null ? a.home : p.getPersistentData().contains(HOME) ? BlockPos.of(p.getPersistentData().getLong(HOME)) : over.getSharedSpawnPos();
+        if (a != null) {
+            if (a.phase == TripData.Phase.ASCENT && a.ship != null) {
+                Flight f = SpaceData.get(p.server).flights.get(a.flight);
+                if (f != null) { stepOff(f, p.getUUID()); SpaceData.get(p.server).changed(); }
+            }
+            a.leaving = true; a.ship = null; d.setDirty();
+        }
         CalmTeleport.whenReady(p, over, h.getX() + 0.5, h.getZ() + 0.5, () -> {
-            BlockPos at = Places.clearSpot(over, h);
+            BlockPos at = Places.ground(over, h);
             p.teleportTo(over, at.getX() + 0.5, at.getY(), at.getZ() + 0.5, p.getYRot(), 0);
             p.setDeltaMovement(0, 0, 0);
             p.fallDistance = 0;
+            p.getPersistentData().remove(HOME);
+            end(p.server, p.getUUID());
         });
         say(p, msg);
     }
@@ -493,11 +588,12 @@ public final class Trip {
         gravity(p, w == MoonTravel.Where.ORBIT);
         if (CalmTeleport.pending(p) || !p.isAlive()) return;
         if (w == MoonTravel.Where.EARTH) {
-            if (a != null) end(p.server, p.getUUID());      // brought down some other way
+            if (a != null) { end(p.server, p.getUUID()); p.getPersistentData().remove(HOME); }      // brought down some other way
             return;
         }
         boolean staff = p.isCreative() || p.isSpectator();
         if (a == null) { if (!staff) home(p, "No flight brought you here, so you are back on the ground."); return; }
+        if (a.leaving) { home(p, ""); return; }
         if (!on()) { home(p, "Crewed flights were switched off: you are back on the ground."); return; }
         if (a.phase == TripData.Phase.ASCENT) {
             Flight f = SpaceData.get(p.server).flights.get(a.flight);

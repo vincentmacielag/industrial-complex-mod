@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.cargo;
 
 import net.indcomplex.cargo.DeskSnapshot;
@@ -103,6 +104,10 @@ final class DeskMap {
         net.indcomplex.client.map.MapData.poll();   // maptrue: the roads that stand (the picture has none)
         net.indcomplex.client.map.MapPen.roads(g, size / view, x - (cx - view / 2) * size / view, y - (cz - view / 2) * size / view, x, y, x + size, y + size);
         Hover hover = null;
+        if (inside(sx(0), sy(0))) {
+            dot(g, sx(0), sy(0), 2, 0xFFFDE047);
+            if (Math.abs(mx - sx(0)) <= 4 && Math.abs(my - sy(0)) <= 4) hover = new Hover("Spawn", "Industrial Exchange");
+        }
         for (DeskSnapshot.PlaceRow p : s.places()) {
             int px = sx(p.x()), py = sy(p.z());
             if (!inside(px, py)) continue;

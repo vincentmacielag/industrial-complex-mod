@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.orders;
 
 import net.indcomplex.economy.Prices;
@@ -38,7 +39,7 @@ final class Planner {
     static List<Job> jobsFor(Item item) {
         if (makers == null) {
             Map<Item, List<Job>> m = new HashMap<>();
-            for (Job j : Jobs.all()) if (!Jobs.SIDE.contains(j.id())) m.computeIfAbsent(j.output().get(), k -> new ArrayList<>()).add(j);
+            for (Job j : Jobs.all()) if (!Jobs.SIDE.contains(j.id()) && (j.kind() != MachineType.Kind.ROLL || net.indcomplex.core.Lanes.on("platemill"))) m.computeIfAbsent(j.output().get(), k -> new ArrayList<>()).add(j);
             for (List<Job> l : m.values()) l.sort(Comparator.comparingInt(Job::minTier).thenComparingDouble(j -> (double) j.ticks() / j.outCount()));
             makers = m;
         }
@@ -123,6 +124,7 @@ final class Planner {
         if (forbidden(item)) { r.problems.add("Robots never make " + name(item)); return; }
         if (net.indcomplex.chips.ChipJobs.byHandOnly(item) && !net.indcomplex.core.Lanes.on("robots")) { r.problems.add("Chip orders need the wafer inspection done by hand"); return; }
         List<Job> jobs = path.size() > 8 ? List.of() : jobsFor(item).stream().filter(j -> allowedInputs(j, path, item)).toList();
+        if (!path.isEmpty()) jobs = jobs.stream().filter(j -> j.kind() != MachineType.Kind.ROLL || spots.stream().anyMatch(s -> s.jobs.contains(j.id()) && !s.deny.containsKey(j.id()))).toList();
         if (jobs.isEmpty()) { r.missing.merge(item, n, Integer::sum); return; }
         List<Job> own = jobs.stream().filter(j -> net.indcomplex.chips.FabLane.planned(j.id(), net.indcomplex.chips.FabLane.on(),
                 id -> spots.stream().anyMatch(s -> s.jobs.contains(id) && !s.deny.containsKey(id)), id -> held(ledger, id))).toList();

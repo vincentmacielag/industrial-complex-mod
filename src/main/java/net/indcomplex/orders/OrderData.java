@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.orders;
 
 import net.minecraft.core.HolderLookup;
@@ -31,6 +32,7 @@ final class OrderData extends SavedData {
     final Set<UUID> keep = new HashSet<>();          // robots set to keep a chosen part running
     final Map<UUID, Settings> settings = new LinkedHashMap<>();
     int nextId = 1;
+    final Map<String, Integer> kept = new LinkedHashMap<>();   // "dim pos item" -> finished pieces of ended orders still in that crate
     final Map<UUID, Integer> chat = new LinkedHashMap<>();
     final Set<UUID> autoTold = new HashSet<>();
 
@@ -58,6 +60,9 @@ final class OrderData extends SavedData {
         ListTag told = new ListTag();
         for (UUID u : autoTold) { CompoundTag t = new CompoundTag(); t.putUUID("u", u); told.add(t); }
         tag.put("autoTold", told);
+        CompoundTag kp = new CompoundTag();
+        kept.forEach(kp::putInt);
+        tag.put("kept", kp);
         return tag;
     }
 
@@ -74,6 +79,13 @@ final class OrderData extends SavedData {
         CompoundTag ch = tag.getCompound("chat");
         for (String k : ch.getAllKeys()) d.chat.put(UUID.fromString(k), ch.getInt(k));
         for (Tag x : tag.getList("autoTold", Tag.TAG_COMPOUND)) d.autoTold.add(((CompoundTag) x).getUUID("u"));
+        CompoundTag kp = tag.getCompound("kept");
+        for (String k : kp.getAllKeys()) d.kept.put(k, kp.getInt(k));
+        // saved before this was counted: the manual orders still listed say what they left in their crate (the sweep cuts it to what is there)
+        if (!tag.contains("kept")) for (Order o : d.orders.values()) {
+            int own = !o.state.over() || o.kind != Order.MANUAL || o.skipAt == 0 ? 0 : o.state == Order.State.DONE ? o.qty : o.held - Math.max(0, o.skip);
+            if (own > 0) d.kept.merge("minecraft:overworld " + o.skipAt + " " + o.item, own, Integer::sum);
+        }
         return d;
     }
 }

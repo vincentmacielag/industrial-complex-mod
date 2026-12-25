@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.economy;
 
 import net.minecraft.core.HolderLookup;
@@ -27,6 +28,13 @@ public final class EconData extends SavedData {
     public final Map<UUID, List<String>> hist = new HashMap<>();
     public final Map<UUID, List<String>> inbox = new HashMap<>();
     public final Map<UUID, String> names = new HashMap<>();
+
+    /** Keeps the name shown in money records. A stand-in (FakePlayer) never writes one over a player's own. */
+    public void name(net.minecraft.world.entity.player.Player p) {
+        if (p instanceof net.neoforged.neoforge.common.util.FakePlayer && names.containsKey(p.getUUID())) return;
+        names.put(p.getUUID(), p.getGameProfile().getName());
+        setDirty();
+    }
 
     public static EconData get(MinecraftServer s) {
         return s.overworld().getDataStorage().computeIfAbsent(new SavedData.Factory<>(EconData::new, EconData::load, null), "indc_econ");

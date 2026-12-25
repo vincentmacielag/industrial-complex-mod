@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.turnkey.launch;
 
 import net.indcomplex.client.news.FitScreen;
@@ -72,8 +73,9 @@ final class LaunchScreen extends FitScreen {
             button(left + W / 2 - 40, y + H - 22, 80, "Back", () -> { list = false; rebuildWidgets(); });
             return;
         }
-        button(x, y + 20, 196, "Look: " + state.getString("lookName"), () -> step("look"));
-        button(x, y + 38, 196, "Builder: " + state.getString("firmName"), () -> {
+        button(x, y + 20, 196, "Look: " + state.getString("lookName") + " (" + (state.getInt("lookAt") + 1) + " of " + state.getInt("looks") + ")", () -> step("look"));
+        button(x, y + 38, 196, state.getString("firmName") + " " + (state.getInt("firmPct") >= 0 ? "+" : "") + state.getInt("firmPct") + "% ("
+                + (state.getInt("firmAt") + 1) + "/" + state.getList("firms", Tag.TAG_STRING).size() + ")", () -> {
             ListTag firms = state.getList("firms", Tag.TAG_STRING);
             if (!firms.isEmpty()) pick.putString("firm", firms.getString(++firm % firms.size()));
             ask("open");

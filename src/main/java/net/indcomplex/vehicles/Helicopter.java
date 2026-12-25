@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.vehicles;
 
 import net.indcomplex.vehicles2.V2;
@@ -20,6 +21,7 @@ import net.minecraft.world.phys.Vec3;
 
 /** Transport helicopter, 4 seats. Mouse turns the nose, W/S forward, A/D strafe, Space climb, Ctrl descend, hovers when released. */
 public class Helicopter extends VehicleBase {
+    @Override public void onPlaced(net.minecraft.world.entity.player.Player p) { getPersistentData().putUUID(net.indcomplex.ship.heli.Heli.PLACER, p.getUUID()); }
     public static final double MAX = 0.78;
     /** 0 civilian, 1 attack, 2 transport, 3 heavy lift */
     public int variant() { return 0; }
@@ -36,7 +38,17 @@ public class Helicopter extends VehicleBase {
     @Override public float hornPitch() { return 1.3f; }
     @Override public float modelScale() { return 1.5f; }
     @Override public double cullRadius() { return 8.0; }
-    @Override protected boolean aiDriven() { return aiFwd != 0 || aiPitch != 0 || aiSteer != 0; }
+    private static final int F_PILOT = 1 << 20;
+    public boolean scripted() { return flag(F_PILOT); }
+    public void setScripted(boolean on) { setFlag(F_PILOT, on); }
+    @Override public boolean controlsByPlayer() { return !scripted(); }
+    @Override protected int seatOf(net.minecraft.world.entity.Entity e) {
+        if (!scripted()) return super.seatOf(e);
+        var order = new java.util.ArrayList<>(getPassengers());
+        order.sort(java.util.Comparator.comparingInt(x -> x instanceof net.minecraft.world.entity.player.Player ? 1 : 0));
+        return order.indexOf(e);
+    }
+    @Override protected boolean aiDriven() { return scripted() || aiFwd != 0 || aiPitch != 0 || aiSteer != 0; }
     @Override protected Vec3 seatOffset(int i) {
         return switch (i) { case 0 -> new Vec3(0.42, -0.12, 1.1); case 1 -> new Vec3(-0.42, -0.12, 1.1); case 2 -> new Vec3(0.42, -0.12, -0.35); default -> new Vec3(-0.42, -0.12, -0.35); };
     }
@@ -48,6 +60,7 @@ public class Helicopter extends VehicleBase {
     public float tailSpin() { return tailSpin; }
 
     @Override protected void physics() {
+        if (scripted()) { setDeltaMovement(Vec3.ZERO); return; }
         LivingEntity d = getControllingPassenger();
         boolean powered = d != null || aiDriven();
         boolean engine = powered && enginePower() > 0f;

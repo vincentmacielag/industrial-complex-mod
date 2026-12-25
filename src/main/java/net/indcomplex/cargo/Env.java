@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.cargo;
 
 import net.indcomplex.aviation.Airports;
@@ -130,7 +131,7 @@ public class Env {
         }
         if (!bizId(account).isEmpty()) {
             BizData.Biz b = biz(account);
-            if (b == null) return "That business is closed.";
+            if (b == null) return "That company is closed.";
             if (b.role(actor) < BizData.PARTNER) return "Only owners and partners can spend " + b.name + "'s money on shipping.";
             return spend(b, actor, amount, why);
         }

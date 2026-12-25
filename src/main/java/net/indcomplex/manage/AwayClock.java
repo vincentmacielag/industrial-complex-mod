@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.manage;
 
 import net.indcomplex.arms.ArmsData;
@@ -61,6 +62,18 @@ public final class AwayClock {
         });
     }
 
+    private static void pauseOwn(MinecraftServer s, OfflineData d, UUID u, long dt) { if (away(s, u, "p:" + u)) d.paused.merge(u, dt, Long::sum); }
+    /** For /indc check, by name: one account's time away, with nobody else's deadlines moved. */
+    private static void checkPause(MinecraftServer s, UUID u, long dt) { pauseOwn(s, OfflineData.get(s), u, dt); }
+    /** For /indc check, by name: drops what a check left for its own account. */
+    private static void checkForget(MinecraftServer s, UUID u) {
+        OfflineData d = OfflineData.get(s);
+        d.known.remove(u);
+        d.paused.remove(u);
+        d.waited.remove(u);
+        d.setDirty();
+    }
+
     /** Moves every accepted job of an away owner on by the time since the last call. */
     static void step(MinecraftServer s, long now, long day) {
         OfflineData d = OfflineData.get(s);
@@ -107,7 +120,7 @@ public final class AwayClock {
             return true;
         });
         // things that carry their own deadline (delivery crates) read this total
-        for (UUID u : d.known) if (away(s, u, "p:" + u)) d.paused.merge(u, dt, Long::sum);
+        for (UUID u : d.known) pauseOwn(s, d, u, dt);
         for (UUID u : Embassy.signed(s)) {
             if (!away(s, u, "p:" + u)) continue;
             if (first) Embassy.fresh(s, u, day);
@@ -160,6 +173,22 @@ public final class AwayClock {
 
     /** How long this person's own carried deadlines have stood still, over all time. */
     public static long paused(MinecraftServer s, UUID who) { return OfflineData.get(s).paused.getOrDefault(who, 0L); }
+
+    /** For a deadline another module keeps: call when it is set and save the answer with it, then ask due(). */
+    public static long mark(MinecraftServer s, UUID who) {
+        OfflineData d = OfflineData.get(s);
+        d.known.add(who);
+        d.setDirty();
+        return paused(s, who);
+    }
+    /** The deadline moved on by the time its owner was away; mark < 0 (saved before this) = as it was. */
+    public static long due(MinecraftServer s, UUID who, long deadline, long mark) {
+        return mark < 0 ? deadline : deadline + Math.max(0, paused(s, who) - mark);
+    }
+    public static void mark(MinecraftServer s, UUID who, net.minecraft.nbt.CompoundTag job) { job.putUUID("who", who); job.putLong("paused", mark(s, who)); }
+    public static long due(MinecraftServer s, net.minecraft.nbt.CompoundTag job) {
+        return job.hasUUID("who") ? due(s, job.getUUID("who"), job.getLong("dl"), job.getLong("paused")) : job.getLong("dl");
+    }
 
     /** Marks a new delivery crate with what had stood still when it was made. */
     public static void stamp(ServerPlayer p, CompoundTag crate) {

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.estate;
 
 import java.util.ArrayList;
@@ -50,6 +51,9 @@ public final class Buildings {
     // ------------------------------------------------------------------ lot rank
 
     static int rankOf(String piece) {
+        if ("hangar".equals(piece)) return 6;
+        if ("aerospace_works".equals(piece)) return 7;
+        if ("launch_test".equals(piece)) return 5;
         Facility f = Facility.ofPiece(piece);
         if (f == null) return 0;
         return switch (f) {
@@ -60,11 +64,15 @@ public final class Buildings {
         };
     }
 
+    public static boolean jetPlant(ServerLevel lv, BlockPos pos) { return inside(lv, pos, what -> Facility.ofPiece(what) == Facility.JET_PLANT); }
+
     /** AeroGate: true when pos is inside a finished building that stands in for a lot of this rank. */
-    public static boolean plant(ServerLevel lv, BlockPos pos, int needRank) {
+    public static boolean plant(ServerLevel lv, BlockPos pos, int needRank) { return inside(lv, pos, what -> rankOf(what) >= needRank); }
+
+    private static boolean inside(ServerLevel lv, BlockPos pos, java.util.function.Predicate<String> which) {
         if (!Estate.on()) return false;
         for (ConstructData.Site s : ConstructData.get(lv.getServer().overworld()).sites.values()) {
-            if (lv != lv.getServer().overworld() || s.wall || !s.done || rankOf(s.what) < needRank) continue;
+            if (lv != lv.getServer().overworld() || s.wall || !s.done || !which.test(s.what)) continue;
             Area a = Estate.footprint(s);
             if (pos.getX() >= a.x0() && pos.getX() <= a.x1() && pos.getZ() >= a.z0() && pos.getZ() <= a.z1()
                     && pos.getY() >= s.floorY && pos.getY() <= s.floorY + 30) return true;
@@ -99,8 +107,10 @@ public final class Buildings {
     }
 
     /** The proposal for a w x d building after skipping that many free spots. null = no room. */
-    static Proposal propose(List<Area> land, List<BuildPlan.Spot> have, int w, int d, int skip) {
-        List<Area> taken = new ArrayList<>(), solid = new ArrayList<>(), roads = new ArrayList<>();
+    static Proposal propose(List<Area> land, List<BuildPlan.Spot> have, int w, int d, int skip) { return propose(land, have, List.of(), w, d, skip); }
+
+    static Proposal propose(List<Area> land, List<BuildPlan.Spot> have, List<Area> avoid, int w, int d, int skip) {
+        List<Area> taken = new ArrayList<>(avoid), solid = new ArrayList<>(), roads = new ArrayList<>();
         for (BuildPlan.Spot s : have) { taken.add(s.lot()); solid.add(s.building()); roads.add(BuildPlan.strip(s.lot(), s.rot())); }
         Area lot = Fit.spot(land, taken, w, d);
         for (int i = 0; i < skip && lot != null; i++) { taken.add(lot); lot = Fit.spot(land, taken, w, d); }
@@ -126,10 +136,12 @@ public final class Buildings {
         List<Area> land = Estate.areas(ow, site);
         List<BuildPlan.Spot> have = standing(ow, site);
         boolean pad = piece.id().equals(Facility.LAUNCH_PAD.piece);
-        for (int k = skip; k < skip + (pad ? 60 : 1); k++) {
-            Proposal p = propose(land, have, w, d, k);
-            if (p == null || !pad || Land.launchRefusal(ow, p.spot().lot()) == null) return p;
-        }
+        for (List<Area> avoid : List.of(net.indcomplex.land.PlotRoads.driveAreas(ow.getServer(), site.claims), List.<Area>of()))
+            for (int k = skip; k < skip + (pad ? 60 : 1); k++) {
+                Proposal p = propose(land, have, avoid, w, d, k);
+                if (p == null) break;
+                if (!pad || Land.launchRefusal(ow, p.spot().lot()) == null) return p;
+            }
         return null;
     }
 
@@ -182,7 +194,7 @@ public final class Buildings {
         Catalogue.Piece chosen = null;
         for (Facility fac : Facility.values()) {
             Catalogue.Piece piece = Catalogue.piece(fac.piece);
-            if (piece == null) continue;
+            if (piece == null || !Catalogue.offered(fac.piece)) continue;
             String base = fac.piece;
             int looks = 1;
             for (String l : LOOKED) if (base.startsWith(l)) looks = 4;
@@ -208,11 +220,14 @@ public final class Buildings {
         for (Area a : Estate.areas(ow, site)) land.add(area(a));
         for (BuildPlan.Spot s : standing(ow, site)) built.add(area(s.building()));
         t.put("land", land); t.put("built", built);
+        ListTag lots = new ListTag();
+        for (BuildPlan.Spot s : standing(ow, site)) lots.add(area(s.lot()));
+        t.put("lots", lots);
         t.putInt("px", p.getBlockX()); t.putInt("pz", p.getBlockZ());
         if (chosen != null) {
             t.putString("piece", chosen.id()); t.putInt("skip", skip);
             Proposal pr = propose(ow, site, chosen, skip);
-            if (pr == null) t.putString("spot", skip > 0 ? "No other free spot. Press First spot." : "No free spot for it here. Add land or pick something smaller.");
+            if (pr == null) t.putString("spot", skip > 0 ? "No other free spot. Press First spot." : "No room: the shaded ground stays clear for truck yards and roads. Add land or go smaller.");
             else {
                 Area b = pr.spot().building();
                 int dx = b.cx() - p.getBlockX(), dz = b.cz() - p.getBlockZ();
@@ -248,6 +263,7 @@ public final class Buildings {
         }
         r.check("aircraft plant stands in for rank 6, jet and rocket plants for 4", rankOf("estate_aircraft_c") == 6 && rankOf("estate_jet_d") == 4
                 && rankOf("estate_rocket_factory") == 4 && rankOf("estate_warehouse_a") == 0);
+        r.check("hangar 6, aerospace plant 7, engine test ground 5", rankOf("hangar") == 6 && rankOf("aerospace_works") == 7 && rankOf("launch_test") == 5);
         // a whole L site filled one order at a time: nothing overlaps and every road joins
         List<Area> land = List.of(new Area(0, 0, 303, 303));
         List<BuildPlan.Spot> have = new ArrayList<>();

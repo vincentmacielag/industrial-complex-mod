@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.core;
 
 import net.minecraft.core.BlockPos;
@@ -35,7 +36,13 @@ public final class Ground {
         final WorldGenLevel lv; final BoundingBox clip; final int floor; final boolean live; final int sea;
         private boolean landOnly;
         public java.util.function.BiConsumer<net.minecraft.core.BlockPos, BlockState> sink;
-        private void put(net.minecraft.core.BlockPos p, BlockState s, int f) { if (sink != null) sink.accept(p.immutable(), s); else lv.setBlock(p, s, f); }
+        private void put(net.minecraft.core.BlockPos p, BlockState s, int f) {
+            if (keep != null && keep.test(p.getX(), p.getZ())) return;
+            if (sink != null) sink.accept(p.immutable(), s); else lv.setBlock(p, s, f);
+        }
+        private java.util.function.BiPredicate<Integer, Integer> keep;
+        /** Columns (x, z) that are never written. */
+        public Blend keepOff(java.util.function.BiPredicate<Integer, Integer> columns) { this.keep = columns; return this; }
         /** Ports: never touch columns that were water (no sand pad in the sea). */
         public Blend landOnly() { this.landOnly = true; return this; }
         private final Map<Long, int[]> nat = new HashMap<>();   // key -> {top solid y, wasWet, surfId} (cached before the first edit)
@@ -105,13 +112,19 @@ public final class Ground {
         }
 
         /** Blend the land around the world rectangle [rx1..rx2] x [rz1..rz2] (the pad, inclusive) down/up to the natural ground. */
-        public void ring(int rx1, int rz1, int rx2, int rz2) {
-            if (OFF) return;
+        public void ring(int rx1, int rz1, int rx2, int rz2) { ring(rx1, rz1, rx2, rz2, 0, Long.MAX_VALUE); }
+
+        /** ring() in pieces: from step `from` until the deadline (nanoTime). Returns the next step, -1 = finished. */
+        public int ring(int rx1, int rz1, int rx2, int rz2, int from, long deadline) {
+            if (OFF) return -1;
             if (harbour.test(lv, new int[]{rx1, rz1, rx2, rz2})) landOnly = true;
             int minx = Math.max(clip.minX(), rx1 - MARGIN), maxx = Math.min(clip.maxX(), rx2 + MARGIN);
             int minz = Math.max(clip.minZ(), rz1 - MARGIN), maxz = Math.min(clip.maxZ(), rz2 + MARGIN);
-            if (minx > maxx || minz > maxz) return;
-            for (int z = minz; z <= maxz; z++) for (int x = minx; x <= maxx; x++) {
+            if (minx > maxx || minz > maxz) return -1;
+            int w = maxx - minx + 1, n = w * (maxz - minz + 1);
+            for (int i = from; i < n; i++) {
+                if (i > from && System.nanoTime() > deadline) return i;
+                int x = minx + i % w, z = minz + i / w;
                 int dx = Math.max(Math.max(rx1 - x, 0), x - rx2), dz = Math.max(Math.max(rz1 - z, 0), z - rz2);
                 if (dx == 0 && dz == 0) continue;
                 double d = Math.sqrt(dx * dx + dz * dz);
@@ -119,7 +132,9 @@ public final class Ground {
                 column(x, z, d);
                 if (d <= TIDY && natural(x, z)[2] == 1) removeTreesIn(x, z, natural(x, z)[0]);
             }
+            if (from < n && System.nanoTime() > deadline) return n;
             if (live && sink == null) risers(minx, minz, maxx, maxz);
+            return -1;
         }
 
         /** Terrace steps: a dirt stripe on the side of every step looks like a cut bank; make those faces moss (green, never decays). */
@@ -135,7 +150,7 @@ public final class Ground {
                     low = Math.min(low, top[(nz - minz) * w + (nx - minx)]);
                 }
                 if (low >= ty || ty - low > 6) continue;
-                if (!lv.getBlockState(p.set(x, ty, z)).is(Blocks.GRASS_BLOCK)) continue;
+                if (!lv.getBlockState(p.set(x, ty, z)).is(Blocks.GRASS_BLOCK) || keep != null && keep.test(x, z)) continue;
                 for (int k = ty - 1; k >= Math.max(low + 1, ty - 4); k--) {
                     BlockState b = lv.getBlockState(p.set(x, k, z));
                     if (b.is(Blocks.DIRT) || b.is(Blocks.COARSE_DIRT)) lv.setBlock(p, Blocks.MOSS_BLOCK.defaultBlockState(), 2);

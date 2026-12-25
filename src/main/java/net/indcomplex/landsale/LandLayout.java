@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.landsale;
 
 import java.util.LinkedHashMap;
@@ -19,13 +20,14 @@ public final class LandLayout {
     private LandLayout() {}
     public static final int W = 440, H = 256, MX = 6, MY = 18, VIEW = 230, PX = 244, PW = 190;
     public static final int TEXT = 39, SAID = 196, BOTTOM = 252;
-    public static final String TITLE = "Buy land: drag, zoom";
+    public static final String TITLE = "Buy land";
     private static final Map<String, int[]> ALL = new LinkedHashMap<>();
     private static int[] at(String label, int x, int y, int w) { int[] r = {x, y, w, 16}; ALL.put(label, r); return r; }
     public static final int[] FITS = at("What fits", 126, 1, 54), SITE = at("Your site", 183, 1, 54),
             PARKS = at("Industrial parks", PX, 1, 87), HUGE = at("Huge land for sale", PX + 89, 1, 101),
             BUY = at("Buy", PX, 198, PW), FIND = at("Find free land", PX, 217, 94), DOCK = at("Next to my dock", PX + 96, 217, 94),
-            EDGES = at("Show edges", PX, 236, 62), WHERE = at("Where I am", PX + 64, 236, 62), CLOSE = at("Close", PX + 128, 236, 62);
+            EDGES = at("Show edges", PX, 236, 62), WHERE = at("Where I am", PX + 64, 236, 62), CLOSE = at("Close", PX + 128, 236, 62),
+            HOME = at("Home", 70, 1, 44);
 
     /** the game font's width, near enough (the narrow letters matter) */
     static int width(String s) {

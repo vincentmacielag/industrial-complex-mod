@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.machine;
 
 /**
@@ -109,6 +110,7 @@ public enum MachineType {
     EUV_SCANNER("euv_scanner", "Lumarc EUV Scanner", 11, 5, 5, Kind.EUV, 4, 1.0f, 6000000, 1),
     GEN_REACTOR("gen_reactor", "Small Modular Reactor", 5, 4, 5, Kind.SPECIAL, 4, 1.0f, 420000, 1),
     GEN_FUSION("gen_fusion", "Fusion Reactor", 7, 7, 4, Kind.SPECIAL, 4, 1.0f, 1800000, 1),
+    PLATE_MILL("plate_rolling_mill", "Plate Rolling Mill", 5, 3, 3, Kind.ROLL, 2, 1.0f, 18000, 4),
     ;
 
     public enum Kind { TURNING, MILLING, LASER, ASSEMBLY, LAYUP, CURING, PRINT, SPECIAL,
@@ -122,6 +124,7 @@ public enum MachineType {
         PHARMALAB,
         PCLINE, BURNIN,
         SLICE, EUV,
+        ROLL,
         ;
         public boolean production() { return this != SPECIAL; }
         public boolean cutsWithInsert() { return this == TURNING || this == MILLING; } }

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.manage;
 
 import net.indcomplex.core.Config;
@@ -125,7 +126,7 @@ public final class AwayCap {
         OfflineData d = OfflineData.get(s);
         if (!d.hit.remove(who)) return "";
         d.setDirty();
-        if (slower()) return "Offline earning passed " + Money.fmt(limit()) + " in 24 hours; past that your businesses work at "
+        if (slower()) return "Offline earning passed " + Money.fmt(limit()) + " in 24 hours; past that your companies work at "
                 + Math.round(Config.offlineRateAfter() * 100) + "% of online speed instead of " + Math.round(base() * 100) + "%.";
         return "Offline earning reached its limit of " + Money.fmt(limit()) + " in 24 hours, so work paused.";
     }

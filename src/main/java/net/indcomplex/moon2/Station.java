@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.moon2;
 
 import net.indcomplex.moonbase.Moonbase;
@@ -65,9 +66,11 @@ public final class Station {
             if (!loads.contains(key(gantry))) return "No station module is loaded here.";
             ItemStack st = ItemStack.parse(p.registryAccess(), loads.getCompound(key(gantry))).orElse(ItemStack.EMPTY);
             if (st.isEmpty()) return "The module cannot be read by this version; it stays on the gantry.";
+            // no drop on the ground: an item lying in the world is not written with the player and the data
+            if (!p.getInventory().add(st)) return "Make room in your inventory first.";
             loads.remove(key(gantry));
             d.setDirty();
-            if (!p.getInventory().add(st)) p.drop(st, false);
+            Trip.itemsMoved(p.server);
             return "You took the station module back.";
         }
         if (loads.contains(key(gantry))) return "A module is already loaded: launch a Heron to send it up.";
@@ -78,6 +81,7 @@ public final class Station {
             loads.put(key(gantry), st.copyWithCount(1).save(p.registryAccess()));
             st.shrink(1);
             d.setDirty();
+            Trip.itemsMoved(p.server);
             return "Station module loaded. Launch a Heron from the mount; it reaches orbit with the upper stage.";
         }
         return "Carry a Space Station Module.";

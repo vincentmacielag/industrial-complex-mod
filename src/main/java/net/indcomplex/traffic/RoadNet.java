@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.traffic;
 
 import net.minecraft.core.BlockPos;
@@ -98,7 +99,30 @@ public final class RoadNet extends SavedData {
         } catch (Exception ex) { net.indcomplex.IndComplex.LOG.warn("roadnet: street capture failed", ex); }
     }
 
-    public synchronized Road add(int kind, String nation, String label, float width, List<double[]> pts) {
+    public synchronized Road put(int kind, String label, float width, List<double[]> pts) {
+        for (Road o : roads) if (o.label.equals(label)) {
+            List<double[]> r = resample(pts);
+            if (r.size() < 2) return null;
+            Road road = make(o.id, kind, "", label, width, r);
+            roads.set(o.id, road);
+            index.clear();
+            roads.forEach(this::indexRoad);
+            linksDirty = true;
+            setDirty();
+            return road;
+        }
+        return add(kind, "", label, width, pts);
+    }
+
+    /** The road of this label leads nowhere from now on: a test road far outside the world, which planners and the map skip. */
+    public synchronized void forget(String label) {
+        for (Road o : roads) if (o.label.equals(label)) {
+            put(TEST, label, o.width, List.of(new double[]{4.0e7, 0, 4.0e7, 0}, new double[]{4.0e7 + 2, 0, 4.0e7, 0}));
+            return;
+        }
+    }
+
+    private static List<double[]> resample(List<double[]> pts) {
         // resample so no segment is longer than 6 blocks (smooth following and a fine spatial index)
         List<double[]> r = new ArrayList<>();
         for (int i = 0; i < pts.size(); i++) {
@@ -111,12 +135,22 @@ public final class RoadNet extends SavedData {
             }
             r.add(p);
         }
-        if (r.size() < 2) return null;
-        for (Road o : roads) if (o.label.equals(label) && o.kind == kind && Math.abs(o.x[0] - r.get(0)[0]) < 2 && Math.abs(o.z[0] - r.get(0)[2]) < 2) return o;
+        return r;
+    }
+
+    private static Road make(int id, int kind, String nation, String label, float width, List<double[]> r) {
         int n = r.size();
         double[] x = new double[n], y = new double[n], z = new double[n]; byte[] fl = new byte[n];
         for (int i = 0; i < n; i++) { x[i] = r.get(i)[0]; y[i] = r.get(i)[1]; z[i] = r.get(i)[2]; fl[i] = (byte) r.get(i)[3]; }
-        Road road = new Road(roads.size(), kind, nation == null ? "" : nation, label, width, x, y, z, fl);
+        return new Road(id, kind, nation == null ? "" : nation, label, width, x, y, z, fl);
+    }
+
+    public synchronized Road add(int kind, String nation, String label, float width, List<double[]> pts) {
+        List<double[]> r = resample(pts);
+        if (r.size() < 2) return null;
+        for (Road o : roads) if (o.label.equals(label) && o.kind == kind && Math.abs(o.x[0] - r.get(0)[0]) < 2 && Math.abs(o.z[0] - r.get(0)[2]) < 2) return o;
+        int n = r.size();
+        Road road = make(roads.size(), kind, nation, label, width, r);
         roads.add(road);
         indexRoad(road);
         linksDirty = true;

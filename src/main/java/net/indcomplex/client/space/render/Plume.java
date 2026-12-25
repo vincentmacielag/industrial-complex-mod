@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.space.render;
 
 /**
@@ -65,6 +66,57 @@ public final class Plume {
             ring(q, sx, y, sz, g * 0.8f, rad * 0.55f, argb(235 * hit * power, 0xFFD060), argb(190 * hit * power, 0xFF8A18), false);
             ring(q, sx, y + 0.04f, sz, rad * 0.55f, rad, argb(190 * hit * power, 0xFF8A18), argb(0, 0xD03A06), false);
             ring(q, sx, y + 0.1f, sz, 0.1f, rad * 1.3f, argb(60 * hit * power, 0xFFB050), argb(0, 0xFF7010), true);
+        }
+    }
+
+    /**
+     * The flame where there is no air: a wide, faint, see-through bell. Many thin shells, each fading to nothing along
+     * its length, so no edge shows. amount 0..1 fades it in as the air thins.
+     */
+    public static void vacuum(Quads q, float[][] engines, long lit, float amount, float power, float time) {
+        if (amount <= 0.01f) return;
+        for (int i = 0; i < engines.length; i++) {
+            if ((lit >> i & 1) == 0) continue;
+            float x = engines[i][0] / 16f, z = engines[i][1] / 16f, e = engines[i][2] / 16f;
+            float len = (e * 20 + 4) * (0.35f + 0.65f * power) * (1 + 0.03f * (float) Math.sin(time * 41)), far = e + len * 0.5f;
+            for (int s = 1; s <= 12; s++) {
+                float k = s / 12f;
+                shell(q, x, z, e * 0.8f * k, far * k, 0, -len * (1.05f - 0.35f * k), 14 * amount * power, 0xF0ECFF, 0x5868C8, time, 0);
+            }
+            // the hot gas just below the nozzle
+            for (float k : new float[] {1, 0.7f, 0.45f})
+                shell(q, x, z, e * 0.75f * k, e * 1.5f * k, 0, -len * 0.22f, 70 * amount * power, 0xFFF0DC, 0xD890A0, time, 0);
+        }
+    }
+
+    /** A booster firing into its own wind: the fire wraps the engine end and runs a little way back up the hull. */
+    public static void sheath(Quads q, float amount, float time) {
+        if (amount <= 0.01f) return;
+        for (float k : new float[] {1, 0.88f, 0.76f, 0.64f, 0.52f}) {
+            shell(q, 0, 0, 0.3f * k, 2.2f * k, -2.6f, -0.6f, 0, 0xFFF4D8, 0xFFB050, time, 60 * amount);
+            shell(q, 0, 0, 2.2f * k, 2.5f * k, -0.6f, 14 * (1.15f - 0.4f * k), 60 * amount, 0xFFB050, 0xD84020, time + k * 5, 0);
+        }
+    }
+
+    /** One additive shell from radius r0 at y0 to r1 at y1. Alpha runs from a to nothing, or from nothing to a1 (a = 0). */
+    private static void shell(Quads q, float x, float z, float r0, float r1, float y0, float y1, float a, int near, int away, float time, float a1) {
+        int segs = 8, sides = 24;
+        for (int s = 0; s < segs; s++) {
+            float u = s / (float) segs, v = (s + 1) / (float) segs;
+            int cu = argb(a > 0 ? a * (float) Math.pow(1 - u, 1.4) : a1 * u, VehicleModel.mix(near, away, u));
+            int cv = argb(a > 0 ? a * (float) Math.pow(1 - v, 1.4) : a1 * v, VehicleModel.mix(near, away, v));
+            float pu = a > 0 ? (float) Math.pow(u, 0.7) : (float) Math.sqrt(u), pv = a > 0 ? (float) Math.pow(v, 0.7) : (float) Math.sqrt(v);
+            for (int i = 0; i < sides; i++) {
+                double t0 = 2 * Math.PI * i / sides, t1 = 2 * Math.PI * (i + 1) / sides;
+                float l0 = a > 0 ? 1 + 0.06f * u * (float) Math.sin(t0 * 5 + time * 23 - u * 14) : 1;
+                float l1 = a > 0 ? 1 + 0.06f * u * (float) Math.sin(t1 * 5 + time * 23 - u * 14) : 1;
+                float m0 = a > 0 ? 1 + 0.06f * v * (float) Math.sin(t0 * 5 + time * 23 - v * 14) : 1;
+                float m1 = a > 0 ? 1 + 0.06f * v * (float) Math.sin(t1 * 5 + time * 23 - v * 14) : 1;
+                float ru = lerp(r0, r1, pu), rv = lerp(r0, r1, pv), yu = lerp(y0, y1, u), yv = lerp(y0, y1, v);
+                float c0 = (float) Math.cos(t0), s0 = (float) Math.sin(t0), c1 = (float) Math.cos(t1), s1 = (float) Math.sin(t1);
+                q.quad(new float[] {x + c0 * ru * l0, yu, z + s0 * ru * l0, x + c1 * ru * l1, yu, z + s1 * ru * l1,
+                        x + c1 * rv * m1, yv, z + s1 * rv * m1, x + c0 * rv * m0, yv, z + s0 * rv * m0}, new int[] {cu, cu, cv, cv}, true);
+            }
         }
     }
 

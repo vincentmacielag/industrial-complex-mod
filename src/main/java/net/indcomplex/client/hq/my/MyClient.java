@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.hq.my;
 
 import net.indcomplex.IndComplex;
@@ -30,7 +31,7 @@ public final class MyClient {
     @SubscribeEvent
     public static void setup(FMLClientSetupEvent e) {
         MyNet.clientHandler = d -> Minecraft.getInstance().execute(() -> snapshot(d));
-        e.enqueueWork(() -> TabletApps.add(1, "mybusinesses", "My Businesses", 0xFFB7791F,
+        e.enqueueWork(() -> TabletApps.add(1, "mybusinesses", "My Company", 0xFFB7791F,
                 () -> new ItemStack(Items.WRITABLE_BOOK), () -> open(new CompoundTag()), () -> 0));
     }
 
@@ -46,6 +47,15 @@ public final class MyClient {
         MyScreen s = new MyScreen(where);
         Minecraft.getInstance().setScreen(s);
         s.ask();
+    }
+
+    static void newCompany(CompoundTag where) {
+        CompoundTag keep = where.copy();
+        net.indcomplex.client.business.CompaniesScreen.openRegister(id -> {
+            CompoundTag t = keep.copy();
+            if (!id.isEmpty()) t.putString("account", "b:" + id);
+            open(t);
+        });
     }
 
     public static void fromComputer(BlockPos pos) {

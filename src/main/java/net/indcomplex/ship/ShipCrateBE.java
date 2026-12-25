@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import net.minecraft.core.BlockPos;
@@ -41,10 +42,21 @@ public class ShipCrateBE extends RandomizableContainerBlockEntity {
 
     public boolean mayUse(ServerPlayer p) { return owner == null || Ship.canUse(p, owner) || p.hasPermissions(2) || net.indcomplex.property.CompanyLand.member(level, worldPosition, p.getUUID()); }
 
+    private static final String[] ORDER = {"", "truck", "train", "heli", "drone", "ship"};
+
+    /** Every auto-ship setting in pressing order, the current one in brackets. */
+    static String choices(String current) {
+        StringBuilder b = new StringBuilder();
+        for (String k : ORDER) {
+            String name = k.isEmpty() ? "off" : Method.of(k).label;
+            b.append(b.isEmpty() ? "" : " / ").append(k.equals(current) ? "[" + name + "]" : name);
+        }
+        return b.toString();
+    }
+
     public void cycleMethod() {
-        String[] order = {"", "truck", "train", "heli", "drone", "ship"};
-        int i = 0; for (int k = 0; k < order.length; k++) if (order[k].equals(method)) i = k;
-        method = order[(i + 1) % order.length];
+        int i = 0; for (int k = 0; k < ORDER.length; k++) if (ORDER[k].equals(method)) i = k;
+        method = ORDER[(i + 1) % ORDER.length];
         setChanged();
     }
 

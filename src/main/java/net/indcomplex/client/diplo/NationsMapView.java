@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.diplo;
 
 import com.google.gson.JsonArray;
@@ -129,6 +130,9 @@ final class NationsMapView {
     /** Capitals always (from map.json, else the server state); other places once discovered. */
     List<MapData.Mark> towns() {
         List<MapData.Mark> l = new ArrayList<>(); Set<String> capNations = new HashSet<>();
+        MapData.Mark spawn = MapData.Mark.local(TOWNS, "spawn", "Spawn", 0, 0, MapLayers.Icon.DOT, 0xFFFDE047);
+        spawn.text = "Industrial Exchange, where new players start.";
+        l.add(spawn);
         for (Town s : sites) if (s.kind().equals("capital")) { l.add(town(s.id(), s.name(), s.nation(), true, s.x(), s.z(), colorOf(s.nation()))); capNations.add(s.nation()); }
         for (int i = 0; i < nations.size(); i++) {
             CompoundTag n = nations.getCompound(i);
@@ -263,7 +267,7 @@ final class NationsMapView {
         boolean close = near(scale());
         List<net.indcomplex.map.MapPaint.Name> names = new ArrayList<>();
         for (MapData.Mark m : marks) {
-            boolean chosen = m.key().equals(selKey), first = m.icon == MapLayers.Icon.CAPITAL || m.layer.equals(MapLayers.PLAYERS);
+            boolean chosen = m.key().equals(selKey), first = m.icon == MapLayers.Icon.CAPITAL || m.layer.equals(MapLayers.PLAYERS) || m.name.equals("Spawn");
             if (!chosen && !first && !close) continue;
             names.add(new net.indcomplex.map.MapPaint.Name((int) Math.round(sx(x, m.drawX())), (int) Math.round(sz(y, m.drawZ())), m.name, chosen ? 0 : first ? 1 : 2));
         }

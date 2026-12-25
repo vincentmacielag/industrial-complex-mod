@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.property;
 
 import net.indcomplex.core.Hooks;
@@ -87,7 +88,7 @@ public final class PropertyNet {
                     c.business = arg.length() > 28 ? arg.substring(0, 28) : arg;
                     d.setDirty();
                     BuildQueue.refreshSigns(ow, c);
-                    msg = "Business sign updated.";
+                    msg = "Shop sign updated.";
                 }
             }
             case "deed" -> {
@@ -144,6 +145,7 @@ public final class PropertyNet {
         Claim c = d.lots.get(id);
         if (c == null || d.parkState == PropertyData.STATE_NONE) return "That lot is not available.";
         if (c.owner != null) return "That lot has already been sold.";
+        if (d.parkState == PropertyData.STATE_GROUND) return "The park ground is still being laid. Try again in a minute.";
         long price = d.priceOf(c);
         ParkLayout.LotSpec spec = ParkLayout.lot(id);
         if (!Hooks.charge.charge(p, price, "Property: " + spec.name())) return "Not enough money (" + String.format("$%,d", price) + ").";
@@ -300,7 +302,10 @@ public final class PropertyNet {
         var co = b == null ? null : bd.biz.get(b);
         return co != null && co.role(p.getUUID()) >= 0 ? co : null;
     }
-    static boolean canMove(ServerPlayer p, Claim c) { return c != null && p.getUUID().equals(c.owner) && !c.company() && companyOf(p) != null; }
+    static boolean canMove(ServerPlayer p, Claim c) {
+        var co = companyOf(p);
+        return c != null && p.getUUID().equals(c.owner) && !c.company() && co != null && co.role(p.getUUID()) >= net.indcomplex.business.BizData.OWNER;
+    }
     /** Back to a person: only a boss (role Owner) of the company that holds it. */
     static boolean canTakeBack(ServerPlayer p, Claim c) {
         var co = c == null ? null : net.indcomplex.business.BizData.get(p.server).biz.get(c.biz);
@@ -311,27 +316,20 @@ public final class PropertyNet {
         if (c == null || c.owner == null) return "That property is not there any more.";
         String mineNo = p.getUUID().equals(c.owner) || canTakeBack(p, c) ? net.indcomplex.mining.OreWork.mayMove(p, c, toCompany) : null;
         if (mineNo != null) return mineNo;
-        String racks = p.getUUID().equals(c.owner) || canTakeBack(p, c) ? net.indcomplex.datacenter.DataCenter.handover(p.server, c) : null;
-        if (racks != null) return racks;
-        String held = net.indcomplex.landsale.Busy.why(c); if (held != null) return held;
-        String name;
+        String to;
         if (toCompany) {
             if (!p.getUUID().equals(c.owner)) return "You don't own that.";
             if (c.company()) return "It already belongs to " + c.ownerLabel() + ".";
             var co = companyOf(p);
             if (co == null) return "You are not in a company.";
-            c.biz = co.id;
-            name = co.name;
+            to = "b:" + co.id;
         } else {
             if (!c.company()) return "That property does not belong to a company.";
             if (!canTakeBack(p, c)) return "Only a boss of " + c.ownerLabel() + " can move it back to a person.";
-            c.biz = ""; c.owner = p.getUUID(); c.ownerName = p.getGameProfile().getName(); c.partners.remove(p.getUUID());
-            net.indcomplex.power.TownPower.ownerMoved(ow, c);
-            name = c.ownerName;
+            to = "p:" + p.getUUID();
         }
-        d.setDirty();
-        if (c.kind == Claim.Kind.EXT) PropertyExt.refresh(ow, c);
-        else if (c.kind == Claim.Kind.LOT) BuildQueue.refreshSigns(ow, c);
+        String no = net.indcomplex.hq.my.Assign.land(p.server, p.getUUID(), net.indcomplex.hq.my.Assign.whole(ow, java.util.List.of(c)), to);
+        if (no != null) return no;
         return toCompany ? "Moved to the company." : "Moved back to you.";
     }
 

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.world;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -67,6 +68,8 @@ public class NpcRenderer extends MobRenderer<IndustrialNpc, PlayerModel<Industri
         String line2 = info == null ? "" : info.name();
         if (role.equals("machinist") || role.equals("loader") || role.equals("hauler") || role.equals("salesperson")) line2 = Character.toUpperCase(role.charAt(0)) + role.substring(1) + (info == null ? "" : " - " + info.name());
         else if (role.equals("soldier") || role.equals("guard")) line2 = (info == null ? "" : info.name()) + " - " + (role.equals("soldier") ? "Soldier" : "Guard");
+        var fab = net.indcomplex.chips.FabRole.of(role);
+        if (fab != null) line2 = fab.title;
         String shown = npc.npcName();
         boolean yours = false;
         if (npc.company().startsWith("mine:")) {

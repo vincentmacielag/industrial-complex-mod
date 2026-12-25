@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.machine;
 
 import net.indcomplex.core.ModSounds;
@@ -331,6 +332,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         }
         if (net.indcomplex.pharmalab.CleanZone.blocked(this)) return Status.NOT_CLEAN;
         Status fab = net.indcomplex.chips.Chips.held(level, worldPosition, machineType()); if (fab != null) return fab;
+        if (PlateMill.off(machineType())) return Status.SWITCHED_OFF;
         if (net.indcomplex.chips.FabLane.held(job.id())) return Status.SWITCHED_OFF;
         if (net.indcomplex.clients.avionics.Avionics.held(job.id())) return Status.SWITCHED_OFF;
         Status tech = net.indcomplex.tech.factory.TechFactory.held(machineType(), job.id()); if (tech != null) return tech;

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import net.indcomplex.automation.Automation;
@@ -170,6 +171,7 @@ final class AirCheck {
     private void late() {
         Ship.speedUp = 1;
         robot.discard();
+        EconData.get(r.server).bal.put(bot.getUUID(), 0L);   // no money for the fee: it is booked anyway and taken from the pay
         ContractBoard.Contract c = contract(job.outCount(), 200);
         long deadline = c.deliverBy, money = Bank.balance(bot);
         box().setItem(0, new ItemStack(job.output().get(), job.outCount()));

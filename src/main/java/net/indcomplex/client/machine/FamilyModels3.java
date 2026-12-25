@@ -6,8 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.machine;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDebug;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MachineType;
 import net.indcomplex.machine.MultiblockBlockEntity;
@@ -48,6 +52,14 @@ final class FamilyModels3 {
         }
 
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh m = switch (style) {
+                case GANG -> MeshDraw.pick("gang_tool_lathe");
+                case SWISS -> MeshDraw.pick("swiss_lathe");
+                case FIFTEEN -> MeshDraw.pick("lathe_15");
+                case BIG -> MeshDraw.pick("big_bore_lathe");
+                default -> null;
+            };
+            if (m != null) { mesh(be, r, m, pt); return; }
             boolean on = be.animActive();
             float spin = on ? be.animTime(pt) * 260f : 0;
             float cx = carX(be, pt);
@@ -208,6 +220,44 @@ final class FamilyModels3 {
                 }
             }
             r.noTint();
+        }
+
+        /** tools/mesh/enclosures.py: the same moving parts at the same places as the boxes above. */
+        private void mesh(MultiblockBlockEntity be, RenderCtx r, Mesh m, float pt) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), on = be.animActive() || MeshDebug.demo;
+            float t = MeshDebug.demo ? 12.34f : be.animTime(pt);
+            float spin = on ? t * 260f % 360 : 0, slide = on ? 3 * Mth.sin(t * 0.9f) : 0;
+            float cx = carX(be, pt), workR = chR * 0.42f, fx = chFace();
+            MeshDraw.part(r, m, far, "body");
+            MeshDraw.lamps(r, m, far, on);
+            if (style != SWISS) {
+                MeshDraw.spun(r, m, far, "chuck", 0, spin, hsEnd(), ay, az);
+                float wl = style == GANG ? 14 : tailStart() - fx - 4;
+                r.sprite(FamilyModels2.metal(be)).noTint().cylinder(0, fx + wl / 2, ay, az, workR, wl, 12);
+            } else {
+                MeshDraw.moved(r, m, far, "headstock", slide, 0, 0);
+                r.sprite(FamilyModels2.metal(be)).noTint().cylinder(0, 20 + (x1 - 26 + slide) / 2, ay, az, workR, x1 - 26 + slide, 8);
+            }
+            if (style == GANG) {
+                int sel = on ? (int) (t / 2 % 5) : 0;
+                for (int k = 0; k < 6; k++) MeshDraw.moved(r, m, far, "tool", k * 4.6f, k == sel ? 1.5f : 0, 0);
+                FamilyModels2.pendantScreen(r, 40.2f, 4, 29);
+            } else {
+                MeshDraw.moved(r, m, far, "carriage", cx - (chFace() + 4), 0, 0);
+            }
+            if (style == SWISS) FamilyModels2.pendantScreen(r, 35, 9.5f, 28);
+            if (style == FIFTEEN) {
+                MeshDraw.spun(r, m, far, "drum", 0, on ? t * 20 % 360 : 0, 37, 34.5f, 15);
+                FamilyModels2.pendantScreen(r, 56, 14, 44.6f);
+            }
+            if (style == BIG) {
+                MeshDraw.moved(r, m, far, "hoist", on ? 4 + 4 * Mth.sin(t * 6.2832f / 12) : 0, 0, 0);
+                FamilyModels2.pendantScreen(r, 62, 19, 52);
+            }
+            MeshDraw.part(r, m, far, "glass");
+            r.noTint();
+            MeshDebug.drawn(start);
         }
     }
 }

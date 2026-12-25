@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.moonbase;
 
 import net.minecraft.core.BlockPos;
@@ -105,16 +106,19 @@ public class StationItem extends Item {
             BlockPos o = BlockPos.of(m.getLong("o"));
             Direction f = Direction.from2DDataValue(m.getInt("f"));
             if (!m.getString("dim").equals(lv.dimension().location().toString()) || !core(o, f).equals(at)) continue;
-            if (p != null && !p.getUUID().equals(m.getUUID("who")) && !p.hasPermissions(2)) {
-                p.displayClientMessage(Component.literal("Only whoever set it up can pack it."), true);
+            java.util.UUID who = m.getUUID("who");
+            var land = lv == lv.getServer().overworld() ? net.indcomplex.property.PropertyData.get(lv).claimAt(at.getX(), at.getZ()) : null;
+            if (p != null && !p.getUUID().equals(who) && !(land != null && p.getUUID().equals(land.owner)) && !p.hasPermissions(2)) {
+                p.displayClientMessage(Component.literal("Only whoever set it up, or the owner of this land, can pack it."), true);
                 return false;
             }
             for (ModulePlans.Piece pc : pieces(o, f)) if (lv.getBlockState(pc.at()).is(pc.state().getBlock())) lv.setBlock(pc.at(), net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), 2);
             all.remove(i);
             d.setDirty();
             if (p != null) {
-                ItemStack st = new ItemStack(Moonbase.STATION.get());
-                if (!p.getInventory().add(st)) p.drop(st, false);
+                // the module goes back to whoever set it up, now or at their next login
+                net.indcomplex.business.Business.handTo(lv.getServer(), who, new ItemStack(Moonbase.STATION.get()));
+                if (!p.getUUID().equals(who)) p.displayClientMessage(Component.literal("Packed up. The module went back to whoever set it up."), true);
             }
             return true;
         }

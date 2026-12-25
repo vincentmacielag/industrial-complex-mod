@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.campus;
 
 import net.indcomplex.construct.Looks;
@@ -52,7 +53,8 @@ final class SitesScreen extends FitScreen {
             boolean fresh = order == null || order.getInt("id") != d.getInt("id");
             boolean wasReview = !fresh && order.getString("state").equals("REVIEW");
             if (fresh) { scroll = 0; tall = sure = gone = false; }
-            if (d.getString("state").equals("REVIEW") && !wasReview) { gone = true; scroll = 0; }     // what gets removed comes first
+            if (d.getString("state").equals("REVIEW") && !wasReview) { gone = true; scroll = 0; }
+            if (!fresh && !order.getString("state").equals(d.getString("state")) && d.getString("say").isEmpty()) say = "";
             order = d; making = false;
         } else {
             list = d; order = null;
@@ -101,7 +103,7 @@ final class SitesScreen extends FitScreen {
     }
 
     private void drawList(GuiGraphics g, int x, int y) {
-        button(x + W - 96, y + 2, 90, "New build", list.getBoolean("on"), () -> { making = true; say = ""; });
+        button(x + W - 96, y + 2, 90, "New build", list.getBoolean("on"), () -> { making = true; say = ""; fitting(); });
         if (net.indcomplex.core.Lanes.on("turnkey")) button(x + W - 186, y + 2, 86, "Equipment", true, () -> net.indcomplex.client.turnkey.install.EquipScreen.open(""));
         if (net.indcomplex.core.Lanes.on("turnkey")) button(x + W - 276, y + 2, 86, "Launch Site", true, () -> net.indcomplex.client.turnkey.launch.LaunchClient.open());
         if (net.indcomplex.core.Lanes.on("menus")) button(x + 36, y + 2, 40, "Home", true, net.indcomplex.client.news.TabletApps::home);
@@ -111,18 +113,22 @@ final class SitesScreen extends FitScreen {
                     : "No build orders yet. Press New build to have builders put up a headquarters or a whole site on your land.", x + 8, y + 24, W - 16, 0xC0C8D0);
             return;
         }
-        int row = y + 20;
-        for (int i = scroll; i < orders.size() && row < y + H - 46; i++, row += 34) {
+        int row = y + 20, drawn = 0;
+        for (int i = scroll; i < orders.size(); i++) {
             CompoundTag o = orders.getCompound(i);
-            g.fill(x + 4, row, x + W - 4, row + 31, 0xFF1F2732);
+            var lines = font.split(Component.literal(o.getString("status")), o.getBoolean("over") ? W - 130 : W - 76);
+            int high = Math.max(40, 16 + lines.size() * 9);
+            if (i > scroll && row + high > y + H - 34) break;
+            g.fill(x + 4, row, x + W - 4, row + high, 0xFF1F2732);
             g.drawString(font, o.getString("title") + "  (order " + o.getInt("id") + ", " + o.getInt("pct") + "%)", x + 8, row + 3, 0xFFFFFF, false);
-            var lines = font.split(Component.literal(o.getString("status")), W - 130);
-            for (int k = 0; k < Math.min(2, lines.size()); k++) g.drawString(font, lines.get(k), x + 8, row + 13 + k * 9, 0x9FB3C8, false);
+            for (int k = 0; k < Math.min(18, lines.size()); k++) g.drawString(font, lines.get(k), x + 8, row + 13 + k * 9, 0x9FB3C8, false);
             int id = o.getInt("id");
             button(x + W - 58, row + 9, 50, "Open", true, () -> { CompoundTag d = new CompoundTag(); d.putInt("id", id); say = ""; ask("detail", d); });
             if (o.getBoolean("over")) button(x + W - 112, row + 9, 50, "Clear", true, () -> { CompoundTag d = new CompoundTag(); d.putInt("id", id); say = ""; scroll = 0; ask("clear", d); });
+            row += high + 3;
+            drawn++;
         }
-        int below = orders.size() - scroll - 5;
+        int below = orders.size() - scroll - drawn;
         if (below > 0 || scroll > 0) g.drawString(font, (below > 0 ? below + " more below" : "End of the list") + ": use the mouse wheel.", x + 8, y + H - 33, 0x9FB3C8, false);
     }
 
@@ -131,6 +137,23 @@ final class SitesScreen extends FitScreen {
         for (Tag t : rows(list, "layouts")) out.add((CompoundTag) t);
         for (Tag t : rows(list, "singles")) out.add((CompoundTag) t);
         return out;
+    }
+
+    private void fitting() {
+        ListTag claims = rows(list, "claims");
+        List<CompoundTag> choices = choices();
+        if (claims.isEmpty() || choices.isEmpty()) return;
+        // the chosen layout if any land holds it, else the next layout or single building that one does
+        for (int n = 0; n < choices.size(); n++) {
+            CompoundTag what = choices.get((layout + n) % choices.size());
+            if (!what.contains("side")) { if (n > 0) layout = (layout + n) % choices.size(); return; }
+            for (int k = 0; k < claims.size(); k++) {
+                CompoundTag c = claims.getCompound((claim + k) % claims.size());
+                if (c.getInt("w") >= what.getInt("side") && c.getInt("d") >= what.getInt("side") && !"EXT".equals(c.getString("kind"))) {
+                    claim = (claim + k) % claims.size(); layout = (layout + n) % choices.size(); return;
+                }
+            }
+        }
     }
 
     private void drawNew(GuiGraphics g, int x, int y) {
@@ -237,22 +260,27 @@ final class SitesScreen extends FitScreen {
         else if (state.equals("ACTIVE")) ty = text(g, "Price " + money(o.getLong("total")) + ". Site account " + money(o.getLong("account")) + ", spent " + money(o.getLong("spent"))
                 + ", still to pay " + money(o.getLong("need")) + ".", x + 8, ty, lw - 4, 0xC0C8D0);
         ty += 2;
+        if (o.getBoolean("mine") && state.equals("ACTIVE") && o.contains("stuck")) {
+            int stuck = o.getInt("stuck");
+            button(x + 6, ty, lw, "Skip: " + font.plainSubstrByWidth(o.getString("stuckName"), lw - 40), true, () -> { CompoundTag d = id.copy(); d.putInt("slot", stuck); ask("skip", d); });
+            ty += 16;
+        }
         ListTag lines = rows(o, gone ? "gone" : "slots");
         boolean review = state.equals("REVIEW"), mine = o.getBoolean("mine");
         if (review) button(x + 6, ty, lw, gone ? "Show the plan of work" : "Show what gets removed", true, () -> { gone = !gone; scroll = 0; });
         if (review) ty += 16;
-        int bottom = y + H - (state.equals("SURVEY") ? 40 : 58) - (gone && lines.size() > 1 ? 10 : 0);
+        int bottom = y + H - (state.equals("SURVEY") ? 40 : 58) - (gone && lines.size() > 1 ? 10 : 0) - (lines.size() > 1 ? 10 : 0);
         if (gone && lines.isEmpty()) text(g, "Nothing gets removed: only empty ground is built on.", x + 8, ty, lw - 4, 0xC0C8D0);
         int shown = scroll;
         for (int i = scroll; i < lines.size() && ty + 10 <= bottom; i++, shown++) {
             CompoundTag s = lines.getCompound(i);
             if (gone) {
                 var block = BuiltInRegistries.BLOCK.get(ResourceLocation.parse(s.getString("block")));
-                g.drawString(font, font.plainSubstrByWidth(s.getInt("n") + " x " + block.getName().getString() + (s.getBoolean("tall") ? " (above the ground, only if ticked)" : ""), lw - 4), x + 8, ty, s.getBoolean("tall") ? 0xFF9F80 : 0xC0C8D0, false);
+                g.drawString(font, font.plainSubstrByWidth(s.getInt("n") + " x " + block.getName().getString() + (s.getBoolean("tall") ? " (only if ticked)" : ""), lw - 4), x + 8, ty, s.getBoolean("tall") ? 0xFF9F80 : 0xC0C8D0, false);
             } else {
                 String st = s.getString("state");
                 String right = st.equals("DONE") ? "done" : st.equals("SKIPPED") ? "left out" : st.equals("WAITING") ? "waiting" : st.equals("BUILDING") ? s.getInt("pct") + "%" : money(s.getLong("price"));
-                g.drawString(font, font.plainSubstrByWidth(s.getString("name"), lw - 110), x + 8, ty, st.equals("DONE") ? 0x80D080 : 0xC0C8D0, false);
+                g.drawString(font, font.plainSubstrByWidth(s.getString("name"), lw - 68 - font.width(right)), x + 8, ty, st.equals("DONE") ? 0x80D080 : 0xC0C8D0, false);
                 g.drawString(font, right, x + lw - 60 - font.width(right), ty, 0x9FB3C8, false);
                 String kind = s.getString("kind");
                 if (mine && state.equals("ACTIVE") && !st.equals("DONE") && !st.equals("SKIPPED") && (kind.equals("building") || kind.equals("block") || kind.equals("foundation"))) {
@@ -267,14 +295,16 @@ final class SitesScreen extends FitScreen {
         int by = y + H - 40, half = (lw - 4) / 2;
         if (!mine) text(g, "Somebody else ordered this on your land. You can cancel it; unused money goes back to them.", x + 8, by - 24, lw - 4, 0xC0C8D0);
         else if (review) {
-            button(x + 6, by - 16, lw, (tall ? "[x]" : "[ ]") + " Also remove natural blocks above the ground", true, () -> tall = !tall);
+            button(x + 6, by - 16, lw, (tall ? "[x]" : "[ ]") + " Also remove natural blocks", true, () -> tall = !tall);
             button(x + 6, by, half, "Confirm and pay", true, () -> { CompoundTag d = id.copy(); d.putBoolean("tall", tall); ask("confirm", d); });
         } else if (state.equals("ACTIVE")) {
             button(x + 6, by - 16, half, "Pay next " + money(o.getLong("next")), o.getLong("next") > 0, () -> { CompoundTag d = id.copy(); d.putLong("amount", 0); ask("topup", d); });
             button(x + 10 + half, by - 16, half, "Pay all " + money(o.getLong("need")), o.getLong("need") > 0, () -> { CompoundTag d = id.copy(); d.putLong("amount", -1); ask("topup", d); });
         }
         String cancel = !state.equals("ACTIVE") ? "Drop this order" : sure ? "Really cancel? " + money(o.getLong("refund")) + " back" : "Cancel order";
-        if (!state.equals("DONE") && !state.equals("CANCELLED")) button(review ? x + 10 + half : x + 6, by, review ? half : lw, cancel, true, () -> {
+        boolean tick = mine && !sure && o.getBoolean("tick");
+        if (tick) button(x + 6, by, half, "Clear the ground", true, () -> { CompoundTag d = id.copy(); d.putBoolean("tall", true); ask("confirm", d); });
+        if (!state.equals("DONE") && !state.equals("CANCELLED")) button(review || tick ? x + 10 + half : x + 6, by, review || tick ? half : lw, cancel, true, () -> {
             if (state.equals("ACTIVE") && !sure) { sure = true; return; }
             say = "";
             ask("cancel", id.copy());
@@ -289,9 +319,14 @@ final class SitesScreen extends FitScreen {
                 String kind = s.getString("kind"), st = s.getString("state");
                 if (kind.equals("clear") || kind.equals("level") || kind.equals("foundation") || st.equals("SKIPPED")) continue;
                 int color = st.equals("DONE") ? 0xFF80D080 : st.equals("WAITING") ? 0xFFE0A040 : st.equals("BUILDING") ? 0xFFE0E060
+                        : kind.equals("fill") ? 0xFFD97030 : kind.equals("smooth") ? 0xFF8A6A3A
                         : kind.equals("road") ? 0xFF555555 : kind.equals("parking") ? 0xFF9A9A9A : kind.equals("power") ? 0xFFB08A40 : 0xFFB8C4D0;
                 if (kind.equals("fence")) outline(g, px, py, side, s.getIntArray("r"), color);
                 else box(g, px, py, side, s.getIntArray("r"), color, kind.equals("building") ? s.getString("name") : "");
+            }
+            if (rows(o, "slots").stream().anyMatch(t -> ((CompoundTag) t).getString("kind").equals("fill") || ((CompoundTag) t).getString("kind").equals("smooth"))) {
+                g.drawString(font, "Green: your land", px, py + PLAN + 2, 0x80D080, false);
+                g.drawString(font, "Orange: fill, brown: slopes", px, py + PLAN + 11, 0xD97030, false);
             }
         }
     }

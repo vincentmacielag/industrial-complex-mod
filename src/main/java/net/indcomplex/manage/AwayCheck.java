@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.manage;
 
 import net.indcomplex.business.BizData;
@@ -46,6 +47,7 @@ final class AwayCheck {
             } finally { net.indcomplex.core.Lanes.forget(); }
             rate(r, s);
             standIn(r, s);
+            names(r, s);
             clock(r, s);
         } catch (RuntimeException e) {
             clean(s);
@@ -253,6 +255,21 @@ final class AwayCheck {
         AwayCap.forget(s, CACC, CAP);
         AwayCap.forceLimit = null;
         AwayCap.forceHour = null;
+    }
+
+    /** A stand-in takes the stored name and never writes over it. */
+    private static void names(Checks.Report r, MinecraftServer s) {
+        var econ = net.indcomplex.economy.EconData.get(s);
+        java.util.UUID id = java.util.UUID.fromString("00000000-0000-0000-0000-0000000039d1");
+        try {
+            econ.names.put(id, "Stored Name");
+            var p = Away.standIn(s, id);
+            r.check("stand-in: uses the stored name", p.getGameProfile().getName().equals("Stored Name"), p.getGameProfile().getName());
+            econ.name(net.neoforged.neoforge.common.util.FakePlayerFactory.get(s.overworld(), new com.mojang.authlib.GameProfile(id, "Manager")));
+            r.check("stand-in: never writes over a stored name", "Stored Name".equals(econ.names.get(id)), econ.names.get(id));
+        } finally {
+            econ.names.remove(id);
+        }
     }
 
     private static void standIn(Checks.Report r, MinecraftServer s) {

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.cargo;
 
 import net.indcomplex.cargo.CargoNet;
@@ -59,7 +60,7 @@ public class DeskScreen extends FitScreen {
     private ItemStack tip = ItemStack.EMPTY;
 
     DeskScreen(BlockPos desk) {
-        super(Component.literal("Shipping company"));
+        super(Component.literal("Shipping co."));
         this.desk = desk;
     }
     boolean at(BlockPos p) { return desk.equals(p); }
@@ -175,7 +176,7 @@ public class DeskScreen extends FitScreen {
         g.fill(0, 0, width, height, 0x90000000);
         g.fill(px, py, px + W, py + H, BG);
         g.fill(px, py, px + W, py + 17, HEAD);
-        g.drawString(font, "Cargo", px + 6, py + 5, TEXT, false);
+        g.drawString(font, "Shipping co.", px + 6, py + 5, TEXT, false);
         button(g, px + W - 44, py + 2, tablet() ? "Home" : "Close", false, this::onClose);
         if (s == null) {
             g.drawString(font, "Loading...", px + 8, py + 24, DIM, false);
@@ -184,7 +185,7 @@ public class DeskScreen extends FitScreen {
         DeskSnapshot.Account a = account();
         if (a != null) {
             String label = font.plainSubstrByWidth(a.name(), 130) + (s.accounts().size() > 1 ? "  >" : "");
-            button(g, px + 58, py + 2, label, false, () -> {
+            button(g, px + 14 + font.width("Shipping co."), py + 2, label, false, () -> {
                 if (s.accounts().size() < 2) return;
                 int i = s.accounts().indexOf(a);
                 act("account", "account", s.accounts().get((i + 1) % s.accounts().size()).id());

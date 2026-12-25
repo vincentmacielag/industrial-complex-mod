@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.military;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -72,6 +73,7 @@ public final class Mil {
     private static final class Pending {
         final ServerLevel lv; final int[] box; final Runnable start; int since = -1;
         MilData.Site site;
+        boolean repair;
         Pending(ServerLevel lv, int[] box, Runnable start) { this.lv = lv; this.box = box; this.start = start; }
     }
     private static final Deque<Pending> PENDING = new ArrayDeque<>();
@@ -91,6 +93,8 @@ public final class Mil {
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppingEvent e) -> {
             MilData md = MilData.get(e.getServer().overworld());
             for (Pending p : PENDING) if (p.site != null && p.site.kind.equals("base") && md.sites.remove(p.site)) md.setDirty();
+            dropRepairs(e.getServer().overworld());
+            for (Ctx x : QUEUE) if (x.c.noSkirt) while (!x.steps.isEmpty()) try { x.steps.remove(0).run(); } catch (Exception ex) { IndComplex.LOG.error("military: build step failed", ex); }
         });
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent e) -> { QUEUE.clear(); PENDING.clear(); });
         NeoForge.EVENT_BUS.addListener((AttackEntityEvent e) -> {
@@ -229,6 +233,7 @@ public final class Mil {
         int ww = sideways(rot) ? sd : sw, wd = sideways(rot) ? sw : sd;
         return queue(lv, center, nation, "outpost", t, rot, forcedY, sw, sd, ww, wd, x -> Outposts.build(x, t));
     }
+    private static boolean repairing;
     private static MilData.Site queue(ServerLevel lv, BlockPos center, String nation, String kind, int tier, Rotation rot, Integer forcedY, int sw, int sd, int ww, int wd,
                                       java.util.function.Consumer<Ctx> builder) {
         int x0 = center.getX() - ww / 2, z0 = center.getZ() - wd / 2;
@@ -238,11 +243,15 @@ public final class Mil {
         try { Hooks.reservedAreas.add(new BoundingBox(x0 - 4, lv.getMinBuildHeight(), z0 - 4, x0 + ww + 3, lv.getMaxBuildHeight() - 1, z0 + wd + 3)); } catch (Throwable ignored) { }
         BoundingBox clip = new BoundingBox(x0 - 12 - net.indcomplex.core.Ground.MARGIN, lv.getMinBuildHeight(), z0 - 12 - net.indcomplex.core.Ground.MARGIN, x0 + ww + 11 + net.indcomplex.core.Ground.MARGIN, lv.getMaxBuildHeight() - 1, z0 + wd + 11 + net.indcomplex.core.Ground.MARGIN);
         int[] gate = {x0 - 12 - net.indcomplex.core.Ground.MARGIN, z0 - 12 - net.indcomplex.core.Ground.MARGIN, x0 + ww + 12 + net.indcomplex.core.Ground.MARGIN, z0 + wd + 12 + net.indcomplex.core.Ground.MARGIN};
+        final boolean repair = repairing;
         Pending waits = new Pending(lv, gate, () -> {
             // an outpost does not flatten what stands there (the same test as a map site's); it is dropped from the record, nothing changes
-            String at = kind.equals("outpost") ? net.indcomplex.factions.MapSites.standing(lv, x0, z0, x0 + ww - 1, z0 + wd - 1, baseY) : null;
+            java.util.function.BiPredicate<net.minecraft.world.level.block.state.BlockState, BlockPos> left = repair
+                    ? leftover(lv, nation, tier, rot, x0, z0, ww, wd, baseY) : (bs, bp) -> false;
+            String at = kind.equals("outpost") ? net.indcomplex.factions.MapSites.standing(lv, x0, z0, x0 + ww - 1, z0 + wd - 1, baseY, left) : null;
             if (at == null && kind.equals("outpost") && net.indcomplex.core.Planned.taken(lv, new BoundingBox(x0, 0, z0, x0 + ww - 1, 0, z0 + wd - 1), false)) at = "planned land";
             if (at == null && Hooks.claimed.test(new BoundingBox(x0 - 12, 0, z0 - 12, x0 + ww + 11, 0, z0 + wd + 11))) at = "a player's land claim";
+            if (at == null && repair) at = theirsNear(lv, x0, z0, ww, wd);
             if (at != null) {
                 IndComplex.LOG.warn("military: {} outpost at {} {} stopped, {} stands on its land, nothing changed", nation, center.getX(), center.getZ(), at);
                 MilData md = MilData.get(lv.getServer().overworld()); md.sites.remove(s); md.setDirty();
@@ -250,17 +259,174 @@ public final class Mil {
             }
             net.indcomplex.world.Fresh.clear(lv, x0 - 12, z0 - 12, x0 + ww + 11, z0 + wd + 11);
             Canvas c = new Canvas(lv, clip, x0, baseY, z0, sw, sd, rot, (long) center.getX() * 341873128712L + center.getZ() * 132897987541L + tier);
+            c.noSkirt = repair;
             Ctx x = new Ctx(lv, s, c, Sty.get(nation));
             x.gate = gate;
             builder.accept(x);
             x.steps.add(() -> { for (MilData.Slot sl : s.slots) spawnSlot(lv, s, sl); MilData.get(lv.getServer().overworld()).setDirty(); });
+            if (repair) x.steps.add(() -> net.indcomplex.living.town.TownFix.leaves(x0 - 8, z0 - 8, x0 + ww + 7, z0 + wd + 7));
             QUEUE.add(x);
         });
         waits.site = s;
+        waits.repair = repair;
         PENDING.add(waits);
         IndComplex.LOG.info("military: queued {} {} tier {} at {} {} (y {})", nation, kind, tier, center.getX(), center.getZ(), baseY);
         return s;
     }
+
+    /** Tier 1 only, and only where the footprint lies across newly made land and kept land: the kept side still has this
+     *  outpost's road, sandbags and crates from before the other side was made again. Those do not count as somebody's build. */
+    private static java.util.function.BiPredicate<net.minecraft.world.level.block.state.BlockState, BlockPos> leftover(
+            ServerLevel lv, String nation, int tier, Rotation rot, int x0, int z0, int ww, int wd, int baseY) {
+        boolean fresh = false, kept = false;
+        for (int x : new int[]{x0, x0 + ww - 1}) for (int z : new int[]{z0, z0 + wd - 1})
+            if (net.indcomplex.world.FreshLand.isFresh(x, z)) fresh = true; else kept = true;
+        if (tier != 1 || !fresh || !kept) return (s, p) -> false;
+        Sty st = Sty.get(nation);
+        // where Outposts.t1 puts its road, its two crates, its barrel and its three sandbag rows: nothing else is ours
+        Canvas at = new Canvas(lv, new BoundingBox(x0, baseY, z0, x0 + ww - 1, baseY + 3, z0 + wd - 1), x0, baseY, z0, Outposts.size(1), Outposts.depth(1), rot, 0);
+        Set<BlockPos> road = new HashSet<>();
+        Map<BlockPos, net.minecraft.world.level.block.Block> ours = new HashMap<>();
+        for (int x = 0; x < Outposts.size(1); x++) for (int z = 7; z <= 14; z++) road.add(at.pos(x, 0, z));
+        for (int[] r : new int[][]{{18, 4, 22, 5}, {6, 16, 10, 17}, {18, 16, 22, 17}})
+            for (int x = r[0]; x <= r[2]; x++) for (int z = r[1]; z <= r[3]; z++) for (int y = 1; y <= 2; y++)
+                ours.put(at.pos(x, y, z), (((x + z + y) & 1) == 0 ? st.hesco1 : st.hesco2).getBlock());
+        ours.put(at.pos(2, 1, 19), st.crate.getBlock());
+        ours.put(at.pos(3, 1, 19), st.crate.getBlock());
+        ours.put(at.pos(2, 2, 19), Blocks.BARREL);
+        int good = 0, cells = 0;
+        for (BlockPos p : road) {
+            if (net.indcomplex.world.FreshLand.isFresh(p.getX(), p.getZ())) continue;
+            cells++;
+            if (roadBlock(lv.getBlockState(p))) good++;
+        }
+        if (cells == 0 || good * 10 < cells * 9) return (s, p) -> false;
+        return (s, p) -> {
+            if (net.indcomplex.world.FreshLand.isFresh(p.getX(), p.getZ())) {
+                // the new land brought a ruined portal with it: its netherrack is the world's while nobody has spent a minute there
+                return (s.is(Blocks.NETHERRACK) || s.is(Blocks.MAGMA_BLOCK)) && lv.getChunk(p.getX() >> 4, p.getZ() >> 4).getInhabitedTime() < 1200 && byRuinedPortal(lv, p);
+            }
+            if (road.contains(p)) return roadBlock(s);
+            if (!s.is(ours.getOrDefault(p, Blocks.AIR))) return false;
+            return !s.is(Blocks.BARREL) || lv.getBlockEntity(p) instanceof net.minecraft.world.Container c && c.isEmpty();
+        };
+    }
+    private static boolean byRuinedPortal(ServerLevel lv, BlockPos p) {
+        var all = lv.registryAccess().registryOrThrow(net.minecraft.core.registries.Registries.STRUCTURE);
+        net.minecraft.world.level.ChunkPos at = new net.minecraft.world.level.ChunkPos(p);
+        for (int cx = at.x - 1; cx <= at.x + 1; cx++) for (int cz = at.z - 1; cz <= at.z + 1; cz++)
+            for (var st : lv.structureManager().startsForStructure(new net.minecraft.world.level.ChunkPos(cx, cz), x -> all.wrapAsHolder(x).is(net.minecraft.tags.StructureTags.RUINED_PORTAL))) {
+                var b = st.getBoundingBox();
+                if (p.getX() >= b.minX() - 16 && p.getX() <= b.maxX() + 16 && p.getZ() >= b.minZ() - 16 && p.getZ() <= b.maxZ() + 16) return true;
+            }
+        return false;
+    }
+    private static boolean roadBlock(net.minecraft.world.level.block.state.BlockState s) {
+        return s.is(Blocks.GRAY_CONCRETE) || s.is(Blocks.YELLOW_CONCRETE) || s.is(Blocks.WHITE_CONCRETE) || s.is(Blocks.POLISHED_ANDESITE);
+    }
+
+    /** The planned outposts beside built towns, hamlets and colonies that have no record. */
+    public static List<net.indcomplex.map.NationMap.Site> missingOutposts(ServerLevel ow) {
+        List<net.indcomplex.map.NationMap.Site> out = new ArrayList<>();
+        if (!net.indcomplex.map.NationMap.mapMode) return out;
+        var built = net.indcomplex.map.MapState.get(ow).built;
+        MilData d = MilData.get(ow);
+        for (var s : net.indcomplex.map.NationMap.get().sites) {
+            if (!List.of("town", "hamlet", "colony").contains(s.kind()) || !built.contains(s.id())) continue;
+            boolean near = false;   // whichever side of the town it went to when it was built
+            for (BlockPos at : spots(s)) near |= d.sites.stream().anyMatch(m -> Math.abs(m.center.getX() - at.getX()) < 60 && Math.abs(m.center.getZ() - at.getZ()) < 60);
+            if (!near) out.add(s);
+        }
+        return out;
+    }
+    private static boolean village(net.indcomplex.map.NationMap.Site s) { return s.kind().equals("hamlet") || s.kind().equals("town") && "farming".equals(s.variant()); }
+    private static int radius(net.indcomplex.map.NationMap.Site s) { return s.kind().equals("colony") ? 72 : s.kind().equals("hamlet") ? 36 : 52; }
+    private static List<BlockPos> spots(net.indcomplex.map.NationMap.Site s) {
+        List<BlockPos> out = new ArrayList<>();
+        for (int k = 0; k < 4; k++) out.add(centerEdge(new BlockPos(s.x(), 64, s.z()), radius(s), (village(s) ? 2 : 1) + k));
+        return out;
+    }
+    public static BlockPos spotFor(net.indcomplex.map.NationMap.Site s) {
+        return outpostSpot(new BlockPos(s.x(), 64, s.z()), radius(s), village(s) ? 2 : 1, true);
+    }
+    /** The floor height of what is left of a tier 1 outpost at {@code at} (its road on the kept side of new land), or null. */
+    private static Integer remnant(ServerLevel ow, BlockPos at) {
+        Rotation rot = Rotation.values()[Math.floorMod(at.getX() * 7 + at.getZ() * 13, 4)];
+        int ww = sideways(rot) ? Outposts.depth(1) : Outposts.size(1), wd = sideways(rot) ? Outposts.size(1) : Outposts.depth(1);
+        int x0 = at.getX() - ww / 2, z0 = at.getZ() - wd / 2;
+        int px = ww >= wd ? x0 : x0 + 10, pz = ww >= wd ? z0 + 10 : z0;
+        if (net.indcomplex.world.FreshLand.isFresh(px, pz)) { if (ww >= wd) px = x0 + ww - 1; else pz = z0 + wd - 1; }
+        if (net.indcomplex.world.FreshLand.isFresh(px, pz) || !net.indcomplex.world.FreshLand.isFresh(2 * at.getX() - px, 2 * at.getZ() - pz)) return null;
+        int top = ow.getHeight(Heightmap.Types.WORLD_SURFACE, px, pz) - 1;
+        return roadBlock(ow.getBlockState(new BlockPos(px, top, pz))) ? top : null;
+    }
+    /** Queues one of them on the first side of the town where it hurts nothing: no planned land, road or water, nobody's
+     *  land or things, nothing standing there, and level enough to need no work round it (the build has no blend ring).
+     *  None: it is left out and no record is made, so nothing sends anybody there. Chunks 180 blocks round must be loaded. */
+    public static void repairOutpost(ServerLevel ow, net.indcomplex.map.NationMap.Site s) {
+        int tier = village(s) ? 1 : 2 + (new BlockPos(s.x(), 64, s.z()).hashCode() & 1);
+        if (tier == 1) for (BlockPos p : spots(s)) {   // what is left of it says where it stood and how high
+            Integer y = remnant(ow, p);
+            if (y != null) { queueRepair(ow, p, s.nation(), tier, y); return; }
+        }
+        List<BlockPos> sides = new ArrayList<>(List.of(spotFor(s)));
+        sides.addAll(spots(s));
+        Set<BlockPos> tried = new HashSet<>();
+        for (BlockPos at : sides) {
+            if (!tried.add(at)) continue;
+            String why = unfit(ow, at, tier);
+            if (why == null) { queueRepair(ow, at, s.nation(), tier, null); return; }
+            IndComplex.LOG.info("townfix: outpost of {} not at {} {}: {}", s.id(), at.getX(), at.getZ(), why);
+        }
+        IndComplex.LOG.info("townfix: outpost of {} left out, no side of the town is free", s.id());
+    }
+    private static void queueRepair(ServerLevel ow, BlockPos at, String nation, int tier, Integer y) {
+        repairing = true;
+        try { queueOutpost(ow, at, nation, tier, y, null); } finally { repairing = false; }
+    }
+    /** Why no outpost may be put at {@code at}, or null. */
+    private static String unfit(ServerLevel ow, BlockPos at, int tier) {
+        Rotation rot = Rotation.values()[Math.floorMod(at.getX() * 7 + at.getZ() * 13, 4)];
+        int ww = sideways(rot) ? Outposts.depth(tier) : Outposts.size(tier), wd = sideways(rot) ? Outposts.size(tier) : Outposts.depth(tier);
+        int x0 = at.getX() - ww / 2, z0 = at.getZ() - wd / 2;
+        if (!clear(at)) return "water, a road or a place";
+        if (net.indcomplex.core.Planned.taken(ow, new BoundingBox(x0, 0, z0, x0 + ww - 1, 0, z0 + wd - 1), false)) return "planned land";
+        if (Hooks.claimed.test(new BoundingBox(x0 - 12, 0, z0 - 12, x0 + ww + 11, 0, z0 + wd + 11))) return "a player's land claim";
+        String theirs = theirsNear(ow, x0, z0, ww, wd);
+        if (theirs != null) return theirs;
+        int lo = Integer.MAX_VALUE, hi = Integer.MIN_VALUE;
+        for (int x = x0; x < x0 + ww; x += 2) for (int z = z0; z < z0 + wd; z += 2) {
+            BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos(x, height(ow, x, z) - 1, z);
+            while (p.getY() > ow.getMinBuildHeight() && (ow.getBlockState(p).is(net.minecraft.tags.BlockTags.LOGS) || !ow.getBlockState(p).blocksMotion()
+                    && ow.getBlockState(p).getFluidState().isEmpty())) p.move(0, -1, 0);
+            lo = Math.min(lo, p.getY()); hi = Math.max(hi, p.getY());
+        }
+        if (hi - lo > 4) return "uneven ground (" + (hi - lo) + " blocks)";
+        String stands = net.indcomplex.factions.MapSites.standing(ow, x0, z0, x0 + ww - 1, z0 + wd - 1, groundBase(ow, at.getX(), at.getZ(), ww / 2, wd / 2));
+        return stands == null ? null : stands + " stands there";
+    }
+    /** Owned land within the blend distance, or a player's container or picture within the 12 round the footprint. */
+    private static String theirsNear(ServerLevel ow, int x0, int z0, int ww, int wd) {
+        int m = net.indcomplex.core.Ground.MARGIN;
+        if (!net.indcomplex.core.ChunkGate.ready(ow, x0 - 12, z0 - 12, x0 + ww + 11, z0 + wd + 11)) return "chunks not loaded";
+        if (net.indcomplex.factions.PlayerThings.find(ow, new BoundingBox(x0 - m, ow.getMinBuildHeight(), z0 - m, x0 + ww - 1 + m, ow.getMaxBuildHeight() - 1, z0 + wd - 1 + m)).land())
+            return "a player's land";
+        if (net.indcomplex.factions.PlayerThings.find(ow, new BoundingBox(x0 - 12, ow.getMinBuildHeight(), z0 - 12, x0 + ww + 11, ow.getMaxBuildHeight() - 1, z0 + wd + 11)).things())
+            return "a player's things";
+        return null;
+    }
+    /** Forgets the repair's outposts that are not started yet (townfix stop, server stopping). */
+    public static void dropRepairs(ServerLevel ow) {
+        MilData md = MilData.get(ow);
+        PENDING.removeIf(p -> {
+            if (!p.repair) return false;
+            md.sites.remove(p.site); md.setDirty();
+            IndComplex.LOG.info("townfix: outpost at {} {} not built, forgotten", p.site.center.getX(), p.site.center.getZ());
+            return true;
+        });
+    }
+    /** True while an outpost or base is still waiting or being built. */
+    public static boolean working() { return !PENDING.isEmpty() || !QUEUE.isEmpty(); }
 
     // ---------------------------------------------------------------- spawning (every provider is optional)
     static Entity spawnSoldier(ServerLevel lv, BlockPos p, String nation, String rank) {

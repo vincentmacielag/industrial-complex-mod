@@ -6,8 +6,10 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.aero;
 
+import net.indcomplex.client.mesh.MeshDebug;
 import net.indcomplex.client.machine.MachineModel;
 import net.indcomplex.client.machine.MachineModels;
 import net.indcomplex.client.mesh.Mesh;
@@ -132,6 +134,8 @@ final class AeroModels {
     static final class Coating implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             boolean on = be.animActive(); float t = be.animTime(pt);
+            Mesh mesh = pick(be, "tbc_coating_booth");
+            if (mesh != null) { meshBooth(r, mesh, on, t); return; }
             r.sprite("paint_light").noTint().box(2, 0, 2, 46, 28, 30);
             r.sprite("glass").tint(0x70B0C8D8).box(8, 6, 30, 40, 24, 30.8f, 8);
             r.sprite("chrome").noTint().cylinder(1, 24, 6, 14, 6, 2, 12);
@@ -143,6 +147,18 @@ final class AeroModels {
             r.sprite("chrome").noTint().box(gx - 0.6f, 15, 12, gx + 0.6f, 17, 18);
             if (on) { r.sprite("glass").glow(true).tint(0x90FFF4D0); r.cone(2, gx, 16, 19, 1, 6, 8, 8); r.glow(false).noTint(); }
             r.sprite("paint_green").noTint().box(40, 28, 24, 46, 32, 30);
+        }
+        private void meshBooth(RenderCtx r, Mesh mesh, boolean on, float t) {
+            long start = System.nanoTime();
+            boolean far = AeroGfx.farNow;
+            body(r, mesh);
+            MeshDraw.lamps(r, mesh, far, on);
+            MeshDraw.spun(r, mesh, far, "table", 1, on ? t * 90 : 0, 24, 0, 22);
+            float gx = 24 + (on ? 7 * Mth.sin(t * 2.2f) : 7);                 // the box drawing's sweep, kept inside the narrower booth
+            MeshDraw.moved(r, mesh, far, "gun", gx - 24, 0, 0);
+            MeshDraw.part(r, mesh, far, "glass");
+            if (on) { r.sprite("glass").glow(true).tint(0x90FFF4D0); r.cone(2, gx, 16, 19, 1, 6, 8, 8); r.glow(false).noTint(); }
+            MeshDebug.drawn(start);
         }
         @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) { if (be.clientTicks % 3 == 0) spawn(be, ParticleTypes.WHITE_ASH, 24, 16, 20, 0, 0.01, 0); return null; }
         @Override public int effect() { return 2; }

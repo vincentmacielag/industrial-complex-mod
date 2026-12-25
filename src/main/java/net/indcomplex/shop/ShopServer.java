@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.shop;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -94,7 +95,7 @@ public final class ShopServer {
         List<IndustrialNpc> ws = workers(p);
         List<AutomatonEntity> bots = robots(p);
         Set<Long> tended = new HashSet<>();
-        for (IndustrialNpc n : ws) if (n.machinePos() != null) tended.add(n.machinePos().asLong());
+        for (IndustrialNpc n : ws) for (BlockPos b : n.stations()) tended.add(b.asLong());
         for (AutomatonEntity b : bots) for (BlockPos m : b.machines) tended.add(m.asLong());
         for (ShopRegistry.Rec r : reg.recs.values()) if (bots.stream().anyMatch(b -> b.covers(r.pos))) tended.add(r.pos.asLong());
         List<net.indcomplex.orders.RobotList.Rec> far = net.indcomplex.orders.RobotList.far(p.server, r -> r.owner.equals(p.getUUID()));   // robotsany
@@ -195,6 +196,7 @@ public final class ShopServer {
             c.putString("kind", "bot"); c.putString("id", "u:" + f.id);
             c.putString("name", f.name); c.putString("role", f.max > 1 ? "shop robot" : "AGV");
             c.putString("status", f.farText(gt));
+            c.putString("last", f.pending.isEmpty() ? f.status : "Waiting");
             c.putInt("bat", f.battery);
             c.putInt("mode", f.mode);
             c.putBoolean("farbot", true);
@@ -213,6 +215,7 @@ public final class ShopServer {
     static String workerStatus(ServerPlayer p, IndustrialNpc n, ShopRegistry reg) {
         if (n.role().equals("sorter")) return net.indcomplex.estate.Sorters.status(n);
         if (!n.stuck().isEmpty()) return n.stuck();
+        if (net.indcomplex.chips.FabRole.of(n.role()) != null) return net.indcomplex.chips.FabCrew.status(n);
         if (n.machinePos() != null && !n.isPaused() && !n.order.status().isEmpty()) return n.order.status();
         if (n.machinePos() == null && (n.role().equals("loader") || n.role().equals("hauler") || n.role().equals("salesperson"))) return n.jobText();
         if (n.isPaused()) return "Paused";
@@ -338,13 +341,13 @@ public final class ShopServer {
     public static boolean remoteAllowed(ServerPlayer p, ShopRegistry.Rec rec) {
         CompoundTag s = rec.snap;
         if (s.getBoolean("upg")) return true;
-        for (IndustrialNpc n : workers(p)) if (rec.pos.equals(n.machinePos())) return true;
+        for (IndustrialNpc n : workers(p)) if (n.stations().contains(rec.pos)) return true;
         for (AutomatonEntity b : robots(p)) if (b.machines.contains(rec.pos) || b.covers(rec.pos)) return true;
         return false;
     }
 
     // ------------------------------------------------------------------ hiring
-    static String hire(ServerPlayer p, String role, ShopRegistry.Rec rec) {
+    public static String hire(ServerPlayer p, String role, ShopRegistry.Rec rec) {
         if (!Arrays.asList(ROLES).contains(role)) return "";
         ServerLevel sl = p.serverLevel();
         long day = net.indcomplex.core.Days.of(sl);
@@ -437,7 +440,7 @@ public final class ShopServer {
         items.add(item("A chest touching the machine (stock + cutting inserts in, parts out)", chest, chest ? "" : "chest", CHEST_PRICE, "Add chest"));
         boolean upg = rec.snap.getBoolean("upg");
         boolean worker = false;
-        for (IndustrialNpc n : workers(p)) if (rec.pos.equals(n.machinePos())) worker = true;
+        for (IndustrialNpc n : workers(p)) if (n.stations().contains(rec.pos)) worker = true;
         for (AutomatonEntity b : robots(p)) if (b.machines.contains(rec.pos) || b.covers(rec.pos)) worker = true;
         items.add(item("Automation module installed (feeds itself from the chest)", upg, upg ? "" : "upgrade", automationPrice(), "Buy + install"));
         items.add(item("A machinist or robot tending it (alternative)", worker, worker ? "" : "machinist", wage("machinist"), "Hire machinist"));

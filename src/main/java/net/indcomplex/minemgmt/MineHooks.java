@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.minemgmt;
 
 import net.indcomplex.IndComplex;
@@ -56,6 +57,6 @@ public final class MineHooks {
                 : MineBridge.BATTERY.equals(status) ? "Buy battery packs or switch on Keep it supplied"
                 : MineBridge.UNPAID.equals(status) ? "Put money in the account"
                 : MineBridge.LIMIT.equals(status) ? "It starts again in the next real hour; nothing to do" : "Check what happens with the ore";
-        return "[Mine] " + site.name + " " + what + (what.endsWith(".") ? " " : ". ") + todo + " (claim desk or My Businesses).";
+        return "[Mine] " + site.name + " " + what + (what.endsWith(".") ? " " : ". ") + todo + " (claim desk or My Company).";
     }
 }

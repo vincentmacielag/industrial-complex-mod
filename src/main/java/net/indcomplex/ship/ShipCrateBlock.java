@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import com.mojang.serialization.MapCodec;
@@ -44,8 +45,8 @@ public class ShipCrateBlock extends BaseEntityBlock {
         if (!be.mayUse(sp)) { sp.displayClientMessage(Component.literal("This crate belongs to " + be.ownerName + ".").withStyle(ChatFormatting.RED), true); return InteractionResult.CONSUME; }
         if (sp.isShiftKeyDown()) {
             be.cycleMethod();
-            String m = be.method.isEmpty() ? "off" : Method.of(be.method).label;
-            sp.displayClientMessage(Component.literal("Auto-ship: " + m + (be.method.isEmpty() ? "" : ". Put a whole awarded contract's goods in and it ships by itself.")).withStyle(ChatFormatting.AQUA), true);
+            sp.displayClientMessage(Component.literal("Auto-ship: " + ShipCrateBE.choices(be.method) + ". Sneak + click again for the next.").withStyle(ChatFormatting.AQUA), false);
+            if (!be.method.isEmpty()) sp.displayClientMessage(Component.literal("Put a whole won contract's goods in: it ships and charges by itself.").withStyle(ChatFormatting.YELLOW), false);
             return InteractionResult.CONSUME;
         }
         sp.openMenu(be);

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.space.render.big;
 
 import net.indcomplex.client.space.render.Plume;
@@ -35,10 +36,25 @@ public final class BigFx {
             steam(puff, p, f, t, mx, my, mz, day);
         }
         for (int i = 0; i < p.bodies(f); i++) cone(puff, p, f, i, t);
+        glow(puff, p, f, t);
         int hot = Big.ASCENT.equals(f.profile) ? event(p, f, Big.HOT_STAGING) : Integer.MIN_VALUE;
         if (hot != Integer.MIN_VALUE && t >= hot && t < hot + 90) stagingCloud(puff, p, f, hot, t, day);
         int caught = event(p, f, Big.CATCH);
         if (caught != Integer.MIN_VALUE && t >= caught - 4 && t < caught + 30) sparks(puff, p, f, caught, t);
+    }
+
+    private static void glow(Puff puff, MissionProfile p, Flight f, double t) {
+        double power = plasmaPower(f, p, t);
+        if (power <= 0.01) return;
+        Pose q = p.poseAt(f, 0, t);
+        if (!q.visible()) return;
+        double yaw = Math.toRadians(-q.yaw()), tip = Math.toRadians(q.pitch());
+        double ux = Math.sin(tip) * Math.sin(yaw), uy = Math.cos(tip), uz = Math.sin(tip) * Math.cos(yaw);
+        for (int k = 0; k < 7; k++) {
+            double along = 2 + k * 4.4, flick = 0.85 + 0.15 * Math.sin(t * 0.9 + k * 2);
+            Vec3 at = new Vec3(q.x() + ux * along, q.y() + uy * along - 2.2, q.z() + uz * along);
+            puff.at(at, 6 * flick * power, argb(75 * power, k % 2 == 0 ? 0xFF7428 : 0xFF4860));
+        }
     }
 
     /** Soft puffs thrown out round the ring at hot staging; they stay where the two parted and thin out. */
@@ -177,9 +193,9 @@ public final class BigFx {
     private static void plasma(Plume.Quads q, double power, double flaps, double t) {
         if (power <= 0.01) return;
         int rows = 30, cols = 16;
-        double[][] skins = {{0.09, 122, 92}, {0.3, 68, 100}, {0.65, 34, 105}};
-        int[][] colour = {{0xFFF2D0, 0xFF8830}, {0xFFB060, 0xFF5820}, {0xFF6840, 0xC02860}};
-        for (int skin = 0; skin < 3; skin++) for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) {
+        double[][] skins = {{0.09, 118, 98}, {0.34, 76, 112}, {0.75, 50, 118}, {1.5, 26, 100}};
+        int[][] colour = {{0xFFF8E4, 0xFF8A28}, {0xFFC870, 0xFF5418}, {0xFF7838, 0xD02858}, {0xE04878, 0x7030C0}};
+        for (int skin = 0; skin < skins.length; skin++) for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) {
             double y0 = 0.1 + 29.9 * i / rows, y1 = 0.1 + 29.9 * (i + 1) / rows, half = skins[skin][2];
             double a = Math.toRadians(-half + 2 * half * j / cols), b = Math.toRadians(-half + 2 * half * (j + 1) / cols);
             float[] xyz = new float[12];
@@ -191,15 +207,16 @@ public final class BigFx {
                 xyz[k * 3 + 1] = (float) y;
                 xyz[k * 3 + 2] = (float) (Math.cos(th) * r);
                 double side = Math.max(0, Math.cos(th * 90 / half)), ends = Math.min(1, Math.min((y + 0.5) / 2.5, (31 - y) / 2));
-                double flick = 0.88 + 0.12 * Math.sin(t * 0.8 - y * 0.9 + skin * 2);
+                double flick = 0.55 + 0.75 * noise(th * 3.1, y * 0.42 + skin * 7, t * 0.19);
                 argb[k] = argb(skins[skin][1] * power * Math.pow(side, 0.7) * ends * flick, mix(colour[skin][1], colour[skin][0], side * side));
             }
             both(q, xyz, argb);
         }
+        sheath(q, power, t);
         // the bow shock: seen from the side, a bright line that stands off the belly and curls round the nose
         for (int i = 0; i < 36; i++) {
             double y0 = -0.4 + 31.6 * i / 36, y1 = -0.4 + 31.6 * (i + 1) / 36;
-            double[][] layer = {{0.35, 0}, {0.9, 165}, {1.15, 120}, {2.1, 0}};
+            double[][] layer = {{0.35, 0}, {0.9, 235}, {1.3, 170}, {2.8, 0}};
             int[] rgb = {0xFF7028, 0xFFF0C8, 0xFFA040, 0xD03868};
             for (int l = 0; l + 1 < layer.length; l++) {
                 int c0 = argb(layer[l][1] * power * ends(y0), rgb[l]), c1 = argb(layer[l][1] * power * ends(y1), rgb[l]);
@@ -217,34 +234,81 @@ public final class BigFx {
                     double[] p0 = edge(side, fold, outline[i], 0), p1 = edge(side, fold, outline[i + 1], 0);
                     double[] o0 = edge(side, fold, outline[i], 11), o1 = edge(side, fold, outline[i + 1], 11);
                     double[] i0 = edge(side, fold, outline[i], -7), i1 = edge(side, fold, outline[i + 1], -7);
-                    int bright = argb(230 * power, 0xFFE8B0), none = argb(0, 0xFF5820);
+                    int bright = argb(150 * power, 0xFFD890), none = argb(0, 0xFF5820);
                     both(q, quad(p0, p1, o1, o0), new int[] {bright, bright, none, none});
                     both(q, quad(i0, i1, p1, p0), new int[] {none, none, bright, bright});
                 }
-        // a few short, wide, soft wisps that leave the side edges and the flap tips, splaying out and clear of the back
-        for (int side = -1; side <= 1; side += 2) for (int k = 0; k < 5; k++) {
-            boolean tip = k >= 3;
-            double y = tip ? (k == 3 ? 4.5 : 24.5) : 3 + 9.5 * k;
-            double x = side * (tip ? hullAt(y) + (k == 3 ? 2.9 : 1.5) * Math.cos(fold) : hullAt(y) * 0.98);
-            double beat = 0.8 + 0.2 * Math.sin(t * 0.6 + k * 2.1 + side);
-            double len = (tip ? 4.2 : 3.2) * beat;
-            double[] last = null;
-            int lastColour = 0;
-            for (int n = 0; n <= 6; n++) {
-                double u = n / 6.0;
-                double[] here = {x + side * u * len * 0.75 + Math.sin(t * 0.5 + k - u * 5) * u * 0.25, y - u * 1.2, 0.3 - u * len * 0.55, 0.45 + 1.1 * u};
-                int c = argb(105 * power * (1 - u) * Math.min(1, 0.35 + u * 3), u < 0.3 ? 0xFFC880 : u < 0.65 ? 0xFF7040 : 0xB03878);
-                if (last != null) {
-                    both(q, quad(new double[] {last[0], last[1] - last[3], last[2]}, new double[] {here[0], here[1] - here[3], here[2]},
-                            new double[] {here[0], here[1], here[2]}, new double[] {last[0], last[1], last[2]}), new int[] {argb(0, 0xFF5820), argb(0, 0xFF5820), c, lastColour});
-                    both(q, quad(new double[] {last[0], last[1], last[2]}, new double[] {here[0], here[1], here[2]},
-                            new double[] {here[0], here[1] + here[3], here[2]}, new double[] {last[0], last[1] + last[3], last[2]}), new int[] {lastColour, c, argb(0, 0xFF5820), argb(0, 0xFF5820)});
+    }
+    private static void sheath(Plume.Quads q, double power, double t) {
+        int rows = 44, cols = 30;
+        float[][] at = new float[(rows + 1) * (cols + 1)][];
+        int[] col = new int[at.length];
+        // layer: how far off the hull, strength
+        double[][] layers = {{0.22, 62}, {0.8, 42}, {1.7, 26}};
+        for (int layer = 0; layer < layers.length; layer++) for (int side = -1; side <= 1; side += 2) {
+            for (int i = 0; i <= rows; i++) {
+                double y = -1.6 + 34.0 * i / rows, ends = smooth(Math.min(1, (y + 1.6) / 4)) * smooth(Math.min(1, (32.4 - y) / 4));
+                double r = hullAt(y) + layers[layer][0] * (y > 30 ? Math.max(0.2, (32.4 - y) / 2.4) : 1);
+                double len = (11 + 13 * noise(y * 0.21 + side * 3.3, t * 0.045, layer)) * (0.4 + 0.6 * power);
+                for (int j = 0; j <= cols; j++) {
+                    double u = j / (double) cols, x, z, v = y;
+                    if (u < 0.4) {                                  // round the hull, belly to just past the flank
+                        double th = Math.toRadians(112) * u / 0.4;
+                        x = Math.sin(th) * r; z = Math.cos(th) * r;
+                    } else {                                        // off the hull and away, closing on the middle
+                        double k = (u - 0.4) / 0.6, th = Math.toRadians(112);
+                        double billow = (noise(y * 0.17 + side, k * 3 - t * 0.11, layer + 9) - 0.5) * 2.6 * k;
+                        x = Math.sin(th) * r * (1 - smooth(k) * 0.82) + billow;
+                        z = Math.cos(th) * r - k * len;
+                        v = y + (13 - y) * 0.22 * k;
+                    }
+                    int n = i * (cols + 1) + j;
+                    at[n] = new float[] {(float) (side * x), (float) v, (float) z};
+                    // long streaks: fine across the flow, drawn out along it, running downstream
+                    double streak = noise(y * 0.95 + layer * 11, u * 3.2 - t * 0.16, side * 5) * 0.65
+                            + noise(y * 2.3, u * 6.5 - t * 0.27, side * 5 + layer) * 0.35;
+                    double fade = u < 0.4 ? 1 : Math.pow(1 - (u - 0.4) / 0.6, 1.5);
+                    double a = layers[layer][1] * power * ends * fade * Math.max(0, 0.25 + 2.1 * (streak - 0.18));
+                    double[] stop = {0, 0xFFF4D8, 0.3, 0xFFB858, 0.48, 0xFF6A2A, 0.68, 0xE23C58, 0.85, 0x903098, 1, 0x4C2C98};
+                    int rgb = (int) stop[stop.length - 1];
+                    for (int c = 2; c < stop.length; c += 2)
+                        if (u <= stop[c]) { rgb = mix((int) stop[c - 1], (int) stop[c + 1], (u - stop[c - 2]) / (stop[c] - stop[c - 2])); break; }
+                    col[n] = argb(a, rgb);
                 }
-                last = here;
-                lastColour = c;
+            }
+            for (int i = 0; i < rows; i++) for (int j = 0; j < cols; j++) {
+                int n = i * (cols + 1) + j;
+                int[] corner = {n, n + 1, n + cols + 2, n + cols + 1};
+                float[] xyz = new float[12];
+                int[] c = new int[4];
+                for (int k = 0; k < 4; k++) { System.arraycopy(at[corner[k]], 0, xyz, k * 3, 3); c[k] = col[corner[k]]; }
+                both(q, xyz, c);
             }
         }
+        // sparks torn off, each at its own place and speed
+        for (int k = 0; k < 60; k++) {
+            double life = (t * (0.035 + 0.03 * hash(k + 1400)) + hash(k + 1401)) % 1.0;
+            double y = 31 * hash(k + 1402), side = (hash(k + 1403) - 0.5) * 2;
+            double x = side * (hullAt(y) * (1 - life * 0.6) + 0.4), z = -life * (6 + 14 * hash(k + 1404)), r = 0.09 * (1 - life * 0.6);
+            int c = argb(235 * power * (1 - life), life < 0.35 ? 0xFFF4C0 : 0xFF9030), none = argb(0, 0xFF5010);
+            both(q, quad(new double[] {x - r, y, z}, new double[] {x, y - r, z}, new double[] {x, y, z - 1.2}, new double[] {x, y + r, z}),
+                    new int[] {c, c, none, c});
+        }
     }
+
+    private static double smooth(double k) { k = Math.max(0, Math.min(1, k)); return k * k * (3 - 2 * k); }
+
+    /** Smooth random noise 0 to 1: no period that can be seen. */
+    private static double noise(double x, double y, double z) {
+        long i = (long) Math.floor(x), j = (long) Math.floor(y), k = (long) Math.floor(z);
+        double fx = smooth(x - i), fy = smooth(y - j), fz = smooth(z - k), out = 0;
+        for (int c = 0; c < 8; c++) {
+            int a = c & 1, b = c >> 1 & 1, d = c >> 2;
+            out += hash((i + a) * 73856093L ^ (j + b) * 19349663L ^ (k + d) * 83492791L) * (a == 1 ? fx : 1 - fx) * (b == 1 ? fy : 1 - fy) * (d == 1 ? fz : 1 - fz);
+        }
+        return out;
+    }
+
     private static double hullAt(double y) { return BigModel.hull((float) (Math.min(30, Math.max(0, y)) * 16)) / 16.0; }
     private static double ends(double y) { return Math.max(0, Math.min(1, Math.min((y + 0.4) / 3, (31.2 - y) / 2))); }
     /** How far in front of the axis the shock stands at height y. */

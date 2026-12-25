@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.rail;
 
 import net.indcomplex.core.ChunkGate;
@@ -173,7 +174,7 @@ final class LineBuilder {
             for (int y = gy + 1; y < ytop; y++) set(X, y, Z, Blocks.COARSE_DIRT.defaultBlockState());
             if (ytop > gy + 1) set(X, ytop - 1, Z, ballast(8));
         }
-        if (crossing && o <= 3.1) {       // n_visual: a deck flush with the road over the whole bed (it used to be covered by ballast: a step in the road)
+        if (o <= 3.1 && (crossing || road(get(X, gy, Z)) && Math.abs(gy + 1 - (p - 0.2)) <= 1.3)) {       // n_visual: a deck flush with the road over the whole bed (it used to be covered by ballast: a step in the road)
             set(X, ytop, Z, layers > 4 ? Blocks.DARK_OAK_PLANKS.defaultBlockState() : Blocks.DARK_OAK_SLAB.defaultBlockState());
             set(X, ytop - 1, Z, Blocks.DARK_OAK_PLANKS.defaultBlockState());
         }

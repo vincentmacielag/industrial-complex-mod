@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.moon2;
 
 import net.indcomplex.core.Checks;
@@ -25,6 +26,42 @@ import java.util.UUID;
 /** /indc check moon2. Records in memory, blocks high in the moon sky, cleaned up after. */
 final class Moon2Check {
     private Moon2Check() {}
+
+    /** Load and take back with a stand-in player at a made-up gantry: the record has to reach the disk within two seconds. */
+    private static void station(Checks.Report r) {
+        var p = net.neoforged.neoforge.common.util.FakePlayerFactory.get(r.server.overworld(),
+                new com.mojang.authlib.GameProfile(UUID.nameUUIDFromBytes("indc-station".getBytes()), "indc_station"));
+        BlockPos g = new BlockPos(29_000_000, -2000, 29_000_000);
+        String key = Long.toString(g.asLong());
+        p.getInventory().clearContent();
+        p.getInventory().add(new ItemStack(Moonbase.STATION.get()));
+        String said = Station.act(p, g, "p:indc-check", "station_load");
+        r.check("station module loads and leaves the pockets", Station.loaded(r.server, g) && p.getInventory().isEmpty(), said);
+        r.after(60, () -> {
+            r.check("station load is on disk without an autosave", onDisk(r, key));
+            for (int i = 0; i < 36; i++) p.getInventory().items.set(i, new ItemStack(Items.COBBLESTONE, 64));
+            Station.act(p, g, "p:indc-check", "station_back");
+            r.check("a full inventory keeps the module on the gantry", Station.loaded(r.server, g));
+            p.getInventory().clearContent();
+            Station.act(p, g, "p:indc-check", "station_back");
+            r.check("station module comes back once", !Station.loaded(r.server, g) && p.getInventory().countItem(Moonbase.STATION.get().asItem()) == 1);
+            r.after(60, () -> {
+                r.check("station take back is on disk without an autosave", !onDisk(r, key));
+                p.getInventory().clearContent();
+                r.done();
+            });
+        });
+    }
+
+    private static boolean onDisk(Checks.Report r, String key) {
+        var file = r.server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT).resolve("data").resolve("indcomplex_moon2.dat");
+        try {
+            return java.nio.file.Files.exists(file) && net.minecraft.nbt.NbtIo.readCompressed(file, net.minecraft.nbt.NbtAccounter.unlimitedHeap())
+                    .getCompound("data").toString().contains(key);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
 
     static void run(Checks.Report r) {
         for (String id : Moon2.MADE) {
@@ -65,6 +102,6 @@ final class Moon2Check {
         Visuals.shell(moon, c, 4);
         r.check("ship shell is solid", moon.getBlockState(c.above(2)).is(Moon2.SHELL.get()));
         for (BlockPos q : BlockPos.betweenClosed(c.offset(-2, 0, -2), c.offset(2, 3, 2))) moon.removeBlock(q, false);
-        r.done();
+        station(r);
     }
 }

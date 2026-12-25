@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.military;
 
 import net.minecraft.core.BlockPos;
@@ -49,6 +50,7 @@ public final class Canvas {
     private final boolean live;
     public final net.indcomplex.core.Ground.Blend blend;
     private boolean padded;
+    boolean noSkirt;
 
     /** (wx,wz) = min corner of the rotated footprint, wy = world y of local y=0. */
     public Canvas(WorldGenLevel lv, BoundingBox clip, int wx, int wy, int wz, int sx, int sz, Rotation rot, long seed) {
@@ -345,7 +347,7 @@ public final class Canvas {
 
     /** Re-apply neighbour-dependent shapes (panes, bars, fences, walls, stairs) once everything is placed. */
     /** Blend the land around the whole footprint (outside it only). Safe to call for a canvas whose footprint misses the clip. */
-    public void skirt() { blend.ring(wx, wz, wx + ww() - 1, wz + wd() - 1); }
+    public void skirt() { if (!noSkirt) blend.ring(wx, wz, wx + ww() - 1, wz + wd() - 1); }
     public void finish() {
         if (padded) { padded = false; skirt(); }
         fixDoors();

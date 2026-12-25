@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.hq;
 
 import net.indcomplex.business.BizData;
@@ -266,7 +267,7 @@ final class HqTabs {
             for (IndustrialNpc n : lv.getEntities(EntityTypeTest.forClass(IndustrialNpc.class), n -> p.getUUID().equals(n.owner()) && !n.isRemoved())) {
                 seen.add(n.getUUID().toString());
                 CompoundTag id = str("id", n.getUUID().toString());
-                out.add(row(n.getUUID().toString(), n.npcName() + ", " + n.role(), (n.isPaused() ? "Paused" : "Working") + ". " + Money.fmt(n.wage()) + " a day.",
+                out.add(row(n.getUUID().toString(), n.npcName() + ", " + net.indcomplex.chips.FabRole.title(n.role()), (n.isPaused() ? "Paused" : "Working") + ". " + Money.fmt(n.wage()) + " a day.",
                         n.isPaused() ? n.npcName() + " is paused." : "",
                         n.isPaused() ? act("resume", "Back to work", id) : act("pause", "Pause", id), sure("fire", "Let go", id)));
             }
@@ -286,7 +287,7 @@ final class HqTabs {
         if (cache != null) for (var e : cache.entrySet()) {
             if (seen.contains(e.getKey())) continue;
             CompoundTag c = e.getValue(), id = str("id", e.getKey());
-            out.add(row(e.getKey(), c.getString("name") + ", " + c.getString("role"), "Far away near " + c.getInt("px") + " " + c.getInt("pz") + ". A change here is queued.", "",
+            out.add(row(e.getKey(), c.getString("name") + ", " + net.indcomplex.chips.FabRole.title(c.getString("role")), "Far away near " + c.getInt("px") + " " + c.getInt("pz") + ". A change here is queued.", "",
                     act("pause", "Pause", id), act("resume", "Back to work", id), sure("fire", "Let go", id)));
         }
         return out;

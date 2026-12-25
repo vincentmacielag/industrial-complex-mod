@@ -26,7 +26,7 @@ Multiplayer: the server needs the same jar (NeoForge server, 6 GB or more).
 
 ## Source code
 
-The code here is version 0.3.8, the same version as the download. All textures, models, buildings and sounds were made for this mod.
+The code here is version 0.4.0, the same version as the download. All textures, models, buildings and sounds were made for this mod.
 
 - `src/main/java`: the mod code
 - `src/main/resources`: textures, models, buildings, maps, recipes and text

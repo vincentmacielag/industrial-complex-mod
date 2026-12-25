@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.estate;
 
 import net.indcomplex.IndComplex;
@@ -170,6 +171,7 @@ public class HangarScreen extends FitScreen {
         net.indcomplex.client.map.MapData.poll();   // maptrue: the roads that stand (the picture has none)
         net.indcomplex.client.map.MapPen.roads(g, MAP / (double) SPAN, ml - ORG * (MAP / (double) SPAN), mt - ORG * (MAP / (double) SPAN), ml, mt, ml + MAP, mt + MAP);
         g.renderOutline(ml - 1, mt - 1, MAP + 2, MAP + 2, LINE);
+        g.fill(sx(ml, 0) - 2, sx(mt, 0) - 2, sx(ml, 0) + 3, sx(mt, 0) + 3, 0xFFFDE047);
         CompoundTag sel = airports.getCompound(0);
         for (int i = 0; i < airports.size(); i++) if (airports.getCompound(i).getString("id").equals(chosen)) sel = airports.getCompound(i);
         for (int i = airports.size() - 1; i >= -1; i--) {   // the chosen one last, on top

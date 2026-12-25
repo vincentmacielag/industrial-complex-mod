@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.factions;
 
 import net.indcomplex.IndComplex;
@@ -801,6 +802,7 @@ final class Roads {
         for (int[] c : cols.get(i)) {
             int x = c[0], z = c[1], L = c[2], kind = c[3];
             if (isProt(x, z) || isOwned(x, z)) continue;   // a building, a station or somebody's land: the road stops at it
+            if (kind == 0 && RoadRepair.deck(lv, x, z, L / 2.0)) { builtCols++; continue; }
             boolean even = (L & 1) == 0;
             int y = even ? (L - 2) / 2 : (L - 1) / 2;
             if (kind == 0 && !wetT[c[4]]) {   // dry road: never lower than the natural ground of its own column (no trench), rail and track bed stay as they are

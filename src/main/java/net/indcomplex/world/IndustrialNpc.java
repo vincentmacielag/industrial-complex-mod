@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.world;
 import net.minecraft.util.Mth;
 import net.minecraft.ChatFormatting;
@@ -64,6 +65,13 @@ public class IndustrialNpc extends PathfinderMob {
     private BlockPos lastAt; private int stillSecs;
     public final net.indcomplex.orders.WorkerJob order = new net.indcomplex.orders.WorkerJob(this);   // open orders
     public UUID owner() { return owner; }
+    public final java.util.Map<BlockPos, net.indcomplex.orders.WorkerJob> fab = new java.util.LinkedHashMap<>();
+    /** The machines this worker runs. */
+    public java.util.List<BlockPos> stations() { return machine != null ? java.util.List.of(machine) : java.util.List.copyOf(fab.keySet()); }
+    /** The ids their order tasks are held under. */
+    public java.util.List<UUID> stationIds() {
+        return machine != null ? java.util.List.of(getUUID()) : fab.keySet().stream().map(b -> net.indcomplex.chips.FabCrew.stationId(getUUID(), b)).toList();
+    }
     public BlockPos homePos() { return home; }
     public boolean isHired() { return owner != null; }
     public boolean isGuardWorker() { return owner != null && role().equals("guard"); }
@@ -153,6 +161,10 @@ public class IndustrialNpc extends PathfinderMob {
                     .withClickEvent(new net.minecraft.network.chat.ClickEvent(net.minecraft.network.chat.ClickEvent.Action.RUN_COMMAND, "/indcwork fire " + getUUID()))));
             return InteractionResult.CONSUME;
         }
+        if (getTags().contains("indc_venue_er") || getTags().contains("indc_venue_kart")) {
+            net.indcomplex.plants.PlantsNet.show(sp, getTags().contains("indc_venue_er") ? "venue_er" : "venue_kart", blockPosition());
+            return InteractionResult.CONSUME;
+        }
         if (getTags().contains("indc_clerk") && company().equals("port_authority")) {   // the clerk sells the same tickets as the nearest counter
             net.minecraft.core.BlockPos counter = null;
             for (var at : net.minecraft.core.BlockPos.betweenClosed(blockPosition().offset(-4, -2, -4), blockPosition().offset(4, 2, 4)))
@@ -187,7 +199,7 @@ public class IndustrialNpc extends PathfinderMob {
     /** Every way out that destroys the worker (fired, quit, unpaid, killed, discarded) ends here. Chunk unload and server stop keep the save. */
     @Override public void remove(RemovalReason reason) {
         if (reason.shouldDestroy() && getPersistentData().getBoolean("indc_moving")) { super.remove(reason); return; }
-        if (reason.shouldDestroy()) { order.gone(); returnCarried(); }
+        if (reason.shouldDestroy()) { order.gone(); net.indcomplex.chips.FabCrew.gone(this); net.indcomplex.chips.FabCrew.forget(this); returnCarried(); }
         if (reason.shouldDestroy() && role().equals("sorter")) net.indcomplex.estate.Sorters.gone(this);
         super.remove(reason);
     }
@@ -195,9 +207,9 @@ public class IndustrialNpc extends PathfinderMob {
     // ---------------------------------------------------------------- open orders
     /** A loader or hauler nobody gave a route: they work for the open orders. */
     public boolean carriesForOrders() {
-        return net.indcomplex.core.Lanes.on("robots") && isHired() && machine == null && (role().equals("loader") || role().equals("hauler")) && src == null && dst == null && !oldRoute;
+        return net.indcomplex.core.Lanes.on("robots") && isHired() && machine == null && (role().equals("loader") || role().equals("hauler") || net.indcomplex.chips.FabRole.porter(role()) && net.indcomplex.chips.FabCrew.on()) && src == null && dst == null && !oldRoute;
     }
-    public boolean takesOrders() { return net.indcomplex.core.Lanes.on("robots") && !isRemoved() && isHired() && !paused && (machine != null || carriesForOrders()); }
+    public boolean takesOrders() { return net.indcomplex.core.Lanes.on("robots") && !isRemoved() && isHired() && !paused && (machine != null || carriesForOrders() || net.indcomplex.chips.FabCrew.station(this)); }
     /** The stack goes into the hand; {@code at} = where it goes back to if the worker is let go. */
     public void orderCarry(ItemStack stack, BlockPos at) {
         if (at != null) from = at;
@@ -230,6 +242,8 @@ public class IndustrialNpc extends PathfinderMob {
     }
 
     public int wage() {
+        var fabRole = net.indcomplex.chips.FabRole.of(role());
+        if (fabRole != null) return fabRole.wage;
         return net.indcomplex.prog3.Workers.wageMult(this) * switch (role()) { case "loader" -> WorldConfig.LOADER_WAGE.get(); case "hauler" -> WorldConfig.HAULER_WAGE.get();
             case "salesperson" -> WorldConfig.SALES_WAGE.get(); case "guard" -> WorldConfig.GUARD_WAGE.get();
             case "welder", "aircraft_tech" -> net.indcomplex.shop.ShopServer.wage(role());
@@ -241,9 +255,11 @@ public class IndustrialNpc extends PathfinderMob {
     public String stuck() { return tickCount < gaveUpUntil ? "Waiting: " + cantReach : ""; }
 
     String statusLine() {
-        String r = role().substring(0, 1).toUpperCase() + role().substring(1);
+        var fabRole = net.indcomplex.chips.FabRole.of(role());
+        String r = fabRole != null ? fabRole.title : role().substring(0, 1).toUpperCase() + role().substring(1);
         StringBuilder b = new StringBuilder(npcName() + " (" + r + ", $" + wage() + "/day" + (paused ? ", PAUSED" : "") + ")");
         if (role().equals("sorter")) b.append(". ").append(net.indcomplex.estate.Sorters.status(this));
+        else if (net.indcomplex.chips.FabRole.of(role()) != null) b.append(". ").append(net.indcomplex.chips.FabCrew.status(this)).append(".");
         else if (usesRoute()) b.append(". ").append(jobText());
         else if (!stuck().isEmpty()) b.append(". ").append(stuck());
         else {
@@ -345,6 +361,7 @@ public class IndustrialNpc extends PathfinderMob {
             machine = ctl; home = ctl; getNavigation().stop();
             return npcName() + " now tends the machine at " + ctl.toShortString() + ".";
         }
+        if (net.indcomplex.chips.FabRole.of(role()) != null) return npcName() + " works the whole factory and needs no route.";
         if (role().equals("guard")) { home = pos.above(); return npcName() + " will guard " + pos.toShortString() + "."; }
         BlockPos target = TaskClipboardItem.controllerAt(sl, pos) != null ? TaskClipboardItem.controllerAt(sl, pos) : pos;
         if (handlerAt(sl, target) == null) return "That block holds no items. Sneak + right-click a chest or machine.";
@@ -397,8 +414,9 @@ public class IndustrialNpc extends PathfinderMob {
     // ---------------------------------------------------------------- machinist
     public void hire(BlockPos controller, UUID owner, long day) {
         this.machine = controller; this.owner = owner; this.lastPayDay = day; this.home = controller;
+        net.indcomplex.hq.my.Payer.mark(this);
     }
-    public void hireWorker(UUID owner, long day, BlockPos home) { this.owner = owner; this.lastPayDay = day; this.home = home; this.hiredAt = home; }
+    public void hireWorker(UUID owner, long day, BlockPos home) { this.owner = owner; this.lastPayDay = day; this.home = home; this.hiredAt = home; net.indcomplex.hq.my.Payer.mark(this); }
 
     private BlockPos hiredAt;   // where to go back to (home moves to the machine it tends)
     private int gaveUpUntil;
@@ -436,7 +454,7 @@ public class IndustrialNpc extends PathfinderMob {
     public boolean isPaused() { return paused; }
     public void setPaused(boolean v) {
         paused = v;
-        if (v) { getNavigation().stop(); order.gone(); }
+        if (v) { getNavigation().stop(); order.gone(); net.indcomplex.chips.FabCrew.gone(this); }
         else if (machine != null && level() instanceof ServerLevel sl && net.indcomplex.core.ChunkGate.has(sl, machine)
                 && sl.getBlockEntity(machine) instanceof ProductionMachineBlockEntity pm) pm.allowOrders();
     }
@@ -466,6 +484,7 @@ public class IndustrialNpc extends PathfinderMob {
         if (level().isClientSide || !isHired() || !(level() instanceof ServerLevel sl)) return;
         if (tickCount % 20 != 0) return;
         net.indcomplex.prog3.Workers.tick(this, sl);
+        if (net.indcomplex.chips.FabCrew.letGo(this)) return;
         if (machine != null) {
             if (!net.indcomplex.core.ChunkGate.has(sl, machine)) return;
             ProductionMachineBlockEntity be = machineBe();
@@ -483,7 +502,9 @@ public class IndustrialNpc extends PathfinderMob {
         BlockPos walk = workTarget();
         stillSecs = walk != null && blockPosition().equals(lastAt) && distanceToSqr(walk.getX() + 0.5, walk.getY(), walk.getZ() + 0.5) > 4 ? stillSecs + 1 : 0;
         lastAt = blockPosition();
-        if (paused) { order.gone(); return; }
+        if (tickCount % 40 == 0 && net.indcomplex.chips.FabCrew.note(this)) return;
+        if (paused) { order.gone(); net.indcomplex.chips.FabCrew.gone(this); return; }
+        if (net.indcomplex.chips.FabRole.of(role()) != null && !net.indcomplex.chips.FabRole.porter(role())) { if (tickCount % 40 == 0) net.indcomplex.chips.FabCrew.work(this, sl); return; }
         if (carriesForOrders()) { if (tickCount % (role().equals("loader") ? 40 : 20) == 0) order.carry(sl); return; }
         switch (role()) {
             case "loader" -> { if (tickCount % 40 == 0 && routeByHand) loaderStep(sl); }
@@ -599,16 +620,21 @@ public class IndustrialNpc extends PathfinderMob {
             if (!net.indcomplex.estate.Sorters.listed(this)) { quit("there is no plot left to sort"); return; }
             if (!net.indcomplex.estate.Estate.on()) { lastPayDay = day; owedDays = 0; return; }   // does no work, costs nothing
         }
+        if (net.indcomplex.chips.FabRole.of(role()) != null && !net.indcomplex.chips.FabCrew.on()) { lastPayDay = day; owedDays = 0; return; }
         if (lastPayDay < 0) lastPayDay = day;
-        if (day > lastPayDay) { owedDays += (int) (day - lastPayDay); lastPayDay = day; }
+        if (day > lastPayDay) { owedDays += net.indcomplex.chips.FabRole.of(role()) != null ? 1 : (int) (day - lastPayDay); lastPayDay = day; }
         if (owedDays <= 0) return;
         ServerPlayer p = owner == null ? null : sl.getServer().getPlayerList().getPlayer(owner);
         if (p == null) return;
+        if (net.indcomplex.chips.FabRole.of(role()) != null && !net.indcomplex.chips.FabCrew.hasMachine(this)) { owedDays = 0; return; }
+        if (net.indcomplex.hq.my.Payer.lost(sl.getServer(), this)) { quit("you have no right to the land they were hired for any more"); return; }
         long amount = (long) owedDays * wage();
-        if (Hooks.charge.charge(p, amount, "Wages: " + npcName())) {
+        String from = net.indcomplex.hq.my.Payer.wageAccount(sl.getServer(), this);
+        java.util.function.Supplier<Boolean> pay = () -> Hooks.charge.charge(p, amount, "Wages: " + npcName());
+        if (from == null ? pay.get() : net.indcomplex.manage.Crew.as(p, from, pay)) {
             owedDays = 0;
         } else {
-            p.sendSystemMessage(Component.literal(npcName() + " quit: you couldn't pay $" + amount + " in wages."));
+            p.sendSystemMessage(Component.literal(npcName() + " quit: " + (from != null && from.startsWith("b:") ? "the company" : "you") + " couldn't pay $" + amount + " in wages."));
             discard();
         }
     }

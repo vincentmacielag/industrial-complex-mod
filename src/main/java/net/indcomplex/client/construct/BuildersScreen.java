@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.construct;
 
 import net.indcomplex.client.news.TabletApps;
@@ -42,11 +43,26 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
     private static ListTag list(String k) { return ConstructClient.last.getList(k, Tag.TAG_COMPOUND); }
     private static CompoundTag find(String list, String id) { for (Tag t : list(list)) if (((CompoundTag) t).getString("id").equals(id)) return (CompoundTag) t; return null; }
 
+    private static boolean isLook(String id) { return id.matches("estate_(warehouse|jet|aircraft)_[a-d]"); }
+    private static String family(String id) { return isLook(id) ? id.substring(0, id.length() - 1) : id; }
+    private static String rowName(CompoundTag c) {
+        String n = c.getString("label");
+        return isLook(c.getString("id")) && n.contains(": ") ? n.substring(0, n.indexOf(": ")) : n;
+    }
+    private List<CompoundTag> rows() {
+        List<CompoundTag> out = new ArrayList<>();
+        for (Tag t : list(tab.equals("walls") ? "walls" : "pieces")) {
+            String id = ((CompoundTag) t).getString("id");
+            if (!isLook(id) || id.endsWith("_a")) out.add((CompoundTag) t);
+        }
+        return out;
+    }
+
     private CompoundTag selected() {
         boolean w = tab.equals("walls");
         CompoundTag c = find(w ? "walls" : "pieces", w ? wall : piece);
-        if (c == null && !list(w ? "walls" : "pieces").isEmpty()) {
-            c = list(w ? "walls" : "pieces").getCompound(0);
+        if (c == null && !rows().isEmpty()) {
+            c = rows().get(0);
             if (w) wall = c.getString("id"); else piece = c.getString("id");
         }
         return c;
@@ -90,12 +106,18 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
         ListTag styles = sel.getList("styles", Tag.TAG_STRING);
         List<Integer> looks = tab.equals("walls") ? List.of() : Looks.of(sel.getString("id"));
         nations = Math.max(1, styles.size());
-        if (!looks.isEmpty())
+        String id = sel.getString("id");
+        int wide = !looks.isEmpty() || LookPictures.has(id) ? 144 : 230;
+        if (isLook(id)) {
+            String full = sel.getString("label");
+            button("Look: " + full.substring(full.indexOf(": ") + 2), rx, py + 110, 144, true,
+                    () -> { piece = family(id) + (char) ('a' + (id.charAt(id.length() - 1) - 'a' + 1) % 4); rebuildWidgets(); });
+        } else if (!looks.isEmpty())
             button(look(looks) == 0 && styles.size() > 1 ? "Style: " + nice(net.indcomplex.world.NationArt.shown(styles.getString(Math.floorMod(style, styles.size()))))
                     : "Look: " + LookPictures.shortName(look(looks)), rx, py + 110, 144, true,
                     () -> { lookIx++; int i = Math.floorMod(lookIx, nations + looks.size()); style = i < nations ? i : 0; rebuildWidgets(); });
         else if (!tab.equals("walls") && styles.size() > 1)
-            button("Style: " + nice(net.indcomplex.world.NationArt.shown(styles.getString(Math.floorMod(style, styles.size())))), rx, py + 110, 230, true, () -> { style++; rebuildWidgets(); });
+            button("Style: " + nice(net.indcomplex.world.NationArt.shown(styles.getString(Math.floorMod(style, styles.size())))), rx, py + 110, wide, true, () -> { style++; rebuildWidgets(); });
         ListTag eq = sel.getList("eq", Tag.TAG_COMPOUND);
         if (!tab.equals("walls") && !eq.isEmpty()) {
             CompoundTag pk = equipment(sel);
@@ -159,9 +181,9 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
     @Override protected boolean click(double mx, double my, int button) {
         if (!tab.equals("jobs") && mx >= px + 6 && mx < px + 152 && my >= py + 28 && my < py + 28 + ROWS * 14) {
             int i = (int) ((my - py - 28) / 14) + scroll;
-            ListTag l = list(tab.equals("walls") ? "walls" : "pieces");
+            List<CompoundTag> l = rows();
             if (i < l.size()) {
-                if (tab.equals("walls")) wall = l.getCompound(i).getString("id"); else piece = l.getCompound(i).getString("id");
+                if (tab.equals("walls")) wall = l.get(i).getString("id"); else piece = l.get(i).getString("id");
                 tier = style = lookIx = 0; rebuildWidgets(); return true;
             }
         }
@@ -169,7 +191,7 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
     }
 
     @Override protected boolean wheel(double mx, double my, double dx, double dy) {
-        int max = tab.equals("jobs") ? list("jobs").size() - JOBS : list(tab.equals("walls") ? "walls" : "pieces").size() - ROWS;
+        int max = tab.equals("jobs") ? list("jobs").size() - JOBS : rows().size() - ROWS;
         int before = scroll;
         scroll = Math.max(0, Math.min(scroll - (int) Math.signum(dy), Math.max(0, max)));
         if (before != scroll && tab.equals("jobs")) rebuildWidgets();
@@ -220,20 +242,20 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
 
     private void catalogue(GuiGraphics g) {
         boolean walls = tab.equals("walls");
-        ListTag l = list(walls ? "walls" : "pieces");
+        List<CompoundTag> l = rows();
         CompoundTag sel = selected();
         g.fill(px + 6, py + 26, px + 152, py + H - 6, PANEL);
         for (int i = 0; i < ROWS && i + scroll < l.size(); i++) {
-            CompoundTag c = l.getCompound(i + scroll);
+            CompoundTag c = l.get(i + scroll);
             int y = py + 28 + i * 14;
-            boolean on = sel != null && c.getString("id").equals(sel.getString("id"));
+            boolean on = sel != null && family(c.getString("id")).equals(family(sel.getString("id")));
             if (on) g.fill(px + 7, y, px + 151, y + 13, 0xFF2B3A52);
-            g.drawString(font, cut(c.getString("label"), 138), px + 10, y + 3, on ? TEXT : 0xFFCBD5E1, false);
+            g.drawString(font, cut(rowName(c), 138), px + 10, y + 3, on ? TEXT : 0xFFCBD5E1, false);
         }
         bar(g, l.size(), ROWS, px + 153, py + 28, ROWS * 14);
         if (sel == null) return;
         int rx = px + 160;
-        g.drawString(font, cut(sel.getString("label"), 232), rx, py + 28, TEXT, false);
+        g.drawString(font, cut(rowName(sel), 232), rx, py + 28, TEXT, false);
         g.drawString(font, walls ? "Wall with one gate" : cut(sel.getString("group"), 232), rx, py + 40, DIM, false);
         g.drawString(font, cut(sel.getList("tiers", Tag.TAG_STRING).getString(Math.min(tier, tiers(sel) - 1)), 232), rx, py + 77, DIM, false);
         List<CompoundTag> firms = firmsFor(sel);
@@ -241,10 +263,12 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
         CompoundTag firm = firms.get(Math.floorMod(firmIx, firms.size()));
         int y = py + 134;
         List<Integer> looks = walls ? List.of() : Looks.of(sel.getString("id"));
-        int low = looks.isEmpty() ? 0 : 6;
-        if (!looks.isEmpty()) LookPictures.draw(g, sel.getString("id"), look(looks), rx + 150, py + 110, 80, 60);
-        for (var line : font.split(Component.literal(firm.getString("blurb")), looks.isEmpty() ? 232 : 144)) { if (!looks.isEmpty() && y > py + 162) break;
-            g.drawString(font, line, rx, y, DIM, false); y += 10; }
+        boolean pic = !looks.isEmpty() || LookPictures.has(sel.getString("id"));
+        int low = pic ? 6 : 0;
+        if (pic) LookPictures.draw(g, sel.getString("id"), looks.isEmpty() ? 0 : look(looks), rx + 150, py + 110, 80, 60);
+        String note = sel.getString("note");
+        for (var line : font.split(Component.literal(note.isEmpty() ? firm.getString("blurb") : note), pic ? 144 : 232)) { if (pic && y > py + 162) break;
+            g.drawString(font, line, rx, y, note.isEmpty() ? DIM : TEXT, false); y += 10; }
         long price = ConstructClient.price(sel.getLongArray("base")[Math.min(tier, tiers(sel) - 1)], firm.getDouble("mult"));
         if (walls) {
             g.drawString(font, ConstructClient.money(price) + " per block", rx, py + 166, GREEN, false);

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.garrison;
 
 import net.indcomplex.garrison.AmmoDumpBE;
@@ -72,6 +73,8 @@ public class GarrisonScreen extends net.indcomplex.client.news.FitScreen {
             b.setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal(
                     "All your daily wages go from " + cash(st.getInt("wages")) + " to " + cash(st.getInt("wages") + wage) + ".")));
             b.active = at.getInt("n") < at.getInt("cap") && st.getInt("count") < st.getInt("max") && st.getLong("money") >= price;
+            if (!b.active && net.indcomplex.core.Lanes.on("menus")) b.setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal(
+                    at.getInt("n") >= at.getInt("cap") ? "This site has no room for more guards." : st.getInt("count") >= st.getInt("max") ? "You are at your staff limit." : "You need " + cash(price) + ".")));
             addRenderableWidget(b);
         }
     }
@@ -106,6 +109,12 @@ public class GarrisonScreen extends net.indcomplex.client.news.FitScreen {
     private CompoundTag target() { CompoundTag t = new CompoundTag(); t.putBoolean("all", all); if (sel != null) t.putUUID("id", sel); return t; }
     private void button(String label, int x, int y, int w, Runnable r) {
         addRenderableWidget(Button.builder(Component.literal(label), b -> r.run()).bounds(x, y, w, 16).build());
+    }
+    /** The row as shown now is a guard still waiting to report. */
+    private boolean waiting(UUID id) {
+        ListTag l = st.getList("staff", 10);
+        for (int i = 0; i < l.size(); i++) if (l.getCompound(i).hasUUID("id") && l.getCompound(i).getUUID("id").equals(id)) return l.getCompound(i).getString("kind").equals("wait");
+        return false;
     }
     private ListTag list() { return st.getList(isDump() ? "items" : tab.equals("ammo") ? "devices" : "staff", 10); }
     private int rows() { return isDump() ? 9 : tab.equals("ammo") ? 10 : 6; }
@@ -149,7 +158,7 @@ public class GarrisonScreen extends net.indcomplex.client.news.FitScreen {
             String[][] orders = {{"post", "Post here"}, {"follow", "Follow"}, {"patrol", "Patrol"}, {"crew", "Crew post"}};
             for (int i = 0; i < 4; i++) { String o = orders[i][0]; button(orders[i][1], x0 + 8 + i * 92, y + 19, 88, () -> { CompoundTag t = target(); t.putString("o", o); send("order", t); }); }
             button(all ? "Applies to: ALL guards" : "Applies to: selected", x0 + 8, y + 38, 180, () -> { all = !all; rebuildWidgets(); });
-            button("Dismiss selected", x0 + W - 128, y + 38, 120, () -> { if (sel != null) { CompoundTag t = target(); t.putBoolean("all", false); send("dismiss", t); sel = null; } });
+            button("Dismiss selected", x0 + W - 128, y + 38, 120, () -> { if (sel != null) { CompoundTag t = target(); t.putBoolean("all", false); if (waiting(sel)) t.putBoolean("waiting", true); send("dismiss", t); sel = null; } });
         }
     }
 

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.company;
 
 import net.indcomplex.business.BizData;
@@ -84,6 +85,8 @@ public final class CompanySales {
         ed.add(buyer, -s.price, "Bought the company " + b.name, day);
         ed.add(s.seller, s.price, "Sold the company " + b.name, day);
         String sellerName = b.nameOf(s.seller);
+        var live = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
+        if (live != null && BizData.get(live) == bd) net.indcomplex.estate.Estate.companyGone(live, bizId);
         b.members.remove(s.seller); b.share.clear(); b.limit.clear();
         b.empLimit = 0;
         b.members.put(buyer, BizData.OWNER); b.names.put(buyer, buyerName); b.share.put(buyer, 100);

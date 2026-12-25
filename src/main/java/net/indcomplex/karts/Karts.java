@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.karts;
 
 import net.indcomplex.core.Checks;
@@ -143,6 +144,16 @@ public final class Karts {
         if (p.getVehicle() instanceof net.indcomplex.vehicles.LandVehicle l && !(l instanceof KartEntity) && net.indcomplex.rides.Rides.on()
                 && l.getControllingPassenger() == p) return l;
         return p.getVehicle() instanceof KartEntity k && k.getControllingPassenger() == p ? k : null;
+    }
+
+    public static void publicTrack(net.minecraft.server.level.ServerLevel l, TrackData data, net.minecraft.core.BlockPos board, List<net.minecraft.core.BlockPos> starts) {
+        TrackData.Track t = data.make(l, board);
+        t.owner = new java.util.UUID(0, 0);
+        if (!t.gates.isEmpty()) return;
+        for (net.minecraft.core.BlockPos p : starts) {
+            String no = TimingWrenchItem.addGate(l, data, t, p);
+            if (no != null) net.indcomplex.IndComplex.LOG.warn("public track: no gate at {}: {}", p.toShortString(), no);
+        }
     }
 
     static boolean isKartItem(ItemStack s) { return s.getItem() instanceof KartItem; }

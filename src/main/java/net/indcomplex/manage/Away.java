@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.manage;
 
 import com.mojang.authlib.GameProfile;
@@ -88,7 +89,9 @@ public final class Away {
 
     /** A stand-in with the owner's id, for work that is written for a player. It is in no player list and is never saved. */
     public static FakePlayer standIn(MinecraftServer s, UUID id) {
-        String name = s.getProfileCache() == null ? null : s.getProfileCache().get(id).map(GameProfile::getName).orElse(null);
+        String name = net.indcomplex.economy.EconData.get(s).names.get(id);
+        if ((name == null || name.isEmpty() || name.equals("Manager")) && s.getProfileCache() != null)
+            name = s.getProfileCache().get(id).map(GameProfile::getName).orElse(null);
         return FakePlayerFactory.get(s.overworld(), new GameProfile(id, name == null ? "Manager" : name));
     }
 

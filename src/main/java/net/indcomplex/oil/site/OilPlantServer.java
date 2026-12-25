@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.core.Lanes;
@@ -45,7 +46,8 @@ public final class OilPlantServer {
             case "limit" -> {
                 int i = 0;
                 while (i < LIMITS.length - 1 && LIMITS[i] != pl.limit[pr.ordinal()]) i++;
-                pl.limit[pr.ordinal()] = LIMITS[(i + 1) % LIMITS.length];
+                // LIMITS runs from most to least: "+" (dir 1) goes toward All it can, "-" toward Stop; the ends stay
+                pl.limit[pr.ordinal()] = LIMITS[Math.max(0, Math.min(LIMITS.length - 1, i - Integer.signum(d.getInt("dir"))))];
                 say = OilStaff.name(pr) + ": " + limitText(pl.limit[pr.ordinal()]) + ".";
             }
             case "barrel" -> {
@@ -111,7 +113,7 @@ public final class OilPlantServer {
             x.putBoolean("barrel", pl.barrels(pr));
             x.putInt("filler", s.atFiller[pr.ordinal()]);
             x.putInt("depot", s.depot[pr.ordinal()]);
-            x.putLong("price", OilStaff.unitPrice(pr, net.indcomplex.oil.FuelPrice.barrelAtDay(day) / (double) net.indcomplex.oil.FuelPrice.BASE_BARREL));
+            x.putLong("price", OilStaff.price(p.server, pr));
             x.putInt("sold", pr.perDay - sites.left(s.owner, pr, day));
             x.putInt("day", pr.perDay);
             stock.add(x);

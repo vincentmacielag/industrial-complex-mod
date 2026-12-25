@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.core.Lanes;
@@ -214,7 +215,7 @@ public final class OilUnits {
         return s.staff.contains(k == UnitKind.FILLER ? Role.BARREL_FILLER : Role.REFINERY_OPERATOR);
     }
 
-    private static List<String> active(RefinerySite s, OilPlantData.Plant pl, UnitKind k, long now) {
+    static List<String> active(RefinerySite s, OilPlantData.Plant pl, UnitKind k, long now) {
         List<String> l = new ArrayList<>();
         for (Map.Entry<String, UnitKind> e : new java.util.TreeMap<>(s.units).entrySet())
             if (e.getValue() == k && !pl.off.contains(e.getKey()) && (manned(s, k) || s.handRun.getOrDefault(e.getKey(), 0L) > now)) l.add(e.getKey());

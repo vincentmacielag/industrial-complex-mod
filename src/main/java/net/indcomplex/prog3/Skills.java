@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.prog3;
 
 import net.indcomplex.economy.ContractBoard;
@@ -39,7 +40,7 @@ public final class Skills {
         return switch (k) {
             case TURNING -> 0;
             case MILLING, ROUTER, GEAR -> 1;
-            case WELD, BEND, FORGE, TUBE, SAW, LASER, JET, PLASMA, CAST, MOLD, LAYUP, CURING, AEROFAB -> 2;
+            case WELD, BEND, FORGE, TUBE, SAW, LASER, JET, PLASMA, CAST, MOLD, LAYUP, CURING, AEROFAB, ROLL -> 2;
             case GRIND, EDM, HEAT, COAT -> 3;
             default -> 4;
         };

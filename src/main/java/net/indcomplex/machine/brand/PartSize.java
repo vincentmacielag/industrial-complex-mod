@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.machine.brand;
 
 /** Part size classes: S fits in a hand, M a forearm, L a car part, XL a hull or rotor shaft. */

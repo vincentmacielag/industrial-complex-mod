@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.automation;
 
 import net.indcomplex.machine.Job;
@@ -60,12 +61,21 @@ public abstract class AutomatonEntity extends PathfinderMob {
     static final EntityDataAccessor<ItemStack> D_CARRY = SynchedEntityData.defineId(AutomatonEntity.class, EntityDataSerializers.ITEM_STACK);
 
     public UUID owner;
+    static final EntityDataAccessor<Integer> D_NUM = SynchedEntityData.defineId(AutomatonEntity.class, EntityDataSerializers.INT);
+    private boolean numberChecked;
+    public int number() {
+        if (!numberChecked && !level().isClientSide() && getServer() != null && isAddedToLevel()) {
+            numberChecked = true;
+            entityData.set(D_NUM, net.indcomplex.orders.RobotList.get(getServer()).number(getServer(), getUUID(), entityData.get(D_NUM)));
+        }
+        return entityData.get(D_NUM);
+    }
     private final RobotPathing pathing = new RobotPathing(this, () -> owner);   // the owner's wooden doors, gates and garage doors
 
     @Override protected net.minecraft.world.entity.ai.navigation.PathNavigation createNavigation(Level level) {
         return RobotPathing.navigation(this, level, () -> owner);
     }
-    @Override public void tick() { super.tick(); pathing.tick(); }
+    @Override public void tick() { super.tick(); number(); pathing.tick(); }
     public String ownerName = "";
     public BlockPos posA, posB, dock;
     public final List<BlockPos> machines = new ArrayList<>();
@@ -156,7 +166,7 @@ public abstract class AutomatonEntity extends PathfinderMob {
 
     @Override protected void defineSynchedData(SynchedEntityData.Builder b) {
         super.defineSynchedData(b);
-        b.define(D_BAT, 1000).define(D_STATE, 0).define(D_MODE, 0).define(D_CARRY, ItemStack.EMPTY);
+        b.define(D_BAT, 1000).define(D_STATE, 0).define(D_MODE, 0).define(D_CARRY, ItemStack.EMPTY).define(D_NUM, 0);
     }
 
     String waitReason = "";
@@ -166,7 +176,7 @@ public abstract class AutomatonEntity extends PathfinderMob {
     /** Works on the owner's orders (the default), else keeps the chosen parts running. */
     boolean onOrders() { return getServer() != null && net.indcomplex.orders.OrderManager.get(getServer()).worksOnOrders(getUUID()); }
     private String shownStatus = "";
-    public String label() { return getType().getDescription().getString(); }
+    public String label() { int n = number(); return getType().getDescription().getString() + (n > 0 ? " #" + n : ""); }
     private String describe(BlockPos p) {
         if (p == null) return "?";
         if (Links.isMachine(level(), p)) return "the machine";
@@ -352,6 +362,7 @@ public abstract class AutomatonEntity extends PathfinderMob {
         addAdditionalSaveData(full);
         for (String k : KEPT) if (full.contains(k)) keep.put(k, full.get(k).copy());
         keep.putString("dim", level().dimension().location().toString());
+        keep.putInt("number", number());
         if (getServer() != null) keep.putBoolean("orders", onOrders());
         root.put("indc_robot", keep);
         net.minecraft.world.item.component.CustomData.set(net.minecraft.core.component.DataComponents.CUSTOM_DATA, it, root);
@@ -363,6 +374,7 @@ public abstract class AutomatonEntity extends PathfinderMob {
         var data = it.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA);
         if (data == null) return;
         CompoundTag k = data.copyTag().getCompound("indc_robot");
+        if (k.getInt("number") > 0) { entityData.set(D_NUM, k.getInt("number")); numberChecked = false; number(); }
         if (k.contains("battery")) { battery = Math.max(0, Math.min(batteryMax(), k.getInt("battery"))); entityData.set(D_BAT, battery); }
         if (!k.hasUUID("owner") || !k.getUUID("owner").equals(p.getUUID()) || !k.getString("dim").equals(level().dimension().location().toString())) return;
         posA = near(k, "a"); posB = near(k, "b"); dock = near(k, "dock");
@@ -857,6 +869,7 @@ public abstract class AutomatonEntity extends PathfinderMob {
         super.addAdditionalSaveData(tag);
         tag.putInt("mode", mode().ordinal());
         tag.putInt("battery", battery);
+        tag.putInt("RobotNum", number());
         tag.putBoolean("charging", charging);
         if (owner != null) { tag.putUUID("owner", owner); tag.putString("ownerName", ownerName); }
         if (posA != null) tag.putLong("a", posA.asLong());
@@ -877,6 +890,7 @@ public abstract class AutomatonEntity extends PathfinderMob {
     @Override public void readAdditionalSaveData(CompoundTag tag) {
         super.readAdditionalSaveData(tag);
         entityData.set(D_MODE, tag.getInt("mode"));
+        entityData.set(D_NUM, tag.getInt("RobotNum")); numberChecked = false;
         battery = tag.contains("battery") ? tag.getInt("battery") : batteryMax();
         charging = tag.getBoolean("charging");
         owner = tag.hasUUID("owner") ? tag.getUUID("owner") : null;

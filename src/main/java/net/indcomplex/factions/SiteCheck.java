@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.factions;
 
 import com.google.gson.JsonArray;
@@ -42,13 +43,18 @@ final class SiteCheck {
     }
 
     static BlockPos blocked(ServerLevel ow, int x0, int z0, int x1, int z1, int y, java.util.Set<Long> boards) {
+        return blocked(ow, x0, z0, x1, z1, y, boards, (s, p) -> false);
+    }
+
+    static BlockPos blocked(ServerLevel ow, int x0, int z0, int x1, int z1, int y, java.util.Set<Long> boards,
+                            java.util.function.BiPredicate<BlockState, BlockPos> also) {
         List<int[]> ours = ours(ow, x0, z0, x1, z1);
         int floor = Math.max(ow.getMinBuildHeight(), y - 4);
         for (int cx = x0 >> 4; cx <= x1 >> 4; cx++) for (int cz = z0 >> 4; cz <= z1 >> 4; cz++) {
             ow.getChunk(cx, cz);   // an unloaded column reads as empty
             for (int x = Math.max(x0, cx << 4); x <= Math.min(x1, (cx << 4) + 15); x++) for (int z = Math.max(z0, cz << 4); z <= Math.min(z1, (cz << 4) + 15); z++) {
                 int px = x, pz = z;
-                BlockPos bad = AirCheck.foreign(ow, x, z, floor, (s, p) -> ROAD.contains(path(s)) && near(ours, px, pz) || boards.contains(p.asLong()) && path(s).contains("sign"));
+                BlockPos bad = AirCheck.foreign(ow, x, z, floor, (s, p) -> ROAD.contains(path(s)) && near(ours, px, pz) || boards.contains(p.asLong()) && path(s).contains("sign") || also.test(s, p));
                 if (bad != null) return bad;
             }
         }

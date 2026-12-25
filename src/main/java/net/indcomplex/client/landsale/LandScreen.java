@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.landsale;
 
 import net.indcomplex.landsale.LandLayout;
@@ -34,6 +35,9 @@ final class LandScreen extends FitScreen {
     private int sx, sz;                          // middle of the square
     private boolean started, moving, panned, confirm, ask, more;
     private int wait;
+    private int again, tries;                       // a search whose ground is still being read is sent once more
+    private String search = "";
+    private CompoundTag searchArgs = new CompoundTag();
     private CompoundTag quote, state = new CompoundTag();
     private String say = "";
     private boolean good;
@@ -55,6 +59,7 @@ final class LandScreen extends FitScreen {
                 spots.clear();
                 for (Tag x : t.getList("spots", Tag.TAG_COMPOUND)) spots.add(Area.fromTag((CompoundTag) x));
                 say = t.getString("say"); good = !spots.isEmpty();
+                again = t.getBoolean("wait") && tries++ < 20 ? 10 : 0;
             }
             default -> { }
         }
@@ -66,12 +71,14 @@ final class LandScreen extends FitScreen {
         t.putString("size", size.name()); t.putInt("x", sx); t.putInt("z", sz);
         return t;
     }
+    private void find(String action, CompoundTag t) { search = action; searchArgs = t; again = 0; tries = 0; LandClient.send(action, t); }
     private void requote() { quote = null; confirm = false; LandClient.send("quote", args()); rebuildWidgets(); }
-    private void place(int x, int z) { sx = x; sz = z; say = ""; requote(); }
+    private void place(int x, int z) { again = 0; sx = x; sz = z; say = ""; requote(); }
 
     @Override public void tick() {
         if (ask) { ask = false; requote(); }
         if (wait > 0 && --wait == 0) LandClient.send("quote", args());
+        if (again > 0 && --again == 0) LandClient.send(search, searchArgs);
     }
 
     private Button button(String label, int x, int y, int w, Runnable run) {
@@ -89,16 +96,16 @@ final class LandScreen extends FitScreen {
         boolean big = net.indcomplex.core.Lanes.on("estate");
         if (big) {
             button(more ? "Price" : "What fits", LandLayout.FITS, () -> { more = !more; rebuildWidgets(); });
-            button("Your site", LandLayout.SITE, () -> net.indcomplex.client.estate.SiteClient.open()).active = !state.getList("mine", Tag.TAG_COMPOUND).isEmpty();
+            net.indcomplex.client.MenuUi.why(button("Your site", LandLayout.SITE, () -> net.indcomplex.client.estate.SiteClient.open()), !state.getList("mine", Tag.TAG_COMPOUND).isEmpty(), "You own no parcel yet.");
         }
         for (LandSize s : LandSize.values()) {
             if (!big && s.ordinal() > LandSize.L.ordinal()) continue;
             int bw = big ? 38 : 64;
-            Button b = button(big ? s.name() : s.side + " x " + s.side, x + PX + i++ * bw, y + 20, bw - 2, () -> { size = s; spots.clear(); requote(); });
+            Button b = button(big ? s.name() : s.side + " x " + s.side, x + PX + i++ * bw, y + 20, bw - 2, () -> { size = s; again = 0; spots.clear(); requote(); });
             b.active = s != size;
         }
         button("Industrial parks", x + PX, y + 1, net.indcomplex.area.BigLand.on() ? LandLayout.PARKS[2] : PW, () -> LandClient.send("parks", new CompoundTag()));
-        if (net.indcomplex.area.BigLand.on()) button("Huge land for sale", LandLayout.HUGE, () -> LandClient.send("bigland", args()));
+        if (net.indcomplex.area.BigLand.on()) button("Huge land for sale", LandLayout.HUGE, () -> { again = 0; LandClient.send("bigland", args()); });
         button("<", x + MX + 2, y + MY + VIEW - 18, 16, () -> place(sx - 16, sz));
         button("^", x + MX + 20, y + MY + VIEW - 18, 16, () -> place(sx, sz - 16));
         button("v", x + MX + 38, y + MY + VIEW - 18, 16, () -> place(sx, sz + 16));
@@ -116,11 +123,12 @@ final class LandScreen extends FitScreen {
         });
         buy.active = can;
         buy.visible = !more;
-        button("Find free land", LandLayout.FIND, () -> { CompoundTag t = args(); t.putInt("x", (int) vx); t.putInt("z", (int) vz); LandClient.send("find", t); }).visible = !more;
-        button("Next to my dock", LandLayout.DOCK, () -> LandClient.send("dock", args())).visible = !more;
+        button("Find free land", LandLayout.FIND, () -> { CompoundTag t = args(); t.putInt("x", (int) vx); t.putInt("z", (int) vz); find("find", t); }).visible = !more;
+        button("Next to my dock", LandLayout.DOCK, () -> find("dock", args())).visible = !more;
         button("Show edges", LandLayout.EDGES, () -> LandClient.send("edges", args())).visible = !more;
         button("Where I am", LandLayout.WHERE, () -> { vx = state.getInt("px"); vz = state.getInt("pz"); place((int) vx, (int) vz); }).visible = !more;
         button("Close", LandLayout.CLOSE, this::onClose);
+        button("Home", LandLayout.HOME, net.indcomplex.client.news.TabletApps::home);
     }
 
     private int gx(double wx) { return left() + MX + (int) Math.round((wx - vx) / span * VIEW) + VIEW / 2; }
@@ -146,7 +154,7 @@ final class LandScreen extends FitScreen {
         g.pose().scale(px, px, 1f);
         if (!state.getBoolean("nomap")) g.blit(MAP, 0, 0, 0, 0, PICTURE, PICTURE, PICTURE, PICTURE);
         g.pose().popPose();
-        if (state.getBoolean("nomap")) g.drawCenteredString(font, "No world map here: plain grid", ox + VIEW / 2, oy + 6, 0xFF94A3B8);
+        if (state.getBoolean("nomap")) g.drawCenteredString(font, "No world map here: plain grid", ox + VIEW / 2, oy + (spots.isEmpty() ? 6 : 24), 0xFF94A3B8);
         else {
             net.indcomplex.client.map.MapData.poll();   // maptrue: the roads that stand, from the server
             net.indcomplex.client.map.MapPen.roads(g, VIEW / span, ox + VIEW / 2.0 - vx / span * VIEW, oy + VIEW / 2.0 - vz / span * VIEW, ox, oy, ox + VIEW, oy + VIEW);
@@ -160,11 +168,13 @@ final class LandScreen extends FitScreen {
                 g.fill(a - 2, b - 2, a + 3, b + 3, 0xFFFBBF24);
                 if (span <= 3000 && s.name() != null && !s.name().isEmpty()) names.add(new net.indcomplex.map.MapPaint.Name(a, b, s.name(), 2));
             }
+            g.fill(gx(0) - 2, gz(0) - 2, gx(0) + 3, gz(0) + 3, 0xFFFDE047);
+            if (Math.abs(vx) <= span && Math.abs(vz) <= span) names.add(new net.indcomplex.map.MapPaint.Name(gx(0), gz(0), "Spawn", 1));
             for (var n : net.indcomplex.map.MapPaint.names(names, font::width, ox, oy, ox + VIEW, oy + VIEW))
                 g.drawString(font, n.line(), n.x(), n.y(), 0xFFFFFFFF, true);
         }
-        if (quote != null) for (Tag t : quote.getList("near", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), 0x66EF4444, 0xFFEF4444);
         for (Tag t : state.getList("mine", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), 0x6622C55E, 0xFF22C55E);
+        if (quote != null) for (Tag t : quote.getList("near", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), 0x66EF4444, 0xFFEF4444);
         for (int i = 0; i < spots.size(); i++) {
             Area a = spots.get(i);
             box(g, a, 0x3338BDF8, 0xFF38BDF8);
@@ -172,7 +182,8 @@ final class LandScreen extends FitScreen {
         }
         Area sq = size.at(sx, sz);
         boolean ok = quote != null && quote.getList("no", Tag.TAG_STRING).isEmpty();
-        box(g, sq, ok ? 0x5522C55E : 0x55F59E0B, 0xFFFFFFFF);
+        boolean blocked = quote != null && !ok && !quote.getBoolean("wait");
+        box(g, sq, ok ? 0x5522C55E : blocked ? 0x88EF4444 : 0x55F59E0B, blocked ? 0xFFEF4444 : 0xFFFFFFFF);
         int me = gx(state.getInt("px")), mz = gz(state.getInt("pz"));
         g.fill(me - 2, mz - 2, me + 3, mz + 3, 0xFF000000); g.fill(me - 1, mz - 1, me + 2, mz + 2, 0xFF60A5FA);
         g.disableScissor();
@@ -187,11 +198,13 @@ final class LandScreen extends FitScreen {
             ty = text(g, quote.getString("kinds"), tx, ty, 0xFFCBD5E1, limit);
             text(g, "Never on it: oil and refineries, mines and quarries (your shipping company brings those), shipyards and ports (they need water), airports (use a hangar).", tx, ty, 0xFF94A3B8, limit);
         } else if (quote != null) {
-            ty = text(g, quote.getString("country") + (quote.getBoolean("coast") ? ", coast" : ", inland") + ", " + quote.getInt("far") + " blocks from town", tx, ty, 0xFFCBD5E1, limit);
-            ty = text(g, "Price " + money(quote.getLong("price")) + ", sells back for " + money(quote.getLong("sell")), tx, ty, 0xFFFFFFFF, limit);
             ListTag no = quote.getList("no", Tag.TAG_STRING);
-            for (int i = 0; i < no.size(); i++) ty = text(g, no.getString(i), tx, ty, 0xFFFCA5A5, limit);   // why not comes before the small print
-            ty = text(g, "Town power " + money(quote.getLong("fee")) + " a day while empty, more as you build", tx, ty, 0xFFCBD5E1, limit);
+            for (int i = 0; i < no.size(); i++) ty = text(g, no.getString(i), tx, ty, 0xFFFCA5A5, limit);
+            ty = text(g, quote.getString("country") + (quote.getBoolean("coast") ? ", coast" : ", inland") + ", " + quote.getInt("far") + " blocks from town", tx, ty, 0xFFCBD5E1, limit);
+            if (!quote.getBoolean("own")) {
+                ty = text(g, "Price " + money(quote.getLong("price")) + ", sells back for " + money(quote.getLong("sell")), tx, ty, 0xFFFFFFFF, limit);
+                ty = text(g, "Town power " + money(quote.getLong("fee")) + " a day while empty, more as you build", tx, ty, 0xFFCBD5E1, limit);
+            }
             ty = text(g, "Paying with " + quote.getString("paying") + "; parcels held: " + quote.getInt("held") + " of " + quote.getInt("most"), tx, ty, 0xFFCBD5E1, limit);
             if (!quote.getString("fits").isEmpty()) ty = text(g, quote.getString("fits") + " Not here: oil, mine, port, shipyard.", tx, ty, 0xFF86EFAC, limit);
             if (no.isEmpty()) ty = text(g, quote.getString("launch"), tx, ty, 0xFF94A3B8, limit);

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import net.indcomplex.world.IndustrialNpc;
@@ -96,7 +97,7 @@ final class Crew {
 
     /** A crane on a free spot of the site: placed only into air, well above every building. */
     static void putUp(ServerLevel lv, Order o) {
-        if (o.crane.length > 0 || o.preset.isEmpty()) return;
+        if (o.crane.length > 0 || o.preset.isEmpty() || o.works()) return;
         int high = 12;
         for (Slot s : o.slots) if (s.kind.equals("building")) {
             var p = Builds.piece(lv, s.piece, s.tier, s.style, s.rot, s.cx, s.cz, s.floorY);

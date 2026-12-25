@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import net.indcomplex.property.Claim;
@@ -47,6 +48,8 @@ public final class Order {
     public boolean cleared;
 
     public int over;                                  // add-on: the reserved ground (a construction site) this order builds on; 0 = none
+    public boolean works() { return preset.startsWith("works"); }
+    public boolean water() { return preset.endsWith("water"); }
     public boolean open() { return state != State.DONE && state != State.CANCELLED; }
 
     /** An order that is over keeps its slots and money figures only: the survey's columns would be rewritten with every save. */

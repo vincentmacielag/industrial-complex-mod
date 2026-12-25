@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.business;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -112,14 +113,26 @@ public final class Business {
             ServerPlayer o = srv.getPlayerList().getPlayer(p.u);
             if (o != null) {
                 for (CompoundTag it : items) giveSpec(o, it);
-                o.sendSystemMessage(Component.literal("[Business] " + (amend ? "The amendment to " : "") + b.name + (amend ? " is in force. Your signed copy is in your inventory." : " is open! Your signed copy and the wall certificate are in your inventory.")).withStyle(net.minecraft.ChatFormatting.AQUA));
+                o.sendSystemMessage(Component.literal("[Company] " + (amend ? "The amendment to " : "") + b.name + (amend ? " is in force. Your signed copy is in your inventory." : " is open! Your signed copy and the wall certificate are in your inventory.")).withStyle(net.minecraft.ChatFormatting.AQUA));
                 BizNet.stamp(o);
             } else bd.owed.computeIfAbsent(p.u, k -> new ArrayList<>()).addAll(items);
         }
         bd.setDirty();
     }
     private static CompoundTag kind(CompoundTag spec, String k) { CompoundTag c = spec.copy(); c.putString("k", k); return c; }
+    /** An item for a player who may be away: into the inventory now, else kept and handed over at the next login. */
+    public static void handTo(net.minecraft.server.MinecraftServer srv, UUID who, ItemStack stack) {
+        ServerPlayer o = srv.getPlayerList().getPlayer(who);
+        if (o != null && o.isAlive()) { Bank.give(o, stack); return; }
+        CompoundTag c = new CompoundTag();
+        c.putString("k", "item");
+        c.put("item", stack.save(srv.registryAccess()));
+        BizData bd = BizData.get(srv);
+        bd.owed.computeIfAbsent(who, k -> new ArrayList<>()).add(c);
+        bd.setDirty();
+    }
     private static void giveSpec(ServerPlayer o, CompoundTag it) {
+        if (it.getString("k").equals("item")) { Bank.give(o, ItemStack.parseOptional(o.registryAccess(), it.getCompound("item"))); return; }
         Bank.give(o, it.getString("k").equals("cert") ? certificate(it.getString("name")) : signedCopy(it));
     }
     static void deliverOwed(ServerPlayer p) {
@@ -128,7 +141,9 @@ public final class Business {
         if (l == null) return;
         for (CompoundTag it : l) giveSpec(p, it);
         bd.setDirty();
-        p.sendSystemMessage(Component.literal("[Business] Your signed papers from while you were away are in your inventory.").withStyle(net.minecraft.ChatFormatting.AQUA));
+        boolean items = l.stream().anyMatch(it -> it.getString("k").equals("item")), papers = l.stream().anyMatch(it -> !it.getString("k").equals("item"));
+        if (papers) p.sendSystemMessage(Component.literal("[Company] Your signed papers from while you were away are in your inventory.").withStyle(net.minecraft.ChatFormatting.AQUA));
+        if (items) p.sendSystemMessage(Component.literal("Things packed up for you while you were away are in your inventory.").withStyle(net.minecraft.ChatFormatting.AQUA));
     }
 
 
@@ -183,7 +198,8 @@ public final class Business {
         String[] out = {""};
         BizData bd = BizData.get(p.server);
         if (!BizOps.spend(bd, b, p.getUUID(), amt, reason == null ? "" : reason, Bank.day(p.server), out)) {
-            p.sendSystemMessage(Component.literal("[Business] " + out[0] + " Switch back to your own money in the Tablet > Company bank."));
+            p.sendSystemMessage(Component.literal("[Company] " + out[0] + (net.indcomplex.hq.my.Payer.active() ? " Nothing was bought: the company that has this facility pays for it."
+                    : " Switch back to your own money in the Tablet > Company bank.")));
             return -1;
         }
         if (amt > 0) LAST_PAID.put(p.getUUID(), b.id + "|" + p.server.overworld().getGameTime());
@@ -253,7 +269,7 @@ public final class Business {
                 ServerPlayer p = c.getSource().getPlayerOrException();
                 String r = net.indcomplex.company.CompanyModule.refuseExtra(BizData.get(p.server), p.getUUID());
                 if (r == null) r = BizOps.create(EconData.get(p.server), BizData.get(p.server), p.getUUID(), p.getGameProfile().getName(), StringArgumentType.getString(c, "name"), 0x2563EB, Bank.day(p.server));
-                say(c.getSource(), r == null ? "Business founded." : r); return 1; })))
+                say(c.getSource(), r == null ? "Company founded." : r); return 1; })))
             .then(Commands.literal("testadd").requires(s -> s.hasPermission(2)).then(Commands.argument("name", StringArgumentType.word()).executes(c -> {   // dev: put an offline-mode test player in my company
                 ServerPlayer p = c.getSource().getPlayerOrException(); BizData bd = BizData.get(p.server); String n = StringArgumentType.getString(c, "name");
                 UUID u = UUID.nameUUIDFromBytes(("OfflinePlayer:" + n).getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -266,7 +282,7 @@ public final class Business {
                 say(c.getSource(), r == null ? "Partner." : r); return 1; })))
             .then(Commands.literal("testrename").requires(s -> s.hasPermission(2)).then(Commands.argument("name", StringArgumentType.greedyString()).executes(c -> {   // dev: the Settings "rename" of my company
                 ServerPlayer p = c.getSource().getPlayerOrException(); BizData bd = BizData.get(p.server); Biz b = bd.biz.get(bd.memberOf.get(p.getUUID()));
-                String r = b == null ? "You are not in a business." : BizOps.settings(bd, p.getUUID(), StringArgumentType.getString(c, "name"), b.color, b.incomeToBiz, b.empLimit);
+                String r = b == null ? "You are not in a company." : BizOps.settings(bd, p.getUUID(), StringArgumentType.getString(c, "name"), b.color, b.incomeToBiz, b.empLimit);
                 say(c.getSource(), r == null ? "Renamed." : r); return 1; })))
             .then(Commands.literal("testdraft").requires(s -> s.hasPermission(2)).executes(c -> {   // dev: a draft agreement with an imaginary second partner
                 ServerPlayer p = c.getSource().getPlayerOrException();
@@ -291,7 +307,7 @@ public final class Business {
                     for (int i = 0; i < 12; i++) b.note("D" + i + "  " + nm[i % 5] + " bought a very long item name for $" + (100 + i));
                     bd.setDirty();
                 }
-                say(c.getSource(), r == null ? "Business with six members made." : r); BizNet.openBiz(p); return 1; }))
+                say(c.getSource(), r == null ? "Company with six members made." : r); BizNet.openBiz(p); return 1; }))
             .then(Commands.literal("view").requires(s -> s.hasPermission(2)).then(Commands.argument("tab", IntegerArgumentType.integer(0, 5)).executes(c -> {   // dev: open the business screen on a tab (5 = amendment builder)
                 ServerPlayer p = c.getSource().getPlayerOrException(); int t = IntegerArgumentType.getInteger(c, "tab");
                 CompoundTag s = BizNet.bizSnapshot(p, ""); s.putInt("tab", t == 5 ? 4 : t); s.putInt("sub", t == 5 ? 2 : 0);
@@ -327,7 +343,7 @@ public final class Business {
                 if (w.equals("npc")) {
                     for (BlockPos q : BlockPos.betweenClosed(p.blockPosition().offset(-6, -3, -6), p.blockPosition().offset(6, 3, 6))) if (p.level().getBlockEntity(q) instanceof ShopCounterBE be && p.level() instanceof net.minecraft.server.level.ServerLevel sl) {
                         int n = 0; for (int i = 0; i < 4; i++) if (ShopCounterBE.npcSale(sl, be)) n++;
-                        say(c.getSource(), "NPC customers bought " + n + " items; business now " + (be.bizId.isEmpty() ? "(own money)" : Money.fmt(BizData.get(p.server).biz.get(be.bizId).balance))); return 1; }
+                        say(c.getSource(), "NPC customers bought " + n + " items; company now " + (be.bizId.isEmpty() ? "(own money)" : Money.fmt(BizData.get(p.server).biz.get(be.bizId).balance))); return 1; }
                     return 0;
                 }
                 for (BlockPos q : BlockPos.betweenClosed(p.blockPosition().offset(-6, -3, -6), p.blockPosition().offset(6, 3, 6))) {
@@ -357,7 +373,7 @@ public final class Business {
             .then(Commands.literal("testspend").requires(s -> s.hasPermission(2)).then(Commands.argument("amount", LongArgumentType.longArg(1)).executes(c -> {   // dev: one purchase through the normal payment routing
                 ServerPlayer p = c.getSource().getPlayerOrException();
                 int r = charge(p, LongArgumentType.getLong(c, "amount"), "Test purchase");
-                say(c.getSource(), "testspend " + LongArgumentType.getLong(c, "amount") + " -> " + (r == 1 ? "PAID by business" : r == -1 ? "REFUSED" : "personal")); return 1; })))
+                say(c.getSource(), "testspend " + LongArgumentType.getLong(c, "amount") + " -> " + (r == 1 ? "PAID by company" : r == -1 ? "REFUSED" : "personal")); return 1; })))
             .then(Commands.literal("canuse").requires(s -> s.hasPermission(2)).then(Commands.argument("owner", EntityArgument.player()).executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException(), o = EntityArgument.getPlayer(c, "owner");
                 say(c.getSource(), "canUse(" + p.getGameProfile().getName() + ", owner " + o.getGameProfile().getName() + ") = " + canUse(p, o.getUUID()) + "  payerOf=" + payerOf(p)); return 1; })))
@@ -374,7 +390,7 @@ public final class Business {
                     String id = bd.drafts.values().stream().filter(d -> d.name.equals("Fake Partners")).map(d -> d.id).findFirst().orElse("");
                     chk.accept("A signs", BizOps.sign(ed, bd, A, id, day) == null);
                     chk.accept("A start money + fee held (own balance 20000-1000-500)", ed.balance(A) == 18500);
-                    chk.accept("business NOT open yet", bd.biz.values().stream().noneMatch(b -> b.name.equals("Fake Partners")));
+                    chk.accept("company NOT open yet", bd.biz.values().stream().noneMatch(b -> b.name.equals("Fake Partners")));
                     chk.accept("money total kept (before=" + t0 + ", now=" + BizOps.total(ed, bd) + ")", BizOps.total(ed, bd) == t0);
                     bd.setDirty(); ed.setDirty();
                     out.add("FAKE-STATE paper " + id + " half signed, escrow held. Now stop and start the server, then run phase 2.");
@@ -386,7 +402,7 @@ public final class Business {
                     long t0 = BizOps.total(ed, bd);
                     chk.accept("B (offline until now) signs", BizOps.sign(ed, bd, B, d.id, day) == null);
                     Biz b = bd.biz.values().stream().filter(x -> x.name.equals("Fake Partners")).findFirst().orElse(null);
-                    chk.accept("business opens with both start moneys (2000)", b != null && b.balance == 2000);
+                    chk.accept("company opens with both start moneys (2000)", b != null && b.balance == 2000);
                     chk.accept("total after opening = before minus the 500 founding fee (before=" + t0 + ", now=" + BizOps.total(ed, bd) + ")", BizOps.total(ed, bd) == t0 - 500);
                     if (b != null) {
                         chk.accept("both deposit", BizOps.deposit(ed, bd, A, 300, day) == null && BizOps.deposit(ed, bd, B, 200, day) == null && b.balance == 2500);
@@ -410,14 +426,14 @@ public final class Business {
                 MinecraftServer sv = c.getSource().getServer(); BizData bd = BizData.get(sv); long esc = 0, fee = 0;
                 for (BizData.Draft d : bd.drafts.values()) { fee += d.fee; for (BizData.Draft.Part p : d.parts) esc += p.escrow; }
                 long bal = 0; for (Biz b : bd.biz.values()) bal += b.balance;
-                say(c.getSource(), "BIZDUMP drafts=" + bd.drafts.size() + " escrow=" + esc + " fee=" + fee + " businesses=" + bd.biz.size() + " bizBalance=" + bal + " total=" + BizOps.total(EconData.get(sv), bd) + " names=" + bd.drafts.values().stream().map(d -> d.name).toList());
+                say(c.getSource(), "BIZDUMP drafts=" + bd.drafts.size() + " escrow=" + esc + " fee=" + fee + " companies=" + bd.biz.size() + " bizBalance=" + bal + " total=" + BizOps.total(EconData.get(sv), bd) + " names=" + bd.drafts.values().stream().map(d -> d.name).toList());
                 return 1; }))
             .then(Commands.literal("open").executes(c -> { BizNet.openBiz(c.getSource().getPlayerOrException()); return 1; }))
             .then(Commands.literal("papers").executes(c -> { BizNet.openPapers(c.getSource().getPlayerOrException()); return 1; }))
             .then(Commands.literal("info").executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
                 BizData bd = BizData.get(p.server); Biz b = bd.biz.get(bd.memberOf.get(p.getUUID()));
-                if (b == null) say(c.getSource(), "You are not in a business."); else { say(c.getSource(), b.name + ": " + Money.fmt(b.balance) + ", " + b.members.size() + " members"); for (String l : b.log) say(c.getSource(), "  " + l); }
+                if (b == null) say(c.getSource(), "You are not in a company."); else { say(c.getSource(), b.name + ": " + Money.fmt(b.balance) + ", " + b.members.size() + " members"); for (String l : b.log) say(c.getSource(), "  " + l); }
                 return 1; }))
             .then(Commands.literal("leave").executes(c -> {   // dev/test: leave the business (same as the Settings button)
                 ServerPlayer p = c.getSource().getPlayerOrException();
@@ -439,7 +455,7 @@ public final class Business {
             .then(Commands.literal("invite").then(Commands.argument("player", EntityArgument.player()).executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException(), t = EntityArgument.getPlayer(c, "player");
                 String r = BizOps.invite(BizData.get(p.server), p.getUUID(), t.getUUID(), t.getGameProfile().getName());
-                if (r == null) t.sendSystemMessage(Component.literal("[Business] " + p.getGameProfile().getName() + " invited you to a business. Open the Tablet > Company bank."));
+                if (r == null) t.sendSystemMessage(Component.literal("[Company] " + p.getGameProfile().getName() + " invited you to a company. Open the Tablet > Company bank."));
                 say(c.getSource(), r == null ? "Invited." : r); return 1; })))
             .then(Commands.literal("accept").executes(c -> {
                 ServerPlayer p = c.getSource().getPlayerOrException();
@@ -502,13 +518,13 @@ public final class Business {
             long want = start - bd.sunk - expectSunk;
             long have = BizOps.total(ed, bd);
             if (have != want) { say(src, "MONEY MISMATCH at move " + i + " (move type " + kase + ", answer " + r + "): have " + have + " want " + want + " :: " + dbg); return 0; }
-            for (Biz b : bd.biz.values()) if (b.balance < 0) { say(src, "NEGATIVE business balance at move " + i); return 0; }
+            for (Biz b : bd.biz.values()) if (b.balance < 0) { say(src, "NEGATIVE company balance at move " + i); return 0; }
             for (Biz b : bd.biz.values()) for (UUID m : b.members.keySet()) if (!bd.inBiz(m, bd.memberOf.get(m)) || bd.of(m).size() > BizData.MAX_PER_PLAYER) { say(src, "INCONSISTENT MEMBERSHIP at move " + i + " (move type " + kase + ")"); return 0; }
             for (Biz b : bd.biz.values()) if (BizOps.owners(b) == 0) { say(src, "BUSINESS WITHOUT OWNER at move " + i + " (move type " + kase + ", answer " + r + ") " + b.id + " " + dbg); return 0; }
             for (long v2 : ed.bal.values()) if (v2 < 0) { say(src, "NEGATIVE personal balance at move " + i); return 0; }
             for (var en : bd.memberOf.entrySet()) { Biz b = bd.biz.get(en.getValue()); if (b == null || b.role(en.getKey()) < 0) { say(src, "BAD MEMBERSHIP at move " + i); return 0; } }
         }
-        say(src, "Business money check PASSED: " + moves + " random moves (" + ok + " done, " + refused + " refused), total kept exact, " + bd.biz.size() + " businesses, fees sunk " + Money.fmt(bd.sunk));
+        say(src, "Company money check PASSED: " + moves + " random moves (" + ok + " done, " + refused + " refused), total kept exact, " + bd.biz.size() + " companies, fees sunk " + Money.fmt(bd.sunk));
         return 1;
     }
 }

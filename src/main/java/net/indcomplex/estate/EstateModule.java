@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.estate;
 
 import net.indcomplex.core.Checks;
@@ -31,5 +32,6 @@ public final class EstateModule {
             if (e.getServer().getTickCount() % 200 == 100) Hangars.tick(e.getServer());
         });
         Checks.add("estate", EstateCheck::run);
+        Checks.add("siteworks", net.indcomplex.campus.WorksCheck::run);
     }
 }

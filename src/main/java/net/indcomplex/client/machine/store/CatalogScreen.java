@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.machine.store;
 
 import net.indcomplex.client.news.BuyUi;
@@ -40,7 +41,7 @@ public final class CatalogScreen extends net.indcomplex.client.news.FitScreen {
     private String answer = "";
 
     public CatalogScreen() {
-        super(Component.literal("Machine catalog"));
+        super(Component.literal("Machines"));
         fams.add(null); fams.addAll(Arrays.asList(Specs.Family.values()));
         fams.remove(Specs.Family.OTHER);
     }
@@ -109,7 +110,7 @@ public final class CatalogScreen extends net.indcomplex.client.news.FitScreen {
         g.fill(px - 1, py - 1, px + pw + 1, py + ph + 1, EDGE);
         g.fill(px, py, px + pw, py + ph, BG);
         // title
-        text(g, "Machine catalog", px + 8, py + 5, TXT);
+        text(g, "Machines", px + 8, py + 5, TXT);
         String cash = "Cash " + Money.fmt(StoreClient.balance);
         text(g, cash, px + pw - font.width(cash) - 50, py + 5, GOOD);
         button(g, px + pw - 44, py + 3, 40, 12, "Home", 9, mx, my, TXT);

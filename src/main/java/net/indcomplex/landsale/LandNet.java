@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.landsale;
 
 import net.indcomplex.business.Business;
@@ -81,13 +82,18 @@ public final class LandNet {
             }
             case "find", "dock" -> {
                 boolean dock = action.equals("dock");
-                List<Area> found = dock ? Land.nextToDock(p, size) : Land.findFree(p, size, new BlockPos(x, 0, z));
+                Land.Found f = dock ? Land.nextToDock(p, size) : Land.findFree(p, size, new BlockPos(x, 0, z));
+                List<Area> found = f.spots();
                 CompoundTag t = new CompoundTag();
                 ListTag l = new ListTag();
                 for (Area a : found) l.add(a.toTag());
                 t.put("spots", l);
+                t.putBoolean("wait", f.waiting());
                 boolean owns = !dock || PropertyData.get(ow).exts.stream().anyMatch(c -> "drydock".equals(c.lotKind) && c.owner != null && c.isMember(p.getUUID()));
-                t.putString("say", !owns ? "You own no dock yet." : !found.isEmpty() ? "Press a number to look at that square."
+                t.putString("say", !owns ? "You own no dock yet." : f.waiting() ? "Still checking the ground, one moment."
+                        : !found.isEmpty() ? "Press a number to look at that square." + (f.poor() ? " You cannot pay for all of these yet." : "")
+                                + (f.unseen() ? " Some are on land nobody has visited: what stands there is only known once you go." : "")
+                        : f.why() != null ? f.why()
                         : dock ? "There is no free land of this size beside your dock. A headquarters can stand on the dock lot itself."
                         : "No free square found near the middle of the map view. Move the view and press Find again.");
                 send(p, "spots", t);
@@ -135,7 +141,8 @@ public final class LandNet {
         return t;
     }
 
-    private static CompoundTag quoted(ServerPlayer p, LandSize size, int x, int z) {
+    /** package-visible for the check: what the screen gets for a quote */
+    static CompoundTag quoted(ServerPlayer p, LandSize size, int x, int z) {
         ServerLevel ow = p.server.overworld();
         LandQuote q = Land.quote(p, size, x, z);
         CompoundTag t = state(p);
@@ -159,6 +166,7 @@ public final class LandNet {
         for (Refusal r : q.refusals()) { if (r.code().equals("wait")) wait = true; no.add(StringTag.valueOf(r.say())); }
         t.put("no", no);
         t.putBoolean("wait", wait);
+        t.putBoolean("own", q.refusals().stream().anyMatch(r -> r.code().equals("own")));
         ListTag near = new ListTag();
         Area view = a.grow(1500);
         PropertyData d = PropertyData.get(ow);

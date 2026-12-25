@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.karts;
 
 import net.indcomplex.core.ModSounds;
@@ -59,7 +60,45 @@ public class KartEntity extends LandVehicle {
     /** blocks per tick as the server sees it, smoothed: a driven kart moves by packets between ticks */
     public double serverSpeed() { return driven; }
 
+    private boolean rental() { return getTags().contains("indc_rental"); }
+    public java.util.UUID renter() { return getPersistentData().hasUUID("indc_renter") ? getPersistentData().getUUID("indc_renter") : null; }
+    public void rentOut(java.util.UUID who, long until, net.minecraft.world.level.levelgen.structure.BoundingBox box) {
+        addTag("indc_rental");
+        getPersistentData().putUUID("indc_renter", who);
+        getPersistentData().putLong("indc_until", until);
+        getPersistentData().putIntArray("indc_box", new int[]{box.minX(), box.minZ(), box.maxX(), box.maxZ()});
+        setFuel(tank());
+    }
+    public boolean rentalDropsNothing() { return rental() && wreckStack().isEmpty(); }
+    @Override protected ItemStack wreckStack() { return rental() ? ItemStack.EMPTY : super.wreckStack(); }
+    @Override protected boolean packUp(Player p) {
+        if (!rental()) return super.packUp(p);
+        if (!level().isClientSide) p.displayClientMessage(Component.literal("That is a rental kart."), true);
+        return true;
+    }
+    private boolean rentalOver() {
+        int[] b = getPersistentData().getIntArray("indc_box");
+        boolean out = b.length == 4 && (getX() < b[0] - 8 || getZ() < b[1] - 8 || getX() > b[2] + 9 || getZ() > b[3] + 9);
+        if (!out && level().getGameTime() < getPersistentData().getLong("indc_until")) return false;
+        for (var rider : getPassengers()) if (rider instanceof Player p) p.displayClientMessage(Component.literal(out ? "You left the track: the rental is over." : "Your five minutes are up."), false);
+        ejectPassengers();
+        discard();
+        return true;
+    }
+
+    // a rental takes no plates, fuel or parts (they would go with it) and cannot be shot out from under its renter
+    @Override public InteractionResult interactAt(Player p, Vec3 vec, InteractionHand hand) {
+        return rental() ? useVehicle(p, hand, Vec3.ZERO) : super.interactAt(p, vec, hand);
+    }
+    @Override public boolean hurt(net.minecraft.world.damagesource.DamageSource s, float amount) {
+        return !rental() && super.hurt(s, amount);
+    }
+
     @Override protected InteractionResult useVehicle(Player p, InteractionHand hand, Vec3 local) {
+        if (!level().isClientSide && rental() && !p.getUUID().equals(renter())) {
+            p.displayClientMessage(Component.literal("That kart is rented to someone else."), true);
+            return InteractionResult.CONSUME;
+        }
         if (!level().isClientSide && !p.isSecondaryUseActive() && !Karts.on()) {   // sneak pick up still works
             p.displayClientMessage(Component.literal(Karts.OFF), true);
             return InteractionResult.CONSUME;
@@ -95,6 +134,10 @@ public class KartEntity extends LandVehicle {
         if (tickSpot != null) driven = driven * 0.9 + Math.min(Math.hypot(here.x - tickSpot.x, here.z - tickSpot.z), 3 * maxSpeed()) * 0.1;
         tickSpot = here;
         super.serverTick();
+        if (rental() && !isRemoved()) {
+            if (rentalOver()) return;
+            if (tickCount % 20 == 0) setFuel(tank());
+        }
         if (electric() && Karts.on() && !isRemoved() && tickCount % 20 == 0) {
             boolean still = lastSpot != null && lastSpot.distanceToSqr(position()) < 0.01;
             lastSpot = position();

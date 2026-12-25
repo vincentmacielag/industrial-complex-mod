@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import net.indcomplex.construct.Catalogue;
@@ -61,6 +62,7 @@ public final class CampusCheck {
         if (Campus.buildingAt(lv, x0, z0, x0 + SIDE, z0 + SIDE)) { r.check("builders: no real order at spawn", false); return; }
         money(r, lv, x0, z0);
         try {
+            paidBack(r, lv, x0, z0);
             Result a = order(r, lv, x0, z0, false);
             Result b = order(r, lv, x0, z0, true);
             if (a == null || b == null) return;
@@ -116,11 +118,131 @@ public final class CampusCheck {
         }
     }
 
+    private static void paidBack(Checks.Report r, ServerLevel lv, int x0, int z0) {
+        if (!Campus.on()) return;
+        var server = lv.getServer();
+        UUID id = UUID.fromString("00000000-0000-0000-0000-00000035b003");
+        var p = net.neoforged.neoforge.common.util.FakePlayerFactory.get(lv, new com.mojang.authlib.GameProfile(id, "HqPayer"));
+        var land = net.indcomplex.property.PropertyData.get(lv);
+        var deed = new net.indcomplex.property.Claim(net.indcomplex.property.Claim.Kind.DEED, -3503);
+        deed.owner = id; deed.x0 = x0; deed.z0 = z0; deed.x1 = x0 + SIDE - 1; deed.z1 = z0 + SIDE - 1;
+        land.deeds.add(deed);
+        var bd = net.indcomplex.business.BizData.get(server);
+        var biz = new net.indcomplex.business.BizData.Biz();
+        biz.id = "selfcheck039"; biz.name = "Self check 039"; biz.balance = 100_000_000L;
+        biz.members.put(id, net.indcomplex.business.BizData.OWNER); biz.names.put(id, "HqPayer");
+        bd.biz.put(biz.id, biz);
+        var ed = net.indcomplex.economy.EconData.get(server);
+        CampusData d = CampusData.get(server);
+        long own = ed.balance(id);
+        Order o = null;
+        try {
+            for (boolean skip : new boolean[]{true, false}) {
+                String run = skip ? "builders: skip of a started building" : "builders: cancel of a started order";
+                clear(lv, x0, z0);
+                scene(lv, x0, z0);
+                bd.payAs.put(id, biz.id);
+                long had = biz.balance;
+                var out = Campus.surveySingle(p, deed.kind, deed.id, "hq_small", Campus.firms().get(0).id(), x0 + SIDE / 2, z0 + SIDE / 2, 0);
+                o = Campus.orderOn(server, deed.kind, deed.id);
+                if (o == null) { r.check(run + ": ordered", false, out.say()); return; }
+                // the floor is the test platform, not the generator's ground far below it
+                o.gen = new int[(o.x1 - o.x0 + 1) * (o.z1 - o.z0 + 1)];
+                for (int i = 0; i < o.gen.length; i++) {
+                    int w = o.x1 - o.x0 + 1;
+                    o.gen[i] = skip ? FLOOR - 1 : hill(o.x0 + i % w - x0, o.z0 + i / w - z0) ? FLOOR + 2 : FLOOR;
+                }
+                Survey.setFloor(new Stepper.Run(lv, true), o, FLOOR);
+                o.cursor = o.gen.length;
+                for (int i = 0; i < 50 && o.state == Order.State.SURVEY; i++) Survey.step(new Stepper.Run(lv, true), o);
+                o.seen = true;
+                if (skip) {
+                    out = Campus.confirm(p, o.id, false);
+                    r.check("builders: confirm without the tick is refused before any money when the tick is needed",
+                            !out.ok() && o.state == Order.State.REVIEW && biz.balance == had, out.say());
+                }
+                Campus.confirm(p, o.id, skip);
+                Campus.topUp(p, o.id, -1);
+                Slot base = null;
+                for (Slot s : o.slots) if (s.kind.equals("foundation")) base = s;
+                for (int i = 0; i < 500 && base.cursor == 0 && o.state == Order.State.ACTIVE; i++) {
+                    Stepper.memory(o).sleep = 0;
+                    var step = new Stepper.Run(lv, true);
+                    step.blocks = 50;
+                    Stepper.step(step, o);
+                }
+                bd.payAs.remove(id);   // the money still goes back where it came from
+                long paid = had - biz.balance, spent = o.spent;
+                boolean started = base.cursor > 0 && base.state == Slot.State.BUILDING && paid == o.total;
+                if (skip) {
+                    long back = 0;
+                    for (Slot s : o.slots) if (s.kind.equals("building") || s.kind.equals("foundation")) back += Campus.undone(s);
+                    out = Campus.skip(p, o.id, o.slots.indexOf(base));
+                    boolean now = out.ok() && back > 0 && had - biz.balance == paid - back && o.spent == spent - back;
+                    for (int i = 0; i < 50 && o.state == Order.State.ACTIVE; i++) { Stepper.memory(o).sleep = 0; Stepper.step(new Stepper.Run(lv, true), o); }
+                    r.check(run + " pays the company back once", started && now && o.state == Order.State.DONE && o.siteAccount == 0
+                            && had - biz.balance == o.spent && ed.balance(id) == own, out.say() + " net " + (had - biz.balance) + " spent " + o.spent + " " + o.state);
+                } else {
+                    long back = Campus.refundable(o);
+                    out = Campus.cancel(p, o.id);
+                    boolean twice = Campus.cancel(p, o.id).ok();
+                    r.check(run + " pays the company back once", started && out.ok() && !twice && back > 0 && had - biz.balance == paid - back
+                            && had - biz.balance == o.spent && ed.balance(id) == own, out.say() + " net " + (had - biz.balance) + " spent " + o.spent);
+                }
+                d.orders.remove(o.id);
+                ConstructData cd = ConstructData.get(lv);
+                cd.sites.values().removeIf(c -> c.owner.equals(id));
+                cd.setDirty();
+            }
+            clear(lv, x0, z0);
+            scene(lv, x0, z0);
+            for (int x = x0 + 18; x <= x0 + 30; x++) for (int z = z0 + 18; z <= z0 + 30; z++) for (int y = FLOOR + 1; y <= FLOOR + 2; y++) set(lv, x, y, z, Blocks.STONE);
+            bd.payAs.put(id, biz.id);
+            long had = biz.balance;
+            Campus.surveySingle(p, deed.kind, deed.id, "hq_small", Campus.firms().get(0).id(), x0 + SIDE / 2, z0 + SIDE / 2, 0);
+            o = Campus.orderOn(server, deed.kind, deed.id);
+            if (o == null) { r.check("builders: an order stopped by natural ground: ordered", false); return; }
+            o.gen = new int[(o.x1 - o.x0 + 1) * (o.z1 - o.z0 + 1)];
+            java.util.Arrays.fill(o.gen, FLOOR);
+            Survey.setFloor(new Stepper.Run(lv, true), o, FLOOR);
+            o.cursor = o.gen.length;
+            for (int i = 0; i < 50 && o.state == Order.State.SURVEY; i++) Survey.step(new Stepper.Run(lv, true), o);
+            o.seen = true;
+            Campus.confirm(p, o.id, true);
+            o.removeTall = false;
+            Campus.topUp(p, o.id, -1);
+            run(lv, o);
+            String first = o.state + " " + o.waiting;
+            var out = Campus.confirm(p, o.id, true);
+            run(lv, o);
+            r.check("builders: an order stopped by natural ground finishes after the tick, paid once", first.startsWith("ACTIVE " + Stepper.NEEDS_TICK)
+                    && out.ok() && o.state == Order.State.DONE && had - biz.balance == o.spent && ed.balance(id) == own, first + " / " + out.say() + " " + o.state);
+            d.orders.remove(o.id);
+            ConstructData.get(lv).sites.values().removeIf(c -> c.owner.equals(id));
+            ConstructData.get(lv).setDirty();
+        } finally {
+            if (o != null) d.orders.remove(o.id);
+            d.setDirty();
+            land.deeds.remove(deed);
+            bd.biz.remove(biz.id);
+            bd.payAs.remove(id);
+            bd.setDirty();
+            clear(lv, x0, z0);
+        }
+    }
+
+    private static void run(ServerLevel lv, Order o) {
+        for (int i = 0; i < 200 && o.state == Order.State.ACTIVE; i++) {
+            Stepper.memory(o).sleep = 0; Stepper.memory(o).retry.clear();
+            Stepper.step(new Stepper.Run(lv, true), o);
+        }
+    }
+
     private record Result(Map<BlockPos, BlockState> blocks) {}
 
     private static Map<BlockPos, BlockState> scene(ServerLevel lv, int x0, int z0) {
         for (int x = x0; x < x0 + SIDE; x++) for (int z = z0; z < z0 + SIDE; z++) {
-            for (int y = FLOOR - 3; y < FLOOR; y++) set(lv, x, y, z, Blocks.STONE);
+            for (int y = FLOOR - 3; y < FLOOR; y++) set(lv, x, y, z, y == FLOOR - 3 ? Blocks.BEDROCK : Blocks.STONE);
             set(lv, x, FLOOR, z, Blocks.GRASS_BLOCK);
             if (hill(x - x0, z - z0)) for (int y = FLOOR + 1; y <= FLOOR + 2; y++) set(lv, x, y, z, Blocks.STONE);
         }
@@ -225,7 +347,8 @@ public final class CampusCheck {
                     placed = true;
                 }
                 if (placed && !chestWaits && o.slots.get(6).state == Slot.State.DONE && o.slots.get(5).state == Slot.State.WAITING) {
-                    chestWaits = lv.getBlockState(inWay).is(Blocks.CHEST) && o.slots.get(5).waiting.startsWith("Waiting:") && o.slots.get(5).paid == 0;
+                    chestWaits = lv.getBlockState(inWay).is(Blocks.CHEST) && o.slots.get(5).waiting.startsWith("Waiting:") && o.slots.get(5).paid == 0
+                            && CampusView.order(o).contains("stuck") && o.slots.get(CampusView.order(o).getInt("stuck")).state == Slot.State.WAITING;
                     lv.setBlock(inWay, Blocks.AIR.defaultBlockState(), FLAGS);
                     for (var w : o.slots) if (w.state == Slot.State.WAITING) w.state = Slot.State.PLANNED;
                     o = Order.load(o.save());

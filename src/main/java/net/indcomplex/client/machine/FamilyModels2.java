@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -159,8 +160,8 @@ final class FamilyModels2 {
             boolean on = be.animActive();
             float k = large ? 2 : 1;
             float X0 = 2 * k, X1 = 30 * k, Z0 = 3 * k, Z1 = 31 * k, H = 30 * k;
-            Mesh m = large ? MeshDraw.pick("five_large") : null;
-            if (m != null) { mesh(be, r, m, pt); return; }
+            Mesh m = MeshDraw.pick(large ? "five_large" : "five_axis_small");
+            if (m != null) { if (large) mesh(be, r, m, pt); else small(be, r, m, pt); return; }
             enclosure(r, X0, Z0, X1, Z1, H, 8 * k, 26 * k, 3 * k);
             floorOf(r, X0 + 3 * k, Z0 + 1, X1 - 3 * k, Z1 - 2, 8 * k);
             float cx = 16 * k, cz = 17 * k;
@@ -211,6 +212,25 @@ final class FamilyModels2 {
             MeshDraw.part(r, m, far, "glass");
             MeshDebug.drawn(start);
         }
+        /** tools/mesh/enclosures.py "five_axis_small". */
+        private void small(MultiblockBlockEntity be, RenderCtx r, Mesh m, float pt) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), on = be.animActive() || MeshDebug.demo;
+            float t = MeshDebug.demo ? 12.34f : t(be, pt);
+            MeshDraw.part(r, m, far, "body");
+            MeshDraw.lamps(r, m, far, on);
+            r.push().rotate(2, on ? Mth.sin(t * 0.8f) * 35 : 12, 16, 16, 17);
+            MeshDraw.part(r, m, far, "cradle");
+            r.push().rotate(1, on ? t * 40 % 360 : 0, 16, 0, 17);
+            MeshDraw.part(r, m, far, "platter");
+            r.sprite(metal(be)).noTint().cylinder(1, 16, 19.7f, 17, 2, 2.6f, 12);
+            r.pop().pop();
+            MeshDraw.spun(r, m, far, "spindle", 1, on ? t * 2400 % 360 : 0, 16, 0, 17);
+            pendantScreen(r, 23, 7, 28.6f);
+            MeshDraw.part(r, m, far, "glass");
+            r.noTint();
+            MeshDebug.drawn(start);
+        }
         @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) { float k = large ? 2 : 1; return new float[]{16 * k, 20 * k, 17 * k}; }
     }
 
@@ -219,6 +239,8 @@ final class FamilyModels2 {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             boolean on = be.animActive();
             float wx = on ? 3 * Mth.sin(t(be, pt) * 1.7f) : 0, wz = on ? 2 * Mth.sin(t(be, pt) * 2.9f) : 0;
+            Mesh m = MeshDraw.pick("wire_edm");
+            if (m != null) { mesh(be, r, m, pt); return; }
             r.sprite("rubber_black").noTint().box(1, 0, 2, 31, 1.5f, 31);
             r.sprite("paint_light").noTint().box(1, 1.5f, 2, 25, 12, 31);
             r.sprite("paint_blue").noTint().box(1, 10, 31 - .1f, 25, 11.5f, 31.25f, 8);
@@ -259,6 +281,26 @@ final class FamilyModels2 {
             pendant(r, 25.5f, 20, 24);
             r.noTint();
         }
+        /** tools/mesh/enclosures.py "wire_edm"; water, work and spark stay drawn here. */
+        private void mesh(MultiblockBlockEntity be, RenderCtx r, Mesh m, float pt) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), on = be.animActive() || MeshDebug.demo;
+            float t = MeshDebug.demo ? 12.34f : t(be, pt);
+            float wx = on ? 3 * Mth.sin(t * 1.7f) : 0, wz = on ? 2 * Mth.sin(t * 2.9f) : 0;
+            MeshDraw.part(r, m, far, "body");
+            MeshDraw.lamps(r, m, far, on);
+            MeshDraw.moved(r, m, far, "work", wx, 0, wz);
+            r.push().translate(wx, 0, wz);
+            stock(r, be, 10, 14.6f, 16, 16, 17.5f, 22);
+            r.pop();
+            if (on) r.sprite("flame").glow(true).tint(0xFFFFF0A0).box(12.4f, 16.5f, 18.1f, 13.6f, 17.5f, 19.3f).glow(false);
+            MeshDraw.spun(r, m, far, "spool", 2, on ? t * 80 % 360 : 0, 5, 28, 11);
+            r.sprite("glass").tint(WATER).box(4, 14, 8.6f, 22, 20.5f, 9).box(4, 14, 28, 22, 20.5f, 28.4f).box(3.4f, 14, 9, 3.8f, 20.5f, 28)
+                    .box(22.2f, 14, 9, 22.6f, 20.5f, 28).box(4, 19.6f, 9, 22, 20, 28);
+            pendantScreen(r, 24.6f, 15, 24);
+            r.noTint();
+            MeshDebug.drawn(start);
+        }
         @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) { return new float[]{13, 17.5f, 18.7f}; }
         @Override public int effect() { return 1; }
     }
@@ -268,6 +310,8 @@ final class FamilyModels2 {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             boolean on = be.animActive();
             float dip = on ? 0.5f + 0.5f * Mth.sin(t(be, pt) * 3f) : 0;
+            Mesh m = MeshDraw.pick("sinker_edm");
+            if (m != null) { mesh(be, r, m, pt); return; }
             r.sprite("rubber_black").noTint().box(2, 0, 2, 30, 1.5f, 31);
             r.sprite("paint_light").noTint().box(2, 1.5f, 2, 30, 10, 31);
             r.sprite("paint_blue").noTint().box(2, 8.5f, 31 - .1f, 30, 10, 31.25f, 8);
@@ -291,6 +335,23 @@ final class FamilyModels2 {
             r.sprite("control_panel").box(24.5f, 10, 30, 29.5f, 19, 30.2f, 8);
             pendant(r, 25, 26, 20);
             r.noTint();
+        }
+        /** tools/mesh/enclosures.py "sinker_edm"; oil, work and spark stay drawn here. */
+        private void mesh(MultiblockBlockEntity be, RenderCtx r, Mesh m, float pt) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), on = be.animActive() || MeshDebug.demo;
+            float t = MeshDebug.demo ? 12.34f : t(be, pt);
+            float dip = on ? 0.5f + 0.5f * Mth.sin(t * 3f) : 0;
+            MeshDraw.part(r, m, far, "body");
+            MeshDraw.lamps(r, m, far, on);
+            MeshDraw.moved(r, m, far, "ram", 0, -dip * 5, 0);
+            stock(r, be, 9, 12.6f, 16, 19, 15, 24);
+            if (on && dip > 0.6f) r.sprite("flame").glow(true).tint(0xFFFFE090).box(11, 15, 15, 17, 15.8f, 19).glow(false);
+            r.sprite("glass").tint(0xFFC8A040).box(5.2f, 12, 9.4f, 22.8f, 20, 9.8f).box(5.2f, 12, 28.2f, 22.8f, 20, 28.6f)
+                    .box(4.4f, 12, 10, 4.8f, 20, 28).box(23.2f, 12, 10, 23.6f, 20, 28).box(5, 16.6f, 10, 23, 17, 28);
+            pendantScreen(r, 24.6f, 14, 28.5f);
+            r.noTint();
+            MeshDebug.drawn(start);
         }
         @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) { return new float[]{14, 17, 17}; }
         @Override public int effect() { return 1; }

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.desert;
 
 import net.indcomplex.factions.Canvas;
@@ -178,7 +179,7 @@ final class Pen {
         fill(x, y, z, x, y + 2, z, DARK_FENCE); fill(x + dx * (len - 1), y, z + dz * (len - 1), x + dx * (len - 1), y + 2, z + dz * (len - 1), DARK_FENCE);
         for (int i = 1; i < len - 1; i++) {
             set(x + dx * i, y + 2, z + dz * i, chain(alongX ? Direction.Axis.X : Direction.Axis.Z));
-            if (i % 2 == 1) set(x + dx * i, y + 1, z + dz * i, WOOLS[hash(x + dx * i, 9, z + dz * i) % WOOLS.length]);
+            if (i % 2 == 1) for (int h = 0; h <= 1; h++) set(x + dx * i, y + h, z + dz * i, WOOLS[hash(x + dx * i, 9, z + dz * i) % WOOLS.length]);
         }
     }
 }

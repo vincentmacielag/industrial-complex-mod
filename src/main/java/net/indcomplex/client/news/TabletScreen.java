@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.news;
 
 import net.indcomplex.client.property.RealtyClient;
@@ -291,23 +292,44 @@ public class TabletScreen extends Screen {
     /** Coming back from an app: show the same rows as before. */
     TabletScreen keepScroll() { homeScroll = lastScroll; return this; }
 
-    private static int slot(int i, List<TabletApps.App> extra) {
-        if (extra.isEmpty() || !extra.get(0).id().equals("mybusinesses")) return i;
-        return i == IDS.length ? 0 : i < IDS.length ? i + 1 : i;
+    private static final String[][] GROUPS = {
+            {"COMPANY AND MONEY", "mybusinesses", "companies", "business", "bank", "market", "contracts"},
+            {"LAND AND BUILDING", "property", "land", "sites", "builders", "power", "power_plants"},
+            {"PRODUCTION", "shop", "machines", "mill", "refinery", "launch_site", "services"},
+            {"SHIPPING", "shipping", "cargo", "hauling", "trains"},
+            {"SECURITY", "security", "defense", "defenses", "war", "licenses", "underworld", "wanted"},
+            {"WORLD", "news", "nations", "guide", "progress"}};
+    private record Tile(String id, TabletApps.App app) {}
+    private record Tiles(List<Tile> all, List<String> heads, int[] sizes) {}
+
+    private static Tiles tiles() {
+        Map<String, Tile> left = new java.util.LinkedHashMap<>();
+        for (String id : IDS) left.put(id, new Tile(id, null));
+        for (TabletApps.App a : TabletApps.all()) left.put(a.id(), new Tile(a.id(), a));
+        List<Tile> all = new ArrayList<>();
+        List<String> heads = new ArrayList<>();
+        List<Integer> sizes = new ArrayList<>();
+        for (String[] g : GROUPS) {
+            int before = all.size();
+            for (int i = 1; i < g.length; i++) { Tile t = left.remove(g[i]); if (t != null) all.add(t); }
+            if (all.size() > before) { heads.add(g[0]); sizes.add(all.size() - before); }
+        }
+        if (!left.isEmpty()) { heads.add("MORE"); sizes.add(left.size()); all.addAll(left.values()); }
+        return new Tiles(all, heads, sizes.stream().mapToInt(Integer::intValue).toArray());
     }
 
-    private HomeLayout layoutHome(List<TabletApps.App> extra) {
+    private HomeLayout layoutHome(Tiles tiles) {
         int widest = 0;
         for (String s : LABELS) widest = Math.max(widest, font.width(s));
-        for (TabletApps.App a : extra) widest = Math.max(widest, font.width(a.label()));
-        return HomeLayout.of(width, height, IDS.length + extra.size(), widest);
+        for (Tile t : tiles.all()) if (t.app() != null) widest = Math.max(widest, font.width(t.app().label()));
+        return HomeLayout.of(width, height, tiles.sizes(), widest);
     }
 
     /** The scrolling page (news card + apps) is cut off at its own edges, so nothing can lie under the buttons or the ticker. */
     private void drawHome(GuiGraphics g, int mx, int my) {
         g.fillGradient(px, py, px + pw, py + ph, 0xFF16263F, 0xFF0B1220);
-        List<TabletApps.App> extra = TabletApps.all();
-        final HomeLayout l = home = layoutHome(extra);
+        Tiles tiles = tiles();
+        final HomeLayout l = home = layoutHome(tiles);
         homeScroll = lastScroll = l.clamp(homeScroll);
         boolean over = in(mx, my, l.vx(), l.vy(), l.vw(), l.vh());
         g.enableScissor(px, l.vy(), px + pw, l.vy() + l.vh());
@@ -340,31 +362,35 @@ public class TabletScreen extends Screen {
         } else {
             txtC(g, "No news yet. Make some.", cx + cw / 2, cy + 26, INK2);
         }
-        // app tiles: the built-in five, then every app another module registered in TabletApps
+        // app tiles by group: the built-in five and every app another module registered in TabletApps
         int unread = st.getInt("unread");
         int wantedN = st.getList("wanted", Tag.TAG_COMPOUND).size();
         int tile = HomeLayout.TILE;
-        for (int i = 0; i < IDS.length + extra.size(); i++) {
-            TabletApps.App app = i < IDS.length ? null : extra.get(i - IDS.length);
-            int at = slot(i, extra);
-            int x = l.tileX(at), y = l.tileY(at, homeScroll);
+        for (int i = 0; i < tiles.heads().size(); i++) {
+            int hy = l.vy() + l.headY()[i] - homeScroll;
+            txt(g, tiles.heads().get(i), l.vx() + 2, hy + 1, DIM);
+            g.fill(l.vx() + font.width(tiles.heads().get(i)) + 8, hy + 5, l.vx() + l.vw(), hy + 6, 0x33FFFFFF);
+        }
+        for (int i = 0; i < tiles.all().size(); i++) {
+            TabletApps.App app = tiles.all().get(i).app();
+            String key = tiles.all().get(i).id();
+            int x = l.tileX(i), y = l.tileY(i, homeScroll);
             if (!l.inView(y - 5, tile + 5 + HomeLayout.LABEL)) continue;
             boolean hov = over && in(mx, my, x, y, tile, tile + 12);
             if (hov) roundRect(g, x - 4, y - 4, tile + 8, tile + 18, 6, 0x22FFFFFF);
             if (app == null) {   // these icons are drawn for 46 px: scale them
                 g.pose().pushPose(); g.pose().translate(x, y, 0); g.pose().scale(tile / 46f, tile / 46f, 1f);
-                drawIcon(g, IDS[i], 0, 0, 46); g.pose().popPose();
+                drawIcon(g, key, 0, 0, 46); g.pose().popPose();
             } else TabletApps.drawIcon(g, app, x, y, tile);
-            txtC(g, app == null ? LABELS[i] : app.label(), x + tile / 2, y + tile + 3, hov ? 0xFFFFFFFF : TEXT);
-            int badge = app != null ? app.badge().getAsInt() : IDS[i].equals("news") ? unread : IDS[i].equals("wanted") ? wantedN : 0;
+            txtC(g, app == null ? LABELS[java.util.Arrays.asList(IDS).indexOf(key)] : app.label(), x + tile / 2, y + tile + 3, hov ? 0xFFFFFFFF : TEXT);
+            int badge = app != null ? app.badge().getAsInt() : key.equals("news") ? unread : key.equals("wanted") ? wantedN : 0;
             if (badge > 0) {
                 String b = badge > 99 ? "99+" : String.valueOf(badge);
                 int bw = Math.max(11, font.width(b) + 6);
                 roundRect(g, x + tile - bw + 5, y - 5, bw, 11, 4, 0xFFE5484D);
                 txtC(g, b, x + tile - bw / 2 + 5, y - 3, 0xFFFFFFFF);
             }
-            final String id = app == null ? IDS[i] : null;
-            pageZone(l, x, y, tile, tile + 12, app == null ? () -> launch(id) : app.open());
+            pageZone(l, x, y, tile, tile + 12, app == null ? () -> launch(key) : app.open());
         }
         g.disableScissor();
         if (l.maxScroll() > 0) {
@@ -418,17 +444,17 @@ public class TabletScreen extends Screen {
 
     /** Test/dev (autotest "tablet audit"): every app must have been clickable at some scroll position. Returns the ones that never were. */
     public List<String> auditHome() {
-        List<TabletApps.App> extra = TabletApps.all();
-        HomeLayout l = layoutHome(extra);
+        Tiles tiles = tiles();
+        HomeLayout l = layoutHome(tiles);
         List<String> miss = new ArrayList<>();
-        for (int i = 0; i < IDS.length + extra.size(); i++) {
+        for (int i = 0; i < tiles.all().size(); i++) {
             boolean ok = false;
             for (int s = 0; s <= l.maxScroll() && !ok; s++) { int y = l.tileY(i, s); ok = y - 5 >= l.vy() && y + HomeLayout.TILE + HomeLayout.LABEL <= l.vy() + l.vh(); }
-            if (!ok) miss.add(i < IDS.length ? IDS[i] : extra.get(i - IDS.length).id());
+            if (!ok) miss.add(tiles.all().get(i).id());
         }
         return miss;
     }
-    public int appCount() { return IDS.length + TabletApps.all().size(); }
+    public int appCount() { return tiles().all().size(); }
 
     private void travelCmd(String cmd) {
         var mc = Minecraft.getInstance();

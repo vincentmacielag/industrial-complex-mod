@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.vehicles2;
 
 import net.indcomplex.vehicles.AttackHeli;
@@ -50,8 +51,10 @@ final class V2Hud {
         float frac = v.fuel() / Math.max(1f, v.fuelCap());
         if (v.fuel() <= 0.01f) warn.add(v.takesFuel() ? "OUT OF FUEL" : "BATTERY EMPTY");
 
+        String keys = v instanceof net.indcomplex.vehicles.Helicopter && v.getPassengers().indexOf(mc.player) == 0
+                ? "Up: " + mc.options.keyJump.getTranslatedKeyMessage().getString() + "  Down: " + net.indcomplex.client.vehicles.VehicleClient.DOWN.getTranslatedKeyMessage().getString() : "";
         int pw = 132, rows = 2 + ammo.size() + warn.size();
-        int ph = 8 + 11 * (2 + ammo.size()) + 11 * warn.size() + 4;
+        int ph = 8 + 11 * (2 + ammo.size()) + 11 * warn.size() + 4 + (keys.isEmpty() ? 0 : 11);
         int x = w - pw - 8, y = h - ph - 30;
         g.fill(x - 4, y - 4, x + pw + 4, y + ph - 2, 0xA0000000);
         g.fill(x - 4, y - 4, x + pw + 4, y - 3, 0xFFB08A20);
@@ -77,5 +80,6 @@ final class V2Hud {
             g.drawString(font, s, x, yy, (t / 350) % 2 == 0 ? 0xFFFF4030 : 0xFFFFB030, false);
             yy += 11;
         }
+        if (!keys.isEmpty()) g.drawString(font, keys, x, yy, 0xFFB8C0C8, false);
     }
 }

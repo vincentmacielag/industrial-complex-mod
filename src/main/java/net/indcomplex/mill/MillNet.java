@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.mill;
 
 import net.indcomplex.business.BizData;
@@ -245,7 +246,7 @@ public final class MillNet {
         if (q.why == null && !loading) {
             String co = net.indcomplex.core.Companies.get(q.company).name();
             t.putString("price", "Mill fee " + money(q.fee) + "   Delivery " + money(q.delivery) + "   Total " + money(q.fee + q.delivery));
-            t.putString("pay", (feeIn ? "Paid from the goods" + (q.withheld > 0 ? ": " + q.withheld + " ingots kept" : "") : (src.account.startsWith("biz:") ? "The business pays " : "You pay ") + money(q.cash))
+            t.putString("pay", (feeIn ? "Paid from the goods" + (q.withheld > 0 ? ": " + q.withheld + " ingots kept" : "") : (src.account.startsWith("biz:") ? "The company pays " : "You pay ") + money(q.cash))
                     + "   Arrives in " + clock(q.ticks / 20)
                     + (q.creditAfter > 0 ? "   Credit after " + String.format(Locale.US, "$%,.2f", q.creditAfter / 100.0) : ""));
             t.putString("who", co);

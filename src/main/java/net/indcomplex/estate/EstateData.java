@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.estate;
 
 import java.util.ArrayList;
@@ -39,6 +40,7 @@ public final class EstateData extends SavedData {
         public final Map<Integer, String> company = new HashMap<>();        // ConstructData site id -> business id
         public final Set<Long> keep = new LinkedHashSet<>(), ship = new LinkedHashSet<>();   // container positions
         public final Map<String, Long> sent = new LinkedHashMap<>();        // item id -> the "ship out" chest that sends it
+        public final Set<String> bought = new LinkedHashSet<>();
         public final Set<Integer> apart = new LinkedHashSet<>();            // building ids that trade only with their own company's warehouse
         public final List<Delivery> inbox = new ArrayList<>();              // trucked to a warehouse bay, not yet unloaded
         public final List<UUID> sorters = new ArrayList<>();                // hired IndustrialNpc ids
@@ -88,13 +90,16 @@ public final class EstateData extends SavedData {
             ListTag u = new ListTag();
             for (UUID id : s.sorters) { CompoundTag x = new CompoundTag(); x.putUUID("u", id); u.add(x); }
             o.put("sorters", u);
+            ListTag b = new ListTag();
+            for (String k : s.bought) b.add(net.minecraft.nbt.StringTag.valueOf(k));
+            o.put("bought", b);
             l.add(o);
         }
         t.put("sites", l);
         return t;
     }
 
-    static EstateData load(CompoundTag t, HolderLookup.Provider reg) {
+    public static EstateData load(CompoundTag t, HolderLookup.Provider reg) {
         EstateData d = new EstateData();
         d.nextId = Math.max(1, t.getInt("next"));
         for (Tag x : t.getList("sites", Tag.TAG_COMPOUND)) {
@@ -115,6 +120,7 @@ public final class EstateData extends SavedData {
                 net.minecraft.world.item.ItemStack.parse(reg, e.get("i")).ifPresent(i -> s.inbox.add(new Delivery(e.getString("a"), e.getLong("b"), i, e.getInt("n"))));
             }
             for (Tag u : o.getList("sorters", Tag.TAG_COMPOUND)) s.sorters.add(((CompoundTag) u).getUUID("u"));
+            for (Tag k : o.getList("bought", Tag.TAG_STRING)) s.bought.add(k.getAsString());
             d.sites.put(s.id, s);
         }
         return d;

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.living.town;
 
 import java.io.InputStream;
@@ -77,6 +78,7 @@ public final class LivingTowns {
 
     public static void init() {
         Wild.init();
+        TownFix.init();
         NeoForge.EVENT_BUS.addListener(LivingTowns::tick);
         NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent e) -> REFUSED.clear());
         LivingTownCheck.init();
@@ -168,6 +170,12 @@ public final class LivingTowns {
         }
     }
 
+    static final int JUNGLE_R = 80;
+
+    static boolean jungle(ServerLevel lv, int x, int z) {
+        return lv.getUncachedNoiseBiome(x >> 2, 70 >> 2, z >> 2).is(net.minecraft.tags.BiomeTags.IS_JUNGLE);
+    }
+
     private static boolean wild(ServerLevel lv, State st) {
         if (!Lanes.on(Wild.LANE)) return false;
         for (ServerPlayer p : lv.players()) for (Place pl : places()) {
@@ -175,8 +183,11 @@ public final class LivingTowns {
             int per = pl.townSteps(), townEnd = pl.towns().size() * per;
             for (int n = 0; n < pl.towns().size(); n++) {
                 Town t = pl.towns().get(n);
-                if (tag.getBoolean("wild" + n) || dist(p, t.x(), t.z()) > (double) NEAR * NEAR) continue;
-                return clear(lv, st, pl, "wild" + n, t.x() - 56, t.z() - 56, t.x() + 56, t.z() + 56);
+                boolean jungle = jungle(lv, t.x(), t.z());
+                String mark = "wild" + n;
+                if (tag.getBoolean(mark) || dist(p, t.x(), t.z()) > (double) NEAR * NEAR) continue;
+                int r = jungle && !tag.contains("h" + n) ? JUNGLE_R : 56;   // further back only round a town not built yet
+                return clear(lv, st, pl, mark, t.x() - r, t.z() - r, t.x() + r, t.z() + r);
             }
             for (int i = townEnd; i < pl.steps() && i < 64; i++) {
                 Lot lot = pl.lots().get(i - townEnd);
@@ -239,7 +250,12 @@ public final class LivingTowns {
 
     // ------------------------------------------------------------------ ground
 
-    private static boolean offLimits(int[] box) {
+    static boolean offFixed(int x, int z) {
+        for (int[] o : OFF) if (x >= o[0] && x <= o[2] && z >= o[1] && z <= o[3]) return true;
+        return false;
+    }
+
+    static boolean offLimits(int[] box) {
         for (int[] o : OFF) if (LivingLayout.overlap(o, box)) return true;
         BoundingBox b = new BoundingBox(box[0], -64, box[1], box[2], 320, box[3]);
         return Hooks.reserved(b) || Planned.onLand(b);

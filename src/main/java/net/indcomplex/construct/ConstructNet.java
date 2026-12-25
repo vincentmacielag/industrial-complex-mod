@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.construct;
 
 import net.indcomplex.core.Reg;
@@ -114,10 +115,12 @@ public final class ConstructNet {
         ListTag pieces = new ListTag();
         for (Catalogue.Piece x : Catalogue.pieces()) {
             if (x.id().equals("barracks") && !net.indcomplex.core.Lanes.on("sitesec")) continue;
+            if (!Catalogue.offered(x.id())) continue;
             if (x.id().startsWith("launch_") && !net.indcomplex.turnkey.Turnkey.on()) continue;
             CompoundTag c = new CompoundTag(); c.putString("id", x.id()); c.putString("label", x.label()); c.putString("group", x.group()); c.putBoolean("fort", x.fort());
             ListTag names = new ListTag(); for (String s : x.tierNames()) names.add(StringTag.valueOf(s)); c.put("tiers", names);
             c.putLongArray("base", x.base());
+            c.putString("note", Catalogue.note(x.id()));
             ListTag styles = new ListTag(); for (String s : x.styles()) styles.add(StringTag.valueOf(s)); c.put("styles", styles);
             ListTag sizes = new ListTag();
             for (int tier = 0; tier < x.tiers(); tier++) for (int s = 0; s < Math.max(1, x.styles().size()); s++) sizes.add(new net.minecraft.nbt.IntArrayTag(size(x, tier, s)));

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import net.minecraft.core.BlockPos;
@@ -20,14 +21,14 @@ import java.util.List;
 import java.util.UUID;
 
 /** Puts a delivery into Shipping Crates on the ground around a spot (never loses an item: leftovers drop beside the crate). */
-final class DropSpots {
+public final class DropSpots {
     private DropSpots() {}
 
     static boolean free(ServerLevel lv, BlockPos p) {
         return lv.getBlockState(p).canBeReplaced() && lv.getBlockState(p.below()).isSolid() && lv.getBlockState(p.above()).isAir();
     }
 
-    static BlockPos groundNear(ServerLevel lv, BlockPos want, int maxR) {
+    public static BlockPos groundNear(ServerLevel lv, BlockPos want, int maxR) {
         for (int r = 0; r <= maxR; r++) {
             for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
                 if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;

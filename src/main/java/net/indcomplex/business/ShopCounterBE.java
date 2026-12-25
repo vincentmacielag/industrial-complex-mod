@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.business;
 
 import net.indcomplex.business.BizData.Biz;
@@ -91,7 +92,7 @@ public class ShopCounterBE extends BlockEntity {
         if (level != null) level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
     }
 
-    void note(ServerLevel sl) {
+    public void note(ServerLevel sl) {
         if (owner == null || sl.dimension() != Level.OVERWORLD || !net.indcomplex.core.Lanes.on("places")) return;
         var s = new net.indcomplex.hq.my.PlaceBook.Shop();
         s.pos = worldPosition.asLong(); s.owner = owner; s.biz = bizId; s.name = displayName(); s.open = open; s.total = totalSales;

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.plants;
 
 import net.indcomplex.core.Lanes;
@@ -51,6 +52,7 @@ public final class PlantsNet {
         String act(ServerPlayer p, BlockPos pos, String action);
     }
     static final Map<String, Handler> HANDLERS = new HashMap<>();
+    public static void handler(String kind, Handler h) { HANDLERS.put(kind, h); }
 
     public record Req(String kind, BlockPos pos, String action) implements CustomPacketPayload {
         public static final Type<Req> TYPE = new Type<>(Reg.id("plants_req"));
@@ -78,6 +80,8 @@ public final class PlantsNet {
             open(sp, p.kind(), p.pos(), said);
         });
     }
+
+    public static void show(ServerPlayer sp, String kind, BlockPos pos) { open(sp, kind, pos, ""); }
 
     static void open(ServerPlayer sp, String kind, BlockPos pos, String said) {
         Handler h = HANDLERS.get(kind);

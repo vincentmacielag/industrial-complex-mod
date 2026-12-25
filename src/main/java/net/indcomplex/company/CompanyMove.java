@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.company;
 
 import net.indcomplex.business.BizData;
@@ -79,21 +80,9 @@ public final class CompanyMove {
         Claim c = null;
         for (Claim x : land(d, bd.of(u))) if (x.kind == kind && x.id == id) c = x;
         if (c == null) return "That property is not there any more.";
-        String held = net.indcomplex.landsale.Busy.why(c);
-        if (held != null) return held;
-        String racks = net.indcomplex.datacenter.DataCenter.handover(ow.getServer(), c);
-        if (racks != null) return racks;
-        Biz from = bd.biz.get(c.biz);
-        String r = claim(bd, c, u, toId);
-        if (r != null) return r;
-        net.indcomplex.power.TownPower.ownerMoved(ow, c);
-        d.setDirty();
-        if (c.kind == Claim.Kind.EXT) PropertyExt.refresh(ow, c);
-        else if (c.kind == Claim.Kind.LOT) BuildQueue.refreshSigns(ow, c);
-        Biz to = bd.biz.get(toId);
-        from.note("D" + day + "  " + from.nameOf(u) + " moved " + title(c) + " to " + to.name);
-        to.note("D" + day + "  " + to.nameOf(u) + " moved " + title(c) + " in from " + from.name);
-        bd.setDirty();
+        if (c.biz.equals(toId)) return "That company already has it.";
+        String no = net.indcomplex.hq.my.Assign.land(ow.getServer(), u, net.indcomplex.hq.my.Assign.whole(ow, List.of(c)), "b:" + toId);
+        if (no != null) return no;
         return null;
     }
 }

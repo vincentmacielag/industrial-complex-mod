@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.computer;
 
 import net.indcomplex.client.news.FitScreen;
@@ -30,12 +31,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** The Shop computer: orders, robots, settings, shipping. Every page is one column that wraps its text and scrolls. */
+/** The Shop computer: orders, robots, settings, delivery. Every page is one column that wraps its text and scrolls. */
 public class ComputerScreen extends FitScreen {
     private static final int BG = 0xF2141922, HEAD = 0xFF0C1016, LINE = 0xFF2A3342, ROW = 0xFF1B222D, SEL = 0xFF263B52,
             TEXT = 0xFFE6EAF0, DIM = 0xFF8794A8, GREEN = 0xFF4ADE80, RED = 0xFFF87171, AMBER = 0xFFFBBF24, BLUE = 0xFF60A5FA, BTN = 0xFF2C3A4E;
     private static final int W = 400, H = 232;
-    private static final String[] TABS = {"Orders", "Robots", "Settings", "Shipping"};
+    private static final String[] TABS = {"Orders", "Robots", "Settings", "Delivery"};
 
     private record Zone(int x, int y, int w, int h, Runnable run) {}
 
@@ -122,7 +123,7 @@ public class ComputerScreen extends FitScreen {
         g.fill(px, py + H - 13, px + W, py + H - 12, LINE);
         boolean mine = net.indcomplex.core.Lanes.on("manage");
         g.drawString(font, font.plainSubstrByWidth(msg, mine ? W - 100 : W - 12), px + 6, py + H - 10, AMBER, false);
-        if (mine) { clipT = 0; clipB = height; button(g, px + W - 84, py + H - 13, "My businesses", false, () -> net.indcomplex.client.hq.my.MyClient.fromComputer(pos)); }
+        if (mine) { clipT = 0; clipB = height; button(g, px + W - 84, py + H - 13, "My Company", false, () -> net.indcomplex.client.hq.my.MyClient.fromComputer(pos)); }
     }
 
     /** A wrapped line (or several) across the page from {@code left}. */
@@ -180,6 +181,13 @@ public class ComputerScreen extends FitScreen {
         return m == null ? "Cheapest insured that arrives in time" : m.label;
     }
 
+    private void ways(GuiGraphics g, String now, java.util.function.Consumer<String> pick) {
+        Row r = new Row(g);
+        for (String id : new String[]{"", "drone", "truck", "train", "heli", "ship"})
+            r.add(id.isEmpty() ? "Cheapest in time" : method(id), now.equals(id), () -> pick.accept(id));
+        r.end();
+    }
+
     private static String time(int s) { return s >= 3600 ? s / 3600 + " h " + s % 3600 / 60 + " min" : s >= 60 ? s / 60 + " min" : s + " s"; }
 
     private void orders(GuiGraphics g) {
@@ -209,8 +217,11 @@ public class ComputerScreen extends FitScreen {
                 Row r = new Row(g);
                 r.add(paused ? "Resume " + id : "Pause " + id, false, () -> send("pause", id));
                 r.add("Cancel " + id, false, () -> send("cancel", id));
-                if (o.getInt("kind") != 2) r.add("Shipping: " + (o.getString("ship").isEmpty() ? "auto" : method(o.getString("ship"))), false, () -> send("ship", id));
                 r.end();
+                if (o.getInt("kind") != 2) {
+                    line(g, "Deliver by", DIM);
+                    ways(g, o.getString("ship"), way -> { CompoundTag d = new CompoundTag(); d.putInt("id", id); d.putString("to", way); send("ship", d); });
+                }
             }
             rule(g);
         }
@@ -243,7 +254,7 @@ public class ComputerScreen extends FitScreen {
             b.add(works ? "Works on orders " + id : "Keeps chosen part " + id, works, () -> send("orders", id));
             b.end();
             if (openRobot == id) {
-                if (machines.isEmpty()) line(g, "No machines of yours on this property.", DIM);
+                if (machines.isEmpty()) line(g, "No machines of yours here. Buy them in Machines.", DIM);
                 for (CompoundTag m : machines) {
                     long at = m.getLong("at");
                     boolean on = false;
@@ -259,9 +270,9 @@ public class ComputerScreen extends FitScreen {
     }
 
     private void settings(GuiGraphics g) {
-        line(g, "Default shipping", TEXT);
-        Row a = new Row(g); a.add(method(st.getString("ship")), false, () -> set("ship")); a.end();
-        line(g, "Shipping is booked for you and the fee is taken from your bank account.", DIM);
+        line(g, "Deliver by", TEXT);
+        ways(g, st.getString("ship"), way -> { CompoundTag d = new CompoundTag(); d.putString("what", "ship"); d.putString("to", way); send("set", d); });
+        line(g, "Delivery is booked for you and the fee is taken from your bank account.", DIM);
         rule(g);
         line(g, "All orders", TEXT);
         Row c = new Row(g); c.add(st.getBoolean("pause") ? "Resume all" : "Pause all", st.getBoolean("pause"), () -> set("pause")); c.end();

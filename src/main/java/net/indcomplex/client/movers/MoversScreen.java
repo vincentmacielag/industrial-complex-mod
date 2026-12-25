@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.movers;
 
 import net.indcomplex.IndComplex;
@@ -91,8 +92,8 @@ public class MoversScreen extends net.indcomplex.client.news.FitScreen {
         addRenderableWidget(Button.builder(Component.literal(truck ? "< Move out" : "Truck (" + view.getList("truck", 10).size() + ")"), b -> { truck = !truck; scroll = 0; rebuildWidgets(); })
                 .bounds(left + 6, y, 80, 16).build());
         if (truck) {
-            addRenderableWidget(Button.builder(Component.literal("Deliver here"), b -> send("deliver", new CompoundTag())).bounds(left + W - 96, y, 90, 16).build())
-                    .active = !view.getList("truck", 10).isEmpty();
+            net.indcomplex.client.MenuUi.why(addRenderableWidget(Button.builder(Component.literal("Deliver here"), b -> send("deliver", new CompoundTag())).bounds(left + W - 96, y, 90, 16).build()),
+                    !view.getList("truck", 10).isEmpty(), "The truck is empty.");
             for (int i = 0; i < LIST && scroll + i < list().size(); i++) {
                 int uid = ((CompoundTag) list().get(scroll + i)).getInt("uid");
                 addRenderableWidget(Button.builder(Component.literal("Set down"), b -> { CompoundTag t = new CompoundTag(); t.putInt("uid", uid); send("setdown", t); })
@@ -101,10 +102,15 @@ public class MoversScreen extends net.indcomplex.client.news.FitScreen {
             return;
         }
         ListTag targets = view.getList("targets", 10);
-        if (targets.size() > 1) addRenderableWidget(Button.builder(Component.literal("Next"), b -> {
-            for (int i = 0; i < targets.size(); i++) if (((CompoundTag) targets.get(i)).getString("ref").equals(to)) { to = ((CompoundTag) targets.get((i + 1) % targets.size())).getString("ref"); break; }
-            send("open", new CompoundTag());
-        }).bounds(left + W - 42, top + 22, 36, 12).build());
+        if (targets.size() > 1) for (int d = -1; d <= 1; d += 2) {
+            int dir = d;
+            addRenderableWidget(Button.builder(Component.literal(d < 0 ? "<" : ">"), x -> {
+                int i = place();
+                if (i < 0) return;
+                to = ((CompoundTag) targets.get(Math.floorMod(i + dir, targets.size()))).getString("ref");
+                send("open", new CompoundTag());
+            }).bounds(left + W - (d < 0 ? 62 : 20), top + 22, 14, 12).build());
+        }
         if (view.contains("job")) {
             addRenderableWidget(Button.builder(Component.literal("Cancel movers"), b -> { CompoundTag t = new CompoundTag(); t.putInt("id", view.getInt("job")); send("cancel", t); })
                     .bounds(left + W - 96, y, 90, 16).build());
@@ -112,13 +118,22 @@ public class MoversScreen extends net.indcomplex.client.news.FitScreen {
         }
         Set<String> t = ticked();
         long fee = t.isEmpty() ? 0 : MoversNet.quote(view, t)[0];
-        addRenderableWidget(Button.builder(Component.literal("Confirm"), b -> {
+        Button go = addRenderableWidget(Button.builder(Component.literal("Confirm"), b -> {
             CompoundTag n = new CompoundTag();
             ListTag keys = new ListTag();
             for (String k : ticked()) keys.add(StringTag.valueOf(k));
             n.put("ticked", keys);
             send("confirm", n);
-        }).bounds(left + W - 76, y, 70, 16).build()).active = !to.isEmpty() && !t.isEmpty() && view.getLong("bal") >= fee;
+        }).bounds(left + W - 76, y, 70, 16).build());
+        net.indcomplex.client.MenuUi.why(go, !to.isEmpty() && !t.isEmpty() && view.getLong("bal") >= fee,
+                to.isEmpty() ? "Choose where it goes." : t.isEmpty() ? "Tick what to move." : "You do not have enough money for the fee.");
+    }
+
+    /** which of the offered destinations is chosen, -1 = none */
+    private int place() {
+        ListTag targets = view.getList("targets", 10);
+        for (int i = 0; i < targets.size(); i++) if (((CompoundTag) targets.get(i)).getString("ref").equals(to)) return i;
+        return -1;
     }
 
     @Override public void tick() {
@@ -159,7 +174,9 @@ public class MoversScreen extends net.indcomplex.client.news.FitScreen {
         if (!truck) {
             String target = "";
             for (var t : view.getList("targets", 10)) if (((CompoundTag) t).getString("ref").equals(to)) target = ((CompoundTag) t).getString("name");
-            g.drawString(font, font.plainSubstrByWidth(to.isEmpty() ? "Movers only deliver into a lot or building, not open land." : "To: " + target, W - 56), left + 6, top + 24, 0xFFFFFFFF, false);
+            g.drawString(font, font.plainSubstrByWidth(to.isEmpty() ? "Movers only deliver into a lot or building, not open land." : "To: " + target, W - 76), left + 6, top + 24, 0xFFFFFFFF, false);
+            int n = view.getList("targets", 10).size();
+            if (n > 1 && place() >= 0) g.drawCenteredString(font, (place() + 1) + "/" + n, left + W - 34, top + 24, 0xFF9AA6B2);
         } else g.drawString(font, "Deliver here, or Set down one in front of you.", left + 6, top + 24, 0xFF9AA6B2, false);
         for (int i = 0; i < LIST && scroll + i < list().size(); i++) {
             CompoundTag r = (CompoundTag) list().get(scroll + i);

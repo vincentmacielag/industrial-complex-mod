@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.living.town;
 
 import net.indcomplex.IndComplex;
@@ -57,6 +58,8 @@ public final class Wild {
         job = j;
     }
 
+    static void cancel(String prefix) { if (job != null && job.what.startsWith(prefix)) job = null; }
+
     private static void tick(ServerTickEvent.Post e) {
         Job j = job;
         if (j == null || j.lv.getServer() != e.getServer() || !Lanes.on(LANE)) return;
@@ -71,6 +74,7 @@ public final class Wild {
                 if (++j.pass < 3) { j.i = 0; continue; }   // the third pass: vines whose leaves in the next column went after them
                 IndComplex.LOG.info("townwild: {} cleared, {} logs and {} plants removed", j.what, j.logs, j.plants);
                 job = null;
+                TownFix.leaves(j.x0 - 8, j.z0 - 8, j.x1 + 8, j.z1 + 8);
                 j.done.run();
                 return;
             }
@@ -83,6 +87,7 @@ public final class Wild {
 
     /** Everything somebody owns: lots, deeds and extensions. Read again every step, so a lot bought meanwhile counts too. */
     private static List<net.indcomplex.property.Claim> owned = List.of();
+    static void refresh(ServerLevel lv) { owned = ownedLand(lv); }
 
     private static List<net.indcomplex.property.Claim> ownedLand(ServerLevel lv) {
         var d = net.indcomplex.property.PropertyData.get(lv.getServer().overworld());
@@ -94,7 +99,7 @@ public final class Wild {
     }
 
     /** On owned land or right beside it. */
-    private static boolean theirs(ServerLevel lv, int x, int z) {
+    static boolean theirs(ServerLevel lv, int x, int z) {
         for (var c : owned) for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) if (c.contains(x + dx, z + dz)) return true;
         return Hooks.claimed.test(new BoundingBox(x, lv.getMinBuildHeight(), z, x, lv.getMaxBuildHeight() - 1, z));
     }

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.space.screen;
 
 import net.indcomplex.client.space.SpaceClient;
@@ -20,6 +21,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.Component;
 import net.minecraft.sounds.SoundEvents;
+import net.minecraft.util.FormattedCharSequence;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
 
@@ -116,15 +118,36 @@ public class FeedScreen extends Screen {
         double t = time(partial);
         Director.Shot s = shot(p, t);
         boolean split = s.split() && Cameras.body(p, flight, t, true) != Cameras.body(p, flight, t, false);
+        List<FormattedCharSequence> report = hud && t >= duration() - 40 ? report() : List.of();
+        float rs = report.size() * 10 > height * 0.28f ? 0.75f : 1f;
+        int top = report.isEmpty() ? 0 : 36 + (int) Math.ceil(report.size() * 10 * rs);
+        int tall = report.isEmpty() ? height : Math.max(40, height - 46 - (width < 420 ? 34 : 18) - top);
+        if (split && !report.isEmpty()) split = false;
         if (split) {
             int half = width / 2;
             SceneRenderer.draw(g, 0, 0, half - 1, height, flight, t, partial, Cameras.of(p, flight, t, Director.BOOSTER, true));
             SceneRenderer.draw(g, half + 1, 0, width - half - 1, height, flight, t, partial, Cameras.of(p, flight, t, Director.CHASE, false));
-        } else SceneRenderer.draw(g, 0, 0, width, height, flight, t, partial, Cameras.of(p, flight, t, s.camera(), s.booster()));
+        } else SceneRenderer.draw(g, 0, top, width, tall, flight, t, partial, Cameras.of(p, flight, t, s.camera(), s.booster()));
 
         Cameras.Cam cam = Cameras.of(p, flight, t, s.camera(), s.booster());
         if (hud) overlay(g, p, t, s, split, cam.body(), mx, my);
-        else small(g, "SIMULATED FEED", width - 4, 4, 0xC0FFFFFF, true);
+        float ry = 34;
+        for (var line : report) {
+            g.pose().pushPose();
+            g.pose().translate((width - font.width(line) * rs) / 2, ry, 0);
+            g.pose().scale(rs, rs, 1);
+            g.drawString(font, line, 0, 0, 0xFFFFFFFF);
+            g.pose().popPose();
+            ry += 10 * rs;
+        }
+        if (!hud) small(g, "SIMULATED FEED", width - 4, 4, 0xC0FFFFFF, true);
+    }
+
+    private List<FormattedCharSequence> report() {
+        List<FormattedCharSequence> lines = new ArrayList<>();
+        for (var said : flight.reveal.getList("report", net.minecraft.nbt.Tag.TAG_STRING))
+            lines.addAll(font.split(Component.literal(said.getAsString()), width - 40));
+        return lines;
     }
 
     private void overlay(GuiGraphics g, MissionProfile p, double t, Director.Shot s, boolean split, int body, int mx, int my) {
@@ -140,7 +163,9 @@ public class FeedScreen extends Screen {
         g.fillGradient(0, 0, width, 34, 0xB0000000, 0x00000000);
         g.drawString(font, title, 6, 5, 0xFFFFFFFF);
         small(g, owner, 6, 16, 0xFFB8C8D8, false);
-        small(g, split ? "BOOSTER  |  CHASE" : cameraName(s.camera()) + " CAMERA", 6, 25, 0xFF8FA0B0, false);
+        String lost = !Cameras.outOfSight(p, flight, t, s.camera(), s.booster()) ? "" : s.camera() == Director.PAD ? "  (" + (s.booster() ? "booster" : "ship") + " out of sight: the launch pad)"
+                : "  (out of range: view from the ship)";
+        small(g, split ? "BOOSTER  |  CHASE" : cameraName(s.camera()) + " CAMERA" + lost, 6, 25, 0xFF8FA0B0, false);
         boolean running = live && t < duration();
         String tag = running ? "LIVE" : live ? "FINISHED" : "REPLAY" + (paused ? " PAUSED" : speed > 1 ? " x" + speed : "");
         int tw = font.width(tag);
@@ -181,21 +206,13 @@ public class FeedScreen extends Screen {
             if (passed) last = e; else if (next == null) next = e;
         }
         String now = last == null ? "Countdown" : last.label();
-        boolean two = Big.isProfile(flight.profile);
-        g.drawCenteredString(font, now, width / 2, y + (two ? 5 : 6), 0xFFFFD873);
-        if (next != null && two) small(g, "Next: " + next.label(), width / 2 - font.width("Next: " + next.label()) * 3 / 8, y + 14, 0xFF8FA0B0, false);
-        else if (next != null) small(g, "Next: " + next.label(), x1, y + 8, 0xFF8FA0B0, true);
+        // the next event goes on its own line under this one: side by side they run into each other on a narrow screen
+        g.drawCenteredString(font, now, width / 2, y + 5, 0xFFFFD873);
+        if (next != null) small(g, "Next: " + next.label(), width / 2 - font.width("Next: " + next.label()) * 3 / 8, y + 14, 0xFF8FA0B0, false);
 
         if (t < 0 && t >= -200) big(g, clock, width / 2, height / 3, 4f, 0xFFFFFFFF);
-        else if (last != null && t - last.tick() < 50) big(g, last.label().toUpperCase(Locale.ROOT), width / 2, split ? 58 : 44, 1.5f, 0xFFFFFFFF);
-        if (t >= dur - 40) {
-            int ry = split ? 72 : 62;
-            for (var said : flight.reveal.getList("report", net.minecraft.nbt.Tag.TAG_STRING))
-                for (var line : font.split(Component.literal(said.getAsString()), width - 40)) {
-                    g.drawString(font, line, (width - font.width(line)) / 2, ry, 0xFFFFFFFF);
-                    ry += 10;
-                }
-        }
+        else if (last != null && t - last.tick() < 50 && !(t >= dur - 40 && !report().isEmpty()))
+            big(g, last.label().toUpperCase(Locale.ROOT), width / 2, split ? 58 : 44, 1.5f, 0xFFFFFFFF);
 
         // buttons
         int by = split ? 40 : bottom - 16, bx = 6;

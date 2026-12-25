@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import net.minecraft.core.BlockPos;
@@ -32,6 +33,7 @@ public final class ShipData extends SavedData {
         public int dist, secs, contractId = -1;
         public long contractDeliverBy;
         public double bonus;
+        public boolean cod;   // the fee was not paid at booking: it comes out of the contract's pay
         public boolean insured = true, robbed, sceneDone;
         public long dest = Long.MIN_VALUE;    // BlockPos.asLong, MIN_VALUE = none
         public String destName = "";
@@ -49,7 +51,7 @@ public final class ShipData extends SavedData {
             ListTag l = new ListTag(); for (ItemStack s : items) l.add(s.save(reg)); t.put("items", l);
             t.putLong("created", created); t.putLong("eta", eta); t.putLong("fee", fee); t.putLong("value", value); t.putLong("pay", pay);
             t.putInt("dist", dist); t.putInt("secs", secs); t.putInt("cid", contractId); t.putLong("cdb", contractDeliverBy);
-            t.putDouble("bonus", bonus); t.putBoolean("ins", insured); t.putBoolean("rob", robbed); t.putBoolean("scene", sceneDone);
+            t.putDouble("bonus", bonus); t.putBoolean("cod", cod); t.putBoolean("ins", insured); t.putBoolean("rob", robbed); t.putBoolean("scene", sceneDone);
             t.putLong("dest", dest); t.putString("dn", destName); t.putLong("orig", origin); t.putLong("dep", depart); t.putString("on2", originName);
             return t;
         }
@@ -60,7 +62,7 @@ public final class ShipData extends SavedData {
             for (Tag x : t.getList("items", Tag.TAG_COMPOUND)) { ItemStack st = ItemStack.parseOptional(reg, (CompoundTag) x); if (!st.isEmpty()) s.items.add(st); }
             s.created = t.getLong("created"); s.eta = t.getLong("eta"); s.fee = t.getLong("fee"); s.value = t.getLong("value"); s.pay = t.getLong("pay");
             s.dist = t.getInt("dist"); s.secs = t.getInt("secs"); s.contractId = t.getInt("cid"); s.contractDeliverBy = t.getLong("cdb");
-            s.bonus = t.getDouble("bonus"); s.insured = t.getBoolean("ins"); s.robbed = t.getBoolean("rob"); s.sceneDone = t.getBoolean("scene");
+            s.bonus = t.getDouble("bonus"); s.cod = t.getBoolean("cod"); s.insured = t.getBoolean("ins"); s.robbed = t.getBoolean("rob"); s.sceneDone = t.getBoolean("scene");
             s.dest = t.getLong("dest"); s.destName = t.getString("dn");
             s.depart = t.getLong("dep"); s.origin = t.contains("orig") ? t.getLong("orig") : Long.MIN_VALUE; s.originName = t.getString("on2");
             return s;

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.economy;
 
 import net.indcomplex.core.Companies;
@@ -110,6 +111,8 @@ public final class Prices {
         int[] n = {5, 8, 7, 4, 2, 3, 3, 1, 2};
         for (Metal m : new Metal[]{Metal.STEEL, Metal.ALUMINUM, Metal.TITANIUM, Metal.INCONEL})
             for (int i = 0; i < gear.length; i++) ind(m.id + "_" + gear[i], Math.round(m.ingotPrice * n[i] * 1.5), GEAR);
+        // its job is declared before the warhead's, so the sum below priced the warhead at nothing (10 instead of 109)
+        ind("grenade_40mm", 109, PART);
         // machined parts from the job table
         for (Job j : Jobs.forPricing()) {   // includes retired jobs: the price of a jet or ship does not move
             Item out = j.output().get();

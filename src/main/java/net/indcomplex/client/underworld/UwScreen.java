@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.underworld;
 
 import net.indcomplex.client.news.TabletApps;
@@ -19,7 +20,7 @@ import net.minecraft.network.chat.Component;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Tablet "Underworld" page: the six crime factions, your standing and heat with each, what their fences buy, and the locations you have found. */
+/** Tablet "Crime" page: the six crime factions, your standing and heat with each, what their fences buy, and the locations you have found. */
 public final class UwScreen extends net.indcomplex.client.news.FitScreen {
     private CompoundTag st = new CompoundTag();
     private int sel = 0, scroll;
@@ -27,7 +28,7 @@ public final class UwScreen extends net.indcomplex.client.news.FitScreen {
     private record Hit(int x, int y, int w, int h, Runnable r) {}
     private final List<Hit> hits = new ArrayList<>();
 
-    public UwScreen() { super(Component.literal("Underworld")); }
+    public UwScreen() { super(Component.literal("Crime")); }
     public void apply(CompoundTag t) { st = t; }
     @Override public boolean isPauseScreen() { return false; }
     @Override public void onClose() { TabletApps.home(); }
@@ -44,8 +45,8 @@ public final class UwScreen extends net.indcomplex.client.news.FitScreen {
         int pw = Math.min(440, width - 6), ph = Math.min(264, height - 6), px = (width - pw) / 2, py = (height - ph) / 2;
         g.fillGradient(px, py, px + pw, py + ph, 0xFF2A1416, 0xFF0E0A0B);
         g.fill(px, py, px + pw, py + 14, 0xFF0C1016);
-        g.drawString(font, "UNDERWORLD", px + 6, py + 3, 0xFFE8B84A, false);
-        g.drawString(font, "Back", px + pw - 30, py + 3, 0xFFFFFFFF, false);
+        g.drawString(font, "CRIME", px + 6, py + 3, 0xFFE8B84A, false);
+        g.drawString(font, "Home", px + pw - 30, py + 3, 0xFFFFFFFF, false);
         hits.add(new Hit(px + pw - 34, py, 34, 14, this::onClose));
         ListTag fs = st.getList("f", Tag.TAG_COMPOUND);
         if (fs.isEmpty()) { g.drawString(font, "Loading...", px + 8, py + 24, 0xFF8892A0, false); return; }

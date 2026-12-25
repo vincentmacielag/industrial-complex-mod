@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.fort;
 
 import net.indcomplex.client.news.FitScreen;
@@ -161,7 +162,8 @@ public class FortScreen extends FitScreen {
         g.fill(x, y + HEAD - 1, x + W, y + HEAD, GOLD);
         g.drawString(font, "DEFENSES", x + 7, y + 6, GOLD, false);
         String land = data.getString("land");
-        g.drawString(font, font.plainSubstrByWidth(land, 150), x + 66, y + 6, TXT, false);
+        g.drawString(font, font.plainSubstrByWidth(land, 108), x + 66, y + 6, TXT, false);
+        button(g, x + 178, y + 3, 40, "Home", true, mx, my, net.indcomplex.client.news.TabletApps::home);
         if (data.getInt("lands") > 1) button(g, x + 222, y + 3, 52, "Next land", true, mx, my, () -> ask("open", "step", 1));
         button(g, x + 276, y + 3, 72, "Draw by hand", true, mx, my, () -> net.indcomplex.client.construct.ConstructClient.openByHand("walls"));
         String money = Money.fmt(data.getLong("bal"));

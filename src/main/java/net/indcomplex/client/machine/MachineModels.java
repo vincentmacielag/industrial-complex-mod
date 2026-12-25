@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -78,6 +79,7 @@ public final class MachineModels {
         register(MachineType.LASER_CUTTER, new Laser());
         register(MachineType.ASSEMBLY_BAY, new AssemblyBay());
         register(MachineType.QUALITY_LAB, new QualityLab());
+        MachineModels.register(MachineType.PLATE_MILL, new PlateMillModel());
         BigMachineModels.init();
         FamilyModels.init();
     }
@@ -166,6 +168,8 @@ public final class MachineModels {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             int light = 0xFFE4E8EC, blue = 0xFF3A6FB0;
             Turn tn = turn(be, pt);
+            Mesh m = MeshDraw.pick("cnc_lathe");
+            if (m != null) { mesh(be, r, m, tn, pt); return; }
             r.sprite("rubber_black").box(0, 0, 2, 40, 1, 31);
             r.sprite("paint_light").tint(light).box(0, 1, 2, 40, 13, 31);
             r.sprite("paint_blue").tint(blue).box(0, 12, 30.9f, 40, 13, 31.2f, 8);
@@ -213,6 +217,29 @@ public final class MachineModels {
             lightStack(r, be, 35, 31, 26);
             r.sprite("glass").box(3, 16, 28.8f, 25, 27, 29.2f);
             r.noTint();
+        }
+        /** tools/mesh/enclosures.py "cnc_lathe"; the turned stock stays drawn here. */
+        private void mesh(MultiblockBlockEntity be, RenderCtx r, Mesh m, Turn tn, float pt) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), on = be.animActive() || MeshDebug.demo;
+            float a = MeshDebug.demo ? 34 : spin(be, pt, 1600);
+            MeshDraw.part(r, m, far, "body");
+            MeshDraw.lamps(r, m, far, on);
+            r.push().rotate(0, a, 0, AY, AZ);
+            MeshDraw.part(r, m, far, "chuck");
+            r.sprite(metalSprite(be.animMetal())).noTint();
+            tn.drawStock(r, XS, XE, R0, AY, AZ);
+            r.pop();
+            float dx = tn.toolX - XE;
+            MeshDraw.moved(r, m, far, "saddle", dx, 0, 0);
+            r.push().translate(dx, 0, tn.toolR - R0);
+            MeshDraw.part(r, m, far, "turret");
+            MeshDraw.spun(r, m, far, "disc", 2, on ? 0 : 22.5f, XE, AY, AZ + R0 + 6);
+            r.pop();
+            screen(r, be, 41, 21, 46.5f, 28, 29);
+            MeshDraw.part(r, m, far, "glass");
+            r.noTint();
+            MeshDebug.drawn(start);
         }
         @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) {
             Turn tn = turn(be, pt);
@@ -301,8 +328,8 @@ public final class MachineModels {
             int body = five ? 0xFFF0F2F4 : 0xFFE4E8EC, accent = five ? 0xFF2B3E66 : 0xFF3A6FB0;
             float W = five ? 40 : 38, D = five ? 46 : 31, H = 46;
             float front = D, zBack = 2;
-            Mesh mesh = five ? MeshDraw.pick("five_axis") : null;
-            if (mesh != null) { mesh(be, r, mesh, pt); return; }
+            Mesh mesh = MeshDraw.pick(five ? "five_axis" : "cnc_mill");
+            if (mesh != null) { if (five) mesh(be, r, mesh, pt); else small(be, r, mesh, pt); return; }
             r.sprite("rubber_black").box(0, 0, zBack, W, 1, front);
             r.sprite("paint_light").tint(body).box(0, 1, zBack, W, 10, front);
             r.sprite("paint_blue").tint(accent).box(0, 9, front - .1f, W, 10, front + .2f, 8);
@@ -385,6 +412,30 @@ public final class MachineModels {
             r.pop();
             MeshDraw.spun(r, m, far, "drum", 2, on ? t * 14 % 360 : 0, 7.5f, 35, 12);
             screen(r, be, 41.3f, 33.8f, 46.3f, 40.2f, 45);
+            MeshDraw.part(r, m, far, "glass");
+            r.noTint();
+            MeshDebug.drawn(start);
+        }
+        /** tools/mesh/enclosures.py "cnc_mill"; the pocketed stock stays drawn here. */
+        private void small(MultiblockBlockEntity be, RenderCtx r, Mesh m, float pt) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), on = be.animActive() || MeshDebug.demo;
+            float t = MeshDebug.demo ? 12.34f : be.animTime(pt);
+            float[] st = state(be, pt);
+            MeshDraw.part(r, m, far, "body");
+            MeshDraw.lamps(r, m, far, on);
+            MeshDraw.moved(r, m, far, "saddle", 0, 0, st[1]);
+            r.push().translate(st[0], 0, st[1]);
+            MeshDraw.part(r, m, far, "table");
+            r.sprite(metalSprite(be.animMetal())).noTint();
+            pocketStock(r, 15.5f, 17, 14, 22.5f, 19.5f, 20, 0.8f, st[2]);
+            r.pop();
+            r.push().translate(0, be.animActive() ? -3 - st[2] : 0, 0);
+            MeshDraw.part(r, m, far, "head");
+            MeshDraw.spun(r, m, far, "spindle", 1, on ? t * 2400 % 360 : 0, 19, 0, 17);
+            r.pop();
+            MeshDraw.spun(r, m, far, "drum", 2, on ? t * 14 % 360 : 0, 7, 33, 12);
+            screen(r, be, 39, 30, 44.5f, 38, 30);
             MeshDraw.part(r, m, far, "glass");
             r.noTint();
             MeshDebug.drawn(start);
@@ -546,6 +597,8 @@ public final class MachineModels {
     static final class QualityLab implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             int white = 0xFFF2F2F2;
+            Mesh mesh = MeshDraw.pick("quality_lab");
+            if (mesh != null) { mesh(be, r, mesh, pt); return; }
             r.sprite("paint_white").tint(white).box(2, 0, 3, 30, 13, 29);
             r.noTint().sprite("cast_iron").tint(0xFF3C3C40).box(1, 13, 2, 31, 17, 30);
             float t = be.animTime(pt), on = be.animActive() ? 1 : 0;
@@ -559,6 +612,22 @@ public final class MachineModels {
             r.sprite("paint_dark").box(24, 17, 25, 30, 18, 29).box(26.5f, 18, 27, 27.5f, 21, 28).box(23, 21, 27, 31, 26, 28);
             screen(r, be, 23.5f, 21.5f, 30.5f, 25.5f, 28);
             lightStack(r, be, 2, 17, 2);
+        }
+        /** tools/mesh/enclosures.py "quality_lab". */
+        private void mesh(MultiblockBlockEntity be, RenderCtx r, Mesh m, float pt) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), on = be.animActive() || MeshDebug.demo;
+            float t = MeshDebug.demo ? 12.34f : be.animTime(pt), k = on ? 1 : 0;
+            float dz = k * Mth.sin(t * 0.9f) * 8, dx = k * Mth.sin(t * 1.4f) * 9, dy = k * Mth.sin(t * 2.3f) * 1.5f;
+            MeshDraw.part(r, m, far, "body");
+            MeshDraw.lamps(r, m, far, on);
+            MeshDraw.moved(r, m, far, "bridge", 0, 0, dz);
+            MeshDraw.moved(r, m, far, "carriage", dx, 0, dz);
+            MeshDraw.moved(r, m, far, "probe", dx, dy, dz);
+            if (be instanceof ProductionMachineBlockEntity p) item(r, p.displayStock(), 16, 19, 16, 0.6f, 0, be, r.light());
+            screen(r, be, 23.5f, 21.5f, 30.5f, 25.5f, 28);
+            r.noTint();
+            MeshDebug.drawn(start);
         }
         @Override public int effect() { return 2; }
     }

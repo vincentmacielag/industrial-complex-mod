@@ -6,8 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.special;
 
+import net.indcomplex.client.mesh.MeshDebug;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.machine.MachineModel;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.Job;
@@ -35,15 +39,18 @@ public final class MunitionsCellModel implements MachineModel {
         float p = on ? Mth.clamp(be.animProgress(pt), 0, 1) : 0;
 
         held[2] = 0;
-        shell(r);
-        rails(r);
+        Mesh mesh = MeshDraw.pick("munitions_assembly_cell");                // tools/mesh/cells.py: the cell itself
+        boolean far = mesh != null && MeshDraw.far(be.getBlockPos());
+        long start = System.nanoTime();
+        if (mesh != null) MeshDraw.part(r, mesh, far, "body");
+        else { shell(r); rails(r); }
         if (tray) tray(r, id, p, on);
         else body(r, id, p, on);
-        gantry(r, t, p, on, tray, id.equals("cannon_shell") ? 36 : 29);
-        rack(r);
-        cabinet(r);
-        front(r);
-        console(r, id, p, on);
+        gantry(r, mesh, far, t, p, on, tray, id.equals("cannon_shell") ? 36 : 29);
+        if (mesh == null) { rackFrame(r); cabinet(r); front(r); }
+        rackStock(r);
+        console(r, mesh, far, id, p, on);
+        if (mesh != null) { MeshDraw.part(r, mesh, far, "glass"); r.noTint(); MeshDebug.drawn(start); }
     }
 
     // ---------------------------------------------------------------------------------------------- the cell
@@ -232,22 +239,27 @@ public final class MunitionsCellModel implements MachineModel {
     }
 
     // ---------------------------------------------------------------------------------------------- gantry + arm
-    private static void gantry(RenderCtx r, float t, float p, boolean on, boolean tray, float trayTip) {
+    private static void gantry(RenderCtx r, Mesh mesh, boolean far, float t, float p, boolean on, boolean tray, float trayTip) {
         r.sprite("paint_yellow").noTint();
+        if (mesh == null) {
         for (float x : new float[]{9, 84}) {
             r.box(x, 2.6f, 18, x + 3, 45, 21);
             r.sprite("paint_dark").noTint().box(x - 1, 2, 17, x + 4, 3.4f, 22).sprite("paint_yellow");
         }
         r.box(8, 45, 17.5f, 88, 48, 21.5f);
         r.sprite("chrome").noTint().box(10, 43.8f, 19, 86, 45, 20);
+        }
         // the carriage carries the section being fitted down onto the body; with tray work it steps along the pieces
         boolean carry = held[2] > 0;
         float reach = on ? 0.5f + 0.5f * Mth.sin(t * 5.2f) : 0;
         float cx = !on ? 22 : carry ? held[0] : (tray ? 24 + p * 40 : 30 + p * 40) + 3.5f * Mth.sin(t * 2.6f);
         float tipY = !on ? 36 : carry ? Math.min(held[1], 37) : (tray ? trayTip : 30) + 1 - reach * 2;
+        if (mesh != null) MeshDraw.moved(r, mesh, far, "carriage", cx - 40, 0, 0);
+        else {
         r.sprite("paint_dark").noTint().box(cx - 4, 40.5f, 16.8f, cx + 4, 43.8f, 22.5f);
         r.sprite("paint_red").noTint().box(cx - 2.5f, 40.6f, 22.5f, cx + 2.5f, 43.4f, AXIS_Z + 1.5f);       // boom out over the work
         r.sprite("paint_dark").noTint().cylinder(1, cx, 39.4f, AXIS_Z, 2.4f, 2.4f, 10);
+        }
         float mid = (38.2f + tipY + 3) / 2;
         r.sprite("paint_yellow").noTint().box(cx - 1.6f, mid, AXIS_Z - 1.6f, cx + 1.6f, 38.2f, AXIS_Z + 1.6f);
         r.sprite("chrome").noTint().box(cx - 0.9f, tipY + 2, AXIS_Z - 0.9f, cx + 0.9f, mid, AXIS_Z + 0.9f);
@@ -261,11 +273,15 @@ public final class MunitionsCellModel implements MachineModel {
 
     // ---------------------------------------------------------------------------------------------- stores
     /** Finished rounds on shelves against the back wall. */
-    private static void rack(RenderCtx r) {
+    private static void rackFrame(RenderCtx r) {
         r.sprite("steel_bare").tint(0xFF808890);
         for (float x : new float[]{10, 27.4f}) r.box(x, 2, 9.6f, x + 1.2f, 40, 11).box(x, 2, 15.4f, x + 1.2f, 40, 16.8f);
+        for (float y : new float[]{23, 33}) r.sprite("grating").noTint().box(10.2f, y, 9.8f, 28.4f, y + 1, 16.6f);
+        r.sprite("paint_dark").noTint().box(34, 40, 7, 36, 41, 14).box(56, 40, 7, 58, 41, 14);
+    }
+
+    private static void rackStock(RenderCtx r) {
         for (float y : new float[]{23, 33}) {
-            r.sprite("grating").noTint().box(10.2f, y, 9.8f, 28.4f, y + 1, 16.6f);
             for (int i = 0; i < 3; i++) {
                 float x = 13.6f + i * 5.6f;
                 r.sprite("paint_olive").noTint().cylinder(1, x, y + 3.6f, 13.2f, 2.2f, 5.2f, 10);
@@ -274,7 +290,6 @@ public final class MunitionsCellModel implements MachineModel {
             }
         }
         // missiles lying across the top brackets
-        r.sprite("paint_dark").noTint().box(34, 40, 7, 36, 41, 14).box(56, 40, 7, 58, 41, 14);
         r.sprite("paint_olive").noTint().cylinder(0, 46, 43, 11, 2, 28, 10);
         r.sprite("paint_white").noTint().cone(0, 62.5f, 43, 11, 2, 0.4f, 5, 10);
         r.sprite("paint_dark").noTint().box(33, 40.4f, 10.6f, 36, 45.6f, 11.4f);
@@ -312,11 +327,13 @@ public final class MunitionsCellModel implements MachineModel {
         r.noTint();
     }
 
-    private void console(RenderCtx r, String id, float p, boolean on) {
-        r.sprite("paint_light").noTint().box(71, 2, 55, 91.5f, 14, 61);
-        r.box(70.5f, 14, 55, 92, 32, 61);
-        r.sprite("control_panel").noTint().box(73, 7, 61, 89, 12, 61.8f);
-        r.sprite("red_button").noTint().box(83, 3.5f, 61, 87, 6, 62.4f);
+    private void console(RenderCtx r, Mesh mesh, boolean far, String id, float p, boolean on) {
+        if (mesh == null) {
+            r.sprite("paint_light").noTint().box(71, 2, 55, 91.5f, 14, 61);
+            r.box(70.5f, 14, 55, 92, 32, 61);
+            r.sprite("control_panel").noTint().box(73, 7, 61, 89, 12, 61.8f);
+            r.sprite("red_button").noTint().box(83, 3.5f, 61, 87, 6, 62.4f);
+        }
         r.sprite("control_screen").glow(true).noTint().box(72, 16, 61, 90.5f, 30, 61.6f, 8);
         if (on) { r.sprite("paint_green").tint(0xFF80FF90).box(73.5f, 17.5f, 61.6f, 73.5f + Math.max(0.3f, 15.5f * p), 19.5f, 61.9f, 8); r.noTint(); }
         r.sprite("paint_dark").tint(0xFF182028).box(73, 21.2f, 61.6f, 89.5f, 29.8f, 61.8f, 8);
@@ -335,6 +352,12 @@ public final class MunitionsCellModel implements MachineModel {
         text(r, name, 73, 29.4f, 0xFF66FF99);
         text(r, on ? (int) (p * 100) + "%" : "IDLE", 73, 25.4f, on ? 0xFFFFC040 : 0xFFAAAAAA);
         // light stack on the console: red, amber, green
+        if (mesh != null) {
+            MeshDraw.part(r, mesh, far, "lamp_g", on ? 0xFF40FF60 : 0xFF103F18, on);
+            MeshDraw.part(r, mesh, far, "lamp_a", !on && !id.isEmpty() ? 0xFFFFC020 : 0xFF3F3008, !on && !id.isEmpty());
+            MeshDraw.part(r, mesh, far, "lamp_r", id.isEmpty() ? 0xFFFF3030 : 0xFF3F0C0C, id.isEmpty());
+            return;
+        }
         r.sprite("steel_bare").noTint().cylinder(1, 87, 35, 58, 0.8f, 6, 8);
         lamp(r, 38, 0xFF40FF60, on);
         lamp(r, 41.2f, 0xFFFFC020, !on && !id.isEmpty());

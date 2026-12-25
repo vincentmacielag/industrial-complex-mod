@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import net.indcomplex.construct.Catalogue;
@@ -36,6 +37,7 @@ final class CampusView {
         Catalogue.Piece p = Catalogue.piece(s.piece);
         if (p != null) return (s.kind.equals("foundation") ? "Foundation: " : "") + p.label();
         return switch (s.kind) { case "clear" -> "Clearing"; case "level" -> "Levelling"; case "road" -> "Road"; case "parking" -> "Parking";
+            case "fill" -> "Filling lava and holes"; case "smooth" -> "Softening steep ground"; case "lamps" -> "Street lamp";
             case "power" -> "Power yard"; case "fence" -> "Fence and gate"; default -> Campus.blockName(s.piece); };
     }
 
@@ -45,9 +47,20 @@ final class CampusView {
             case SURVEY -> "Surveying the ground, " + Survey.percent(o) + "% done.";
             case REVIEW -> o.waiting;
             case ACTIVE -> o.waiting.isEmpty() ? "Working: " + o.stage.label + "." : o.waiting;
-            case DONE -> "Finished.";
+            case DONE -> finished(o);
             case CANCELLED -> "Cancelled.";
         };
+    }
+
+    static String finished(Order o) {
+        int skipped = 0, built = 0;
+        for (Slot s : o.slots) {
+            if (s.kind.equals("foundation")) continue;
+            if (s.state == Slot.State.SKIPPED) skipped++;
+            else if (s.kind.equals("building") || s.kind.equals("block")) built++;
+        }
+        if (skipped == 0) return "Finished.";
+        return (built == 0 ? "Closed: nothing was built, " : "Finished, but ") + skipped + (skipped == 1 ? " part was" : " parts were") + " skipped. The money for skipped parts went back.";
     }
 
     private static int percent(Order o) {
@@ -64,6 +77,7 @@ final class CampusView {
     private static String title(Order o) {
         Preset p = o.preset.isEmpty() ? null : Presets.get(o.preset);
         if (p != null) return p.label();
+        if (o.works()) return "Site works";
         for (Slot s : o.slots) if (s.kind.equals("building")) return slotName(s);
         return "Build order";
     }
@@ -155,6 +169,7 @@ final class CampusView {
         t.putString("note", o.note);
         t.putLong("total", o.total); t.putLong("account", o.siteAccount); t.putLong("spent", o.spent); t.putLong("back", o.refunded);
         t.putLong("deposit", Campus.deposit(o)); t.putLong("need", Campus.stillNeeded(o)); t.putLong("next", Campus.nextNeeded(o)); t.putLong("refund", Campus.refundable(o));
+        t.putBoolean("tick", o.state == Order.State.ACTIVE && !o.removeTall && o.slots.stream().anyMatch(s -> s.waiting.startsWith(Stepper.NEEDS_TICK)));
         t.putIntArray("box", new int[]{o.x0, o.z0, o.x1, o.z1});
         ListTag slots = new ListTag();
         for (int i = 0; i < o.slots.size(); i++) {
@@ -167,6 +182,13 @@ final class CampusView {
             slots.add(n);
         }
         t.put("slots", slots);
+        if (o.state == Order.State.ACTIVE) for (int i = 0; i < o.slots.size(); i++) {
+            Slot s = o.slots.get(i);
+            if (s.state != Slot.State.WAITING || !s.kind.equals("building") && !s.kind.equals("foundation") && !s.kind.equals("block")) continue;
+            if (t.contains("stuck") && !s.waiting.equals(o.waiting)) continue;
+            t.putInt("stuck", i); t.putString("stuckName", slotName(s));
+            if (s.waiting.equals(o.waiting)) break;
+        }
         for (int i = 0; net.indcomplex.turnkey.Turnkey.on() && i < o.slots.size(); i++) {
             Slot s = o.slots.get(i);
             if (!s.kind.equals("building") || net.indcomplex.turnkey.Spots.of(s.piece, s.style).isEmpty()) continue;

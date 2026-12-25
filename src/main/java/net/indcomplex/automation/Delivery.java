@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.automation;
 
 import net.indcomplex.core.Hooks;
@@ -114,7 +115,7 @@ public final class Delivery {
         if (pickup) d.setNoCrate();
         for (ItemStack s : stacks) d.cargo.add(s.copy());
         d.setPos(start);
-        level.addFreshEntity(d);
+        if (!level.addFreshEntity(d)) return false;
         if (level.getBlockEntity(pad) instanceof DronePadBE be) { be.inbound++; d.speedMul = 1f + 0.4f * Math.min(3, be.drones); be.sync(); }
         level.playSound(null, BlockPos.containing(start), net.minecraft.sounds.SoundEvents.BEE_LOOP_AGGRESSIVE, net.minecraft.sounds.SoundSource.NEUTRAL, 0.6f, 0.6f);
         return true;

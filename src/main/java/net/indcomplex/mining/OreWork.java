@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.mining;
 
 import net.indcomplex.business.BizData;
@@ -48,6 +49,10 @@ public final class OreWork {
     }
 
     static boolean mineClaim(Claim c) { return c != null && ("mine_claim".equals(c.lotKind) || "quarry_claim".equals(c.lotKind)); }
+
+    public static MineSites.Site mineSite(Claim c) { return mineClaim(c) ? siteOfPad(c.key) : null; }
+
+    public static void follow(MinecraftServer s, Claim c) { if (mineClaim(c)) record(s, c); }
 
     static Claim claim(MinecraftServer s, String pad) {
         for (Claim c : PropertyData.get(s.overworld()).exts) if (c.key.equals(pad) && mineClaim(c)) return c;

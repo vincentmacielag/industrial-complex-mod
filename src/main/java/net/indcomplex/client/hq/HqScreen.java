@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.hq;
 
 import net.indcomplex.campus.CampusNet;
@@ -123,7 +124,7 @@ public class HqScreen extends FitScreen {
         money += sum;
         if (mine) {
             boolean over = mx >= x + 96 && mx < x + 180 && my >= y + 3 && my < y + 17 && ask == null;
-            button(g, x + 96, y + 3, 84, "My businesses", over);
+            button(g, x + 96, y + 3, 84, "My Company", over);
             hits.add(new Hit(x + 96, y + 3, 84, 14, () -> net.indcomplex.client.hq.my.MyClient.fromDesk(data.getLong("desk"), "")));
         }
         g.drawString(font, money, x + W - 7 - font.width(money), y + 6, TXT, false);

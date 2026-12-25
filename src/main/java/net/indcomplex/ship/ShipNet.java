@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import net.indcomplex.core.Hooks;
@@ -62,13 +63,12 @@ public final class ShipNet {
             case "send" -> {
                 String key = a.getString("key"), opt = a.getString("opt");
                 String err;
-                try {
-                    if (key.startsWith("s")) {
-                        ShipData.Shipment s = ShipData.get(p.server).find(Integer.parseInt(key.substring(1)));
-                        err = s == null || !Ship.canUse(p, s.owner) || s.stage != ShipData.HELD ? "that order is gone" : Ship.bookPurchase(p, s, opt);
-                    } else err = Ship.bookContract(p, Integer.parseInt(key.substring(1)), opt, null);
-                } catch (NumberFormatException ex) { err = "bad request"; }
+                err = book(p, key, opt);
                 ok = err == null; msg = ok ? "Done. See the In transit list." : "Could not ship: " + err + ".";
+            }
+            case "all" -> {
+                msg = shipAll(p);
+                ok = msg.startsWith("Shipped ") && !msg.startsWith("Shipped 0 ");
             }
             case "auto" -> {
                 String m = a.getString("m");
@@ -81,6 +81,43 @@ public final class ShipNet {
             default -> { }
         }
         send(p, false, msg, ok);
+    }
+
+    /** One waiting order or won contract, sent by one method: the same checks and fee whether it goes alone or with the rest. null = sent. */
+    private static String book(ServerPlayer p, String key, String opt) {
+        try {
+            if (!key.startsWith("s")) return Ship.bookContract(p, Integer.parseInt(key.substring(1)), opt, null);
+            ShipData.Shipment s = ShipData.get(p.server).find(Integer.parseInt(key.substring(1)));
+            return s == null || !Ship.canUse(p, s.owner) || s.stage != ShipData.HELD ? "that order is gone" : Ship.bookPurchase(p, s, opt);
+        } catch (NumberFormatException ex) { return "bad request"; }
+    }
+
+    /** Every waiting job by the player's default way. Each order is checked and charged as if sent alone; the answer says what went. */
+    static String shipAll(ServerPlayer p) {
+        String way = ShipData.get(p.server).auto.getOrDefault(p.getUUID(), "");
+        if (way.isEmpty()) return "Set a default first.";
+        ShipData d = ShipData.get(p.server);
+        long fees = 0;
+        int sent = 0, all = 0;
+        String left = "";
+        ListTag jobs = snapshot(p).getList("jobs", 10);
+        for (int i = 0; i < jobs.size(); i++) {
+            CompoundTag j = jobs.getCompound(i);
+            // a company member's order goes to where the presser stands but only its buyer can collect it: never with the rest
+            if (j.getBoolean("others")) continue;
+            all++;
+            String key = j.getString("key");
+            ShipData.Shipment held = key.startsWith("s") ? d.find(Integer.parseInt(key.substring(1))) : null;
+            int first = d.nextId;
+            String err = j.getBoolean("can") ? book(p, key, way) : "you do not have the goods";
+            if (err == null) {
+                sent++;
+                // the fee of what was booked, whoever pays it and whenever
+                if (held != null) fees += held.fee;
+                else for (ShipData.Shipment s : d.list) if (s.id >= first) fees += s.fee;
+            } else if (left.isEmpty()) left = " Not sent: " + j.getString("title") + " (" + err + ").";
+        }
+        return "Shipped " + sent + " of " + all + (fees > 0 ? ", fees " + Money.fmt(fees) : "") + "." + left;
     }
 
     static String label(String key) {
@@ -101,7 +138,9 @@ public final class ShipNet {
             if (!Ship.canUse(p, s.owner)) continue;
             if (s.stage == ShipData.HELD) {
                 CompoundTag j = new CompoundTag();
-                j.putString("key", "s" + s.id); j.putString("title", s.title); j.putString("sub", "Paid " + Money.fmt(s.value) + ", from " + s.originName);
+                boolean others = !s.owner.equals(p.getUUID());
+                j.putString("key", "s" + s.id); j.putString("title", s.title); j.putBoolean("others", others);
+                j.putString("sub", (others ? s.ownerName + "'s order" : "Paid " + Money.fmt(s.value)) + ", from " + s.originName);
                 j.putInt("n", s.count()); j.putInt("kind", 0); j.putBoolean("can", true);
                 j.put("opts", opts(Ship.options(p, s.count(), Ship.purchaseRoute(p, s), Long.MAX_VALUE), 0));
                 jobs.add(j);
@@ -121,7 +160,7 @@ public final class ShipNet {
             int have = Ship.haveFor(p, c);
             Ship.Route route = Ship.contractRoute(p, c);
             CompoundTag j = new CompoundTag();
-            j.putString("key", "c" + c.id);
+            j.putString("key", "c" + c.id); j.putString("item", c.item);
             j.putString("title", "Contract #" + c.id + ": " + c.qty + "x " + Prices.nice(c.item));
             j.putString("sub", "Pays " + Money.fmt(c.winBid) + ", " + Math.max(0, (c.deliverBy - now) / 1200) + " min left" + (have < c.qty ? "  |  you have " + have + "/" + c.qty : ""));
             j.putInt("n", c.qty); j.putInt("kind", 1); j.putBoolean("can", have >= c.qty);

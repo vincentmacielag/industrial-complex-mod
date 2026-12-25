@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.property;
 
 import net.minecraft.core.BlockPos;
@@ -68,14 +69,24 @@ public final class ParkGround {
         return !s.isAir() && s.getFluidState().isEmpty() && !s.canBeReplaced() && !s.is(BlockTags.LEAVES) && !s.is(BlockTags.LOGS);
     }
 
-    public static void buildChunk(ServerLevel lv, PropertyData d, int cx, int cz) {
+    /** Sold or granted land: every deed and ext, and a park lot that has an owner. Never written by the ground work. */
+    static boolean claimed(PropertyData d, int x, int z) {
+        Claim c = d.claimAt(x, z);
+        return c != null && (c.kind != Claim.Kind.LOT || c.owner != null);
+    }
+
+    /** One chunk of park ground from step `from` on, until the deadline (nanoTime). Returns the next step, -1 = finished.
+     *  Steps: 256 park columns, then the blend columns and its terraces. At least one step a call, each step once.
+     *  The caller makes sure the chunk and the ones around it are loaded. */
+    static int buildChunk(ServerLevel lv, PropertyData d, int cx, int cz, int from, long deadline) {
         int gy = d.groundY;
         int minY = lv.getMinBuildHeight(), maxY = lv.getMaxBuildHeight() - 1;
         BlockState air = Blocks.AIR.defaultBlockState();
-        for (int lx = 0; lx < 16; lx++) for (int lz = 0; lz < 16; lz++) {
-            int x = cx * 16 + lx, z = cz * 16 + lz;
+        for (int i = from; i < 256; i++) {
+            if (i > from && System.nanoTime() > deadline) return i;
+            int x = cx * 16 + i / 16, z = cz * 16 + i % 16;
             int rx = x - d.ox, rz = z - d.oz;
-            if (!ParkLayout.inBounds(rx, rz)) continue;
+            if (!ParkLayout.inBounds(rx, rz) || claimed(d, x, z)) continue;
             BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos(x, 0, z);
             for (int y = gy + 1; y <= Math.min(gy + 40, maxY); y++) { p.setY(y); if (!lv.getBlockState(p).isAir()) lv.setBlock(p, air, F); }
             for (int y = gy - 1, depth = 0; y > minY && depth < 40; y--, depth++) {
@@ -88,6 +99,8 @@ public final class ParkGround {
             decor(lv, d, rx, rz, gy);
         }
         BoundingBox clip = new BoundingBox(cx * 16, minY, cz * 16, cx * 16 + 15, maxY, cz * 16 + 15);
-        new net.indcomplex.core.Ground.Blend(lv, clip, gy).ring(d.ox + ParkLayout.X_MIN, d.oz + ParkLayout.Z_MIN, d.ox + ParkLayout.X_MAX, d.oz + ParkLayout.Z_MAX);
+        int next = new net.indcomplex.core.Ground.Blend(lv, clip, gy).keepOff((x, z) -> claimed(d, x, z)).ring(d.ox + ParkLayout.X_MIN, d.oz + ParkLayout.Z_MIN,
+                d.ox + ParkLayout.X_MAX, d.oz + ParkLayout.Z_MAX, Math.max(0, from - 256), deadline);
+        return next < 0 ? -1 : 256 + next;
     }
 }

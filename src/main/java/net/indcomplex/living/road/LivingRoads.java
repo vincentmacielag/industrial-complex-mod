@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.living.road;
 
 import com.google.gson.JsonArray;
@@ -263,6 +264,17 @@ public final class LivingRoads {
         if (whole == null) return;
         if (whole) { done.chunks.add(key); done.setDirty(); }
         else later.add(key);
+    }
+
+    public static Boolean buildNow(ServerLevel lv, int cx, int cz) {
+        Data d = data();
+        if (!d.segs.containsKey(ChunkPos.asLong(cx, cz))) return true;
+        curKeep = null;   // a half laid chunk of the ticking builder is taken up again from the start
+        curCol = curLeft = 0;
+        Boolean r;
+        do r = build(lv, d, cx, cz); while (r == null);
+        if (r) { Done done = Done.of(lv.getServer()); done.chunks.add(ChunkPos.asLong(cx, cz)); done.setDirty(); }
+        return r;
     }
 
     /** null = out of time, call again; else whether every column was laid. */

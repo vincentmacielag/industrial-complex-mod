@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.core.Lanes;
@@ -80,7 +81,7 @@ final class OilPlotSale {
         String no = OilLand.buy(p, plot);
         if (no != null) return no;
         ASKED.remove(p.getUUID());
-        return "Bought. The plot's edges are marked while you are there. Place pumpjacks on its field. Next: order the refinery on your Tablet, Refinery app (or My businesses).";
+        return "Bought. The plot's edges are marked while you are there. Place pumpjacks on its field. Next: order the refinery on your Tablet, Refinery app (or My Company).";
     }
 
     static void commands(RegisterCommandsEvent e) {

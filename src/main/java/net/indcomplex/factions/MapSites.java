@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.factions;
 
 import net.indcomplex.IndComplex;
@@ -144,6 +145,12 @@ public final class MapSites {
     public static String standing(ServerLevel ow, int x0, int z0, int x1, int z1, int y) {
         if (!NationMap.mapMode || map == null) return null;
         BlockPos p = SiteCheck.blocked(ow, x0, z0, x1, z1, y);
+        return p == null ? null : SiteCheck.path(ow.getBlockState(p)) + " at " + p.getX() + " " + p.getY() + " " + p.getZ();
+    }
+
+    public static String standing(ServerLevel ow, int x0, int z0, int x1, int z1, int y, java.util.function.BiPredicate<net.minecraft.world.level.block.state.BlockState, BlockPos> also) {
+        if (!NationMap.mapMode || map == null) return null;
+        BlockPos p = SiteCheck.blocked(ow, x0, z0, x1, z1, y, java.util.Set.of(), also);
         return p == null ? null : SiteCheck.path(ow.getBlockState(p)) + " at " + p.getX() + " " + p.getY() + " " + p.getZ();
     }
 

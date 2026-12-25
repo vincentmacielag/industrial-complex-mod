@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.map;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -151,7 +152,7 @@ final class MapSources {
 
     private static void robots(ServerPlayer p, Consumer<Mark> out) {
         for (AutomatonEntity r : ow(p).getEntities(EntityTypeTest.forClass(AutomatonEntity.class), r -> r.isAlive() && p.getUUID().equals(r.owner))) {
-            out.accept(Mark.at("robot_" + r.getUUID(), r.getDisplayName().getString(), r.getBlockX(), r.getBlockZ()).text(r.statusText()));
+            out.accept(Mark.at("robot_" + r.getUUID(), r.label(), r.getBlockX(), r.getBlockZ()).text(r.statusText()));
         }
         for (var f : net.indcomplex.orders.RobotList.far(p.server, r -> p.getUUID().equals(r.owner) && r.dim.equals("minecraft:overworld")))   // robotsany
             out.accept(Mark.at("robot_" + f.id, f.name, f.pos.getX(), f.pos.getZ()).text(f.farText(p.server.overworld().getGameTime())));

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.landsale;
 
 import net.indcomplex.business.Business;
@@ -118,48 +119,77 @@ public final class Land {
         NoStructures.changed();
     }
 
-    public static List<Area> nextToDock(ServerPlayer p, LandSize size) {
+    /** What a search gives back. spots pass everything the price check looks at (only the money may be short: poor).
+     *  waiting = saved land is still being read, ask again. unseen = part of a spot was never generated. why = a refusal that hid squares. */
+    public record Found(List<Area> spots, boolean waiting, boolean unseen, boolean poor, String why) {}
+
+    private static final class Search {
+        final ServerPlayer p; final LandSize size;
+        final List<Area> found = new ArrayList<>(), pending = new ArrayList<>();
+        boolean unseen, poor, read;   // read = wait for the saved chunks (self-check only)
+        String why;
+        Search(ServerPlayer p, LandSize size) { this.p = p; this.size = size; }
+        int taken() { return found.size() + pending.size(); }
+        Found done() { return new Found(found, !pending.isEmpty(), unseen, poor, why); }
+    }
+
+    public static Found nextToDock(ServerPlayer p, LandSize size) {
         ServerLevel ow = p.server.overworld();
-        List<Area> found = new ArrayList<>();
+        Search s = new Search(p, size);
         long end = System.nanoTime() + SEARCH;
         for (Claim c : PropertyData.get(ow).exts) {
             if (!"drydock".equals(c.lotKind) || c.owner == null || !c.isMember(p.getUUID())) continue;
             int mx = (c.x0 + c.x1) / 2, mz = (c.z0 + c.z1) / 2, half = size.side / 2;
             gaps:
-            for (int gap = 16; gap <= 160 && found.size() < 5; gap += 16)
+            for (int gap = 16; gap <= 160 && s.taken() < 5; gap += 16)
                 for (int slide = 0; slide <= 128; slide = slide <= 0 ? 32 - slide : -slide) {
                     int[][] tries = {{c.x1 + gap + half, mz + slide}, {c.x0 - gap - half, mz + slide}, {mx + slide, c.z1 + gap + half}, {mx + slide, c.z0 - gap - half}};
                     for (int[] t : tries) {
-                        if (System.nanoTime() > end || found.size() >= 5) break gaps;
-                        consider(found, ow, size, size.at(t[0], t[1]), p.getUUID());
+                        if (System.nanoTime() > end || s.taken() >= 5) break gaps;
+                        consider(s, size.at(t[0], t[1]));
                     }
                 }
         }
-        return found;
+        return s.done();
     }
 
     /** "Find free land": the nearest few parcels that pass, around near. */
-    public static List<Area> findFree(ServerPlayer p, LandSize size, BlockPos near) {
-        ServerLevel ow = p.server.overworld();
-        List<Area> found = new ArrayList<>();
+    public static Found findFree(ServerPlayer p, LandSize size, BlockPos near) { return findFree(p, size, near, false); }
+
+    static Found findFree(ServerPlayer p, LandSize size, BlockPos near, boolean read) {
+        Search s = new Search(p, size);
+        s.read = read;
         long end = System.nanoTime() + SEARCH;
         int step = 64;
         List<int[]> ring = new ArrayList<>();
-        for (int r = 0; r <= 64 && found.size() < 5 && System.nanoTime() < end; r++) {
+        for (int r = 0; r <= 64 && s.taken() < 5 && System.nanoTime() < end; r++) {
             ring.clear();
             for (int i = -r; i <= r; i++) for (int j = -r; j <= r; j++) if (Math.max(Math.abs(i), Math.abs(j)) == r) ring.add(new int[]{i * step, j * step});
             ring.sort(Comparator.comparingInt(v -> v[0] * v[0] + v[1] * v[1]));
             for (int[] v : ring) {
-                if (found.size() >= 5 || System.nanoTime() > end) break;
-                consider(found, ow, size, size.at(near.getX() + v[0], near.getZ() + v[1]), p.getUUID());
+                if (s.taken() >= 5 || System.nanoTime() > end) break;
+                consider(s, size.at(near.getX() + v[0], near.getZ() + v[1]));
             }
         }
-        return found;
+        return s.done();
     }
 
-    private static void consider(List<Area> found, ServerLevel ow, LandSize size, Area a, UUID buyer) {
-        for (Area f : found) if (f.intersects(a)) return;
-        if (Overlap.rules(ow, size, a, buyer, true).isEmpty()) found.add(a);
+    /** The cheap rules first, then the same quote the price check makes (containers, limit, standing), without loading a chunk. */
+    private static void consider(Search s, Area a) {
+        ServerLevel ow = s.p.server.overworld();
+        for (Area f : s.found) if (f.intersects(a)) return;
+        for (Area f : s.pending) if (f.intersects(a)) return;
+        if (!Overlap.rules(ow, s.size, a, s.p.getUUID(), true).isEmpty()) return;
+        boolean wait = false, poor = false;
+        for (Refusal r : quote(ow, s.p.getUUID(), s.size, a, s.p, s.read, true).refusals()) {
+            if (r.code().equals("wait")) wait = true;
+            else if (r.code().equals("money")) poor = true;
+            else { if (!r.code().equals("things")) s.why = r.say(); return; }
+        }
+        if (wait) { s.pending.add(a); return; }
+        s.found.add(a);
+        s.poor |= poor;
+        s.unseen |= ChunkLook.unseen(ow, a);
     }
 
     public static String launchRefusal(ServerLevel ow, Area a) {

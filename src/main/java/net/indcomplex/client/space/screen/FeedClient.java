@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.space.screen;
 
 import net.indcomplex.client.space.scene.WallRenderer;
@@ -28,6 +29,8 @@ public final class FeedClient {
     @SubscribeEvent
     public static void setup(FMLClientSetupEvent e) {
         Views.register();
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.client.event.ClientTickEvent.Post x) ->
+                net.indcomplex.client.space.scene.EarthScene.remember());
         SpaceNet.onConsole = (pos, t) -> {
             Minecraft mc = Minecraft.getInstance();
             if (mc.screen instanceof ConsoleScreen c && c.pos.equals(pos)) c.apply(t);

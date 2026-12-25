@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.hq.my;
 
 import net.indcomplex.IndComplex;
@@ -156,16 +157,39 @@ public final class MyState {
             t.put("places", Places.cards(p));
             return t;
         }
-        Line.Page page = Line.Page.JOBS;
-        for (Line.Page x : Line.Page.values()) if (x.name().equals(pageName)) page = x;
-        t.putString("page", page.name());
         BizData bd = BizData.get(p.server);
         BizData.Biz b = account.startsWith("b:") ? bd.biz.get(account.substring(2)) : null;
         t.putString("name", b == null ? "Myself" : b.name);
         t.putLong("bal", b == null ? Bank.balance(p) : b.balance);
+        t.putBoolean("facilities", Places.on());
+        t.putBoolean("owner", b == null || b.role(p.getUUID()) >= BizData.OWNER);
+        if (Places.on() && (pageName.equals("FACILITIES") || pageName.equals("ADD"))) {
+            t.putString("page", pageName);
+            if (pageName.equals("FACILITIES")) {
+                ListTag mine = new ListTag();
+                for (net.minecraft.nbt.Tag c : Places.cards(p)) {
+                    String a = ((CompoundTag) c).getString("account");
+                    if (b == null ? a.startsWith("p:") : a.equals(account)) mine.add(c);
+                }
+                t.put("places", mine);
+            } else {
+                ListTag rows = new ListTag();
+                for (Row r : Assign.addRows(p, account)) add(rows, "Add what you own to " + t.getString("name"), r);
+                for (Row r : Assign.buildRows(p, account)) add(rows, "Build a new one", r);
+                t.put("rows", rows);
+            }
+            return t;
+        }
+        Line.Page page = Line.Page.JOBS;
+        for (Line.Page x : Line.Page.values()) if (x.name().equals(pageName)) page = x;
+        t.putString("page", page.name());
         t.putBoolean("order", b == null && page == Line.Page.JOBS);
         ListTag rows = new ListTag();
         int more = 0;
+        for (var group : CompanyPage.groups(p, account, page.name()).entrySet())
+            for (Row r : group.getValue()) {
+                if (rows.size() < MAX_ROWS) add(rows, group.getKey(), r); else more++;
+            }
         if (b != null && b.holding && page == Line.Page.JOBS) {
             CompanyData cd = CompanyData.get(p.server);
             for (BizData.Biz d : GroupOps.daughters(bd, cd, b.id)) {

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.space.crew;
 
 import net.indcomplex.core.Checks;
@@ -76,26 +77,35 @@ public final class CrewInit {
         MoonTerrain.init(modBus);
         modBus.addListener(TripNet::register);
         net.indcomplex.space.Space.LISTENERS.add(Trip::event);
+        NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.entity.player.PlayerContainerEvent.Close e) -> {
+            if (e.getEntity() instanceof ServerPlayer p && e.getContainer() instanceof net.minecraft.world.inventory.ChestMenu m
+                    && m.getContainer() instanceof TripData.Hold) {
+                TripData d = TripData.get(p.server);
+                if (d.moved) d.due = true;
+            }
+        });
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> {
+            Trip.flush(e.getServer());
             if (e.getServer().getTickCount() % 10 != 7) return;
             for (ServerPlayer p : new ArrayList<>(e.getServer().getPlayerList().getPlayers())) Trip.watch(p);
         });
         // back in the game while still recorded away (logout, crash, server stop): home
         NeoForge.EVENT_BUS.addListener((PlayerEvent.PlayerLoggedInEvent e) -> {
-            if (!(e.getEntity() instanceof ServerPlayer p)) return;
-            if (TripData.get(p.server).away.containsKey(p.getUUID()) || MoonTravel.where(p) != MoonTravel.Where.EARTH)
-                Trip.home(p, "Your trip ended when you left, so you are back on the ground.");
+            if (e.getEntity() instanceof ServerPlayer p) Trip.loggedIn(p);
         });
+        NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStartedEvent e) -> Trip.restarted(TripData.get(e.getServer())));
         NeoForge.EVENT_BUS.addListener((PlayerEvent.PlayerLoggedOutEvent e) -> {
             if (e.getEntity() instanceof ServerPlayer p) Trip.loggedOut(p.server, p.getUUID());
         });
-        NeoForge.EVENT_BUS.addListener(EventPriority.LOW, (LivingDeathEvent e) -> {
+        NeoForge.EVENT_BUS.addListener(EventPriority.HIGHEST, (LivingDeathEvent e) -> {
             if (e.isCanceled() || !(e.getEntity() instanceof ServerPlayer p) || MoonTravel.where(p) == MoonTravel.Where.EARTH) return;
             e.setCanceled(true);
             p.setHealth(p.getMaxHealth());
             p.clearFire();
             p.setAirSupply(p.getMaxAirSupply());
-            Trip.home(p, "You blacked out and were flown home. You still have everything you carried.");
+            if (MoonTravel.where(p) == MoonTravel.Where.MOON && net.indcomplex.moonbase.Moonbase.on() && !e.getSource().is(net.minecraft.world.damagesource.DamageTypes.GENERIC_KILL))
+                net.indcomplex.moonbase.Life.rescue(p, "Rescued. Your things are safe.");
+            else Trip.home(p, "You blacked out and were flown home. You still have everything you carried.");
         });
         NeoForge.EVENT_BUS.addListener((PlayerEvent.PlayerRespawnEvent e) -> {
             if (e.getEntity() instanceof ServerPlayer p && MoonTravel.where(p) != MoonTravel.Where.EARTH) Trip.home(p, "");
@@ -120,6 +130,7 @@ public final class CrewInit {
                     return 1;
                 }))));
         Checks.add("moontrip", TripCheck::run);
+        Checks.add("crewsafe", CrewSafeCheck::run);
     }
 
     /** Made on an Assembly Bay, tier 2. */

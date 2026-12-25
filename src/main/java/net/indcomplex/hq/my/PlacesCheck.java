@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.hq.my;
 
 import com.mojang.authlib.GameProfile;
@@ -42,6 +43,58 @@ final class PlacesCheck {
             for (var a : r.actions()) if (a.id().equals(action)) return r;
         }
         return null;
+    }
+
+    private static void stock(Checks.Report r, ServerPlayer p, Claim c) {
+        var site = net.indcomplex.mining.MineSites.all().get(0);
+        var ore = net.indcomplex.mining.OreData.get(r.server);
+        var data = net.indcomplex.cargo.CargoData.get(r.server);
+        String acc = p.getUUID().toString(), key = net.indcomplex.mining.OreApi.key(site.id);
+        var plot = new net.indcomplex.mining.OreData.Plot();
+        plot.pad = "check_stockpad"; plot.site = site.id; plot.account = acc;
+        ore.plots.put(plot.pad, plot);
+        data.store(acc, key).add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COBBLESTONE, 64));
+        data.store(acc, key).add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.RAW_IRON, 57));
+        try {
+            Places.Place q = null;
+            for (Places.Place x : Places.list(p)) if (x.tokens.contains(plot.pad)) q = x;
+            String page = q == null ? "" : Places.state(p, q, "NEEDS", "", true).getList("rows", Tag.TAG_COMPOUND).toString();
+            r.check("a far mine lists its stone", page.contains("64 x Cobblestone") && page.contains("57 x Raw Iron") && page.contains("client:mine"));
+            Places.Place land = null;
+            for (Places.Place x : Places.list(p)) if (x.claim == c) land = x;
+            r.check("land with nothing says where to look", land != null && Places.state(p, land, "NEEDS", "", true).getList("rows", Tag.TAG_COMPOUND).toString().contains("chests"));
+        } finally {
+            ore.plots.remove(plot.pad);
+            data.stores.get(acc).remove(key);
+        }
+    }
+
+    /** The cargo store of a Loading Bay is listed for the owner of the land and not for a partner on that one plot. */
+    private static void partnerStock(Checks.Report r, ServerPlayer p, Claim c) {
+        var data = net.indcomplex.cargo.CargoData.get(r.server);
+        BlockPos bay = new BlockPos(c.x0 + 5, 70, c.z0 + 5);
+        String acc = p.getUUID().toString(), id = net.indcomplex.cargo.Places.bayId(bay);
+        UUID owner = c.owner, boss = UUID.nameUUIDFromBytes("places_boss".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        try {
+            for (String a : new String[]{acc, boss.toString()}) {
+                data.bays.computeIfAbsent(a, k -> new java.util.HashSet<>()).add(bay.asLong());
+                data.store(a, id).add(new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.COPPER_INGOT, 33));
+            }
+            r.check("the owner of land sees what is in its cargo store", bayPage(p, c).contains("33 x Copper Ingot"));
+            c.owner = boss;
+            c.partners.put(p.getUUID(), "places_owner");
+            String page = bayPage(p, c);
+            r.check("a partner on the plot does not", page.contains("not shown to partners") && !page.contains("Copper Ingot"));
+        } finally {
+            c.owner = owner;
+            c.partners.remove(p.getUUID());
+            for (String a : new String[]{acc, boss.toString()}) { data.bays.remove(a); data.stores.remove(a); }
+        }
+    }
+
+    private static String bayPage(ServerPlayer p, Claim c) {
+        for (Places.Place x : Places.list(p)) if (x.claim == c) return Places.state(p, x, "NEEDS", "", true).getList("rows", Tag.TAG_COMPOUND).toString();
+        return "";
     }
 
     static void register() {
@@ -98,6 +151,8 @@ final class PlacesCheck {
                     }
                     r.check("every page builds", true);
                 }
+                stock(r, p, c);
+                partnerStock(r, p, c);
                 if (plot != null && r.check("equipment is on sale here", Turnkey.on() && find(Places.state(p, plot, "MACHINES", "", true), "one") != null)) {
                     var buy = find(Places.state(p, plot, "MACHINES", "", true), "one").actions().get(0);
                     long price = buy.args().getLong("shown");

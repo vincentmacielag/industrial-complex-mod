@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.minecraft.nbt.CompoundTag;
@@ -61,6 +62,8 @@ public final class RefinerySite {
     public long pipeMb;
     /** barrels the pipeline took in the last step (not saved; for the screens) */
     public int pipeLast;
+    /** mb the pumpjacks brought up in the last step, -1 = no step yet (not saved; for the desk's top line) */
+    public long pumpedLast = -1;
     /** away too: barrels and money of the pipeline; the money is also part of awayMoney */
     public long awayPiped, awayPipeMoney;
 
@@ -121,6 +124,25 @@ public final class RefinerySite {
     }
 
     private static int sum(int[] a) { int n = 0; for (int x : a) n += x; return n; }
+
+    /** the products in the order they are sold, best paying first */
+    static final Product[] SALE_ORDER = {Product.JET, Product.DIESEL, Product.GASOLINE, Product.REFINED, Product.CRUDE};
+
+    /**
+     * What one sale of the picked products would take (bit = Product ordinal): best paying first, never more than the depot holds or
+     * the day still allows, at most {@code most} barrels together. The desk's preview of OilStaff.sell, same order and limits.
+     */
+    public static int[] plan(int[] depot, int[] left, int mask, int most) {
+        int[] n = new int[Product.values().length];
+        int room = most;
+        for (Product p : SALE_ORDER) {
+            int i = p.ordinal();
+            if ((mask & 1 << i) == 0) continue;
+            n[i] = Math.max(0, Math.min(room, Math.min(depot[i], left[i])));
+            room -= n[i];
+        }
+        return n;
+    }
 
     public CompoundTag save() {
         CompoundTag t = new CompoundTag();

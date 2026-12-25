@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.core;
 
 import java.util.HashMap;
@@ -35,6 +36,8 @@ public final class Lanes {
 
     static {
         goods("space", "launch_mount", "landing_pad", "flight_console", "tracking_dish", "propellant_tank", "flame_deflector", "liquid_oxygen");
+        of("heli", "topic:helicopters", "app:flights");
+        of("fabstaff", "topic:chipfab_people");
         of("careers", "topic:skills_crew", "topic:rivals_loans", "topic:big_projects");
         of("space", "topic:space_site", "topic:space_rocket", "topic:space_engine_test", "topic:space_launch", "topic:space_jobs");
         goods("bigrides", "locomotive", "rail_bogie", "traction_motor", "prime_mover", "loco_cab", "salvage_submarine", "pressure_dome",
@@ -61,6 +64,7 @@ public final class Lanes {
         of("big", "topic:space_big_tower", "topic:space_big_rocket", "topic:space_big_flying", "topic:space_big_jobs");
         of("manage", "app:mybusinesses", "topic:my_businesses", "topic:hired_staff", "topic:launch_crew");
         of("estate", "topic:estate_site", "topic:estate_sorters", "topic:estate_hangars");
+        of("siteworks", "topic:site_works");
         goods("rides", "motorcycle", "dirt_bike", "damper_set", "fairing_kit", "race_car", "jet_pump", "jet_ski",
                 "coaster_track", "coaster_lift", "coaster_station", "coaster_brake", "coaster_support", "coaster_car", "coaster_loop");
         of("rides", "topic:rides", "topic:coaster");
@@ -88,6 +92,8 @@ public final class Lanes {
         of("fencerun", "topic:fence_courier");
         of("tools", "topic:movers", "topic:measuring");
         goods("tools", "digital_caliper", "micrometer", "dial_indicator", "magnetic_base", "caliper_beam", "micrometer_frame");
+        goods("platemill", "plate_rolling_mill");
+        of("platemill", "topic:plate_mill");
     }
 
     static { of("millserv", "app:mill", "topic:mill_service"); }

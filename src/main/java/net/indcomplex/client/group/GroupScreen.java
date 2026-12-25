@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.group;
 
 import net.indcomplex.campus.CampusNet;
@@ -147,15 +148,19 @@ public class GroupScreen extends FitScreen {
         g.fill(x, y, x + W, y + HEAD, BAR);
         g.fill(x, y + HEAD - 1, x + W, y + HEAD, GOLD);
         String money = "Your own money " + Money.fmt(data.getLong("own"));
-        int room = net.indcomplex.client.hq.my.MyClient.back != null ? font.width("My businesses") + 14 : 0;
+        int room = net.indcomplex.client.hq.my.MyClient.back != null ? font.width("My Company") + 14 : 40;
         g.drawString(font, money, x + W - 50 - room - font.width(money), y + 6, TXT, false);
         String parent = data.getString("parent");
         g.drawString(font, font.plainSubstrByWidth(parent.isEmpty() ? "COMPANIES" : parent, W - 68 - room - font.width(money)), x + 7, y + 6, GOLD, false);
         button(g, x + W - 42, y + 3, 36, "Close", over && in(mx, my, x + W - 42, y + 3, 36, 14));
         hits.add(new Hit(x + W - 42, y + 3, 36, 14, this::onClose));
+        if (net.indcomplex.client.hq.my.MyClient.back == null) {
+            button(g, x + W - 82, y + 3, 36, "Home", over && in(mx, my, x + W - 82, y + 3, 36, 14));
+            hits.add(new Hit(x + W - 82, y + 3, 36, 14, net.indcomplex.client.news.TabletApps::home));
+        }
         if (net.indcomplex.client.hq.my.MyClient.back != null) {
-            int bw = font.width("My businesses") + 10, bx = x + W - 46 - bw;
-            button(g, bx, y + 3, bw, "My businesses", over && in(mx, my, bx, y + 3, bw, 14));
+            int bw = font.width("My Company") + 10, bx = x + W - 46 - bw;
+            button(g, bx, y + 3, bw, "My Company", over && in(mx, my, bx, y + 3, bw, 14));
             hits.add(new Hit(bx, y + 3, bw, 14, net.indcomplex.client.hq.my.MyClient::reopen));
         }
 

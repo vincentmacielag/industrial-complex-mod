@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.turnkey.install;
 
 import net.indcomplex.business.Business;
@@ -170,7 +171,8 @@ public final class Install {
         }
         if (picks.isEmpty()) return "Nothing to buy there: those spots are filled, already ordered or have no free place.";
         Account a = Account.charge(p, total, "Equipment with installation: " + picks.size() + " items");
-        if (a == null) return "You need $" + String.format("%,d", total) + " for the equipment.";
+        if (a == null) return (Business.payerOf(p).isEmpty() ? "You need $" : Business.nameOf(Business.payerOf(p)) + " needs $") + String.format("%,d", total) + " for the equipment."
+                + (Business.payerOf(p).isEmpty() ? "" : " Put money in with the Company bank app.");
         for (Pick k : picks) {
             InstallData.Line l = new InstallData.Line();
             l.id = d.nextId++;

@@ -6,9 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.townlife;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.level.block.*;
@@ -52,10 +54,40 @@ public final class Builder {
             BlockState s = lv.getBlockState(m);
             if (!s.getFluidState().isEmpty()) return Integer.MIN_VALUE;
             if (passable(s)) { y--; continue; }
-            return natural(s) ? y : Integer.MIN_VALUE;
+            if (wildMelon(lv, m, s)) { y--; continue; }
+            return natural(s) || natureOre(lv, m, s) ? y : Integer.MIN_VALUE;
         }
         return Integer.MIN_VALUE;
     }
+
+    public static boolean wildMelon(ServerLevel lv, BlockPos p, BlockState s) {
+        return lv.getBiome(p).is(net.minecraft.tags.BiomeTags.IS_JUNGLE) && lonelyMelon(lv, p, s);
+    }
+
+    /** The same without the biome. */
+    public static boolean lonelyMelon(ServerLevel lv, BlockPos p, BlockState s) {
+        if (!s.is(Blocks.MELON) || !lv.getBlockState(p.below()).is(Blocks.GRASS_BLOCK)) return false;
+        for (BlockPos q : BlockPos.betweenClosed(p.offset(-5, -2, -5), p.offset(5, 2, 5))) {
+            BlockState n = lv.getBlockState(q);
+            if (n.is(Blocks.FARMLAND) || n.is(Blocks.MELON_STEM) || n.is(Blocks.ATTACHED_MELON_STEM)) return false;
+            boolean beside = Math.abs(q.getX() - p.getX()) <= 3 && Math.abs(q.getZ() - p.getZ()) <= 3 && q.getY() >= p.getY();
+            if (beside && !(n.is(Blocks.MELON) || passable(n) || natural(n) || !n.getFluidState().isEmpty())) return false;
+        }
+        return true;
+    }
+
+    public static boolean natureOre(ServerLevel lv, BlockPos p, BlockState s) {
+        if (!s.is(net.neoforged.neoforge.common.Tags.Blocks.ORES) || !grounded(lv.getBlockState(p.below()))) return false;
+        int solid = 0;
+        for (Direction d : Direction.Plane.HORIZONTAL) {
+            BlockState n = lv.getBlockState(p.relative(d));
+            if (grounded(n)) solid++;
+            else if (!(passable(n) || !n.getFluidState().isEmpty())) return false;   // something built beside it
+        }
+        return solid >= 2;
+    }
+
+    private static boolean grounded(BlockState s) { return natural(s) || s.is(net.neoforged.neoforge.common.Tags.Blocks.ORES); }
 
     public static volatile String lastReason = "";
     public record Site(int baseY, int slope) {}
@@ -78,6 +110,7 @@ public final class Builder {
 
     // ------------------------------------------------------------------ jobs
     public static final class Job {
+        final java.util.Set<Long> gaps = new java.util.HashSet<>();
         final ServerLevel lv; final Plot plot; final int baseY; final BoundingBox box;
         final List<Plot.Op> all = new ArrayList<>();
         int idx = 0, phase = 0; int clearIdx = 0;
@@ -182,6 +215,17 @@ public final class Builder {
         }
         return true;
     }
+    public static boolean besideLamp(ServerLevel lv, BlockPos p) {
+        for (Direction d : Direction.Plane.HORIZONTAL) if (lampFoot(lv, p.relative(d))) return true;
+        return false;
+    }
+
+    public static boolean lampFoot(net.minecraft.world.level.BlockGetter lv, BlockPos p) {
+        return lv.getBlockState(p).getBlock() instanceof FenceBlock && !(lv.getBlockState(p.below()).getBlock() instanceof FenceBlock)
+                && lv.getBlockState(p.above()).getBlock() instanceof FenceBlock && lv.getBlockState(p.above(2)).getBlock() instanceof FenceBlock
+                && lv.getBlockState(p.above(3)).is(Blocks.LANTERN);
+    }
+
     /** May the job write here? A new job always; one taken up again only over nature or its own blocks, never player things. */
     private static boolean free(Job j, BlockPos p, BlockState cur) {
         if (!j.careful) return true;
@@ -233,7 +277,10 @@ public final class Builder {
             while (budget-- > 0 && j.idx < j.all.size()) {
                 Plot.Op o = j.all.get(j.idx++);
                 if (j.careful && !free(j, o.pos(), lv.getBlockState(o.pos()))) continue;
-                lv.setBlock(o.pos(), skinned(j, o), 2);
+                BlockState put = skinned(j, o);
+                if (put.getBlock() instanceof FenceBlock && besideLamp(lv, o.pos())) { j.gaps.add(o.pos().above().asLong()); continue; }
+                if (put.is(Blocks.LANTERN) && j.gaps.contains(o.pos().asLong())) continue;
+                lv.setBlock(o.pos(), put, 2);
             }
             if (j.idx >= j.all.size()) { j.phase = 2; j.idx = 0; }
             return;

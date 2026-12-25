@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import net.indcomplex.automation.Delivery;
@@ -72,6 +73,7 @@ public final class Ship {
         NeoForge.EVENT_BUS.addListener(Ship::onLogin);
         NeoForge.EVENT_BUS.addListener(Ship::commands);
         net.indcomplex.core.Checks.add("airfreight", AirCheck::run);
+        net.indcomplex.core.Checks.add("sendall", SendAllCheck::run);
         NeoForge.EVENT_BUS.addListener(Scenes::onJoin);
         NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppingEvent e) -> Scenes.stopAll());
         Travel.init(modBus);
@@ -408,13 +410,15 @@ public final class Ship {
         }
         BlockPos dpad = null;
         if (m == Method.DRONE) { dpad = Delivery.findPad(lv, p.getUUID(), at); if (dpad == null) return "no free drone"; }
-        if (o.fee() > 0 && !net.indcomplex.manage.Crew.orderFee(p, c.id, o.fee(), "Shipping: " + o.label())) return "you need " + Money.fmt(o.fee()) + " for the fee";
+        boolean cod = o.fee() > 0 && !net.indcomplex.manage.Crew.orderFee(p, c.id, o.fee(), "Shipping: " + o.label());
+        // air freight may be the only way in time: nobody is stranded, the fee comes out of the pay (it is at most 15% of it)
+        if (cod && m != Method.AIR) return "you need " + Money.fmt(o.fee()) + " for the fee";
         List<ItemStack> goods = takeFor(p, c, crate);
         ShipData d = ShipData.get(sv);
         ShipData.Shipment s = new ShipData.Shipment();
         s.id = d.nextId++; s.stage = ShipData.TRANSIT; s.kind = 1; s.owner = p.getUUID(); s.ownerName = p.getGameProfile().getName();
         double bonus = c.kind == ContractBoard.QUICK ? 0 : o.bonus();   // a quick job has no express bonus
-        s.method = m.id; s.insured = !uninsured; s.fee = o.fee(); s.secs = o.secs(); s.bonus = bonus; s.dist = dist;
+        s.method = m.id; s.insured = !uninsured; s.fee = o.fee(); s.secs = o.secs(); s.bonus = bonus; s.dist = dist; s.cod = cod;
         s.contractId = c.id; s.contractDeliverBy = c.deliverBy; s.pay = c.winBid;
         s.items.addAll(goods);
         s.title = "Contract #" + c.id + ": " + c.qty + "x " + Prices.nice(c.item);
@@ -430,7 +434,7 @@ public final class Ship {
         net.indcomplex.freight.Freight.leaving(lv, p, m.id, s.count(), at);
         if (m != Method.TRAIN) Scenes.pickup(p, m, s, dpad, lv, at, at.equals(p.blockPosition()) ? p.position() : net.minecraft.world.phys.Vec3.atBottomCenterOf(at));   // the freight train shows up at its departure time (see onTick)
         p.sendSystemMessage(Component.literal("[Shipping] " + m.label + (uninsured ? " (uninsured)" : "") + " is taking " + c.qty + "x " + Prices.nice(c.item) + " to " + s.from + ". Fee "
-                + Money.fmt(o.fee()) + ", arrives in about " + fmtSecs(o.secs()) + (bonus > 0 ? ", express bonus: fee back + " + Math.round(bonus * 100) + "% of the pay." : ".")).withStyle(ChatFormatting.GREEN));
+                + Money.fmt(o.fee()) + ", arrives in about " + fmtSecs(o.secs()) + (cod ? ", taken from the pay when it arrives." : bonus > 0 ? ", express bonus: fee back + " + Math.round(bonus * 100) + "% of the pay." : ".")).withStyle(ChatFormatting.GREEN));
         return null;
     }
 
@@ -620,11 +624,11 @@ public final class Ship {
         if (c == null || c.state != ContractBoard.S_AWARDED) { giveNow(p, s.items); p.sendSystemMessage(Component.literal("[Shipping] Contract #" + s.contractId + " is no longer open: your goods came back to you.").withStyle(ChatFormatting.GOLD)); return; }
         long base = c.winBid;
         long extra = s.bonus > 0 ? s.fee + Math.round(base * s.bonus) : 0;
-        long pay = Contracts.complete(p, c, extra);
+        long pay = Contracts.complete(p, c, extra - (s.cod ? s.fee : 0));
         c.winBid = base + extra;
         b.setDirty();
         p.sendSystemMessage(Component.literal("[Shipping] Delivered " + s.title + " to " + s.from + ". " + (extra > 0 ? "Express bonus +" + Money.fmt(extra) + ". " : "")
-                + "Fee paid " + Money.fmt(s.fee) + ", you net " + Money.fmt(pay - s.fee) + ".").withStyle(ChatFormatting.GREEN));
+                + "Fee paid " + Money.fmt(s.fee) + ", you net " + Money.fmt(s.cod ? pay : pay - s.fee) + ".").withStyle(ChatFormatting.GREEN));
         Hooks.postNews.post(sv.overworld(), "contract", Component.literal(s.ownerName + " delivered " + s.title + " by " + Method.of(s.method).label.toLowerCase()), null);
     }
 

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.vehicles;
 
 import net.indcomplex.core.Hooks;
@@ -327,8 +328,9 @@ public abstract class VehicleBase extends Entity {
     @Override public LivingEntity getControllingPassenger() {
         return getFirstPassenger() instanceof Player p && controlsByPlayer() ? p : null;
     }
+    protected int seatOf(Entity e) { return getPassengers().indexOf(e); }
     @Override protected Vec3 getPassengerAttachmentPoint(Entity e, EntityDimensions dims, float scale) {
-        int i = Math.max(0, getPassengers().indexOf(e));
+        int i = Math.max(0, seatOf(e));
         Vec3 o = seatOffset(Math.min(i, maxSeats() - 1)).scale(modelScale());
         Vec3 r = o.yRot(-getYRot() * Mth.DEG_TO_RAD);
         return seatIsCushion() ? r.add(0, seatLift() + e.getVehicleAttachmentPoint(this).y, 0) : r;
@@ -532,6 +534,7 @@ public abstract class VehicleBase extends Entity {
         if (getTags().contains("indc_raider")) return net.indcomplex.war.War.salvageFor(this);
         if (getTags().contains("indc_ship")) return ItemStack.EMPTY;   // a delivery scene's prop, nobody's vehicle
         if (!faction().isEmpty() && !owned) return net.indcomplex.war.War.salvageFor(this);   // an army's, or stolen and still chased: shooting it up is no way to pocket it
+        if (getTags().contains("indc_reg") || getTags().contains("indc_charter")) return ItemStack.EMPTY;
         ItemStack st = new ItemStack(vehicleItem());
         if (st.isEmpty()) return st;
         stampHealth(st, maxHealth() * 0.25f);
@@ -552,7 +555,11 @@ public abstract class VehicleBase extends Entity {
     /** shift + empty-hand right click: pack the vehicle back into its item (keeps hull health) */
     protected boolean packUp(Player player) {
         if (getPassengers().size() > 0 || vehicleItem() == null || getPickResult().isEmpty()) return false;
-        if (getTags().contains("indc_ship")) return false;
+        if (getTags().contains("indc_ship") || getTags().contains("indc_charter")) return false;
+        if (getTags().contains("indc_reg")) {
+            if (!level().isClientSide) player.displayClientMessage(Component.literal("Registered helicopter: store it at its flight terminal"), true);
+            return true;
+        }
         if (!faction().isEmpty() && !owned) {   // an army vehicle: only one you hotwired AND got away with packs
             if (!level().isClientSide) player.displayClientMessage(isStolen()
                     ? Component.translatableWithFallback("msg.indcomplex.pack_chased", "Shake them off first")
@@ -642,6 +649,7 @@ public abstract class VehicleBase extends Entity {
 
     // ------------------------------------------------------------ multiplayer lerp (same scheme as vanilla boats)
     @Override public void lerpTo(double x, double y, double z, float yRot, float xRot, int steps) {
+        if (distanceToSqr(x, y, z) > 64 * 64) { moveTo(x, y, z, yRot, xRot); lerpSteps = 0; return; }   // a jump: gliding stops in chunks the client has dropped
         lerpX = x; lerpY = y; lerpZ = z; lerpYRot = yRot; lerpXRot = xRot; lerpSteps = 10;
     }
     @Override public double lerpTargetX() { return lerpSteps > 0 ? lerpX : getX(); }
@@ -685,7 +693,7 @@ public abstract class VehicleBase extends Entity {
         }
     }
     @Override public void move(MoverType t, Vec3 m) {
-        if (t == MoverType.PLAYER && Math.abs(m.y) < 1.0E-4) m = new Vec3(m.x, 0, m.z);
+        if (t == MoverType.PLAYER) m = new Vec3(m.x, Math.abs(m.y) < 1.0E-4 ? 0 : m.y + 1.0E-6, m.z);
         super.move(t, m);
     }
     protected void serverTick() {

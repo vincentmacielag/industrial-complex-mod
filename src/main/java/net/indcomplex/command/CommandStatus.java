@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.command;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -233,7 +234,7 @@ public final class CommandStatus {
         List<AutomatonEntity> out = new ArrayList<>();
         for (AutomatonEntity a : site.level.getEntities(EntityTypeTest.forClass(AutomatonEntity.class),
                 a -> a.isAlive() && a.owner != null && site.contains(a.blockPosition()) && site.member(a.owner) && a.mayControl(sp))) out.add(a);
-        out.sort(Comparator.comparing(AutomatonEntity::label));
+        out.sort(Comparator.comparingInt(AutomatonEntity::number));
         return out;
     }
     private static void robots(ServerPlayer sp, Site site, Page p) {

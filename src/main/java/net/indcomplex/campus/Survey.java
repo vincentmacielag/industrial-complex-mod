@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import net.indcomplex.construct.ConstructData;
@@ -68,6 +69,7 @@ final class Survey {
     static void setFloor(Stepper.Run run, Order o, int y) {
         o.floorY = y;
         for (Slot s : o.slots) {
+            if (o.works()) { Works.floor(o, s); continue; }
             s.floorY = y;
             if (s.kind.equals("building") || s.kind.equals("foundation")) {
                 var plan = Builds.piece(run.lv, s.piece, s.tier, s.style, s.rot, s.cx, s.cz, y);
@@ -98,11 +100,14 @@ final class Survey {
                 for (ConstructData.Site s : built) if (x >= s.x0b && x <= s.x1b && z >= s.z0b && z <= s.z1b) hard = true;
                 if (water && g < ChunkGate.sea(lv) - 2) hard = true;
                 Map<String, Integer> here = new HashMap<>(), high = new HashMap<>();
-                int bottom = Math.max(lv.getMinBuildHeight(), Math.min(g, o.floorY) - 4);
+                int floor = o.works() ? Works.cutTo(o, x, z) : o.floorY;
+                int bottom = Math.max(lv.getMinBuildHeight(), Math.min(g, floor == Integer.MAX_VALUE ? g : floor) - 4);
                 for (int y = Ground.top(lv, x, z); y >= bottom; y--) {
                     BlockState s = lv.getBlockState(q.set(x, y, z));
                     if (s.isAir() || ours.get(q.asLong()) == s.getBlock()) continue;
+                    if (o.works() && !o.water() && y >= Math.min(g, floor == Integer.MAX_VALUE ? g : floor) - 2 && s.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) { hard = true; continue; }
                     String id = BuiltInRegistries.BLOCK.getKey(s.getBlock()).toString();
+                    if (o.works() && Works.planted(lv, q, s)) { hard = true; continue; }
                     if (Ground.soft(s)) { if (y > g && s.getFluidState().isEmpty()) here.merge(id, 1, Integer::sum); continue; }
                     if (s.hasBlockEntity()) { hard = true; continue; }
                     if (s.is(BlockTags.LOGS)) {
@@ -115,7 +120,7 @@ final class Survey {
                     }
                     if (Ground.earth(s)) {
                         if (y > g) { tall = true; high.merge(id, 1, Integer::sum); }
-                        else if (y > o.floorY) here.merge(id, 1, Integer::sum);
+                        else if (y > floor) here.merge(id, 1, Integer::sum);
                     } else hard = true;
                 }
                 if (hard) { o.hard.set(i); continue; }

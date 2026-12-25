@@ -6,8 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.power;
 
+import net.indcomplex.client.mesh.MeshDebug;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.machine.MachineModel;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
@@ -230,6 +234,18 @@ public final class GenModels {
         @Override public int effect() { return 2; }
         @Override public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
             GeneratorBE be = (GeneratorBE) be0;
+            Mesh mesh = MeshDraw.pick("gen_gas");
+            if (mesh != null) {                                       // tools/mesh/cells.py
+                long start = System.nanoTime();
+                boolean far = MeshDraw.far(be.getBlockPos());
+                MeshDraw.part(r, mesh, far, "body");
+                MeshDraw.spun(r, mesh, far, "fan", 0, ang(be, pt, 22), 0, 18, 16);
+                MeshDraw.part(r, mesh, far, "hot", be.running ? 0xFFFFFFFF : 0xFF504040, be.running);
+                r.sprite("control_screen").glow(be.running).box(6, 14, 30.4f, 13, 19, 30.6f, 8).glow(false);
+                led(r, be.running, 15, 12, 30.4f, 8);
+                MeshDebug.drawn(start);
+                return;
+            }
             r.sprite("concrete").box(0, 0, 0, 80, 2, 32);
             r.sprite("paint_dark").box(1, 2, 4, 79, 5, 28);
             // engine saddles

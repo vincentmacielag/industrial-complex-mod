@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.computer;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -115,11 +116,11 @@ public final class ComputerServer {
             }
             case "pause" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) om.setPaused(o.id, !o.paused); }
             case "cancel" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) { om.cancel(o.id); return "Order " + o.id + " cancelled."; } }
-            case "ship" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) om.setShip(o.id, next(o.shipMethod)); }
+            case "ship" -> { Order o = mine(sp, be, d.getInt("id")); if (o != null) om.setShip(o.id, picked(d, o.shipMethod)); }
             case "set" -> {
                 Settings s = om.settings(be.owner);
                 switch (d.getString("what")) {
-                    case "ship" -> s.shipMethod = next(s.shipMethod);
+                    case "ship" -> s.shipMethod = picked(d, s.shipMethod);
                     case "buy" -> s.buyMissing = !s.buyMissing;
                     case "pause" -> s.pauseAll = !s.pauseAll;
                     default -> { return ""; }
@@ -175,7 +176,10 @@ public final class ComputerServer {
         a.machines.addAll(machines);
     }
 
-    private static String next(String method) { return METHODS.get((METHODS.indexOf(method) + 1) % METHODS.size()); }
+    private static String picked(CompoundTag d, String method) {
+        if (d.contains("to") && METHODS.contains(d.getString("to"))) return d.getString("to");
+        return METHODS.get((METHODS.indexOf(method) + 1) % METHODS.size());
+    }
 
     private static <T extends BlockEntity> List<T> found(ServerLevel lv, ShopComputerBE be, Class<T> type) {
         return Computers.blockEntities(lv, be.getBlockPos(), type);

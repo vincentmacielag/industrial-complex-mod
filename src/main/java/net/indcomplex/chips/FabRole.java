@@ -1,0 +1,165 @@
+/*
+ * Industrial Complex, created by Vincent Macielag
+ * Copyright (C) 2026 Vincent Macielag
+ * https://github.com/vincentmacielag | https://x.com/JoyfulDynamics
+ *
+ * SPDX-License-Identifier: LGPL-3.0-only
+ * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
+ */
+
+package net.indcomplex.chips;
+
+import net.indcomplex.machine.MachineType;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+
+import static net.indcomplex.machine.MachineType.Kind.*;
+
+public enum FabRole {
+    CRYSTAL("fab_crystal", "Crystal Grower", 500, "titanium_tech", Set.of(MachineType.Kind.CRYSTAL, MachineType.Kind.WAFER, MachineType.Kind.SLICE), Set.of("quartz_crucible"),
+            "Runs the arc furnace for silicon, grows rods and ingots, saws and polishes wafers, fires the crucibles", "no new wafers are made"),
+    LITHO("fab_litho", "Lithography Engineer", 700, "exec", Set.of(MachineType.Kind.LITHO, MachineType.Kind.EUV), Set.of(), "Writes the mask sets and prints the wafers", "no wafer gets a circuit"),
+    FILM("fab_film", "Thin Film Engineer", 500, "smelter_worker", Set.of(MachineType.Kind.THINFILM), Set.of("sputter_target"),
+            "Etches and coats the printed wafers, turns the sputter targets", "printed wafers pile up"),
+    TEST("fab_test", "Test Technician", 450, "steelworker", Set.of(MachineType.Kind.PACK), Set.of("lead_frame", "package_substrate"),
+            "Inspects wafers in the Quality Lab, dices and packages the chips, makes lead frames and substrates", "no finished chip comes out"),
+    HANDLER("fab_handler", "Material Handler", 350, "machinist", "Carries goods between the chests and machines, and finished chips to the shipping crate"),
+
+    PC_BOARD(Plant.COMPUTER, "pc_board", "Electronics Technician", 500, "exec", "smt_line", "",
+            "Runs the Electronics Assembly Line: cards, memory, drives, servers", "no board is built"),
+    PC_ASSEMBLER(Plant.COMPUTER, "pc_assembler", "Systems Assembler", 450, "titanium_tech", "computer_line", "",
+            "Puts laptops and desktops together on the Computer Assembly Line", "no computer is put together"),
+    PC_BURNIN(Plant.COMPUTER, "pc_burnin", "Burn-in Tester", 400, "steelworker", "burn_in_rack", "",
+            "Tests workstations and loaded server racks on the Burn-in Rack", "no workstation or server rack is finished"),
+    PC_PARTS(Plant.COMPUTER, "pc_parts", "Parts Fabricator", 450, "smelter_worker", "", "*",
+            "Makes the cases, coolers and other parts on your other machines", "parts have to be bought or made by others"),
+    PC_HANDLER(Plant.COMPUTER, "pc_handler", "Stock Clerk", 350),
+
+    PH_CHEMIST(Plant.PHARMA, "ph_chemist", "Formulation Chemist", 600, "exec", "pharma_reactor pharma_tablet_line pharma_blister_line", "",
+            "Blends powders, presses tablets and packs the medicine", "nothing is blended or packed"),
+    PH_BIO(Plant.PHARMA, "ph_bio", "Bioprocess Engineer", 600, "titanium_tech", "pharma_bioreactor pharma_chromatography pharma_fill_line pharma_freeze_dryer", "",
+            "Grows cultures, purifies them, fills and freeze dries vials", "no vial or injector is filled"),
+    PH_QC(Plant.PHARMA, "ph_qc", "Quality Analyst", 500, "steelworker", "pharma_qc_lab pharma_stability_chamber", "",
+            "Runs stability studies and releases each lot in the QC lab", "no medicine is released for sale"),
+    PH_CLEAN(Plant.PHARMA, "ph_clean", "Clean Room Operator", 450, "smelter_worker", "pharma_clean_room", "*",
+            "Runs the Clean Room and makes packaging and supplies on your other machines", "no clean room medicine or supplies are made"),
+    PH_HANDLER(Plant.PHARMA, "ph_handler", "Warehouse Clerk", 350),
+
+    JET_ENGINE(Plant.JET, "jet_engine", "Engine Assembly Mechanic", 700, "titanium_tech", "jet_engine_assembly_stand", "",
+            "Builds rotors, cores and engines on the Jet Engine Assembly Stand", "no engine is assembled"),
+    JET_TEST(Plant.JET, "jet_test", "Test Cell Engineer", 650, "exec", "kind:TEST", "",
+            "Runs each engine on the test stand and certifies it", "no engine is certified"),
+    JET_AIRFRAME(Plant.JET, "jet_airframe", "Airframe Assembler", 700, "steelworker", "kind:JIG kind:AEROFAB", "",
+            "Builds wings and fuselages and joins the aircraft on the jig", "no aircraft is built"),
+    JET_BLADES(Plant.JET, "jet_blades", "Blade and Casting Specialist", 600, "smelter_worker", "", "CAST COAT FORGE PRINT GRIND HEAT EDM CURING LAYUP MOLD",
+            "Casts, forges, coats and finishes the engine blades and disks", "no blades or disks are made"),
+    JET_MACHINIST(Plant.JET, "jet_machinist", "Aerospace Machinist", 550, "machinist", "", "-CAST COAT FORGE PRINT GRIND HEAT EDM CURING LAYUP MOLD",
+            "Makes the other parts on your lathes, mills, welders and bays", "other parts have to be bought or made by others"),
+    JET_HANDLER(Plant.JET, "jet_handler", "Hangar Stores Clerk", 350),
+
+    RK_ENGINE(Plant.ROCKET, "rk_engine", "Propulsion Engineer", 700, "titanium_tech", "kind:ROCKASM", "",
+            "Assembles thrust chambers, powerheads, rocket engines and launch vehicles", "no rocket engine is assembled"),
+    RK_FIRE(Plant.ROCKET, "rk_fire", "Hot Fire Test Engineer", 650, "exec", "kind:FIRE", "",
+            "Fires each engine on the test stand and certifies it", "no heavy engine is certified"),
+    RK_SPACE(Plant.ROCKET, "rk_space", "Spacecraft Assembler", 650, "steelworker", "kind:AEROFAB", "",
+            "Builds tanks, fairings, satellites and spacecraft sections", "no tank or satellite is built"),
+    RK_MACHINIST(Plant.ROCKET, "rk_machinist", "Rocket Machinist", 600, "machinist", "", "*",
+            "Makes the chambers, pumps, nozzles and other parts on your other machines", "parts have to be bought or made by others"),
+    RK_HANDLER(Plant.ROCKET, "rk_handler", "Pad Stores Clerk", 350);
+
+    /** The kind of factory: its crew, the machines that make it one, and what can be ordered (nothing for weapons). */
+    public enum Plant {
+        CHIP("Chip Fab", "chip", 4, ""),
+        COMPUTER("Computer Plant", "computer", 4, "boxed_cpu ram_kit graphics_card laptop gaming_desktop workstation loaded_server_rack desktop_computer compute_server storage_server"),
+        PHARMA("Pharma Plant", "medicine", 4, "allergy_tablets rehydration_salts saline_vials vaccine_vials injector_pens painkillers antidote trauma_kit adrenaline_shot stim_shot"),
+        JET("Jet Factory", "aircraft", 1, "turbofan_ti_engine turbofan_cf_engine civil_plane private_jet passenger_airliner business_jet airliner"),
+        ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine comms_satellite gps_satellite orbital_rocket");
+
+        public final String title, word;
+        /** How many runs of the last job one press of Make orders. */
+        public final int batch;
+        /** Item paths the Make buttons offer (the chip fab's come from the chip families). */
+        public final List<String> products;
+
+        Plant(String title, String word, int batch, String products) {
+            this.title = title; this.word = word; this.batch = batch;
+            this.products = products.isEmpty() ? List.of() : List.of(products.split(" "));
+        }
+
+        /** Does a machine of this type make a place this kind of factory? */
+        public boolean has(MachineType t) {
+            return switch (this) {
+                case CHIP -> Chips.fabKind(t.kind);
+                case COMPUTER -> t == MachineType.COMPUTER_LINE || t == MachineType.BURN_IN_RACK || t == MachineType.SMT_LINE;
+                case PHARMA -> t.kind == PHARMALAB || t.kind == MachineType.Kind.PHARMA;
+                case JET -> t.kind == JETASM || t.kind == JIG;
+                case ROCKET -> t.kind == ROCKASM || t.kind == FIRE;
+            };
+        }
+
+        public List<FabRole> roles() { return Arrays.stream(FabRole.values()).filter(r -> r.plant == this).toList(); }
+    }
+
+    public final Plant plant;
+    public final String id, title, skin, does, without;
+    public final int wage;
+    /** Carries goods instead of standing at machines. */
+    public final boolean porter;
+    public final Set<MachineType.Kind> kinds;
+    public final Set<String> extra;
+    private final String own, support;
+
+    /** A chip fab role. */
+    FabRole(String id, String title, int wage, String skin, Set<MachineType.Kind> kinds, Set<String> extra, String does, String without) {
+        this.plant = Plant.CHIP; this.id = id; this.title = title; this.wage = wage; this.skin = skin; this.kinds = kinds; this.extra = extra;
+        this.does = does; this.without = without; this.porter = false; this.own = ""; this.support = "";
+    }
+
+    FabRole(String id, String title, int wage, String skin, String does) {
+        this.plant = Plant.CHIP; this.id = id; this.title = title; this.wage = wage; this.skin = skin; this.kinds = Set.of(); this.extra = Set.of();
+        this.does = does; this.without = "goods move only through chests touching the machines"; this.porter = true; this.own = ""; this.support = "";
+    }
+
+    FabRole(Plant plant, String id, String title, int wage, String skin, String own, String support, String does, String without) {
+        this.plant = plant; this.id = id; this.title = title; this.wage = wage; this.skin = skin; this.kinds = Set.of(); this.extra = Set.of();
+        this.does = does; this.without = without; this.porter = false; this.own = own; this.support = support;
+    }
+
+    FabRole(Plant plant, String id, String title, int wage) {
+        this.plant = plant; this.id = id; this.title = title; this.wage = wage; this.skin = "machinist"; this.kinds = Set.of(); this.extra = Set.of();
+        this.does = "Carries goods between the chests and machines, and finished goods to the shipping crate";
+        this.without = "goods move only through chests touching the machines"; this.porter = true; this.own = ""; this.support = "";
+    }
+
+    /** One of this role's own machines (not for the chip fab, which goes by {@link #kinds}). */
+    public boolean owns(MachineType t) {
+        for (String s : own.split(" ")) if (s.equals(t.id) || s.equals("kind:" + t.kind.name())) return true;
+        return false;
+    }
+
+    public boolean helps(MachineType.Kind k) {
+        if (support.isEmpty() || k == MachineType.Kind.SPECIAL || Chips.fabKind(k)) return false;
+        if (support.equals("*")) return true;
+        boolean not = support.startsWith("-");
+        return Arrays.asList(support.substring(not ? 1 : 0).split(" ")).contains(k.name()) != not;
+    }
+
+    /** The job title of a crew role id; any other role as it is. */
+    public static String title(String role) {
+        FabRole r = of(role);
+        return r == null ? role : r.title;
+    }
+
+    public static FabRole of(String id) {
+        for (FabRole r : values()) if (r.id.equals(id)) return r;
+        return null;
+    }
+
+    /** Is this worker role the carrier of a factory crew? */
+    public static boolean porter(String role) {
+        FabRole r = of(role);
+        return r != null && r.porter;
+    }
+}

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.property;
 
 import net.indcomplex.core.Hooks;
@@ -90,6 +91,7 @@ public final class BuildQueue {
         d.initLots();
         int cx0 = (d.ox + ParkLayout.X_MIN) >> 4, cx1 = (d.ox + ParkLayout.X_MAX) >> 4, cz0 = (d.oz + ParkLayout.Z_MIN) >> 4, cz1 = (d.oz + ParkLayout.Z_MAX) >> 4;
         d.pendingChunks.clear();
+        d.groundStep = 0;
         for (int x = cx0 - 3; x <= cx1 + 3; x++) for (int z = cz0 - 3; z <= cz1 + 3; z++) d.pendingChunks.add(ChunkPos.asLong(x, z));
         d.parkState = PropertyData.STATE_GROUND;
         d.setDirty();
@@ -105,7 +107,12 @@ public final class BuildQueue {
         TASKS.add(new BlueprintTask(Buildings.office(offMin, Property.REALTY_DESK.get()), null));
         for (Claim c : d.lots.values()) {
             final Claim claim = c;
-            TASKS.add((lv, b) -> { if (claim.owner == null) placeForSale(lv, d, claim); return true; });
+            TASKS.add((lv, b) -> {
+                if (claim.owner != null) return true;
+                if (!loaded(lv, claim.x0, claim.z0, claim.x1, claim.z1)) { b[0] = 0; return false; }
+                placeForSale(lv, d, claim);
+                return true;
+            });
         }
         TASKS.add((lv, b) -> { d.extrasPlaced = true; d.setDirty(); ParkSwap.drawnNew(lv); return true; });
     }
@@ -153,6 +160,7 @@ public final class BuildQueue {
         TASKS.add(new Task() {
             int x = lot.x0 - 1, z = lot.z0 - 1;
             public boolean run(ServerLevel lv, int[] b) {
+                if (!loaded(lv, lot.x0 - 1, lot.z0 - 1, lot.x1 + 1, lot.z1 + 1)) { b[0] = 0; return false; }
                 while (x <= lot.x1 + 1 && b[0] > 0) {
                     for (int zz = lot.z0 - 1; zz <= lot.z1 + 1; zz++) {
                         BlockPos g = new BlockPos(x, gy, zz);
@@ -166,7 +174,7 @@ public final class BuildQueue {
                     }
                     x++;
                 }
-                if (x > lot.x1 + 1) { lot.built = false; NameBoard.clear(lv, lot.signs.stream().map(BlockPos::of).toList(), "lot" + lot.id); lot.signs.clear(); placeForSale(lv, d, lot); d.setDirty(); return true; }
+                if (x > lot.x1 + 1) { lot.built = false; NameBoard.clear(lv, lot.signs.stream().map(BlockPos::of).toList(), "lot" + lot.id); lot.signs.clear(); if (lot.owner == null) placeForSale(lv, d, lot); d.setDirty(); return true; }
                 return false;
             }
         });
@@ -272,19 +280,50 @@ public final class BuildQueue {
     }
 
     // ---------------------------------------------------------------- tasks
-    /** Builds the park ground chunk by chunk (persisted queue, one chunk per tick). */
+    /** Work on the first waiting chunk until the deadline. True = that chunk is finished and left the queue; false = not yet
+     *  (still being generated, or out of time). The chunk and step are saved, so a restart goes on where it stopped. */
+    static boolean groundSlice(ServerLevel lv, PropertyData d, long deadline) {
+        boolean head = false;
+        int i = 0;
+        for (long c : d.pendingChunks) {   // ask for the next few early: the worker threads generate them, never the server thread
+            int x = ChunkPos.getX(c) * 16, z = ChunkPos.getZ(c) * 16;
+            boolean ok = net.indcomplex.core.ChunkGate.ready(lv, x - 16, z - 16, x + 31, z + 31);
+            if (i == 0) head = ok;
+            if (++i == 4) break;
+        }
+        if (!head) return false;
+        long cp = d.pendingChunks.peekFirst();
+        try { d.groundStep = ParkGround.buildChunk(lv, d, ChunkPos.getX(cp), ChunkPos.getZ(cp), d.groundStep, deadline); }
+        catch (Exception e) {   // one bad chunk is skipped: left at the head it would stop the park for good and no lot could ever be bought
+            IndComplex.LOG.error("park ground: chunk {} {} skipped", ChunkPos.getX(cp), ChunkPos.getZ(cp), e);
+            d.groundStep = -1;
+        }
+        d.setDirty();
+        if (d.groundStep >= 0) return false;
+        d.groundStep = 0;
+        d.pendingChunks.pollFirst();
+        return true;
+    }
+
+    /** True once the chunks under this box and 16 blocks round it are there; asks for them without waiting. */
+    private static boolean loaded(ServerLevel lv, int x0, int z0, int x1, int z1) { return net.indcomplex.core.ChunkGate.ready(lv, x0 - 16, z0 - 16, x1 + 16, z1 + 16); }
+
+    /** Builds the park ground chunk by chunk (persisted queue, a small time slice per tick). */
     static final class GroundTask implements Task {
         final PropertyData d;
+        private long sliceTick = -1, sliceEnd, worst;
         GroundTask(PropertyData d) { this.d = d; }
         public boolean run(ServerLevel lv, int[] budget) {
             int n = turbo ? 8 : 1;
             while (n-- > 0 && !d.pendingChunks.isEmpty()) {
-                long cp = d.pendingChunks.pollFirst();
-                ParkGround.buildChunk(lv, d, ChunkPos.getX(cp), ChunkPos.getZ(cp));
+                if (lv.getGameTime() != sliceTick) { sliceTick = lv.getGameTime(); sliceEnd = System.nanoTime() + (turbo ? 40 : 8) * 1_000_000L; }
+                long t0 = System.nanoTime();
+                boolean finished = t0 <= sliceEnd && groundSlice(lv, d, sliceEnd);
+                worst = Math.max(worst, System.nanoTime() - t0);
+                if (!finished) { budget[0] = 0; break; }
                 budget[0] -= 2500;
             }
-            d.setDirty();
-            if (d.pendingChunks.isEmpty()) { d.parkState = PropertyData.STATE_DONE; d.setDirty(); groundQueued = false; return true; }
+            if (d.pendingChunks.isEmpty()) { d.parkState = PropertyData.STATE_DONE; d.setDirty(); groundQueued = false; IndComplex.LOG.info("Industrial Park: ground laid, worst tick slice {} ms", worst / 1_000_000); return true; }
             return false;
         }
     }
@@ -296,6 +335,7 @@ public final class BuildQueue {
         final List<Integer> late = new ArrayList<>();
         BlueprintTask(Blueprint bp, Runnable done) { this.bp = bp; this.done = done; }
         public boolean run(ServerLevel lv, int[] b) {
+            if (!loaded(lv, bp.ox - bp.m, bp.oz - bp.m, bp.ox + bp.w - 1 + bp.m, bp.oz + bp.d - 1 + bp.m)) { b[0] = 0; return false; }
             if (phase == 0) {
                 while (i < bp.total() && b[0] > 0) {
                     BlockState s = bp.stateAt(i);

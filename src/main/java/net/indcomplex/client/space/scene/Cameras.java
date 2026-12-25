@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.space.scene;
 
 import net.indcomplex.space.Flight;
@@ -20,7 +21,7 @@ import org.joml.Vector3f;
 public final class Cameras {
     private Cameras() {}
 
-    /** fov: vertical, degrees. height and altM: see Scenes.Frame. body: the one being filmed. */
+    /** fov: vertical, degrees. height and altM: see Scenes.Frame. body: the one being followed (the HUD reads it). */
     public record Cam(double x, double y, double z, Vector3f look, Vector3f up, float fov, double height, double altM, int body) {}
 
     static double tall(String model) {
@@ -52,10 +53,34 @@ public final class Cameras {
         return Math.max(0, first);
     }
 
+    /** Higher than this the cameras on the ground have only empty sky to show. */
+    static final double GROUND_SIGHT_M = 70_000;
+
+    static boolean padBooster(MissionProfile p, Flight f, double t, int camera, boolean booster) {
+        if (camera != Director.PAD || booster) return false;
+        Pose ship = p.poseAt(f, body(p, f, t, false), t);
+        if (!ship.visible() || ship.altM() <= GROUND_SIGHT_M) return false;
+        int b = body(p, f, t, true);
+        Pose q = p.poseAt(f, b, t);
+        return p.model(f, b).contains("booster") && q.visible() && q.altM() <= GROUND_SIGHT_M;
+    }
+
+    public static boolean outOfSight(MissionProfile p, Flight f, double t, int camera, boolean booster) {
+        if (camera != Director.PAD && camera != Director.TRACK) return false;
+        Pose q = p.poseAt(f, body(p, f, t, booster || padBooster(p, f, t, camera, booster)), t);
+        return q.visible() && q.altM() > GROUND_SIGHT_M;
+    }
+
     public static Cam of(MissionProfile p, Flight f, double t, int camera, boolean booster) {
+        booster |= padBooster(p, f, t, camera, booster);
+        boolean waiting = false;                                    // the pad camera, its target long gone
+        if (outOfSight(p, f, t, camera, booster)) {
+            waiting = camera == Director.PAD;
+            if (!waiting) camera = Director.CHASE;                  // tracking: the ship relays its own view
+        }
         int body = body(p, f, t, booster || camera == Director.BOOSTER);
-        String model = p.model(f, body);
-        Pose q = p.poseAt(f, body, t);
+        String model = p.model(f, waiting ? 0 : body);              // waiting: body 0 only places the camera
+        Pose q = waiting ? Pose.HIDDEN : p.poseAt(f, body, t);
         BlockPos mount = f.mountPos, pad = f.padPos;
         if (!q.visible()) q = Pose.standing(mount.getX() + 0.5, mount.getY() + 5, mount.getZ() + 0.5, 0);
         double h = tall(model);

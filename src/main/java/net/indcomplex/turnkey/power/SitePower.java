@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.turnkey.power;
 
 import net.indcomplex.construct.ConstructData;
@@ -218,7 +219,7 @@ public final class SitePower {
     private static boolean inSpot(ServerLevel ow, BlockPos pos) {
         SiteData.Gen known = SiteData.get(ow).gens.get(pos.asLong());
         if (known != null && known.tier >= net.indcomplex.power.Gen.REACTOR.ordinal()) return true;
-        if (ow.isLoaded(pos) && ow.getBlockEntity(pos) instanceof GeneratorBE r && r.gen.ordinal() >= net.indcomplex.power.Gen.REACTOR.ordinal()) return true;
+        if (net.indcomplex.core.ChunkGate.has(ow, pos) && ow.getBlockEntity(pos) instanceof GeneratorBE r && r.gen.ordinal() >= net.indcomplex.power.Gen.REACTOR.ordinal()) return true;
         for (ConstructData.Site s : ConstructData.get(ow).sites.values()) {
             if (!s.done || s.wall) continue;
             int x0 = Math.min(s.x0b, s.x1b), x1 = Math.max(s.x0b, s.x1b), z0 = Math.min(s.z0b, s.z1b), z1 = Math.max(s.z0b, s.z1b);
@@ -321,12 +322,12 @@ public final class SitePower {
         long now = ow.getGameTime();
         // generators of buildings that were finished after the generator was put down, and of buildings pulled down
         for (var g : List.copyOf(PowerGrid.gensOf(ow)))
-            if (ow.isLoaded(g.pos()) && ow.getBlockEntity(g.pos()) instanceof GeneratorBE be && d.gens.containsKey(g.pos().asLong()) != inSpot(ow, g.pos()))
+            if (net.indcomplex.core.ChunkGate.has(ow, g.pos()) && ow.getBlockEntity(g.pos()) instanceof GeneratorBE be && d.gens.containsKey(g.pos().asLong()) != inSpot(ow, g.pos()))
                 seen(ow, be);
         Set<Claim> claims = new LinkedHashSet<>();
         for (var e : List.copyOf(d.gens.entrySet())) {
             BlockPos p = BlockPos.of(e.getKey());
-            if (!ow.isLoaded(p)) {
+            if (!net.indcomplex.core.ChunkGate.has(ow, p)) {
                 if (!inSpot(ow, p)) { d.gens.remove(e.getKey()); d.setDirty(); continue; }
                 if (!makes(e.getValue(), now)) PowerGrid.ranOut(ow, p);
             }

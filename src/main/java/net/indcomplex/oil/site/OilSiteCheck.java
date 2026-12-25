@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.core.Checks;
@@ -29,7 +30,123 @@ final class OilSiteCheck {
         net.indcomplex.manage.AwayCap.forceLimit = 0L;   // these measure wages and speed, not the offline money limit (offline, oilaway)
         try { away(r); } finally { net.indcomplex.manage.AwayCap.forceLimit = null; }
         OilFlat.check(r);
+        desk(r);
         r.done();
+    }
+
+    private static void desk(Checks.Report r) {
+        var server = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
+        OilSites d = OilSites.get(server);
+        OilPlots.Plot p = OilPlots.all().stream().filter(x -> !d.sites.containsKey(x.id())).findFirst().orElse(null);
+        if (p == null) { r.check("desk: an unsold plot to try", false); return; }
+        var e = net.indcomplex.economy.EconData.get(server);
+        var bd = net.indcomplex.business.BizData.get(server);
+        UUID owner = new UUID(0, 7039), other = new UUID(0, 7040);
+        var me = net.neoforged.neoforge.common.util.FakePlayerFactory.get(server.overworld(), new com.mojang.authlib.GameProfile(owner, "DeskCheck"));
+        var them = net.neoforged.neoforge.common.util.FakePlayerFactory.get(server.overworld(), new com.mojang.authlib.GameProfile(other, "DeskOther"));
+        long day = net.indcomplex.economy.Bank.day(server);
+        int gas = Product.GASOLINE.ordinal(), jet = Product.JET.ordinal(), crude = Product.CRUDE.ordinal(), diesel = Product.DIESEL.ordinal();
+        net.indcomplex.business.BizData.Biz b = new net.indcomplex.business.BizData.Biz();
+        b.id = "deskcheck"; b.name = "Check"; b.balance = 1000;
+        try {
+            e.bal.put(owner, 0L);
+            RefinerySite s = working(server, p, owner, "", 14);
+            s.depot[crude] = 10; s.depot[gas] = 20; s.depot[jet] = 5;
+            var two = new net.minecraft.nbt.CompoundTag();
+            two.putInt("mask", 1 << gas | 1 << jet);
+            long due = 20 * OilStaff.price(server, Product.GASOLINE) + 5 * OilStaff.price(server, Product.JET);
+            String say = DeskServer.apply(me, s, "sell", two);
+            r.check("desk: two ticked products sold in one press, the third stays", e.balance(owner) == due && s.depot[gas] == 0 && s.depot[jet] == 0 && s.depot[crude] == 10, say);
+            s.depot[gas] = 20;
+            DeskServer.apply(me, s, "sell", two);
+            r.check("desk: a double click sells one load", s.depot[gas] == 20 && e.balance(owner) == due);
+            DeskServer.SOLD_AT.clear();
+            s.depot[gas] = 0;
+            say = DeskServer.apply(me, s, "sell", two);
+            r.check("desk: nothing of it in the depot: nothing sold, nothing paid", e.balance(owner) == due && say.startsWith("Nothing to sell"), say);
+            d.sold(owner, Product.JET, day, d.left(owner, Product.JET, day) - 3);
+            s.depot[jet] = 10;
+            long before = e.balance(owner);
+            var one = new net.minecraft.nbt.CompoundTag();
+            one.putInt("mask", 1 << jet);
+            DeskServer.apply(me, s, "sell", one);
+            r.check("desk: the daily limit holds", s.depot[jet] == 7 && e.balance(owner) == before + 3 * OilStaff.price(server, Product.JET));
+            DeskServer.SOLD_AT.clear();
+            say = DeskServer.apply(me, s, "sell", one);
+            r.check("desk: at the limit it says so", s.depot[jet] == 7 && say.startsWith("Today's sales limit"), say);
+            s.depot[gas] = 500; s.depot[diesel] = 50;
+            say = DeskServer.apply(me, s, "sell", new net.minecraft.nbt.CompoundTag());
+            r.check("desk: sell everything moves 200 barrels, best price first", s.depot[diesel] == 0 && s.depot[gas] == 350 && s.depot[crude] == 10, say);
+            DeskServer.SOLD_AT.clear();
+
+            var to = new net.minecraft.nbt.CompoundTag();
+            for (RefinerySite.Shipping v : new RefinerySite.Shipping[]{RefinerySite.Shipping.KEEP, RefinerySite.Shipping.OWN_COMPANY, RefinerySite.Shipping.STAFF_SELLS, RefinerySite.Shipping.KEEP}) {
+                to.putInt("to", v.ordinal());
+                DeskServer.apply(me, s, "ship", to);
+                r.check("desk: choose " + v, s.shipping == v);
+            }
+            to.putInt("to", 9);
+            DeskServer.apply(me, s, "ship", to);
+            r.check("desk: an unknown choice changes nothing", s.shipping == RefinerySite.Shipping.KEEP);
+
+            var saved = d.save(new net.minecraft.nbt.CompoundTag(), server.registryAccess());
+            OilSites back = OilSites.load(saved, server.registryAccess());
+            RefinerySite t = back.sites.get(p.id());
+            r.check("desk: after a restart the choice, the depot and the day's sales are the same", t != null && t.shipping == s.shipping
+                    && java.util.Arrays.equals(t.depot, s.depot) && back.left(owner, Product.JET, day) == 0);
+
+            b.members.put(owner, net.indcomplex.business.BizData.OWNER);
+            b.members.put(other, net.indcomplex.business.BizData.EMPLOYEE);
+            bd.biz.put(b.id, b);
+            RefinerySite c = working(server, p, owner, b.id, 14);
+            c.depot[gas] = 20;
+            to.putInt("to", RefinerySite.Shipping.KEEP.ordinal());
+            String no = DeskServer.apply(them, c, "sell", two), no2 = DeskServer.apply(them, c, "ship", to);
+            r.check("desk: an employee may not sell or change shipping", c.depot[gas] == 20 && b.balance == 1000
+                    && c.shipping == RefinerySite.Shipping.STAFF_SELLS && no.startsWith("Only the owner") && no2.startsWith("Only the owner"), no);
+            bd.biz.remove(b.id);
+
+            // the top line
+            s = working(server, p, owner, "", 14);
+            s.tanks.clear();
+            s.tanks.put(0, Product.CRUDE);
+            s.add(Product.CRUDE, s.capacity(Product.CRUDE));
+            OilStatus.Line line = OilStatus.of(server, s);
+            r.check("desk: a full working site says it earns", line.state() == OilStatus.GOOD, line.text());
+            s.staff.remove(Role.REFINERY_OPERATOR);
+            StaffData.get(server).crew(s.plot).hired &= ~(1 << Role.REFINERY_OPERATOR.ordinal());
+            line = OilStatus.of(server, s);
+            r.check("desk: no operator is named, with the People page", line.fix() == OilStatus.PEOPLE && line.text().contains("Refinery Operator: Not hired"), line.text());
+            // the pictured site: crude nearly full, no product in any tank, barrels in the depot, own trucks but no truck
+            s = working(server, p, owner, "", 14);
+            s.shipping = RefinerySite.Shipping.OWN_COMPANY;
+            s.add(Product.CRUDE, s.capacity(Product.CRUDE));
+            long full = s.amount(Product.CRUDE);
+            OilUnits.step(s, new OilPlantData.Plant(), server.overworld().getGameTime(), OilSiteModule.EVERY);
+            long inTanks = s.amount(Product.GASOLINE) + s.amount(Product.DIESEL) + s.amount(Product.JET);
+            OilStaff.load(s);
+            long barrels = java.util.Arrays.stream(s.depot).sum();
+            r.check("desk: one step takes crude and leaves the product tanks near empty, in barrels", s.amount(Product.CRUDE) < full && barrels > 0,
+                    "crude " + (full - s.amount(Product.CRUDE)) / RefinerySite.MB + ", barrels " + barrels + ", product tanks mb " + inTanks);
+            line = OilStatus.of(server, s);
+            r.check("desk: no truck is the thing in the way, with the Shipping page", line.fix() == OilStatus.SHIPPING && line.text().contains("you have no truck"), line.text());
+            // crude 0 between two steps is normal and is not the reason
+            s.take(Product.CRUDE, s.amount(Product.CRUDE));
+            s.pumpedLast = 0;
+            line = OilStatus.of(server, s);
+            r.check("desk: crude 0 with own trucks and no truck still names the truck", line.fix() == OilStatus.SHIPPING && line.text().contains("you have no truck"), line.text());
+            s.shipping = RefinerySite.Shipping.STAFF_SELLS;
+            line = OilStatus.of(server, s);
+            r.check("desk: crude 0 with a driver and barrels in the depot is earning", line.state() != OilStatus.STOPPED && !line.text().contains("waiting for crude"), line.text());
+            java.util.Arrays.fill(s.depot, 0);
+            line = OilStatus.of(server, s);
+            r.check("desk: nothing coming up and nothing to sell says so", line.text().contains("crude oil"), line.text());
+        } finally {
+            bd.biz.remove(b.id);
+            bd.setDirty();
+            DeskServer.SOLD_AT.clear();
+            drop(server, p.id(), owner);
+        }
     }
 
     /** A working site for a check: every unit and hired person, tanks, pumps pumpjacks. Call drop() after. */
@@ -56,6 +173,10 @@ final class OilSiteCheck {
         d.forget(owner);
         d.setDirty();
         StaffData.get(server).forget(plot);
+        // the depot drums stand on a plot nobody owns: empty them off it before its floor is forgotten
+        var pl = OilPlots.plot(plot);
+        int floor = OilPlantData.get(server).plant(plot).floor;
+        if (pl != null && floor != OilPlantData.NONE) OilPlant.drums(server.overworld(), pl, floor, new int[net.indcomplex.oil.site.Product.values().length]);
         OilPlantData.get(server).forget(plot);
         var e = net.indcomplex.economy.EconData.get(server);
         e.bal.remove(owner);
@@ -192,7 +313,7 @@ final class OilSiteCheck {
                     j == null ? "no trip" : j.ticks[net.indcomplex.cargo.Step.LOAD.ordinal()] + " ticks to load, online " + load + ", slowed by " + slow);
             r.check("away, own trucks: the trip is paid and counted, no history line", s.awayShipped == 128 && s.awayTrips > 0
                     && e.balance(owner) == before - s.awayTrips && e.hist.get(owner).equals(java.util.List.of("older line")),
-                    bought.message() + " " + hired.message() + " " + OilPickup.note(p.id()));
+                    bought.message() + " " + hired.message() + " " + OilPickup.note(server, s));
             String line = OilStaff.awayLine(server, s);
             r.check("away, own trucks: the line tells barrels and trip costs", line != null && line.contains("trucks took 128 barrels") && !line.contains("sold"), line);
         } finally {

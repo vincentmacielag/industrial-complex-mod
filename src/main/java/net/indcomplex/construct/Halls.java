@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.construct;
 
 import com.google.gson.JsonArray;
@@ -59,12 +60,12 @@ public final class Halls {
 
     /** the pieces of the launch site (campus presets launch_site*): on the price list as halls, checked by turnkey_launch */
     private static final Info[] LAUNCH = {
-            new Info("launch_control", "Launch Control and Assembly", 91_000),
-            new Info("launch_test", "Engine Test Facility", 30_000),
-            new Info("launch_heron", "Heron Launch Area", 60_000),
-            new Info("launch_ground", "Reserved Anvil Ground", 5_000),
-            new Info("launch_anvil", "Anvil Launch Area", 110_000),
-            new Info("launch_power", "Launch Site Power Yard", 9_000),
+            new Info("launch_control", "Launch Site: Control", 91_000),
+            new Info("launch_test", "Launch Site: Test Area", 30_000),
+            new Info("launch_heron", "Launch Site: Heron Pad", 60_000),
+            new Info("launch_ground", "Launch Site: Reserve", 5_000),
+            new Info("launch_anvil", "Launch Site: Anvil Pad", 110_000),
+            new Info("launch_power", "Launch Site: Power", 9_000),
     };
     static final String OFF = "This is switched off on this server right now.";
     private static final Map<String, JsonObject> FILES = new java.util.LinkedHashMap<>(16, .75f, true) {
@@ -108,6 +109,11 @@ public final class Halls {
             pieces.put(i.id(), new Catalogue.Piece(i.id(), i.label(), group, false, "", "", List.of(),
                     new int[][]{size}, new long[]{i.base()}, new String[]{i.label()}));
         }
+    }
+
+    public static Map<BlockPos, BlockState> blocks(String id) {
+        Plans.Local l = local(id);
+        return l == null ? null : l.b;
     }
 
     /** The hall in its own frame; null when the file is missing or names a block that does not exist. */
@@ -201,6 +207,7 @@ public final class Halls {
 
     // ------------------------------------------------------------------ /indc check buildings
     public static void init() {
+        BuildlistCheck.init();
         Checks.add("buildings", r -> {
             ServerLevel lv = r.server.overworld();
             List<Runnable> steps = new ArrayList<>();

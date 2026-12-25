@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.garrison;
 
 import net.indcomplex.compound.CompoundDevice;
@@ -85,7 +86,7 @@ public final class GarrisonNet {
         }
         for (GarrisonData.Ticket k : d.tickets) if (me.equals(k.owner)) {
             CompoundTag s = new CompoundTag();
-            s.putString("kind", "wait"); s.putString("line", k.paid > 0 ? k.name + " (" + k.kind + "): paid, reports when the site loads"   // sitesec
+            s.putString("kind", "wait"); s.putUUID("id", k.id); s.putString("line", k.paid > 0 ? k.name + " (" + k.kind + "): paid, waits for site. Dismiss = refund"   // sitesec
                     : k.name + " (" + k.kind + "): back in " + Math.max(0, (k.readyAt - ow.getGameTime()) / 20) + " s, fee $" + Respawns.fee(k.kind, k.profile));
             staff.add(s);
         }
@@ -144,6 +145,9 @@ public final class GarrisonNet {
         switch (what) {
             case "hire" -> hire(p, a.getBoolean("runner"), a.getInt("tier"));
             case "upgrade", "order", "dismiss" -> {
+                if (what.equals("dismiss") && !a.getBoolean("all") && a.hasUUID("id") && Respawns.cancel(p, a.getUUID("id"))) break;
+                // clicked on a waiting row: it only ever cancels a ticket, never dismisses whoever has arrived since
+                if (what.equals("dismiss") && a.getBoolean("waiting")) { say(p, "[Garrison] That guard has already reported for duty. Nobody was dismissed."); break; }
                 List<Map.Entry<UUID, CompoundTag>> targets = new ArrayList<>();
                 for (var e : d.roster.entrySet())
                     if (me.equals(e.getValue().getUUID("o")) && (a.getBoolean("all") || (a.hasUUID("id") && a.getUUID("id").equals(e.getKey())))) targets.add(Map.entry(e.getKey(), e.getValue()));

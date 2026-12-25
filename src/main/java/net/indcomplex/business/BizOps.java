@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.business;
 
 import net.indcomplex.business.BizData.Biz;
@@ -30,13 +31,13 @@ public final class BizOps {
         if (bd.full(u)) return TOO_MANY;
         if (!validName(name)) return "Pick a name of 3 to 24 letters or numbers.";
         for (Biz b : bd.biz.values()) if (b.name.equalsIgnoreCase(name)) return "That name is taken.";
-        if (ed.balance(u) < FEE) return "Starting a business costs " + Money.fmt(FEE) + ".";
-        ed.add(u, -FEE, "Founded business " + name, day);
+        if (ed.balance(u) < FEE) return "Starting a company costs " + Money.fmt(FEE) + ".";
+        ed.add(u, -FEE, "Founded company " + name, day);
         bd.sunk += FEE;
         Biz b = new Biz();
         b.id = "b" + (bd.nextId++); b.name = name; b.color = color & 0xFFFFFF;
         b.members.put(u, BizData.OWNER); b.names.put(u, pname);
-        b.note("D" + day + "  " + pname + " founded the business");
+        b.note("D" + day + "  " + pname + " founded the company");
         bd.biz.put(b.id, b); bd.memberOf.put(u, b.id); lastOpenedId = b.id;
         bd.setDirty(); ed.setDirty();
         return null;
@@ -127,7 +128,7 @@ public final class BizOps {
             b.balance += p.escrow; b.startTotal += p.escrow; b.book(day, "paid in", p.escrow);
         }
         bd.sunk += d.fee;
-        b.note("D" + day + "  Agreement signed by all " + d.parts.size() + " partner(s). Business opened with " + Money.fmt(b.balance));
+        b.note("D" + day + "  Agreement signed by all " + d.parts.size() + " partner(s). Company opened with " + Money.fmt(b.balance));
         bd.biz.put(b.id, b); bd.drafts.remove(d.id); lastOpened = true; lastOpenedId = b.id;
         for (BizData.Draft.Part p : d.parts) dropInvite(bd, p.u, b.id);
         bd.setDirty();
@@ -232,7 +233,7 @@ public final class BizOps {
 
     public static String deposit(EconData ed, BizData bd, UUID u, long amt, long day) {
         Biz b = bd.biz.get(bd.memberOf.get(u));
-        if (b == null) return "You are not in a business.";
+        if (b == null) return "You are not in a company.";
         if (amt <= 0) return "Enter an amount.";
         if (ed.balance(u) < amt) return "You don't have " + Money.fmt(amt) + " in your own account.";
         ed.add(u, -amt, "Paid into " + b.name, day);
@@ -244,10 +245,10 @@ public final class BizOps {
 
     public static String withdraw(EconData ed, BizData bd, UUID u, long amt, long day) {
         Biz b = bd.biz.get(bd.memberOf.get(u));
-        if (b == null) return "You are not in a business.";
+        if (b == null) return "You are not in a company.";
         if (b.role(u) < BizData.PARTNER) return "Only partners and owners can withdraw.";
         if (amt <= 0) return "Enter an amount.";
-        if (b.balance < amt) return "The business only has " + Money.fmt(b.balance) + ".";
+        if (b.balance < amt) return "The company only has " + Money.fmt(b.balance) + ".";
         b.balance -= amt; b.book(day, "taken out", amt);
         ed.add(u, amt, "Taken from " + b.name, day);
         b.note("D" + day + "  " + b.nameOf(u) + " withdrew " + Money.fmt(amt));
@@ -258,7 +259,7 @@ public final class BizOps {
     /** The business pays for something a member does. false = refused (reason in out[0]). */
     public static boolean spend(BizData bd, Biz b, UUID u, long amt, String why, long day, String[] out) {
         if (amt < 0) return false;
-        if (b.role(u) < 0) { out[0] = "You are not in that business."; return false; }
+        if (b.role(u) < 0) { out[0] = "You are not in that company."; return false; }
         if (b.role(u) == BizData.PARTNER && b.limit.getOrDefault(u, 0L) > 0 && amt > b.limit.get(u)) { out[0] = "Your agreement lets you spend up to " + Money.fmt(b.limit.get(u)) + " at a time."; return false; }
         if (b.role(u) == BizData.EMPLOYEE && amt > b.empLimit) { out[0] = "Employees can spend up to " + Money.fmt(b.empLimit) + " at a time."; return false; }
         if (b.balance < amt) { out[0] = b.name + " only has " + Money.fmt(b.balance) + "."; return false; }
@@ -276,7 +277,7 @@ public final class BizOps {
 
     public static String invite(BizData bd, UUID by, UUID target, String targetName) {
         Biz b = bd.biz.get(bd.memberOf.get(by));
-        if (b == null) return "You are not in a business.";
+        if (b == null) return "You are not in a company.";
         if (b.role(by) < BizData.PARTNER) return "Only partners and owners can invite.";
         if (b.role(target) >= 0) return targetName + " is already in " + b.name + ".";
         if (bd.full(target)) return targetName + " already has " + BizData.MAX_PER_PLAYER + " companies.";
@@ -312,9 +313,9 @@ public final class BizOps {
 
     public static String leave(EconData ed, BizData bd, UUID u, long day) {
         Biz b = bd.biz.get(bd.memberOf.get(u));
-        if (b == null) return "You are not in a business.";
-        if (b.role(u) == BizData.OWNER && owners(b) == 1 && b.members.size() > 1) return "Make someone else an owner first, or close the business.";
-        if (b.members.size() == 1) return "You are the only member. Close the business instead.";
+        if (b == null) return "You are not in a company.";
+        if (b.role(u) == BizData.OWNER && owners(b) == 1 && b.members.size() > 1) return "Make someone else an owner first, or close the company.";
+        if (b.members.size() == 1) return "You are the only member. Close the company instead.";
         buyOut(ed, bd, b, u, day);
         b.note("D" + day + "  " + b.nameOf(u) + " left");
         drop(bd, b, u); bd.setDirty();
@@ -323,8 +324,8 @@ public final class BizOps {
 
     public static String remove(EconData ed, BizData bd, UUID by, UUID target, long day) {
         Biz b = bd.biz.get(bd.memberOf.get(by));
-        if (b == null) return "You are not in a business.";
-        if (b.role(target) < 0) return "They are not in your business.";
+        if (b == null) return "You are not in a company.";
+        if (b.role(target) < 0) return "They are not in your company.";
         if (by.equals(target)) return "Use Leave for yourself.";
         if (b.role(by) < BizData.PARTNER) return "Only partners and owners can remove people.";
         if (b.role(target) >= b.role(by)) return "You can only remove people below your role.";
@@ -337,11 +338,11 @@ public final class BizOps {
     /** Owner sets a member to Employee / Partner / Owner. Making someone Owner shares ownership; use Transfer to hand it over. */
     public static String setRole(BizData bd, UUID by, UUID target, int role, long day) {
         Biz b = bd.biz.get(bd.memberOf.get(by));
-        if (b == null) return "You are not in a business.";
+        if (b == null) return "You are not in a company.";
         if (b.role(by) < BizData.OWNER) return "Only owners can change roles.";
-        if (b.role(target) < 0) return "They are not in your business.";
+        if (b.role(target) < 0) return "They are not in your company.";
         if (role < 0 || role > 2) return "Unknown role.";
-        if (b.role(target) == BizData.OWNER && role < BizData.OWNER && owners(b) <= 1) return "A business needs an owner.";
+        if (b.role(target) == BizData.OWNER && role < BizData.OWNER && owners(b) <= 1) return "A company needs an owner.";
         String two = role == BizData.OWNER ? net.indcomplex.group.GroupOps.ownerBlock(bd, b, target) : null;
         if (two != null) return two;
         b.members.put(target, role);
@@ -352,7 +353,7 @@ public final class BizOps {
 
     public static String transfer(BizData bd, UUID by, UUID target, long day) {
         Biz b = bd.biz.get(bd.memberOf.get(by));
-        if (b == null) return "You are not in a business.";
+        if (b == null) return "You are not in a company.";
         if (b.role(by) < BizData.OWNER) return "Only owners can hand over ownership.";
         if (b.role(target) < 0 || by.equals(target)) return "Pick another member.";
         String two = net.indcomplex.group.GroupOps.ownerBlock(bd, b, target);
@@ -403,8 +404,8 @@ public final class BizOps {
     /** Close the business: the balance is split among the owners (the rest goes to the first owner). Returns payouts or null on refusal. */
     public static String close(EconData ed, BizData bd, UUID by, long day) {
         Biz b = bd.biz.get(bd.memberOf.get(by));
-        if (b == null) return "You are not in a business.";
-        if (b.role(by) < BizData.OWNER) return "Only owners can close the business.";
+        if (b == null) return "You are not in a company.";
+        if (b.role(by) < BizData.OWNER) return "Only owners can close the company.";
         if (net.indcomplex.campus.Campus.busyCompany(b.id)) return "Builders are working on a company order. Cancel it first.";
         var live = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
         if (live != null && BizData.get(live) == bd) {
@@ -419,6 +420,7 @@ public final class BizOps {
         splitByShares(ed, b, b.balance, "Share of closed " + b.name, day);
         b.balance = 0;
         var srv = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
+        if (srv != null && BizData.get(srv) == bd) net.indcomplex.estate.Estate.companyGone(srv, b.id);
         if (srv != null && BizData.get(srv) == bd) net.indcomplex.property.PropertyNet.companyClosed(srv, b);   // before the member list is gone
         bd.invites.values().forEach(l -> l.remove(b.id));
         bd.invites.values().removeIf(List::isEmpty);
@@ -431,7 +433,7 @@ public final class BizOps {
 
     public static String settings(BizData bd, UUID by, String name, int color, boolean income, long limit) {
         Biz b = bd.biz.get(bd.memberOf.get(by));
-        if (b == null) return "You are not in a business.";
+        if (b == null) return "You are not in a company.";
         if (b.role(by) < BizData.OWNER) return "Only owners can change settings.";
         if (name != null && !name.equals(b.name)) {
             if (!validName(name)) return "Pick a name of 3 to 24 letters or numbers.";

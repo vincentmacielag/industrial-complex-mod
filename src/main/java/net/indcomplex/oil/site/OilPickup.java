@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.cargo.Cargo;
@@ -30,10 +31,22 @@ public final class OilPickup {
     /** fewer barrels than this wait for more: a trip costs money */
     public static final int LEAST = 64;
     private static final Product[] BEST_FIRST = {Product.JET, Product.DIESEL, Product.GASOLINE, Product.REFINED, Product.CRUDE};
+    static final String NO_TRUCK = "Missing: you have no truck.", NO_DRIVER = "Missing: a truck driver (hire one in Shipping co).";
     private static final Map<String, String> NOTES = new HashMap<>();
 
-    /** How the pickup stands, in plain words. */
-    public static String note(String plot) { return NOTES.getOrDefault(plot, "A truck comes when " + LEAST + " barrels wait."); }
+    /** How the pickup stands, in plain words: what is missing first, never empty. */
+    public static String note(MinecraftServer server, RefinerySite s) {
+        String missing = missing(server, s);
+        if (!missing.isEmpty()) return missing;
+        int n = waiting(s);
+        return NOTES.getOrDefault(s.plot, n < LEAST ? "Waiting: trucks come at " + LEAST + " barrels in the depot (" + n + " now)." : "A truck is due.");
+    }
+
+    static int waiting(RefinerySite s) {
+        int n = 0;
+        for (int x : s.depot) n += x;
+        return n;
+    }
 
     /** How full the warehouse is that the trucks take the barrels to. */
     static String warehouse(MinecraftServer server, RefinerySite s) {
@@ -44,7 +57,7 @@ public final class OilPickup {
         Place to = g.hub(from, Carrier.LINE, "");
         if (to == null) to = g.hub(from, Carrier.AIRFIRM, "");
         if (to == null) return "no port or airport in reach";
-        return to.name() + ": " + g.data.used(account, to.id()) + "/" + g.capacity(account, to.id()) + " stacks";
+        return to.name() + " (" + g.data.used(account, to.id()) + "/" + g.capacity(account, to.id()) + " stacks used)";
     }
 
     /** What stops any pickup, "" when nothing obvious is missing. */
@@ -54,7 +67,8 @@ public final class OilPickup {
         CargoEngine g = Cargo.engine(server);
         String from = Places.bayId(plot.at(103, 205, 64)), account = account(s);
         if (g.data.vehicles.values().stream().noneMatch(v -> v.account.equals(account) && v.type.mode == net.indcomplex.cargo.Mode.TRUCK))
-            return "Missing: you have no truck.";
+            return NO_TRUCK;
+        if (g.data.crew.values().stream().noneMatch(c -> c.account.equals(account) && c.role.equals("driver"))) return NO_DRIVER;
         if (g.hub(from, Carrier.LINE, "") == null && g.hub(from, Carrier.AIRFIRM, "") == null) return "Missing: a port or airport in reach.";
         return "";
     }
@@ -65,9 +79,7 @@ public final class OilPickup {
     static void run(MinecraftServer server, RefinerySite s, boolean away) {
         OilPlots.Plot plot = OilPlots.plot(s.plot);
         if (plot == null || !Lanes.on("oil") || s.shipping != RefinerySite.Shipping.OWN_COMPANY) { NOTES.remove(s.plot); return; }
-        int waiting = 0;
-        for (int n : s.depot) waiting += n;
-        if (waiting < LEAST) { NOTES.remove(s.plot); return; }
+        if (waiting(s) < LEAST) { NOTES.remove(s.plot); return; }
         List<ItemStack> goods = new ArrayList<>();
         int[] offered = new int[Product.values().length];
         for (Product p : BEST_FIRST) {

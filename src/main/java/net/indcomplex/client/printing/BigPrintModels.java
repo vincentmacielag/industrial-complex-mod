@@ -6,8 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.printing;
 
+import net.indcomplex.client.mesh.MeshDebug;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.machine.MachineModel;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
@@ -102,12 +106,44 @@ final class BigPrintModels {
 
     // ------------------------------------------------------------------ metal powder-bed printer 64 x 32 x 48
     static final class Metal implements MachineModel {
+        /** tools/mesh/cells.py: build plate at (32, z 17), inside the 64 x 48 x 32 footprint; recoater built at x 19.5. */
+        private void meshPrinter(MultiblockBlockEntity be, RenderCtx r, St s, Mesh mesh) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos()), act = s.active;
+            float prog = s.shown(), time = s.time, bx = 32, bz = 17, bed = 20.4f;
+            Shapes.Shape sh = s.shape;
+            float partH = s.hasJob ? sh.height * 1.6f * prog : 0;
+            MeshDraw.part(r, mesh, far, "body");
+            MeshDraw.part(r, mesh, far, "lamp_green", act ? 0xFF40FF60 : 0xFF204020, act);
+            MeshDraw.part(r, mesh, far, "lamp_red", act ? 0xFFFF3030 : 0xFF401010, act && (int) (time * 2) % 2 == 0);
+            float rx = 19.5f + (act ? (float) Math.abs(Math.sin(time * 1.6)) : 0.05f) * 25f;
+            MeshDraw.moved(r, mesh, far, "recoater", rx - 19.5f, 0, 0);
+            r.noTint();
+            if (s.hasJob && partH > .05f) { r.push().translate(bx, bed, bz).scale(1.6f); Shapes.draw(r, sh, partH / 1.6f, act, 0xFFFFFFFF); r.pop(); }
+            if (act) {
+                float lt = time * 2.3f, lr = 6.2f * (0.6f + 0.4f * (float) Math.sin(time * .7));
+                float tx = bx + (float) Math.cos(lt) * lr * Math.min(1, .5f + 0.5f * (float) Math.sin(time * 3.1)), tz = bz + (float) Math.sin(lt * 1.3) * lr;
+                float ty = bed + partH + .1f;
+                r.sprite("indcomplex:block/printing/laser_white").glow(true).tint(0xFFFF2814);
+                beam(r, bx, 34, bz, tx, ty, tz, .4f);
+                r.tint(0xFFFFFFFF).box(tx - .9f, ty - .05f, tz - .9f, tx + .9f, ty + .12f, tz + .9f);
+                r.tint(0xFFFF9060).box(tx - 1.8f, ty - .02f, tz - 1.8f, tx + 1.8f, ty + .05f, tz + 1.8f).noTint().glow(false);
+            }
+            r.sprite("control_screen").glow(true).box(52, 17.6f, 30.3f, 62, 26, 30.5f, 8).glow(false);
+            spr(r, "bar_green").glow(true).box(53, 18.8f, 30.5f, 53 + 8 * Math.max(.02f, prog), 20.1f, 30.65f, 8).glow(false);
+            spr(r, "logo_layerline").box(26, 36.3f, 30, 38, 38.7f, 30.2f, 8);
+            MeshDraw.part(r, mesh, far, "glass");
+            r.noTint();
+            MeshDebug.drawn(start);
+        }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             St s = state(be, pt);
             boolean act = s.active; float prog = s.shown();
             Shapes.Shape sh = s.shape;
             float partH = s.hasJob ? sh.height * 1.6f * prog : 0;
             float time = s.time;
+            Mesh mesh = MeshDraw.pick("metal_3d_printer");
+            if (mesh != null) { meshPrinter(be, r, s, mesh); return; }
             // ---- left: argon bottles + chiller
             r.noTint();
             r.sprite("paint_dark").box(0, 0, 0, 14, 1, 48);

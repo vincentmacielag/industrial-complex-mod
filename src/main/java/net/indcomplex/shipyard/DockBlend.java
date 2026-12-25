@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.shipyard;
 
 import net.indcomplex.IndComplex;
@@ -47,7 +48,7 @@ public final class DockBlend {
             if (!near) { BlockPos c = d.center(64); for (ServerPlayer p : ow.players()) { double dx = p.getX() - c.getX(), dz = p.getZ() - c.getZ(); if (dx * dx + dz * dz < 300.0 * 300.0) { near = true; break; } } }
             if (!near) continue;
             int[] b = d.bounds();
-            Blend.Spec sp = SPEC.computeIfAbsent(d.id, k -> new Blend.Spec(d.id, b[0], b[1], b[2], b[3], DockBuilder.deckY(ow)).width(8, 56).edge(Blend.Edge.FENCE).seed(d.id.hashCode()));
+            Blend.Spec sp = SPEC.computeIfAbsent(d.id, k -> new Blend.Spec(d.id, b[0], b[1], b[2], b[3], DockBuilder.deckY(ow)).width(8, 56).edge(Blend.Edge.FENCE).skip(net.indcomplex.living.road.LivingRoads::covers).seed(d.id.hashCode()));
             if (tc % 20 == 4) Blend.request(ow, sp);
             if (!Blend.tick(ow, sp, 2_500_000L)) continue;
             Blend.Road r = TIE.computeIfAbsent(d.id, k -> {

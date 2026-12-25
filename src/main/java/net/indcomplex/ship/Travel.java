@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.ship;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -251,7 +252,7 @@ public final class Travel {
 
     static Entity vehicleOf(ServerPlayer buyer) { Entity v = buyer.getVehicle(); return v == null ? null : v.getRootVehicle(); }
 
-    static boolean inFight(ServerPlayer p) {
+    public static boolean inFight(ServerPlayer p) {
         return p.getLastHurtByMob() != null && p.tickCount - p.getLastHurtByMobTimestamp() < 400
                 || p.getLastHurtMob() != null && p.tickCount - p.getLastHurtMobTimestamp() < 400;
     }
@@ -301,6 +302,7 @@ public final class Travel {
         UUID vehicle; BlockPos dest, from; String name, via; int t, dur = 34; boolean blind, done;
     }
     private static final List<Trip> TRIPS = new ArrayList<>();
+    public static boolean travelling(UUID who) { return TRIPS.stream().anyMatch(t -> t.people.contains(who)); }
 
     /** @return null when the trip started, else the reason */
     static String go(ServerPlayer buyer, BlockPos counter, long destId) {

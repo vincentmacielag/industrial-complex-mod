@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.property;
 
 import net.indcomplex.property.PropertyExt;
@@ -127,6 +128,7 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
         }
         if (tab == 0) initListings(); else if (tab == 1) initMine(); else initLand();
         addRenderableWidget(Button.builder(Component.literal("Close"), b -> onClose()).bounds(left + W - 58, top + BH - 22, 50, 16).build());
+        addRenderableWidget(Button.builder(Component.literal("Home"), b -> net.indcomplex.client.news.TabletApps.home()).bounds(left + W - (tab == 1 ? 58 : 110), top + BH - (tab == 1 ? 40 : 22), 50, 16).build());
     }
 
     private static final int LIST_Y = 90, ROWS = 6, ROW_H = 20;
@@ -194,16 +196,16 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
         addRenderableWidget(partnerBox);
         Button add = Button.builder(Component.literal("Add"), b -> send("partnerAdd", m.getInt("kind"), m.getInt("id"), partnerText)).bounds(rx + 102, top + 135, 36, 16).build();
         Button rem = Button.builder(Component.literal("Remove"), b -> send("partnerDel", m.getInt("kind"), m.getInt("id"), partnerText)).bounds(rx + 140, top + 135, 54, 16).build();
-        add.active = owner; rem.active = owner; partnerBox.setEditable(owner);
+        net.indcomplex.client.MenuUi.why(add, owner, "Only the owner can do this."); net.indcomplex.client.MenuUi.why(rem, owner, "Only the owner can do this."); partnerBox.setEditable(owner);
         addRenderableWidget(add); addRenderableWidget(rem);
         bizBox = new EditBox(font, rx, top + 168, 124, 14, Component.literal("business"));
-        bizBox.setMaxLength(28); bizBox.setHint(Component.literal("business name"));
+        bizBox.setMaxLength(28); bizBox.setHint(Component.literal("company name"));
         bizBox.setValue(bizText.isEmpty() ? m.getString("biz") : bizText);
         bizBox.setResponder(s -> bizText = s);
         bizBox.setEditable(owner && m.getInt("kind") == 0);
         addRenderableWidget(bizBox);
         Button save = Button.builder(Component.literal("Set sign"), b -> send("rename", m.getInt("kind"), m.getInt("id"), bizBox.getValue())).bounds(rx + 126, top + 167, 70, 16).build();
-        save.active = owner && m.getInt("kind") == 0;
+        net.indcomplex.client.MenuUi.why(save, owner && m.getInt("kind") == 0, owner ? "Only a park lot has a sign to set." : "Only the owner can do this.");
         addRenderableWidget(save);
         }
         // sitesec: below
@@ -213,7 +215,7 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
                 w.putString("claim", m.getInt("kind") == 0 ? "LOT" : m.getInt("kind") == 1 ? "DEED" : "EXT");
                 w.putInt("claimId", m.getInt("id"));
                 net.indcomplex.client.garrison.GarrisonClient.openFor(w);
-            }).bounds(left + 8, top + BH - 22, 138, 16).build());
+            }).bounds(left + 8, top + BH - 39, 138, 15).build());
         if (!confirmSell && owner && net.indcomplex.core.Lanes.on("tools"))
             addRenderableWidget(Button.builder(Component.literal("Hire movers"), b -> net.indcomplex.client.movers.MoversScreen.open(m.getInt("kind") == 1 ? "DEED" : m.getInt("kind") == 2 ? "EXT" : "LOT", m.getInt("id")))
                     .bounds(left + 8, top + BH - 22, 96, 16).build());
@@ -221,7 +223,7 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
             if (!confirmSell) { confirmSell = true; inside = null; insideAge = 0; send("peek", m.getInt("kind"), m.getInt("id"), ""); rebuildWidgets(); }
             else { send("sell", m.getInt("kind"), m.getInt("id"), ""); selMine = 0; confirmSell = false; }
         }).bounds(rx, top + BH - 22, 96, 16).build();
-        sell.active = owner && (!confirmSell || insideAge > 100 || inside != null && !inside.getBoolean("wait"));
+        net.indcomplex.client.MenuUi.why(sell, owner && (!confirmSell || insideAge > 100 || inside != null && !inside.getBoolean("wait")), owner ? "Checking what is still inside..." : "Only the owner can do this.");
         addRenderableWidget(sell);
         addRenderableWidget(Button.builder(Component.literal("Waypoint"), b -> { RealtyClient.setWaypoint(new BlockPos(m.getInt("x"), m.getInt("y"), m.getInt("z")), m.getString("name")); onClose(); })
                 .bounds(rx + 98, top + BH - 22, 52, 16).build());
@@ -245,7 +247,7 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
         g.fill(left, top, left + W, top + H, BG);
         g.fill(left, top, left + W, top + 18, 0xFF0E1216);
         g.fill(left, top + 18, left + W, top + 19, GOLD);
-        g.drawString(font, "\u25A0 CORNERSTONE COMMERCIAL REALTY", left + 8, top + 5, GOLD, false);
+        g.drawString(font, "\u25A0 PROPERTY - Cornerstone Realty", left + 8, top + 5, GOLD, false);
         String bal = "Balance " + money(t.getLong("bal"));
         g.drawString(font, bal, left + W - 8 - font.width(bal), top + 5, GREEN, false);
         if (tab == 0 && !t.getBoolean("ready")) g.drawString(font, "The Industrial Park is being surveyed...", left + 8, top + 62, DIM, false);
@@ -399,7 +401,7 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
         for (int i = 0; i < pl.size(); i++) sb.append(i > 0 ? ", " : "").append(pl.getString(i));
         g.drawString(font, pl.isEmpty() ? "none" : font.plainSubstrByWidth(sb.toString(), 200), rx, y + 76, TXT, false);
 
-        g.drawString(font, "Business sign:", rx, top + 157, DIM, false);
+        g.drawString(font, "Shop sign:", rx, top + 157, DIM, false);
         }
         if (confirmSell) {   // only a park lot is pulled down; a town building stays. Under the buttons, where the longest of these fits
             String warn = m.getInt("kind") == 0 ? "Selling removes the building and its contents!" : m.getInt("kind") == 1 ? "Selling ends your claim on this land."

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.core.Lanes;
@@ -29,6 +30,10 @@ public final class DeskServer {
         return l;
     }
 
+    /** plot -> game time of the last sale pressed at its desk: a double click sells one load, not two */
+    static final java.util.Map<String, Long> SOLD_AT = new java.util.HashMap<>();
+    private static final int SALE_GAP = 10;
+
     static void act(ServerPlayer p, String action, CompoundTag d) {
         String plot = d.getString("plot");
         if (action.equals("open")) { send(p, plot, "", d.getBoolean("first")); return; }
@@ -38,7 +43,7 @@ public final class DeskServer {
     }
 
     /** One action on one site; returns the sentence to show. */
-    private static String apply(ServerPlayer p, RefinerySite s, String action, CompoundTag d) {
+    static String apply(ServerPlayer p, RefinerySite s, String action, CompoundTag d) {
         if (!Lanes.on("oil") && !action.equals("take") && !action.equals("move"))
             return "The oil business is switched off on this server. Your site is safe.";
         if (action.equals("take")) {
@@ -64,23 +69,20 @@ public final class DeskServer {
             case "hireall" -> OilStaff.hireAll(p, s);
             case "ship" -> {
                 RefinerySite.Shipping[] v = RefinerySite.Shipping.values();
-                s.shipping = v[(s.shipping.ordinal() + 1) % v.length];
-                String idle = StaffData.get(p.server).crew(s.plot).has(Role.DRIVER) ? " The driver is idle: let him go to save pay." : "";
+                int to = d.contains("to") ? d.getInt("to") : -1;
+                if (to < 0 || to >= v.length) yield "Choose one of the three.";
+                s.shipping = v[to];
                 yield switch (s.shipping) {
-                    case STAFF_SELLS -> "Barrels: the driver sells them.";
-                    case KEEP -> "Barrels: kept in the depot, not sold." + idle;
-                    case OWN_COMPANY -> "Barrels: your trucks store them, not sold. " + OilPickup.missing(p.server, s) + idle;
+                    case STAFF_SELLS -> "The Shipping Driver sells your barrels.";
+                    case KEEP -> "Barrels stay in the depot. They are not sold.";
+                    case OWN_COMPANY -> "Depot barrels go: your trucks store them at a port or airport. They are not sold.";
                 };
             }
             case "jet" -> {
                 s.jetShare = Math.max(0, Math.min(100, s.jetShare + (d.getBoolean("up") ? 10 : -10)));
                 yield "Jet units may take " + s.jetShare + "% of new diesel.";
             }
-            case "sell" -> {
-                int n = OilStaff.sell(p.server, s, OilStaff.LOAD);
-                yield n > 0 ? "Sold " + StaffData.get(p.server).crew(s.plot).lastSale + "."
-                        : "Nothing to sell: the depot is empty or today's sales limit is reached.";
-            }
+            case "sell" -> sale(p.server, s, d.contains("mask") ? d.getInt("mask") : -1);
             case "order" -> {
                 if (s.facility) yield "The refinery building is already ordered.";
                 String look = Facility.LOOKS[Math.floorMod(d.getInt("look"), Facility.LOOKS.length)];
@@ -109,6 +111,19 @@ public final class DeskServer {
         };
         OilSites.get(p.server).setDirty();
         return say;
+    }
+
+    /** One press of a sell button. Only the ticked products come from the client; amounts, prices and limits are counted here. */
+    static String sale(net.minecraft.server.MinecraftServer server, RefinerySite s, int mask) {
+        long now = server.overworld().getGameTime();
+        Long last = SOLD_AT.get(s.plot);
+        if (last != null && now >= last && now - last < SALE_GAP) return "That sale is done. Wait a moment before the next one.";
+        int held = 0;
+        for (Product q : Product.values()) if ((mask & 1 << q.ordinal()) != 0) held += s.depot[q.ordinal()];
+        if (held == 0) return "Nothing to sell: none of that is in the depot.";
+        if (OilStaff.sellTicked(server, s, mask) == 0) return "Today's sales limit is reached for that. More sells tomorrow.";
+        SOLD_AT.put(s.plot, now);
+        return "Sold " + StaffData.get(server).crew(s.plot).lastSale + ".";
     }
 
     /** Buys what is on the wish, then names what now stands. The money and every refusal are OilInstall's. */
@@ -171,14 +186,6 @@ public final class DeskServer {
 
     private static Product product(int i) { return Product.values()[Math.floorMod(i, Product.values().length)]; }
 
-    private static String shipping(RefinerySite.Shipping v) {
-        return switch (v) {
-            case STAFF_SELLS -> "the driver sells them";
-            case OWN_COMPANY -> "your trucks take them to your warehouse";
-            case KEEP -> "kept in the depot";
-        };
-    }
-
     private static void send(ServerPlayer p, String plot, String say, boolean first) {
         CompoundTag t = new CompoundTag();
         t.putString("say", say);
@@ -195,12 +202,18 @@ public final class DeskServer {
             t.put("plots", plots);
             t.putBoolean("facility", s.facility);
             t.putBoolean("manages", OilStaff.manages(p, s));
-            t.putString("shipping", s.shipping == RefinerySite.Shipping.OWN_COMPANY
-                    ? "To " + OilPickup.warehouse(p.server, s) + ", not sold" : "Depot barrels: " + shipping(s.shipping));
-            if (s.shipping == RefinerySite.Shipping.OWN_COMPANY) {
-                String missing = OilPickup.missing(p.server, s);
-                t.putString("note", missing.isEmpty() ? OilPickup.note(s.plot) : missing);
-            }
+            t.putInt("ship", s.shipping.ordinal());
+            t.putString("warehouse", OilPickup.warehouse(p.server, s));
+            t.putInt("barrel", OilPlantData.get(p.server).plant(s.plot).barrel);
+            t.putString("truckMissing", OilPickup.missing(p.server, s));
+            t.putString("truckNote", OilPickup.note(p.server, s));
+            OilStatus.Line now = OilStatus.of(p.server, s);
+            t.putString("verdict", now.text());
+            t.putInt("vState", now.state());
+            t.putInt("vFix", now.fix());
+            t.putInt("most", OilStaff.LOAD);
+            t.putBoolean("driver", StaffData.get(p.server).crew(s.plot).has(Role.DRIVER));
+            t.putLong("driverWage", Role.DRIVER.wage);
             t.putInt("percent", Facility.percent(p.server, s.plot));
             t.putString("oldLook", Facility.oldLook(p.server, s.plot));
             t.putLong("tankPrice", UnitKind.TANK.price);
@@ -256,6 +269,8 @@ public final class DeskServer {
                 x.putLong("cap", s.capacity(pr) / RefinerySite.MB);
                 x.putInt("filler", s.atFiller[pr.ordinal()]);
                 x.putInt("depot", s.depot[pr.ordinal()]);
+                x.putLong("price", OilStaff.price(p.server, pr));
+                x.putInt("left", OilSites.get(p.server).left(s.owner, pr, net.indcomplex.economy.Bank.day(p.server)));
                 stock.add(x);
             }
             t.put("stock", stock);

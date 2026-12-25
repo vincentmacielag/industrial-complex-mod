@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.map;
 
 import com.mojang.blaze3d.platform.InputConstants;
@@ -181,6 +182,8 @@ public final class MiniMap {
         }
         for (Player o : mc.level.players()) if (o != mc.player && !o.isInvisible() && !o.isSpectator())
             dot(g, cx + clamp((o.getX() - px) / texBpp), cy + clamp((o.getZ() - pz) / texBpp), 1, 0xFF38BDF8);
+        TAKEN.clear();
+        TAKEN.add(new int[]{cx, y0 + 5});
         int[] sp = spawn, ow = own;
         if (sp != null && sp.length == 3) mark(g, cx, cy, sp[0] - px, sp[2] - pz, "S", 0xFFF59E0B);
         for (int i = 0; i + 1 < ow.length; i += 2) mark(g, cx, cy, ow[i] - px, ow[i + 1] - pz, "H", 0xFF22C55E);
@@ -202,7 +205,12 @@ public final class MiniMap {
         String pos = mc.player.getBlockX() + ", " + mc.player.getBlockZ(), l = place == null ? pos : place;
         if (place != null && mc.font.width(place + "  " + pos) <= WIN) l = place + "  " + pos;
         else if (place != null && (mc.player.tickCount / 60) % 2 == 0) l = pos;      // too long for one line: take turns
-        g.drawString(mc.font, mc.font.plainSubstrByWidth(l, WIN), x0 + 1, y0 + WIN + 3, 0xFFE6EAF0, false);
+        float fit = Math.min(1f, WIN / (float) Math.max(1, mc.font.width(l)));
+        g.pose().pushPose();
+        g.pose().translate(x0 + 1, y0 + WIN + 3 + 4 * (1 - fit), 0);
+        g.pose().scale(fit, fit, 1f);
+        g.drawString(mc.font, l, 0, 0, 0xFFE6EAF0, false);
+        g.pose().popPose();
     }
     private static double clamp(double v) { return Mth.clamp(v, -(WIN / 2.0 - 5), WIN / 2.0 - 5); }
     private static void dot(GuiGraphics g, double x, double y, int r, int col) {
@@ -210,11 +218,24 @@ public final class MiniMap {
         g.fill(a - r - 1, b - r - 1, a + r + 2, b + r + 2, 0xFF000000);
         g.fill(a - r, b - r, a + r + 1, b + r + 1, col);
     }
+    private static final List<int[]> TAKEN = new ArrayList<>();
+    private static boolean taken(int x, int y) {
+        for (int[] t : TAKEN) if (Math.abs(t[0] - x) < 10 && Math.abs(t[1] - y) < 10) return true;
+        return false;
+    }
     /** A lettered marker; when the place is outside the map it sits on the edge in its direction. */
     private static void mark(GuiGraphics g, int cx, int cy, double dx, double dz, String s, int col) {
         double sx = dx / texBpp, sz = dz / texBpp, lim = WIN / 2.0 - 6, big = Math.max(Math.abs(sx), Math.abs(sz));
         if (big > lim) { sx *= lim / big; sz *= lim / big; }
         int x = (int) Math.round(cx + sx), y = (int) Math.round(cy + sz);
+        boolean across = Math.abs(sz) >= Math.abs(sx);   // on the top or bottom edge a marker moves sideways, else up or down
+        int edge = (int) lim;
+        for (int i = 1, x1 = x, y1 = y; i <= 12 && taken(x, y); i++) {
+            int step = (i + 1) / 2 * 10 * (i % 2 == 0 ? -1 : 1);
+            x = across ? Mth.clamp(x1 + step, cx - edge, cx + edge) : x1;
+            y = across ? y1 : Mth.clamp(y1 + step, cy - edge, cy + edge);
+        }
+        TAKEN.add(new int[]{x, y});
         g.fill(x - 5, y - 5, x + 5, y + 5, 0xFF000000);
         g.fill(x - 4, y - 4, x + 4, y + 4, col);
         g.drawString(Minecraft.getInstance().font, s, x - 2, y - 4, 0xFFFFFFFF, false);

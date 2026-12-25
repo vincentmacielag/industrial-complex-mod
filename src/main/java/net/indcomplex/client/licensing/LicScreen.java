@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.licensing;
 
 import net.indcomplex.client.news.TabletApps;
@@ -61,7 +62,7 @@ public final class LicScreen extends Screen {
         top = py + 16; bottom = py + ph - 4 - (ml > 0 ? ml * 10 + 3 : 0);
         if (ml > 0) { int yy = bottom + 2, n = 0; g.fill(px + 3, bottom, px + pw - 3, py + ph - 2, 0xFF0C1016);
             for (var line : font.split(Component.literal(msg), pw - 12)) { if (n++ >= ml) break; g.drawString(font, line, px + 6, yy, 0xFFE8B84A, false); yy += 10; } }
-        g.drawString(font, "Back", px + pw - 30, py + 3, 0xFFFFFFFF, false);
+        g.drawString(font, "Home", px + pw - 30, py + 3, 0xFFFFFFFF, false);
         hits.add(new Hit(px + pw - 34, py, 34, 14, this::onClose));
         if (st.isEmpty()) { g.drawString(font, "Loading...", px + 8, top + 6, 0xFF8892A0, false); return; }
         String here = st.getString("here");

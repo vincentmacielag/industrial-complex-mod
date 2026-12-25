@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.ship;
 
 import net.indcomplex.client.news.TabletApps;
@@ -63,7 +64,7 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
     }
 
     @Override protected boolean wheel(double mx, double my, double dx, double dy) {
-        (my >= py + ph - 74 ? road : mx < px + 170 ? jobList : optList).wheel(dy, 1);
+        (my >= py + ph - 80 ? road : mx < px + 170 ? jobList : optList).wheel(dy, 1);
         return true;
     }
     private boolean in(int mx, int my, int x, int y, int w, int h) { return mx >= x && mx < x + w && my >= y && my < y + h; }
@@ -101,7 +102,7 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
         txt(g, "What to ship", lx, top, DIM);
         CompoundTag sel = null;
         int y = top + 11;
-        int split = py + ph - 74, cards = (split - 3 - y) / 29;
+        int split = py + ph - 80, cards = (split - 3 - y) / 29;
         for (Tag x : jobs) if (((CompoundTag) x).getString("key").equals(selKey)) sel = (CompoundTag) x;
         jobList.set(jobs.size(), cards);
         jobList.bar(g, lx + lw + 1, y, cards * 29 - 3);
@@ -123,9 +124,10 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
 
         // options
         int rx = px + 172, rw = pw - 178;
-        txt(g, sel == null ? "How should it travel?" : "How should it travel?", rx, top, DIM);
+        txt(g, "Travel by", rx, top, DIM);
         txt(g, "Fee", rx + rw - 130, top, DIM); txt(g, "Time", rx + rw - 88, top, DIM); txt(g, sel != null && sel.getInt("kind") == 1 ? "You net" : "You pay", rx + rw - 42, top, DIM);
         CompoundTag selO = null;
+        String full = "";   // a cut-off reason, shown whole under the mouse
         if (sel != null) {
             ListTag opts = sel.getList("opts", Tag.TAG_COMPOUND);
             int oy = top + 11;
@@ -144,6 +146,7 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
                 String bon = o.getLong("bonusAmt") > 0 ? "  bonus +" + Money.fmt(o.getLong("bonusAmt")) : "";
                 String sub = !fine ? o.getString("why") : !sel.getBoolean("can") ? "get the goods first" : o.getString("note") + bon;
                 txt(g, clip(sub, fine ? rw - 130 : rw - 10), rx + 5, oy + 10, !fine ? RED : ok ? DIM : 0xFF566176);
+                if (in(mx, my, rx, oy, rw, 20) && font.width(sub) > (fine ? rw - 130 : rw - 10)) full = sub;
                 if (fine) {
                     boolean contract = sel.getInt("kind") == 1;
                     boolean self = o.getString("k").equals("self");
@@ -166,7 +169,7 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
         txt(g, "In transit", lx, ty, DIM);
         ListTag tr = st.getList("transit", Tag.TAG_COMPOUND);
         long el = (System.currentTimeMillis() - recv) / 1000;
-        int room = (py + ph - 32 - ty - 11) / 10;
+        int room = (py + ph - 46 - ty - 11) / 10;
         road.set(tr.size(), room);
         road.bar(g, px + pw - 4, ty + 11, room * 10 - 2);
         for (int n = 0; n < room && road.off + n < tr.size(); n++) {
@@ -178,25 +181,51 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
         }
         if (tr.isEmpty()) txt(g, "Nothing on the road. Ordering? Pick a method above.", lx, ty + 11, 0xFF566176);
 
-        // footer: confirm + default
-        int fy = py + ph - 20;
+        // footer: the default way, then ship one or all
+        int fy = py + ph - 17, dy = py + ph - 33;
+        String auto = st.getString("auto");
+        String[][] ways = {{"", "Ask me"}, {"truck", "Truck"}, {"train", "Train"}, {"heli", "Heli"}, {"drone", "Drone"}, {"ship", "Ship"}, {"self", "Self"}};
+        txt(g, "Big orders:", px + 6, dy + 3, DIM);
+        int bx = px + 66;
+        String an = auto.equals("truck_u") ? "Truck (uninsured)" : "";
+        for (String[] w : ways) {
+            boolean current = auto.equals(w[0]) || w[0].equals("truck") && auto.equals("truck_u");
+            if (current && an.isEmpty()) an = w[1];
+            int width = font.width(w[1]) + 10;
+            button(g, mx, my, bx, dy, width, 14, w[1], current, true, () -> {
+                CompoundTag a = new CompoundTag(); a.putString("m", w[0]);
+                ShipClient.send("auto", a);
+            });
+            bx += width + 3;
+        }
         boolean can = sel != null && selO != null && sel.getBoolean("can");
-        String summary = selO == null ? "" : selO.getString("label");
         final CompoundTag fSel = sel;
-        button(g, mx, my, px + pw - 126, fy, 120, 14, can ? "Ship it: " + clip(summary, 70) : "Pick a method", true, can, () -> {
+        button(g, mx, my, px + pw - 156, fy, 150, 14, can ? "Ship it: " + clip(selO.getString("label"), 100) : "Pick a method", true, can, () -> {
             CompoundTag a = new CompoundTag(); a.putString("key", fSel.getString("key")); a.putString("opt", selOpt);
             ShipClient.send("send", a);
         });
-        String auto = st.getString("auto");
-        String an = auto.isEmpty() ? "Ask me" : auto.equals("truck_u") ? "Truck (uninsured)" : Character.toUpperCase(auto.charAt(0)) + auto.substring(1);
-        txt(g, "Big orders by default:", px + 6, fy + 3, DIM);
-        button(g, mx, my, px + 118, fy, 84, 14, an, false, true, () -> {
-            String[] order = {"", "truck", "train", "heli", "drone", "ship", "self"};
-            int i = 0; for (int k = 0; k < order.length; k++) if (order[k].equals(auto)) i = k;
-            CompoundTag a = new CompoundTag(); a.putString("m", order[(i + 1) % order.length]);
-            ShipClient.send("auto", a);
-        });
-        if (!msg.isEmpty() && System.currentTimeMillis() - msgAt < 9000) txt(g, clip(msg, pw - 12), px + 6, py + ph - 31, msgOk ? GREEN : RED);
-        else if (!st.getBoolean("pad") && jobs.isEmpty()) txt(g, "No helipad yet: get a Helipad Kit, or own a factory.", px + 6, py + ph - 31, 0xFF566176);
+        // what "ship all" would send now, at the fees listed above; the server checks every order again
+        int goes = 0;
+        long total = 0;
+        // two contracts for the same goods may not both have enough: then the count is the most that can go
+        java.util.Set<String> items = new java.util.HashSet<>();
+        String most = "";
+        for (Tag x : jobs) {
+            CompoundTag j = (CompoundTag) x;
+            if (!j.getBoolean("can") || j.getBoolean("others")) continue;
+            if (j.contains("item") && !items.add(j.getString("item"))) most = "up to ";
+            for (Tag y2 : j.getList("opts", Tag.TAG_COMPOUND)) {
+                CompoundTag o = (CompoundTag) y2;
+                if (o.getString("k").equals(auto) && o.getBoolean("ok")) { goes++; total += o.getLong("fee"); }
+            }
+        }
+        String all = auto.isEmpty() ? "Ship all: set a default first" : goes == 0 ? "Ship all: none can go by " + an
+                : "Ship " + (most.isEmpty() ? "all " : most) + goes + " by " + an + ", " + (total == 0 ? "free" : most + Money.fmt(total));
+        button(g, mx, my, px + 6, fy, pw - 168, 14, clip(all, pw - 174), false, goes > 0, () -> ShipClient.send("all", new CompoundTag()));
+        int my2 = py + ph - 45;
+        if (!msg.isEmpty() && System.currentTimeMillis() - msgAt < 9000) txt(g, clip(msg, pw - 12), px + 6, my2, msgOk ? GREEN : RED);
+        else if (!st.getBoolean("pad") && jobs.isEmpty()) txt(g, "No helipad yet: get a Helipad Kit, or own a factory.", px + 6, my2, 0xFF566176);
+        else if (!auto.isEmpty()) txt(g, clip("Big orders are booked and charged by " + an + " without asking.", pw - 12), px + 6, my2, AMBER);
+        if (!full.isEmpty()) g.renderTooltip(font, font.split(net.minecraft.network.chat.Component.literal(full), 200), mx, my);
     }
 }

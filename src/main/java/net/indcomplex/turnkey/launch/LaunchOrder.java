@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.turnkey.launch;
 
 import net.indcomplex.campus.Campus;
@@ -141,6 +142,10 @@ final class LaunchOrder {
         ListTag firms = new ListTag();
         for (Catalogue.Firm x : Campus.firms()) firms.add(net.minecraft.nbt.StringTag.valueOf(x.id()));
         t.put("firms", firms);
+        t.putInt("firmAt", Math.max(0, Campus.firms().indexOf(f)));
+        t.putInt("firmPct", (int) Math.round((f.mult() - 1) * 100));
+        t.putInt("lookAt", Math.floorMod(d.getInt("look"), Math.max(1, Looks.of("launch_control").size())));
+        t.putInt("looks", Looks.of("launch_control").size());
         t.putString("firmName", f.name());
         t.putString("lookName", Looks.name(style));
         t.putString("picture", Looks.picture("launch_control", style));

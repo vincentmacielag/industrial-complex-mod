@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.datacenter;
 
 import net.indcomplex.economy.Money;
@@ -40,6 +41,7 @@ public final class HqRows {
             String detail = c.cooled + " servers working, " + Money.fmt((long) c.net()) + " an hour, at " + at.getX() + ", " + at.getZ() + ".";
             String alert = c.away ? "Its generator is in an unloaded area: no pay until someone is there."
                     : !c.power && c.load > 0 ? "A data center has no power."
+                    : c.cooled == 0 ? "No server is working: check the network switch, broken servers and cooling at the racks."
                     : c.hot ? "A data center is too warm: add cooling." : "";
             out.add(new Line("dc:" + c.key, title, detail, alert, account));
         }

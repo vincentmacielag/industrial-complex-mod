@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.economy;
 
 import net.indcomplex.core.ModSounds;
@@ -48,7 +49,7 @@ public final class Bank {
         if (amount <= 0) return;
         if (net.indcomplex.business.Business.deposit(p, amount, reason)) return;
         EconData d = EconData.get(p.server);
-        d.names.put(p.getUUID(), p.getGameProfile().getName());
+        d.name(p);
         d.add(p.getUUID(), amount, reason, day(p.server));
     }
     /** Pay someone who may be offline. */

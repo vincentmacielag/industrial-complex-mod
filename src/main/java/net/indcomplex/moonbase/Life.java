@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.moonbase;
 
 import net.indcomplex.core.CalmTeleport;
@@ -132,7 +133,7 @@ public final class Life {
     }
 
     /** to your own powered habitat, or home if there is none */
-    static void rescue(ServerPlayer p, String why) {
+    public static void rescue(ServerPlayer p, String why) {
         p.getPersistentData().remove(AIR);
         p.getPersistentData().remove(BARE);
         p.clearFire();
@@ -148,7 +149,10 @@ public final class Life {
                 CompoundTag m = (CompoundTag) x;
                 if (!m.getString("type").equals("hab") || !Base.done(m)) continue;
                 BlockPos o = Base.origin(b, ModulePlans.type("hab"), m.getInt("n"));
-                CalmTeleport.teleport(p, moon, o.getX() + 0.5, o.getY() + 1, o.getZ() + 0.5, 0, 0);
+                moon.getChunk(o);
+                BlockPos at = net.indcomplex.space.crew.Places.near(moon, o.above());
+                if (at == null) at = o.above();
+                CalmTeleport.teleport(p, moon, at.getX() + 0.5, at.getY(), at.getZ() + 0.5, 0, 0);
                 return;
             }
         }
@@ -158,8 +162,20 @@ public final class Life {
         MinecraftServer s = p.server;
         p.stopRiding();
         ServerLevel over = s.overworld();
-        BlockPos at = p.getRespawnDimension() == over.dimension() && p.getRespawnPosition() != null ? p.getRespawnPosition() : over.getSharedSpawnPos();
-        CalmTeleport.teleport(p, over, at.getX() + 0.5, at.getY() + 1, at.getZ() + 0.5, 0, 0);
+        BlockPos at = null, bed = p.getRespawnDimension() == over.dimension() ? p.getRespawnPosition() : null;
+        // only a bed that is still there (or a set spawn point) with a free spot by it
+        if (bed != null) {
+            over.getChunk(bed);
+            if (p.isRespawnForced() || over.getBlockState(bed).getBlock() instanceof net.minecraft.world.level.block.BedBlock)
+                at = net.indcomplex.space.crew.Places.near(over, bed);
+        }
+        if (at == null) {
+            BlockPos spawn = over.getSharedSpawnPos();
+            over.getChunk(spawn);
+            at = net.indcomplex.space.crew.Places.near(over, spawn);
+            if (at == null) at = over.getHeightmapPos(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, spawn);
+        }
+        CalmTeleport.teleport(p, over, at.getX() + 0.5, at.getY(), at.getZ() + 0.5, 0, 0);
     }
 
     // ------------------------------------------------------------------ protection

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.core;
 
 import net.neoforged.neoforge.common.ModConfigSpec;
@@ -63,7 +64,7 @@ public final class Config {
         b.push("features");
         KEEP_OUT = b.comment("No criminal place within this many blocks of land a player owns or of oil, mine and big plots for sale; standing ones leave. 0 = off.")
                 .defineInRange("keepOutRadius", 200, 0, 1000);
-        LANES_OFF = b.comment("Features switched off on this server, for example ships, power, chips, command, data, robots, freight, karts, buildings, cargo, haul, company, pharma, space, hq, roadsteps, offline, offrate (off = the old hard offline limit). Items and buildings stay; nothing of it runs. A change takes effect after a restart.")
+        LANES_OFF = b.comment("Features switched off on this server, for example ships, power, chips, command, data, robots, freight, karts, buildings, cargo, haul, company, pharma, space, hq, siteworks, roadsteps, offline, offrate (off = the old hard offline limit). Items and buildings stay; nothing of it runs. A change takes effect after a restart.")
                 .defineListAllowEmpty("lanesOff", java.util.List.of(), () -> "", o -> o instanceof String);
         b.pop();
         SPEC = b.build();

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.garrison;
 
 import net.indcomplex.core.Hooks;
@@ -106,12 +107,27 @@ public final class Respawns {
     private static void tell(ServerPlayer p, ChatFormatting c, String s) { if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + s).withStyle(c)); }
 
     /** The hire price goes back to who paid it, whatever pays for this player now. */
-    private static void refund(ServerLevel ow, GarrisonData.Ticket t, ServerPlayer p) {
+    static boolean cancel(ServerPlayer p, java.util.UUID id) {
+        ServerLevel ow = p.server.overworld();
+        GarrisonData d = GarrisonData.get(ow);
+        for (var it = d.tickets.iterator(); it.hasNext(); ) {
+            GarrisonData.Ticket t = it.next();
+            if (!t.id.equals(id) || !p.getUUID().equals(t.owner) || d.roster.containsKey(id)) continue;
+            it.remove();
+            d.setDirty();
+            if (t.paid > 0) refund(ow, t, p.getUUID(), "Hire cancelled");
+            p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Garrison] " + t.name + " is let go." + (t.paid > 0 ? " $" + t.paid + " paid back." : "")));
+            return true;
+        }
+        return false;
+    }
+
+    private static void refund(ServerLevel ow, GarrisonData.Ticket t, java.util.UUID owner, String why) {
         var bd = net.indcomplex.business.BizData.get(ow.getServer());
         var biz = bd.biz.get(t.profile.getString("payer"));
         long day = net.indcomplex.economy.Bank.day(ow.getServer());
-        if (biz != null) net.indcomplex.business.BizOps.income(bd, biz, p.getUUID(), t.paid, "Hire refund: land gone", day);
-        else net.indcomplex.economy.Bank.pay(ow.getServer(), p.getUUID(), t.paid, "Hire refund: land gone");
+        if (biz != null) net.indcomplex.business.BizOps.income(bd, biz, owner, t.paid, why, day);
+        else net.indcomplex.economy.Bank.pay(ow.getServer(), owner, t.paid, why);
     }
 
     /** One ticket for a site; true when it is used up. A first report is already paid; a replacement is paid here, by the owner online. */
@@ -122,7 +138,7 @@ public final class Respawns {
         GuardSites.Site site = GuardSites.at(ow.getServer(), t.owner, t.anchor());
         if (site == null) {
             if (p == null) return false;
-            if (t.paid > 0) refund(ow, t, p);
+            if (t.paid > 0) refund(ow, t, p.getUUID(), "Hire refund: land gone");
             tell(p, ChatFormatting.RED, t.name + " cannot report: that land is no longer yours." + (t.paid > 0 ? " The hire price is paid back." : ""));
             return true;
         }

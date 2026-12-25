@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.orders;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -87,6 +88,38 @@ public final class RobotList extends SavedData {
     private final Map<UUID, long[]> sites = new HashMap<>();
     /** Chunks around owned machines that were already looked through for robots. */
     private final Set<Long> scanned = new HashSet<>();
+
+    private final Map<UUID, Integer> numbers = new LinkedHashMap<>();
+    private int lastNumber;
+
+    /** The number of this robot; carried = the one its own save or item says (0 = none yet). */
+    public int number(MinecraftServer s, UUID id, int carried) {
+        if (carried > 0) {
+            UUID holder = null;
+            for (var e : numbers.entrySet()) if (e.getValue() == carried) holder = e.getKey();
+            if (id.equals(holder)) return carried;
+            boolean taken = holder != null && recs.containsKey(holder);   // a copy of a robot that is still listed (far ones too) or walking around gets its own
+            if (holder != null) for (ServerLevel lv : s.getAllLevels()) taken |= lv.getEntity(holder) != null;
+            if (!taken) {
+                if (holder != null) numbers.remove(holder);
+                numbers.put(id, carried);
+                lastNumber = Math.max(lastNumber, carried);
+                setDirty();
+                return carried;
+            }
+            numbers.remove(id);
+        }
+        Integer n = numbers.get(id);
+        if (n != null) return n;
+        numbers.put(id, ++lastNumber);
+        setDirty();
+        return lastNumber;
+    }
+
+    /** For /indc check screens: lists a far robot on a throwaway list, and takes the check's own robots off the saved one. */
+    void listFar(UUID id) { recs.put(id, new Rec()); }
+    int lastNumber() { return lastNumber; }
+    void unnumber(int last, UUID... ids) { for (UUID id : ids) numbers.remove(id); lastNumber = last; setDirty(); }
 
     public static RobotList get(MinecraftServer s) {
         return s.overworld().getDataStorage().computeIfAbsent(new SavedData.Factory<>(RobotList::new, RobotList::load), "indcomplex_robots");
@@ -300,6 +333,13 @@ public final class RobotList extends SavedData {
         }
         for (Tag x : t.getList("sites", Tag.TAG_COMPOUND)) d.sites.put(((CompoundTag) x).getUUID("owner"), ((CompoundTag) x).getLongArray("at"));
         for (long c : t.getLongArray("scanned")) d.scanned.add(c);
+        for (Tag x : t.getList("numbers", Tag.TAG_COMPOUND)) d.numbers.put(((CompoundTag) x).getUUID("id"), ((CompoundTag) x).getInt("n"));
+        d.lastNumber = t.getInt("lastNumber");
+        for (Rec r : d.recs.values()) if (!r.name.contains("#")) {   // listed before robots had numbers: give it one now
+            int n = d.numbers.computeIfAbsent(r.id, k -> ++d.lastNumber);
+            r.name += " #" + n;
+            d.setDirty();
+        }
         return d;
     }
 
@@ -318,6 +358,10 @@ public final class RobotList extends SavedData {
             l.add(c);
         }
         t.put("robots", l);
+        ListTag nl = new ListTag();
+        for (var e : numbers.entrySet()) { CompoundTag c = new CompoundTag(); c.putUUID("id", e.getKey()); c.putInt("n", e.getValue()); nl.add(c); }
+        t.put("numbers", nl);
+        t.putInt("lastNumber", lastNumber);
         ListTag st = new ListTag();
         for (var e : sites.entrySet()) {
             CompoundTag c = new CompoundTag();

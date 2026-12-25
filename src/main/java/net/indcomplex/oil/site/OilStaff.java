@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.business.BizData;
@@ -340,20 +341,39 @@ public final class OilStaff {
         return FuelPrice.barrelAtDay(FuelPrice.day(server.overworld())) / FuelPrice.BASE_BARREL;
     }
 
+    static long[] everything(MinecraftServer server, RefinerySite s) {
+        OilSites d = OilSites.get(server);
+        int[] left = new int[Product.values().length];
+        for (Product p : Product.values()) left[p.ordinal()] = d.left(s.owner, p, Bank.day(server));
+        int[] n = RefinerySite.plan(s.depot, left, -1, LOAD);
+        long barrels = 0, money = 0;
+        for (Product p : Product.values()) { barrels += n[p.ordinal()]; money += n[p.ordinal()] * unitPrice(p, event(server)); }
+        return new long[]{barrels, money};
+    }
+
     /** Sell now, pressed by a player: barrels sold. */
     public static int sell(MinecraftServer server, RefinerySite s, int most) { return sell(server, s, most, Bank.day(server), false); }
+
+    /** Sell the ticked products (bit = Product ordinal), pressed by a player: barrels sold. */
+    static int sellTicked(MinecraftServer server, RefinerySite s, int mask) { return sell(server, s, mask, LOAD, Bank.day(server), false); }
+
+    /** What a barrel fetches today. */
+    static long price(MinecraftServer server, Product p) { return unitPrice(p, event(server)); }
 
     /**
      * Sells depot barrels, jet first, inside the owner's daily limit. Returns barrels sold. While the owner side is away the
      * driver sells at most the offline share of each limit, so sales are slower too even with a full depot.
      */
-    static int sell(MinecraftServer server, RefinerySite s, int most, long day, boolean away) {
+    static int sell(MinecraftServer server, RefinerySite s, int most, long day, boolean away) { return sell(server, s, -1, most, day, away); }
+
+    private static int sell(MinecraftServer server, RefinerySite s, int mask, int most, long day, boolean away) {
         OilSites d = OilSites.get(server);
         double event = event(server);
         long money = 0;
         int sold = 0;
         List<String> what = new ArrayList<>();
         for (Product p : BEST_FIRST) {
+            if ((mask & 1 << p.ordinal()) == 0) continue;
             int left = d.left(s.owner, p, day);
             if (away) left = Math.max(0, left - (p.perDay - (int) Math.round(p.perDay * net.indcomplex.manage.AwayCap.rate(server, OilSiteModule.account(s)))));
             if (away) {   // the offline limit: whole barrels at full price, the rest stays in the depot
@@ -447,7 +467,7 @@ public final class OilStaff {
                 yield "Carrying " + sum(s.atFiller) + " barrels to the depot.";
             }
             case DRIVER -> {
-                if (s.shipping == RefinerySite.Shipping.OWN_COMPANY) yield "Not selling (own trucks). " + OilPickup.note(s.plot);
+                if (s.shipping == RefinerySite.Shipping.OWN_COMPANY) yield "Not selling (own trucks). " + OilPickup.note(server, s);
                 if (s.shipping == RefinerySite.Shipping.KEEP) yield "Not selling: barrels are kept in the depot.";
                 String last = c.lastSale.isEmpty() ? "" : " Last load: " + c.lastSale + ".";
                 if (sum(s.depot) == 0) yield "Waiting for barrels in the depot." + last;
@@ -466,7 +486,7 @@ public final class OilStaff {
             case REFINERY_OPERATOR -> "By hand: use a unit's lamp post.";
             case BARREL_FILLER -> "By hand: use the barrel filler.";
             case DEPOT_LOADER -> "By hand: Move to depot.";
-            case DRIVER -> "By hand: Sell now, or take the barrels.";
+            case DRIVER -> "By hand: sell on the Barrels tab, or take the barrels.";
             case MANAGER -> "";
         };
     }

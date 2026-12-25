@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.factions;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -228,6 +229,10 @@ public final class Factions {
         long r = FactionConfig.SAFE_RADIUS.get();
         if (town != null && p.blockPosition().distSqr(new BlockPos(town.getX(), p.getBlockY(), town.getZ())) < r * r) return false;
         if (provoked(p, s.nation())) return true;
+        if (p.level().dimension() == net.minecraft.world.level.Level.OVERWORLD) {
+            var own = net.indcomplex.property.PropertyData.get(p.server.overworld()).claimAt(p.getBlockX(), p.getBlockZ());
+            if (own != null && own.isMember(p.getUUID())) return false;
+        }
         if (!FactionConfig.FACTIONS_HOSTILE.get()) return false;
         FactionData d = data(p.server);
         if (d.getStanding(p.getUUID(), s.nation()) >= Diplo.hostileBelow(s.nation())) return false;

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.construct;
 
 import com.google.gson.*;
@@ -87,6 +88,50 @@ public final class Catalogue {
     public static Firm firm(String id) { for (Firm f : firms()) if (f.id().equals(id)) return f; return null; }
     public static Collection<Piece> pieces() { load(); return PIECES.values(); }
     public static Piece piece(String id) { load(); return PIECES.get(id); }
+    /** false = an older building: no longer listed for new orders. Its id, plan and price stay, so what was ordered or built keeps working. */
+    public static boolean offered(String id) { return !id.equals("estate_chip_factory"); }
+
+    /** one line on the Builders screen: what the piece is for; "" = none (the firm's own words are shown) */
+    public static String note(String id) {
+        if (id.startsWith("estate_warehouse_")) return "Larger sorting hall for a site. You fit it out.";
+        if (id.startsWith("estate_jet_")) return "Jet engine hall for a site. You fit it out.";
+        if (id.startsWith("estate_aircraft_")) return "Large aircraft assembly hall. You fit it out.";
+        if (id.startsWith("pharma_")) return "Pharma building only: no equipment comes with it.";
+        return switch (id) {
+            case "med_works" -> "Pharma factory. Can come fitted out.";
+            case "hq_small", "hq_medium", "hq_large" -> "Company offices.";
+            case "warehouse" -> "Small store. Can come fitted out.";
+            case "gatehouse" -> "Guard house for the way in.";
+            case "parking" -> "Parking for a site.";
+            case "power_yard" -> "Yard for your generators.";
+            case "garage", "shop", "workshop" -> "Small works building for your machines.";
+            case "factory" -> "General machine shop.";
+            case "complex" -> "Biggest general plant. Stands in for an Industrial Complex lot.";
+            case "test_site" -> "Jet test cell and static fire stand ground.";
+            case "hangar" -> "Aircraft hall. Can come with two assembly jigs.";
+            case "aerospace_works" -> "Very large plant. Airframe and engine lines can come with it.";
+            case "space_hop_site" -> "Small rocket hops only.";
+            case "space_orbit_site" -> "Ready Heron pad: mount, landing pad, tank, console.";
+            case "space_test_site" -> "Rocket engine pad. You add the stand.";
+            case "space_mission_control" -> "Ready launch desk with screens.";
+            case "space_catch_tower" -> "Add-on: catch arms for a launch tower.";
+            case "launch_control" -> "Launch Site offices and assembly. No working consoles.";
+            case "launch_test" -> "Launch Site part: engine test ground.";
+            case "launch_heron" -> "Launch Site part: the Heron pad. Equipment sold apart.";
+            case "launch_anvil" -> "Launch Site part: tower and arms for the larger Anvil.";
+            case "launch_ground" -> "Flat ground kept free for the Anvil add-on.";
+            case "launch_power" -> "Launch Site part: room for three generators.";
+            case "command_center_hall" -> "War command room. You add the consoles.";
+            case "chip_fab_shell" -> "Chip making hall with room for the whole chip line.";
+            case "computer_factory" -> "Computer assembly hall.";
+            case "data_hall" -> "Hall for server racks.";
+            case "hospital" -> "Hospital building.";
+            case "estate_yard" -> "Yard for a shipping company.";
+            case "estate_rocket_factory" -> "Tall hall for rocket engines.";
+            default -> "";
+        };
+    }
+
     public static Collection<Wall> walls() { load(); return WALLS.values(); }
     public static Wall wall(String id) { load(); return WALLS.get(id); }
 

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.orders;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -55,12 +56,17 @@ public final class WorkerJob {
     private String prev;                            // the part picked before, to put back; null = nothing to put back
     private String status = "";
     private long coolUntil, hungrySince;
+    private int fed;   // crew: what had been brought to the machine when it was last looked at
     private BlockPos walk, goal;
     private double nearest;
     private int noGain;
     private final Map<BlockPos, Long> outOfReach = new HashMap<>();
 
-    public WorkerJob(IndustrialNpc npc) { this.npc = npc; }
+    public WorkerJob(IndustrialNpc npc) { this(npc, null, null); }
+    public WorkerJob(IndustrialNpc npc, BlockPos station, Set<String> only) { this.npc = npc; this.station = station; this.only = only; }
+    private final BlockPos station;
+    private final Set<String> only;
+    public Set<String> only() { return only; }
 
     /** What the worker is doing for which order, or why they stand still. "" = nothing to do with orders. */
     public String status() { return status; }
@@ -76,7 +82,7 @@ public final class WorkerJob {
         prev = t.contains("OrderPrev") ? t.getString("OrderPrev") : null;
     }
 
-    private UUID id() { return npc.getUUID(); }
+    private UUID id() { return station == null ? npc.getUUID() : net.indcomplex.chips.FabCrew.stationId(npc.getUUID(), station); }
 
     /** Fired, quit, died, paused, moved or given a route: the run stops and the task goes back. What is carried stays with the worker's own rules. */
     public void gone() {
@@ -86,7 +92,7 @@ public final class WorkerJob {
         om.unreserve(id());
         Task t = om.taskOf(id());
         if (t == null && ran.isEmpty() && prev == null) return;
-        ProductionMachineBlockEntity pm = machine(sl, t != null ? t.machine() : npc.machinePos());
+        ProductionMachineBlockEntity pm = machine(sl, t != null ? t.machine() : station != null ? station : npc.machinePos());
         if (pm != null) {
             stop(pm);
             putBack(pm);
@@ -130,7 +136,7 @@ public final class WorkerJob {
             return;
         }
         Task t = had == null && now < coolUntil ? null
-                : om.claim(id(), npc.owner(), sl, npc.blockPosition(), Set.of(pm.getBlockPos()), true, x -> feedable(sl, pm, x));
+                : om.claim(id(), npc.owner(), sl, npc.blockPosition(), Set.of(pm.getBlockPos()), true, x -> (only == null || only.contains(x.jobId())) && feedable(sl, pm, x));
         if (t == null) {
             if (had != null) { stop(pm); om.release(id()); }
             if (prev != null) {
@@ -177,13 +183,18 @@ public final class WorkerJob {
         status = "Making " + what + " (" + done * out + " of " + t.sets() * out + ")";
         if (!pm.inProcess() && left > 0 && !loaded(pm, job)) {
             status = "Waiting for material for " + what + missing(pm, job, left);
-            if (hungrySince == 0) hungrySince = now;
-            else if (now - hungrySince > 1200) fail(om, o, pm, "Waiting for material at a machine", now);   // give it back, look again later
+            int has = 0;
+            for (int slot : ProductionMachineBlockEntity.STOCK) has += pm.inv.getStackInSlot(slot).getCount();
+            if (hungrySince == 0 || station != null && has > fed) hungrySince = now;
+            fed = has;
+            if (now - hungrySince > (station != null ? 6000 : 1200)) fail(om, o, pm, "Waiting for material at a machine", now);   // give it back, look again later
             return;
         }
         hungrySince = 0;
         String why = net.indcomplex.shop.ShopRegistry.problem(pm);
-        if (!pm.inProcess() && !why.isEmpty()) status = "Waiting on order #" + o.id + ": " + why;
+        boolean dead = pm.status() == ProductionMachineBlockEntity.Status.NO_POWER;
+        if (dead) status = "Waiting on order #" + o.id + ": No power at the machine";
+        else if (!pm.inProcess() && !why.isEmpty()) status = "Waiting on order #" + o.id + ": " + why;
     }
 
     private void fail(OrderManager om, Order o, ProductionMachineBlockEntity pm, String why, long now) {
@@ -191,6 +202,13 @@ public final class WorkerJob {
         stop(pm); om.release(id()); putBack(pm);
         status = why + " (order #" + o.id + ")";
         coolUntil = now + 600; hungrySince = 0;
+    }
+
+    /** Who should bring it: a factory crew has its own carrier. */
+    private String carrier(ServerLevel sl) {
+        if (station == null) return "Put it there or hire a hauler.";
+        return Triggers.hired(sl.getServer()).stream().anyMatch(h -> npc.owner().equals(h.owner()) && net.indcomplex.chips.FabRole.porter(h.role()))
+                ? "The carrier of the crew has not brought it yet." : "Put it there or hire the crew's stores carrier.";
     }
 
     /** Why a machinist has no order task. */
@@ -205,7 +223,7 @@ public final class WorkerJob {
         if (!open) return "";
         if (pm.playersRun(true)) return "Running your job (" + net.indcomplex.shop.ShopRegistry.jobName(pm.job()) + "). Stop it to let the open orders use this machine.";
         for (Task t : om.openTasks(npc.owner())) if (t.machine().equals(pm.getBlockPos()))
-            return "Waiting: order #" + t.order() + " can be made here, but the material is not next to this machine. Put it there or hire a hauler. " + om.oldText(npc.owner());
+            return "Waiting: order #" + t.order() + " can be made here, but the material is not next to this machine. " + carrier(sl) + " " + om.oldText(npc.owner());
         if (blocked != null) return "Waiting on order #" + blocked.id + ": " + blocked.note;
         return "No open order needs this machine";
     }
@@ -360,7 +378,7 @@ public final class WorkerJob {
 
     private boolean collect(ServerLevel sl, OrderManager om) {
         Set<BlockPos> crew = new HashSet<>();
-        for (IndustrialNpc n : Triggers.workersOf(sl.getServer(), npc.owner())) if (n.machinePos() != null) crew.add(n.machinePos());
+        for (IndustrialNpc n : Triggers.workersOf(sl.getServer(), npc.owner())) crew.addAll(n.stations());
         Set<BlockPos> working = new HashSet<>();
         for (var e : om.crewTasks(npc.owner())) working.add(e.getValue().task().machine());
         Set<BlockPos> all = new LinkedHashSet<>(crew);

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -350,6 +351,8 @@ final class BigMachineModels {
             float W = 54, F = 47, H = 36;
             boolean on = be.animActive();
             float p = on ? be.animProgress(pt) : 1;
+            Mesh mesh = MeshDraw.pick("laser_cell");
+            if (mesh != null) { meshCell(be, r, pt, mesh, on, p); return; }
             // booth
             r.sprite("rubber_black").box(0, 0, 3, W, 1, F);
             r.sprite("paint_light").tint(light).box(0, 1, 3, W, 9, F);
@@ -402,6 +405,28 @@ final class BigMachineModels {
             lightStack(r, be, W - 6, H, F - 7);
             r.sprite("glass").tint(0xFF4E7A58).box(6, 13, F - 1.2f, W - 6, 31, F - .8f);
             r.noTint();
+        }
+        /** tools/mesh/cells.py: gantry built at x 27, head at (27, z 24), loader at y 6; sheet, kerf and spot as in the box drawing. */
+        private void meshCell(MultiblockBlockEntity be, RenderCtx r, float pt, Mesh mesh, boolean on, float p) {
+            long start = System.nanoTime();
+            boolean far = MeshDraw.far(be.getBlockPos());
+            MeshDraw.part(r, mesh, far, "body");
+            MeshDraw.lamps(r, mesh, far, on);
+            float slide = on && p < 0.08f ? (1 - p / 0.08f) * 46 : 0;
+            r.sprite("steel_bare").tint(Laser.sheetTint(be.animMetal())).box(7 + slide, 12.6f, 10, 47 + slide, SHEET_TOP, 38);
+            if (on && p >= 0.08f) Laser.kerf(r, (p - 0.08f) / 0.92f, SHEET_TOP, S, OX, OZ);
+            r.noTint();
+            float[] h = head(be, pt);
+            MeshDraw.moved(r, mesh, far, "gantry", h[0] - 27, 0, 0);
+            MeshDraw.moved(r, mesh, far, "head", h[0] - 27, 0, h[1] - 24);
+            if (on && h[2] > 0 && (be.clientTicks / 2) % 7 != 0)
+                r.sprite("paint_red").tint(0xFFFF5030).glow(true).box(h[0] - .25f, SHEET_TOP, h[1] - .25f, h[0] + .25f, 13.6f, h[1] + .25f);
+            r.noTint().glow(false);
+            screen(r, be, 48.5f, 23, 51.5f, 29.5f, 47.05f);
+            r.sprite("control_panel").box(48.5f, 15, 47, 51.5f, 21.5f, 47.25f, 8);
+            MeshDraw.moved(r, mesh, far, "lift", 0, on ? (0.5f + 0.5f * Mth.sin(be.animTime(pt) * 0.6f)) * 32 : 0, 0);
+            MeshDraw.part(r, mesh, far, "glass");
+            MeshDebug.drawn(start);
         }
         @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) { float[] h = head(be, pt); return h[2] > 0 ? new float[]{h[0], 13.2f, h[1]} : null; }
         @Override public int effect() { return 1; }

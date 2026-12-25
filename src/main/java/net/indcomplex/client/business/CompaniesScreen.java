@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.business;
 
 import net.indcomplex.business.BizData;
@@ -41,7 +42,16 @@ public class CompaniesScreen extends PanelScreen {
 
     private CompaniesScreen(CompoundTag first) { super("Companies"); st = first; }
 
+    private static java.util.function.Consumer<String> opened;
+
+    public static void openRegister(java.util.function.Consumer<String> done) {
+        openApp();
+        ((CompaniesScreen) Minecraft.getInstance().screen).show("register", "");
+        opened = done;
+    }
+
     public static void openApp() {
+        opened = null;
         Minecraft.getInstance().setScreen(new CompaniesScreen(new CompoundTag()));
         send("refresh", new CompoundTag());
     }
@@ -57,7 +67,17 @@ public class CompaniesScreen extends PanelScreen {
         s.st = t;
         if (!t.getString("msg").isEmpty()) s.say(t.getString("msg"));
         if (!s.view.equals("list") && !s.view.equals("register") && !s.view.equals("offers") && s.company() == null) s.show("list", "");   // that company is gone
-        if (s.view.equals("register") && t.getString("msg").contains(" is open.")) s.show("list", "");
+        if (s.view.equals("register") && t.getString("msg").contains(" is open.")) {
+            if (opened != null) for (Tag x : s.list()) {
+                CompoundTag c = (CompoundTag) x;
+                if (!t.getString("msg").startsWith(c.getString("name") + " is open.")) continue;
+                var done = opened;
+                opened = null;
+                done.accept(c.getString("id"));
+                return;
+            }
+            s.show("list", "");
+        }
     }
 
     private static void send(String action, CompoundTag args) { PacketDistributor.sendToServer(new CompanyNet.Act(action, args)); }
@@ -101,7 +121,11 @@ public class CompaniesScreen extends PanelScreen {
         return super.mouseScrolled(mx, my, dx, dy);
     }
 
-    @Override void back() { if (view.equals("list")) onClose(); else show("list", ""); }
+    @Override void back() {
+        if (view.equals("register") && opened != null) { var done = opened; opened = null; done.accept(""); }
+        else if (view.equals("list")) onClose();
+        else show("list", "");
+    }
 
     @Override
     void draw(GuiGraphics g, int mx, int my) {
@@ -110,7 +134,8 @@ public class CompaniesScreen extends PanelScreen {
         text(g, view.equals("list") ? "Companies" : view.equals("register") ? "Register a company" : view.equals("offers") ? "Companies offered to you" : c == null ? "" : c.getString("name"), px + 10, py + 8, TEXT);
         textR(g, "Your own money " + money(st.getLong("own")), px + W - 40, py + 4, DIM);
         textR(g, font.plainSubstrByWidth("Paying with: " + st.getString("paying"), 200), px + W - 40, py + 14, DIM);
-        button(g, mx, my, px + W - 32, py + 3, 26, 18, view.equals("list") ? "X" : "<", true, this::back);
+        if (view.equals("list")) button(g, mx, my, px + W - 36, py + 3, 32, 18, "Home", true, net.indcomplex.client.news.TabletApps::home);
+        else button(g, mx, my, px + W - 32, py + 3, 26, 18, "<", true, this::back);
         switch (view) {
             case "register" -> drawRegister(g, mx, my);
             case "look" -> drawLook(g, mx, my);

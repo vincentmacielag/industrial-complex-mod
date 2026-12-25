@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.regions;
 
 import net.minecraft.core.Direction;
@@ -251,7 +252,7 @@ public final class Bazaar {
             for (int x = x1 + 2; x <= x2 - 2; x++) c.set(x, h + 2, z2 - 1, Kit.CLOTH_WARM[x % 4]);
             c.set(x1 + 2, h + 1, z2 - 1, JUNGLE_FENCE); c.set(x2 - 2, h + 1, z2 - 1, JUNGLE_FENCE);
             c.set(x1 + 2, h + 2, z2 - 1, JUNGLE_FENCE); c.set(x2 - 2, h + 2, z2 - 1, JUNGLE_FENCE);
-            for (int x = x1 + 3; x <= x2 - 3; x++) { c.set(x, h + 2, z2 - 1, Kit.CLOTH_BLUE[(x + 1) % 4]); c.set(x, h + 1, z2 - 1, x % 2 == 0 ? Kit.CLOTH_GOLD[x % 4] : AIR); }
+            for (int x = x1 + 3; x <= x2 - 3; x++) { c.set(x, h + 2, z2 - 1, x % 2 == 0 ? Kit.CLOTH_BLUE[(x + 1) % 4] : JUNGLE_FENCE); c.set(x, h + 1, z2 - 1, x % 2 == 0 ? Kit.CLOTH_GOLD[x % 4] : AIR); }
         } else { // potted plants on the parapet
             c.set(x1 + 2, h + 1, z1 + 1, POTTED_CACTUS); c.set(x2 - 2, h + 1, z2 - 1, POTTED_DEAD_BUSH);
         }

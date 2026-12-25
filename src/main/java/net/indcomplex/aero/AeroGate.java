@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.aero;
 
 import net.indcomplex.machine.MachineType;
@@ -57,6 +58,7 @@ public final class AeroGate {
         int have = PropertyExt.rank(kind);
         if (have >= need) return false;
         if (net.indcomplex.estate.Buildings.plant(sl, be.getBlockPos(), need)) return false;
+        if (be.machineType() == MachineType.ENGINE_TEST_CELL && net.indcomplex.estate.Buildings.jetPlant(sl, be.getBlockPos())) return false;
         if (be.machineType() == MachineType.STATIC_FIRE_STAND && net.indcomplex.space.site.TestSite.standAllowed(sl, be.getBlockPos())) return false;
         long now = sl.getGameTime(), key = be.getBlockPos().asLong();
         Long last = WARNED.get(key);

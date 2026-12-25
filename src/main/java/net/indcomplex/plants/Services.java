@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.plants;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -107,10 +108,10 @@ public final class Services {
     }
 
     // ---------- Civic Health ----------
-    static boolean needsCare(ServerPlayer p) {
+    public static boolean needsCare(ServerPlayer p) {
         return p.getHealth() < p.getMaxHealth() || p.getActiveEffects().stream().anyMatch(e -> e.getEffect().value().getCategory() == MobEffectCategory.HARMFUL);
     }
-    static String houseCall(ServerPlayer p) {
+    public static String houseCall(ServerPlayer p) {
         if (!needsCare(p)) return "You are healthy. No charge.";
         if (!Hooks.charge.charge(p, CALL_FEE, "Civic Health house call")) return "You cannot pay $" + CALL_FEE + ".";
         p.setHealth(p.getMaxHealth());

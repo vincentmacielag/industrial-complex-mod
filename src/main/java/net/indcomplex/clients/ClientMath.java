@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.clients;
 
 import net.indcomplex.economy.FabMade;
@@ -31,7 +32,8 @@ public final class ClientMath {
 
     private static Job jobFor(String id) {
         Job j = id.startsWith("indcomplex:") ? Jobs.get(id.substring(11)) : null;
-        return j != null && key(j.output().get()).equals(id) ? j : Jobs.producing(item(id)).orElse(null);
+        if (j == null || !key(j.output().get()).equals(id)) j = Jobs.producing(item(id)).orElse(null);
+        return j != null && j.kind() == net.indcomplex.machine.MachineType.Kind.ROLL ? null : j;
     }
     private static String inputId(Job.Input in) {
         ItemStack[] alt = in.ingredient().getItems();

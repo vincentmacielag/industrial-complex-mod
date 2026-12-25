@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.oil.site;
 
 import net.indcomplex.business.Business;
@@ -204,6 +205,7 @@ public final class OilLand {
             mb += made;
             if (n++ >= OilStaff.PIPE_AFTER) extra += made;
         }
+        s.pumpedLast = mb;
         long lost = mb - s.add(Product.CRUDE, mb);   // no room in the tanks: the units have all they need
         if (net.indcomplex.core.Lanes.on("pumps")) s.pipeMb += Math.min(lost, extra);
     }
@@ -263,7 +265,7 @@ public final class OilLand {
             OilPlots.Plot plot = OilPlots.plot(e.getKey());
             Claim c = plot == null ? null : claim(server.overworld(), plot);
             if (biz.equals(c != null ? c.biz : e.getValue().biz))
-                return "The business still holds an oil plot. Sell it, or move it back to yourself, at the Realty desk first.";
+                return "The company still holds an oil plot. Sell it, or move it back to yourself, at the Realty desk first.";
         }
         return null;
     }
@@ -301,6 +303,10 @@ public final class OilLand {
     static void sync(ServerTickEvent.Post e) {
         MinecraftServer server = e.getServer();
         if (server.getTickCount() % 200 != 100) return;
+        follow(server);
+    }
+
+    public static void follow(MinecraftServer server) {
         OilSites d = OilSites.get(server);
         for (var entry : d.sites.entrySet()) {
             OilPlots.Plot plot = OilPlots.plot(entry.getKey());

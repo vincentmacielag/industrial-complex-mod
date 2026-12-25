@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.core;
 
 import net.indcomplex.IndComplex;
@@ -81,6 +82,8 @@ public final class Checks {
         private int fails;
         private long age;
         private boolean over;
+        private long limit = LIMIT;
+        public void limit(int ticks) { limit = ticks; }
 
         private Report(MinecraftServer server, String lane) { this.server = server; this.lane = lane; }
 
@@ -136,7 +139,7 @@ public final class Checks {
                     Runnable next = r.then.remove(i--);
                     r.guard("a later step ran without an error", x -> next.run());
                 }
-                if (!r.over && r.age > LIMIT) { r.check("finished within 10 minutes", false); r.done(); }
+                if (!r.over && r.age > r.limit) { r.check("finished within 10 minutes", false); r.done(); }
                 if (r.over) RUNNING.remove(r);
             }
         });

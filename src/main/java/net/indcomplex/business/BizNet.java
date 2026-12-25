@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.business;
 
 import net.indcomplex.business.BizData.Biz;
@@ -59,7 +60,7 @@ public final class BizNet {
     static void act(ServerPlayer p, String a, CompoundTag args) {
         try {
             if (a.startsWith(SHOP_PREFIX)) shopAct(p, a, args); else bizAct(p, a, args);
-        } catch (Exception ex) { p.sendSystemMessage(Component.literal("[Business] Something went wrong: " + ex.getMessage())); }
+        } catch (Exception ex) { p.sendSystemMessage(Component.literal("[Company] Something went wrong: " + ex.getMessage())); }
     }
 
     // ------------------------------------------------------------------ business app
@@ -101,7 +102,7 @@ public final class BizNet {
                     ServerPlayer o = p.server.getPlayerList().getPlayer(pi.u());
                     if (o != null && o != p) o.sendSystemMessage(papersLine(pn + " drew up a Partnership Agreement with you."));
                 }
-                msg = r == null ? "Agreement sent. Everyone must sign; the business opens when the last partner signs." : r;
+                msg = r == null ? "Agreement sent. Everyone must sign; the company opens when the last partner signs." : r;
                 if (r == null && parts.size() == 1) {                      // a sole business: the one page is signed right away
                     CompoundTag s2 = new CompoundTag(); s2.putString("id", new java.util.ArrayList<>(bd.drafts.keySet()).get(bd.drafts.size() - 1));
                     bizAct(p, "sign", s2); return;
@@ -121,10 +122,10 @@ public final class BizNet {
                 } else msg = r == null ? "Signed. Waiting for the other partners." : r;
             }
             case "cancel" -> { r = BizOps.cancel(ed, bd, me, g.getString("id"), day); msg = r == null ? "Agreement cancelled. Everything was paid back." : r; }
-            case "create" -> { r = BizOps.create(ed, bd, me, pn, g.getString("name"), g.getInt("color"), day); msg = r == null ? "Business founded. " + BizOps.FEE + " fee paid." : r; }
+            case "create" -> { r = BizOps.create(ed, bd, me, pn, g.getString("name"), g.getInt("color"), day); msg = r == null ? "Company founded. " + BizOps.FEE + " fee paid." : r; }
             case "deposit" -> { r = BizOps.deposit(ed, bd, me, g.getLong("n"), day); msg = r == null ? "Deposited." : r; }
             case "withdraw" -> { r = BizOps.withdraw(ed, bd, me, g.getLong("n"), day); msg = r == null ? "Withdrawn to your own account." : r; }
-            case "payas" -> { r = setPayAs(p, g.getBoolean("biz")); msg = r == null ? (g.getBoolean("biz") ? "Now paying with the business account." : "Now paying with your own money.") : r; }
+            case "payas" -> { r = setPayAs(p, g.getBoolean("biz")); msg = r == null ? (g.getBoolean("biz") ? "Now paying with the company account." : "Now paying with your own money.") : r; }
             case "invite" -> {
                 ServerPlayer t = p.server.getPlayerList().getPlayerByName(g.getString("name"));
                 if (t == null) r = "That player is not online.";
@@ -134,13 +135,13 @@ public final class BizNet {
                 }
                 msg = r == null ? "Invite sent to " + g.getString("name") + "." : r;
             }
-            case "accept" -> { r = BizOps.accept(bd, me, g.getString("id"), pn, day); msg = r == null ? "You joined the business." : r; }
+            case "accept" -> { r = BizOps.accept(bd, me, g.getString("id"), pn, day); msg = r == null ? "You joined the company." : r; }
             case "decline" -> { BizOps.decline(bd, me, g.getString("id")); msg = "Invite declined."; }
-            case "leave" -> { r = BizOps.leave(ed, bd, me, day); msg = r == null ? "You left the business." : r; }
+            case "leave" -> { r = BizOps.leave(ed, bd, me, day); msg = r == null ? "You left the company." : r; }
             case "remove" -> { r = BizOps.remove(ed, bd, me, g.getUUID("u"), day); msg = r == null ? "Removed." : r; }
             case "role" -> { r = BizOps.setRole(bd, me, g.getUUID("u"), g.getInt("r"), day); msg = r == null ? "Role changed." : r; }
             case "transfer" -> { r = BizOps.transfer(bd, me, g.getUUID("u"), day); msg = r == null ? "Ownership handed over (you are now a partner)." : r; }
-            case "close" -> { r = BizOps.close(ed, bd, me, day); msg = r == null ? "Business closed. The balance was split among the owners." : r; }
+            case "close" -> { r = BizOps.close(ed, bd, me, day); msg = r == null ? "Company closed. The balance was split among the owners." : r; }
             case "settings" -> { r = BizOps.settings(bd, me, g.getString("name"), g.getInt("color"), g.getBoolean("income"), g.getLong("limit")); msg = r == null ? "Saved." : r; }
             default -> { }
         }
@@ -171,7 +172,7 @@ public final class BizNet {
 
     /** One light-blue chat line; a click opens the Papers page. */
     static Component papersLine(String text) {
-        return Component.literal("[Business] " + text + " ").withStyle(net.minecraft.ChatFormatting.AQUA)
+        return Component.literal("[Company] " + text + " ").withStyle(net.minecraft.ChatFormatting.AQUA)
                 .append(Component.literal("[Open papers]").withStyle(st -> st.withColor(net.minecraft.ChatFormatting.GREEN).withUnderlined(true)
                         .withClickEvent(new net.minecraft.network.chat.ClickEvent(net.minecraft.network.chat.ClickEvent.Action.RUN_COMMAND, "/indcbiz papers"))));
     }
@@ -191,7 +192,7 @@ public final class BizNet {
         BizData bd = BizData.get(p.server);
         if (!biz) { bd.payAs.remove(p.getUUID()); bd.setDirty(); return null; }
         String id = bd.memberOf.get(p.getUUID());
-        if (id == null) return "You are not in a business.";
+        if (id == null) return "You are not in a company.";
         bd.payAs.put(p.getUUID(), id); bd.setDirty();
         return null;
     }
@@ -286,6 +287,19 @@ public final class BizNet {
         return t;
     }
 
+    /** Moves every stack of the shelf's item from the player's bag and off hand onto the shelf, up to the shelf limit. */
+    public static int stockFromBag(ServerPlayer p, Listing l) {
+        int moved = 0;
+        for (var list : java.util.List.of(p.getInventory().items, p.getInventory().offhand))
+            for (ItemStack st : list) {
+                if (st.isEmpty() || !ItemStack.isSameItemSameComponents(l.sample, st)) continue;
+                int n = Math.min(st.getCount(), ShopCounterBE.MAX_STOCK - l.stock);
+                if (n <= 0) continue;
+                l.stock += n; st.shrink(n); moved += n;
+            }
+        return moved;
+    }
+
     private static void shopAct(ServerPlayer p, String a, CompoundTag g) {
         BlockPos pos = new BlockPos(g.getInt("x"), g.getInt("y"), g.getInt("z"));
         if (p.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > 100) return;
@@ -308,11 +322,25 @@ public final class BizNet {
                     l.price = ref > 0 ? net.indcomplex.economy.PriceRules.suggested(Prices.idOf(hand.getItem()), Math.max(1, Math.round(ref * 1.1)), net.indcomplex.economy.Bank.day(p.server)) : 10;
                     be.listings.add(l);
                 }
+                if (g.getBoolean("all")) {   // every matching stack in the bag, the hand included
+                    int moved = stockFromBag(p, l);
+                    msg = moved == 0 ? "That shelf is full." : "Stocked " + moved + "x " + l.sample.getHoverName().getString() + ".";
+                    if (moved > 0) be.changed();
+                    break;
+                }
                 n = Math.min(n, ShopCounterBE.MAX_STOCK - l.stock);
                 if (n <= 0) { msg = "That shelf is full."; break; }
                 l.stock += n; hand.shrink(n);
                 msg = "Stocked " + n + "x " + l.sample.getHoverName().getString() + ". Set the price with the - and + buttons.";
                 be.changed();
+            }
+            case "shop_restock" -> {
+                // it empties the bag into every shelf, and only partners can take stock back out
+                if (lv < 2) { msg = "Only partners and owners restock every shelf at once."; break; }
+                int moved = 0;
+                for (Listing l : be.listings) moved += stockFromBag(p, l);
+                msg = moved == 0 ? "Nothing in your inventory fits a shelf here." : "Put " + moved + " more items on the shelves.";
+                if (moved > 0) be.changed();
             }
             case "shop_price" -> {
                 if (lv < 2 || !valid) { msg = lv < 2 ? "Only partners and owners set prices." : ""; break; }
@@ -362,7 +390,7 @@ public final class BizNet {
                 BizData bd = BizData.get(p.server);
                 if (g.getBoolean("biz")) {
                     String id = bd.memberOf.get(p.getUUID());
-                    if (id == null) { msg = "You are not in a business."; break; }
+                    if (id == null) { msg = "You are not in a company."; break; }
                     be.bizId = id; msg = "Sales now go to " + bd.biz.get(id).name + ".";
                 } else { be.bizId = ""; be.owner = p.getUUID(); be.ownerName = p.getGameProfile().getName(); msg = "Sales now go to you."; }
                 be.refreshSign();

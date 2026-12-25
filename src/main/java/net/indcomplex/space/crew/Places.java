@@ -6,17 +6,21 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.space.crew;
 
 import net.indcomplex.space.moon.MoonTravel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
 /** The two places the game builds: the cabin in orbit and the lander on the Moon. */
-final class Places {
+public final class Places {
     private Places() {}
 
     private static final int R = 4, H = 5;
@@ -50,6 +54,40 @@ final class Places {
             }
         }
         return clearSpot(moon, MoonTravel.SITE);
+    }
+
+    static BlockPos ground(ServerLevel lv, BlockPos p) {
+        BlockPos d = clearSpot(lv, p);
+        while (d.getY() > lv.getMinBuildHeight() && lv.getFluidState(d.below()).isEmpty() && lv.getBlockState(d.below()).getCollisionShape(lv, d.below()).isEmpty())
+            d = d.below();
+        if (safe(lv, d)) return d;
+        BlockPos near = near(lv, p);
+        if (near != null) return near;
+        BlockPos spawn = clearSpot(lv, lv.getSharedSpawnPos());
+        near = near(lv, spawn);
+        return near != null ? near : spawn;
+    }
+
+    /** A safe spot within 3 blocks of p, its own level first, or null. */
+    public static BlockPos near(BlockGetter lv, BlockPos p) {
+        for (int dy : new int[] {0, 1, -1, 2, -2, 3, -3})
+            for (int r = 0; r <= 3; r++)
+                for (int x = -r; x <= r; x++) for (int z = -r; z <= r; z++)
+                    if (Math.max(Math.abs(x), Math.abs(z)) == r && safe(lv, p.offset(x, dy, z))) return p.offset(x, dy, z);
+        return null;
+    }
+
+    static boolean safe(BlockGetter lv, BlockPos at) {
+        BlockPos under = at.below();
+        BlockState floor = lv.getBlockState(under);
+        if (!free(lv, at) || !free(lv, at.above()) || !lv.getFluidState(at).isEmpty() || lv.getFluidState(under).is(FluidTags.LAVA)) return false;
+        if (floor.is(Blocks.MAGMA_BLOCK) || floor.is(BlockTags.CAMPFIRES) || floor.is(Blocks.CACTUS)) return false;
+        return !lv.getFluidState(under).isEmpty() || !floor.getCollisionShape(lv, under).isEmpty();
+    }
+
+    private static boolean free(BlockGetter lv, BlockPos at) {
+        BlockState s = lv.getBlockState(at);
+        return s.getCollisionShape(lv, at).isEmpty() && !lv.getFluidState(at).is(FluidTags.LAVA) && !s.is(BlockTags.FIRE);
     }
 
     /** The first place at or above p with two free blocks over something to stand on. */

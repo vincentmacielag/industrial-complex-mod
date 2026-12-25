@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.economy;
 
 import net.indcomplex.aero.AeroGate;
@@ -152,7 +153,7 @@ public final class OrderSlots {
             if (m == null) return "";
         } else {
             if (OrderPay.equipped(s, p, item)) return "";
-            for (MachineType x : MakesIndex.machinesFor(OrderPay.item(item))) if (m == null || x.price < m.price) m = x;
+            for (MachineType x : MakesIndex.machinesFor(OrderPay.item(item))) if (x.kind != MachineType.Kind.ROLL && (m == null || x.price < m.price)) m = x;
             if (m == null) return "";   // crafted by hand
         }
         return "Needs " + a(m.display) + " (" + Money.fmt(m.price) + ")" + (p == null ? "" : lot(s, p, AeroGate.needRank(m)));

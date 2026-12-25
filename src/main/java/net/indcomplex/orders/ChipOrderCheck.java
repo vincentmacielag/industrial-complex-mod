@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.orders;
 
 import net.indcomplex.automation.Automation;
@@ -146,7 +147,7 @@ public final class ChipOrderCheck {
 
     private void order(int how) {
         mode = how;
-        boolean byHand = how == 1 || how == 3;
+        boolean byHand = how == 1 || how == 3 || how == 5;
         broke = false;
         clear();
         claim.x0 = mid.getX() - 13; claim.z0 = mid.getZ() - 9; claim.x1 = mid.getX() + 13; claim.z1 = mid.getZ() + 9;
@@ -164,7 +165,11 @@ public final class ChipOrderCheck {
         lv.setBlock(crate, Ship.CRATE.get().defaultBlockState(), 3);
         if (lv.getBlockEntity(crate) instanceof ShipCrateBE sc) sc.owner = owner;
         reloaded = false;
-        if (byHand) {
+        if (how == 5) {
+            worker("fab_test", mid.offset(-7, 0, 4), null);
+            net.indcomplex.chips.FabCrew.site((IndustrialNpc) crew.get(crew.size() - 1), claim.x0, claim.z0, claim.x1, claim.z1);
+            worker("fab_handler", mid.offset(0, 0, 2), null);
+        } else if (byHand) {
             worker("machinist", mid.offset(-7, 0, 4), lab);
             worker("machinist", mid.offset(7, 0, 6), pack);
             worker("hauler", mid.offset(0, 0, 2), null);
@@ -185,7 +190,7 @@ public final class ChipOrderCheck {
         });
     }
 
-    private String who(boolean byHand) { return mode == 3 ? "chips, machinists with inspected wafers in the chest: " : byHand ? "chips, machinists: " : mode == 2 ? "chips, robot after a broken lab: " : "chips, robot: "; }
+    private String who(boolean byHand) { return mode == 5 ? "chips, fab crew: " : mode == 3 ? "chips, machinists with inspected wafers in the chest: " : byHand ? "chips, machinists: " : mode == 2 ? "chips, robot after a broken lab: " : "chips, robot: "; }
 
     private void worker(String role, BlockPos p, BlockPos at) {
         IndustrialNpc n = (IndustrialNpc) BuiltInRegistries.ENTITY_TYPE.get(ResourceLocation.fromNamespaceAndPath("indcomplex", "industrial_npc")).create(lv);
@@ -310,7 +315,8 @@ public final class ChipOrderCheck {
         order = null;
         if (mode < 2) { int next = mode + 1; step(5, () -> order(next)); return; }
         if (mode == 2) { step(5, () -> order(3)); return; }
-        if (mode == 3) { step(5, this::chip); return; }
+        if (mode == 3) { step(5, () -> order(5)); return; }
+        if (mode == 5) { step(5, this::chip); return; }
         clear();
         Chips.powerForCheck(power);
         then.run();

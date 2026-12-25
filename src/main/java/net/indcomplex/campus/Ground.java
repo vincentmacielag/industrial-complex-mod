@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import net.indcomplex.core.ChunkGate;
@@ -49,9 +50,10 @@ final class Ground {
         if (s.hasBlockEntity()) return false;
         return s.isAir() || s.canBeReplaced() || wildLeaves(s) || PLANTS.contains(s.getBlock()) || s.is(BlockTags.FLOWERS) || s.is(BlockTags.SAPLINGS) || s.is(BlockTags.SNOW);
     }
-    /** Natural ground (stone, dirt, sand...). Logs are never ground: only the wild trees of the survey go. */
+    /** Natural ground (stone, dirt, sand...). Logs are never ground: only the wild trees of the survey go.
+     *  Bedrock too: on a superflat world it lies 3 blocks under the grass, inside the depth a survey reads. */
     static boolean earth(BlockState s) {
-        return !s.hasBlockEntity() && PlayerThings.natural(s) && !s.is(BlockTags.LOGS) && !s.is(BlockTags.LEAVES);
+        return !s.hasBlockEntity() && (PlayerThings.natural(s) || s.is(Blocks.BEDROCK)) && !s.is(BlockTags.LOGS) && !s.is(BlockTags.LEAVES);
     }
 
     /**
@@ -85,6 +87,53 @@ final class Ground {
     static int gen(ServerLevel lv, int x, int z) {
         var cs = lv.getChunkSource();
         return cs.getGenerator().getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, lv, cs.randomState()) - 1;
+    }
+
+    static boolean wild(Entity e) {
+        if (!(e instanceof net.minecraft.world.entity.animal.Animal a) || e.hasCustomName() || a.isLeashed() || a.isPersistenceRequired()) return false;
+        if (e instanceof net.minecraft.world.entity.OwnableEntity o && o.getOwnerUUID() != null) return false;
+        if (e instanceof net.minecraft.world.entity.animal.horse.AbstractHorse h && (h.isTamed() || h.isSaddled())) return false;
+        if (e instanceof net.minecraft.world.entity.Saddleable s && s.isSaddled()) return false;
+        if (e.isPassenger() || !e.getPassengers().isEmpty()) return false;
+        if (e instanceof net.minecraft.world.entity.animal.Bee) return true;
+        BlockPos at = e.blockPosition();
+        if (e.level().getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, at.getX(), at.getZ()) > at.getY() + 1) return false;   // in a barn or shed
+        for (BlockPos q : BlockPos.betweenClosed(at.offset(-5, -1, -5), at.offset(5, 1, 5))) {
+            BlockState s = e.level().getBlockState(q);
+            if (s.is(BlockTags.FENCES) || s.is(BlockTags.FENCE_GATES) || s.is(BlockTags.WALLS)
+                    || s.getBlock() instanceof net.minecraft.world.level.block.IronBarsBlock) return false;   // penned: fence, wall, bars or glass panes
+        }
+        return true;
+    }
+
+    /** Sets the animal down on firm ground a few steps away, outside keepOut if there is room. Never hurts or removes it. */
+    private static boolean shoo(ServerLevel lv, Entity e, AABB from, AABB keepOut) {
+        for (int pass = 0; pass < 2; pass++)
+            for (int r = 5; r <= 29; r += 6)
+                for (int k = 0; k < 8; k++) {
+                    int x = (int) Math.floor(e.getX() + r * Math.cos(k * Math.PI / 4)), z = (int) Math.floor(e.getZ() + r * Math.sin(k * Math.PI / 4));
+                    AABB out = pass == 0 ? keepOut : from;
+                    if (x + 1 >= out.minX && x <= out.maxX && z + 1 >= out.minZ && z <= out.maxZ || !ChunkGate.hasChunk(lv, x >> 4, z >> 4)) continue;
+                    int y = lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+                    BlockPos under = new BlockPos(x, y - 1, z);
+                    BlockState s = lv.getBlockState(under);
+                    AABB there = e.getBoundingBox().move(x + 0.5 - e.getX(), y - e.getY(), z + 0.5 - e.getZ());
+                    if (Math.abs(y - e.getY()) > 8 && !(e instanceof net.minecraft.world.entity.animal.Bee) || !s.isFaceSturdy(lv, under, net.minecraft.core.Direction.UP) || s.is(Blocks.MAGMA_BLOCK)
+                            || lv.getBlockState(under.above()).is(BlockTags.FIRE)
+                            || !lv.noCollision(e, there) || lv.containsAnyLiquid(there)) continue;
+                    if (e instanceof net.minecraft.world.entity.Mob m) m.getNavigation().stop();
+                    e.teleportTo(x + 0.5, y, z + 0.5);
+                    e.resetFallDistance();
+                    return true;
+                }
+        return false;
+    }
+
+    /** As inTheWay, after wild animals have been moved aside: what is returned is something that must stay. */
+    static Entity clearWay(ServerLevel lv, AABB box, boolean players, AABB keepOut) {
+        Entity e = inTheWay(lv, box, players);
+        for (int i = 0; i < 16 && e != null && wild(e) && shoo(lv, e, box, keepOut); i++) e = inTheWay(lv, box, players);
+        return e;
     }
 
     /** Something the crew must not build over: a vehicle, animal, hung item, person or anything else that stays. */

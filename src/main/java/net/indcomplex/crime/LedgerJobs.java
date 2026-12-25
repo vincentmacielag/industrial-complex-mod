@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.crime;
 
 import net.indcomplex.core.Hooks;
@@ -91,7 +92,7 @@ public final class LedgerJobs {
         CompoundTag j = job(p);
         if (j != null) {
             String type = j.getString("type");
-            long left = Math.max(0, (j.getLong("dl") - p.serverLevel().getGameTime()) / 1200);
+            long left = Math.max(0, (net.indcomplex.manage.AwayClock.due(p.server, j) - p.serverLevel().getGameTime()) / 1200);
             if (left <= 0 && !type.isEmpty()) { p.getPersistentData().remove(K); j = null; }
         }
         if (j != null) {
@@ -99,7 +100,7 @@ public final class LedgerJobs {
             if (type.equals("heist") || type.equals("hijack") || type.equals("runner")) {
                 long need = j.getLong("need");
                 pg.add("Hand in the haul (need $" + String.format("%,d", need) + " of stolen goods, you carry $" + String.format("%,d", hot(p)) + ")", LedgerJobs::handIn);
-            } else if (type.equals("smuggle")) pg.add("(Smuggling run: take the sealed crate to " + j.getString("place") + ", " + Math.max(0, (j.getLong("dl") - p.serverLevel().getGameTime()) / 1200) + " min left)", Talk::close);
+            } else if (type.equals("smuggle")) pg.add("(Smuggling run: take the sealed crate to " + j.getString("place") + ", " + Math.max(0, (net.indcomplex.manage.AwayClock.due(p.server, j) - p.serverLevel().getGameTime()) / 1200) + " min left)", Talk::close);
             pg.add("Drop my crime job", pl -> { pl.getPersistentData().remove(K); Talk.next(pl, new Talk.Page("Fine. Walk away. Don't expect a second favour.").add("OK", Talk::close)); });
             return;
         }
@@ -149,7 +150,7 @@ public final class LedgerJobs {
             if (best == null) { Talk.next(p, new Talk.Page("No buyer is ready. Come back later.").add("OK", Talk::close)); return; }
             double dist = Math.sqrt(bd);
             long pay = 1500 + (long) (dist * 1.2);
-            j.putLong("dl", gt + (long) ((dist / 3.0 + 240) * 20)); j.putLong("pay", pay); j.putInt("x", best.x()); j.putInt("z", best.z()); j.putString("nation", best.nation()); j.putString("place", Nation.get(best.nation()).name());
+            j.putLong("dl", gt + (long) ((dist / 3.0 + 240) * 20)); j.putLong("pay", pay); j.putInt("x", best.x()); j.putInt("z", best.z()); net.indcomplex.manage.AwayClock.mark(p.server, p.getUUID(), j); j.putString("nation", best.nation()); j.putString("place", Nation.get(best.nation()).name());
             ItemStack pk = new ItemStack(net.indcomplex.townlife.Ledger.PACKAGE.get());
             pk.set(DataComponents.CUSTOM_NAME, Component.literal("Contraband for " + Nation.get(best.nation()).name()).withStyle(ChatFormatting.RED));
             if (!p.getInventory().add(pk)) p.drop(pk, false);
@@ -192,7 +193,7 @@ public final class LedgerJobs {
     static void smuggleCheck(ServerPlayer p) {
         CompoundTag j = job(p);
         if (j == null || !j.getString("type").equals("smuggle")) return;
-        if (p.serverLevel().getGameTime() > j.getLong("dl")) { p.getPersistentData().remove(K); p.sendSystemMessage(Component.literal("Smuggling run failed: too late.").withStyle(ChatFormatting.RED)); return; }
+        if (p.serverLevel().getGameTime() > net.indcomplex.manage.AwayClock.due(p.server, j)) { p.getPersistentData().remove(K); p.sendSystemMessage(Component.literal("Smuggling run failed: too late.").withStyle(ChatFormatting.RED)); return; }
         if (p.distanceToSqr(j.getInt("x"), p.getY(), j.getInt("z")) > 30 * 30) return;
         boolean has = false;
         for (ItemStack s : p.getInventory().items) if (!s.isEmpty() && s.is(net.indcomplex.townlife.Ledger.PACKAGE.get())) { s.setCount(0); has = true; break; }

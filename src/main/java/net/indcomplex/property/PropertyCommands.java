@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.property;
 
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -49,6 +50,7 @@ public final class PropertyCommands {
             ServerLevel ow = p.server.overworld();
             BuildQueue.ensurePark(ow);
             PropertyData d = PropertyData.get(ow);
+            if (d.parkState == PropertyData.STATE_GROUND) { c.getSource().sendFailure(Component.literal("The park ground is still being laid. Try again in a minute.")); return 0; }
             Tier t = tier(StringArgumentType.getString(c, "tier"));
             if (t == null) { c.getSource().sendFailure(Component.literal("tiers: garage shop workshop factory complex")); return 0; }
             for (Claim cl : d.lots.values()) if (cl.owner == null && ParkLayout.lot(cl.id).tier == t) {

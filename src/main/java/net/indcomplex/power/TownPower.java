@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.power;
 
 import net.indcomplex.core.Hooks;
@@ -42,7 +43,7 @@ public final class TownPower {
     public static String label(Claim c) {
         String base = switch (c.kind) {
             case LOT -> "Lot " + c.id;
-            case DEED -> "Land claim " + c.id;
+            case DEED -> "Land at " + (c.x0 + c.x1) / 2 + ", " + (c.z0 + c.z1) / 2;
             default -> net.indcomplex.property.PropertyExt.title(c) + (c.region.isEmpty() ? "" : ", " + c.region);
         };
         return c.business != null && !c.business.isEmpty() ? c.business + " (" + base + ")" : base;
@@ -61,6 +62,13 @@ public final class TownPower {
         return a;
     }
     static boolean live(ServerLevel ow, TownData.Acct a) { long day = day(ow); return day < Math.max(a.freeUntil, a.paidUntil); }
+
+    public static Runnable cutForCheck(ServerLevel l, BlockPos pos) {
+        TownData.Acct a = acct(l, TownData.get(l), PropertyData.get(l).claimAt(pos.getX(), pos.getZ()));
+        long free = a.freeUntil, paid = a.paidUntil;
+        a.freeUntil = a.paidUntil = 0;
+        return () -> { a.freeUntil = free; a.paidUntil = paid; };
+    }
 
     /** Does the property at pos have town power right now? (overworld only) */
     public static boolean powered(ServerLevel l, BlockPos pos) {
@@ -102,7 +110,7 @@ public final class TownPower {
                 if (a.notified) { a.notified = false; p.sendSystemMessage(Component.literal("Town power is back on at " + label(c) + ".")); relight(ow, c); }
             } else if (!a.notified) {
                 a.notified = true; d.setDirty();
-                p.sendSystemMessage(Component.literal("Town power is OFF at " + label(c) + ": your bank could not pay " + fee + " credits. Lights and machines there lose power. Nothing is damaged. Add money and it comes back by itself."));
+                p.sendSystemMessage(Component.literal("Town power is OFF at " + label(c) + ": your bank could not pay " + net.indcomplex.economy.Money.fmt(fee) + ". Lights and machines there lose power. Nothing is damaged. Add money and it comes back by itself."));
                 relight(ow, c);
             }
         }
@@ -167,7 +175,7 @@ public final class TownPower {
             a.subscribed = sub; a.notified = false; d.setDirty();
             if (sub) { tick(p.server); }
             long price = net.indcomplex.turnkey.power.SitePower.bill(ow, c, fee(c));
-            p.sendSystemMessage(Component.literal(sub ? "Town power ordered for " + label(c) + ": " + price + " credits a day from your bank (free days come first)."
+            p.sendSystemMessage(Component.literal(sub ? "Town power ordered for " + label(c) + ": " + net.indcomplex.economy.Money.fmt(price) + " a day from your bank (free days come first)."
                     : "Town power cancelled for " + label(c) + ". It runs until the paid day ends."));
             relight(ow, c);
         }

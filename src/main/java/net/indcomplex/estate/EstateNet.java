@@ -6,12 +6,15 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.estate;
 
 import java.util.List;
 import java.util.function.Consumer;
 import net.indcomplex.business.BizData;
 import net.indcomplex.business.Business;
+import net.indcomplex.campus.Works;
+import net.indcomplex.land.PlotRoads;
 import net.indcomplex.construct.Catalogue;
 import net.indcomplex.construct.ConstructData;
 import net.indcomplex.core.Reg;
@@ -107,6 +110,8 @@ public final class EstateNet {
             case "send" -> o = Hangars.sendFromSite(p, site.id, null);
             case "add", "buyadd" -> offer = LandGrow.addLand(p, site.id, Direction.from2DDataValue(d.getInt("side")), d.getInt("depth"));
             case "up", "buyup" -> offer = LandGrow.upgrade(p, site.id, LandGrow.next(Estate.areas(ow, site)));
+            case "drive", "retryroad" -> o = roads(p, site, owner, action);
+            case "works" -> o = works(p, site, d);
             default -> { }
         }
         if (offer != null && action.startsWith("buy")) {
@@ -115,6 +120,7 @@ public final class EstateNet {
             if (o.ok() || offer.ok() && d.getLong("price") == offer.price() && offer.pieces().equals(seen)) offer = null;
         }
         CompoundTag t = state(p, site);
+        if (action.equals("works") && o != null && o.ok()) net.indcomplex.campus.Campus.showLast(p, o);
         if (o != null) { t.putString("say", o.say()); t.putBoolean("ok", o.ok()); }
         if (offer != null) {
             CompoundTag q = new CompoundTag();
@@ -144,16 +150,77 @@ public final class EstateNet {
         ConstructData.Site b = Estate.buildings(ow, site).stream().filter(x -> x.id == building).findFirst().orElse(null);
         if (b == null) return Outcome.no("That building is not on this site.");
         Claim land = PropertyData.get(ow).claimAt((b.x0b + b.x1b) / 2, (b.z0b + b.z1b) / 2);
-        if (land == null || !p.getUUID().equals(land.owner)) return Outcome.no("Only the land owner may give a building to a company.");
+        if (land == null || !p.getUUID().equals(land.owner)) return Outcome.no("Only the land owner may choose who uses a building.");
         if (biz.isEmpty()) {
             site.company.remove(building);
             EstateData.get(p.server).setDirty();
             return Outcome.yes("The building follows the land's own rules again.");
         }
-        if (!Estate.companyAllowed(p.server, land, biz)) return Outcome.no("Only a company you own, or one under the same parent company, may have a building here.");
+        if (!Estate.companyAllowed(p.server, land, biz)) return Outcome.no("Only a company you own, or one under the same parent company, may use a building here.");
         site.company.put(building, biz);
         EstateData.get(p.server).setDirty();
-        return Outcome.yes(Business.nameOf(biz) + " runs that building now. Its members and you may use it.");
+        return Outcome.yes("Members of " + Business.nameOf(biz) + " and you may use that building now.");
+    }
+
+    private static Outcome roads(ServerPlayer p, EstateData.Site site, boolean owner, String action) {
+        if (!Works.on()) return Outcome.no(Works.OFF);
+        if (!owner) return Outcome.no("Only the land owner may do that.");
+        ServerLevel ow = p.server.overworld();
+        if (action.equals("drive")) {
+            PlotRoads.lay(p.server, Estate.buildings(ow, site));
+            return Outcome.yes("The drives are laid as soon as the land is loaded. They are free.");
+        }
+        PlotRoads.retry(p.server, Estate.claims(ow, site), Estate.buildings(ow, site));
+        return Outcome.yes("Looking again, further out. Stay on the land for a moment.");
+    }
+
+    private static Outcome works(ServerPlayer p, EstateData.Site site, CompoundTag d) {
+        ServerLevel ow = p.server.overworld();
+        int on = d.getInt("on");
+        if (Estate.claims(ow, site).stream().noneMatch(c -> c.id == on)) return Outcome.no("That ground is not part of this site.");
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        ListTag l = d.getList("items", net.minecraft.nbt.Tag.TAG_STRING);
+        for (int i = 0; i < Math.min(16, l.size()); i++) keys.add(l.getString(i));
+        return Works.survey(p, on, keys, d.getBoolean("water"));
+    }
+
+    private static void siteworks(ServerPlayer p, EstateData.Site site, CompoundTag t) {
+        t.putBoolean("works_on", Works.on());
+        if (!Works.on()) return;
+        ServerLevel ow = p.server.overworld();
+        List<Claim> claims = Estate.claims(ow, site);
+        Claim on = claims.get(0);
+        if (p.serverLevel() == ow) for (Claim c : claims) if (c.contains(p.getBlockX(), p.getBlockZ())) on = c;
+        t.putInt("on", on.id);
+        t.putString("on_name", (on.x1 - on.x0 + 1) + " x " + (on.z1 - on.z0 + 1) + " at " + (on.x0 + on.x1) / 2 + ", " + (on.z0 + on.z1) / 2);
+        t.putBoolean("busy", net.indcomplex.campus.Campus.busy(on.id));
+        ListTag items = new ListTag();
+        for (Works.Item i : Works.quote(ow, site, on)) {
+            CompoundTag o = new CompoundTag();
+            o.putString("key", i.key()); o.putString("label", i.label()); o.putLong("price", i.price());
+            o.putBoolean("done", i.done()); o.putString("why", i.why());
+            ListTag r = new ListTag();
+            for (Area a : i.rects()) r.add(a.toTag());
+            o.put("rects", r);
+            items.add(o);
+        }
+        t.put("items", items);
+        List<ConstructData.Site> built = Estate.buildings(ow, site);
+        List<String> keys = new java.util.ArrayList<>();
+        for (Claim c : claims) keys.add("claim:" + c.id);
+        for (ConstructData.Site b : built) keys.add("drive:" + b.id);
+        ListTag routes = new ListTag();
+        for (String key : keys) {
+            List<int[]> pts = PlotRoads.route(p.server, key);
+            if (pts.size() < 2) continue;
+            int[] a = new int[pts.size() * 2];
+            for (int i = 0; i < pts.size(); i++) { a[i * 2] = pts.get(i)[0]; a[i * 2 + 1] = pts.get(i)[1]; }
+            routes.add(new net.minecraft.nbt.IntArrayTag(a));
+        }
+        t.put("routes", routes);
+        t.putInt("waiting", PlotRoads.waiting(p.server, built));
+        t.putString("road_note", PlotRoads.status(p.server, on, built));
+        t.putBoolean("noway", PlotRoads.failed(p.server, claims, built));
     }
 
     private static String room(Fit.Count c) {
@@ -182,7 +249,9 @@ public final class EstateNet {
         t.put("land", l);
         List<ConstructData.Site> built = Estate.buildings(ow, site);
         Fit.Count more = Fit.count(land, taken);
-        t.putString("used", "Builder buildings: " + built.size() + " of about " + (built.size() + more.total()) + ", " + room(more) + ".");
+        String left = more.total() == 0 && !LandGrow.kinds(land, taken).equals("No kind of facility fits.") ? "room only for compact kinds" : null;
+        t.putString("used", left != null ? "Builder buildings: " + built.size() + ", " + left + "."
+                : "Builder buildings: " + built.size() + " of about " + (built.size() + more.total()) + ", " + room(more) + ".");
         t.putString("size", land.size() + (land.size() == 1 ? " piece, " : " pieces, ") + String.format("%,d", blocks) + " square blocks");
         t.putString("kinds", LandGrow.kinds(land, taken));
         t.putString("launch", LandGrow.padLine(ow, land));
@@ -190,9 +259,7 @@ public final class EstateNet {
         for (ConstructData.Site b : built) {
             CompoundTag o = Estate.footprint(b).toTag();
             o.putInt("id", b.id);
-            Facility f = Facility.ofPiece(b.what);
-            Catalogue.Piece piece = Catalogue.piece(b.what);
-            o.putString("label", f != null ? f.label : piece != null ? piece.label() : b.what);
+            o.putString("label", Estate.buildingName(b));
             String biz = site.company.getOrDefault(b.id, "");
             o.putString("biz", Business.nameOf(biz) == null ? "" : biz);
             o.putBoolean("done", b.done);
@@ -222,6 +289,7 @@ public final class EstateNet {
         t.putInt("sorterFee", net.indcomplex.shop.ShopServer.wage("sorter"));
         t.putInt("sorters", site.sorters.size());
         t.putInt("keep", site.keep.size()); t.putInt("ship", site.ship.size());
+        siteworks(p, site, t);
         return t;
     }
 }

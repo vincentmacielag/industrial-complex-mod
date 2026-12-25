@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.estate;
 
 import java.util.ArrayList;
@@ -266,7 +267,7 @@ public final class LandGrow {
                     if (theirs.stream().anyMatch(t -> land.stream().anyMatch(t::intersects))) continue;
                     site.claims.addAll(other.claims); site.company.putAll(other.company);
                     site.keep.addAll(other.keep); site.ship.addAll(other.ship); site.sent.putAll(other.sent); site.apart.addAll(other.apart); site.inbox.addAll(other.inbox);
-                    site.sorters.addAll(other.sorters);
+                    site.sorters.addAll(other.sorters); site.bought.addAll(other.bought);
                     if (site.name.isEmpty()) site.name = other.name;
                     data.sites.remove(other.id);
                     land.addAll(theirs);
@@ -289,7 +290,7 @@ public final class LandGrow {
             List<Area> empty = List.of(new Area(0, 0, v.side - 1, v.side - 1));
             Fit.Count c = Fit.count(empty, List.of());
             String say = c.say();
-            if (c.big() == 0 && java.util.Arrays.stream(Facility.values()).anyMatch(x -> x.size() == Facility.Size.BIG && Fit.fits(empty, List.of(), x)))
+            if (c.big() == 0 && java.util.Arrays.stream(Facility.values()).anyMatch(x -> net.indcomplex.construct.Catalogue.offered(x.piece) && x.size() == Facility.Size.BIG && Fit.fits(empty, List.of(), x)))
                 say += " Or one big one instead.";
             return new String[]{say, kinds(empty, List.of())};
         });
@@ -298,9 +299,10 @@ public final class LandGrow {
         t.putString("launch", padLine(ow, List.of(a)));
     }
 
-    static String kinds(List<Area> land, List<Area> taken) {
+    public static String kinds(List<Area> land, List<Area> taken) {
         List<String> yes = new ArrayList<>(), no = new ArrayList<>(), big = new ArrayList<>(), small = new ArrayList<>();
         for (Facility f : Facility.values()) {
+            if (!net.indcomplex.construct.Catalogue.offered(f.piece)) continue;
             String name = f.label.toLowerCase(java.util.Locale.ROOT);
             if (!Fit.fits(land, taken, f)) { no.add(name); continue; }
             yes.add(name);

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.power;
 
 import net.indcomplex.client.news.TabletApps;
@@ -57,7 +58,7 @@ public class PowerScreen extends net.indcomplex.client.news.FitScreen {
         int pw = Math.min(width - 14, 430), ph = Math.min(height - 14, 262), px = (width - pw) / 2, py = (height - ph) / 2;
         g.fillGradient(px, py, px + pw, py + ph, 0xFF16263F, 0xFF0B1220);
         g.fill(px, py, px + pw, py + 14, 0xFF0C1016);
-        g.drawString(font, "Power", px + 6, py + 3, 0xFFFFFFFF, false);
+        g.drawString(font, "Town power", px + 6, py + 3, 0xFFFFFFFF, false);
         String bal = st.contains("bal") ? String.format("Bank: $%,d", st.getLong("bal")) : "";
         g.drawString(font, bal, px + pw - 6 - font.width(bal), py + 3, GREEN, false);
         button(g, mx, my, px + pw - 52, py + ph - 18, 46, 13, "Home", false, TabletApps::home);

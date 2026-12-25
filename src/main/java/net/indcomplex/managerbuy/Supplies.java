@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.managerbuy;
 
 import net.indcomplex.business.BizData;
@@ -336,7 +337,7 @@ public final class Supplies {
         data.setDirty();
         if (heldNew.size() > 1) {
             said.clear();
-            said.add("Nothing bought yet for orders " + String.join(", ", heldNew.stream().map(x -> "#" + x).toList()) + ": see My businesses, Staff page.");
+            said.add("Nothing bought yet for orders " + String.join(", ", heldNew.stream().map(x -> "#" + x).toList()) + ": see My Company, Staff page.");
         }
         if (total > 0) {
             String line = "Bought supplies for " + served.size() + (served.size() == 1 ? " order: " : " orders: ") + Money.fmt(total)
@@ -360,7 +361,7 @@ public final class Supplies {
         // the amounts in the words may move from day to day: once per order and kind of reason
         if (say && (before == null || before.charAt(0) != why.charAt(0))) {
             heldNew.add(o.id);
-            said.add("Order #" + o.id + ": " + why.substring(2) + (why.startsWith("h|") ? " Not bought. Approve it in My businesses, Staff page." : ""));
+            said.add("Order #" + o.id + ": " + why.substring(2) + (why.startsWith("h|") ? " Not bought. Approve it in My Company, Staff page." : ""));
         }
     }
 

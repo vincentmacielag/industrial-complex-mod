@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.automation;
 
 import net.indcomplex.economy.Contracts;
@@ -310,7 +311,7 @@ final class RobotJob {
             stuckSince = 0;
             status = tag(o, "fetching material");
             return errand(src, () -> {
-                IItemHandler h = Links.handler(e.level(), src);
+                IItemHandler h = om().supply(e.level(), src);
                 if (h == null) return false;
                 e.carryStock = true;
                 fetch(h, pm, job, left, false);
@@ -368,7 +369,7 @@ final class RobotJob {
             for (Item ins : new Item[]{Machines.CARBIDE_INSERT.get(), Machines.CERAMIC_INSERT.get(), Machines.CBN_INSERT.get()}) items.add(ins);
         for (Item item : items) for (BlockPos p : om().sources(o, item)) {
             if (p.equals(pm.getBlockPos()) || !here(pm.getBlockPos(), p)) continue;
-            IItemHandler h = Links.handler(e.level(), p);
+            IItemHandler h = om().supply(e.level(), p);
             if (h != null && fetch(h, pm, job, left, true)) return p;
         }
         return null;
@@ -555,13 +556,13 @@ final class RobotJob {
             Item item = BuiltInRegistries.ITEM.get(net.minecraft.resources.ResourceLocation.parse(o.item));
             for (BlockPos p : om().sources(o, item)) {
                 if (p.equals(target) || !here(target, p)) continue;
-                IItemHandler h = Links.handler(e.level(), p);
+                IItemHandler h = om().supply(e.level(), p);
                 if (h == null || !take(o, h, target, true)) continue;
                 if (net.indcomplex.shop.Crew.on() && !om().robotReserve("crate:" + o.id, e)) break;
                 om().take(e, o);
                 status = tag(o, "loading");
                 return errand(p, () -> {
-                    IItemHandler from = Links.handler(e.level(), p);
+                    IItemHandler from = om().supply(e.level(), p);
                     if (from == null) return false;
                     e.carryStock = false;
                     take(o, from, target, false);

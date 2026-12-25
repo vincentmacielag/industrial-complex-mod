@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.vehicles;
 
 import net.indcomplex.IndComplex;
@@ -55,7 +56,14 @@ public final class RideCamera {
     private static Vec3 pivot(VehicleBase v, Entity rider, float pt) {
         Vec3 eye = rider.getEyePosition(pt), at = v.getPosition(pt);
         Vec3 top = new Vec3(at.x, Math.max(eye.y, at.y + v.getBbHeight() + 0.6) + Math.min(6, distanceFor(v) * 0.2), at.z);
-        return clear(v, eye, top) > 0.98 ? top : eye;
+        Vec3 at2 = clear(v, eye, top) > 0.98 ? top : eye;
+        for (int i = 0; i < 8 && buried(v, at2); i++) at2 = at2.add(0, 1, 0);
+        return at2;
+    }
+    private static boolean buried(Entity v, Vec3 p) {
+        net.minecraft.core.BlockPos b = net.minecraft.core.BlockPos.containing(p);
+        var shape = v.level().getBlockState(b).getVisualShape(v.level(), b, net.minecraft.world.phys.shapes.CollisionContext.of(v));
+        return !shape.isEmpty() && shape.bounds().move(b).inflate(0.1).contains(p);
     }
     /** free part (0..1) of the straight line a -> b */
     private static double clear(Entity v, Vec3 a, Vec3 b) {

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.estate;
 
 import net.indcomplex.client.news.FitScreen;
@@ -27,6 +28,8 @@ final class SiteScreen extends FitScreen {
     private EditBox name;
     private int picked, side = 2, depth = 1;
     private boolean adding, confirm;
+    private boolean works, water;
+    private final java.util.Set<String> ticked = new java.util.LinkedHashSet<>();
     private String say = "";
     private boolean good;
     private int retry;
@@ -86,6 +89,7 @@ final class SiteScreen extends FitScreen {
         int x = left(), y = top();
         if (!st.contains("claim")) { button("Close", x + PX + 128, y + 236, 62, this::onClose); return; }
         boolean owner = st.getBoolean("owner");
+        button("Helipad", x + PX + 96, y + 2, 52, () -> net.indcomplex.client.ship.FlightClient.openParcel(st.getInt("claim")));
         ListTag sites = st.getList("sites", Tag.TAG_INT);
         if (sites.size() > 1) {
             button("<", x + PX + 154, y + 2, 16, () -> other(-1));
@@ -97,13 +101,14 @@ final class SiteScreen extends FitScreen {
         name.setMaxLength(32);
         name.setValue(typed);
         name.setHint(Component.literal("Name this site"));
+        if (works) { worksPage(x, y, owner); return; }
         button("Rename", x + PX + PW - 54, y + 18, 54, () -> { CompoundTag t = args(); t.putString("name", name.getValue()); SiteClient.send("name", t); }).active = owner;
 
         CompoundTag b = building();
         if (b != null) {
             ListTag cos = st.getList("companies", Tag.TAG_COMPOUND);
             String now = b.getString("biz");
-            button("Run by: " + companyName(now), x + PX, y + 140, PW, () -> {
+            button("Who may use it: " + (now.isEmpty() ? "as the land" : companyName(now)), x + PX, y + 140, PW, () -> {
                 int i = -1;
                 for (int k = 0; k < cos.size(); k++) if (cos.getCompound(k).getString("id").equals(now)) i = k;
                 CompoundTag t = args(); t.putInt("building", b.getInt("id"));
@@ -144,8 +149,64 @@ final class SiteScreen extends FitScreen {
         net.indcomplex.client.MenuUi.why(button("Join plot", x + MX, y + 236, 76, () -> send("join")), owner, "Only the plot's owner can do this.");
         net.indcomplex.client.MenuUi.why(addRenderableWidget(net.indcomplex.client.MenuUi.sure("Hire sorter", "Pay $" + st.getInt("sorterFee") + "?", x + MX + 79, y + 236, 76, 16, () -> send("hire"))), owner, "Only the plot's owner can hire.");
         button("To hangar", x + MX + 158, y + 236, 72, () -> send("send"));
-        button("Build here", x + PX, y + 236, 94, () -> BuildClient.open(st.getInt("claim")));
+        button("Build here", x + PX, y + 236, 66, () -> BuildClient.open(st.getInt("claim")));
+        net.indcomplex.client.MenuUi.why(button("Site works", x + PX + 68, y + 236, 68, () -> { works = true; adding = false; st.remove("offer"); say = ""; rebuildWidgets(); }),
+                st.getBoolean("works_on"), "Site works are switched off on this server.");
+        button("Close", x + PX + 138, y + 236, 52, this::onClose);
+    }
+
+    private long total() {
+        long sum = 0;
+        for (Tag x : st.getList("items", Tag.TAG_COMPOUND)) if (ticked.contains(((CompoundTag) x).getString("key"))) sum += ((CompoundTag) x).getLong("price");
+        return sum;
+    }
+
+    private void worksPage(int x, int y, boolean owner) {
+        ListTag items = st.getList("items", Tag.TAG_COMPOUND);
+        int row = y + 50;
+        for (Tag tag : items) {
+            CompoundTag i = (CompoundTag) tag;
+            String key = i.getString("key"), why = i.getString("why");
+            boolean done = i.getBoolean("done"), tick = ticked.contains(key);
+            if (done || !why.isEmpty()) ticked.remove(key);
+            String end = done ? "Done" : why.isEmpty() ? money(i.getLong("price")) : "-";
+            Button b = button((tick && !done ? "[x] " : "[ ] ") + i.getString("label") + "  " + end, x + PX, row, PW, () -> {
+                if (!ticked.remove(key)) {
+                    ticked.add(key);
+                    // the whole plot and round the buildings are the same work
+                    if (key.equals("level")) ticked.remove("around");
+                    if (key.equals("around")) ticked.remove("level");
+                }
+                rebuildWidgets();
+            });
+            net.indcomplex.client.MenuUi.why(b, owner && !done && why.isEmpty(), !owner ? "Only the plot's owner can do this." : done ? "This is done already." : why);
+            row += 17;
+        }
+        button("Also fill water: " + (water ? "yes" : "no"), x + PX, row, PW, () -> { water = !water; rebuildWidgets(); }).active = owner;
+        boolean busy = st.getBoolean("busy");
+        net.indcomplex.client.MenuUi.why(button(ticked.isEmpty() ? "Survey (tick above)" : "Survey: about " + money(total()), x + PX, row + 19, PW, () -> {
+            CompoundTag t = args(); t.putInt("on", st.getInt("on")); t.putBoolean("water", water);
+            ListTag l = new ListTag();
+            for (String k : ticked) l.add(net.minecraft.nbt.StringTag.valueOf(k));
+            t.put("items", l);
+            ticked.clear();
+            SiteClient.send("works", t);
+        }), owner && !busy && !ticked.isEmpty(), !owner ? "Only the plot's owner can do this." : busy ? "A build order is open on this piece: finish or cancel it in Sites." : "Tick something first.");
+        int waiting = st.getInt("waiting");
+        net.indcomplex.client.MenuUi.why(button(waiting > 0 ? "Lay drives (free): " + waiting : "Lay drives (free)", x + MX, y + 236, 112, () -> send("drive")),
+                owner && waiting > 0, !owner ? "Only the plot's owner can do this." : "New buildings get their drive on their own.");
+        net.indcomplex.client.MenuUi.why(button("Try the road again", x + MX + 116, y + 236, 114, () -> send("retryroad")),
+                owner && st.getBoolean("noway"), !owner ? "Only the plot's owner can do this." : "No road or drive has failed here.");
+        button("Back", x + PX, y + 236, 94, () -> { works = false; say = ""; rebuildWidgets(); });
         button("Close", x + PX + 128, y + 236, 62, this::onClose);
+    }
+
+    private void line(GuiGraphics g, int x0, int y0, int x1, int y1, int color) {
+        int n = Math.max(1, Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)));
+        for (int i = 0; i <= n; i++) {
+            int px = x0 + (x1 - x0) * i / n, py = y0 + (y1 - y0) * i / n;
+            g.fill(px - 1, py - 1, px + 1, py + 1, color);
+        }
     }
 
     private void other(int step) {
@@ -211,12 +272,29 @@ final class SiteScreen extends FitScreen {
             int w = gx(a.x1() + 1) - gx(a.x0()), h = gz(a.z1() + 1) - gz(a.z0());
             if (w >= 24 && h >= 8) g.drawString(font, font.plainSubstrByWidth(b.getString("label"), w - 3), gx(a.x0()) + 2, gz(a.z0()) + (h - 7) / 2, 0xFF0F172A, false);
         }
+        if (works) for (Tag t : st.getList("items", Tag.TAG_COMPOUND)) {
+            CompoundTag i = (CompoundTag) t;
+            if (!ticked.contains(i.getString("key"))) continue;
+            for (Tag r : i.getList("rects", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) r), 0x40FBBF24, 0xFFFBBF24);
+        }
+        for (Tag t : st.getList("routes", Tag.TAG_INT_ARRAY)) {
+            int[] a = ((net.minecraft.nbt.IntArrayTag) t).getAsIntArray();
+            for (int i = 0; i + 3 < a.length; i += 2) line(g, gx(a[i]), gz(a[i + 1]), gx(a[i + 2]), gz(a[i + 3]), 0xFFE5E7EB);
+        }
         int me = gx(st.getInt("px")), mz = gz(st.getInt("pz"));
         g.fill(me - 2, mz - 2, me + 3, mz + 3, 0xFF000000); g.fill(me - 1, mz - 1, me + 2, mz + 2, 0xFFFDE047);
         g.disableScissor();
-        g.drawString(font, "North is up. Click a building.", ox, oy + VH + 3, 0xFF64748B, false);
+        g.drawString(font, works ? "North is up. White lines: roads and drives." : "North is up. Click a building.", ox, oy + VH + 3, 0xFF64748B, false);
 
         int tx = x + PX, ty = y + 39;
+        if (works) {
+            g.drawString(font, font.plainSubstrByWidth(st.getString("on_name"), PW), tx, ty, 0xFFFFFFFF, false);
+            if (!say.isEmpty()) text(g, say, tx, y + 215, good ? 0xFF86EFAC : 0xFFFCA5A5, 2);
+            else if (!st.getString("road_note").isEmpty()) text(g, st.getString("road_note"), tx, y + 207, 0xFFFDE047, 3);
+            else text(g, "Nothing is charged until you press Confirm in Sites.", tx, y + 215, 0xFF94A3B8, 2);
+            for (var w : renderables) w.render(g, mx, my, pt);
+            return;
+        }
         ty = text(g, st.getString("used"), tx, ty, 0xFFFFFFFF, 3);
         ty = text(g, st.getString("size") + ". Sorters: " + st.getInt("sorters") + ".", tx, ty, 0xFFCBD5E1, 2);
         CompoundTag b = building();
@@ -240,6 +318,7 @@ final class SiteScreen extends FitScreen {
 
     @Override protected boolean click(double mx, double my, int button) {
         if (super.click(mx, my, button)) return true;
+        if (works) return false;
         for (Tag t : st.getList("buildings", Tag.TAG_COMPOUND)) {
             CompoundTag b = (CompoundTag) t;
             Area a = Area.fromTag(b);

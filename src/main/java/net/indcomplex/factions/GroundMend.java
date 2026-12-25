@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.factions;
 
 import net.indcomplex.IndComplex;
@@ -449,7 +450,7 @@ public final class GroundMend {
     }
     private static final List<int[]> NEVER_LIST = Arrays.asList(NEVER);
 
-    private static boolean nearNever(int x, int z) {
+    public static boolean nearNever(int x, int z) {
         for (int[] b : NEVER) if (x >= b[0] - 8 && x <= b[2] + 8 && z >= b[1] - 8 && z <= b[3] + 8) return true;
         return false;
     }

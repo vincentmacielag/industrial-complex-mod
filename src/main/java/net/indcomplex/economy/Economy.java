@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.economy;
 
 import com.mojang.brigadier.arguments.LongArgumentType;
@@ -80,7 +81,7 @@ public final class Economy {
     private static void login(PlayerEvent.PlayerLoggedInEvent e) {
         if (!(e.getEntity() instanceof ServerPlayer p)) return;
         EconData d = EconData.get(p.server);
-        d.names.put(p.getUUID(), p.getGameProfile().getName());
+        d.name(p);
         if (!d.hasAccount(p.getUUID())) {
             d.bal.put(p.getUUID(), EconData.START_BALANCE);
             d.log(p.getUUID(), "D" + Bank.day(p.server) + "  +$1,000  Welcome bonus");

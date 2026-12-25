@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.economy;
 
 import net.indcomplex.IndComplex;
@@ -89,7 +90,7 @@ public final class OrderPay {
         if (!seen.add(it)) return;
         Job best = null; MachineType bm = null;
         for (Job j : Jobs.all()) {
-            if (j.output().get() != it || Jobs.SIDE.contains(j.id())) continue;
+            if (j.output().get() != it || Jobs.SIDE.contains(j.id()) || j.kind() == MachineType.Kind.ROLL) continue;
             MachineType m = cheapest(j);
             if (m != null && (bm == null || net.indcomplex.machine.ListPaid.old(m) < net.indcomplex.machine.ListPaid.old(bm))) { best = j; bm = m; }
         }
@@ -104,6 +105,8 @@ public final class OrderPay {
             if (alts.length > 0) walk(alts[0].getItem(), seen, used);
         }
     }
+
+    public static Set<MachineType> chainForCheck(String item) { return chain(item); }
 
     /** Machines of the whole chain (for a ship: of all the parts the dock takes). */
     static Set<MachineType> chain(String item) {
@@ -130,7 +133,7 @@ public final class OrderPay {
     private static double cost(Item it, double n, long day, Map<MachineType.Kind, Double> secs, int depth) {
         String id = BuiltInRegistries.ITEM.getKey(it).toString();
         Job job = null;
-        for (Job j : Jobs.all()) if (j.output().get() == it && !Jobs.SIDE.contains(j.id()) && cheapest(j) != null) { job = j; break; }
+        for (Job j : Jobs.all()) if (j.output().get() == it && !Jobs.SIDE.contains(j.id()) && j.kind() != MachineType.Kind.ROLL && cheapest(j) != null) { job = j; break; }
         if (depth > 0 && !soldBy(id).isEmpty() || job == null || depth > 8) {
             long best = Long.MAX_VALUE;
             for (String sup : soldBy(id)) for (long d = day; d < day + 60; d++) if (Catalog.sells(sup, id, d)) { best = Math.min(best, Catalog.unit(sup, id, d, 1)); break; }

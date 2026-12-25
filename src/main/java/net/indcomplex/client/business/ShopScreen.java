@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.business;
 
 import net.minecraft.client.gui.GuiGraphics;
@@ -64,7 +65,7 @@ public class ShopScreen extends PanelScreen {
             if (sales.isEmpty()) text(g, "No sales yet.", px + 12, top + 14, DIM);
         } else {
             if (list.isEmpty()) {
-                text(g, lv > 0 ? "The shelves are empty. Hold an item and press \"Stock hand stack\"." : "Nothing for sale right now.", px + 14, top + 8, DIM);
+                text(g, lv > 0 ? "The shelves are empty. Hold an item and press \"Stock hand\"." : "Nothing for sale right now.", px + 14, top + 8, DIM);
             }
             for (int i = 0; i < list.size(); i++) {
                 CompoundTag c = list.getCompound(i);
@@ -84,7 +85,7 @@ public class ShopScreen extends PanelScreen {
                     long step = Math.max(1, Math.round(price * 0.05));
                     button(g, mx, my, px + 298, y + 2, 20, 15, "-", true, () -> act("shop_price", a -> { a.putInt("i", idx); a.putLong("price", Math.max(1, price - (hasShiftDown() ? step * 5 : step))); }));
                     button(g, mx, my, px + 320, y + 2, 20, 15, "+", true, () -> act("shop_price", a -> { a.putInt("i", idx); a.putLong("price", price + (hasShiftDown() ? step * 5 : step)); }));
-                    button(g, mx, my, px + 344, y + 2, 44, 15, "Take", stock > 0, () -> act("shop_take", a -> { a.putInt("i", idx); a.putInt("n", 64); }));
+                    button(g, mx, my, px + 344, y + 2, 44, 15, "Take 64", stock > 0, () -> act("shop_take", a -> { a.putInt("i", idx); a.putInt("n", 64); }));
                     button(g, mx, my, px + 392, y + 2, 28, 15, "X", stock == 0, BTN_BAD, BTN_BAD_HI, () -> act("shop_del", a -> a.putInt("i", idx)));
                     if (ref > 0 && mx >= px + 232 && mx < px + 292 && my >= y && my < y + 19) g.drawString(font, "market " + money(ref), px + 300, y - 8, AMBER, false);
                 }
@@ -96,8 +97,10 @@ public class ShopScreen extends PanelScreen {
         if (lv >= 1) {
             ItemStack hand = st.contains("hand") ? stack(st.getCompound("hand")) : ItemStack.EMPTY;
             boolean has = !hand.isEmpty();
-            go(g, mx, my, px + 10, by, 112, 16, has ? "Stock hand stack (" + st.getInt("handN") + ")" : "Hold an item to stock", has, () -> act("shop_stock", a -> a.putBoolean("one", false)));
+            go(g, mx, my, px + 10, by, 112, 16, has ? "Stock hand (" + st.getInt("handN") + ")" : "Hold an item to stock", has, () -> act("shop_stock", a -> a.putBoolean("one", false)));
             button(g, mx, my, px + 126, by, 62, 16, "Stock 1", has, () -> act("shop_stock", a -> a.putBoolean("one", true)));
+            button(g, mx, my, px + 228, by + 19, 108, 16, "Stock all of this", has, () -> act("shop_stock", a -> a.putBoolean("all", true)));
+            if (lv >= 2) button(g, mx, my, px + 340, by + 19, 80, 16, "Restock all", !list.isEmpty(), () -> act("shop_restock", a -> {}));
             button(g, mx, my, px + 192, by, 70, 16, showSales ? "Back to shelves" : "Sales log", true, () -> showSales = !showSales);
             if (lv >= 2) {
                 button(g, mx, my, px + 266, by, 70, 16, open ? "Close shop" : "Open shop", true, open ? BTN_BAD : BTN_GO, open ? BTN_BAD_HI : BTN_GO_HI, () -> act("shop_open", a -> a.putBoolean("open", !open)));
@@ -109,7 +112,7 @@ public class ShopScreen extends PanelScreen {
                 if (!nameSet) { nameBox.setValue(st.getString("name")); nameSet = true; }
                 button(g, mx, my, px + 154, by + 19, 70, 16, "Set sign", true, () -> act("shop_name", a -> a.putString("name", nameBox.getValue())));
                 text(g, st.getBoolean("used") ? "Today's passing customers are used up: 24 sales a day per owner." : "- / + price. Customers pay max 85% of today's cheapest shop price.", px + 10, by + 40, DIM);
-            } else text(g, st.getBoolean("used") ? "Today's passing customers are used up: 24 sales a day per owner." : "You can stock shelves here. Partners and owners set prices.", px + 10, by + 24, DIM);
+            } else text(g, st.getBoolean("used") ? "Today's passing customers are used up: 24 sales a day per owner." : "You can stock shelves here. Partners and owners set prices.", px + 10, by + 40, DIM);
         } else {
             text(g, "Prices are what this shop charges. You pay from: " + st.getString("pay") + ".", px + 10, by + 4, DIM);
             text(g, "Sold so far: " + money(st.getLong("total")), px + 10, by + 18, DIM);

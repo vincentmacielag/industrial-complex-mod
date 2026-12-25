@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.desert;
 
 import com.mojang.brigadier.arguments.StringArgumentType;
@@ -66,6 +67,12 @@ public final class Desert {
     }
 
     // ------------------------------------------------------------------ build jobs
+    public static List<BlockPos> sitePositions(ServerLevel lv) {
+        List<BlockPos> out = new java.util.ArrayList<>();
+        for (DesertData.Site s : DesertData.get(lv.getServer()).sites) out.add(s.pos);
+        return out;
+    }
+
     static final class Job {
         String kind, name; BlockPos centre; long seed; boolean market; int size, T, n, idx, phase; long since = -1; DesertData.Site site;
         final List<Pen.Spot> spots = new ArrayList<>();

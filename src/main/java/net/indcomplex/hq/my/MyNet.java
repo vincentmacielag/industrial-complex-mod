@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.hq.my;
 
 import net.indcomplex.IndComplex;
@@ -33,7 +34,7 @@ import java.util.function.Consumer;
 public final class MyNet {
     private MyNet() {}
 
-    private static final String OFF = "\"My businesses\" is switched off on this server.";
+    private static final String OFF = "\"My Company\" is switched off on this server.";
 
     /** Set by the client at startup; stays a no-op on a dedicated server. */
     public static Consumer<CompoundTag> clientHandler = d -> {};
@@ -98,6 +99,25 @@ public final class MyNet {
                 return;
             }
             case "parent" -> { GroupNet.open(p); return; }
+            case "move", "rename" -> {
+                Outcome o = action.equals("move") ? Assign.move(p, d.getString("key"), d.getString("to")) : Assign.rename(p, d.getString("key"), d.getString("to"));
+                say = o.say();
+                ok = o.ok();
+            }
+            case "paywith" -> {
+                String id = d.getString("to").startsWith("b:") ? d.getString("to").substring(2) : "";
+                net.indcomplex.business.BizData bd = net.indcomplex.business.BizData.get(p.server);
+                net.indcomplex.business.BizData.Biz b = bd.biz.get(id);
+                if (b == null || b.role(p.getUUID()) < 0) { say = "You are not in that company."; ok = false; break; }
+                bd.payAs.put(p.getUUID(), id);
+                bd.setDirty();
+                say = "You now pay with " + b.name + ". Company bank changes it back.";
+            }
+            case "money" -> {
+                Outcome o = CompanyPage.money(p, account, d.getString("to"), d.getLong("n"));
+                say = o.say();
+                ok = o.ok();
+            }
             case "order" -> {   // the player's own robots, the same order as the shop computer's "New order"
                 String item = d.getString("item");
                 int qty = d.getInt("qty");
@@ -115,7 +135,10 @@ public final class MyNet {
                         Outcome o;
                         try {
                             if (d.getString("line").equals(Places.BUY)) o = Places.press(p, place, d.getString("do"), d.getCompound("args"));
-                            else if (own != null && own.on() && (own.id().equals("oil") || own.id().equals("sites"))) o = own.act(p, account, d.getString("do"), d.getCompound("args"));
+                            else if (own != null && own.on() && (own.id().equals("oil") || own.id().equals("sites"))) {
+                                Places.Place on = place;
+                                o = Payer.on(p, on, Payer.of(p, on.account), () -> own.act(p, on.account, d.getString("do"), d.getCompound("args")));
+                            }
                             else o = Outcome.no("That is not available to you.");
                         } catch (Exception ex) {
                             IndComplex.LOG.error("[places] {} failed", d.getString("do"), ex);
@@ -129,7 +152,11 @@ public final class MyNet {
                 Line line = Lines.get(d.getString("line"));
                 if (line == null || !line.on() || !MyState.mine(p, account) || !MyState.runs(line, p, account)) { say = "That is not available any more."; ok = false; break; }
                 Outcome o;
-                try { o = line.act(p, account, d.getString("do"), d.getCompound("args")); }
+                Places.Place on = place;
+                try {
+                    o = on == null ? line.act(p, d.getString("account"), d.getString("do"), d.getCompound("args"))
+                            : Payer.on(p, on, Payer.of(p, on.account), () -> line.act(p, on.account, d.getString("do"), d.getCompound("args")));
+                }
                 catch (Exception ex) {
                     IndComplex.LOG.error("[manage] {} {} failed", line.id(), d.getString("do"), ex);
                     o = Outcome.no("Something went wrong.");
@@ -139,12 +166,12 @@ public final class MyNet {
             }
             default -> { return; }
         }
-        if (action.equals("act") || action.equals("order")) MyState.changed();
+        if (action.equals("act") || action.equals("money") || action.equals("order") || action.equals("paywith") || action.equals("move") || action.equals("rename")) MyState.changed();
         CompoundTag state = null;
         if (Places.on() && !d.getString("place").isEmpty()) {
             Places.Place q = Places.find(p, d.getString("place"));
             if (q != null) state = Places.state(p, q, page.isEmpty() ? "JOBS" : page, say, ok);
-            else if (say.isEmpty()) { say = "That place is not yours any more."; ok = false; }
+            else if (say.isEmpty()) { say = "That facility is not yours any more."; ok = false; }
             if (state == null) account = "";
         }
         state = state != null ? state : MyState.state(p, account, page, say, ok);

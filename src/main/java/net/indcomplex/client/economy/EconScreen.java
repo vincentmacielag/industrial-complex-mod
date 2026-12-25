@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.economy;
 
 import net.indcomplex.core.Companies;
@@ -566,7 +567,7 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
         }
         g.disableScissor();
         scrollbar(g, x + w - 3, ly, lh, rows.size(), vis, off);
-        if (rows.isEmpty()) txt(g, finding ? "Nothing you can sell matches." : person ? "Nothing in your inventory interests them." : "Nothing in your inventory can be sold.", x + 8, ly + 8, DIM);
+        if (rows.isEmpty()) txt(g, finding ? "Nothing you can sell matches." : person ? "Nothing in your inventory interests them." : "Nothing in your inventory can be sold. Carry finished goods here first.", x + 8, ly + 8, DIM);
         txt(g, "Graded parts pay A x1.3, B x1.0, C x0.75, uninspected x0.9", x, y + h - 10, 0xFF5E6B80);
         if (other > 0) txtR(g, other + " stack" + (other > 1 ? "s" : "") + " unsellable", x + w, y + h - 10, 0xFF5E6B80);
     }
@@ -680,7 +681,7 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
         CompoundTag c = null;
         for (CompoundTag k : list) if (k.getInt("cid") == selContract) c = k;
         if (list.isEmpty()) {
-            txt(g, "No contracts here.", x + 8, ly + 8, TEXT);
+            txt(g, "No contracts here. Look again after the next game day.", x + 8, ly + 8, TEXT);
             List<String> on = new ArrayList<>();
             if (sectioned && !ContractView.section.equals("all")) on.add(ContractView.sectionLabel(ContractView.section));
             if (!ContractView.filter.equals("all")) on.add(ContractView.filter.equals("open") ? "Open" : "Mine");
@@ -1121,7 +1122,7 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
         // history
         int rx = x + lw + 10, rw = w - lw - 10;
         txt(g, "RECENT", rx, y, BLUE);
-        button(g, mx, my, rx + rw - 90, y - 3, 90, 13, "Business desk", false, true, () -> net.indcomplex.client.business.BizClient.openApp());
+        button(g, mx, my, rx + rw - 90, y - 3, 90, 13, "Company desk", false, true, () -> net.indcomplex.client.business.BizClient.openApp());
         g.fill(rx, y + 12, rx + rw, y + h, 0xFF10151C);
         ListTag hist = st.getList("hist", Tag.TAG_STRING);
         int rows = Math.min(hist.size(), (h - 14) / 10);

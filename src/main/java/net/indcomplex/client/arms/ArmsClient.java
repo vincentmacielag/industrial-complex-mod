@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.arms;
 
 import net.indcomplex.IndComplex;
@@ -28,7 +29,7 @@ public final class ArmsClient {
     private ArmsClient() {}
 
     @SubscribeEvent static void setup(FMLClientSetupEvent e) {
-        e.enqueueWork(() -> TabletApps.add(32, "defense", "Defense", 0xFF6B7A2E,
+        e.enqueueWork(() -> TabletApps.add(32, "defense", "Arms deals", 0xFF6B7A2E,
                 () -> { var it = BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", "carbine")); return it == Items.AIR ? new ItemStack(Items.IRON_SWORD) : new ItemStack(it); },
                 () -> PacketDistributor.sendToServer(new Arms.ActPayload("open", "buy")), () -> 0));
     }

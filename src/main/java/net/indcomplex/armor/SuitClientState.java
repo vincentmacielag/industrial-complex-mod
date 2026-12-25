@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.armor;
 
 /** Client copy of the suit ability state (cooldown end times in game ticks), filled by SuitAbilities.SuitSync. Plain statics, safe on both sides. */

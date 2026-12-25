@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.campus;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -32,6 +33,7 @@ final class Work {
 
     /** The height the ground is brought to: the floor, sloping back to the generator's ground over the outer blocks. */
     static int target(Order o, int x, int z) {
+        if (o.works()) return o.floorY;
         int band = o.preset.isEmpty() ? 3 : CrewRates.SLOPE;
         int d = Math.min(Math.min(x - o.x0, o.x1 - x), Math.min(z - o.z0, o.z1 - z));
         if (d >= band) return o.floorY;
@@ -39,12 +41,26 @@ final class Work {
         return (int) Math.round(gen(o, x, z) * (1 - t) + o.floorY * t);
     }
 
+    static int target(Order o, Slot s, int x, int z) {
+        if (!o.works()) return o.preset.isEmpty() && net.indcomplex.core.Lanes.on("siteworks") && (s.kind.equals("road") || s.kind.equals("parking")) ? o.floorY : target(o, x, z);
+        int d = Math.min(Math.min(x - s.x0, s.x1 - x), Math.min(z - s.z0, s.z1 - z));
+        if (s.kind.equals("parking") || d >= CrewRates.SLOPE) return s.floorY;
+        double t = Math.max(0, d) / (double) CrewRates.SLOPE;
+        return (int) Math.round(gen(o, x, z) * (1 - t) + s.floorY * t);
+    }
+
     /** Is something in this column that is not the crew's to remove? Marks it, so the column is left alone from then on. */
     static boolean theirs(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int z, int from, boolean markOursAtTarget) {
-        int i = index(o, x, z), g = gen(o, x, z), t = target(o, x, z);
+        return theirs(lv, o, logs, x, z, from, markOursAtTarget, target(o, x, z));
+    }
+
+    private static boolean theirs(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int z, int from, boolean markOursAtTarget, int t) {
+        int i = index(o, x, z), g = gen(o, x, z);
         BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
         for (int y = Ground.top(lv, x, z); y >= from; y--) {
             BlockState s = lv.getBlockState(q.set(x, y, z));
+            if (o.works() && !o.water() && y >= Math.min(g, t) - 2 && s.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) { o.hard.set(i); return true; }
+            if (o.works() && Works.planted(lv, q, s)) { o.hard.set(i); return true; }
             if (Ground.soft(s)) continue;
             if (!s.hasBlockEntity()) {
                 if (s.is(BlockTags.LOGS) && logs.contains(q.asLong())) continue;
@@ -87,9 +103,13 @@ final class Work {
     }
 
     /** Cuts and fills one column to its target height. */
-    static int level(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int z) {
-        int t = target(o, x, z);
-        if (kept(o, index(o, x, z)) || theirs(lv, o, logs, x, z, Math.min(t, gen(o, x, z)) - 12, false)) return 0;
+    static int level(ServerLevel lv, Order o, LongOpenHashSet logs, Slot slot, int x, int z) {
+        return cut(lv, o, logs, x, z, target(o, slot, x, z));
+    }
+
+    /** Cuts and fills one column to height t. */
+    private static int cut(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int z, int t) {
+        if (kept(o, index(o, x, z)) || theirs(lv, o, logs, x, z, Math.min(t, gen(o, x, z)) - 12, false, t)) return 0;
         int n = 0;
         BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
         for (int y = Ground.top(lv, x, z); y > t; y--) {
@@ -99,8 +119,108 @@ final class Work {
             n++;
         }
         n += fill(lv, x, t, z);
-        if (lv.getBlockState(q.set(x, t, z)).is(Blocks.DIRT)) { lv.setBlock(q, Blocks.GRASS_BLOCK.defaultBlockState(), FLAGS); n++; }
+        BlockState top = lv.getBlockState(q.set(x, t, z)), like = cover(lv, o);
+        if (bare(top) && !top.is(like.getBlock())) { lv.setBlock(q, like, FLAGS); n++; }
         return n;
+    }
+
+    static boolean bare(BlockState s) {
+        return s.is(Blocks.DIRT) || s.is(Blocks.GRAVEL) || s.is(BlockTags.BASE_STONE_OVERWORLD);
+    }
+
+    private static final Map<Order, BlockState> COVERS = new java.util.WeakHashMap<>();
+
+    private static BlockState cover(ServerLevel lv, Order o) {
+        return COVERS.computeIfAbsent(o, k -> Works.cover(lv, o.x0, o.z0, o.x1, o.z1));
+    }
+
+    static int fillHole(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int z) {
+        int g = gen(o, x, z);
+        if (kept(o, index(o, x, z)) || theirs(lv, o, logs, x, z, g - 12, false)) return 0;
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        int y = Ground.top(lv, x, z);
+        boolean lava = lv.getBlockState(q.set(x, y, z)).getFluidState().is(net.minecraft.tags.FluidTags.LAVA);
+        // lava that lies above the natural height (a pool on a slope) goes too
+        int to = lava ? Math.max(g, y) : g;
+        while (y > g - 13 && Ground.soft(lv.getBlockState(q.set(x, y, z)))) y--;
+        int n = lava || y <= g - 2 ? fill(lv, x, to, z) : 0;
+        if (lava) n += rim(lv, o, logs, x, to, z);
+        return n;
+    }
+
+    private static int rim(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int t, int z) {
+        int n = 0;
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        for (int dx = -2; dx <= 2; dx++)
+            for (int dz = -2; dz <= 2; dz++) {
+                int px = x + dx, pz = z + dz;
+                if (!inBox(o, px, pz) || kept(o, index(o, px, pz))) continue;
+                int y = Ground.top(lv, px, pz);
+                if (Math.abs(y - t) > 1 || !lv.getBlockState(q.set(px, y, pz)).is(Blocks.STONE) || theirs(lv, o, logs, px, pz, y - 4, false)) continue;
+                lv.setBlock(q, Blocks.GRASS_BLOCK.defaultBlockState(), FLAGS);
+                n++;
+            }
+        return n;
+    }
+
+    static boolean idle(ServerLevel lv, Order o, String kind, int x, int z) {
+        if (!inBox(o, x, z)) return true;
+        if (kind.equals("smooth")) return eased(o, x, z, ChunkGate.sea(lv)) == Integer.MIN_VALUE;
+        if (!kind.equals("fill")) return false;
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        int y = Ground.top(lv, x, z), g = gen(o, x, z);
+        if (lv.getBlockState(q.set(x, y, z)).getFluidState().is(net.minecraft.tags.FluidTags.LAVA)) return false;
+        while (y > g - 13 && Ground.soft(lv.getBlockState(q.set(x, y, z)))) y--;
+        return y > g - 2;
+    }
+
+    static int eased(Order o, int x, int z, int sea) {
+        int g = gen(o, x, z), sum = 0, n = 0;
+        boolean steep = false;
+        for (int dx = -3; dx <= 3; dx++) for (int dz = -3; dz <= 3; dz++) {
+            int h = gen(o, Math.max(o.x0, Math.min(o.x1, x + dx)), Math.max(o.z0, Math.min(o.z1, z + dz)));
+            sum += h; n++;
+            if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1 && Math.abs(h - g) >= 2) steep = true;
+        }
+        if (!steep) return Integer.MIN_VALUE;
+        int t = Math.max(g - 4, Math.min(g + 4, (int) Math.round(sum / (double) n)));
+        return g >= sea ? Math.max(t, sea) : Integer.MIN_VALUE;
+    }
+
+    static int smooth(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int z) {
+        int t = eased(o, x, z, ChunkGate.sea(lv));
+        if (t == Integer.MIN_VALUE || kept(o, index(o, x, z))) return 0;
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        int y = Ground.top(lv, x, z);
+        while (y > lv.getMinBuildHeight() && Ground.soft(lv.getBlockState(q.set(x, y, z)))) y--;
+        // only ground that is still as nature made it: a pad or a yard is not touched
+        return Math.abs(y - gen(o, x, z)) > 1 ? 0 : cut(lv, o, logs, x, z, t);
+    }
+
+    static int lamp(ServerLevel lv, Order o, LongOpenHashSet logs, int x, int z) {
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        int y = Ground.top(lv, x, z);
+        while (y > lv.getMinBuildHeight() && Ground.soft(lv.getBlockState(q.set(x, y, z)))) y--;
+        BlockState under = lv.getBlockState(q.set(x, y, z));
+        if (o.works() && Works.planted(lv, q.set(x, y + 1, z), lv.getBlockState(q))) return 0;
+        q.set(x, y, z);
+        if (under.hasBlockEntity() || !under.blocksMotion() || !(Ground.earth(under) || Ground.OURS.contains(under.getBlock()))) return 0;
+        for (int k = 1; k <= 7; k++) {
+            BlockState s = lv.getBlockState(q.set(x, y + k, z));
+            if (!Ground.soft(s) || !s.getFluidState().isEmpty()) return 0;
+        }
+        net.indcomplex.world.Lamps.street((p, s) -> lv.setBlock(p, s, FLAGS), new BlockPos(x, y + 1, z), net.minecraft.core.Direction.NORTH);
+        return 1;
+    }
+
+    static int base(ServerLevel lv, int x, int z) {
+        BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        int y = Ground.top(lv, x, z);
+        for (; y > lv.getMinBuildHeight(); y--) {
+            BlockState s = lv.getBlockState(q.set(x, y, z));
+            if (Ground.earth(s) && !Ground.soft(s) || Ground.OURS.contains(s.getBlock())) break;
+        }
+        return y;
     }
 
     private static int fill(ServerLevel lv, int x, int t, int z) {
@@ -117,8 +237,12 @@ final class Work {
 
     /** Road, parking, power yard or fence on one column. gate = cells that open and shut, filled for a fence. */
     static int surface(ServerLevel lv, Order o, LongOpenHashSet logs, Slot s, int x, int z) {
-        int t = target(o, x, z);
-        if (!inBox(o, x, z) || kept(o, index(o, x, z)) || theirs(lv, o, logs, x, z, t - 4, true)) return 0;
+        if (!inBox(o, x, z)) return 0;
+        boolean loose = o.works() && s.kind.equals("fence");
+        // a works fence leaves a gateway where a road or drive goes through
+        if (loose && net.indcomplex.land.PlotRoads.onRoad(lv, x, z)) return 0;
+        int t = loose ? base(lv, x, z) : target(o, s, x, z);
+        if (kept(o, index(o, x, z)) || theirs(lv, o, logs, x, z, t - 4, true, t)) return 0;
         int n = 0;
         BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
         if (!s.kind.equals("fence")) {
@@ -188,7 +312,8 @@ final class Work {
             road = true;
             if (alongX ? x >= r.x0 && x <= r.x1 : z >= r.z0 && z <= r.z1) return true;
         }
-        return !road && (alongX ? Math.abs(x - (s.x0 + s.x1) / 2) <= 2 : Math.abs(z - (s.z0 + s.z1) / 2) <= 2);
+        int half = o.works() ? 3 : 2;
+        return !road && (alongX ? Math.abs(x - (s.x0 + s.x1) / 2) <= half : Math.abs(z - (s.z0 + s.z1) / 2) <= half);
     }
 
     // ------------------------------------------------------------------ buildings
@@ -253,6 +378,21 @@ final class Work {
         if (c.footing || !ChunkGate.has(lv, c.pos)) return false;
         BlockState now = lv.getBlockState(c.pos);
         return now.getBlock() != c.want.getBlock() && !(c.want.isAir() && now.isAir()) && !removable(o, logs, c.pos, now);
+    }
+
+    /** How many cells of a building have something in the way that stays; first[0] = the first of them. */
+    static int left(ServerLevel lv, Order o, LongOpenHashSet logs, List<Cell> cells, BlockPos[] first) {
+        int n = 0;
+        for (Cell c : cells) if (blocked(lv, o, logs, c) && n++ == 0) first[0] = c.pos;
+        return n;
+    }
+
+    static boolean needsTick(ServerLevel lv, Order o, LongOpenHashSet logs, List<Cell> cells, int left) {
+        if (o.removeTall || left <= CrewRates.LEFT_LIMIT) return false;
+        o.removeTall = true;
+        int with = left(lv, o, logs, cells, new BlockPos[1]);
+        o.removeTall = false;
+        return with <= CrewRates.LEFT_LIMIT;
     }
 
     /** Places one cell. Returns true when a block changed. */

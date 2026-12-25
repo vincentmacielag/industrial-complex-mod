@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
+
 package net.indcomplex.client.oil;
 
 import net.indcomplex.client.news.FitScreen;
@@ -111,7 +112,7 @@ public final class OilPlantScreen extends FitScreen {
     private void productPage(GuiGraphics g, int mx, int my, int x, int y) {
         text(g, "Product", x + 8, y + 28, 70, DIM);
         text(g, "In tanks", x + 82, y + 28, 100, DIM);
-        text(g, "Make", x + 190, y + 28, 70, DIM);
+        text(g, "Make until", x + 190, y + 28, 70, DIM);
         text(g, "Barrel it", x + 264, y + 28, 50, DIM);
         text(g, "Price", x + 320, y + 28, 36, DIM);
         text(g, "Depot", x + 362, y + 28, 34, DIM);
@@ -127,11 +128,17 @@ public final class OilPlantScreen extends FitScreen {
             g.fill(x + 82, ry + 5, x + 82 + (int) (102 * Math.min(cap, s.getLong("tank")) / cap), ry + 17, 0xFF8A6A3A);
             text(g, s.getLong("tank") + "/" + s.getLong("cap"), x + 85, ry + 7, 98, TEXT);
             int limit = s.getInt("limit");
-            button(g, mx, my, x + 190, ry + 4, 68, 14, limit < 0 ? "All it can" : limit == 0 ? "Stop" : "Up to " + limit, limit != 0, () -> {
-                CompoundTag d = new CompoundTag();
-                d.putInt("product", p);
-                send("limit", d);
-            });
+            for (int k = -1; k <= 1; k += 2) {
+                int dir = k;
+                button(g, mx, my, x + (k < 0 ? 186 : 252), ry + 4, 14, 14, k < 0 ? "-" : "+", false, () -> {
+                    CompoundTag d = new CompoundTag();
+                    d.putInt("product", p);
+                    d.putInt("dir", dir);
+                    send("limit", d);
+                });
+            }
+            String upTo = limit < 0 ? "All" : limit == 0 ? "Stop" : "" + limit;
+            text(g, upTo, x + 226 - font.width(upTo) / 2, ry + 7, 50, limit == 0 ? AMBER : TEXT);
             button(g, mx, my, x + 270, ry + 4, 36, 14, s.getBoolean("barrel") ? "Yes" : "No", s.getBoolean("barrel"), () -> {
                 CompoundTag d = new CompoundTag();
                 d.putInt("product", p);
@@ -153,6 +160,6 @@ public final class OilPlantScreen extends FitScreen {
         String last = view.getString("lastSale");
         if (!last.isEmpty()) text(g, "Last sale: " + last, x + 8, ry + 33, W - 16, DIM);
         String pipe = view.getString("pipeline");
-        text(g, pipe.isEmpty() ? "Depot = filled barrels waiting at the filler and in the depot." : pipe, x + 8, ry + 43, W - 16, pipe.isEmpty() ? DIM : GREEN);
+        text(g, pipe.isEmpty() ? "Make until = tank level. Barrel it No = stays in the tank, not sold." : pipe, x + 8, ry + 43, W - 16, pipe.isEmpty() ? DIM : GREEN);
     }
 }
