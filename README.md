@@ -50,6 +50,16 @@ Copyright (C) 2026 Vincent Macielag. Every copy, port and changed version must k
 
 The Gradle project setup comes from the NeoForged MDK template (MIT, see [TEMPLATE_LICENSE.txt](TEMPLATE_LICENSE.txt)). Minecraft belongs to Mojang and is not included. This is not an official Minecraft product.
 
+## Contributions
+
+Versions and ports of this mod made by other people. Each one has its own branch here, and the credit for that work goes to the person who made it.
+
+| Version | Made by | What it is | Where | Status |
+|---|---|---|---|---|
+| Marrow port | Bagel | Industrial Complex running on Marrow | [`marrow` branch](https://github.com/vincentmacielag/industrial-complex-mod/tree/marrow) | In progress |
+
+Made your own version? [CONTRIBUTING.md](CONTRIBUTING.md) explains how to get it listed here.
+
 ## Contributing
 
-Pull requests are welcome. By sending one you agree that your changes are under the same license and that the credit in [NOTICE](NOTICE) stays. You get credit for your own changes.
+Pull requests are welcome. By sending one you agree that your changes are under the same license and that the credit in [NOTICE](NOTICE) stays. You get credit for your own changes. See [CONTRIBUTING.md](CONTRIBUTING.md) for the steps.
