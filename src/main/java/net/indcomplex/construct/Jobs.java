@@ -1,0 +1,433 @@
+package net.indcomplex.construct;
+
+import net.indcomplex.compound.Compounds;
+import net.indcomplex.construct.ConstructData.Site;
+import net.indcomplex.core.ChunkGate;
+import net.indcomplex.core.Hooks;
+import net.indcomplex.security.SecurityGuard;
+import net.indcomplex.world.IndustrialNpc;
+import net.indcomplex.world.World;
+import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
+
+import java.util.*;
+
+public final class Jobs {
+    private Jobs() {}
+    private static final int FLAGS = 2 | 16, MAX_PER_TICK = 400, MAX_WALL = 256;
+    static final String[] SPECIALS = {"ammo_dump", "command_post", "barracks"};
+
+    /** Result of an order: error is null when it went through. */
+    public record Result(String error, long price, Site site) {
+        static Result no(String why) { return new Result(why, 0, null); }
+    }
+
+    public static String money(long v) { return "$" + String.format("%,d", v); }
+
+    // ------------------------------------------------------------------ orders
+    public static Result order(ServerPlayer p, String firmId, String what, int tier, int style, int rot, int cx, int cz, boolean free, boolean instant) {
+        if (p.level().dimension() != net.minecraft.world.level.Level.OVERWORLD) return Result.no("Construction firms only work in the overworld.");
+        Catalogue.Firm f = Catalogue.firm(firmId);
+        Catalogue.Piece piece = Catalogue.piece(what);
+        if (f == null || piece == null) return Result.no("No such building.");
+        if (what.equals("barracks") && !net.indcomplex.core.Lanes.on("sitesec")) return Result.no("The barracks is switched off on this server.");
+        if (piece.fort() ? !f.fort() : !f.facilities()) return Result.no(f.name() + " doesn't build that.");
+        tier = Math.max(0, Math.min(tier, piece.tiers() - 1));
+        ServerLevel lv = p.server.overworld();
+        if (!(free && instant) && !ownsColumn(lv, cx, cz, p.getUUID())) return Result.no("Pick a spot on your own deeded land.");
+        Plans.Plan plan = Plans.piece(lv, piece, tier, style, rot, cx, cz, null);
+        if (plan == null || plan.isEmpty()) return Result.no("That building has no plans yet.");
+        Site s = new Site();
+        s.what = what; s.style = style; s.rot = rot & 3; s.cx = cx; s.cz = cz;
+        return start(p, f, s, plan, tier, Catalogue.price(f, piece, tier), null, free, instant, piece.label());
+    }
+
+    public static int wallLength(int x1, int z1, int x2, int z2) { return Math.abs(x2 - x1) + Math.abs(z2 - z1) + 1; }
+    public static long wallPrice(Catalogue.Firm f, Catalogue.Wall w, int tier, int len) { return Catalogue.wallPerCell(f, w, tier) * len + Catalogue.gatePrice(f, tier); }
+
+    public static Result orderWall(ServerPlayer p, String firmId, String wallId, int tier, int x1, int z1, int x2, int z2, BlockPos gateAt, boolean free, boolean instant) {
+        if (p.level().dimension() != net.minecraft.world.level.Level.OVERWORLD) return Result.no("Construction firms only work in the overworld.");
+        Catalogue.Firm f = Catalogue.firm(firmId);
+        Catalogue.Wall w = Catalogue.wall(wallId);
+        if (f == null || w == null || !f.fort()) return Result.no("That firm doesn't build walls.");
+        tier = Math.max(0, Math.min(tier, 2));
+        int len = wallLength(x1, z1, x2, z2);
+        if (len < 4) return Result.no("Too short: make the wall at least 4 blocks.");
+        if (len > MAX_WALL) return Result.no("Too long: " + MAX_WALL + " blocks per order.");
+        ServerLevel lv = p.server.overworld();
+        if (!(free && instant)) if (!ownsColumn(lv, x1, z1, p.getUUID()) || !ownsColumn(lv, x2, z2, p.getUUID())) return Result.no("Both ends must be on your own deeded land.");
+        Plans.Plan plan = Plans.wall(lv, w, tier, x1, z1, x2, z2, gateAt, wallGrounds(lv, p.getUUID()));
+        if (plan.isEmpty()) return Result.no("Nothing to build there.");
+        Site s = new Site();
+        s.what = wallId; s.wall = true; s.x1 = x1; s.z1 = z1; s.x2 = x2; s.z2 = z2; s.gateAt = gateAt; s.cx = x1; s.cz = z1;
+        return start(p, f, s, plan, tier, wallPrice(f, w, tier, len), null, free, instant, w.label() + ", " + len + " blocks");
+    }
+
+    /** Ground heights under the owner's standing walls, so that a joining run does not sit on top of them. */
+    private static Map<Long, Integer> wallGrounds(ServerLevel lv, UUID owner) {
+        Map<Long, Integer> known = new HashMap<>();
+        for (Site o : ConstructData.get(lv).sites.values()) {
+            if (!o.wall || !o.owner.equals(owner)) continue;
+            Map<Long, Integer> low = new HashMap<>();
+            for (int i = 0; i < o.pos.size(); i++) if (!o.state.get(i).isAir()) low.merge(o.pos.get(i).atY(0).asLong(), o.pos.get(i).getY() - 1, Math::min);
+            known.putAll(low);
+            known.putAll(o.grounds);
+        }
+        return known;
+    }
+
+    /** Price of the next tier of a finished fort piece or wall; -1 when there is none. */
+    public static long upgradeCost(Site s) {
+        Catalogue.Firm f = Catalogue.firm(s.firm);
+        if (f == null || !s.done) return -1;
+        int to = s.tier + 1;
+        if (s.wall) {
+            Catalogue.Wall w = Catalogue.wall(s.what);
+            if (w == null || to > 2) return -1;
+            return Catalogue.upgradeWallPerCell(f, w, s.tier, to) * wallLength(s.x1, s.z1, s.x2, s.z2)
+                    + Math.round((Catalogue.gatePrice(f, to) - Catalogue.gatePrice(f, s.tier)) * Catalogue.upgradeFactor);
+        }
+        Catalogue.Piece p = Catalogue.piece(s.what);
+        return p == null || !p.fort() || to >= p.tiers() ? -1 : Catalogue.upgradePrice(f, p, s.tier, to);
+    }
+
+    /** Next tier of a finished fort piece or wall, rebuilt in place. */
+    public static Result upgrade(ServerPlayer p, int siteId, boolean free) {
+        ServerLevel lv = p.server.overworld();
+        Site old = ConstructData.get(lv).sites.get(siteId);
+        if (old == null || !old.owner.equals(p.getUUID())) return Result.no("That isn't your building.");
+        if (!old.done) return Result.no("It is still being built.");
+        long price = upgradeCost(old);
+        if (price < 0) return Result.no("Already at the top tier.");
+        Catalogue.Firm f = Catalogue.firm(old.firm);
+        int to = old.tier + 1;
+        Plans.Plan plan; String label;
+        if (old.wall) {
+            Catalogue.Wall w = Catalogue.wall(old.what);
+            plan = Plans.wall(lv, w, to, old.x1, old.z1, old.x2, old.z2, old.gateAt, old.grounds);
+            label = w.label() + " upgrade";
+        } else {
+            Catalogue.Piece piece = Catalogue.piece(old.what);
+            plan = Plans.piece(lv, piece, to, old.style, old.rot, old.cx, old.cz, old.floorY);
+            label = piece.label() + " upgrade";
+        }
+        if (plan == null || plan.isEmpty()) return Result.no("No plans for that tier.");
+        Site s = new Site();
+        s.what = old.what; s.wall = old.wall; s.style = old.style; s.rot = old.rot; s.cx = old.cx; s.cz = old.cz;
+        s.x1 = old.x1; s.z1 = old.z1; s.x2 = old.x2; s.z2 = old.z2; s.gateAt = old.gateAt;
+        return start(p, f, s, plan, to, price, old, free, false, label);
+    }
+
+    static boolean ownsColumn(ServerLevel lv, int x, int z, UUID u) { return Compounds.ownTerritory(lv, new BlockPos(x, 64, z), u); }
+
+    static Result start(ServerPlayer p, Catalogue.Firm f, Site s, Plans.Plan plan, int tier, long price, Site old, boolean free, boolean instant, String label) {
+        ServerLevel lv = p.server.overworld();
+        ConstructData d = ConstructData.get(lv);
+        if (Halls.is(s.what) && !net.indcomplex.core.Lanes.on("buildings")) return Result.no(Halls.OFF);
+        if (net.indcomplex.estate.Buildings.off(s.what)) return Result.no(Halls.OFF);
+        for (int x = plan.x0; x <= plan.x1; x++) for (int z = plan.z0; z <= plan.z1; z++)
+            if (!(free && instant) && !ownsColumn(lv, x, z, p.getUUID())) return Result.no("The whole footprint (" + (plan.x1 - plan.x0 + 1) + " x " + (plan.z1 - plan.z0 + 1) + ") must be on your own deeded land.");
+        if (plan.y1 >= lv.getMaxBuildHeight() - 2 || plan.floorY <= lv.getMinBuildHeight() + 1) return Result.no("No room up or down here.");
+        String campusNo = net.indcomplex.campus.Campus.spotTaken(lv, plan.x0, plan.z0, plan.x1, plan.z1); if (campusNo != null) return Result.no(campusNo);
+        Set<BlockPos> others = new HashSet<>();
+        for (Site o : d.sites.values()) {
+            if (o == old || o.x1b < plan.x0 || o.x0b > plan.x1 || o.z1b < plan.z0 || o.z0b > plan.z1) continue;
+            if (!o.done) return Result.no("The crew is still working there.");
+            if (!(s.wall && o.wall)) others.addAll(o.pos);
+        }
+        others.addAll(net.indcomplex.fort.FortOrders.standing(lv, plan.x0, plan.z0, plan.x1, plan.z1));
+        Set<BlockPos> fortNext = net.indcomplex.fort.FortOrders.pending(lv, plan.x0, plan.z0, plan.x1, plan.z1);
+        LinkedHashMap<BlockPos, BlockState> want = new LinkedHashMap<>(plan.blocks);
+        // clear the footprint
+        if (!s.wall) {
+            int top = Math.max(plan.y1, plan.floorY + 8);
+            for (int x = plan.x0; x <= plan.x1; x++) for (int z = plan.z0; z <= plan.z1; z++)
+                for (int y = plan.floorY + 1; y <= top; y++) want.putIfAbsent(new BlockPos(x, y, z), Blocks.AIR.defaultBlockState());
+        }
+        // put a footing under it
+        Map<BlockPos, Integer> lowest = new HashMap<>();
+        for (var e : plan.blocks.entrySet()) if (!e.getValue().isAir()) lowest.merge(e.getKey().atY(0), e.getKey().getY(), Math::min);
+        if (!s.wall) for (int x = plan.x0; x <= plan.x1; x++) for (int z = plan.z0; z <= plan.z1; z++) lowest.merge(new BlockPos(x, 0, z), plan.floorY + 1, Math::min);
+        lowest.forEach((col, y) -> {
+            if (y > plan.floorY + 8 && !s.wall) return;
+            for (int k = y - 1; k >= y - 5; k--) {
+                BlockPos q = col.atY(k);
+                if (want.containsKey(q)) continue;
+                if (!lv.getBlockState(q).canBeReplaced()) break;
+                want.put(q, (k == plan.floorY ? Blocks.GRASS_BLOCK : Blocks.DIRT).defaultBlockState());
+            }
+        });
+        // tearing out the old work
+        if (old != null) for (int i = 0; i < old.pos.size(); i++) {
+            BlockPos q = old.pos.get(i);
+            if (old.state.get(i).getBlock() == lv.getBlockState(q).getBlock()) want.putIfAbsent(q, Blocks.AIR.defaultBlockState());
+        }
+        Set<BlockPos> keep = new HashSet<>();
+        if (old != null) keep.addAll(old.marks.values());
+        List<Map.Entry<BlockPos, BlockState>> ops = new ArrayList<>();
+        for (var e : want.entrySet()) {
+            BlockPos q = e.getKey();
+            BlockState now = lv.getBlockState(q), then = e.getValue();
+            if (now == then) continue;
+            if (now.hasBlockEntity()) {
+                if (keep.contains(q)) continue;   // the compound's own ammo dump etc. stays with its contents
+                return Result.no("There is a " + now.getBlock().getName().getString() + " at " + q.toShortString() + ". Move it first; the crew won't build over containers or machines.");
+            }
+            if (Halls.is(s.what) && !Halls.natural(lv, q, now)) return Result.no(Halls.why(now, q));
+            if (now.getDestroySpeed(lv, q) < 0) return Result.no("Something unbreakable is in the way at " + q.toShortString() + ".");
+            if (others.contains(q) && !now.isAir()) return Result.no("That overlaps another of your buildings at " + q.toShortString() + ".");
+            if (fortNext.contains(q)) return Result.no("The defense builders still have to build at " + q.toShortString() + ". Wait for them, or cancel that order first.");
+            ops.add(e);
+        }
+        ops.sort(Comparator.<Map.Entry<BlockPos, BlockState>>comparingInt(e -> e.getValue().isAir() ? 0 : delicate(e.getValue()) ? 2 : 1)
+                .thenComparingInt(e -> e.getValue().isAir() ? -e.getKey().getY() : e.getKey().getY()));
+        net.indcomplex.prog3.Loans.building();
+        if (!free && price > 0 && !Hooks.charge.charge(p, price, f.name() + ": " + label)) return Result.no("That costs " + money(price) + ". You can't afford it.");
+        if (!s.wall) net.indcomplex.war.ThreatHooks.covered.box(lv, new net.minecraft.world.level.levelgen.structure.BoundingBox(plan.x0, lv.getMinBuildHeight(), plan.z0, plan.x1, lv.getMaxBuildHeight(), plan.z1));
+        s.id = d.nextId++; s.owner = p.getUUID(); s.firm = f.id(); s.tier = tier; s.paid = free ? 0 : price; s.floorY = plan.floorY;
+        for (var e : ops) { s.pos.add(e.getKey()); s.state.add(e.getValue()); }
+        if (Halls.is(s.what)) Halls.remember(lv, s);
+        for (BlockPos q : plan.gate) { BlockState g = plan.blocks.get(q); if (g != null && !g.isAir()) { s.gate.add(q); s.gateState.add(g); } }
+        s.marks.putAll(plan.marks); s.grounds.putAll(plan.grounds);
+        s.x0b = plan.x0; s.z0b = plan.z0; s.x1b = plan.x1; s.z1b = plan.z1;
+        s.duration = Math.max(1200, Math.min(4800, (int) ((1200 + ops.size() / 10) / Math.max(0.1, f.speed()))));
+        // the finished record lists what stands, also the blocks that were already right
+        List<Map.Entry<BlockPos, BlockState>> solid = new ArrayList<>();
+        for (var e : plan.blocks.entrySet()) if (!e.getValue().isAir()) solid.add(Map.entry(e.getKey(), e.getValue()));
+        RECORD.put(s.id, solid);
+        if (old != null) { d.sites.remove(old.id); CARRY.put(s.id, old); }
+        d.sites.put(s.id, s);
+        if (instant) { apply(lv, s, s.pos.size()); finish(lv, s); }
+        else prepare(lv, s);
+        d.setDirty();
+        return new Result(null, s.paid, s);
+    }
+
+    /** Full block list of running jobs (lost on restart: then the ops themselves are the record). */
+    private static final Map<Integer, List<Map.Entry<BlockPos, BlockState>>> RECORD = new HashMap<>();
+    /** The building an upgrade replaces, so that cancelling puts its record back. */
+    private static final Map<Integer, Site> CARRY = new HashMap<>();
+    public static void reset() { RECORD.clear(); CARRY.clear(); Plans.reset(); }
+
+    private static boolean delicate(BlockState s) {
+        Block b = s.getBlock();
+        return b instanceof LadderBlock || b instanceof LanternBlock || b instanceof TorchBlock || b instanceof WallSignBlock
+                || b instanceof CarpetBlock || b instanceof DoorBlock || b instanceof ButtonBlock || b instanceof LeverBlock;
+    }
+
+    // ------------------------------------------------------------------ building
+    static void apply(ServerLevel lv, Site s, int n) {
+        int end = Math.min(s.pos.size(), s.next + n);
+        for (; s.next < end; s.next++) {
+            BlockPos q = s.pos.get(s.next);
+            if (lv.getBlockState(q).hasBlockEntity()) continue;   // somebody put a chest there meanwhile
+            if (Halls.is(s.what) && !Halls.stillClear(lv, s, q)) continue;
+            lv.setBlock(q, s.state.get(s.next), FLAGS);
+        }
+    }
+
+    /** Scaffolding round the footprint and a small crew. */
+    private static void prepare(ServerLevel lv, Site s) {
+        for (int x = s.x0b - 1; x <= s.x1b + 1; x++) for (int z = s.z0b - 1; z <= s.z1b + 1; z++) {
+            boolean edgeX = x == s.x0b - 1 || x == s.x1b + 1, edgeZ = z == s.z0b - 1 || z == s.z1b + 1;
+            if (!(edgeX || edgeZ) || Math.floorMod(x - s.x0b + z - s.z0b, 6) != 0 || !ownsColumn(lv, x, z, s.owner)) continue;
+            int y = Plans.ground(lv, x, z) + 1;
+            BlockPos under = new BlockPos(x, y - 1, z);
+            if (!lv.getBlockState(under).isFaceSturdy(lv, under, Direction.UP)) continue;
+            for (int k = 0; k < 4; k++) {
+                BlockPos q = new BlockPos(x, y + k, z);
+                if (!lv.getBlockState(q).isAir()) break;
+                lv.setBlock(q, Blocks.SCAFFOLDING.defaultBlockState().setValue(ScaffoldingBlock.DISTANCE, 0), FLAGS);
+                s.scaffold.add(q);
+            }
+        }
+        int crew = 2 + Math.min(2, s.pos.size() / 3000);
+        for (int i = 0; i < crew; i++) {
+            IndustrialNpc n = World.NPC.get().create(lv);
+            if (n == null) continue;
+            BlockPos at = beside(lv, s, i * 7);
+            n.moveTo(at.getX() + 0.5, at.getY(), at.getZ() + 0.5, lv.random.nextFloat() * 360, 0);
+            n.setup("", "builder", "steelworker", null, at);
+            n.getPersistentData().putInt("icBuilder", s.id);
+            lv.addFreshEntity(n);
+            s.crew.add(n.getUUID());
+        }
+    }
+
+    /** A spot just outside the footprint. */
+    private static BlockPos beside(ServerLevel lv, Site s, int k) {
+        int w = s.x1b - s.x0b + 5, h = s.z1b - s.z0b + 5, i = Math.floorMod(k * 5 + lv.random.nextInt(7), 2 * (w + h));
+        int x = s.x0b - 2, z = s.z0b - 2;
+        if (i < w) x += i; else if (i < w + h) { x += w - 1; z += i - w; } else if (i < 2 * w + h) { x += i - w - h; z += h - 1; } else z += i - 2 * w - h;
+        return new BlockPos(x, Plans.ground(lv, x, z) + 1, z);
+    }
+
+    private static void cleanup(ServerLevel lv, Site s) {
+        for (int i = s.scaffold.size() - 1; i >= 0; i--) if (lv.getBlockState(s.scaffold.get(i)).is(Blocks.SCAFFOLDING)) lv.setBlock(s.scaffold.get(i), Blocks.AIR.defaultBlockState(), FLAGS);
+        s.scaffold.clear();
+        for (UUID u : s.crew) { Entity e = lv.getEntity(u); if (e != null) e.discard(); }
+        s.crew.clear();
+    }
+
+    private static boolean connects(BlockState s) {
+        Block b = s.getBlock();
+        return b instanceof IronBarsBlock || b instanceof FenceBlock || b instanceof WallBlock;
+    }
+
+    private static void finish(ServerLevel lv, Site s) {
+        cleanup(lv, s);
+        var record = RECORD.remove(s.id);
+        CARRY.remove(s.id);
+        List<BlockPos> pos = new ArrayList<>(); List<BlockState> st = new ArrayList<>();
+        if (record != null) for (var e : record) { pos.add(e.getKey()); st.add(e.getValue()); }
+        else for (int i = 0; i < s.pos.size(); i++) if (!s.state.get(i).isAir()) { pos.add(s.pos.get(i)); st.add(s.state.get(i)); }
+        s.pos.clear(); s.state.clear(); s.pos.addAll(pos); s.state.addAll(st); s.next = s.pos.size(); s.done = true;
+        for (BlockPos q : s.pos) {
+            BlockState b = lv.getBlockState(q);
+            if (!connects(b)) continue;
+            BlockState joined = Block.updateFromNeighbourShapes(b, lv, q);
+            if (!joined.isAir() && joined != b) lv.setBlock(q, joined, FLAGS);
+        }
+        specials(lv, s);
+        Catalogue.Piece p = Catalogue.piece(s.what); Catalogue.Wall w = Catalogue.wall(s.what);
+        String name = s.wall && w != null ? w.label() : p != null ? p.label() : s.what;
+        ServerPlayer o = lv.getServer().getPlayerList().getPlayer(s.owner);
+        if (o != null) o.sendSystemMessage(Component.literal("[Construction] " + name + " is done at " + s.cx + ", " + s.cz + ".").withStyle(ChatFormatting.GREEN));
+        net.indcomplex.IndComplex.LOG.info("[construct] done #{} {} tier {} blocks {} at {} {} {}", s.id, s.what, s.tier + 1, s.pos.size(), s.cx, s.floorY, s.cz);
+    }
+
+    /** The ammo dump / command post / barracks blocks on the template marks. An offline owner claims them later by right-clicking. */
+    private static void specials(ServerLevel lv, Site s) {
+        ServerPlayer o = lv.getServer().getPlayerList().getPlayer(s.owner);
+        for (String kind : SPECIALS) {
+            BlockPos q = s.marks.get(kind);
+            if (q == null) continue;
+            Block b = BuiltInRegistries.BLOCK.getOptional(ResourceLocation.fromNamespaceAndPath("indcomplex", kind)).orElse(null);
+            if (b == null) continue;
+            BlockState here = lv.getBlockState(q);
+            if (here.is(b) || !here.canBeReplaced()) continue;
+            BlockState st = b.defaultBlockState();
+            lv.setBlock(q, st, 3);
+            if (o != null) b.setPlacedBy(lv, q, st, o, new ItemStack(b));
+            else if (kind.equals("barracks")) net.indcomplex.garrison.GarrisonData.get(lv).addBarracks(s.owner, q);
+        }
+    }
+
+    /** List price of the sold pieces among the first "done" blocks of a job: they stay with the player, so a cancel does not pay for them again. */
+    public static long keptList(List<net.minecraft.world.level.block.state.BlockState> state, int done) {
+        long kept = 0;
+        for (int i = 0; i < Math.min(done, state.size()); i++) if (state.get(i).getBlock() instanceof SoldPiece)
+            kept += net.indcomplex.economy.Prices.base(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.get(i).getBlock()).toString());
+        return kept;
+    }
+
+    /** Stops a running job: what is built stays where it is (it is paid for), and money comes back for what is not built yet. */
+    public static Result cancel(ServerPlayer p, int siteId) {
+        ServerLevel lv = p.server.overworld();
+        ConstructData d = ConstructData.get(lv);
+        Site s = d.sites.get(siteId);
+        if (s == null || !s.owner.equals(p.getUUID())) return Result.no("That isn't your job.");
+        if (s.done) return Result.no("It is already finished.");
+        cleanup(lv, s);
+        d.sites.remove(s.id); RECORD.remove(s.id);
+        Site old = CARRY.remove(s.id);
+        if (old != null) d.sites.put(old.id, old);
+        long back = Catalogue.refund(s.paid, s.next, s.pos.size(), keptList(s.state, s.next));   // from progress, not from what still stands
+        if (back > 0) Hooks.deposit.deposit(p, back, "Construction cancelled");
+        d.setDirty();
+        return new Result(null, back, s);
+    }
+
+    // ------------------------------------------------------------------ tick
+    public static void tick(MinecraftServer server) {
+        ServerLevel lv = server.overworld();
+        if (lv == null) return;
+        ConstructData d = ConstructData.get(lv);
+        if (d.sites.isEmpty()) return;
+        long t = lv.getGameTime();
+        for (Site s : d.sites.values()) {
+            if (s.done) {
+                if (!s.gate.isEmpty() && (t + s.id) % 10 == 0 && loaded(lv, s)) gate(lv, d, s);
+                continue;
+            }
+            if (!loaded(lv, s)) continue;
+            int left = s.pos.size() - s.next;
+            apply(lv, s, Math.min(MAX_PER_TICK, (int) Math.ceil(left / (double) Math.max(1, s.duration - s.elapsed))));
+            s.elapsed++;
+            if (s.elapsed % 100 == 0) for (int i = 0; i < s.crew.size(); i++)
+                if (lv.getEntity(s.crew.get(i)) instanceof IndustrialNpc n) n.setup("", "builder", "steelworker", n.npcName(), beside(lv, s, i * 7 + s.elapsed / 100));
+            if (s.elapsed >= s.duration && s.next >= s.pos.size()) finish(lv, s);
+            d.setDirty();
+        }
+    }
+
+    private static boolean loaded(ServerLevel lv, Site s) {
+        return ChunkGate.has(lv, new BlockPos(s.x0b, 64, s.z0b)) && ChunkGate.has(lv, new BlockPos(s.x1b, 64, s.z1b))
+                && ChunkGate.has(lv, new BlockPos(s.x0b, 64, s.z1b)) && ChunkGate.has(lv, new BlockPos(s.x1b, 64, s.z0b));
+    }
+
+    /** Opens while the owner, a partner or one of their guards is near, shuts again behind them. */
+    private static void gate(ServerLevel lv, ConstructData d, Site s) {
+        int ax = Integer.MAX_VALUE, ay = ax, az = ax, bx = Integer.MIN_VALUE, by = bx, bz = bx;
+        for (BlockPos q : s.gate) {
+            ax = Math.min(ax, q.getX()); ay = Math.min(ay, q.getY()); az = Math.min(az, q.getZ());
+            bx = Math.max(bx, q.getX()); by = Math.max(by, q.getY()); bz = Math.max(bz, q.getZ());
+        }
+        AABB near = new AABB(ax, ay - 1, az, bx + 1, by + 2, bz + 1).inflate(4, 1, 4);
+        var claim = net.indcomplex.property.PropertyData.get(lv).claimAt((ax + bx) / 2, (az + bz) / 2);
+        AABB gateBox = new AABB(ax, ay, az, bx + 1, by + 1, bz + 1);
+        boolean open = s.what.equals("fort_gate") ? net.indcomplex.fort.FortGate.mayOpen(lv, s.owner, gateBox, claim)
+                : !net.indcomplex.fort.FortGate.raiderNear(lv, gateBox) && !lv.getEntitiesOfClass(LivingEntity.class, near, e -> e.isAlive() && friend(e, s.owner, claim)).isEmpty();
+        if (open) {
+            if (!s.gateOpen.isEmpty()) return;
+            for (int i = 0; i < s.gate.size(); i++) {
+                BlockPos q = s.gate.get(i);
+                if (lv.getBlockState(q).getBlock() != s.gateState.get(i).getBlock()) continue;   // broken or changed
+                lv.setBlock(q, Blocks.AIR.defaultBlockState(), FLAGS);
+                s.gateOpen.add(q);
+            }
+            if (!s.gateOpen.isEmpty()) { lv.playSound(null, s.gate.get(0), net.minecraft.sounds.SoundEvents.IRON_DOOR_OPEN, net.minecraft.sounds.SoundSource.BLOCKS, 1f, 0.7f); d.setDirty(); }
+        } else if (!s.gateOpen.isEmpty()) {
+            if (!lv.getEntitiesOfClass(LivingEntity.class, new AABB(ax, ay, az, bx + 1, by + 1, bz + 1)).isEmpty()) return;
+            for (int i = 0; i < s.gate.size(); i++) {
+                BlockPos q = s.gate.get(i);
+                if (s.gateOpen.contains(q) && lv.getBlockState(q).isAir()) lv.setBlock(q, s.gateState.get(i), FLAGS);
+            }
+            s.gateOpen.clear();
+            lv.playSound(null, s.gate.get(0), net.minecraft.sounds.SoundEvents.IRON_DOOR_CLOSE, net.minecraft.sounds.SoundSource.BLOCKS, 1f, 0.7f);
+            d.setDirty();
+        }
+    }
+
+    private static boolean friend(LivingEntity e, UUID owner, net.indcomplex.property.Claim claim) {
+        if (e instanceof net.indcomplex.garrison.HiredGuard h && (h.order == net.indcomplex.garrison.HiredGuard.O_GUARD || h.order == net.indcomplex.garrison.HiredGuard.O_CREW)) return false;
+        UUID id = null;
+        if (e instanceof Player p) { if (p.isSpectator()) return false; id = p.getUUID(); }
+        else if (e instanceof net.indcomplex.garrison.Staff st) id = st.ownerId();
+        else if (e instanceof SecurityGuard g) id = g.getOwnerId();
+        else if (e instanceof IndustrialNpc n) id = n.owner();
+        else if (e instanceof net.minecraft.world.entity.OwnableEntity o) id = o.getOwnerUUID();
+        return id != null && (id.equals(owner) || (claim != null && claim.isMember(id)));
+    }
+
+    /** Crew left over from a job that is gone (cancelled or finished while their chunk was away). */
+    public static boolean staleCrew(ServerLevel lv, Entity e) {
+        if (!(e instanceof IndustrialNpc) || !e.getPersistentData().contains("icBuilder")) return false;
+        Site s = ConstructData.get(lv).sites.get(e.getPersistentData().getInt("icBuilder"));
+        return s == null || s.done;
+    }
+}

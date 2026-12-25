@@ -1,0 +1,97 @@
+package net.indcomplex.oil.site;
+
+import net.indcomplex.cargo.Cargo;
+import net.indcomplex.cargo.CargoEngine;
+import net.indcomplex.cargo.Carrier;
+import net.indcomplex.cargo.Place;
+import net.indcomplex.cargo.Places;
+import net.indcomplex.cargo.Result;
+import net.indcomplex.core.Lanes;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public final class OilPickup {
+    private OilPickup() {}
+
+    /** fewer barrels than this wait for more: a trip costs money */
+    public static final int LEAST = 64;
+    private static final Product[] BEST_FIRST = {Product.JET, Product.DIESEL, Product.GASOLINE, Product.REFINED, Product.CRUDE};
+    private static final Map<String, String> NOTES = new HashMap<>();
+
+    /** How the pickup stands, in plain words. */
+    public static String note(String plot) { return NOTES.getOrDefault(plot, "A truck comes when " + LEAST + " barrels wait."); }
+
+    /** How full the warehouse is that the trucks take the barrels to. */
+    static String warehouse(MinecraftServer server, RefinerySite s) {
+        OilPlots.Plot plot = OilPlots.plot(s.plot);
+        if (plot == null) return "";
+        CargoEngine g = Cargo.engine(server);
+        String from = Places.bayId(plot.at(103, 205, 64)), account = account(s);
+        Place to = g.hub(from, Carrier.LINE, "");
+        if (to == null) to = g.hub(from, Carrier.AIRFIRM, "");
+        if (to == null) return "no port or airport in reach";
+        return to.name() + ": " + g.data.used(account, to.id()) + "/" + g.capacity(account, to.id()) + " stacks";
+    }
+
+    /** What stops any pickup, "" when nothing obvious is missing. */
+    static String missing(MinecraftServer server, RefinerySite s) {
+        OilPlots.Plot plot = OilPlots.plot(s.plot);
+        if (plot == null) return "";
+        CargoEngine g = Cargo.engine(server);
+        String from = Places.bayId(plot.at(103, 205, 64)), account = account(s);
+        if (g.data.vehicles.values().stream().noneMatch(v -> v.account.equals(account) && v.type.mode == net.indcomplex.cargo.Mode.TRUCK))
+            return "Missing: you have no truck.";
+        if (g.hub(from, Carrier.LINE, "") == null && g.hub(from, Carrier.AIRFIRM, "") == null) return "Missing: a port or airport in reach.";
+        return "";
+    }
+
+    private static String account(RefinerySite s) { return s.biz.isEmpty() ? s.owner.toString() : "biz:" + s.biz; }
+
+    /** away = the owner side is offline: the trip writes no history line, it goes into the one summary. */
+    static void run(MinecraftServer server, RefinerySite s, boolean away) {
+        OilPlots.Plot plot = OilPlots.plot(s.plot);
+        if (plot == null || !Lanes.on("oil") || s.shipping != RefinerySite.Shipping.OWN_COMPANY) { NOTES.remove(s.plot); return; }
+        int waiting = 0;
+        for (int n : s.depot) waiting += n;
+        if (waiting < LEAST) { NOTES.remove(s.plot); return; }
+        List<ItemStack> goods = new ArrayList<>();
+        int[] offered = new int[Product.values().length];
+        for (Product p : BEST_FIRST) {
+            Item item = OilStaff.item(p);
+            int most = new ItemStack(item).getMaxStackSize();
+            for (int left = s.depot[p.ordinal()]; left > 0 && goods.size() < CargoEngine.OWN_STACKS; left -= most) {
+                ItemStack st = new ItemStack(item, Math.min(left, most));
+                goods.add(st);
+                offered[p.ordinal()] += st.getCount();
+            }
+        }
+        CargoEngine g = Cargo.engine(server);
+        String account = account(s);
+        java.util.UUID who = g.env.person(account, OilStaff.actor(server, s));
+        Result[] got = new Result[1];
+        long had = g.env.balance(account);
+        Runnable trip = () -> got[0] = g.pickup(account, who, plot.at(103, 205, 64), goods);
+        if (away) {
+            g.awayTrip = true;
+            try { OilStaff.unlogged(server, s, trip); }
+            finally { g.awayTrip = false; }
+        } else trip.run();
+        Result r = got[0];
+        for (ItemStack left : goods)
+            for (Product p : Product.values()) if (left.is(OilStaff.item(p))) offered[p.ordinal()] -= left.getCount();
+        if (r.ok()) for (Product p : Product.values()) {
+            int n = s.takeDepot(p, offered[p.ordinal()]);
+            if (away) s.awayShipped += n;
+        }
+        if (away) s.awayTrips += had - g.env.balance(account);
+        String before = NOTES.put(s.plot, r.message());
+        if (!r.ok() && before == null) OilStaff.tell(server, s, "Your shipping company has not picked up: " + r.message());
+        OilSites.get(server).setDirty();
+    }
+}

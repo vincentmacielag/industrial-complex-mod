@@ -1,0 +1,55 @@
+package net.indcomplex.turnkey.install;
+
+import net.indcomplex.campus.Account;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.level.saveddata.SavedData;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public final class InstallData extends SavedData {
+    public static final class Line {
+        public int id, site, order, slot;     // site = standing or ordered construction site; else campus order + slot
+        public String piece = "", spot = "", item = "", why = "";
+        public long paid;                      // list price plus installation fee
+        public Account account;
+    }
+    public int nextId = 1;
+    public final Map<Integer, Line> lines = new LinkedHashMap<>();
+
+    public static InstallData get(MinecraftServer s) {
+        return s.overworld().getDataStorage().computeIfAbsent(new Factory<>(InstallData::new, InstallData::load), "indcomplex_turnkey");
+    }
+
+    static InstallData load(CompoundTag t, HolderLookup.Provider reg) {
+        InstallData d = new InstallData();
+        d.nextId = Math.max(1, t.getInt("next"));
+        for (Tag x : t.getList("lines", Tag.TAG_COMPOUND)) {
+            CompoundTag c = (CompoundTag) x;
+            Line l = new Line();
+            l.id = c.getInt("id"); l.site = c.getInt("site"); l.order = c.getInt("order"); l.slot = c.getInt("slot");
+            l.piece = c.getString("piece"); l.spot = c.getString("spot"); l.item = c.getString("item"); l.why = c.getString("why");
+            l.paid = c.getLong("paid"); l.account = Account.load(c.getCompound("account"));
+            d.lines.put(l.id, l);
+        }
+        return d;
+    }
+
+    @Override public CompoundTag save(CompoundTag t, HolderLookup.Provider reg) {
+        t.putInt("next", nextId);
+        ListTag all = new ListTag();
+        for (Line l : lines.values()) {
+            CompoundTag c = new CompoundTag();
+            c.putInt("id", l.id); c.putInt("site", l.site); c.putInt("order", l.order); c.putInt("slot", l.slot);
+            c.putString("piece", l.piece); c.putString("spot", l.spot); c.putString("item", l.item); c.putString("why", l.why);
+            c.putLong("paid", l.paid); c.put("account", l.account.save());
+            all.add(c);
+        }
+        t.put("lines", all);
+        return t;
+    }
+}

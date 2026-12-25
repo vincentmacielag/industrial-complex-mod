@@ -1,0 +1,73 @@
+package net.indcomplex.client.sentry;
+
+import com.mojang.blaze3d.vertex.PoseStack;
+import net.indcomplex.IndComplex;
+import net.indcomplex.client.model.RenderCtx;
+import net.indcomplex.sentry.Sentry;
+import net.indcomplex.sentry.SentryBE;
+import net.indcomplex.sentry.SentryNet;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.Font;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
+import net.minecraft.client.renderer.blockentity.BlockEntityRendererProvider;
+import net.minecraft.core.BlockPos;
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.Mth;
+import net.minecraft.world.phys.AABB;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.EntityRenderersEvent;
+import net.neoforged.neoforge.client.event.RegisterMenuScreensEvent;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Sentry turret renderers (cuboids, like the AA gun) and the control screen. */
+@EventBusSubscriber(modid = IndComplex.MODID, bus = EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
+public final class SentryClient {
+    private SentryClient() {}
+    static final Map<BlockPos, List<String>> FRIENDS = new HashMap<>();
+
+    public static void onFriends(SentryNet.Friends f) {
+        FRIENDS.put(f.pos(), f.names());
+        if (Minecraft.getInstance().screen instanceof SentryScreen s && s.getMenu().pos.equals(f.pos())) s.setFriends(f.names());
+    }
+
+    @SubscribeEvent public static void renderers(EntityRenderersEvent.RegisterRenderers e) { e.registerBlockEntityRenderer(Sentry.BE.get(), SentryR::new); }
+    @SubscribeEvent public static void screens(RegisterMenuScreensEvent e) { e.register(Sentry.MENU.get(), SentryScreen::new); }
+
+    static final class SentryR implements BlockEntityRenderer<SentryBE> {
+        SentryR(BlockEntityRendererProvider.Context c) {}
+
+        @Override public void render(SentryBE be, float pt, PoseStack ps, MultiBufferSource buf, int light, int ov) {
+            if (be.getLevel() == null) return;
+            float yaw = Mth.lerp(pt, be.prevYaw, be.yaw), pitch = Mth.lerp(pt, be.prevPitch, be.pitch);
+            Sentry.Kind k = be.getBlockState().getBlock() instanceof net.indcomplex.sentry.SentryBlock sb ? sb.kind : Sentry.Kind.LIGHT;
+            boolean off = be.effMode == Sentry.OFF;
+            RenderCtx c = new RenderCtx(ps, buf, light);
+            ps.pushPose(); c.translate(8, 0, 8);
+            boolean far = Minecraft.getInstance().gameRenderer.getMainCamera().getPosition().distanceToSqr(be.getBlockPos().getCenter()) > 48 * 48;
+            switch (k) { case HEAVY -> SentryModels.heavy(c, be, yaw, pitch, off, far); case ROBOT -> SentryModels.robot(c, be, yaw, pitch, off, far); case RIFLE -> SentryModels.rifle(c, be, yaw, pitch, off, far); case S50 -> SentryModels.sniper(c, be, yaw, pitch, off, far);
+                case CRAM -> SentryModels.cram(c, be, yaw, pitch, off, far); case BOFORS -> SentryModels.bofors(c, be, yaw, pitch, off, far); default -> SentryModels.light(c, be, yaw, pitch, off, far); }
+            ps.popPose();
+            if (be.noAmmo && !off) label(ps, buf, light, "NO AMMO", 0xFFFF5050, switch (k) { case LIGHT -> 1.65f; case ROBOT, RIFLE -> 1.75f; case HEAVY -> 1.95f; case S50 -> 2.05f; case BOFORS -> 2.45f; case CRAM -> 3.35f; });
+        }
+
+        /** floating billboard text over the turret */
+        static void label(PoseStack ps, MultiBufferSource buf, int light, String text, int color, float h) {
+            Minecraft mc = Minecraft.getInstance();
+            Font f = mc.font;
+            ps.pushPose();
+            ps.translate(0.5, h, 0.5);
+            ps.mulPose(mc.getEntityRenderDispatcher().cameraOrientation());
+            ps.scale(-0.025f, -0.025f, 0.025f);
+            f.drawInBatch(Component.literal(text), -f.width(text) / 2f, 0, color, false, ps.last().pose(), buf, Font.DisplayMode.SEE_THROUGH, 0x66000000, 0xF000F0);
+            ps.popPose();
+        }
+
+        @Override public AABB getRenderBoundingBox(SentryBE be) { return new AABB(be.getBlockPos()).inflate(3, 3, 3); }
+    }
+}

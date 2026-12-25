@@ -1,0 +1,84 @@
+package net.indcomplex.client.law;
+
+import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.math.Axis;
+import net.indcomplex.client.model.RenderCtx;
+import net.indcomplex.law.PoliceHeli;
+import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.entity.EntityRenderer;
+import net.minecraft.client.renderer.entity.EntityRendererProvider;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.Mth;
+
+/** Police helicopter: dark blue/white airframe, spinning rotors, skids, nose searchlight whose beam really points at the target. */
+public class HeliRenderer extends EntityRenderer<PoliceHeli> {
+    public HeliRenderer(EntityRendererProvider.Context c) { super(c); this.shadowRadius = 0f; }
+    @Override public ResourceLocation getTextureLocation(PoliceHeli e) { return ResourceLocation.withDefaultNamespace("textures/entity/boat/oak.png"); }
+    @Override public boolean shouldRender(PoliceHeli e, net.minecraft.client.renderer.culling.Frustum f, double x, double y, double z) { return net.indcomplex.client.Cull.visible(e, f, x, y, z, 10, 320); }
+
+    @Override
+    public void render(PoliceHeli e, float yaw, float pt, PoseStack ps, MultiBufferSource buf, int light) {
+        super.render(e, yaw, pt, ps, buf, light);
+        ps.pushPose();
+        ps.translate(0, 1.0, 0);
+        ps.mulPose(Axis.YP.rotationDegrees(-yaw));
+        float tilt = Mth.lerp(pt, e.tiltO, e.tilt);
+        ps.mulPose(Axis.XP.rotationDegrees(tilt));
+        RenderCtx r = new RenderCtx(ps, buf, light);
+        int NAVY = 0xFF1B2540, WHT = 0xFFE8EAEE;
+        CarRenderer.box(r, "paint_dark", NAVY, -11, -8, -12, 11, 14, 22);                 // cabin pod
+        CarRenderer.box(r, "paint_dark", NAVY, -9, -8, 22, 9, 8, 30);                     // nose cone
+        CarRenderer.box(r, "paint_dark", NAVY, -6, -6, 30, 6, 4, 33);
+        CarRenderer.box(r, CarRenderer.P, WHT, -11.1f, 2, -10, 11.1f, 5, 20);             // white band
+        CarRenderer.glass(r, 0xB0304858, -9.5f, 3, 20, 9.5f, 13, 31);                      // canopy
+        CarRenderer.glass(r, 0xB0304858, -11.2f, 4, 2, 11.2f, 13, 18);                     // side windows
+        CarRenderer.box(r, "paint_dark", NAVY, -8, 14, -10, 8, 18, 16);                    // roof / engine cowl
+        CarRenderer.box(r, "paint_dark", NAVY, -5, 18, -4, 5, 21, 6);                      // rotor mast housing
+        // tail boom, tapering
+        for (int i = 0; i < 8; i++) { float z0 = -12 - i * 9, z1 = z0 - 9.2f, w = 4.5f - i * 0.35f, h = 6.5f - i * 0.5f; CarRenderer.box(r, "paint_dark", NAVY, -w, 4 - h / 2, z1, w, 4 + h / 2, z0); }
+        CarRenderer.box(r, CarRenderer.P, WHT, -1, 3, -86, 1, 17, -76);                    // fin
+        CarRenderer.box(r, "paint_dark", NAVY, -9, 9, -80, 9, 10, -75);                    // stabilizer
+        // skids
+        for (int s = -1; s <= 1; s += 2) {
+            CarRenderer.box(r, "steel_bare", 0xFF2A2D33, 9 * s - 0.8f, -18, -16, 9 * s + 0.8f, -17, 26);
+            CarRenderer.box(r, "steel_bare", 0xFF2A2D33, 9 * s - 0.7f, -17, 10, 9 * s + 0.7f, -8, 11.5f);
+            CarRenderer.box(r, "steel_bare", 0xFF2A2D33, 9 * s - 0.7f, -17, -8, 9 * s + 0.7f, -8, -6.5f);
+        }
+        // main rotor + tail rotor
+        float rot = Mth.lerp(pt, e.rotorO, e.rotor);
+        r.push().rotate(1, rot, 0, 21.5f, 0);
+        for (int b = 0; b < 4; b++) { r.push().rotate(1, b * 90f, 0, 21.5f, 0); CarRenderer.box(r, "paint_dark", 0xFF14161A, -1.4f, 21, 2, 1.4f, 21.8f, 74); r.pop(); }
+        r.pop();
+        r.push().rotate(0, rot * 1.7f, 2.5f, 12, -84);
+        for (int b = 0; b < 2; b++) { r.push().rotate(0, b * 90f, 2.5f, 12, -84); CarRenderer.box(r, "paint_dark", 0xFF14161A, 2.6f, 11.2f, -85, 3.2f, 12.8f, -75.5f - 0); CarRenderer.box(r, "paint_dark", 0xFF14161A, 2.6f, 7, -84.4f, 3.2f, 17, -83.6f); r.pop(); }
+        r.pop();
+        // position lights + flashing red/blue
+        long t = e.level().getGameTime();
+        boolean f = (t / 5) % 2 == 0;
+        CarRenderer.lamp(r, f ? 0xFFFF2020 : 0xFF501010, -11.6f, 9, -2, -10.9f, 11, 2);
+        CarRenderer.lamp(r, f ? 0xFF101850 : 0xFF2050FF, 10.9f, 9, -2, 11.6f, 11, 2);
+        CarRenderer.lamp(r, 0xFFE02020, -1, 17, -86.5f, 1, 19, -85.5f);
+        // searchlight lamp under the nose
+        CarRenderer.box(r, "steel_bare", 0xFF50565E, -2.5f, -11, 18, 2.5f, -8, 24);
+        CarRenderer.lamp(r, e.beamOn() ? 0xFFFFFFE0 : 0xFF707060, -2, -11.6f, 19, 2, -11, 23);
+        ps.popPose();
+
+        if (e.beamOn()) {
+            // the beam is in world space: from the lamp to the lit spot (pointing is computed from the entity position, not the model frame)
+            double dx = e.beamX - Mth.lerp(pt, e.xo, e.getX()), dy = e.beamY - (Mth.lerp(pt, e.yo, e.getY()) + 0.3), dz = e.beamZ - Mth.lerp(pt, e.zo, e.getZ());
+            double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 2 && len < 80) {
+                ps.pushPose();
+                ps.translate(0, 0.3, 0);
+                ps.mulPose(Axis.YP.rotationDegrees((float) Math.toDegrees(Math.atan2(dx, dz))));
+                ps.mulPose(Axis.XP.rotationDegrees((float) -Math.toDegrees(Math.asin(dy / len))));
+                RenderCtx b = new RenderCtx(ps, buf, light);
+                b.sprite("glass").tint(0x55FFF4C0).glow(true);
+                float L = (float) len * 16f;
+                for (int i = 0; i < 3; i++) b.cone(2, 0, 0, L / 2, 1.2f + i * 1.4f, (L * 0.11f) * (0.5f + i * 0.28f), L, 12);
+                b.glow(false);
+                ps.popPose();
+            }
+        }
+    }
+}

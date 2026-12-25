@@ -1,0 +1,194 @@
+package net.indcomplex.client.ship;
+
+import net.indcomplex.client.news.TabletApps;
+import net.indcomplex.economy.Money;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Shipping: pick a load on the left, pick how it travels on the right (price, time, what you net, greyed-out ones say why), confirm. */
+public class ShipScreen extends net.indcomplex.client.news.FitScreen {
+    private final net.indcomplex.client.news.Scroll jobList = new net.indcomplex.client.news.Scroll(), optList = new net.indcomplex.client.news.Scroll(), road = new net.indcomplex.client.news.Scroll();
+    private static final int TEXT = 0xFFE6EAF0, DIM = 0xFF8794A8, GREEN = 0xFF4ADE80, RED = 0xFFF87171, AMBER = 0xFFFBBF24,
+            BTN = 0xFF2C3A4E, BTN_HI = 0xFF3D5270, GO = 0xFF1E7B4C, GO_HI = 0xFF27A064, CARD = 0xFF141B27, CARD_SEL = 0xFF22324A;
+    private record Zone(int x, int y, int w, int h, Runnable r) {}
+
+    private final boolean viaTablet;
+    private final List<Zone> zones = new ArrayList<>();
+    private CompoundTag st = new CompoundTag();
+    private String selKey = "", selOpt = "", msg = "";
+    private boolean msgOk = true;
+    private long recv = System.currentTimeMillis(), msgAt;
+    private int live;
+    private int px, py, pw, ph;
+
+    public ShipScreen(boolean viaTablet) { super(Component.literal("Parcels")); this.viaTablet = viaTablet; }
+
+    @Override public boolean isPauseScreen() { return false; }
+    @Override public void renderBackground(GuiGraphics g, int mx, int my, float pt) { }
+
+    public void apply(CompoundTag t) {
+        st = t; recv = System.currentTimeMillis();
+        if (!t.getString("msg").isEmpty()) { msg = t.getString("msg"); msgOk = t.getBoolean("ok"); msgAt = recv; selOpt = ""; }
+        ListTag jobs = t.getList("jobs", Tag.TAG_COMPOUND);
+        boolean found = false;
+        for (Tag x : jobs) if (((CompoundTag) x).getString("key").equals(selKey)) found = true;
+        if (!found) { selKey = jobs.isEmpty() ? "" : ((CompoundTag) jobs.get(0)).getString("key"); selOpt = ""; }
+    }
+
+    @Override public void tick() { if (++live > 100) { live = 0; ShipClient.send("refresh", new CompoundTag()); } }
+
+    @Override public boolean keyPressed(int key, int sc, int mod) {
+        if (key == 256 && viaTablet) { TabletApps.home(); return true; }
+        return super.keyPressed(key, sc, mod);
+    }
+
+    @Override protected boolean click(double mx, double my, int button) {
+        for (int i = zones.size() - 1; i >= 0; i--) { Zone z = zones.get(i); if (mx >= z.x && mx < z.x + z.w && my >= z.y && my < z.y + z.h) { z.r.run(); return true; } }
+        return super.click(mx, my, button);
+    }
+
+    @Override protected boolean wheel(double mx, double my, double dx, double dy) {
+        (my >= py + ph - 74 ? road : mx < px + 170 ? jobList : optList).wheel(dy, 1);
+        return true;
+    }
+    private boolean in(int mx, int my, int x, int y, int w, int h) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+    private void txt(GuiGraphics g, String s, int x, int y, int c) { g.drawString(font, s, x, y, c, false); }
+    private void txtR(GuiGraphics g, String s, int xr, int y, int c) { g.drawString(font, s, xr - font.width(s), y, c, false); }
+    private String clip(String s, int w) { return font.width(s) <= w ? s : font.plainSubstrByWidth(s, w - font.width("...")) + "..."; }
+    private void button(GuiGraphics g, int mx, int my, int x, int y, int w, int h, String label, boolean go, boolean enabled, Runnable r) {
+        boolean hov = enabled && in(mx, my, x, y, w, h);
+        int c = !enabled ? 0xFF1B222E : go ? (hov ? GO_HI : GO) : (hov ? BTN_HI : BTN);
+        g.fill(x, y, x + w, y + h, c);
+        g.fill(x, y, x + w, y + 1, 0x22FFFFFF);
+        g.drawString(font, label, x + (w - font.width(label)) / 2, y + (h - 8) / 2, enabled ? TEXT : 0xFF566176, false);
+        if (enabled) zones.add(new Zone(x, y, w, h, r));
+    }
+    private static String mins(long secs) { return secs >= 90 ? (secs + 30) / 60 + " min" : secs + " s"; }
+
+    @Override
+    protected void draw(GuiGraphics g, int mx, int my, float pt) {
+        zones.clear();
+        fit(400, 232);
+        g.fill(0, 0, width, height, 0xAA000000);
+        pw = Math.min(width - 14, 480); ph = Math.min(height - 14, 262);
+        px = (width - pw) / 2; py = (height - ph) / 2;
+        g.fill(px - 5, py - 5, px + pw + 5, py + ph + 5, 0xFF2B3446);
+        g.fill(px - 4, py - 4, px + pw + 4, py + ph + 4, 0xFF080A0E);
+        g.fill(px, py, px + pw, py + ph, 0xFF0F141D);
+        // top bar
+        g.fill(px, py, px + pw, py + 14, 0xFF0C1016);
+        txt(g, "Parcels", px + 6, py + 3, AMBER);
+        txtR(g, "Balance " + Money.fmt(st.getLong("bal")), px + pw - (viaTablet ? 52 : 8), py + 3, TEXT);
+        if (viaTablet) button(g, mx, my, px + pw - 46, py + 1, 44, 12, "Home", false, true, TabletApps::home);
+
+        ListTag jobs = st.getList("jobs", Tag.TAG_COMPOUND);
+        int lx = px + 6, lw = 160, top = py + 20;
+        txt(g, "What to ship", lx, top, DIM);
+        CompoundTag sel = null;
+        int y = top + 11;
+        int split = py + ph - 74, cards = (split - 3 - y) / 29;
+        for (Tag x : jobs) if (((CompoundTag) x).getString("key").equals(selKey)) sel = (CompoundTag) x;
+        jobList.set(jobs.size(), cards);
+        jobList.bar(g, lx + lw + 1, y, cards * 29 - 3);
+        for (int i = jobList.off; i < jobs.size() && i < jobList.off + cards; i++) {
+            CompoundTag j = jobs.getCompound(i);
+            boolean isSel = j.getString("key").equals(selKey);
+            g.fill(lx, y, lx + lw, y + 26, isSel ? CARD_SEL : CARD);
+            g.fill(lx, y, lx + 2, y + 26, j.getInt("kind") == 1 ? AMBER : 0xFF60A5FA);
+            txt(g, clip(j.getString("title"), lw - 8), lx + 5, y + 3, TEXT);
+            txt(g, clip(j.getString("sub"), lw - 8), lx + 5, y + 14, j.getBoolean("can") ? DIM : RED);
+            String k = j.getString("key");
+            zones.add(new Zone(lx, y, lw, 26, () -> { selKey = k; selOpt = ""; }));
+            y += 29;
+        }
+        if (jobs.isEmpty()) {
+            int hy = top + 12;
+            for (String l : new String[]{"Nothing waiting.", "", "Big shop orders (4+ stacks)", "wait here after you pay.", "", "Contracts you won show up", "here once you hold the goods.", "", "Tip: sneak + click a", "Shipping Crate for auto-ship."}) { txt(g, l, lx, hy, DIM); hy += 10; }
+        }
+
+        // options
+        int rx = px + 172, rw = pw - 178;
+        txt(g, sel == null ? "How should it travel?" : "How should it travel?", rx, top, DIM);
+        txt(g, "Fee", rx + rw - 130, top, DIM); txt(g, "Time", rx + rw - 88, top, DIM); txt(g, sel != null && sel.getInt("kind") == 1 ? "You net" : "You pay", rx + rw - 42, top, DIM);
+        CompoundTag selO = null;
+        if (sel != null) {
+            ListTag opts = sel.getList("opts", Tag.TAG_COMPOUND);
+            int oy = top + 11;
+            int lines = (split - 3 - oy) / 21;
+            for (Tag x : opts) if (((CompoundTag) x).getString("k").equals(selOpt)) selO = (CompoundTag) x;
+            optList.set(opts.size(), lines);
+            optList.bar(g, rx + rw + 1, oy, lines * 21 - 1);
+            for (int i = optList.off; i < opts.size() && i < optList.off + lines; i++) {
+                CompoundTag o = opts.getCompound(i);
+                boolean ok = o.getBoolean("ok") && sel.getBoolean("can");
+                boolean isSel = o.getString("k").equals(selOpt);
+                boolean hov = ok && in(mx, my, rx, oy, rw, 20);
+                g.fill(rx, oy, rx + rw, oy + 20, isSel ? 0xFF1E4D36 : hov ? 0xFF1B2638 : CARD);
+                txt(g, o.getString("label"), rx + 5, oy + 1, ok ? TEXT : 0xFF566176);
+                boolean fine = o.getBoolean("ok");
+                String bon = o.getLong("bonusAmt") > 0 ? "  bonus +" + Money.fmt(o.getLong("bonusAmt")) : "";
+                String sub = !fine ? o.getString("why") : !sel.getBoolean("can") ? "get the goods first" : o.getString("note") + bon;
+                txt(g, clip(sub, fine ? rw - 130 : rw - 10), rx + 5, oy + 10, !fine ? RED : ok ? DIM : 0xFF566176);
+                if (fine) {
+                    boolean contract = sel.getInt("kind") == 1;
+                    boolean self = o.getString("k").equals("self");
+                    int fc = ok ? TEXT : 0xFF566176;
+                    txtR(g, o.getLong("fee") == 0 ? "free" : Money.fmt(o.getLong("fee")), rx + rw - 92, oy + 6, fc);
+                    txtR(g, mins(Math.max(1, o.getInt("secs"))), rx + rw - 52, oy + 6, fc);
+                    long net = self ? sel.getLong("pay") : o.getLong("net");
+                    String t = contract ? Money.fmt(net) : self ? "free" : Money.fmt(-net);
+                    txtR(g, t, rx + rw - 3, oy + 6, !ok ? 0xFF566176 : contract ? (net > 0 ? GREEN : RED) : TEXT);
+                }
+                String k = o.getString("k");
+                if (ok) zones.add(new Zone(rx, oy, rw, 20, () -> selOpt = k));
+                oy += 21;
+            }
+        }
+
+        // in transit
+        int ty = split + 2;
+        g.fill(px + 4, ty - 3, px + pw - 4, ty - 2, 0xFF222B3A);
+        txt(g, "In transit", lx, ty, DIM);
+        ListTag tr = st.getList("transit", Tag.TAG_COMPOUND);
+        long el = (System.currentTimeMillis() - recv) / 1000;
+        int room = (py + ph - 32 - ty - 11) / 10;
+        road.set(tr.size(), room);
+        road.bar(g, px + pw - 4, ty + 11, room * 10 - 2);
+        for (int n = 0; n < room && road.off + n < tr.size(); n++) {
+            CompoundTag t = tr.getCompound(road.off + n);
+            long left = Math.max(0, t.getLong("left") - el);
+            String eta = t.getInt("stage") == 2 ? "arrived: " + t.getString("dest") : t.getInt("stage") == 3 ? t.getString("dest") : left > 0 ? "arrives in " + mins(left) + " (" + t.getString("dest") + ")" : "arriving...";
+            String rt = t.getString("route");
+            txt(g, clip(t.getString("method") + ": " + t.getString("title") + (rt.isEmpty() ? "" : "  (" + rt + ")") + "  |  " + eta, pw - 12), lx, ty + 11 + n * 10, t.getInt("stage") == 2 ? AMBER : TEXT);
+        }
+        if (tr.isEmpty()) txt(g, "Nothing on the road. Ordering? Pick a method above.", lx, ty + 11, 0xFF566176);
+
+        // footer: confirm + default
+        int fy = py + ph - 20;
+        boolean can = sel != null && selO != null && sel.getBoolean("can");
+        String summary = selO == null ? "" : selO.getString("label");
+        final CompoundTag fSel = sel;
+        button(g, mx, my, px + pw - 126, fy, 120, 14, can ? "Ship it: " + clip(summary, 70) : "Pick a method", true, can, () -> {
+            CompoundTag a = new CompoundTag(); a.putString("key", fSel.getString("key")); a.putString("opt", selOpt);
+            ShipClient.send("send", a);
+        });
+        String auto = st.getString("auto");
+        String an = auto.isEmpty() ? "Ask me" : auto.equals("truck_u") ? "Truck (uninsured)" : Character.toUpperCase(auto.charAt(0)) + auto.substring(1);
+        txt(g, "Big orders by default:", px + 6, fy + 3, DIM);
+        button(g, mx, my, px + 118, fy, 84, 14, an, false, true, () -> {
+            String[] order = {"", "truck", "train", "heli", "drone", "ship", "self"};
+            int i = 0; for (int k = 0; k < order.length; k++) if (order[k].equals(auto)) i = k;
+            CompoundTag a = new CompoundTag(); a.putString("m", order[(i + 1) % order.length]);
+            ShipClient.send("auto", a);
+        });
+        if (!msg.isEmpty() && System.currentTimeMillis() - msgAt < 9000) txt(g, clip(msg, pw - 12), px + 6, py + ph - 31, msgOk ? GREEN : RED);
+        else if (!st.getBoolean("pad") && jobs.isEmpty()) txt(g, "No helipad yet: get a Helipad Kit, or own a factory.", px + 6, py + ph - 31, 0xFF566176);
+    }
+}

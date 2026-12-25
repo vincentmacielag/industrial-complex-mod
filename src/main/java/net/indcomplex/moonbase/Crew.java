@@ -1,0 +1,35 @@
+package net.indcomplex.moonbase;
+
+import net.indcomplex.world.IndustrialNpc;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.level.ServerLevel;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** The hired crew seen at the base. Show only: a "mine_show" role is never saved and cannot be clicked. */
+final class Crew {
+    private Crew() {}
+    private static final String ROLE = "mine_show_moon";
+    private static final Map<String, List<IndustrialNpc>> SHOWN = new HashMap<>();
+
+    static void show(ServerLevel moon, CompoundTag b, String key, boolean near) {
+        List<IndustrialNpc> list = SHOWN.computeIfAbsent(key, k -> new ArrayList<>());
+        list.removeIf(n -> n.isRemoved() || n.level() != moon);
+        BlockPos at = Base.site(b).above();
+        int want = near && b.getInt("crew") > 0 && Base.powered(b) && Base.count(b, "hab") > 0 && b.contains("y") && moon.hasChunkAt(at) ? b.getInt("crew") : 0;
+        while (list.size() > want) list.remove(list.size() - 1).discard();
+        while (list.size() < want) {
+            IndustrialNpc npc = net.indcomplex.world.World.NPC.get().create(moon);
+            if (npc == null) return;
+            BlockPos spot = at.offset(list.size() * 2 - 1, 0, 1);
+            npc.moveTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, 0, 0);
+            npc.setup("", ROLE, "engineer", "Base technician", spot);
+            moon.addFreshEntity(npc);
+            list.add(npc);
+        }
+    }
+}

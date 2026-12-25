@@ -1,0 +1,350 @@
+package net.indcomplex.turnkey.install;
+
+import net.indcomplex.business.Business;
+import net.indcomplex.campus.Account;
+import net.indcomplex.campus.Campus;
+import net.indcomplex.campus.CampusData;
+import net.indcomplex.campus.Order;
+import net.indcomplex.campus.Slot;
+import net.indcomplex.construct.Catalogue;
+import net.indcomplex.construct.ConstructData;
+import net.indcomplex.core.Lanes;
+import net.indcomplex.economy.Bank;
+import net.indcomplex.machine.MultiblockControllerBlock;
+import net.indcomplex.machine.Multiblock;
+import net.indcomplex.machine.MachineType;
+import net.indcomplex.power.Gen;
+import net.indcomplex.power.Power;
+import net.indcomplex.property.Claim;
+import net.indcomplex.property.PropertyData;
+import net.indcomplex.shop.ShopRegistry;
+import net.indcomplex.space.Big;
+import net.indcomplex.turnkey.Placed;
+import net.indcomplex.turnkey.Spot;
+import net.indcomplex.turnkey.Spots;
+import net.indcomplex.turnkey.Turnkey;
+import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.DirectionProperty;
+import net.minecraft.world.phys.AABB;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public final class Install {
+    private Install() {}
+
+    /** A building a package can be bought for: a construction site, or a building of a campus order that is not up yet. */
+    public record Target(String key, int site, int order, int slot, String piece, int tier, int style, boolean built, String label, int x, int z) {}
+
+    // ------------------------------------------------------------------ prices
+    public static long price(Spot t) { return Lanes.hidden(t.item()) ? 0 : Spots.price(t); }
+    public static long total(Spot t) { long p = price(t); return p + Spots.fee(p); }
+
+    static boolean matches(Spot t, String piece, List<String> ids) { return ids.contains(t.id()) || ids.contains(piece + "/" + t.id()); }
+
+    /** The package variants of a building: its sets, or "" alone. */
+    public static List<String> sets(List<Spot> spots) {
+        List<String> out = new ArrayList<>();
+        for (Spot t : spots) if (t.needed() && !t.set().isEmpty() && price(t) > 0 && !out.contains(t.set())) out.add(t.set());
+        if (out.isEmpty()) out.add("");
+        return out;
+    }
+    public static List<Spot> pack(List<Spot> spots, String set, boolean gens) {
+        List<Spot> out = new ArrayList<>();
+        for (Spot t : spots) if (t.needed() && (t.set().isEmpty() || t.set().equals(set)) && (gens || !t.generator()) && price(t) > 0) out.add(t);
+        return out;
+    }
+    public static String setName(String set) {
+        return switch (set) { case "machining" -> "Machine shop"; case "auto" -> "Car line"; case "arms" -> "Arms works"; case "engines" -> "Engine works"; case "airframe" -> "Airframe line"; case "" -> "Equipment"; default -> set; };
+    }
+    public static String itemName(String item) {
+        return BuiltInRegistries.BLOCK.get(ResourceLocation.parse(item)).getName().getString();
+    }
+
+    // ------------------------------------------------------------------ targets and rights
+    static Target target(MinecraftServer s, ConstructData.Site c) {
+        Catalogue.Piece p = Catalogue.piece(c.what);
+        return p == null || c.wall ? null : new Target("s" + c.id, c.id, 0, 0, c.what, c.tier, c.style, c.done, p.label(), c.cx, c.cz);
+    }
+    static Target target(Order o, int i) {
+        Slot b = o.slots.get(i);
+        Catalogue.Piece p = Catalogue.piece(b.piece);
+        if (p == null || !b.kind.equals("building") || b.state == Slot.State.SKIPPED || b.state == Slot.State.DONE || !o.open()) return null;
+        return new Target("o" + o.id + ":" + i, 0, o.id, i, b.piece, b.tier, b.style, false, p.label() + " (order " + o.id + ")", b.cx, b.cz);
+    }
+
+    static Claim claimAt(MinecraftServer s, int x, int z) { return PropertyData.get(s.overworld()).claimAt(x, z); }
+
+    /** Owner of the land under the building or one of its company or partners; off claimed land, who ordered it. */
+    static boolean may(ServerPlayer p, ConstructData.Site c) {
+        Claim cl = claimAt(p.server, c.cx, c.cz);
+        return cl != null ? cl.isMember(p.getUUID()) : c.owner.equals(p.getUUID());
+    }
+
+    public static List<Target> targets(ServerPlayer p) {
+        List<Target> out = new ArrayList<>();
+        for (ConstructData.Site c : ConstructData.get(p.server.overworld()).sites.values()) {
+            Target t = c.wall || Spots.of(c.what, c.style).isEmpty() || !may(p, c) ? null : target(p.server, c);
+            if (t != null) out.add(t);
+        }
+        for (Order o : CampusData.get(p.server).orders.values()) {
+            if (!o.open() || !Campus.canManage(p, o)) continue;
+            for (int i = 0; i < o.slots.size(); i++) {
+                Target t = target(o, i);
+                if (t != null && !Spots.of(t.piece, t.style).isEmpty()) out.add(t);
+            }
+        }
+        return out;
+    }
+
+    static InstallData.Line line(InstallData d, Target t, String spot) {
+        for (InstallData.Line l : d.lines.values())
+            if (l.spot.equals(spot) && (t.site > 0 ? l.site == t.site : l.order == t.order && l.slot == t.slot)) return l;
+        return null;
+    }
+
+    static Placed at(MinecraftServer s, ConstructData.Site c, Spot t) {
+        Catalogue.Piece p = Catalogue.piece(c.what);
+        return p == null || t.auto() ? null : Spots.place(p, c.id, c.tier, c.style, c.rot, c.cx, c.cz, c.floorY, t);
+    }
+    static boolean loaded(ServerLevel lv, BlockPos a, BlockPos b) {
+        for (int x = a.getX() >> 4; x <= b.getX() >> 4; x++)
+            for (int z = a.getZ() >> 4; z <= b.getZ() >> 4; z++) if (!lv.hasChunk(x, z)) return false;
+        return true;
+    }
+    static boolean filled(MinecraftServer s, Target t, Spot spot) {
+        if (!t.built) return false;
+        ConstructData.Site c = ConstructData.get(s.overworld()).sites.get(t.site);
+        Placed at = c == null ? null : at(s, c, spot);
+        return at != null && loaded(s.overworld(), at.min(), at.max()) && Spots.filled(s.overworld(), at);
+    }
+
+    // ------------------------------------------------------------------ buying
+    private record Pick(Target target, Spot spot) {}
+
+    /** "" = bought and paid, else the sentence to show. */
+    public static String buy(ServerPlayer p, List<Target> where, List<String> ids) {
+        if (!Turnkey.on()) return Turnkey.OFF;
+        MinecraftServer s = p.server;
+        sweep(s);   // a building that has just finished: its order lines move to the site first, so no spot is sold twice
+        InstallData d = InstallData.get(s);
+        List<Pick> picks = new ArrayList<>();
+        long total = 0;
+        for (Target t : where) {
+            if (t.order > 0) {
+                Order o = CampusData.get(s).orders.get(t.order);
+                if (o == null || !Campus.canManage(p, o)) return "That order is not yours.";
+                // until it is confirmed nothing was taken and the order only names the player: the current payer pays, each line keeps its own account
+                if (o.state != Order.State.SURVEY && o.state != Order.State.REVIEW && !o.account.payingWith(p)) return "Equipment is paid from the same account as the building: " + (o.account.bizId().isEmpty()
+                        ? "your own money" : Business.nameOf(o.account.bizId())) + ". Switch to paying that way, then press again.";
+            } else {
+                ConstructData.Site c = ConstructData.get(s.overworld()).sites.get(t.site);
+                if (c == null || !may(p, c)) return "That building is not yours.";
+            }
+            for (Spot spot : Rooms.spots(s.overworld(), t.piece, t.tier, t.style)) {
+                if (!matches(spot, t.piece, ids) || spot.auto() || price(spot) <= 0 || line(d, t, spot.id()) != null || filled(s, t, spot)) continue;
+                picks.add(new Pick(t, spot));
+                total += total(spot);
+            }
+        }
+        if (picks.isEmpty()) return "Nothing to buy there: those spots are filled, already ordered or have no free place.";
+        Account a = Account.charge(p, total, "Equipment with installation: " + picks.size() + " items");
+        if (a == null) return "You need $" + String.format("%,d", total) + " for the equipment.";
+        for (Pick k : picks) {
+            InstallData.Line l = new InstallData.Line();
+            l.id = d.nextId++;
+            l.site = k.target.site; l.order = k.target.order; l.slot = k.target.slot;
+            l.piece = k.target.piece; l.spot = k.spot.id(); l.item = k.spot.item(); l.paid = total(k.spot); l.account = a;
+            d.lines.put(l.id, l);
+        }
+        d.setDirty();
+        return "";
+    }
+
+    static final class Seam implements Turnkey.Installer {
+        @Override public long quote(String piece, int style, List<String> spotIds) {
+            long sum = 0;
+            for (Spot t : Spots.of(piece, style)) if (matches(t, piece, spotIds)) sum += total(t);
+            return sum;
+        }
+        @Override public String buy(ServerPlayer p, int id, boolean campusOrder, List<String> spotIds) {
+            List<Target> where = new ArrayList<>();
+            if (campusOrder) {
+                Order o = CampusData.get(p.server).orders.get(id);
+                if (o == null) return "That order is not open.";
+                for (int i = 0; i < o.slots.size(); i++) {
+                    Slot b = o.slots.get(i);
+                    Target t = target(o, i);
+                    if (t == null && b.kind.equals("building") && b.state == Slot.State.DONE) {
+                        ConstructData.Site c = ConstructData.get(p.server.overworld()).sites.get(b.siteId);
+                        if (c != null) t = target(p.server, c);
+                    }
+                    if (t != null) where.add(t);
+                }
+            } else {
+                ConstructData.Site c = ConstructData.get(p.server.overworld()).sites.get(id);
+                Target t = c == null ? null : target(p.server, c);
+                if (t != null) where.add(t);
+            }
+            return Install.buy(p, where, spotIds);
+        }
+    }
+
+    /** A whole package: the needed items of one variant, with or without generators. */
+    public static String buyPackage(ServerPlayer p, Target t, String set, boolean gens) {
+        List<String> ids = new ArrayList<>();
+        for (Spot s : pack(Rooms.spots(p.server.overworld(), t.piece, t.tier, t.style), set, gens)) ids.add(t.piece + "/" + s.id());
+        return buy(p, List.of(t), ids);
+    }
+
+    // ------------------------------------------------------------------ money back
+    static void giveBack(MinecraftServer s, InstallData d, InstallData.Line l, String why) {
+        if (d.lines.remove(l.id) == null) return;
+        d.setDirty();
+        l.account.refund(s, l.paid, "Equipment money back: " + itemName(l.item));
+        tell(s, l, "$" + String.format("%,d", l.paid) + " back for the " + itemName(l.item) + ": " + why + ".", ChatFormatting.YELLOW);
+    }
+    public static String refund(ServerPlayer p, int lineId) {
+        InstallData d = InstallData.get(p.server);
+        InstallData.Line l = d.lines.get(lineId);
+        if (l == null) return "That item is installed or paid back already.";
+        ConstructData.Site c = l.site > 0 ? ConstructData.get(p.server.overworld()).sites.get(l.site) : null;
+        boolean payer = p.getUUID().equals(l.account.player()) || (!l.account.bizId().isEmpty() && Business.isMember(l.account.bizId(), p.getUUID()));
+        if (!payer && (c == null || !may(p, c))) return "That is not your order.";
+        giveBack(p.server, d, l, "cancelled");
+        return "";
+    }
+    private static void tell(MinecraftServer s, InstallData.Line l, String text, ChatFormatting color) {
+        Bank.tell(s, l.account.player(), "Equipment: " + text, color == ChatFormatting.GREEN);
+    }
+
+    /** Follows campus orders to their finished sites and pays back what lost its building or its land. */
+    static void sweep(MinecraftServer s) {
+        InstallData d = InstallData.get(s);
+        if (d.lines.isEmpty()) return;
+        ConstructData cd = ConstructData.get(s.overworld());
+        for (InstallData.Line l : new ArrayList<>(d.lines.values())) {
+            if (l.order > 0) {
+                Order o = CampusData.get(s).orders.get(l.order);
+                Slot b = o == null || l.slot >= o.slots.size() ? null : o.slots.get(l.slot);
+                if (b != null && b.state == Slot.State.DONE && b.siteId > 0) { l.site = b.siteId; l.order = 0; d.setDirty(); }
+                else if (b == null || b.state == Slot.State.SKIPPED || o.state == Order.State.CANCELLED) { giveBack(s, d, l, "its building was not built"); continue; }
+                else continue;
+            }
+            ConstructData.Site c = cd.sites.get(l.site);
+            if (c == null) { giveBack(s, d, l, "its building is gone"); continue; }
+            Claim cl = claimAt(s, c.cx, c.cz);
+            if (cl != null && !cl.isMember(l.account.player()) && (l.account.bizId().isEmpty() || !l.account.bizId().equals(cl.biz)))
+                giveBack(s, d, l, "the land is not yours any more");
+        }
+    }
+
+    // ------------------------------------------------------------------ placing
+    private static int cursor;
+    /** /indc check turnkey buys with a stand-in who is not on the player list. */
+    static ServerPlayer standIn;
+
+    /** Tries one bought item whose building stands and is loaded. */
+    static void placeOne(MinecraftServer s) {
+        if (!Turnkey.on()) return;
+        InstallData d = InstallData.get(s);
+        if (d.lines.isEmpty()) return;
+        ServerLevel lv = s.overworld();
+        ConstructData cd = ConstructData.get(lv);
+        List<InstallData.Line> all = new ArrayList<>(d.lines.values());
+        for (int n = 0; n < all.size(); n++) {
+            InstallData.Line l = all.get(Math.floorMod(cursor++, all.size()));
+            ConstructData.Site c = l.site > 0 ? cd.sites.get(l.site) : null;
+            if (c == null || !c.done) continue;
+            Spot spot = null;
+            for (Spot t : Rooms.spots(lv, c.what, c.tier, c.style)) if (t.id().equals(l.spot)) spot = t;
+            if (spot == null || spot.auto() || !spot.item().equals(l.item)) { giveBack(s, d, l, "that spot is not in this building any more"); return; }
+            Placed at = at(s, c, spot);
+            if (at == null || !loaded(lv, at.min(), at.max())) continue;
+            if (Spots.filled(lv, at)) { giveBack(s, d, l, "you filled the spot yourself"); return; }
+            String why = place(lv, at, l);
+            if (why.isEmpty()) {
+                d.lines.remove(l.id);
+                tell(s, l, "The " + itemName(l.item) + " is installed at " + at.min().toShortString() + ".", ChatFormatting.GREEN);
+            } else {
+                // medfix036: say once that a paid machine waits, so the money is never silently stuck
+                if (l.why.isEmpty()) tell(s, l, "The " + itemName(l.item) + " is paid but waits. " + why + " Clear it, or press Refund on the equipment screen.", ChatFormatting.YELLOW);
+                l.why = why;
+            }
+            d.setDirty();
+            return;
+        }
+    }
+
+    /** "" = placed, else why it waits. Never writes over anything but air and loose plants. */
+    static String place(ServerLevel lv, Placed at, InstallData.Line l) {
+        Block block = BuiltInRegistries.BLOCK.get(ResourceLocation.parse(l.item));
+        ServerPlayer buyer = lv.getServer().getPlayerList().getPlayer(l.account.player());
+        if (buyer == null && standIn != null && standIn.getUUID().equals(l.account.player())) buyer = standIn;
+        // the shipping blocks register to the player who places them
+        if (buyer == null && (l.item.equals("indcomplex:loading_bay") || l.item.equals("indcomplex:dispatch_desk"))) return "Waits until the buyer is online.";
+        MachineType type = block instanceof MultiblockControllerBlock ? Rooms.type(l.item) : null;
+        Direction f = at.facing();
+        BlockPos origin = at.min();
+        List<BlockPos> cells = List.of(origin);
+        if (type != null) {
+            origin = origin(at.min(), f, type);
+            cells = Multiblock.cells(origin, f, type);
+        }
+        for (BlockPos q : cells) {
+            BlockState now = lv.getBlockState(q);
+            if (!now.isAir() && !(now.canBeReplaced() && now.getFluidState().isEmpty()))
+                return "Blocked by " + now.getBlock().getName().getString() + " at " + q.toShortString() + ".";
+            if (q.getY() == at.min().getY() && !lv.getBlockState(q.below()).isFaceSturdy(lv, q.below(), Direction.UP) && !onTower(lv, block, q))
+                return "No solid floor at " + q.below().toShortString() + ".";
+        }
+        if (!lv.getEntitiesOfClass(LivingEntity.class, new AABB(at.min().getX(), at.min().getY(), at.min().getZ(), at.max().getX() + 1, at.max().getY() + 1, at.max().getZ() + 1)).isEmpty())
+            return "Somebody is standing in the spot.";
+        for (Gen g : Gen.values()) if (g.type == type) {
+            Power.place(lv, origin, f, g);
+            ShopRegistry.owner(lv, origin, l.account.player());
+            return "";
+        }
+        BlockState st = block.defaultBlockState();
+        if (st.getBlock().getStateDefinition().getProperty("facing") instanceof DirectionProperty dp && dp.getPossibleValues().contains(f)) st = st.setValue(dp, f);
+        else if (st.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) st = st.setValue(BlockStateProperties.HORIZONTAL_FACING, f);
+        lv.setBlock(origin, st, 3);
+        block.setPlacedBy(lv, origin, st, buyer, new ItemStack(block));
+        if (net.indcomplex.machine.ListPaid.covers(new ItemStack(block)) && lv.getBlockEntity(origin) instanceof net.indcomplex.machine.MultiblockBlockEntity pm)
+            pm.setListPaid(l.paid * 10 / 11);
+        if (type != null) ShopRegistry.owner(lv, origin, l.account.player());
+        return "";
+    }
+
+    /** Tower sections stand on the section below and catch arms hang on a section, so the tower goes up bottom first. */
+    private static boolean onTower(ServerLevel lv, Block block, BlockPos q) {
+        String id = BuiltInRegistries.BLOCK.getKey(block).getPath();
+        if (id.equals(Big.TOWER)) return isTower(lv, q.below());
+        if (!id.equals(Big.ARM)) return false;
+        for (Direction d : Direction.Plane.HORIZONTAL) if (isTower(lv, q.relative(d))) return true;
+        return false;
+    }
+    private static boolean isTower(ServerLevel lv, BlockPos q) {
+        return BuiltInRegistries.BLOCK.getKey(lv.getBlockState(q).getBlock()).getPath().equals(Big.TOWER);
+    }
+
+    /** The controller position that makes the machine's lowest corner be min. */
+    static BlockPos origin(BlockPos min, Direction f, MachineType type) {
+        int x = 0, z = 0;
+        for (BlockPos q : Multiblock.cells(BlockPos.ZERO, f, type)) { x = Math.min(x, q.getX()); z = Math.min(z, q.getZ()); }
+        return min.offset(-x, 0, -z);
+    }
+}

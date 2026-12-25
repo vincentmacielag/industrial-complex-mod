@@ -1,0 +1,219 @@
+package net.indcomplex.estate;
+
+import java.util.List;
+import java.util.function.Consumer;
+import net.indcomplex.business.BizData;
+import net.indcomplex.business.Business;
+import net.indcomplex.construct.Catalogue;
+import net.indcomplex.construct.ConstructData;
+import net.indcomplex.core.Reg;
+import net.indcomplex.hq.Outcome;
+import net.indcomplex.landsale.Area;
+import net.indcomplex.landsale.Land;
+import net.indcomplex.landsale.LandSize;
+import net.indcomplex.property.Claim;
+import net.indcomplex.property.PropertyData;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.network.codec.StreamCodec;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.neoforged.neoforge.network.PacketDistributor;
+import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
+import net.neoforged.neoforge.network.registration.PayloadRegistrar;
+
+public final class EstateNet {
+    private EstateNet() {}
+
+    /** Set by the client (client/estate); a no-op on a dedicated server. */
+    public static Consumer<CompoundTag> handler = t -> {};
+
+    public record Req(String action, CompoundTag data) implements CustomPacketPayload {
+        public static final Type<Req> TYPE = new Type<>(Reg.id("estate_req"));
+        public static final StreamCodec<FriendlyByteBuf, Req> CODEC = StreamCodec.of(
+                (b, v) -> { b.writeUtf(v.action, 16); b.writeNbt(v.data); }, b -> new Req(b.readUtf(16), b.readNbt()));
+        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+    }
+
+    public record State(CompoundTag tag) implements CustomPacketPayload {
+        public static final Type<State> TYPE = new Type<>(Reg.id("estate_state"));
+        public static final StreamCodec<FriendlyByteBuf, State> CODEC = StreamCodec.of(
+                (b, v) -> b.writeNbt(v.tag), b -> new State(b.readNbt()));
+        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+    }
+
+    static void register(RegisterPayloadHandlersEvent e) {
+        PayloadRegistrar r = e.registrar("1").optional();
+        r.playToClient(State.TYPE, State.CODEC, (p, ctx) -> handler.accept(p.tag()));
+        r.playToServer(Req.TYPE, Req.CODEC, (p, ctx) -> {
+            if (ctx.player() instanceof ServerPlayer sp) handle(sp, p.action(), p.data() == null ? new CompoundTag() : p.data());
+        });
+    }
+
+    static void handle(ServerPlayer p, String action, CompoundTag d) {
+        if (!Estate.on()) {
+            CompoundTag t = new CompoundTag();
+            t.putString("say", "Shared sites are switched off on this server.");
+            PacketDistributor.sendToPlayer(p, new State(t));
+            return;
+        }
+        ServerLevel ow = p.server.overworld();
+        Claim c = pick(p, d.getInt("claim"));
+        EstateData.Site site = Estate.siteOf(ow, c);
+        if (site == null) {
+            CompoundTag t = new CompoundTag();
+            t.putString("say", "You have no parcel yet. Buy one under Buy land.");
+            PacketDistributor.sendToPlayer(p, new State(t));
+            return;
+        }
+        Claim first = Estate.claims(ow, site).get(0);
+        boolean owner = p.getUUID().equals(first.owner);
+        Outcome o = null;
+        LandGrow.Offer offer = null;
+        switch (action) {
+            case "name" -> {
+                String n = d.getString("name").replaceAll("[\\p{Cntrl}§]", "").trim();
+                if (!owner) o = Outcome.no("Only the land owner may name the site.");
+                else {
+                    site.name = n.substring(0, Math.min(32, n.length()));
+                    EstateData.get(p.server).setDirty();
+                    o = Outcome.yes(site.name.isEmpty() ? "Name removed." : "The site is now called " + site.name + ".");
+                }
+            }
+            case "company" -> o = company(p, site, d.getInt("building"), d.getString("biz"));
+            case "share" -> {
+                int id = d.getInt("building");
+                if (!owner || Estate.buildings(ow, site).stream().noneMatch(x -> x.id == id)) o = Outcome.no("Only the land owner may change that.");
+                else {
+                    boolean off = !site.apart.remove(id) && site.apart.add(id);
+                    EstateData.get(p.server).setDirty();
+                    o = Outcome.yes(off ? "Sorters only take its goods to and from its own company's warehouse now." : "It shares the warehouse again.");
+                }
+            }
+            case "join" -> o = LandGrow.join(p, site.id);
+            case "hire" -> o = Sorters.hire(p, site.id);
+            case "send" -> o = Hangars.sendFromSite(p, site.id, null);
+            case "add", "buyadd" -> offer = LandGrow.addLand(p, site.id, Direction.from2DDataValue(d.getInt("side")), d.getInt("depth"));
+            case "up", "buyup" -> offer = LandGrow.upgrade(p, site.id, LandGrow.next(Estate.areas(ow, site)));
+            default -> { }
+        }
+        if (offer != null && action.startsWith("buy")) {
+            ListTag seen = d.getList("pieces", net.minecraft.nbt.Tag.TAG_COMPOUND);
+            o = LandGrow.buy(p, site.id, offer, d.getLong("price"), seen);
+            if (o.ok() || offer.ok() && d.getLong("price") == offer.price() && offer.pieces().equals(seen)) offer = null;
+        }
+        CompoundTag t = state(p, site);
+        if (o != null) { t.putString("say", o.say()); t.putBoolean("ok", o.ok()); }
+        if (offer != null) {
+            CompoundTag q = new CompoundTag();
+            q.putBoolean("up", action.endsWith("up"));
+            q.put("pieces", offer.pieces());
+            q.putBoolean("wait", offer.pending());
+            q.putLong("price", offer.price());
+            q.putString("after", offer.ok() ? "After: " + offer.after().say() : offer.refusal());
+            q.putBoolean("ok", offer.ok());
+            t.put("offer", q);
+        }
+        PacketDistributor.sendToPlayer(p, new State(t));
+    }
+
+    private static Claim pick(ServerPlayer p, int claim) {
+        ServerLevel ow = p.server.overworld();
+        PropertyData d = PropertyData.get(ow);
+        for (Claim c : d.deeds) if (c.id == claim && c.isMember(p.getUUID())) return c;
+        Claim here = p.serverLevel() == ow ? d.claimAt(p.getBlockX(), p.getBlockZ()) : null;
+        if (here != null && here.isMember(p.getUUID()) && (Land.isParcel(ow, here) || EstateData.get(p.server).holding(here.id) != null)) return here;
+        List<Claim> mine = Land.parcelsOf(p);
+        return mine.isEmpty() ? null : mine.get(0);
+    }
+
+    private static Outcome company(ServerPlayer p, EstateData.Site site, int building, String biz) {
+        ServerLevel ow = p.server.overworld();
+        ConstructData.Site b = Estate.buildings(ow, site).stream().filter(x -> x.id == building).findFirst().orElse(null);
+        if (b == null) return Outcome.no("That building is not on this site.");
+        Claim land = PropertyData.get(ow).claimAt((b.x0b + b.x1b) / 2, (b.z0b + b.z1b) / 2);
+        if (land == null || !p.getUUID().equals(land.owner)) return Outcome.no("Only the land owner may give a building to a company.");
+        if (biz.isEmpty()) {
+            site.company.remove(building);
+            EstateData.get(p.server).setDirty();
+            return Outcome.yes("The building follows the land's own rules again.");
+        }
+        if (!Estate.companyAllowed(p.server, land, biz)) return Outcome.no("Only a company you own, or one under the same parent company, may have a building here.");
+        site.company.put(building, biz);
+        EstateData.get(p.server).setDirty();
+        return Outcome.yes(Business.nameOf(biz) + " runs that building now. Its members and you may use it.");
+    }
+
+    private static String room(Fit.Count c) {
+        String[] word = {"big", "medium", "small"};
+        int[] n = {c.big(), c.medium(), c.small()};
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        for (int i = 0; i < 3; i++) if (n[i] > 0) parts.add(n[i] + " " + word[i]);
+        if (parts.isEmpty()) return "no room for more";
+        String last = parts.remove(parts.size() - 1);
+        return "room for " + (parts.isEmpty() ? last : String.join(", ", parts) + " and " + last);
+    }
+
+    private static CompoundTag state(ServerPlayer p, EstateData.Site site) {
+        ServerLevel ow = p.server.overworld();
+        CompoundTag t = new CompoundTag();
+        List<Claim> claims = Estate.claims(ow, site);
+        List<Area> land = Estate.areas(ow, site), taken = Estate.taken(ow, site);
+        Claim first = claims.get(0);
+        t.putInt("claim", first.id);
+        t.putString("name", site.name);
+        t.putBoolean("owner", p.getUUID().equals(first.owner));
+        t.putInt("px", p.getBlockX()); t.putInt("pz", p.getBlockZ());
+        ListTag l = new ListTag();
+        long blocks = 0;
+        for (Area a : land) { l.add(a.toTag()); blocks += LandGrow.blocks(a); }
+        t.put("land", l);
+        List<ConstructData.Site> built = Estate.buildings(ow, site);
+        Fit.Count more = Fit.count(land, taken);
+        t.putString("used", "Builder buildings: " + built.size() + " of about " + (built.size() + more.total()) + ", " + room(more) + ".");
+        t.putString("size", land.size() + (land.size() == 1 ? " piece, " : " pieces, ") + String.format("%,d", blocks) + " square blocks");
+        t.putString("kinds", LandGrow.kinds(land, taken));
+        t.putString("launch", LandGrow.padLine(ow, land));
+        ListTag bl = new ListTag();
+        for (ConstructData.Site b : built) {
+            CompoundTag o = Estate.footprint(b).toTag();
+            o.putInt("id", b.id);
+            Facility f = Facility.ofPiece(b.what);
+            Catalogue.Piece piece = Catalogue.piece(b.what);
+            o.putString("label", f != null ? f.label : piece != null ? piece.label() : b.what);
+            String biz = site.company.getOrDefault(b.id, "");
+            o.putString("biz", Business.nameOf(biz) == null ? "" : biz);
+            o.putBoolean("done", b.done);
+            o.putBoolean("shares", !site.apart.contains(b.id));
+            bl.add(o);
+        }
+        t.put("buildings", bl);
+        ListTag cl = new ListTag();
+        BizData bd = BizData.get(p.server);
+        for (BizData.Biz b : bd.biz.values()) {
+            if (!Estate.companyAllowed(p.server, first, b.id)) continue;
+            CompoundTag o = new CompoundTag();
+            o.putString("id", b.id); o.putString("name", b.name);
+            cl.add(o);
+        }
+        t.put("companies", cl);
+        ListTag other = new ListTag();
+        java.util.Set<Integer> seen = new java.util.LinkedHashSet<>();
+        for (Claim c : Land.parcelsOf(p)) {
+            EstateData.Site s = EstateData.get(p.server).holding(c.id);
+            seen.add(s == null ? c.id : s.claims.iterator().next());
+        }
+        for (int id : seen) other.add(net.minecraft.nbt.IntTag.valueOf(id));
+        t.put("sites", other);
+        LandSize next = LandGrow.next(land);
+        t.putString("next", next == null ? "" : next.name());
+        t.putInt("sorterFee", net.indcomplex.shop.ShopServer.wage("sorter"));
+        t.putInt("sorters", site.sorters.size());
+        t.putInt("keep", site.keep.size()); t.putInt("ship", site.ship.size());
+        return t;
+    }
+}

@@ -1,0 +1,65 @@
+package net.indcomplex.client.hq.my;
+
+import net.indcomplex.IndComplex;
+import net.indcomplex.client.news.TabletApps;
+import net.indcomplex.hq.my.MyNet;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.SubscribeEvent;
+import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+
+@EventBusSubscriber(modid = IndComplex.MODID, bus = EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
+public final class MyClient {
+    private MyClient() {}
+
+    @SubscribeEvent
+    public static void setup(FMLClientSetupEvent e) {
+        MyNet.clientHandler = d -> Minecraft.getInstance().execute(() -> snapshot(d));
+        e.enqueueWork(() -> TabletApps.add(1, "mybusinesses", "My Businesses", 0xFFB7791F,
+                () -> new ItemStack(Items.WRITABLE_BOOK), () -> open(new CompoundTag()), () -> 0));
+    }
+
+    private static void snapshot(CompoundTag d) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.screen instanceof MyScreen s) s.apply(d);
+        else if (d.getBoolean("open")) { MyScreen s = new MyScreen(d); mc.setScreen(s); s.apply(d); }
+        else if (d.contains("no") && mc.player != null) mc.player.displayClientMessage(Component.literal(d.getString("no")), false);
+    }
+
+    /** where = {} (tablet), {desk} or {computer}; account may be set to open that company at once. */
+    private static void open(CompoundTag where) {
+        MyScreen s = new MyScreen(where);
+        Minecraft.getInstance().setScreen(s);
+        s.ask();
+    }
+
+    public static void fromComputer(BlockPos pos) {
+        CompoundTag t = new CompoundTag();
+        t.putLong("computer", pos.asLong());
+        open(t);
+    }
+
+    public static void fromDesk(long desk, String account) {
+        CompoundTag t = new CompoundTag();
+        t.putLong("desk", desk);
+        if (!account.isEmpty()) t.putString("account", account);
+        open(t);
+    }
+
+    public static CompoundTag back;
+
+    public static void reopen() {
+        CompoundTag where = back;
+        back = null;
+        if (where != null) open(where);
+    }
+
+    static void send(String action, CompoundTag data) { PacketDistributor.sendToServer(new MyNet.Req(action, data)); }
+}

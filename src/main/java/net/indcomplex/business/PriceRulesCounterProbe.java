@@ -1,0 +1,18 @@
+package net.indcomplex.business;
+
+import java.util.UUID;
+
+public final class PriceRulesCounterProbe {
+    private PriceRulesCounterProbe() {}
+
+    public static boolean run() {
+        CounterLimit c = new CounterLimit();
+        UUID boss = new UUID(35, 1), hand = new UUID(35, 2);
+        BizData.Biz b = new BizData.Biz();
+        b.members.put(hand, BizData.EMPLOYEE);
+        b.members.put(boss, BizData.OWNER);
+        boolean ok = boss.equals(CounterLimit.ownerOf(b, hand)) && hand.equals(CounterLimit.ownerOf((BizData.Biz) null, hand));
+        for (int i = 0; i < CounterLimit.PER_DAY; i++) { ok &= !c.usedUp(boss, 7); c.count(boss, 7); }
+        return ok && CounterLimit.PER_DAY == 24 && c.usedUp(boss, 7) && !c.usedUp(boss, 8) && !c.usedUp(hand, 7);
+    }
+}

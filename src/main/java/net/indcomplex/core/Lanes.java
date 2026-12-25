@@ -1,0 +1,91 @@
+package net.indcomplex.core;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public final class Lanes {
+    private Lanes() {}
+
+    private static volatile Set<String> remote = Set.of();
+
+    public static boolean on(String lane) { return !Config.lanesOff().contains(lane) && !remote.contains(lane); }
+
+    static void remote(List<String> off) { remote = Set.copyOf(off); }
+
+    public static void forget() { remote = Set.of(); }
+
+    /** Changes when the list changes, for things built once (the manual). */
+    public static String state() { return remote.toString() + Config.lanesOff(); }
+
+    private static final Map<String, String> SHOWN_BY = new HashMap<>();
+
+    private static void of(String lane, String... keys) { for (String k : keys) SHOWN_BY.put(k, lane); }
+
+    private static void goods(String lane, String... paths) { for (String p : paths) SHOWN_BY.put("indcomplex:" + p, lane); }
+
+    static {
+        goods("space", "launch_mount", "landing_pad", "flight_console", "tracking_dish", "propellant_tank", "flame_deflector", "liquid_oxygen");
+        of("careers", "topic:skills_crew", "topic:rivals_loans", "topic:big_projects");
+        of("space", "topic:space_site", "topic:space_rocket", "topic:space_engine_test", "topic:space_launch", "topic:space_jobs");
+        goods("bigrides", "locomotive", "rail_bogie", "traction_motor", "prime_mover", "loco_cab", "salvage_submarine", "pressure_dome",
+                "thruster_pod", "manipulator_arm", "life_support_pack", "salvage_crate", "brass_sextant");
+        of("bigrides", "topic:drive_loco", "topic:salvage_sub");
+        goods("cargo", "dispatch_desk", "loading_bay", "port_office", "cargo_pier", "cargo_shed", "cargo_crane");
+        of("cargo", "app:cargo", "topic:shipping_company", "topic:shipping_abroad", "topic:own_port");
+        of("haul", "app:hauling", "topic:hauling");
+        of("company", "app:companies", "topic:companies");
+        goods("pharma", "formula_drum", "culture_media", "vial_pack", "pack_stock", "gmp_air_unit",
+                "allergy_tablets", "rehydration_salts", "saline_vials", "vaccine_vials", "injector_pens");
+        of("pharma", "topic:pharma_lab", "topic:medicine_works");
+        of("tech", "topic:computers", "topic:techcooling", "topic:officecomputers");
+        goods("hq", "hq_desk", "hq_wall_screen");
+        of("hq", "app:land", "app:sites", "topic:headquarters", "topic:land", "topic:sites");
+        of("group", "topic:parent_company");
+        of("data", "topic:datacenter");
+        of("chips", "topic:chipfab");
+        of("clients", "topic:electronics_customers");
+        goods("fab", "wafer_saw", "euv_scanner", "tin_cartridge");
+        of("fab", "topic:silicon");
+        of("turnkey", "app:launch_site", "topic:launch_site", "topic:equipment", "topic:site_power");
+        goods("big", "tower_section", "catch_arm", "liquid_methane");
+        of("big", "topic:space_big_tower", "topic:space_big_rocket", "topic:space_big_flying", "topic:space_big_jobs");
+        of("manage", "app:mybusinesses", "topic:my_businesses", "topic:hired_staff", "topic:launch_crew");
+        of("estate", "topic:estate_site", "topic:estate_sorters", "topic:estate_hangars");
+        goods("rides", "motorcycle", "dirt_bike", "damper_set", "fairing_kit", "race_car", "jet_pump", "jet_ski",
+                "coaster_track", "coaster_lift", "coaster_station", "coaster_brake", "coaster_support", "coaster_car", "coaster_loop");
+        of("rides", "topic:rides", "topic:coaster");
+        goods("clients", "rad_processor_wafer", "rad_memory_wafer", "signal_wafer", "hightemp_wafer", "inertial_wafer", "crypto_wafer", "rad_processor_chip", "rad_memory_chip", "signal_chip",
+                "hightemp_power_chip", "inertial_sensor_chip", "crypto_chip", "flight_computer", "engine_control_unit", "inertial_nav_unit", "star_tracker", "satcom_unit", "encrypted_radio");
+        of("clients", "topic:avionics");
+        goods("moontrip", "crew_gantry", "crew_capsule", "moon_lander");
+        of("moontrip", "topic:space_crew");
+        goods("moon2", "moon_oxygen_plant", "lunar_lab", "rover_charger", "company_flag", "sample_kit");
+        of("moon2", "topic:moon_more");
+        goods("moonbase", "space_helmet", "space_suit_torso", "space_suit_legs", "space_suit_boots", "moon_console", "hab_kit", "power_kit", "pad_kit", "greenhouse_kit", "garage_kit", "lunar_builder_robot",
+                "space_station_module", "planetary_rover", "space_telescope");
+        of("moonbase", "topic:moon_base", "topic:space_products");
+        goods("goods", "chuck_jaws", "end_mill_set", "collet_set", "lathe_chuck", "precision_vise",
+                "drill_chuck", "planetary_gearset", "cordless_drill",
+                "knife_blade", "chef_knife", "espresso_boiler", "espresso_machine", "key_switch_set", "keycap_set", "mech_keyboard", "guitar_body", "guitar_neck", "guitar_pickup_set", "electric_guitar",
+                "mri_magnet_coil", "mri_gradient_coil", "mri_cryostat", "mri_scanner", "hip_stem", "hip_cup", "hip_implant", "prosthetic_hand");
+        of("goods", "topic:shop_goods");
+        goods("plants", "machine_build_bench", "welded_machine_base", "cast_machine_base", "epoxy_granite_base", "linear_rail_set", "box_way_set", "rolled_ball_screw_set", "ground_ball_screw_set", "belt_spindle", "highspeed_spindle", "stepper_drive_kit", "servo_drive_kit", "hobby_control_kit", "machine_enclosure", "strain_wave_gearbox", "rotary_actuator", "linear_actuator", "gripper_hand", "robot_torso", "humanoid_robot", "infusion_pump", "hospital_bed_kit", "exam_monitor", "surgical_tool_set", "hip_implant", "reactor_fuel_assembly", "fusion_fuel_cell", "gen_reactor", "gen_fusion");
+        of("plants", "app:services", "topic:plants_build", "topic:plants_reactor", "topic:plants_services", "topic:plants_humanoid", "topic:plants_hospital");
+        of("progress", "app:progress", "topic:progress", "topic:marks", "topic:research");
+        goods("progress", "records_cabinet", "research_desk", "materials_tester", "cutting_rig", "al_li_ingot", "maraging_steel_ingot", "liner_alloy_ingot", "blade_alloy_ingot", "superconductor_wire", "reusable_tile");
+        goods("labs", "propulsion_cell", "plasma_cell", "vacuum_chamber");
+        // 0362 fencerun: below
+        of("fencerun", "topic:fence_courier");
+        of("tools", "topic:movers", "topic:measuring");
+        goods("tools", "digital_caliper", "micrometer", "dial_indicator", "magnetic_base", "caliper_beam", "micrometer_frame");
+    }
+
+    static { of("millserv", "app:mill", "topic:mill_service"); }
+
+    public static boolean hidden(String key) {
+        String lane = SHOWN_BY.get(key);
+        return lane != null && !on(lane);
+    }
+}

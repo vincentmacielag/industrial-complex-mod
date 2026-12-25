@@ -21,3 +21,31 @@ Get the latest zip from **[Releases](https://github.com/vincentmacielag/industri
 Prism Launcher, Modrinth App or CurseForge: make a NeoForge 1.21.1 profile and drop the jar in its mods folder.
 
 Multiplayer: the server needs the same jar (NeoForge server, 6 GB or more).
+
+## Source code
+
+The code here is version 0.3.8, the same version as the download. All textures, models, buildings and sounds were made for this mod.
+
+- `src/main/java`: the mod code
+- `src/main/resources`: textures, models, buildings, maps, recipes and text
+- `src/main/templates`: the mod info file
+
+### Build it
+
+You need Java 21 (a JDK) and an internet connection the first time.
+
+```
+./gradlew build
+```
+
+On Windows use `gradlew.bat build`. The jar ends up in `build/libs`. To start a test game run `./gradlew runClient`.
+
+## License
+
+LGPL-3.0, see [LICENSE](LICENSE) and [COPYING](COPYING). You can use, change and share this mod. If you share a changed version, share its source code under the same license.
+
+The Gradle project setup comes from the NeoForged MDK template (MIT, see [TEMPLATE_LICENSE.txt](TEMPLATE_LICENSE.txt)). Minecraft belongs to Mojang and is not included. This is not an official Minecraft product.
+
+## Contributing
+
+Pull requests are welcome. By sending one you agree that your changes are under the same license.

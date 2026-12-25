@@ -1,0 +1,103 @@
+package net.indcomplex.licensing;
+
+import net.indcomplex.core.Hooks;
+import net.indcomplex.factions.Nation;
+import net.indcomplex.machine.Job;
+import net.indcomplex.machine.ProductionMachineBlockEntity;
+import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+
+import java.util.*;
+
+/**
+ * Which jobs need a license and whether a machine may run them. Rules:
+ *  - A gun / gun part / ammo job needs the matching license for the nation the machine stands in.
+ *  - A machine's "license holder" is the player who picked the job (or a licensed player within 48 blocks when it was started remotely).
+ *  - Machines outside every nation's borders are lawless: no license needed (and none can be bought).
+ */
+public final class Gate {
+    private Gate() {}
+    public static final String FIREARMS = "firearms", AMMO = "ammo";
+
+    /** Output item paths that need the Firearms Manufacturing License (guns and the controlled parts of a gun). */
+    public static final Set<String> FIREARM_ITEMS = new HashSet<>(List.of(
+            "pistol_barrel", "rifle_barrel", "receiver", "pistol_slide", "trigger_group", "hardened_barrel", "rpg_launcher",
+            "rifled_barrel", "bolt_carrier", "firing_pin_set", "magazine_body",
+            "manpads", "heavy_mg_50cal"));
+    /** Output item paths that need the Ammunition License. */
+    public static final Set<String> AMMO_ITEMS = new HashSet<>(List.of(
+            "cartridge_case", "pistol_ammo", "rifle_ammo", "shotgun_shells", "rail_slug", "magnum_ammo", "sniper_ammo",
+            "primer_cup", "bullet_projectile", "primed_case", "military_ammo_crate",
+            "bmg_ammo", "grenade_40mm", "ammo_belt", "ammo_can_50", "manpads_missile"));
+    static {
+        for (net.indcomplex.defense.GunType g : net.indcomplex.defense.GunType.values()) FIREARM_ITEMS.add(g.id);
+    }
+
+    private static final Map<String, String> CACHE = new HashMap<>();
+    /** FIREARMS, AMMO or null (free to make). */
+    public static String kindOf(Job j) {
+        if (j == null) return null;
+        String v = CACHE.get(j.id());
+        if (v == null) {
+            try {
+                String p = BuiltInRegistries.ITEM.getKey(j.output().get()).getPath();
+                v = FIREARM_ITEMS.contains(p) ? FIREARMS : AMMO_ITEMS.contains(p) ? AMMO : "";
+            } catch (Throwable t) { return null; }
+            CACHE.put(j.id(), v);
+        }
+        return v.isEmpty() ? null : v;
+    }
+    public static String itemKind(String path) { return FIREARM_ITEMS.contains(path) ? FIREARMS : AMMO_ITEMS.contains(path) ? AMMO : null; }
+    public static String licenseName(String kind) { return kind.equals(FIREARMS) ? "Firearms Manufacturing License" : "Ammunition License"; }
+
+    private static String key(ServerLevel lv, BlockPos p) { return lv.dimension().location() + "|" + p.getX() + "," + p.getY() + "," + p.getZ(); }
+    public static String nationAt(ServerLevel lv, BlockPos p) { try { return Hooks.nationAt.at(lv, p); } catch (Throwable t) { return null; } }
+    public static String nationName(String id) { Nation n = Nation.get(id); return n == null ? id : n.name(); }
+
+    public static String denyText(String kind, String nation) {
+        return "Need a " + licenseName(kind) + " for " + nationName(nation) + " - buy it from the " + nationName(nation)
+                + " Ministry of Trade on your Tablet (Licenses app) while inside " + nationName(nation) + ".";
+    }
+
+    /** Player picks a job on a machine: true if allowed (records them as the license holder). Else tells them why. */
+    public static boolean selectOk(ServerPlayer p, ProductionMachineBlockEntity be, Job job) {
+        String kind = kindOf(job);
+        if (kind == null || !(be.getLevel() instanceof ServerLevel lv)) return true;
+        String nation = nationAt(lv, be.getBlockPos());
+        if (nation == null) return true;
+        LicData d = LicData.get(p.server);
+        if (d.has(p.getUUID(), kind, nation)) { d.holders.put(key(lv, be.getBlockPos()), p.getUUID()); d.setDirty(); return true; }
+        p.displayClientMessage(Component.literal(denyText(kind, nation)).withStyle(ChatFormatting.RED), false);
+        return false;
+    }
+
+    /** Called when a machine is about to start a cycle. */
+    public static boolean allowed(ProductionMachineBlockEntity be, Job job) {
+        String kind = kindOf(job);
+        if (kind == null || !(be.getLevel() instanceof ServerLevel lv)) return true;
+        String nation = nationAt(lv, be.getBlockPos());
+        if (nation == null) return true;
+        var server = lv.getServer();
+        LicData d = LicData.get(server);
+        String k = key(lv, be.getBlockPos());
+        UUID h = d.holders.get(k);
+        if (h != null && d.has(h, kind, nation)) return true;
+        for (ServerPlayer sp : lv.players()) {
+            if (sp.distanceToSqr(be.getBlockPos().getX(), be.getBlockPos().getY(), be.getBlockPos().getZ()) > 48 * 48) continue;
+            if (d.has(sp.getUUID(), kind, nation)) { d.holders.put(k, sp.getUUID()); d.setDirty(); return true; }
+        }
+        return false;
+    }
+
+    // ---- prices ----
+    private static final Map<String, Long> PRICE = Map.of("red_mesa", 12000L, "saltmarsh", 15000L, "brinehold", 16000L, "verdant", 20000L, "kaldera", 22000L,
+            "tarnfell", 25000L, "ostrand", 28000L, "ironhaven", 30000L, "sunreach", 38000L, "valemont", 45000L);
+    public static long price(String kind, String nation) {
+        long base = PRICE.getOrDefault(nation, 30000L);
+        return kind.equals(AMMO) ? Math.round(base * 0.4) : base;
+    }
+}
