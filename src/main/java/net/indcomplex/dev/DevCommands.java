@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.dev;
 
 import com.mojang.brigadier.CommandDispatcher;
@@ -66,6 +65,13 @@ public final class DevCommands {
                         .executes(c -> DoorAudit.view(c.getSource(), com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c, "x"), com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c, "z"), null))
                         .then(Commands.argument("filter", com.mojang.brigadier.arguments.StringArgumentType.word())
                                 .executes(c -> DoorAudit.view(c.getSource(), com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c, "x"), com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c, "z"), com.mojang.brigadier.arguments.StringArgumentType.getString(c, "filter")))))))
+                .then(Commands.literal("planeshow").then(Commands.argument("airport", StringArgumentType.word()).then(Commands.argument("plane", StringArgumentType.word())
+                        .then(Commands.argument("doing", StringArgumentType.word()).executes(c -> {
+                            String m = net.indcomplex.cargo.PlaneShow.test(c.getSource().getLevel(), StringArgumentType.getString(c, "airport"),
+                                    StringArgumentType.getString(c, "plane").equals("jet"), StringArgumentType.getString(c, "doing"));
+                            c.getSource().sendSuccess(() -> net.minecraft.network.chat.Component.literal(m), false);
+                            return 1;
+                        })))))
                 .then(Commands.literal("showroom")
                         .executes(c -> showroom(c.getSource(), BlockPos.containing(c.getSource().getPosition()).offset(0, 0, -4)))
                         .then(Commands.argument("pos", BlockPosArgument.blockPos())

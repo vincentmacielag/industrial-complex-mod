@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.defense;
 
 import net.indcomplex.core.Reg;
@@ -114,6 +113,8 @@ public final class DefItems {
         job("rpg_rocket", MachineType.Kind.MUNITIONS, () -> RPG_ROCKET.get(), 2, 10, mine("solid_rocket_motor", 1), mine("warhead", 1), part("fin_set", 1));
         job("frag_grenade", MachineType.Kind.MUNITIONS, () -> FRAG_GRENADE.get(), 4, 6, part("spring_kit", 1), mine("warhead", 1));
         job("tactical_missile", MachineType.Kind.MUNITIONS, () -> TACTICAL_MISSILE.get(), 1, 20, mine("solid_rocket_motor", 1), mine("guidance_unit", 1), mine("warhead", 1), part("fin_set", 1));
+        // here and not in Naval: a price only counts the parts whose jobs come before it
+        job("anti_ship_missile", MachineType.Kind.MUNITIONS, () -> net.indcomplex.naval.Naval.ANTI_SHIP_MISSILE.get(), 1, 26, mine("solid_rocket_motor", 2), mine("guidance_unit", 1), mine("warhead", 2), part("fin_set", 2));
         // rocket chain
         gradedJob("rocket_engine", MachineType.Kind.ROCKASM, () -> ROCKET_ENGINE.get(), 1, 24, part("combustion_chamber", 1), part("nozzle", 1), part("turbopump_housing", 1), part("injector_plate", 1),
                 part("impeller", 1), part("turbine_disk", 1));

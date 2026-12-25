@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.vehicles;
 
 import net.indcomplex.vehicles2.V2;
@@ -26,6 +25,34 @@ public class Helicopter extends VehicleBase {
     /** 0 civilian, 1 attack, 2 transport, 3 heavy lift */
     public int variant() { return 0; }
     protected double speedMul() { return 1; }
+    /** how far in front of the middle people step out (behind stub wings and pods they would stand in them) */
+    protected double exitZ() { return 0; }
+    /** Getting out: on free ground beside it, farther out when that is taken; in the air just beside it. On top of it (inside the rotor) only when nothing else is left. */
+    @Override public Vec3 getDismountLocationForPassenger(LivingEntity l) {
+        Vec3 to = beside(l, position(), true);
+        if (to == null && !onGround()) to = beside(l, position(), false);
+        return to != null ? to : new Vec3(getX(), getBoundingBox().maxY + 0.1, getZ());
+    }
+    public Vec3 beside(LivingEntity l, Vec3 at, boolean ground) {
+        int first = getPassengers().size();   // riders leaving one after another do not all land on one spot
+        for (double out = 0; out <= 4.8; out += 1.2) for (int k = 0; k < 6; k++) {
+            int n = (first + k) % 6;
+            Vec3 pos = at.add(new Vec3((n % 2 == 0 ? 1 : -1) * (getBbWidth() * 0.5 + 0.9 + out), 0, exitZ() + (n / 2) * 1.2).yRot(-getYRot() * Mth.DEG_TO_RAD));
+            for (double dy : new double[]{0, 1, -1, -2}) {
+                var box = l.getBoundingBox().move(pos.x - l.getX(), pos.y + dy - l.getY(), pos.z - l.getZ());
+                if (level().noCollision(l, box) && (!ground || !level().noCollision(l, box.move(0, -0.6, 0).inflate(-0.2, 0, -0.2))) && open(l, at, pos, dy)) return new Vec3(pos.x, pos.y + dy, pos.z);
+            }
+        }
+        return null;
+    }
+    /** nobody is put through a wall: open from the middle out over the spot, then down to it */
+    private boolean open(LivingEntity l, Vec3 at, Vec3 pos, double dy) {
+        Vec3 over = new Vec3(pos.x, at.y + 1.6, pos.z);
+        return clear(l, new Vec3(at.x, at.y + 1.6, at.z), over) && clear(l, over, new Vec3(pos.x, pos.y + dy + 0.5, pos.z));
+    }
+    private boolean clear(LivingEntity l, Vec3 a, Vec3 b) {
+        return level().clip(new net.minecraft.world.level.ClipContext(a, b, net.minecraft.world.level.ClipContext.Block.COLLIDER, net.minecraft.world.level.ClipContext.Fluid.NONE, l)).getType() == net.minecraft.world.phys.HitResult.Type.MISS;
+    }
     private double vyTarget;
     public Helicopter(EntityType<?> type, Level level) { super(type, level); }
 

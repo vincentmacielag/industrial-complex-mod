@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.core;
 
 import java.util.HashMap;
@@ -78,6 +77,13 @@ public final class Lanes {
         goods("moonbase", "space_helmet", "space_suit_torso", "space_suit_legs", "space_suit_boots", "moon_console", "hab_kit", "power_kit", "pad_kit", "greenhouse_kit", "garage_kit", "lunar_builder_robot",
                 "space_station_module", "planetary_rover", "space_telescope");
         of("moonbase", "topic:moon_base", "topic:space_products");
+        // 040 moonsci: below
+        goods("moonsci", "sample_analyser", "oxygen_extractor", "core_drill_rig", "seismometer_station", "survey_telescope", "regolith_printer", "ice_electrolyser", "cryo_freezer", "solar_mast",
+                "rover_science_rig", "data_cartridge", "core_tube", "moon_data", "water_canister", "moon_brick", "moon_tile", "moon_brick_slab", "moon_brick_stairs", "printed_regolith");
+        of("moonsci", "topic:moon_lab", "topic:moon_lab_staff");
+        // 040 moonmis: below
+        goods("moonmis", "moon_rock", "moon_regolith_sample", "basalt_core", "polar_ice_core", "meteorite_fragment", "moon_crystal", "core_drill", "moon_scanner", "survey_camera", "survey_station", "sample_rocket");
+        of("moonmis", "topic:moon_missions", "app:moonjobs");
         goods("goods", "chuck_jaws", "end_mill_set", "collet_set", "lathe_chuck", "precision_vise",
                 "drill_chuck", "planetary_gearset", "cordless_drill",
                 "knife_blade", "chef_knife", "espresso_boiler", "espresso_machine", "key_switch_set", "keycap_set", "mech_keyboard", "guitar_body", "guitar_neck", "guitar_pickup_set", "electric_guitar",
@@ -94,6 +100,10 @@ public final class Lanes {
         goods("tools", "digital_caliper", "micrometer", "dial_indicator", "magnetic_base", "caliper_beam", "micrometer_frame");
         goods("platemill", "plate_rolling_mill");
         of("platemill", "topic:plate_mill");
+        goods("shipmissile", "anti_ship_missile");
+        of("shipmissile", "topic:ship_missiles");
+        // 040 parity
+        of("plantdesk", "topic:plant_desk");
     }
 
     static { of("millserv", "app:mill", "topic:mill_service"); }

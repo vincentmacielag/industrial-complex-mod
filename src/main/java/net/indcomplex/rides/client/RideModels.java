@@ -6,9 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.rides.client;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.rides.CoasterCar;
 import net.indcomplex.rides.JetSki;
@@ -65,11 +67,36 @@ final class RideModels {
         r.pop();
     }
 
+    /** Motorcycle and dirt bike from tools/mesh/rides.py: same wheel, fork and wheelie pivots as the boxes. */
+    private static void bikeMesh(RideBike k, RenderCtx r, float pt, Mesh m, String n, int paint, float wy, float yaw, float shake) {
+        float spin = Mth.lerp(pt, k.prevWheelAngle, k.wheelAngle);
+        boolean far = VehicleMeshes.far(r);
+        r.push().rotate(0, -Mth.lerp(pt, k.prevWheelie, k.wheelie), 0, 0f, -10.5f);
+        VehicleMeshes.turning(r, m, far, n + "_rear", 0, wy, -10.5f, spin, 0, 1);
+        MeshDraw.part(r, m, far, n + "_body");
+        MeshDraw.moved(r, m, far, n + "_engine", 0, shake, 0);
+        MeshDraw.part(r, m, far, n + "_paint", paint, false);
+        MeshDraw.part(r, m, far, n + "_trim");
+        if (n.equals("moto")) {
+            MeshDraw.part(r, m, far, "moto_head", WHITE, k.flag(net.indcomplex.vehicles.VehicleBase.F_ENGINE));
+            MeshDraw.part(r, m, far, "moto_tail", 0xFFFF3020, false);
+        }
+        r.push().rotate(1, yaw, 0, 0, 8f);
+        VehicleMeshes.turning(r, m, far, n + "_front", 0, wy, 11.5f, spin, 0, 1);
+        MeshDraw.part(r, m, far, n + "_fork");
+        MeshDraw.part(r, m, far, n + "_fender", paint, false);
+        r.pop();
+        r.pop();
+        r.noTint();
+    }
+
     static void motorcycle(RideBike k, RenderCtx r, float pt) {
         float spin = Mth.lerp(pt, k.prevWheelAngle, k.wheelAngle);
         float steer = Mth.lerp(pt, k.prevSteerVis, k.steerVis);
         float shake = k.visSpeed > 0.01f ? Mth.sin((k.tickCount + pt) * 3.3f) * 0.08f : 0;
         int paint = k.paintColor(0xFFB02028), trim = 0xFFE8E9EC, frame = 0xFF2A2E34;
+        Mesh m = VehicleMeshes.rides();
+        if (m != null) { bikeMesh(k, r, pt, m, "moto", paint, 5.5f, steer * 0.8f, shake); return; }
         r.push().rotate(0, -Mth.lerp(pt, k.prevWheelie, k.wheelie), 0, 0f, -10.5f);   // wheelie: about the back wheel's foot
         wheel(r, 0, 5.5f, -10.5f, 5.5f, 3.4f, spin, 0, 0xFFD8DCE2, false);
         // swingarm, frame and rear shocks
@@ -138,6 +165,19 @@ final class RideModels {
     static void raceCar(RaceCar k, RenderCtx r, float pt) {
         float spin = Mth.lerp(pt, k.prevWheelAngle, k.wheelAngle);
         float steer = Mth.lerp(pt, k.prevSteerVis, k.steerVis);
+        Mesh m = VehicleMeshes.rides();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r);
+            MeshDraw.part(r, m, far, "race_body");
+            MeshDraw.part(r, m, far, "race_tail", 0xFFFF2018, false);
+            MeshDraw.spun(r, m, far, "race_wheel", 1, steer * 2.4f, 0, 0, 4f);
+            for (int s = -1; s <= 1; s += 2) {
+                VehicleMeshes.turning(r, m, far, "race_front", 13f * s, 5.5f, 15f, spin, steer, s);
+                VehicleMeshes.turning(r, m, far, "race_rear", 13.2f * s, 6f, -13f, spin, 0, s);
+            }
+            r.noTint();
+            return;
+        }
         int paint = 0xFF1F5FC0, trim = 0xFFF0F0F0, accent = 0xFFE8C020;
         // floor, nose, tub and engine cover
         box(r, CARBON, 0xFF9098A0, -9f, 2f, -16f, 9f, 3f, 12f);
@@ -194,6 +234,14 @@ final class RideModels {
 
     static void jetSki(JetSki k, RenderCtx r, float pt) {
         float steer = Mth.lerp(pt, k.prevSteerVis, k.steerVis);
+        Mesh m = VehicleMeshes.rides();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r);
+            MeshDraw.part(r, m, far, "ski_body");
+            MeshDraw.spun(r, m, far, "ski_bar", 1, steer * 1.1f, 0, 0, 3.5f);
+            r.noTint();
+            return;
+        }
         int paint = 0xFF18A0B8, white = 0xFFF2F4F6, dark = 0xFF282C32, accent = 0xFFE8561E;
         // hull: a keel, a wider chine and the deck, narrowing to the bow
         box(r, PAINT, dark, -5f, 0f, -16f, 5f, 2f, 10f);
@@ -235,6 +283,14 @@ final class RideModels {
 
     /** y 1 is the top of the rails */
     static void coasterCar(CoasterCar c, RenderCtx r, float pt) {
+        Mesh m = VehicleMeshes.rides();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r);
+            MeshDraw.part(r, m, far, "coaster_body");
+            MeshDraw.part(r, m, far, "coaster_lamp");
+            r.noTint();
+            return;
+        }
         int paint = 0xFFD8341C, trim = 0xFFF0C020, frame = 0xFF303438;
         box(r, STEEL, frame, -6f, 3f, -8f, 6f, 5f, 8f);                                   // chassis
         for (float z : new float[]{-5.5f, 5.5f}) {
@@ -263,6 +319,8 @@ final class RideModels {
         float steer = Mth.lerp(pt, k.prevSteerVis, k.steerVis);
         float shake = k.visSpeed > 0.01f ? Mth.sin((k.tickCount + pt) * 3.9f) * 0.12f : 0;
         int paint = k.paintColor(0xFFE87A18), trim = 0xFFF0F0F0, frame = 0xFF2F6AB0;
+        Mesh m = VehicleMeshes.rides();
+        if (m != null) { bikeMesh(k, r, pt, m, "dirt", paint, 6f, steer * 0.9f, shake); return; }
         r.push().rotate(0, -Mth.lerp(pt, k.prevWheelie, k.wheelie), 0, 0f, -10.5f);
         wheel(r, 0, 6f, -10.5f, 5.4f, 2.8f, spin, 0, 0xFF303438, true);
         for (float x : new float[]{-2f, 2f}) bar(r, STEEL, 0xFF8A929C, x, 6f, -10.5f, 8f, -2.5f, 0.55f);

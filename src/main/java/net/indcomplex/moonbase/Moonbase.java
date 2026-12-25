@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.indcomplex.core.Checks;
@@ -87,11 +86,18 @@ public final class Moonbase {
     public static final DeferredBlock<Block> SOLAR = shell("moon_solar", false, 0);
     public static final DeferredBlock<Block> PAD = shell("moon_pad", false, 0);
     public static final DeferredBlock<Block> ROBOT = shell("moon_robot", true, 6);
+    // 040 moonsci: the parts a module is really made of (which part and which way it faces); HULL, WINDOW, LAMP, SOLAR and PAD stay for old worlds
+    public static final DeferredBlock<PartBlock.Shell> SHELL = Reg.BLOCKS.register("moon_shell", () -> new PartBlock.Shell(BlockBehaviour.Properties.of().strength(4f, 1200f)
+            .sound(SoundType.METAL).noLootTable().lightLevel(PartBlock.Shell::light).pushReaction(net.minecraft.world.level.material.PushReaction.BLOCK)));
+    public static final DeferredBlock<PartBlock.Frame> FRAME = Reg.BLOCKS.register("moon_frame", () -> new PartBlock.Frame(BlockBehaviour.Properties.of().strength(4f, 1200f)
+            .sound(SoundType.METAL).noLootTable().noOcclusion().pushReaction(net.minecraft.world.level.material.PushReaction.BLOCK)));
+    public static final DeferredBlock<PartBlock.Outfit> OUTFIT = Reg.BLOCKS.register("moon_outfit", () -> new PartBlock.Outfit(BlockBehaviour.Properties.of().strength(2f, 1200f)
+            .sound(SoundType.METAL).noLootTable().noOcclusion().lightLevel(PartBlock.Outfit::light).pushReaction(net.minecraft.world.level.material.PushReaction.BLOCK)));
     // n_visual: room furniture
     public static final DeferredBlock<FittingBlock> FITTING = Reg.BLOCKS.register("moon_fitting", () -> new FittingBlock(
             BlockBehaviour.Properties.of().strength(2f, 1200f).sound(SoundType.METAL).noLootTable().noOcclusion().pushReaction(net.minecraft.world.level.material.PushReaction.BLOCK)));
     /** the doorway: you walk through it, the module stays pressurised */
-    public static final DeferredBlock<Block> AIRLOCK = Reg.BLOCKS.register("moon_airlock", () -> new Block(
+    public static final DeferredBlock<PartBlock.Airlock> AIRLOCK = Reg.BLOCKS.register("moon_airlock", () -> new PartBlock.Airlock(
             BlockBehaviour.Properties.of().strength(4f, 1200f).sound(SoundType.WOOL).noLootTable().noCollission().noOcclusion().pushReaction(net.minecraft.world.level.material.PushReaction.BLOCK)));
     public static final DeferredBlock<ConsoleBlock> CONSOLE = Reg.BLOCKS.register("moon_console", () -> new ConsoleBlock(
             BlockBehaviour.Properties.of().strength(2.5f, 1200f).sound(SoundType.METAL).noOcclusion().lightLevel(s -> 7)));
@@ -111,12 +117,12 @@ public final class Moonbase {
 
     // ------------------------------------------------------------------ cargo items
     /** module types in the order "Starter base" and the screen use */
-    public static final List<String> KITS = List.of("hab_kit", "power_kit", "pad_kit", "greenhouse_kit", "garage_kit");
+    public static final List<String> KITS = List.of("hab_kit", "power_kit", "pad_kit", "greenhouse_kit", "garage_kit", "lab_kit", "quarters_kit");
     static { for (String id : KITS) Reg.item(id, Reg.Tab.PARTS); }
     public static final DeferredItem<Item> BUILDER = Reg.item("lunar_builder_robot", Reg.Tab.MACHINES);
 
     public static final List<String> SOLD = List.of("space_helmet", "space_suit_torso", "space_suit_legs", "space_suit_boots", "moon_console",
-            "hab_kit", "power_kit", "pad_kit", "greenhouse_kit", "garage_kit", "lunar_builder_robot",
+            "hab_kit", "power_kit", "pad_kit", "greenhouse_kit", "garage_kit", "lab_kit", "quarters_kit", "lunar_builder_robot",
             "space_station_module", "planetary_rover", "space_telescope");
 
     public static void init(IEventBus modBus) {
@@ -140,6 +146,8 @@ public final class Moonbase {
         job("pad_kit", 60, mod("steel_plate", 8), mod("titanium_plate", 4), mod("circuit_board", 2), mod("wiring_harness", 2));
         job("greenhouse_kit", 60, mod("aluminum_plate", 6), mc("glass", 8), mod("connector_set", 4), mod("motor_casing", 2), mod("wiring_harness", 2));
         job("garage_kit", 60, mod("steel_plate", 6), mod("aluminum_plate", 6), mod("circuit_board", 1), mod("wiring_harness", 2));
+        job("lab_kit", 60, mod("aluminum_plate", 8), mod("steel_plate", 4), mod("connector_set", 4), mc("glass", 8), mod("display_panel", 2), mod("circuit_board", 4), mod("wiring_harness", 2));
+        job("quarters_kit", 60, mod("aluminum_plate", 8), mod("steel_plate", 4), mod("connector_set", 4), mc("glass", 6), mc("white_wool", 12), mod("circuit_board", 1), mod("wiring_harness", 2));
         job("lunar_builder_robot", 90, mod("welded_frame", 1), mod("brushless_motor_set", 2), mod("circuit_board", 4), mod("servo_pack", 2),
                 mod("battery_pack", 2), mod("wiring_harness", 2));
     }
@@ -152,12 +160,12 @@ public final class Moonbase {
         job("space_telescope", 150, mod("titanium_plate", 6), mc("gold_ingot", 4), mc("glass", 8), mod("solar_cell", 4), mod("servo_pack", 2), mod("avionics_bay", 1));
     }
 
-    static void job(String id, int seconds, Job.Input... ins) {
+    public static void job(String id, int seconds, Job.Input... ins) {
         Jobs.register(new Job(id, () -> item(id), 1, MachineType.Kind.ASSEMBLY, 1, List.of(ins), seconds * 20, null, false));
         Sizing.job(id, PartSize.M);
     }
-    static Job.Input mc(String id, int n) { return new Job.Input(() -> Ingredient.of(BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(id))), n); }
-    static Job.Input mod(String id, int n) { return new Job.Input(() -> Ingredient.of(item(id)), n); }
+    public static Job.Input mc(String id, int n) { return new Job.Input(() -> Ingredient.of(BuiltInRegistries.ITEM.get(ResourceLocation.withDefaultNamespace(id))), n); }
+    public static Job.Input mod(String id, int n) { return new Job.Input(() -> Ingredient.of(item(id)), n); }
 
     public static Item item(String id) { return BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", id)); }
 

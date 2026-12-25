@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.naval;
 
 import net.indcomplex.core.Reg;
@@ -20,7 +19,7 @@ import net.neoforged.neoforge.network.handling.IPayloadContext;
 /** Client -> server ship actions: fire the mounted gun, sound the horn. */
 public final class NavalNet {
     private NavalNet() {}
-    public static final int FIRE = 1, HORN = 2;
+    public static final int FIRE = 1, HORN = 2, MISSILE = 3;
 
     public record ShipAction(int action) implements CustomPacketPayload {
         public static final Type<ShipAction> TYPE = new Type<>(Reg.id("ship_action"));
@@ -38,6 +37,7 @@ public final class NavalNet {
             if (!(ctx.player() instanceof ServerPlayer p) || !(p.getVehicle() instanceof ShipBase ship)) return;
             if (a.action() == FIRE && ship instanceof PatrolBoat pb) pb.fire(p);
             else if (a.action() == FIRE && ship instanceof WarShip ws) ws.fireDeckGun(p);
+            else if (a.action() == MISSILE && ship instanceof WarShip ws) ShipMissiles.key(ws, p);
             else if (a.action() == HORN) ship.horn(p);
         });
     }

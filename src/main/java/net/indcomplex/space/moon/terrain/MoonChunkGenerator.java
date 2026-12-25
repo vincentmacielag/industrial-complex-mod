@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.space.moon.terrain;
 
 import com.mojang.serialization.MapCodec;
@@ -74,7 +73,12 @@ public final class MoonChunkGenerator extends ChunkGenerator {
 
     static boolean ice(int x, int z) {
         double dx = x - MoonTravel.SITE.getX(), dz = z - MoonTravel.SITE.getZ();
-        return net.indcomplex.moon2.Moon2.on() && dx * dx + dz * dz > 40 * 40 && noise(x, z, 7, 11) > 0.80;
+        return net.indcomplex.moon2.Moon2.on() && dx * dx + dz * dz > 40 * 40 && noise(x, z, 7, 11) > (net.indcomplex.space.science.MoonRegions.polar(x, z) ? 0.68 : 0.80);   // 040 moonmis: more of it in the cold north
+    }
+    // 040 moonmis: below: the dark plains, basalt instead of dust; the height stays as it was
+    public static boolean maria(int x, int z) {
+        double dx = x - MoonTravel.SITE.getX(), dz = z - MoonTravel.SITE.getZ();
+        return dx * dx + dz * dz > 200 * 200 && noise(x, z, 420, 23) + (noise(x, z, 60, 73) - 0.5) * 0.12 > 0.6;
     }
 
     private static BlockState at(int y, int top) {
@@ -91,8 +95,11 @@ public final class MoonChunkGenerator extends ChunkGenerator {
         Heightmap surface = chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.WORLD_SURFACE_WG);
         for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++) {
             int top = height(chunk.getPos().getMinBlockX() + x, chunk.getPos().getMinBlockZ() + z);
+            // 040 moonmis: below
+            boolean dark = net.indcomplex.space.science.Science.on() && net.indcomplex.space.science.MoonRegions.maria(chunk.getPos().getMinBlockX() + x, chunk.getPos().getMinBlockZ() + z);
             for (int y = 0; y <= top; y++) {
                 BlockState state = at(y, top);
+                if (dark && y > 0 && y > top - 4) state = net.indcomplex.space.science.Science.BASALT.get().defaultBlockState();
                 if (y == top && y > 0 && ice(chunk.getPos().getMinBlockX() + x, chunk.getPos().getMinBlockZ() + z)) state = net.indcomplex.moon2.Moon2.ICE.get().defaultBlockState();
                 chunk.setBlockState(p.set(x, y, z), state, false);
                 floor.update(x, y, z, state);

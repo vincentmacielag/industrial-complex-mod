@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.fort;
 
 import net.indcomplex.construct.Catalogue;
@@ -421,6 +420,7 @@ public final class FortOrders {
         Set<BlockPos> down = new LinkedHashSet<>();
         long credit = 0;
         Map<UUID, Long> others = new LinkedHashMap<>();     // to whoever else paid for a piece
+        Map<net.indcomplex.campus.Account, Long> payers = new LinkedHashMap<>();   // the same money by the account that paid, where that is known
         for (var e : replaced.entrySet()) {
             FortData.Item old = e.getValue();
             FortData.Order o = l.from.get(old);
@@ -438,7 +438,9 @@ public final class FortOrders {
             if (free || o.free || solid == 0 || !holds(l.lv, o.owner, old)) continue;
             boolean finishing = !old.built && k.choice == old.choice && k.wall.equals(old.wall) && k.tier == old.tier;
             long part = paid * stand / solid / (finishing ? 1 : 2);
-            if (o.owner.equals(p.getUUID())) credit += part; else others.merge(o.owner, part, Long::sum);
+            if (o.owner.equals(p.getUUID())) credit += part;
+            if (o.payer != null) payers.merge(new net.indcomplex.campus.Account(o.owner, o.payer), part, Long::sum);
+            else others.merge(o.owner, part, Long::sum);
         }
 
         // every block the crew would touch must be clearable
@@ -480,8 +482,9 @@ public final class FortOrders {
         if (free) { price = 0; credit = 0; }
         if (!place) return new Result(null, price - credit, notes);
 
+        String payer = net.indcomplex.business.Business.payerOf(p);   // a refund goes back there
         if (price > 0 && !Hooks.charge.charge(p, price, "Bastion Works: defenses")) return new Result("That costs $" + String.format("%,d", price) + ". You can't afford it.", price, notes);
-        if (credit > 0) Hooks.deposit.deposit(p, credit, "Bastion Works: old work taken down");
+        if (!free) payers.forEach((who, sum) -> who.refund(p.server, sum, "Bastion Works: old work taken down"));
         others.forEach((who, sum) -> payBack(p.server, who, sum, "Bastion Works: old work taken down"));
         version++;
         // join2: old war damage inside what is ordered now (or taken down) is dropped and refunded, like under a builder's order
@@ -506,7 +509,7 @@ public final class FortOrders {
         if (fresh.isEmpty()) { data.setDirty(); return new Result(null, price - credit, notes); }
 
         FortData.Order o = new FortData.Order();
-        o.owner = p.getUUID(); o.claim = claim; o.depth = depth; o.firm = "bastion_works"; o.price = price; o.free = free;
+        o.owner = p.getUUID(); o.claim = claim; o.depth = depth; o.firm = "bastion_works"; o.payer = payer; o.price = price; o.free = free;
         Map<BlockState, Integer> pal = new LinkedHashMap<>();
         Map<FortGrid.Cell, FortPieces.Inside> byCell = new HashMap<>();
         for (var in : inner) byCell.put(in.cell(), in);
@@ -586,11 +589,12 @@ public final class FortOrders {
     }
 
     /** Ends a running order and pays back what is not built; what stands keeps working. */
-    private static long stop(ServerLevel lv, FortData data, FortData.Order o, String why) {
+    static long stop(ServerLevel lv, FortData data, FortData.Order o, String why) {
         long back = o.cancel();
         data.setDirty();
         version++;
-        payBack(lv.getServer(), o.owner, back, why);
+        if (o.payer != null) new net.indcomplex.campus.Account(o.owner, o.payer).refund(lv.getServer(), back, why);
+        else payBack(lv.getServer(), o.owner, back, why);
         BlockState[] pal = palette(lv, o);
         for (FortData.Item it : o.items) if (!it.built && it.placed > 0) settle(lv, o, it, pal);
         return back;

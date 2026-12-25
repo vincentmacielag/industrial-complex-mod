@@ -6,9 +6,10 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.naval;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.naval.PatrolBoat;
 import net.minecraft.util.Mth;
@@ -31,13 +32,44 @@ public final class PatrolModel {
         return y;
     }
 
+    private static void mesh(PatrolBoat b, RenderCtx r, Mesh m, boolean far, float time, float prop, float recoil, float gYaw, float gPitch, boolean hurt) {
+        int col = hurt ? 0xFFFFE6DE : 0xFFFFFFFF;
+        MeshDraw.part(r, m, far, "body", col, false);
+        for (int s = -1; s <= 1; s += 2) {
+            r.push().translate(s * 9f, 0, 0);
+            MeshDraw.part(r, m, far, "motor", col, false);
+            r.push().translate(0, -3f, -62.4f).rotate(2, prop * s, 0, 0, 0);
+            MeshDraw.part(r, m, far, "screw");
+            r.pop().pop();
+        }
+        r.push().translate(-4.8f, 24f, -14.4f).rotate(2, b.turnVis * -9f, 0, 0, 0);
+        MeshDraw.part(r, m, far, "wheel");
+        r.pop();
+        r.push().translate(0, 53f, -22f).rotate(1, time * 14f, 0, 0, 0);
+        MeshDraw.part(r, m, far, "radar");
+        r.pop();
+        // gun: turns at the pedestal top, tilts at the pivot 15 px over the deck, shield and ammunition box do not recoil
+        r.push().translate(0, top(36f) + 9.2f, 36f).rotate(1, -gYaw, 0, 0, 0);
+        MeshDraw.part(r, m, far, "turret", col, false);
+        r.push().translate(0, 5.8f, 0).rotate(0, gPitch, 0, 0, 0);
+        MeshDraw.part(r, m, far, "shield", col, false);
+        r.push().translate(0, 0, -recoil * 3.2f);
+        MeshDraw.part(r, m, far, "gun", col, false);
+        r.pop();
+        if (recoil > 0.35f) r.sprite("flame").glow(true).box(-1.8f, -1.1f, 42f, 1.8f, 2.5f, 48f).glow(false);
+        r.pop().pop();
+        r.noTint().glow(false);
+    }
+
     public static void render(PatrolBoat b, RenderCtx r, float pt) {
         float time = b.tickCount + pt;
         float prop = Mth.lerp(pt, b.prevPropAngle, b.propAngle);
         float recoil = Mth.lerp(pt, b.prevRecoil, b.recoil);
         float gYaw = Mth.lerp(pt, b.prevGunYaw, b.gunYaw), gPitch = Mth.lerp(pt, b.prevGunPitch, b.gunPitch);
         boolean hurt = b.hurtFlash > 0;
-        int tintHull = hurt ? 0xFFFF9080 : HULL;
+        int tintHull = hurt ? 0xFFFFE6DE : HULL;
+        Mesh mesh = MeshDraw.pick("ship_patrol");
+        if (mesh != null) { mesh(b, r, mesh, ShipRenderer.far(b, 7), time, prop, recoil, gYaw, gPitch, hurt); return; }
 
         // ---- hull layers (antifouling red, waterline stripe, gray topsides)
         ShipHull.F step = z -> z < -50 ? 6f : z < 8 ? Math.min(14f, 8 - z) : z > 30 ? 2f : 4f;

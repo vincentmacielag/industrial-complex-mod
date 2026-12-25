@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.machine;
 
 import net.minecraft.world.item.Item;
@@ -27,7 +26,7 @@ public final class SpecialJobs {
             "street_adrenaline", "combat_stims", "black_tar", "tablet_press", "blister_packer", "centrifuge", "chromatography_column",
             "bioreactor_vessel", "lyophilizer", "cleanroom_air_handler", "sterile_filling_line", "hepa_filter_bank",
             // munitions
-            "tactical_missile", "solid_rocket_motor", "guidance_unit", "warhead", "rpg_rocket", "frag_grenade", "grenade_40mm", "cannon_shell",
+            "tactical_missile", "solid_rocket_motor", "guidance_unit", "warhead", "rpg_rocket", "frag_grenade", "grenade_40mm", "cannon_shell", "anti_ship_missile",
             // road vehicles
             "pickup_truck", "forklift", "apc", "car_hatchback", "car_sedan", "car_pickup", "car_van", "car_box_truck", "car_sports", "car_police",
             // second move: defense equipment

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.indcomplex.core.Checks;
@@ -72,14 +71,22 @@ final class MoonbaseCheck {
         m.putString("type", "hab");
         m.putInt("ticks", Base.MODULE_TICKS / 2);
         Base.place(lv, hab, o, m, "check/hab");
-        r.check("half built: floor yes, roof no", lv.getBlockState(o.offset(2, 0, 2)).is(Moonbase.HULL.get()) && lv.getBlockState(o.offset(0, 4, 0)).isAir());
+        r.check("half built: floor yes, roof no", lv.getBlockState(o.offset(2, 0, 2)).is(Moonbase.SHELL.get()) && lv.getBlockState(o.offset(0, 4, 0)).isAir());
         m.putInt("ticks", Base.MODULE_TICKS);
         Base.place(lv, hab, o, m, "check/hab2");
-        r.check("finished: roof, airlock and console", lv.getBlockState(o.offset(0, 4, 0)).is(Moonbase.HULL.get())
+        r.check("finished: roof, airlock and console", lv.getBlockState(o.offset(0, 4, 0)).is(Moonbase.SHELL.get())
                 && lv.getBlockState(o.offset(0, 1, 4)).is(Moonbase.AIRLOCK.get()) && lv.getBlockState(o.offset(0, 1, -3)).is(Moonbase.CONSOLE.get()));
         r.check("the player's block stays", lv.getBlockState(mine).is(Blocks.DIAMOND_BLOCK));
+        // 040 moonsci: a module of an older version gets the new parts; what a player put there and the tube doors stay, and a second pass changes nothing
+        lv.setBlock(o.offset(-4, 2, 1), Moonbase.WINDOW.get().defaultBlockState(), 2);
+        lv.setBlock(o.offset(1, 1, 1), Moonbase.HULL.get().defaultBlockState(), 2);
+        lv.setBlock(o.offset(-4, 1, 0), Moonbase.AIRLOCK.get().defaultBlockState(), 2);
+        Base.place(lv, hab, o, m, "check/hab3");
+        r.check("an old module is brought up to date", lv.getBlockState(o.offset(-4, 2, 1)).is(Moonbase.SHELL.get()) && lv.getBlockState(o.offset(1, 1, 1)).isAir()
+                && lv.getBlockState(o.offset(-4, 1, 0)).is(Moonbase.AIRLOCK.get()) && lv.getBlockState(mine).is(Blocks.DIAMOND_BLOCK));
+        for (ModulePlans.Type t : ModulePlans.TYPES) r.check(t.id() + " has a layout", ModulePlans.pieces(t, o).size() > 80);
         for (var box = ModulePlans.outer(hab, o); ; ) {
-            for (BlockPos p : BlockPos.betweenClosed(box.minX(), box.minY(), box.minZ(), box.maxX() + 1, box.maxY(), box.maxZ()))
+            for (BlockPos p : BlockPos.betweenClosed(box.minX(), box.minY(), box.minZ(), box.maxX() + 1, box.maxY() + 4, box.maxZ()))
                 lv.setBlock(p, Blocks.AIR.defaultBlockState(), 2);
             break;
         }

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.space.crew;
 
 import net.indcomplex.space.Big;
@@ -40,7 +39,7 @@ public final class Trip {
     private Trip() {}
 
     public static final int SEATS = 4, MOON_OXYGEN = 180, MOON_METHANE = 50, TRANSIT_TICKS = 20 * 40;
-    private static final int MOUNT_RANGE = 48, BOARD_RANGE = 48, SOFT_RADIUS = 1000;
+    private static final int MOUNT_RANGE = 48, BOARD_RANGE = 48, SOFT_RADIUS = 1500;
     /** The Argosy: its cabin is three Crew Capsules (three times the Heron's seats), it needs no Moon Lander, twice the propellant. */
     public static final int ARGOSY_CAPSULES = 3, ARGOSY_SEATS = ARGOSY_CAPSULES * SEATS, ARGOSY_FUEL = 2;
     public static final BlockPos CABIN = new BlockPos(0, 128, 0);       // floor block under the middle of the cabin

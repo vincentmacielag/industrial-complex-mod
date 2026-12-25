@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.defense;
 
 import net.indcomplex.core.ModSounds;
@@ -42,7 +41,7 @@ public class MissileLauncherBlockEntity extends MultiblockBlockEntity implements
 
     public final ItemStackHandler inv = new ItemStackHandler(1) {
         @Override protected void onContentsChanged(int slot) { sync(); }
-        @Override public boolean isItemValid(int slot, ItemStack s) { return s.is(DefItems.TACTICAL_MISSILE.get()); }
+        @Override public boolean isItemValid(int slot, ItemStack s) { return s.is(DefItems.TACTICAL_MISSILE.get()) || antiShip(s); }
     };
     public int tx, tz;
     public boolean hasTarget;
@@ -57,6 +56,7 @@ public class MissileLauncherBlockEntity extends MultiblockBlockEntity implements
 
     public MissileLauncherBlockEntity(BlockPos pos, BlockState state) { super(Defense.LAUNCHER_BE.get(), pos, state); yaw = rYaw = pYaw = state.getValue(net.indcomplex.machine.MultiblockControllerBlock.FACING).toYRot(); }
 
+    public static boolean antiShip(ItemStack s) { return s.is(net.indcomplex.naval.Naval.ANTI_SHIP_MISSILE.get()); }
     public boolean loaded() { return !inv.getStackInSlot(0).isEmpty(); }
     @Override public boolean animActive() { return phase != IDLE || elev > 1f; }
     @Override public float animProgress(float pt) { return Math.min(1f, elev / ELEV_FIRE); }
@@ -70,12 +70,18 @@ public class MissileLauncherBlockEntity extends MultiblockBlockEntity implements
 
     public void requestFire(ServerPlayer p) {
         if (phase != IDLE) { p.displayClientMessage(Component.literal("Launcher busy"), true); return; }
-        if (!loaded()) { p.displayClientMessage(Component.literal("Load a tactical missile first"), true); return; }
+        if (!loaded()) { p.displayClientMessage(Component.literal("Load a missile first"), true); return; }
         if (!hasTarget) { p.displayClientMessage(Component.literal("Set a target X / Z first"), true); return; }
         double d = distToTarget();
         if (d < MIN_RANGE || d > MAX_RANGE) {
             p.displayClientMessage(Component.literal(String.format("Target out of range (%.0f m): needs %d - %d", d, MIN_RANGE, MAX_RANGE)), true);
             return;
+        }
+        if (antiShip(inv.getStackInSlot(0))) {
+            if (!net.indcomplex.naval.ShipMissiles.on()) { net.indcomplex.naval.ShipMissiles.say(p, "off"); return; }
+            if (d > net.indcomplex.naval.ShipMissiles.SHORE_RANGE) { net.indcomplex.naval.ShipMissiles.say(p, "far"); return; }
+            String no = net.indcomplex.naval.ShipMissiles.why(p.serverLevel(), Vec3.atCenterOf(worldPosition), net.indcomplex.naval.ShipMissiles.near(p.serverLevel(), tx, tz));
+            if (no != null) { net.indcomplex.naval.ShipMissiles.say(p, no); return; }
         }
         Vec3 c = DefMath.toWorld(worldPosition, facing(), MachineType.MISSILE_LAUNCHER, 24, 56, 12);
         wantYaw = (float) (Math.atan2(-(tx + 0.5 - c.x), tz + 0.5 - c.z) * 180 / Math.PI);
@@ -129,6 +135,20 @@ public class MissileLauncherBlockEntity extends MultiblockBlockEntity implements
         Vec3 c = DefMath.toWorld(worldPosition, facing(), MachineType.MISSILE_LAUNCHER, 24, 56, 12);
         double er = Math.toRadians(elev), yr = Math.toRadians(yaw), L = 5.6;
         Vec3 muzzle = new Vec3(c.x - Math.sin(yr) * Math.cos(er) * L, c.y + Math.sin(er) * L, c.z + Math.cos(yr) * Math.cos(er) * L);
+        if (antiShip(m)) {   // no ship there any more, or too many in the air: the missile stays loaded
+            boolean far = distToTarget() > net.indcomplex.naval.ShipMissiles.SHORE_RANGE;   // X / Z can be changed while it aims
+            var t = far ? null : net.indcomplex.naval.ShipMissiles.near(sl, tx, tz);
+            String no = far ? "far" : net.indcomplex.naval.ShipMissiles.why(sl, muzzle, t);
+            if (no != null || net.indcomplex.naval.ShipMissiles.fire(sl, muzzle, new Vec3(0, 1, 0), "player", shooter, null, t, true) == null) {
+                if (shooter != null && sl.getPlayerByUUID(shooter) instanceof ServerPlayer sp) net.indcomplex.naval.ShipMissiles.say(sp, no == null ? "busy" : no);
+                phase = COOLDOWN; cool = 20; sync();
+                return;
+            }
+            inv.extractItem(0, 1, false);
+            flash = 24; phase = COOLDOWN; cool = 70;
+            sync();
+            return;
+        }
         int gy = net.indcomplex.core.ChunkGate.has(sl, BlockPos.containing(tx, 64, tz)) ? sl.getHeight(Heightmap.Types.MOTION_BLOCKING, tx, tz) : 64;
         Vec3 target = new Vec3(tx + 0.5, gy, tz + 0.5);
         TacticalMissileEntity e = Defense.MISSILE.get().create(sl);

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.economy;
 
 import java.util.Map;
@@ -15,7 +14,7 @@ public final class JobGate {
     private JobGate() {}
     private static final Map<String, Integer> REP = Map.ofEntries(
             Map.entry("armored_truck", 30), Map.entry("patrol_boat", 40), Map.entry("apc", 60), Map.entry("tactical_missile", 70),
-            Map.entry("cargo_freighter", 90),
+            Map.entry("cargo_freighter", 90), Map.entry("anti_ship_missile", 90),
             Map.entry("helicopter", 100), Map.entry("transport_helicopter", 105), Map.entry("attack_helicopter", 115),
             Map.entry("heavy_lift_helicopter", 190), Map.entry("fighter_jet", 230), Map.entry("tank", 285), Map.entry("gunboat", 285),
             Map.entry("stealth_jet", 400),

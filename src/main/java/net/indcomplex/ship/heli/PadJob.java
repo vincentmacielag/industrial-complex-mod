@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship.heli;
 
 import net.indcomplex.economy.Money;
@@ -41,6 +40,7 @@ final class PadJob {
 
     /** why a job is waiting, by pad base: shown to the buyer and on the screen */
     private static final Map<Long, String> WAITING = new HashMap<>();
+    static void stopped() { WAITING.clear(); }
     static String waiting(long base) { return WAITING.get(base); }
 
     /** what goes back if the job stops now: ground already levelled stays levelled, so its share of the price is kept */

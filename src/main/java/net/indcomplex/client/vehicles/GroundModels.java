@@ -6,9 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.vehicles;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.vehicles.*;
 import net.minecraft.util.Mth;
@@ -20,9 +22,42 @@ final class GroundModels {
     private GroundModels() {}
     private static final int W = 0xFFFFFFFF;
 
+    /** crates in the bed of the pickup */
+    private static void bedLoad(RenderCtx r, int load) {
+        int n = Math.min(6, (load + 2) / 3);
+        for (int i = 0; i < n; i++) {
+            float cx = (i % 2 == 0) ? -5.6f : 5.6f, cz = -32.5f + (i / 2) * 7.6f;
+            box(r, WOOD, W, cx - 3.6f, 8.2f, cz - 3.4f, cx + 3.6f, 14.2f, cz + 3.4f);
+            box(r, DARK, W, cx - 3.7f, 8.2f, cz - 3.5f, cx + 3.7f, 8.9f, cz + 3.5f);
+            box(r, DARK, W, cx - 3.7f, 13.5f, cz - 3.5f, cx + 3.7f, 14.3f, cz + 3.5f);
+        }
+        if (load > 0) {
+            box(r, YELLOW, W, -3, 14.4f, -33, 3, 15f, -18f);
+        }
+    }
+
+    private static void wheel(RenderCtx r, float x, float y, float z, float rad, float w, float spin, float steer, int out, int hub) {
+        boolean army = rad > 7 && w < 5.8f, big = rad > 7;
+        if (!VehicleMeshes.wheel(r, army ? "wheel_army" : big ? "wheel_truck" : "wheel_off", big ? 8.4f : 6.6f, x, y, z, rad, spin, steer, out, false))
+            Mdl.wheel(r, x, y, z, rad, w, spin, steer, out, hub);
+    }
+
     static void pickup(Pickup v, RenderCtx r, float pt) {
         int col = palette(v.getId()), dk = shade(col, 0.72f);
         float spin = Mth.lerp(pt, v.prevWheelAngle, v.wheelAngle), steer = Mth.lerp(pt, v.prevSteerVis, v.steerVis);
+        Mesh m = VehicleMeshes.cars();
+        if (m != null) {
+            boolean night = v.level().isNight() && v.flag(VehicleBase.F_ENGINE);
+            VehicleMeshes.body(r, m, "farm", col, night, false);
+            for (int s = -1; s <= 1; s += 2) {
+                wheel(r, 13.2f * s, 6.5f, 22, 6.5f, 5, spin, steer, s, 0xFFC8CCD2);
+                wheel(r, 13.2f * s, 6.5f, -22, 6.5f, 5, spin, 0, s, 0xFFC8CCD2);
+            }
+            bedLoad(r, v.load());
+            if (night) { beam(r, -11, 15, 39, 78, 14); beam(r, 11, 15, 39, 78, 14); }
+            VehicleMeshes.glass(r, m, "farm");
+            return;
+        }
         // frame + axles
         box(r, DARK, W, -10, 4, -36, 10, 7.5f, 36);
         cyl(r, STEEL, 0xFF606670, 0, 0, 6.5f, 22, 1.4f, 26, 8);
@@ -103,24 +138,41 @@ final class GroundModels {
         cyl(r, STEEL, 0xFF909098, 2, 0, 0, 0.1f, 1.2f, 1.0f, 8);
         box(r, DARK, W, -3, -0.4f, 0.1f, 3, 0.4f, 0.7f);
         r.pop();
-        // cargo in the bed
-        int n = Math.min(6, (v.load() + 2) / 3);
-        for (int i = 0; i < n; i++) {
-            float cx = (i % 2 == 0) ? -5.6f : 5.6f, cz = -32.5f + (i / 2) * 7.6f;
-            box(r, WOOD, W, cx - 3.6f, 8.2f, cz - 3.4f, cx + 3.6f, 14.2f, cz + 3.4f);
-            box(r, DARK, W, cx - 3.7f, 8.2f, cz - 3.5f, cx + 3.7f, 8.9f, cz + 3.5f);
-            box(r, DARK, W, cx - 3.7f, 13.5f, cz - 3.5f, cx + 3.7f, 14.3f, cz + 3.5f);
-        }
-        if (v.load() > 0) {
-            box(r, YELLOW, W, -3, 14.4f, -33, 3, 15f, -18f);
-        }
+        bedLoad(r, v.load());
         if (v.level().isNight() && v.flag(VehicleBase.F_ENGINE)) { beam(r, -10, 13.4f, 38, 78, 14); beam(r, 10, 13.4f, 38, 78, 14); }
+    }
+
+    /** the block on the forks */
+    private static void carried(Forklift v, RenderCtx r, float h) {
+        if (!v.cargo().isAir()) {
+            r.pose.pushPose();
+            r.pose.translate(-0.5f * 0.92f * 1f + 0f, (h + 2.8f) / 16f, (32f - 7.4f) / 16f);
+            r.pose.scale(0.92f, 0.92f, 0.92f);
+            net.minecraft.client.Minecraft.getInstance().getBlockRenderer().renderSingleBlock(v.cargo(), r.pose, r.buffers(), r.light(), net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
+            r.pose.popPose();
+        }
     }
 
     static void forklift(Forklift v, RenderCtx r, float pt) {
         float spin = Mth.lerp(pt, v.prevWheelAngle, v.wheelAngle), steer = Mth.lerp(pt, v.prevSteerVis, v.steerVis);
         float h = Mth.lerp(pt, v.prevVisFork, v.visFork) * (float) Forklift.MAX_FORK * 16f;
         int yel = 0xFFF0B820, ydk = 0xFFC08A10;
+        Mesh m = VehicleMeshes.trucks();
+        boolean lit = v.level().isNight() && v.flag(VehicleBase.F_ENGINE);
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r);
+            VehicleMeshes.body(r, m, "lift", W, lit, false);
+            MeshDraw.part(r, m, far, "lift_lamp", 0xFFFFA020, true);
+            MeshDraw.moved(r, m, far, "lift_mast", 0, h * 0.5f, 0);
+            MeshDraw.moved(r, m, far, "lift_fork", 0, h, 0);
+            for (int s = -1; s <= 1; s += 2) {
+                VehicleMeshes.wheel(r, "wheel_off", 6.6f, 10.5f * s, 5.5f, 7, 5.5f, spin, 0, s, false);
+                VehicleMeshes.wheel(r, "wheel_off", 6.6f, 8f * s, 4.2f, -15, 4.2f, spin * 1.3f, steer * 0.6f, s, false);
+            }
+            carried(v, r, h);
+            if (lit) { beam(r, -6, 38, 12f, 60, 12); beam(r, 6, 38, 12f, 60, 12); }
+            return;
+        }
         // chassis, counterweight, hood
         box(r, PAINT, yel, -9.5f, 4, -21, 9.5f, 12, 14);
         box(r, PAINT, ydk, -9.5f, 12, -21, 9.5f, 20, -9);       // counterweight top
@@ -176,17 +228,19 @@ final class GroundModels {
             box(r, STEEL, 0xFFB0B4BA, 3.2f * sx, h + 1, 21.5f, 6.4f * sx, h + 10, 23.3f);
             box(r, STEEL, 0xFFB0B4BA, 3.2f * sx, h + 1, 40, 6.4f * sx, h + 1.9f, 46);
         }
-        // carried block
-        if (!v.cargo().isAir()) {
-            r.pose.pushPose();
-            r.pose.translate(-0.5f * 0.92f * 1f + 0f, (h + 2.8f) / 16f, (32f - 7.4f) / 16f);
-            r.pose.scale(0.92f, 0.92f, 0.92f);
-            net.minecraft.client.Minecraft.getInstance().getBlockRenderer().renderSingleBlock(v.cargo(), r.pose, r.buffers(), r.light(), net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY);
-            r.pose.popPose();
-        }
+        carried(v, r, h);
         if (v.level().isNight() && v.flag(VehicleBase.F_ENGINE)) {
             lamp(r, 0xFFFFF4C8, -7, 36, 11.2f, -5, 38, 12f); lamp(r, 0xFFFFF4C8, 5, 36, 11.2f, 7, 38, 12f);
             beam(r, -6, 37, 12f, 60, 12); beam(r, 6, 37, 12f, 60, 12);
+        }
+    }
+
+    /** what the open vault shows */
+    private static void cashStacks(RenderCtx r) {
+        for (int i = 0; i < 5; i++) {
+            float cx = -12 + (i % 3) * 11, cy = 19.5f + (i / 3) * 6;
+            box(r, PAINT, 0xFF4C9A55, cx - 4, cy, -40, cx + 4, cy + 5f, -30);
+            box(r, PAINT, 0xFFC9C28A, cx - 0.8f, cy, -40.1f, cx + 0.8f, cy + 5.1f, -29.9f);
         }
     }
 
@@ -194,6 +248,24 @@ final class GroundModels {
         float spin = Mth.lerp(pt, v.prevWheelAngle, v.wheelAngle), steer = Mth.lerp(pt, v.prevSteerVis, v.steerVis);
         float door = Mth.lerp(pt, v.prevDoorProg, v.doorProg);
         int navy = 0xFF2B3A5C, nvd = 0xFF1C2742;
+        Mesh m = VehicleMeshes.trucks();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r), lit = v.level().isNight() && v.flag(VehicleBase.F_ENGINE);
+            VehicleMeshes.body(r, m, "cash", W, lit, false);
+            for (int s = -1; s <= 1; s += 2) {
+                VehicleMeshes.wheel(r, "wheel_truck", 8.4f, 17 * s, 7.5f, 29, 7.5f, spin, steer, s, false);
+                // the two rear axles stand a wheel apart: closer, each tyre hid the other one's rim
+                VehicleMeshes.wheel(r, "wheel_truck", 8.4f, 17 * s, 7.2f, -29.4f, 7.2f, spin, 0, s, false);
+                VehicleMeshes.wheel(r, "wheel_truck", 8.4f, 17 * s, 7.2f, -14.6f, 7.2f, spin, 0, s, false);
+                r.push().translate(17.5f * s, 0, -46).rotate(1, -s * door * 112f, 0, 0, 0);
+                MeshDraw.part(r, m, far, s > 0 ? "cash_doorl" : "cash_doorr");
+                r.pop();
+            }
+            if (door > 0.15f) cashStacks(r);
+            lamp(r, 0xFFFFA020, -4, 51, -20, 4, 54, -14);
+            if (lit) { beam(r, -13, 16, 48.5f, 80, 15); beam(r, 13, 16, 48.5f, 80, 15); }
+            return;
+        }
         box(r, DARK, W, -14, 5, -44, 14, 9, 44);
         cyl(r, STEEL, 0xFF505660, 0, 0, 8, 29, 1.6f, 30, 8);
         cyl(r, STEEL, 0xFF505660, 0, 0, 8, -27, 1.6f, 30, 8);
@@ -260,11 +332,7 @@ final class GroundModels {
         box(r, DARK, W, -17, 18, -46, 17, 19.5f, 2);
         if (open) {
             box(r, CARBON, W, -17, 19.5f, -45, 17, 48, -44);
-            for (int i = 0; i < 5; i++) {
-                float cx = -12 + (i % 3) * 11, cy = 19.5f + (i / 3) * 6;
-                box(r, PAINT, 0xFF4C9A55, cx - 4, cy, -40, cx + 4, cy + 5f, -30);
-                box(r, PAINT, 0xFFC9C28A, cx - 0.8f, cy, -40.1f, cx + 0.8f, cy + 5.1f, -29.9f);
-            }
+            cashStacks(r);
         } else {
             box(r, CARBON, W, -17, 19.5f, -45.5f, 17, 48, -44);
         }
@@ -285,10 +353,33 @@ final class GroundModels {
         if (v.level().isNight() && v.flag(VehicleBase.F_ENGINE)) { beam(r, -13, 16, 48, 80, 15); beam(r, 13, 16, 48, 80, 15); }
     }
 
+    private static final float[] AXLES = {37, 13, -13, -37};
+
+    private static void muzzle(RenderCtx r) {
+        lamp(r, 0xFFFFD060, -1.6f, 39.1f, 38, 1.6f, 42.3f, 44.5f);
+        lamp(r, 0xFFFF8020, -0.8f, 39.9f, 44, 0.8f, 41.5f, 50);
+    }
+
     static void apc(Apc v, RenderCtx r, float pt) {
         float spin = Mth.lerp(pt, v.prevWheelAngle, v.wheelAngle), steer = Mth.lerp(pt, v.prevSteerVis, v.steerVis);
         float tyaw = Mth.lerp(pt, v.prevTurretYaw, v.turretYaw), gp = Mth.lerp(pt, v.prevGunPitch, v.gunPitch);
         float rec = Mth.lerp(pt, v.prevRecoil, v.recoil);
+        Mesh m = VehicleMeshes.trucks();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r), lit = v.level().isNight() && v.flag(VehicleBase.F_ENGINE);
+            VehicleMeshes.body(r, m, "apc", W, lit, false);
+            for (int s = -1; s <= 1; s += 2)
+                for (int i = 0; i < 4; i++) wheel(r, 22 * s, 7.5f, AXLES[i], 7.5f, 5.5f, spin, i < 2 ? steer * 0.8f : 0, s, W);
+            r.push().translate(0, 0, 3).rotate(1, -tyaw, 0, 0, 0);
+            MeshDraw.part(r, m, far, "apc_turret");
+            r.push().rotate(0, gp, 0, 40.5f, 9);
+            MeshDraw.moved(r, m, far, "apc_gun", 0, 0, -rec * 3f);
+            if (v.flag(VehicleBase.F_FIRE)) muzzle(r);
+            r.pop();
+            r.pop();
+            if (lit) { beam(r, -14.7f, 16.7f, 49.5f, 80, 14); beam(r, 14.7f, 16.7f, 49.5f, 80, 14); }
+            return;
+        }
         // hull belly + axles
         box(r, DARK, W, -17, 7, -46, 17, 11, 46);
         for (float z : new float[]{37, 13, -13, -37}) cyl(r, STEEL, 0xFF505660, 0, 0, 7.5f, z, 1.6f, 38, 8);
@@ -351,8 +442,7 @@ final class GroundModels {
         box(r, STEEL, 0xFF202226, -1.4f, 39.3f, 36.5f - back, 1.4f, 42.1f, 38 - back);
         box(r, YELLOW, W, -3, 41.5f, 12, -2, 43, 15);                      // ammo box
         if (v.flag(VehicleBase.F_FIRE)) {
-            lamp(r, 0xFFFFD060, -1.6f, 39.1f, 38, 1.6f, 42.3f, 44.5f);
-            lamp(r, 0xFFFF8020, -0.8f, 39.9f, 44, 0.8f, 41.5f, 50);
+            muzzle(r);
         }
         r.pop();
         r.pop();

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.haul;
 
 import net.indcomplex.business.Business;
@@ -56,7 +55,10 @@ public final class HaulStaff extends StaffLine {
             String words = Roster.api.count(p.server, account, StaffRole.DRIVER) == 0 ? "No driver is hired (Staff page). You can haul a load yourself from the Tablet app Hauling."
                     : !ManageData.get(p.server).peek(account).auto ? "Automatic is off, so your drivers take nothing. Turn it on, or haul yourself from the Tablet app Hauling."
                     : "A hired driver takes the next good offer by himself.";
-            out.add(row("none", "No load on the road", words, "", List.of()));
+            net.minecraft.nbt.CompoundTag to = new net.minecraft.nbt.CompoundTag();   // 040 parity2: the button that goes with the words
+            boolean none = Roster.api.count(p.server, account, StaffRole.DRIVER) == 0;
+            if (none) to.putString("page", "STAFF"); else to.putString("app", "hauling");
+            out.add(row("none", "No load on the road", words, "", List.of(new net.indcomplex.hq.Action(none ? "client:page" : "client:app", none ? "Open Staff" : "Open Hauling", to, false))));
         }
     }
 
@@ -64,7 +66,11 @@ public final class HaulStaff extends StaffLine {
         if (Roster.api.count(p.server, account, StaffRole.DRIVER) == 0) return;
         String id = Crew.cargoId(account);
         if (CargoData.get(p.server).vehicles.values().stream().noneMatch(v -> v.account.equals(id) && v.type.mode == Mode.TRUCK))
-            out.add(row("truck", "The driver needs a truck", "Buy or register one in the Tablet app Shipping co..", "The driver has no truck.", List.of()));
+            {
+            net.minecraft.nbt.CompoundTag to = new net.minecraft.nbt.CompoundTag();
+            to.putString("app", "cargo");
+            out.add(row("truck", "The driver needs a truck", "Buy one, or register your own, in the Shipping co. app.", "The driver has no truck.", List.of(new net.indcomplex.hq.Action("client:app", "Open Shipping co.", to, false))));
+        }
     }
 
     /** A driver without a run takes the best paying offer. */

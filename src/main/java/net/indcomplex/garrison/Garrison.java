@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.garrison;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -51,9 +50,9 @@ public final class Garrison {
     public static final String COMPANY = "bulwark_security";
 
     public static final DeferredBlock<BarracksBlock> BARRACKS = Reg.BLOCKS.register("barracks",
-            () -> new BarracksBlock(BlockBehaviour.Properties.of().mapColor(MapColor.COLOR_GREEN).strength(3f, 8f).sound(SoundType.METAL)));
+            () -> new BarracksBlock(BlockBehaviour.Properties.of().mapColor(MapColor.COLOR_GREEN).strength(3f, 8f).noOcclusion().sound(SoundType.METAL)));
     public static final DeferredBlock<AmmoDumpBlock> AMMO_DUMP = Reg.BLOCKS.register("ammo_dump",
-            () -> new AmmoDumpBlock(BlockBehaviour.Properties.of().mapColor(MapColor.METAL).strength(4f, 10f).sound(SoundType.METAL)));
+            () -> new AmmoDumpBlock(BlockBehaviour.Properties.of().mapColor(MapColor.METAL).strength(4f, 10f).noOcclusion().sound(SoundType.METAL)));
     public static final DeferredItem<BlockItem> BARRACKS_ITEM = Reg.item("barracks", p -> new BlockItem(BARRACKS.get(), p), Reg.Tab.DEFENSE);
     public static final DeferredItem<BlockItem> AMMO_DUMP_ITEM = Reg.item("ammo_dump", p -> new BlockItem(AMMO_DUMP.get(), p), Reg.Tab.DEFENSE);
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<AmmoDumpBE>> DUMP_BE =

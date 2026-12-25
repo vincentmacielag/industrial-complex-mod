@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.military;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -156,7 +155,7 @@ public final class Mil {
         int h = 28;
         var map = net.indcomplex.map.NationMap.get();
         for (int a = -1; a <= 1; a++) for (int b = -1; b <= 1; b++) if (map.heightAt(p.getX() + a * h, p.getZ() + b * h) < 63) return false;
-        if (net.indcomplex.core.KeepOut.onRoad(p.getX() - h, p.getZ() - h, p.getX() + h, p.getZ() + h)) return false;
+        if (net.indcomplex.core.KeepOut.onLine(p.getX() - h, p.getZ() - h, p.getX() + h, p.getZ() + h)) return false;
         if (places == null) places = net.indcomplex.core.KeepOut.places();
         for (var x : places) if (x.x0() <= p.getX() + h && x.x1() >= p.getX() - h && x.z0() <= p.getZ() + h && x.z1() >= p.getZ() - h) return false;
         return true;

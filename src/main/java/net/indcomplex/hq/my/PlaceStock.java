@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.hq.my;
 
 import java.util.ArrayList;
@@ -40,12 +39,12 @@ import net.minecraft.world.item.ItemStack;
 final class PlaceStock {
     private PlaceStock() {}
 
-    static void add(ServerPlayer p, Places.Place q, Map<String, List<Row>> out) {
+    static void add(ServerPlayer p, Places.Place q, Map<String, List<Row>> out, boolean seen) {
         mines(p, q, out);
         refinery(p, q, out);
         dock(p, q, out);
         dataCentre(p, q, out);
-        land(p, q, out);
+        land(p, q, out, seen);
     }
 
     // ------------------------------------------------------------------ mines and quarries
@@ -164,7 +163,7 @@ final class PlaceStock {
     }
 
     // ------------------------------------------------------------------ warehouses, yards and factories on land
-    private static void land(ServerPlayer p, Places.Place q, Map<String, List<Row>> out) {
+    private static void land(ServerPlayer p, Places.Place q, Map<String, List<Row>> out, boolean seen) {
         if (q.claim == null) return;
         String account = Crew.cargoId(q.account);
         CargoData data = CargoData.get(p.server);
@@ -195,7 +194,7 @@ final class PlaceStock {
             }
         }
         if (!rows.isEmpty()) out.put(keys.isEmpty() ? "On the way" : "Cargo store (one for all your Loading Bays on this landmass)", rows);
-        out.put("Chests and barrels", new ArrayList<>(List.of(row("chests", "What is in chests, barrels and part bins is only known there",
+        if (!seen) out.put("Chests and barrels", new ArrayList<>(List.of(row("chests", "What is in chests, barrels and part bins is only known there",
                 "It is not saved with the place: go to " + q.x + ", " + q.z + " and open them."
                         + (own ? " Goods sent through a Loading Bay are listed on this page." : " The owner's cargo store is not shown to partners."),
                 "", Places.showMe(p, q)))));

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.shipyard;
 
 import net.indcomplex.core.ChunkGate;
@@ -52,6 +51,7 @@ final class DockOps {
         if (ShipTypes.isNew(typeId) && !net.indcomplex.core.Lanes.on("ships")) return ShipTypes.OFF;
         if (active(st)) return "A ship is already on the slip.";
         if (st.phase != DockData.DRY) return "The basin must be dry (pump out first).";
+        if (st.pause == 1) st.pause = 0;   // 040 parity2: a ship started by hand is meant to be built
         st.ship = typeId; st.shape = ShipModel.SHAPE; st.stage = 0; st.work = 0; st.placed = 0; st.delivered.clear(); st.extras.clear(); st.pending = "";
         st.owner = p.getUUID().toString();
         DockData.get(lv).setDirty();
@@ -211,7 +211,7 @@ final class DockOps {
     // ------------------------------------------------------------------ per-second progress
     static void progress(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
         ShipTypes.Type t = ShipTypes.get(st.ship);
-        if (t == null || st.phase != DockData.DRY || st.stage >= ShipTypes.STAGES) return;
+        if (t == null || st.phase != DockData.DRY || st.stage >= ShipTypes.STAGES || st.still()) return;   // 040 parity2: paused
         if (ShipTypes.isNew(t.id()) && !net.indcomplex.core.Lanes.on("ships")) return;   // switched off: a half-built one waits
         ShipTypes.Stage stg = t.stages().get(st.stage);
         double f = frac(stg, st);
@@ -262,6 +262,8 @@ final class DockOps {
         int[] b = d.bounds(); return ChunkGate.ready(lv, b[0], b[1], b[2], b[3]);
     }
 
+    static boolean sellsFor(String biz) { return net.indcomplex.business.Business.nameOf(biz) != null && net.indcomplex.manage.Crew.on(); }
+
     static void phaseTick(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
         if (st.phase == DockData.DRY || (st.phase == DockData.AFLOAT && !active(st))) return;
         if (!basinReady(lv, d)) return;
@@ -311,8 +313,10 @@ final class DockOps {
                     }
                     if (!net.indcomplex.economy.OrderPay.launchDelivers(o, t)) {
                         String biz = DockStaff.bizOf(lv, d.id);
-                        if (biz.isEmpty() || !net.indcomplex.manage.Crew.on()) Hooks.deposit.deposit(o, t.payout(), "Ship sale: " + t.label());
+                        if (!sellsFor(biz))
+                             Hooks.deposit.deposit(o, t.payout(), "Ship sale: " + t.label());
                         else net.indcomplex.manage.Crew.credit(lv.getServer(), "b:" + biz, t.payout(), "Ship sale: " + t.label());
+                        net.indcomplex.hq.my.PlaceBook.take(lv.getServer(), "dock:" + d.id, t.payout());   // 040 parity
                         o.sendSystemMessage(Component.literal("The " + t.label() + " sailed out under contract. +$" + String.format("%,d", t.payout())));
                     }
                 }

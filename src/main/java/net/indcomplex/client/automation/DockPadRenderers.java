@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.automation;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -27,6 +26,7 @@ public final class DockPadRenderers {
             RenderCtx r = Gfx.begin(pose, bufs, light, be.getBlockState().getValue(ChargingDockBlock.FACING));
             boolean on = be.getBlockState().getValue(ChargingDockBlock.CHARGING);
             long gt = be.getLevel() == null ? 0 : be.getLevel().getGameTime();
+            if (RobotMeshes.dock(r, 0.5f + 0.5f * (float) Math.sin((gt + pt) * 0.3), on)) { pose.popPose(); return; }
             // floor plate
             r.sprite("paint_dark").box(1, 0, 1, 15, 2, 15);
             r.sprite("warning_stripes").box(1, 0, 14.2f, 15, 2.05f, 15).box(1, 0, 1, 15, 2.05f, 1.8f);
@@ -57,6 +57,7 @@ public final class DockPadRenderers {
             pose.pushPose();
             RenderCtx r = new RenderCtx(pose, bufs, light);
             long gt = be.getLevel() == null ? 0 : be.getLevel().getGameTime();
+            if (RobotMeshes.pad(r, be.drones, be.inbound > 0, be.inbound <= 0 || (gt / 10) % 2 == 0)) { pose.popPose(); return; }
             r.sprite("concrete").box(0, 0, 0, 16, 2.4f, 16);
             r.sprite("paint_dark").box(1.2f, 2.4f, 1.2f, 14.8f, 2.7f, 14.8f);
             // yellow ring + H

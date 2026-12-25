@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.hq.my;
 
 public enum StaffRole {
@@ -16,7 +15,10 @@ public enum StaffRole {
     TECHNICIAN("Data Center Technician", 350, "electronics_rep"),
     LAUNCH_DIRECTOR("Launch Director", 600, "launch_director"),
     FLIGHT_CONTROLLER("Flight Controller", 600, "exec"),
-    PAD_CREW("Pad Crew", 350, "smelter_worker");
+    PAD_CREW("Pad Crew", 350, "smelter_worker"),
+    // 040 parity2: below - power stations
+    POWER_OPERATOR("Power Station Operator", 450, "electronics_rep"),
+    FUEL_BUYER("Fuel Buyer", 350, "exec");
 
     public final String title, skin;
     public final int wage;

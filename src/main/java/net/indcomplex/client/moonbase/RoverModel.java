@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.moonbase;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -39,7 +38,22 @@ public final class RoverModel {
         Mesh m = Lanes.on("mesh") && !MeshDebug.old ? Meshes.get("rover") : null;
         if (m == null) boxes(r, spin, steer);
         else mesh(r, m, spin, steer);
+        if (k.rig()) rig(r, spin);
         MeshDebug.drawn(start);
+    }
+
+    /** 040 moonsci: the science rig on the rear locker: a camera mast, a dish and a sensor boom */
+    private static void rig(RenderCtx r, float spin) {
+        box(r, DARK, 0xFF3A4048, -7f, 17.6f, -19f, 7f, 18.4f, -11f);
+        box(r, STEEL, 0xFFD8DCE2, -5.6f, 18.4f, -17.6f, -4.4f, 33f, -16.4f);
+        box(r, PAINT, 0xFFE4E7EA, -7.4f, 33f, -18.6f, -2.6f, 36f, -15.2f);
+        box(r, PANEL, 0xFF9AD4F0, -6.8f, 33.6f, -15.2f, -5.4f, 35f, -14.9f);
+        box(r, PANEL, 0xFF9AD4F0, -4.6f, 33.6f, -15.2f, -3.2f, 35f, -14.9f);
+        box(r, GOLD, 0xFFFFFFFF, 0f, 18.4f, -18f, 5.6f, 22f, -13f);
+        box(r, STEEL, 0xFF8A9098, 2.4f, 22f, -16f, 3.2f, 25f, -15.2f);
+        cyl(r, PAINT, 0xFFE4E7EA, 1, 2.8f, 25.4f, -15.6f, 3.4f, 0.8f);
+        box(r, STEEL, 0xFFD8DCE2, 7f, 14f, -16f, 12.6f, 15f, -15f);
+        box(r, PAINT, 0xFFDE782A, 11.4f, 10.6f, -17f, 13.6f, 14f, -14f);
     }
 
     /** A parked rover without the entity, for test pictures. */

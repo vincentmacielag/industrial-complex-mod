@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.vehicles2;
 
 import net.indcomplex.vehicles.AttackHeli;
@@ -40,6 +39,7 @@ final class V2Hud {
         List<String[]> ammo = new ArrayList<>();   // label, value, color
         if (V2.maxAmmo(v) > 0) ammo.add(new String[]{V2.ammoLabel(v), String.valueOf(v.ammo()), v.ammo() <= V2.maxAmmo(v) / 10 ? "r" : "w"});
         if (V2.maxAmmo2(v) > 0) ammo.add(new String[]{V2.ammo2Label(v), v.ammo2() + "/" + V2.maxAmmo2(v), v.ammo2() <= 2 ? "r" : "w"});
+        if (v instanceof net.indcomplex.vehicles.Fighter f && f.shipMissiles() > 0) ammo.add(new String[]{"ANTI-SHIP", String.valueOf(f.shipMissiles()), "w"});
         if (V2.missiles(v) >= 0 && V2.maxMissiles(v) > 0) ammo.add(new String[]{"MISSILES", String.valueOf(V2.missiles(v)), V2.missiles(v) == 0 ? "r" : "w"});
         List<String> warn = new ArrayList<>();
         if (v.burning()) warn.add("ON FIRE - BAIL OUT");

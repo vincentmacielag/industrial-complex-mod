@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.fort;
 
 import net.minecraft.core.HolderLookup;
@@ -54,6 +53,7 @@ public class FortData extends SavedData {
         public int id, claim, depth;             // depth: 0 outer ring, 1 one cell in
         public UUID owner;
         public String firm = "";
+        public String payer;
         public State state = State.BUILDING;
         public long price, refunded;
         public boolean free;
@@ -104,7 +104,7 @@ public class FortData extends SavedData {
         for (Order o : orders.values()) {
             CompoundTag c = new CompoundTag();
             c.putInt("id", o.id); c.putInt("claim", o.claim); c.putInt("depth", o.depth); c.putUUID("owner", o.owner);
-            c.putString("firm", o.firm); c.putString("state", o.state.name());
+            c.putString("firm", o.firm); if (o.payer != null) c.putString("payer", o.payer); c.putString("state", o.state.name());
             c.putLong("price", o.price); c.putLong("refunded", o.refunded); c.putBoolean("free", o.free);
             c.putInt("next", o.next); c.putInt("elapsed", o.elapsed);
             c.put("pal", o.palette.copy());
@@ -140,7 +140,7 @@ public class FortData extends SavedData {
             CompoundTag c = (CompoundTag) x;
             Order o = new Order();
             o.id = c.getInt("id"); o.claim = c.getInt("claim"); o.depth = c.getInt("depth"); o.owner = c.getUUID("owner");
-            o.firm = c.getString("firm"); o.state = State.valueOf(c.getString("state"));
+            o.firm = c.getString("firm"); if (c.contains("payer")) o.payer = c.getString("payer"); o.state = State.valueOf(c.getString("state"));
             o.price = c.getLong("price"); o.refunded = c.getLong("refunded"); o.free = c.getBoolean("free");
             o.next = c.getInt("next"); o.elapsed = c.getInt("elapsed");
             for (Tag p : c.getList("pal", Tag.TAG_COMPOUND)) o.palette.add(p.copy());

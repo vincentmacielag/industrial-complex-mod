@@ -6,12 +6,13 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.drones;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.model.RenderCtx;
+import net.indcomplex.client.vehicles.AirMesh;
 import net.indcomplex.drones.DroneEntity;
 import net.indcomplex.drones.DroneType;
 import net.minecraft.client.renderer.MultiBufferSource;
@@ -180,6 +181,8 @@ public class DroneRenderer extends EntityRenderer<DroneEntity> {
         r.rotate(2, -bank, 8, cy, 8);
         float aileron = Mth.clamp(bank * 0.35f, -16, 16);
         float elevator = Mth.clamp(-xRot * 0.3f, -14, 14);
+        Mesh m = AirMesh.get("air_drone_uav");
+        if (m != null) { uavMesh(r, m, AirMesh.far(e, 2), aileron, elevator, spin, time, landed); r.pop(); return; }
         // fuselage pod
         r.sprite("paint_white").cylinder(2, 8, cy, 10f, 1.55f, 9f, 12);
         r.sprite("paint_light").cone(2, 8, cy, 16.2f, 1.55f, 0.95f, 3.4f, 12);       // nose
@@ -237,5 +240,27 @@ public class DroneRenderer extends EntityRenderer<DroneEntity> {
         if (!landed) r.sprite("glass").tint(0x40CCDDFF).cylinder(2, 8, cy, 19.9f, 3.1f, 0.05f, 16);
         r.noTint().pop();
         r.pop();
+    }
+
+    private static void uavMesh(RenderCtx r, Mesh m, boolean far, float aileron, float elevator, float spin, float time, boolean landed) {
+        r.translate(8, 0, 8);
+        AirMesh.part(r, m, far, "body");
+        for (int s = -1; s <= 1; s += 2) {
+            r.push().rotate(0, aileron * s, 0, 4.7f, -1.2f);
+            AirMesh.part(r, m, far, s > 0 ? "ail_l" : "ail_r");
+            r.pop();
+            r.push().rotate(0, elevator, 0, 2.75f, -12.8f);
+            AirMesh.part(r, m, far, s > 0 ? "elev_l" : "elev_r");
+            r.pop();
+        }
+        boolean on = blink(time, 7), strobe = blink(time, 4);
+        r.sprite("red_button").tint(on ? 0xFFFF2020 : 0xFF3A0E0E).glow(on).box(24.05f, 6.7f, -1.3f, 24.35f, 6.95f, -0.8f);
+        r.tint(on ? 0xFF22FF44 : 0xFF0E3A14).box(-24.35f, 6.7f, -1.3f, -24.05f, 6.95f, -0.8f);
+        r.tint(strobe ? 0xFFFFFFFF : 0xFF444444).glow(strobe).box(-0.2f, 6.8f, -13.4f, 0.2f, 7.05f, -12.9f);
+        r.noTint().glow(false);
+        r.push().translate(0, 2.4f, 12.1f).rotate(2, spin * 1.5f, 0, 0, 0);
+        AirMesh.part(r, m, far, "prop");
+        r.pop();
+        if (!landed) { r.sprite("glass").tint(0x40CCDDFF).cylinder(2, 0, 2.4f, 12.1f, 3.1f, 0.05f, 16); r.noTint(); }
     }
 }

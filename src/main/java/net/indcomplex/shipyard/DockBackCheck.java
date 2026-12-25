@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.shipyard;
 
 import com.mojang.authlib.GameProfile;
@@ -101,6 +100,14 @@ public final class DockBackCheck {
         }
         r.check("deliver, cancel and collect five times keeps the count", same, bag(p, KEEL) + " " + st.back);
         p.getInventory().clearContent();
+
+        var bd = net.indcomplex.business.BizData.get(r.server);
+        var firm = new net.indcomplex.business.BizData.Biz();
+        firm.id = "dock-check"; firm.name = "Dock Check";
+        bd.biz.put(firm.id, firm);
+        r.check("a company's dock sells the ship for the company", DockOps.sellsFor(firm.id) == net.indcomplex.manage.Crew.on());
+        bd.biz.remove(firm.id);
+        r.check("company closed while she was built: the ship's owner is paid", !DockOps.sellsFor(firm.id) && !DockOps.sellsFor(""));
 
         // a save from before the record
         CompoundTag old = new CompoundTag(); old.putString("id", "o"); old.putString("ship", "patrol_boat"); old.putInt("stage", 2); old.putString("owner", p.getUUID().toString());

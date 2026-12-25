@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.hq.my;
 
 import java.nio.charset.StandardCharsets;
@@ -277,6 +276,9 @@ final class AssignCheck {
                     OilSites.get(s).sites.put(oil.id(), new RefinerySite(oil.id(), me, ""));
                     r.check("an oil plot moves and the refinery follows at once", moved(p, c, a) && OilSites.get(s).sites.get(oil.id()).biz.equals("m039a")
                             && moved(p, c, mineNow) && OilSites.get(s).sites.get(oil.id()).biz.isEmpty());
+                    // 040 parity: a standing refinery is not empty ground
+                    String page = Places.state(p, Places.find(p, "c:DEED:" + c.id), "JOBS", "", true).toString();
+                    r.check("the refinery Overview shows its state, not that nothing is built", !page.contains("Nothing is built here yet") && page.contains("Refinery screen"));
                 }
 
                 moved(p, single, a);

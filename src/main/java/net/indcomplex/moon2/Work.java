@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moon2;
 
 import net.indcomplex.moonbase.Base;
@@ -164,7 +163,7 @@ final class Work {
         if (!e.getItemStack().is(Moon2.SAMPLE_KIT.get()) || e.getHand() != InteractionHand.MAIN_HAND || !(e.getEntity() instanceof ServerPlayer p)) return;
         ServerLevel lv = p.serverLevel();
         var s = lv.getBlockState(e.getPos());
-        if (!Moon2.on() || lv.dimension() != MoonTravel.MOON || !(s.is(MoonTerrain.REGOLITH.get()) || s.is(MoonTerrain.ROCK.get()))) {
+        if (!Moon2.on() || lv.dimension() != MoonTravel.MOON || !(s.is(MoonTerrain.REGOLITH.get()) || s.is(MoonTerrain.ROCK.get()) || s.is(net.indcomplex.space.science.Science.BASALT.get()))) {
             say(p, "Use the Sample Kit on Moon ground.");
             return;
         }

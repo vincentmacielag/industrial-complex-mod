@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.hq.my;
 
 import net.indcomplex.client.news.FitScreen;
@@ -46,7 +45,7 @@ public class MyScreen extends FitScreen {
     private static final int[] LIGHT = {RED, GOLD, GREEN, GREY};
     private static final String[][] PAGES = {{"NEEDS", "Stock"}, {"STAFF", "Staff"}, {"JOBS", "Orders"}, {"MONEY", "Money"}};
     private static final String[][] PLACE_PAGES = {{"JOBS", "Overview"}, {"NEEDS", "Stock"}, {"STAFF", "Staff"}, {"MONEY", "Money"},
-            {"DELIVER", "Deliveries"}, {"MACHINES", "Buy machines"}};
+            {"DELIVER", "Deliveries"}, {"MACHINES", "Machines"}};
     private String place = "";
     /** The company page a facility page was opened from, "" = the first list. */
     private String from = "";
@@ -235,9 +234,11 @@ public class MyScreen extends FitScreen {
             int px = x + 4;
             List<String[]> tabs = new ArrayList<>(Arrays.asList(place.isEmpty() ? PAGES : PLACE_PAGES));
             if (place.isEmpty() && data.getBoolean("facilities")) tabs.add(0, new String[]{"FACILITIES", "Facilities"});
+            boolean make = !place.isEmpty() && data.getBoolean("make");   // 040 parity: a factory's own page, with narrower tabs
+            if (make) { tabs.add(1, new String[]{"MAKE", "Make and sell"}); tabs.set(tabs.size() - 1, new String[]{"MACHINES", "Machines"}); }
             String on = page.equals("ADD") ? "FACILITIES" : page;
             for (String[] p : tabs) {
-                int bw = Math.max(52, font.width(p[1]) + 14);
+                int bw = make ? font.width(p[1]) + 9 : Math.max(52, font.width(p[1]) + 14);
                 String to = p[0];
                 button(g, px, y + 22, bw, p[1], to.equals(on) ? GOLD : EDGE, mx, my, 0, height,
                         () -> { if (place.isEmpty()) go(account, to); else goPlace(place, account, to); });
@@ -443,7 +444,8 @@ public class MyScreen extends FitScreen {
 
     private String placeEmpty() {
         return switch (page) {
-            case "STAFF" -> "Hired people who work at this facility are listed here. Buy its machines first (Buy machines tab); then a crew can be hired here.";
+            case "STAFF" -> "Hired people who work at this facility are listed here. Buy its machines first (last tab); then a crew can be hired here.";
+            case "MAKE" -> "Choose here what is made and how it is sold, once a machine stands on this land. See the last tab.";
             case "NEEDS" -> "What this facility holds and what it is missing are listed here. See the Overview tab.";
             default -> "The work, money and deliveries of this facility are listed here. See the Overview tab.";
         };
@@ -476,7 +478,8 @@ public class MyScreen extends FitScreen {
         scroll.bar(g, x + w + 3, y, h);
     }
 
-    private String warning(Row r) { return r.detail().equals(r.alert()) ? "" : r.alert(); }
+    /** The red line, unless the title or the line under it says the same already. */
+    private String warning(Row r) { return r.title().contains(r.alert()) || r.detail().contains(r.alert()) ? "" : r.alert(); }
 
     private int height(Row r, int w) {
         int iw = w - 12;

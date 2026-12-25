@@ -6,11 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.security;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.security.VaultDoorBlockEntity;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -42,17 +43,33 @@ public class VaultDoorRenderer implements BlockEntityRenderer<VaultDoorBlockEnti
         ps.translate(-0.5, 0, -0.5);
         RenderCtx c = new RenderCtx(ps, b, lit);
 
-        frame(c);
+        Mesh m = MeshDraw.pick("casino");         // vault_* parts live in the casino file (tools/mesh/casino.py)
+        boolean far = MeshDraw.far(c, 28);
+        if (m == null) frame(c);
+        else MeshDraw.part(c, m, far, "vault_frame");
         // inside of the vault behind the door when open: dark backing plate so you do not see through the wall seams
         float boltT = Math.min(1f, anim / 0.3f);
         float swing = Math.max(0f, Math.min(1f, (anim - 0.3f) / 0.7f));
         swing = swing * swing * (3 - 2 * swing);
         c.push();
         if (swing > 0) c.rotate(1, -105f * swing, -14, 0, 8.5f);
-        leaf(c, boltT, spin, be.progress01(), be.drilling);
+        if (m == null) leaf(c, boltT, spin, be.progress01(), be.drilling);
+        else leafMesh(c, m, far, boltT, spin);
         c.pop();
         if (be.drilling && !be.isOpen() && anim < 0.05f) rig(c, be, pt);
         ps.popPose();
+    }
+
+    /** Same hinge, bolt travel, dial and wheel turns as leaf(). */
+    private void leafMesh(RenderCtx c, Mesh m, boolean far, float boltT, float spin) {
+        MeshDraw.part(c, m, far, "vault_leaf");
+        for (int i = 0; i < 8; i++) {
+            c.push().rotate(2, i * 45f + 22.5f, CX, CY, 0);
+            MeshDraw.moved(c, m, far, "vault_bolt", 0, -4.2f * boltT, 0);
+            c.pop();
+        }
+        MeshDraw.spun(c, m, far, "vault_dial", 2, spin * 0.5f, 1, 17.5f, 0);
+        MeshDraw.spun(c, m, far, "vault_wheel", 2, spin, 9, 23, 0);
     }
 
     // ---------------------------------------------------------------- frame
@@ -182,6 +199,9 @@ public class VaultDoorRenderer implements BlockEntityRenderer<VaultDoorBlockEnti
         float spin = be.prevDrillSpin + (be.drillSpin - be.prevDrillSpin) * pt;
         float p = be.progress01();
         float RX = 22, RY = 29;
+        Mesh m = MeshDraw.pick("props");
+        if (m != null) MeshDraw.part(c, m, MeshDraw.far(c, 24), "rig");
+        else {
         // magnetic feet + posts
         c.sprite("cast_iron");
         for (float[] o : new float[][]{{-5, -5}, {5, -5}, {-5, 5}, {5, 5}}) {
@@ -206,6 +226,7 @@ public class VaultDoorRenderer implements BlockEntityRenderer<VaultDoorBlockEnti
         c.cylinder(2, RX, RY, 22.6f, 3.2f, 3.2f, 12);
         c.sprite("chrome");
         c.cylinder(2, RX, RY, 19.6f, 2.0f, 3.2f, 12);
+        }
         c.push().rotate(2, spin, RX, RY, 0);
         c.sprite("carbon");
         c.cylinder(2, RX, RY, 16.8f, 1.1f, 5.6f, 8);

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.mining;
 
 import net.minecraft.core.HolderLookup;
@@ -31,6 +30,10 @@ public final class OreData extends SavedData {
         public String pad = "", site = "", account = "", status = "";
         public UUID payer;
         public boolean rented;
+        /** 040 parity2: 0 = working, 1 = paused, 2 = pauses when no won contract needs its ore any more; saved */
+        public int pause;
+        /** Paused now; with the pause buttons switched off nothing stays paused for good. */
+        public boolean still() { return pause == 1 && net.indcomplex.core.Lanes.on("parity2"); }
         /** rented only: the first game day (game time / 24000) that is not paid any more */
         public long rentUntil;
         /** the walking miners that are shown; their number is the number of hired miners */
@@ -116,7 +119,7 @@ public final class OreData extends SavedData {
             CompoundTag c = new CompoundTag();
             c.putString("pad", p.pad); c.putString("site", p.site); c.putString("acc", p.account); c.putString("status", p.status);
             if (p.payer != null) c.putUUID("payer", p.payer);
-            c.putBoolean("rented", p.rented); c.putLong("prog", p.progress); c.putLong("mt", p.minerTime); c.putLong("rt", p.robotTime); c.putDouble("tt", p.toolTime); c.putLong("away", p.awayTime); c.putLong("until", p.rentUntil); c.putLong("time", p.lastTime);
+            c.putBoolean("rented", p.rented); if (p.pause != 0) c.putInt("pause", p.pause); c.putLong("prog", p.progress); c.putLong("mt", p.minerTime); c.putLong("rt", p.robotTime); c.putDouble("tt", p.toolTime); c.putLong("away", p.awayTime); c.putLong("until", p.rentUntil); c.putLong("time", p.lastTime);
             c.putInt("robots", p.robots); c.putInt("rdays", p.robotDays); c.putInt("out", p.lastOut);
             ListTag ml = new ListTag();
             for (UUID u : p.miners) ml.add(NbtUtils.createUUID(u));
@@ -172,7 +175,7 @@ public final class OreData extends SavedData {
             Plot p = new Plot();
             p.pad = c.getString("pad"); p.site = c.getString("site"); p.account = c.getString("acc"); p.status = c.getString("status");
             if (c.hasUUID("payer")) p.payer = c.getUUID("payer");
-            p.rented = c.getBoolean("rented"); p.progress = c.getLong("prog"); p.minerTime = c.getLong("mt"); p.robotTime = c.getLong("rt"); p.toolTime = c.getDouble("tt"); p.awayTime = c.getLong("away"); p.rentUntil = c.getLong("until"); p.lastTime = c.getLong("time");
+            p.rented = c.getBoolean("rented"); p.pause = c.getInt("pause"); p.progress = c.getLong("prog"); p.minerTime = c.getLong("mt"); p.robotTime = c.getLong("rt"); p.toolTime = c.getDouble("tt"); p.awayTime = c.getLong("away"); p.rentUntil = c.getLong("until"); p.lastTime = c.getLong("time");
             p.robots = c.getInt("robots"); p.robotDays = c.getInt("rdays"); p.lastOut = c.getInt("out");
             for (Tag m : c.getList("miners", Tag.TAG_INT_ARRAY)) p.miners.add(NbtUtils.loadUUID(m));
             for (Tag x : c.getList("rack", Tag.TAG_COMPOUND)) {

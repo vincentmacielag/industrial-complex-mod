@@ -6,11 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.defense;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.defense.*;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -55,18 +56,26 @@ public final class PropModels {
 
     // ---------------------------------------------------------------- target board
     static void board(RangeTargetBlockEntity be, RenderCtx r, float pt) {
-        r.sprite("concrete").box(1, 0, 3, 15, 2, 13);
-        r.sprite("paint_dark").box(2, 2, 4, 4, 12, 6).box(12, 2, 4, 14, 12, 6);
+        Mesh m = MeshDraw.pick("props");
+        boolean far = MeshDraw.far(r, 32);
+        if (m != null) MeshDraw.part(r, m, far, "tb_base");
+        else {
+            r.sprite("concrete").box(1, 0, 3, 15, 2, 13);
+            r.sprite("paint_dark").box(2, 2, 4, 4, 12, 6).box(12, 2, 4, 14, 12, 6);
+        }
         float fall = be.hit ? Math.min(1f, (be.sinceHit + pt) / 14f) : 0f;
         r.push().rotate(0, -78 * fall * fall, 8, 12, 5);
+        float cx = 8, cy = 23;
+        if (m != null) MeshDraw.part(r, m, far, "tb");
+        else {
         r.sprite("deck_wood").box(-5, 11, 5, 21, 35, 7.2f);
         r.sprite("paint_dark").box(-5.6f, 11, 4.6f, -4.4f, 35, 7.6f).box(20.4f, 11, 4.6f, 21.6f, 35, 7.6f).box(-5, 34.4f, 4.6f, 21, 35.6f, 7.6f).box(-5, 10.4f, 4.6f, 21, 11.6f, 7.6f);
-        float cx = 8, cy = 23;
         r.sprite("paint_white").box(cx - 10, cy - 10, 7.2f, cx + 10, cy + 10, 7.35f);
         r.sprite("paint_red").box(cx - 8, cy - 8, 7.35f, cx + 8, cy + 8, 7.5f);
         r.sprite("paint_white").box(cx - 6, cy - 6, 7.5f, cx + 6, cy + 6, 7.65f);
         r.sprite("paint_red").box(cx - 4, cy - 4, 7.65f, cx + 4, cy + 4, 7.8f);
         r.sprite("paint_yellow").box(cx - 2, cy - 2, 7.8f, cx + 2, cy + 2, 7.95f);
+        }
         if (be.hit) {
             r.sprite("carbon").box(cx - 3, cy - 1, 7.96f, cx + 1, cy + 3, 8.05f).box(cx + 4, cy - 6, 7.96f, cx + 7, cy - 3, 8.05f).box(cx - 8, cy + 3, 7.96f, cx - 6, cy + 5, 8.05f);
             r.sprite("carbon").box(-2, 30, 7.2f, 3, 35, 7.3f);
@@ -78,6 +87,21 @@ public final class PropModels {
     // ---------------------------------------------------------------- old tank hulk (rusted, ~3 blocks long)
     static void hulk(RangeTargetBlockEntity be, RenderCtx r, float pt) {
         int rust = be.hit ? 0xFF4A423C : 0xFF8F5B3A, rust2 = be.hit ? 0xFF35302C : 0xFF6E4A33;
+        Mesh m = MeshDraw.pick("props");
+        if (m != null) {
+            boolean far = MeshDraw.far(r, 36);
+            MeshDraw.part(r, m, far, "hk_c");
+            MeshDraw.part(r, m, far, "hk1", rust, false);
+            MeshDraw.part(r, m, far, "hk2", rust2, false);
+            r.push().rotate(1, 24, 8, 0, 5);
+            MeshDraw.part(r, m, far, "hk_t", rust, false);
+            MeshDraw.part(r, m, far, "hk_t2", rust2, false);
+            r.push().rotate(0, be.hit ? -14 : -4, 8, 17.5f, 10);
+            MeshDraw.part(r, m, far, "hk_g", rust, false);
+            r.pop().pop();
+            burn(be, r, pt);
+            return;
+        }
         r.sprite("concrete").box(-10, 0, -12, 26, 1, 30);
         // tracks
         for (int s = 0; s < 2; s++) {
@@ -105,6 +129,10 @@ public final class PropModels {
         r.sprite("steel_bare").tint(rust).push().rotate(0, be.hit ? -14 : -4, 8, 17.5f, 10).cylinder(2, 8, 17.5f, 25, 1.3f, 30, 8).cylinder(2, 8, 17.5f, 38.5f, 1.8f, 3, 8).pop();
         r.sprite("cast_iron").tint(rust2).box(6, 15.5f, 10, 10, 19.5f, 14);
         r.pop();
+        burn(be, r, pt);
+    }
+
+    private static void burn(RangeTargetBlockEntity be, RenderCtx r, float pt) {
         if (be.hit) {
             r.noTint().sprite("carbon").box(0, 14.7f, 2, 5, 15f, 8).box(11, 14.7f, -9, 15, 15f, -4);
             float f = 0.7f + 0.3f * Mth.sin((be.clientTicks + pt) * 0.7f);
@@ -118,6 +146,16 @@ public final class PropModels {
     static void radar(RangeTargetBlockEntity be, RenderCtx r, float pt) {
         float t = (be.clientTicks + pt);
         float tilt = be.hit ? Math.min(1f, (be.sinceHit + pt) / 20f) * 24f : 0f;
+        Mesh m = MeshDraw.pick("props");
+        boolean far = MeshDraw.far(r, 36);
+        if (m != null) {
+            MeshDraw.part(r, m, far, "rr_c");
+            r.push().rotate(2, tilt, 8, 2, 8);
+            MeshDraw.part(r, m, far, "rr");
+            r.push().rotate(1, be.hit ? 0 : t * 4f, 8, 0, 8);
+            MeshDraw.part(r, m, far, "rr_top");
+            r.pop();
+        } else {
         r.sprite("concrete").box(2, 0, 2, 14, 2, 14);
         r.push().rotate(2, tilt, 8, 2, 8);
         r.sprite("paint_dark");
@@ -135,6 +173,7 @@ public final class PropModels {
         r.sprite("steel_bare").box(-2, 59.6f, -2, 18, 60.2f, -1.4f).box(-2, 59.6f, -2, -1.4f, 60.2f, 18);
         r.pop().pop();
         r.sprite("paint_dark").box(7, 18, 7, 9, 22, 9);
+        }
         r.pop();
         if (be.hit) {
             r.sprite("flame").glow(true).tint(0xFFFFE070).cone(1, 8, 22, 8, 0.2f, 1.4f, 4f, 6);

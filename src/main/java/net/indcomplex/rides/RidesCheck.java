@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.rides;
 
 import net.indcomplex.core.Checks;
@@ -45,7 +44,7 @@ final class RidesCheck {
         BlockPos spawn = level.getSharedSpawnPos();
         BlockPos base = new BlockPos(spawn.getX(), level.getMaxBuildHeight() - 24, spawn.getZ());
         Map<BlockPos, BlockState> before = new LinkedHashMap<>();
-        for (BlockPos q : BlockPos.betweenClosed(base.offset(-6, -1, -3), base.offset(6, 8, 40))) {
+        for (BlockPos q : BlockPos.betweenClosed(base.offset(-6, -2, -3), base.offset(6, 8, 40))) {   // -2: the bottom of the push pool (RidesMoreCheck)
             level.getChunkAt(q);
             before.put(q.immutable(), level.getBlockState(q));
         }

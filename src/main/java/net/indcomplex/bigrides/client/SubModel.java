@@ -6,10 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.bigrides.client;
 
 import net.indcomplex.bigrides.SubEntity;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.vehicles.VehicleBase;
 
@@ -20,6 +22,16 @@ final class SubModel {
 
     static void render(SubEntity s, RenderCtx r, float pt) {
         boolean lamp = s.flag(VehicleBase.F_AB);
+        Mesh m = VehicleMeshes.rides();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r);
+            MeshDraw.part(r, m, far, "sub_body");
+            MeshDraw.part(r, m, far, "sub_lamp", lamp ? 0xFFFFF4C0 : 0xFFB8B8B8, lamp);
+            MeshDraw.part(r, m, far, "sub_beacon", 0xFFFF5030, true);
+            MeshDraw.part(r, m, far, "sub_glass");
+            r.noTint();
+            return;
+        }
         // skids
         r.sprite("steel_bare").noTint();
         for (int x = -1; x <= 1; x += 2) {

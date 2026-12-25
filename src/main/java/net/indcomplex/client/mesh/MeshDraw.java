@@ -6,9 +6,9 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.mesh;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.indcomplex.client.model.RenderCtx;
@@ -30,6 +30,21 @@ public final class MeshDraw {
     /** Beyond this many blocks from the camera the far version is drawn. */
     private static final double FAR = 28;
     private static final int WHITE = 0xFFFFFFFF;
+    /** A part smaller than this on the screen is not drawn: its reach over its distance, for a view without zoom. */
+    private static final float TINY = 0.0017f;
+    /** Walking and hurt shaking move the real eye this far off the origin, in blocks. */
+    private static final float EYE_SLACK = 0.15f;
+    // render thread only, so that drawing makes no garbage
+    private static final Matrix4f BACK = new Matrix4f();
+    private static final Vector3f AT = new Vector3f(), N = new Vector3f();
+    private static float zoom = 1;
+
+    /** True for the normal view, where the camera is the origin. Menus and shader shadows look along parallel lines: nothing is left out there. */
+    private static boolean perspective() {
+        Matrix4f p = RenderSystem.getProjectionMatrix();
+        zoom = Math.abs(p.m11());
+        return p.m23() != 0 && Math.abs(p.m33()) < 0.5f;
+    }
 
     public static Mesh pick(String name) { return Lanes.on("mesh") && !MeshDebug.old ? Meshes.get(name) : null; }
 
@@ -39,16 +54,37 @@ public final class MeshDraw {
         return eye.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5) > FAR * FAR;
     }
 
+    /** The same for things that move: how far the drawing's own origin is from the camera. */
+    public static boolean far(RenderCtx r, float blocks) {
+        Matrix4f m = r.pose.last().pose();
+        return m.m30() * m.m30() + m.m31() * m.m31() + m.m32() * m.m32() > blocks * blocks;
+    }
+
     public static void part(RenderCtx r, Mesh mesh, boolean far, String name) { part(r, mesh, far, name, WHITE, false); }
 
     /** colour multiplies the material's own tint (status lamps, wafers); glow draws it full bright. A part with no far version draws the near one. */
     public static void part(RenderCtx r, Mesh mesh, boolean far, String name, int colour, boolean glow) {
-        Mesh.Group[] groups = mesh.part(name, far);
-        if (groups == null) return;
+        Mesh.Part part = mesh.part(name, far);
+        if (part == null) return;
         PoseStack.Pose pose = r.pose.last();
         Matrix4f m = pose.pose();
-        Vector3f at = new Vector3f(), n = new Vector3f();
-        for (Mesh.Group g : groups) {
+        boolean cull = perspective();
+        float margin = 0, bend = 0;
+        if (cull) {
+            float x2 = m.m00() * m.m00() + m.m01() * m.m01() + m.m02() * m.m02(), y2 = m.m10() * m.m10() + m.m11() * m.m11() + m.m12() * m.m12(),
+                    z2 = m.m20() * m.m20() + m.m21() * m.m21() + m.m22() * m.m22();
+            float away = (float) Math.sqrt(m.m30() * m.m30() + m.m31() * m.m31() + m.m32() * m.m32()), big = (float) Math.sqrt(Math.max(x2, Math.max(y2, z2)));
+            if (part.reach() * big * zoom < away * TINY) return;   // under about two pixels wide on the screen
+            float small = (float) Math.sqrt(Math.min(x2, Math.min(y2, z2)));
+            cull = small > 1e-4f && m.determinant3x3() > 0;   // a mirrored drawing shows its other sides
+            if (cull) {
+                m.invertAffine(BACK);   // the camera is the origin of every drawing in the world: where is it in the model?
+                margin = EYE_SLACK / small;
+                bend = (float) Math.sqrt(BACK.m30() * BACK.m30() + BACK.m31() * BACK.m31() + BACK.m32() * BACK.m32()) + part.reach();
+            }
+        }
+        float ex = BACK.m30(), ey = BACK.m31(), ez = BACK.m32(), step = mesh.step;
+        for (Mesh.Group g : part.groups()) {
             Mesh.Material mat = g.mat();
             boolean lit = glow || (mat.flags() & Mesh.GLOW) != 0;
             r.sprite(mat.sprite());
@@ -56,16 +92,21 @@ public final class MeshDraw {
             int c = colour == WHITE && !lit && mat.tint() == WHITE ? r.tint(WHITE).color() : multiply(mat.tint(), colour);
             int light = lit ? LightTexture.FULL_BRIGHT : r.light();
             var s = r.current();
-            float u0 = s.getU(0), du = s.getU(1) - u0, v0 = s.getV(0), dv = s.getV(1) - v0;   // getU/getV only: look.py stubs the sprite
+            float u0 = s.getU(0), du = (s.getU(1) - u0) / 65535f, v0 = s.getV(0), dv = (s.getV(1) - v0) / 65535f;   // getU/getV only: look.py stubs the sprite
             VertexConsumer vc = r.buffers().getBuffer((mat.flags() & Mesh.CLEAR) != 0
                     ? RenderType.entityTranslucentCull(TextureAtlas.LOCATION_BLOCKS) : RenderType.entityCutout(TextureAtlas.LOCATION_BLOCKS));
-            float[] v = g.v();
-            for (int i = 0; i < v.length; i += Mesh.STRIDE) {
-                m.transformPosition(v[i], v[i + 1], v[i + 2], at);
-                pose.transformNormal(v[i + 3], v[i + 4], v[i + 5], n);
-                vc.addVertex(at.x, at.y, at.z, c, u0 + du * v[i + 6], v0 + dv * v[i + 7], OverlayTexture.NO_OVERLAY, light, n.x, n.y, n.z);
+            short[] v = g.v();
+            float[] p = g.planes();
+            for (int q = 0, f = 0; q < v.length; q += Mesh.STRIDE * 4, f += Mesh.PLANE) {
+                // turned away from the camera: the graphics card would throw it away, but only after all the work was done
+                if (cull && p[f] * ex + p[f + 1] * ey + p[f + 2] * ez - p[f + 3] < -margin - p[f + 4] * bend) continue;
+                for (int i = q; i < q + Mesh.STRIDE * 4; i += Mesh.STRIDE) {
+                    m.transformPosition(v[i] * step, v[i + 1] * step, v[i + 2] * step, AT);
+                    pose.transformNormal(v[i + 3] / 127f, v[i + 4] / 127f, v[i + 5] / 127f, N);
+                    vc.addVertex(AT.x, AT.y, AT.z, c, u0 + du * (v[i + 6] & 0xFFFF), v0 + dv * (v[i + 7] & 0xFFFF), OverlayTexture.NO_OVERLAY, light, N.x, N.y, N.z);
+                }
+                MeshDebug.vertices += 4;
             }
-            MeshDebug.vertices += v.length / Mesh.STRIDE;
         }
         r.noTint();
     }

@@ -6,11 +6,13 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.law;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.law.PoliceCar;
 import net.minecraft.client.renderer.MultiBufferSource;
@@ -48,6 +50,7 @@ public class CarRenderer extends EntityRenderer<PoliceCar> {
     static void lamp(RenderCtx r, int c, float x0, float y0, float z0, float x1, float y1, float z1) { r.sprite(P).tint(c).glow(true).box(x0, y0, z0, x1, y1, z1); r.glow(false); }
     static void glass(RenderCtx r, int c, float x0, float y0, float z0, float x1, float y1, float z1) { r.sprite(GLASS).tint(c).box(x0, y0, z0, x1, y1, z1); }
     static void wheel(RenderCtx r, float x, float y, float z, float rad, float w, float spin, float steer) {
+        if (VehicleMeshes.wheel(r, rad > 6 ? "wheel_truck" : "wheel_car", rad > 6 ? 8.4f : 5.4f, x, y, z, rad, spin, steer, x < 0 ? -1 : 1, false)) return;
         r.push().translate(x, y, z);
         r.rotate(1, steer, 0, 0, 0);
         r.rotate(0, spin, 0, 0, 0);
@@ -77,6 +80,20 @@ public class CarRenderer extends EntityRenderer<PoliceCar> {
 
     void sedan(PoliceCar e, RenderCtx r, float spin, float steer, boolean red, boolean blue, boolean night) {
         int BLK = 0xFF15171B, WHT = 0xFFE8EAEE, GRY = 0xFF9AA0A8;
+        Mesh m = VehicleMeshes.cars();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r);
+            VehicleMeshes.body(r, m, "sedan", 0xFF22252B, night || red || blue, false);
+            MeshDraw.part(r, m, far, "cop_doors", WHT, false);
+            MeshDraw.part(r, m, far, "cop_stripe", 0xFF1A3C9A, false);
+            MeshDraw.part(r, m, far, "cop_bar");
+            for (int s = -1; s <= 1; s += 2) { wheel(r, 12.3f * s, 5.4f, 24, 5.4f, 5, spin, steer); wheel(r, 12.3f * s, 5.4f, -23, 5.4f, 5, spin, 0); }
+            if (red || blue) { lamp(r, red ? 0xFFFF2020 : 0xFF2050FF, -5, 12.4f, 37.4f, -2, 13.4f, 38.2f); lamp(r, blue ? 0xFF2050FF : 0xFFFF2020, 2, 12.4f, 37.4f, 5, 13.4f, 38.2f); }
+            lightBar(r, 24.7f, -2, 4, 10, red, blue, e.getId());
+            VehicleMeshes.glass(r, m, "sedan");
+            if (night || e.siren()) { beam(r, -10, 11.6f, 39, 70, 13); beam(r, 10, 11.6f, 39, 70, 13); }
+            return;
+        }
         // lower body + sills
         box(r, "paint_dark", BLK, -15, 5.5f, -38, 15, 14, 38);
         box(r, P, WHT, -15.2f, 7, -17, 15.2f, 14, 17);                       // white doors
@@ -110,6 +127,18 @@ public class CarRenderer extends EntityRenderer<PoliceCar> {
 
     void van(PoliceCar e, RenderCtx r, float spin, float steer, boolean red, boolean blue, boolean night) {
         int BLK = 0xFF16181C, NAVY = 0xFF1C2230, GRY = 0xFF9AA0A8;
+        if (VehicleMeshes.cars() != null) {
+            VehicleMeshes.body(r, VehicleMeshes.cars(), "copvan", 0xFF2A3348, night || red || blue, false);
+            for (int s = -1; s <= 1; s += 2) {
+                box(r, P, 0xFFE8EAEE, 15.9f * s, 14.4f, -40, 16.1f * s, 17, 2);
+                box(r, "paint_dark", 0xFF1A3C9A, 15.9f * s, 18, -40, 16.1f * s, 19, 2);
+                wheel(r, 13.2f * s, 6f, 26, 6f, 5.4f, spin, steer); wheel(r, 13.2f * s, 6f, -26, 6f, 5.4f, spin, 0);
+            }
+            lightBar(r, 35.6f, 0, 6, 11, red, blue, e.getId());
+            lightBar(r, 42.8f, -38, -32, 12, blue, red, e.getId());
+            if (night || e.siren()) { beam(r, -11, 13.8f, 43, 72, 14); beam(r, 11, 13.8f, 43, 72, 14); }
+            return;
+        }
         box(r, "paint_dark", NAVY, -16, 6, -44, 16, 20, 44);
         box(r, "paint_dark", NAVY, -15, 20, -44, 15, 43, -6);               // box body
         box(r, "paint_dark", NAVY, -14, 20, -6, 14, 29, 18);                // cab roof line

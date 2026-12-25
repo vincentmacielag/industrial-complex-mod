@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.townlife;
 
 import com.mojang.serialization.MapCodec;
@@ -76,7 +75,7 @@ public final class Ledger {
         Reg.item("ledger_door", p -> new BlockItem(DOOR.get(), p), Reg.Tab.ECONOMY);
         PAD = Reg.BLOCKS.register("transfer_pad", () -> new PadBlock(BlockBehaviour.Properties.of().strength(4f, 20f).sound(SoundType.METAL)));
         Reg.item("transfer_pad", p -> new BlockItem(PAD.get(), p), Reg.Tab.ECONOMY);
-        LOCKER = Reg.BLOCKS.register("ledger_locker", () -> new LockerBlock(BlockBehaviour.Properties.of().strength(4f, 20f).sound(SoundType.METAL)));
+        LOCKER = Reg.BLOCKS.register("ledger_locker", () -> new LockerBlock(BlockBehaviour.Properties.of().strength(4f, 20f).noOcclusion().sound(SoundType.METAL)));
         Reg.item("ledger_locker", p -> new BlockItem(LOCKER.get(), p), Reg.Tab.ECONOMY);
         PACKAGE = Reg.item("sealed_package", p -> new Item(p.stacksTo(1)), Reg.Tab.ECONOMY);
 

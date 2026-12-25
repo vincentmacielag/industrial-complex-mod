@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.space.contracts;
 
 import net.indcomplex.business.BizData;
@@ -440,7 +439,7 @@ public final class Payouts {
             else Bank.pay(s, person, amount, "Space: satellite pay");   // a partner is online, the owner is not
             long left = Ledger.owed(owed, owner);
             net.indcomplex.space.staff.SpaceShares.release(s, d, owner, amount, left);
-            tell(s, owner, "Satellite pay received: " + Money.fmt(amount) + (left > 0 ? "; " + Money.fmt(left) + " more follows in the next hour (hourly limit)." : "."));
+            tell(s, owner, "Space pay received: " + Money.fmt(amount) + (left > 0 ? "; " + Money.fmt(left) + " more follows in the next hour (hourly limit)." : "."));
         }
     }
 

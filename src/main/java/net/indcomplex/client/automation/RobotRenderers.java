@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.automation;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -38,6 +37,8 @@ public final class RobotRenderers {
             float wheel = e.walkAnimation.position(pt) * 90f;
             float time = e.tickCount + pt;
             boolean moving = e.state() == AutomatonEntity.S_MOVE;
+            boolean lamp = e.state() == AutomatonEntity.S_CHARGE ? blink(e, pt, 10) : (moving || e.state() == AutomatonEntity.S_WORK) && blink(e, pt, 4);
+            if (!RobotMeshes.agv(r, wheel, time, e.batteryFrac(), e.state() == AutomatonEntity.S_CHARGE, lamp)) {
             // wheels (axis x) on 4 corners
             for (float x : new float[]{1.2f, 14.8f}) for (float z : new float[]{3.6f, 12.4f}) {
                 r.push();
@@ -84,6 +85,7 @@ public final class RobotRenderers {
             r.sprite("paint_yellow").tint(e.state() == AutomatonEntity.S_CHARGE ? (on ? 0xFF66AAFF : 0xFF223355) : (on ? 0xFFFFC030 : 0xFF6A5A20)).glow(on)
                     .cylinder(1, 11.6f, 9.7f, 2.4f, 1.0f, 2.0f, 8);
             r.noTint().glow(false);
+            }
             // carried goods
             if (!e.carried().isEmpty()) {
                 int n = Math.min(3, e.carried().getCount());
@@ -107,6 +109,8 @@ public final class RobotRenderers {
             float time = e.tickCount + pt;
             boolean work = e.state() == AutomatonEntity.S_WORK;
             boolean carry = !e.carried().isEmpty();
+            float ar = work ? -50f + (float) Math.sin(time * 0.5f - 1) * 14f : carry ? -62f : swing * 0.9f, al = work ? -50f + (float) Math.sin(time * 0.5f + 1) * 14f : carry ? -62f : -swing * 0.9f;
+            if (!RobotMeshes.shop(r, swing, ar, al, e.batteryFrac(), blink(e, pt, work ? 5 : 12))) {
             // legs
             for (int s = -1; s <= 1; s += 2) {
                 float a = swing * s;
@@ -159,6 +163,7 @@ public final class RobotRenderers {
             boolean on = blink(e, pt, work ? 5 : 12);
             r.sprite("red_button").tint(on ? 0xFFFF7733 : 0xFF552211).glow(on).box(7.2f, 35f, 7.2f, 8.8f, 36.2f, 8.8f);
             r.noTint().glow(false);
+            }
             if (carry) {
                 r.sprite("deck_wood").box(4.4f, 14.6f, 11.2f, 11.6f, 15.4f, 15.8f);
                 Gfx.item(r, e.carried(), e.level(), 8, 17.2f, 13.6f, 0.75f, 0, true);
@@ -171,7 +176,7 @@ public final class RobotRenderers {
     public static class Drone extends EntityRenderer<CargoDroneEntity> {
         public Drone(EntityRendererProvider.Context c) { super(c); shadowRadius = 0.4f; }
         @Override public ResourceLocation getTextureLocation(CargoDroneEntity e) { return WHITE; }
-        @Override public boolean shouldRender(CargoDroneEntity e, net.minecraft.client.renderer.culling.Frustum f, double x, double y, double z) { return true; }
+        @Override public boolean shouldRender(CargoDroneEntity e, net.minecraft.client.renderer.culling.Frustum f, double x, double y, double z) { return net.indcomplex.client.Cull.visible(e, f, x, y, z, 3, 256); }
 
         @Override public void render(CargoDroneEntity e, float yaw, float pt, PoseStack pose, MultiBufferSource bufs, int light) {
             float vx = (float) (e.getX() - e.xo), vz = (float) (e.getZ() - e.zo);
@@ -186,6 +191,7 @@ public final class RobotRenderers {
             float time = e.tickCount + pt;
             boolean landed = e.phase() == CargoDroneEntity.LANDED;
             float spin = landed ? 0 : time * 70f;
+            if (!RobotMeshes.drone(r, spin, !landed, (((int) time) / 6) % 2 == 0, e.hasCrate())) {
             // body shell
             r.sprite("paint_white").box(5, 3.2f, 3.2f, 11, 7.2f, 12.8f);
             r.sprite("paint_blue").box(5.2f, 7.2f, 4f, 10.8f, 8.2f, 12f);
@@ -225,6 +231,7 @@ public final class RobotRenderers {
                 r.sprite("deck_wood").box(4.4f, -5.4f, 4.4f, 11.6f, 0.6f, 11.6f);
                 r.sprite("steel_bare").box(4.3f, -2.6f, 4.3f, 11.7f, -2.0f, 11.7f).box(4.3f, -5.4f, 4.3f, 11.7f, -4.9f, 11.7f);
                 r.sprite("warning_stripes").box(4.4f, -1.8f, 11.6f, 11.6f, 0.2f, 11.7f);
+            }
             }
             r.pop();
             pose.popPose();

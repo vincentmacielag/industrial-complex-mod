@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.economy;
 
 import net.indcomplex.core.Companies;
@@ -45,7 +44,7 @@ public final class Contracts {
         p("service_pistol", 1, 3, "northgate_arms", 2, -1); p("carbine", 1, 2, "northgate_arms", 2, -1);
         p("shotgun", 1, 2, "northgate_arms", 2, -1); p("pistol_ammo", 32, 128, "fdpa", 2, -1);
         p("rifle_ammo", 32, 128, "fdpa", 2, -1); p("rifle_barrel", 2, 5, "northgate_arms", 2, -1);
-        p("tactical_missile", 1, 3, "fdpa", 3, -1); p("warhead", 1, 2, "fdpa", 3, -1);
+        p("tactical_missile", 1, 3, "fdpa", 3, -1); p("anti_ship_missile", 1, 2, "fdpa", 3, -1); p("warhead", 1, 2, "fdpa", 3, -1);
         p("guidance_unit", 1, 2, "fdpa", 3, -1); p("solid_rocket_motor", 1, 2, "helix_propulsion", 3, -1);
         p("rail_rifle", 1, 2, "fdpa", 3, -1); p("battle_rifle", 1, 3, "fdpa", 3, -1);
         p("injector_plate", 1, 2, "helix_propulsion", 3, 0); p("turbopump_housing", 1, 2, "helix_propulsion", 3, -1);

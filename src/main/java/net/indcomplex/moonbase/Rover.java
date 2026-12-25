@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.indcomplex.vehicles.LandVehicle;
@@ -40,7 +39,12 @@ public class Rover extends LandVehicle {
     @Override protected void defineSynchedData(net.minecraft.network.syncher.SynchedEntityData.Builder b) {
         super.defineSynchedData(b);
         b.define(CHARGE, BATTERY);
+        b.define(RIG, false);
     }
+    // 040 moonsci: a Rover Science Rig in the locker folds out on the roof and surveys new ground while you drive
+    private static final net.minecraft.network.syncher.EntityDataAccessor<Boolean> RIG =
+            net.minecraft.network.syncher.SynchedEntityData.defineId(Rover.class, net.minecraft.network.syncher.EntityDataSerializers.BOOLEAN);
+    public boolean rig() { return entityData.get(RIG); }
     private boolean flat() { return net.indcomplex.moon2.Moon2.on() && entityData.get(CHARGE) <= 0; }
     @Override public void tick() {
         super.tick();
@@ -51,8 +55,12 @@ public class Rover extends LandVehicle {
         boolean plugged = charge < BATTERY && plugged();
         if (plugged) charge = Math.min(BATTERY, charge + BATTERY / 40);
         entityData.set(CHARGE, charge);
+        // 040 moonsci: below
+        boolean rig = net.indcomplex.space.lab.Survey.fitted(this);
+        if (rig != rig()) entityData.set(RIG, rig);
+        String survey = rig && driver instanceof net.minecraft.server.level.ServerPlayer sp ? net.indcomplex.space.lab.Survey.drive(this, sp) : "";
         if (driver instanceof Player p) p.displayClientMessage(Component.literal("Rover battery " + (charge * 100 + BATTERY - 1) / BATTERY + "%"
-                + (plugged ? ", charging" : charge <= 0 ? ": flat, it only crawls. Park by a Rover Charger." : "")), true);
+                + (plugged ? ", charging" : charge <= 0 ? ": flat, it only crawls. Park by a Rover Charger." : "") + (survey.isEmpty() ? "" : "   " + survey)), true);
     }
     private boolean plugged() {
         var at = blockPosition();

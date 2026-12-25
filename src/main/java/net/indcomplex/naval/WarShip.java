@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.naval;
 
 import net.indcomplex.core.DamageTypes;
@@ -56,6 +55,8 @@ public class WarShip extends ShipBase {
     private static final EntityDataAccessor<Float> AIM_PITCH = SynchedEntityData.defineId(WarShip.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Boolean> ENGAGED = SynchedEntityData.defineId(WarShip.class, EntityDataSerializers.BOOLEAN);
     private static final EntityDataAccessor<Integer> SINK = SynchedEntityData.defineId(WarShip.class, EntityDataSerializers.INT);
+    private static final EntityDataAccessor<Integer> MISSILES = SynchedEntityData.defineId(WarShip.class, EntityDataSerializers.INT);   // ShipMissiles: loaded tubes
+    private static final EntityDataAccessor<Integer> LOCK = SynchedEntityData.defineId(WarShip.class, EntityDataSerializers.INT);       // entity id of the locked ship, -1 = none
 
     public static final double SHELL_SPEED = 2.5, ROCKET_SPEED = 1.5, SHELL_G = 0.03, ROCKET_G = 0.008;
     public static final int SINK_TICKS = 420;
@@ -70,6 +71,7 @@ public class WarShip extends ShipBase {
     private UUID lastAttacker; private long lastAttackTick;
     private double sinkStartY;
     private int gunReload;
+    int missileCd;
 
     // ---- client state (per mount)
     public final float[] mYaw = new float[8], mYawO = new float[8], mPitch = new float[8], mPitchO = new float[8], recoil = new float[8], recoilO = new float[8];
@@ -92,6 +94,7 @@ public class WarShip extends ShipBase {
         entityData.set(CLS, c.ordinal());
         entityData.set(FACTION, faction);
         entityData.set(HEALTH, c.hp);
+        if (!c.player()) { setMissiles(ShipMissiles.stock(c)); missileCd = 260 + random.nextInt(300); }
         refreshDimensions();
         for (int i = 0; i < c.mounts.length; i++) { mYaw[i] = mYawO[i] = c.mounts[i].restYaw(); cd[i] = 40 + i * 17 + random.nextInt(40); }
     }
@@ -105,12 +108,16 @@ public class WarShip extends ShipBase {
     public float aimYaw() { return entityData.get(AIM_YAW); }
     public float aimPitch() { return entityData.get(AIM_PITCH); }
     public float healthFrac() { return health() / maxHealth(); }
+    public int missiles() { return entityData.get(MISSILES); }
+    void setMissiles(int n) { entityData.set(MISSILES, Mth.clamp(n, 0, ShipMissiles.tubes(cls()))); }
+    public int lockId() { return entityData.get(LOCK); }
+    void setLock(int id) { entityData.set(LOCK, id); }
     public int hullNumber() { return Math.abs(getUUID().hashCode() % 90) + 10; }
 
     // ---------------------------------------------------------------- data / dims
     @Override protected void defineSynchedData(SynchedEntityData.Builder b) {
         super.defineSynchedData(b);
-        b.define(CLS, 1).define(FACTION, "valemont").define(AIM_YAW, 0f).define(AIM_PITCH, 0f).define(ENGAGED, false).define(SINK, 0);
+        b.define(CLS, 1).define(FACTION, "valemont").define(AIM_YAW, 0f).define(AIM_PITCH, 0f).define(ENGAGED, false).define(SINK, 0).define(MISSILES, 0).define(LOCK, -1);
     }
     @Override public void onSyncedDataUpdated(EntityDataAccessor<?> key) {
         super.onSyncedDataUpdated(key);
@@ -130,6 +137,7 @@ public class WarShip extends ShipBase {
         t.putInt("Cls", entityData.get(CLS)); t.putString("Faction", faction()); t.putInt("Sink", entityData.get(SINK));
         t.putDouble("Hx", home.x); t.putDouble("Hy", home.y); t.putDouble("Hz", home.z); t.putFloat("Lane", laneYaw);
         t.putDouble("SinkY", sinkStartY);
+        t.putInt("ShipMissiles", missiles());
     }
     @Override protected void readAdditionalSaveData(CompoundTag t) {
         super.readAdditionalSaveData(t);
@@ -137,6 +145,7 @@ public class WarShip extends ShipBase {
         if (t.contains("Cls")) entityData.set(CLS, t.getInt("Cls"));
         if (t.contains("Faction")) entityData.set(FACTION, t.getString("Faction"));
         entityData.set(SINK, t.getInt("Sink"));
+        setMissiles(t.getInt("ShipMissiles"));   // 0 in ships saved before there were any
         home = new Vec3(t.getDouble("Hx"), t.getDouble("Hy"), t.getDouble("Hz")); laneYaw = t.getFloat("Lane"); sinkStartY = t.getDouble("SinkY");
         refreshDimensions();
     }
@@ -176,7 +185,13 @@ public class WarShip extends ShipBase {
     @Override protected boolean canAddPassenger(Entity p) { return cls().player() && !sinking() && getPassengers().size() < maxSeats(); }
     @Override public AABB getBoundingBoxForCulling() { return getBoundingBox().inflate(cls().len * 0.5 + 6, cls().deck + 14, cls().len * 0.5 + 6); }
     @Override protected InteractionResult interactBoard(Player player, InteractionHand hand) { return cls().player() ? super.interactBoard(player, hand) : InteractionResult.PASS; }
-    @Override public InteractionResult interact(Player player, InteractionHand hand) { return cls().player() ? super.interact(player, hand) : InteractionResult.PASS; }
+    @Override public InteractionResult interact(Player player, InteractionHand hand) {
+        if (cls().player() && !sinking() && player.getItemInHand(hand).is(Naval.ANTI_SHIP_MISSILE.get()) && ShipMissiles.on() && missiles() < ShipMissiles.tubes(cls())) {
+            if (!level().isClientSide) ShipMissiles.loadOne(this, player, player.getItemInHand(hand));
+            return InteractionResult.sidedSuccess(level().isClientSide);
+        }
+        return cls().player() ? super.interact(player, hand) : InteractionResult.PASS;
+    }
     @Override public boolean isInvulnerableTo(DamageSource s) {
         return sinking() || super.isInvulnerableTo(s) || (!cls().player() && s.getEntity() instanceof WarShip w && w.faction().equals(faction()));
     }
@@ -245,6 +260,7 @@ public class WarShip extends ShipBase {
         spawnLoot(sl, "steel_nugget", Items.IRON_NUGGET, 8 + random.nextInt(12) + (int) cls().len / 4, sy);
         spawnLoot(sl, "steel_plate", Items.IRON_INGOT, 1 + random.nextInt(2) + cls().ordinal() / 2, sy);
         spawnLoot(sl, "rifle_ammo", Items.GUNPOWDER, 6 + random.nextInt(10), sy);
+        if (cls().player() && missiles() > 0) spawnLoot(sl, "anti_ship_missile", Items.AIR, missiles(), sy);
         NavalWar.fx(sl, ParticleTypes.BUBBLE_COLUMN_UP, getX(), sy - 1, getZ(), 30, 1.5, 0.5, 1.5, 0.1);
         ServerPlayer killer = lastAttacker != null && level().getGameTime() - lastAttackTick < 1200 ? sl.getServer().getPlayerList().getPlayer(lastAttacker) : null;
         NavalWar.sunk(sl, faction(), cls(), killer);
@@ -268,7 +284,8 @@ public class WarShip extends ShipBase {
             if (sinking()) { serverSinkTick(); return; }
             if (gunReload > 0) gunReload--;
             for (int i = 0; i < cd.length; i++) if (cd[i] > 0) cd[i]--;
-            if (c.player()) gunboatAim(); else aiTick();
+            if (missileCd > 0) missileCd--;
+            if (c.player()) { gunboatAim(); ShipMissiles.crewTick(this); } else aiTick();
         }
         super.tick();
     }
@@ -365,6 +382,7 @@ public class WarShip extends ShipBase {
             else { wantYaw = brg - side * 90; thr = 0.35f; }
             entityData.set(ENGAGED, true);
             fightTick(c, tgt, tp, dist);
+            ShipMissiles.npc(this, tgt, dist);
         } else {
             entityData.set(ENGAGED, false);
             double s = laneFwd ? 1 : -1;

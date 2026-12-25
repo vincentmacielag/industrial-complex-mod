@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.property;
 
 import net.minecraft.core.BlockPos;
@@ -30,6 +29,7 @@ public final class Claim {
     public String biz = "";
     public long paid;                    // what the owner paid (deeds: claim price)
     public boolean built;                // lots: shell finished
+    public boolean clearing;             // lots: sold back, its building still has to come down (saved: a restart must not leave it standing)
     public final Map<UUID, String> partners = new LinkedHashMap<>();
     public final Map<UUID, String> heirs = new LinkedHashMap<>();   // members of the company that held this when it closed: they split a later sale
     public String heirsOf = "";          // that company's name
@@ -62,7 +62,7 @@ public final class Claim {
         t.putInt("x0", x0); t.putInt("z0", z0); t.putInt("x1", x1); t.putInt("z1", z1);
         if (owner != null) t.putUUID("owner", owner);
         t.putString("ownerName", ownerName); t.putString("business", business); t.putString("biz", biz);
-        t.putLong("paid", paid); t.putBoolean("built", built);
+        t.putLong("paid", paid); t.putBoolean("built", built); t.putBoolean("clearing", clearing);
         t.putString("nameSpot", nameSpot); t.putString("key", key); t.putString("region", region); t.putString("lotKind", lotKind); t.putBoolean("presetSign", presetSign); t.putLong("price", price); t.putBoolean("land", land); t.putInt("bw", bw); t.putInt("bd", bd); t.putInt("y0", y0); t.putInt("y1", y1); t.putLong("signPos", signPos); t.putBoolean("signPlaced", signPlaced); t.putBoolean("turned", turned);
         ListTag pl = new ListTag();
         for (var e : partners.entrySet()) { CompoundTag p = new CompoundTag(); p.putUUID("u", e.getKey()); p.putString("n", e.getValue()); pl.add(p); }
@@ -83,7 +83,7 @@ public final class Claim {
         c.x0 = t.getInt("x0"); c.z0 = t.getInt("z0"); c.x1 = t.getInt("x1"); c.z1 = t.getInt("z1");
         if (t.hasUUID("owner")) c.owner = t.getUUID("owner");
         c.ownerName = t.getString("ownerName"); c.business = t.getString("business"); c.biz = t.getString("biz");
-        c.paid = t.getLong("paid"); c.built = t.getBoolean("built");
+        c.paid = t.getLong("paid"); c.built = t.getBoolean("built"); c.clearing = t.getBoolean("clearing");
         c.nameSpot = t.getString("nameSpot"); c.key = t.getString("key"); c.region = t.getString("region"); c.lotKind = t.getString("lotKind"); c.presetSign = t.getBoolean("presetSign"); c.price = t.getLong("price"); c.y0 = t.getInt("y0"); c.y1 = t.getInt("y1"); c.signPos = t.getLong("signPos"); c.signPlaced = t.getBoolean("signPlaced"); c.turned = t.getBoolean("turned");
         for (Tag p : t.getList("partners", Tag.TAG_COMPOUND)) { CompoundTag ct = (CompoundTag) p; c.partners.put(ct.getUUID("u"), ct.getString("n")); }
         for (Tag h : t.getList("heirs", Tag.TAG_COMPOUND)) { CompoundTag ct = (CompoundTag) h; c.heirs.put(ct.getUUID("u"), ct.getString("n")); }

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.datacenter;
 
 import net.minecraft.core.BlockPos;
@@ -164,6 +163,38 @@ public class DcBE extends BlockEntity implements net.minecraft.world.Container {
         }
         setChanged();
     }
+
+    /** 040 parity2: how many of this item still fit in here (a switch, cable, servers under the owner's limit). */
+    int room(String id) {
+        ServerLevel lv = (ServerLevel) level;
+        if (kind() == DcBlock.Kind.CONSOLE) return id.equals("fiber_cable") ? CABLES_NEEDED - count(id) : 0;
+        if (kind() != DcBlock.Kind.RACK) return 0;
+        if (id.equals("network_switch")) return items.get(SWITCH).isEmpty() ? 1 : 0;
+        if (!id.endsWith("_server")) return 0;
+        int n = 0;
+        for (int i = 0; i < SERVERS; i++) if (items.get(i).isEmpty()) n++;
+        n = Math.min(n, Hosting.MAX_SERVERS - Hosting.racked(lv, worldPosition, false));
+        return Math.max(0, id.equals("ai_server") ? Math.min(n, Hosting.MAX_AI - Hosting.racked(lv, worldPosition, true)) : n);
+    }
+
+    /** Fits n of them, already paid; n is not more than room(). */
+    void fit(String id, int n) {
+        var item = DataCenter.ITEMS.get(id).get();
+        if (kind() == DcBlock.Kind.CONSOLE) items.set(CABLE, new ItemStack(item, count(id) + n));
+        else if (id.equals("network_switch")) items.set(SWITCH, new ItemStack(item));
+        else {
+            settle();
+            for (int i = 0; i < SERVERS && n > 0; i++) if (items.get(i).isEmpty()) { items.set(i, new ItemStack(item)); n--; }
+        }
+        changed();
+    }
+
+    /** Mends up to n broken servers with parts already paid. */
+    void repair(int n) {
+        for (ItemStack s : items) if (n > 0 && server(s) && Wear.broken(s)) { Wear.set(s, Math.max(Wear.condition(s), Wear.FAILS_BELOW), false); n--; }
+        changed();
+    }
+    int broken() { settle(); return down(false); }
 
     /** A hired technician mended a server in here: save and show it. */
     void mended() { changed(); }

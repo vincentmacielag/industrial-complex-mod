@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.power;
 
 import net.indcomplex.core.Companies;
@@ -70,11 +69,11 @@ public final class Power {
     public static final DeferredBlock<StreetLightBlock> STREET_LIGHT = Reg.BLOCKS.register("street_light", () -> new StreetLightBlock(lightProps().strength(1.5f)));
     public static final DeferredItem<BlockItem> STREET_LIGHT_ITEM = Reg.item("street_light", p -> new BlockItem(STREET_LIGHT.get(), p), Reg.Tab.MACHINES);
     public static final DeferredBlock<Block> BATTERY_BANK = Reg.BLOCKS.register("battery_bank",
-            () -> new Block(BlockBehaviour.Properties.of().mapColor(MapColor.COLOR_GRAY).strength(2f).sound(SoundType.METAL)));
+            () -> new Block(BlockBehaviour.Properties.of().mapColor(MapColor.COLOR_GRAY).strength(2f).noOcclusion().sound(SoundType.METAL)));
     public static final DeferredItem<BlockItem> BATTERY_BANK_ITEM = Reg.item("battery_bank", p -> new BlockItem(BATTERY_BANK.get(), p), Reg.Tab.MACHINES);
 
     public static final DeferredBlock<SubstationPanelBlock> SUBSTATION_PANEL = Reg.BLOCKS.register("substation_panel",
-            () -> new SubstationPanelBlock(BlockBehaviour.Properties.of().mapColor(MapColor.COLOR_GRAY).strength(4f, 40f).sound(SoundType.METAL).lightLevel(s -> 5)));
+            () -> new SubstationPanelBlock(BlockBehaviour.Properties.of().mapColor(MapColor.COLOR_GRAY).strength(4f, 40f).noOcclusion().sound(SoundType.METAL).lightLevel(s -> 5)));
     public static final DeferredItem<BlockItem> SUBSTATION_PANEL_ITEM = Reg.item("substation_panel", p -> new BlockItem(SUBSTATION_PANEL.get(), p), Reg.Tab.MACHINES);
 
     public static final DeferredHolder<SoundEvent, SoundEvent> GEN_LOOP = Reg.sound("generator_loop");
@@ -90,6 +89,7 @@ public final class Power {
 
     public static void init(IEventBus modBus) {
         modBus.addListener(PowerNet::register);
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.tick.ServerTickEvent.Post e) -> PowerBiz.tick(e.getServer()));   // 040 parity2
         NeoForge.EVENT_BUS.register(Power.class);
         Substation.register();
         Companies.register("voltline_power", "Voltline Power & Light", Companies.Kind.SUPPLIER, "electronics_rep", "generators, lights, street lights, switches, battery banks");

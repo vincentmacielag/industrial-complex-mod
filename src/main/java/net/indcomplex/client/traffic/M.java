@@ -6,9 +6,9 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.traffic;
 
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 
 /** Pixel-model helpers for the traffic vehicles (16 px = 1 block; x left+, y up, z forward+). */
@@ -47,6 +47,8 @@ final class M {
 
     /** tyre + hub that spins and steers; out = +1 for a wheel on the left (x+) side, -1 right; dual = twin tyres */
     static void wheel(RenderCtx r, float x, float y, float z, float rad, float w, float spin, float steer, int out, boolean dual) {
+        if (VehicleMeshes.wheel(r, rad > 7.5f ? rad == 8.8f || w == 8 ? "wheel_army" : "wheel_truck" : rad > 6.3f ? "wheel_off" : w > 6 ? "wheel_sport" : "wheel_car", rad > 7.5f ? 8.4f : rad > 6.3f ? 6.6f : w > 6 ? 5.6f : 5.4f,
+                x, y, z, rad, spin, steer, out, dual)) return;
         r.push().translate(x, y, z);
         r.rotate(1, steer, 0, 0, 0);
         r.rotate(0, spin, 0, 0, 0);

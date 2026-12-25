@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.war;
 
 import net.indcomplex.compound.CompoundDevice;
@@ -66,7 +65,7 @@ public final class War {
         ModLoadingContext.get().getActiveContainer().registerConfig(ModConfig.Type.COMMON, WarConfig.SPEC, "indcomplex-war.toml");
         SALVAGE = Reg.item("military_salvage", Reg.Tab.ECONOMY);
         COMMAND_POST = Reg.BLOCKS.register("command_post", () -> new CommandPostBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of()
-                .strength(4f, 6f).requiresCorrectToolForDrops().sound(net.minecraft.world.level.block.SoundType.METAL)));
+                .strength(4f, 6f).requiresCorrectToolForDrops().noOcclusion().sound(net.minecraft.world.level.block.SoundType.METAL)));
         Reg.item("command_post", p -> new net.minecraft.world.item.BlockItem(COMMAND_POST.get(), p), Reg.Tab.ECONOMY);
         modBus.addListener(War::register);
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> Director.tick(e.getServer()));

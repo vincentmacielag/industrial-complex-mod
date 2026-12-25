@@ -6,9 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.karts.client;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.karts.KartEntity;
 import net.minecraft.util.Mth;
@@ -41,6 +43,28 @@ final class KartModel {
         boolean ev = k.electric();
         int paint = ev ? 0xFF2F7DD0 : 0xFFC4352B, trim = 0xFFE8E9EC, tube = 0xFF30343A;
 
+        Mesh m = VehicleMeshes.rides();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r);
+            MeshDraw.part(r, m, far, "kart_body");
+            MeshDraw.part(r, m, far, "kart_paint", paint, false);
+            MeshDraw.part(r, m, far, "kart_trim");
+            r.push().rotate(0, -37, 0, 2f, 9.5f);
+            MeshDraw.spun(r, m, far, "kart_steer", 1, steer * 2.6f, 0, 11.2f, 9.5f);
+            r.pop();
+            for (int s = -1; s <= 1; s += 2) {
+                VehicleMeshes.turning(r, m, far, "kart_front", 9.2f * s, 3.0f, 9.5f, spin, steer, s);
+                VehicleMeshes.turning(r, m, far, "kart_rear", 10.2f * s, 3.5f, -10.5f, spin, 0, s);
+            }
+            if (ev) MeshDraw.part(r, m, far, "kart_ev");
+            else {
+                MeshDraw.moved(r, m, far, "kart_engine", 0, shake(k, pt), 0);
+                MeshDraw.part(r, m, far, "kart_tank");
+            }
+            if (!far) chain(r, spin, ev ? -4.6f : -4.4f);
+            r.noTint();
+            return;
+        }
         // frame: two main tubes, four cross tubes, front bumper and rear bumper
         for (float x : new float[]{-5.5f, 5.5f}) cyl(r, STEEL, tube, 2, x, 2.2f, 1.5f, 0.6f, 23, 8);
         for (float z : new float[]{12.5f, 9f, 1f, -7.5f}) cyl(r, STEEL, tube, 0, 0, 2.2f, z, 0.55f, 12, 8);
@@ -117,9 +141,13 @@ final class KartModel {
         r.pop();
     }
 
+    private static float shake(KartEntity k, float pt) {
+        return k.flag(net.indcomplex.vehicles.VehicleBase.F_ENGINE) ? Mth.sin((k.tickCount + pt) * 4.1f) * 0.12f : 0;
+    }
+
     /** petrol engine beside the seat, chain down to a sprocket on the rear axle */
     private static void engine(RenderCtx r, KartEntity k, float spin, float pt) {
-        float shake = k.flag(net.indcomplex.vehicles.VehicleBase.F_ENGINE) ? Mth.sin((k.tickCount + pt) * 4.1f) * 0.12f : 0;
+        float shake = shake(k, pt);
         r.push().translate(0, shake, 0);
         box(r, IRON, 0xFF9AA0A8, -9.2f, 2.6f, -6.8f, -4.8f, 5.6f, -3.2f);            // crankcase
         box(r, IRON, 0xFF70767E, -8.6f, 5.6f, -6.4f, -5.4f, 8.6f, -3.6f);            // cylinder

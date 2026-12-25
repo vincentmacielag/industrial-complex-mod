@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.aviation;
 
 import net.indcomplex.core.Reg;
@@ -27,6 +26,7 @@ public final class Aviation {
 
     public static void init(IEventBus modBus) {
         AirCraft.init();
+        PavingCheck.init();
         NeoForge.EVENT_BUS.addListener(Airports::onTick);
         NeoForge.EVENT_BUS.addListener(Aviation::dealer);
         NeoForge.EVENT_BUS.addListener(AirCommands::register);

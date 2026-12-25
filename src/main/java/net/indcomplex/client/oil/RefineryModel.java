@@ -6,10 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.oil;
 
 import net.indcomplex.client.machine.MachineModel;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
 import net.indcomplex.oil.Oil;
@@ -64,6 +65,16 @@ public final class RefineryModel implements MachineModel {
         r.sprite("steel_bare").box(cx - 0.5f, y + rad + 2.4f, z - 0.5f, cx + 0.5f, y + rad + 6, z + 0.5f);       // vent
     }
 
+    private static void flare(RenderCtx r, float time, boolean on) {
+        float fx0 = 8, fz0 = 9;
+        // the flare flame: crossed quads, flickering height; bigger and glowing while the plant runs
+        float flick = 0.75f + 0.25f * (float) Math.sin(time * 0.9f) + 0.15f * (float) Math.sin(time * 2.3f + 1);
+        float big = (on ? 15f : 6.5f) * flick;
+        r.glow(true).sprite("flame");
+        for (int k = 0; k < 3; k++) r.push().rotate(1, k * 60 + (float) Math.sin(time * 0.2f) * 6, fx0, 196, fz0).box(fx0 - 5, 196, fz0 - 0.05f, fx0 + 5, 196 + big, fz0 + 0.05f, 4 | 8).pop();
+        r.glow(false);
+    }
+
     @Override
     public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
         if (!(be0 instanceof RefineryBlockEntity be)) return;
@@ -71,6 +82,20 @@ public final class RefineryModel implements MachineModel {
         float ph = be.phase + sp * pt;
         float time = (be.clientTicks + pt);
         boolean on = sp > 0.3f;
+        Mesh m = MeshDraw.pick("oil");
+        if (m != null) {
+            boolean far = MeshDraw.far(be.getBlockPos());
+            MeshDraw.part(r, m, far, "ref");
+            for (int k = 0; k < 2; k++) {
+                r.push().translate(80 + k * 16, 43, 61.5f).rotate(1, ph * (k == 0 ? 36 : -31), 0, 0, 0).scale(0.66f);
+                MeshDraw.part(r, m, far, "fan");
+                r.pop();
+            }
+            r.sprite(on ? "flame" : "carbon").glow(on).box(90, 13, 40.5f, 98, 23, 40.8f).glow(false);
+            r.sprite("control_screen").glow(true).box(93, 11, 94.4f, 99, 20, 94.7f, 8).box(101, 11, 94.4f, 107, 20, 94.7f, 8).glow(false);
+            flare(r, time, on);
+            return;
+        }
         // ------------------------------------------------------------ pad with containment curb
         r.sprite("concrete").box(0, 0, 0, 112, 2, 96, 0b111110);
         r.sprite("warning_stripes").box(0, 2, 0, 112, 2.1f, 1.2f, 2).box(0, 2, 94.8f, 112, 2.1f, 96, 2).box(0, 2, 1.2f, 1.2f, 2.1f, 94.8f, 2).box(110.8f, 2, 1.2f, 112, 2.1f, 94.8f, 2);
@@ -169,11 +194,6 @@ public final class RefineryModel implements MachineModel {
             }
             r.sprite("concrete").box(gx - 1.5f, 2, gz - 1.5f, gx + 1.5f, 5, gz + 1.5f);
         }
-        // the flare flame: crossed quads, flickering height; bigger and glowing while the plant runs
-        float flick = 0.75f + 0.25f * (float) Math.sin(time * 0.9f) + 0.15f * (float) Math.sin(time * 2.3f + 1);
-        float big = (on ? 15f : 6.5f) * flick;
-        r.glow(true).sprite("flame");
-        for (int k = 0; k < 3; k++) r.push().rotate(1, k * 60 + (float) Math.sin(time * 0.2f) * 6, fx0, 196, fz0).box(fx0 - 5, 196, fz0 - 0.05f, fx0 + 5, 196 + big, fz0 + 0.05f, 4 | 8).pop();
-        r.glow(false);
+        flare(r, time, on);
     }
 }

@@ -6,13 +6,9 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.FarmBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 
@@ -32,7 +28,10 @@ public final class ModulePlans {
             new Type("power", "Solar array", new int[][]{{0, -20}, {12, -20}}, 4, 2, false),
             new Type("pad", "Landing pad", new int[][]{{35, 0}}, 6, 1, false),
             new Type("greenhouse", "Greenhouse", new int[][]{{-12, 0}}, 4, 4, true),
-            new Type("garage", "Rover garage", new int[][]{{24, 0}}, 4, 4, false));
+            new Type("garage", "Rover garage", new int[][]{{24, 0}}, 4, 4, false),
+            // 040 moonsci: north of the greenhouse, clear of where the cargo ships come down (30 west)
+            new Type("lab", "Laboratory", new int[][]{{-12, -14}}, 4, 4, true),
+            new Type("quarters", "Crew quarters", new int[][]{{-24, -14}}, 4, 4, true));
 
     public static Type type(String id) {
         for (Type t : TYPES) if (t.id.equals(id)) return t;
@@ -48,80 +47,35 @@ public final class ModulePlans {
         return new BoundingBox(o.getX() - t.half, o.getY(), o.getZ() - t.half, o.getX() + t.half, o.getY() + t.height, o.getZ() + t.half);
     }
 
+    /** 040 moonsci: the layouts are data (data/indcomplex/moonbase, written by tools/gen_moonlab.py), offsets from the floor centre */
+    private static final java.util.Map<String, List<Piece>> LAYOUTS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static List<Piece> layout(String id) {
+        return LAYOUTS.computeIfAbsent(id, k -> {
+            List<Piece> out = new ArrayList<>();
+            try (var in = ModulePlans.class.getResourceAsStream("/data/indcomplex/moonbase/" + k + ".json")) {
+                var root = com.google.gson.JsonParser.parseReader(new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+                List<BlockState> pal = new ArrayList<>();
+                for (var e : root.getAsJsonArray("palette")) pal.add(net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(
+                        net.minecraft.core.registries.BuiltInRegistries.BLOCK.asLookup(), e.getAsString(), false).blockState());
+                var b = root.getAsJsonArray("blocks");
+                for (int i = 0; i < b.size(); i += 4) out.add(new Piece(new BlockPos(b.get(i).getAsInt(), b.get(i + 1).getAsInt(), b.get(i + 2).getAsInt()), pal.get(b.get(i + 3).getAsInt())));
+            } catch (Exception e) {
+                throw new IllegalStateException("moon module layout " + k, e);
+            }
+            return List.copyOf(out);
+        });
+    }
+
     public static List<Piece> pieces(Type t, BlockPos o) {
+        boolean fit = net.indcomplex.core.Lanes.on("nvisual");
         List<Piece> out = new ArrayList<>();
-        int h = t.half, top = t.height;
-        switch (t.id) {
-            case "power" -> {
-                for (int x = -h; x <= h; x++) for (int z = -h; z <= h; z++) out.add(at(o, x, 0, z, Moonbase.PAD.get().defaultBlockState()));
-                for (int z = -3; z <= 3; z += 3) {
-                    for (int x : new int[]{-3, 0, 3}) out.add(at(o, x, 1, z, Moonbase.HULL.get().defaultBlockState()));
-                    for (int x = -h; x <= h; x++) for (int dz = -1; dz <= 0; dz++) out.add(at(o, x, 2, z + dz, Moonbase.SOLAR.get().defaultBlockState()));
-                }
-            }
-            case "pad" -> {
-                for (int x = -h; x <= h; x++) for (int z = -h; z <= h; z++) {
-                    int r = x * x + z * z;
-                    boolean mark = r >= 16 && r <= 24 || x == 0 && Math.abs(z) <= 2 || z == 0 && Math.abs(x) <= 2;
-                    out.add(at(o, x, 0, z, (mark ? Moonbase.HULL : Moonbase.PAD).get().defaultBlockState()));
-                }
-                for (int x : new int[]{-h, h}) for (int z : new int[]{-h, h}) out.add(at(o, x, 1, z, Moonbase.LAMP.get().defaultBlockState()));
-            }
-            case "garage" -> {
-                for (int x = -h; x <= h; x++) for (int z = -h; z <= h; z++) out.add(at(o, x, 0, z, Moonbase.PAD.get().defaultBlockState()));
-                for (int y = 1; y < top; y++) for (int x : new int[]{-h, h}) for (int z : new int[]{-h, 0, h}) out.add(at(o, x, y, z, Moonbase.HULL.get().defaultBlockState()));
-                for (int x = -h; x <= h; x++) for (int z = -h; z <= h; z++)
-                    out.add(at(o, x, top, z, (x % 3 == 0 && z % 3 == 0 ? Moonbase.LAMP : Moonbase.HULL).get().defaultBlockState()));
-                out.add(at(o, -h + 1, 1, -h + 1, Moonbase.CONSOLE.get().defaultBlockState().setValue(ConsoleBlock.FACING, Direction.SOUTH)));
-            }
-            default -> {   // habitat and greenhouse: a sealed box with windows, lamps in the roof and a doorway in the south wall
-                boolean green = t.id.equals("greenhouse");
-                for (int y = 0; y <= top; y++) for (int x = -h; x <= h; x++) for (int z = -h; z <= h; z++) {
-                    boolean wx = Math.abs(x) == h, wz = Math.abs(z) == h, floor = y == 0, roof = y == top;
-                    if (!wx && !wz && !floor && !roof) continue;
-                    BlockState s = Moonbase.HULL.get().defaultBlockState();
-                    if (z == h && Math.abs(x) <= 0 && (y == 1 || y == 2)) s = Moonbase.AIRLOCK.get().defaultBlockState();
-                    else if (!floor && !roof && (y == 2 || green && y > 1) && !(wx && wz) && Math.abs(wx ? z : x) <= 2 && !(z == h && Math.abs(x) <= 1))
-                        s = Moonbase.WINDOW.get().defaultBlockState();
-                    else if (roof && Math.abs(x) == 2 && Math.abs(z) == 2) s = Moonbase.LAMP.get().defaultBlockState();
-                    else if (roof && green && Math.abs(x) <= 2 && Math.abs(z) <= 2) s = Moonbase.WINDOW.get().defaultBlockState();
-                    out.add(at(o, x, y, z, s));
-                }
-                if (green) {
-                    for (int x = -3; x <= 3; x++) for (int z = -3; z <= 2; z++) {
-                        if (x == 0) continue;
-                        boolean water = Math.abs(x) == 2;
-                        out.add(at(o, x, 0, z, water ? Blocks.WATER.defaultBlockState() : Blocks.FARMLAND.defaultBlockState().setValue(FarmBlock.MOISTURE, 7)));
-                    }
-                    out.removeIf(p -> p.at.getY() == o.getY() && p.state.is(Moonbase.HULL.get()) && Math.abs(p.at.getX() - o.getX()) < h
-                            && Math.abs(p.at.getX() - o.getX()) > 0 && p.at.getZ() - o.getZ() >= -3 && p.at.getZ() - o.getZ() <= 2);
-                }
-                out.add(at(o, 0, 1, -h + 1, Moonbase.CONSOLE.get().defaultBlockState().setValue(ConsoleBlock.FACING, Direction.SOUTH)));
-            }
-        }
-        if (net.indcomplex.core.Lanes.on("nvisual")) furnish(t, o, out);
+        for (Piece p : layout(t.id)) if (fit || !p.state.is(Moonbase.OUTFIT.get())) out.add(new Piece(o.offset(p.at), p.state));
         out.sort(java.util.Comparator.comparingInt((Piece p) -> p.at.getY()));
         return out;
     }
-    /** n_visual: furniture along the walls; the way from the airlock to the console stays clear. A finished module gets it on its repair pass. */
-    private static void furnish(Type t, BlockPos o, List<Piece> out) {
-        switch (t.id) {
-            case "hab" -> {
-                for (int z = -2; z <= 1; z++) if (z != -1) out.add(fit(o, -3, z, FittingBlock.Kind.BUNK));
-                for (int z = -2; z <= -1; z++) out.add(fit(o, 3, z, FittingBlock.Kind.LOCKER));
-                out.add(fit(o, 2, 1, FittingBlock.Kind.TABLE));
-                out.add(fit(o, -3, -3, FittingBlock.Kind.LOCKER));
-            }
-            case "greenhouse" -> {
-                for (int x : new int[]{-3, 3}) out.add(fit(o, x, 3, FittingBlock.Kind.LOCKER));
-                out.add(fit(o, -2, -3, FittingBlock.Kind.TABLE));
-            }
-            case "garage" -> {
-                for (int x : new int[]{-3, 3}) { out.add(fit(o, x, -3, FittingBlock.Kind.LOCKER)); out.add(fit(o, x, -2, FittingBlock.Kind.TABLE)); }
-            }
-            default -> { }
-        }
+    /** Shell and furniture only the builders place (none has an item): a finished module of an older version may swap these, and nothing else. */
+    static boolean ours(BlockState s) {
+        return s.is(Moonbase.HULL.get()) || s.is(Moonbase.WINDOW.get()) || s.is(Moonbase.LAMP.get()) || s.is(Moonbase.SOLAR.get()) || s.is(Moonbase.PAD.get())
+                || s.is(Moonbase.FITTING.get()) || s.is(Moonbase.SHELL.get()) || s.is(Moonbase.FRAME.get()) || s.is(Moonbase.OUTFIT.get());
     }
-    private static Piece fit(BlockPos o, int x, int z, FittingBlock.Kind kind) { return at(o, x, 1, z, Moonbase.FITTING.get().defaultBlockState().setValue(FittingBlock.KIND, kind)); }
-    private static Piece at(BlockPos o, int x, int y, int z, BlockState s) { return new Piece(o.offset(x, y, z), s); }
 }

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.campus;
 
 import net.indcomplex.construct.Looks;
@@ -97,9 +96,15 @@ final class SitesScreen extends FitScreen {
         for (Button b : buttons) {
             boolean over = mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + 13;
             g.fill(b.x, b.y, b.x + b.w, b.y + 13, !b.on ? 0xFF2A2F36 : over ? 0xFF4C6E94 : 0xFF33475E);
-            g.drawCenteredString(font, b.label, b.x + b.w / 2, b.y + 3, b.on ? 0xFFFFFF : 0x808080);
+            g.drawCenteredString(font, font.width(b.label) <= b.w - 4 ? b.label : font.plainSubstrByWidth(b.label, b.w - 4 - font.width("..")) + "..", b.x + b.w / 2, b.y + 3, b.on ? 0xFFFFFF : 0x808080);
         }
-        if (!say.isEmpty()) text(g, say, x + 6, y + H - 22, W - 12, 0xFFD27F);
+        if (!say.isEmpty()) {
+            // at most three lines, ending inside the panel; the whole note also stands on the order's page
+            var lines = font.split(Component.literal(say), W - 12);
+            int n = Math.min(3, lines.size()), ly = y + H - 2 - Math.max(2, n) * 9;
+            g.fill(x + 4, ly - 1, x + W - 4, y + H - 1, 0xF0101418);
+            for (int i = 0; i < n; i++) g.drawString(font, lines.get(i), x + 6, ly + i * 9, 0xFFD27F, false);
+        }
     }
 
     private void drawList(GuiGraphics g, int x, int y) {
@@ -198,7 +203,7 @@ final class SitesScreen extends FitScreen {
         g.fill(px, py, px + PLAN, py + PLAN, 0xFF2E4A2E);
         if (single) {
             int side = Math.max(what.getInt("w"), what.getInt("d")) + 8;
-            box(g, px, py, side, new int[]{4, 4, 4 + what.getInt("w"), 4 + what.getInt("d")}, 0xFFB8C4D0, what.getString("name"));
+            box(g, px, py, side, new int[]{4, 4, 4 + what.getInt("w"), 4 + what.getInt("d")}, 0xFFB8C4D0, "");
         } else {
             int side = what.getInt("side");
             for (String key : new String[]{"roads", "parking", "power"}) {
@@ -206,22 +211,26 @@ final class SitesScreen extends FitScreen {
                     box(g, px, py, side, turned(((net.minecraft.nbt.IntArrayTag) t).getAsIntArray(), side), key.equals("roads") ? 0xFF555555 : key.equals("parking") ? 0xFF9A9A9A : 0xFFB08A40, "");
             }
             if (what.getBoolean("fence")) outline(g, px, py, side, new int[]{8, 8, side - 9, side - 9}, 0xFFD0D0D0);
-            for (Tag t : rows(what, "parts")) {
-                CompoundTag part = (CompoundTag) t;
-                if (part.contains("r")) box(g, px, py, side, turned(part.getIntArray("r"), side), 0xFFB8C4D0, part.getString("name"));
+            ListTag parts = rows(what, "parts");
+            for (int i = 0; i < parts.size(); i++) {   // 040 leadfix: a number on the plan, the name beside it in the list
+                CompoundTag part = parts.getCompound(i);
+                if (part.contains("r")) box(g, px, py, side, turned(part.getIntArray("r"), side), 0xFFB8C4D0, String.valueOf(i + 1));
             }
         }
         if (!looks.isEmpty()) {
             String shown = pieces.stream().filter(id -> chosen == 0 ? !Looks.of(id).isEmpty() : Looks.has(id, chosen)).findFirst().orElse(null);
             if (shown != null) {
                 if (single) net.indcomplex.client.construct.LookPictures.draw(g, shown, chosen, px, py, PLAN, PLAN * 3 / 4);
-                else net.indcomplex.client.construct.LookPictures.draw(g, shown, chosen, px + PLAN - 48, py + PLAN - 36, 48, 36);
+                else net.indcomplex.client.construct.LookPictures.draw(g, shown, chosen, px + PLAN - 48, py + PLAN + 4, 48, 36);   // under the plan, not over its numbers
             }
         }
         int ny = ty + 2;
-        if (!single) for (Tag t : rows(what, "parts")) {
-            if (ny > y + H - 49) break;
-            g.drawString(font, font.plainSubstrByWidth(((CompoundTag) t).getString("name"), lw - 4), x + 8, ny, 0x9FB3C8, false);
+        ListTag names = rows(what, "parts");
+        boolean under = false;
+        if (!single) for (int i = 0; i < names.size(); i++) {
+            if (!under && ny > y + H - 49) { under = true; ny = py + PLAN + 4; }   // the rest goes under the plan
+            if (ny > y + H - 10) break;
+            g.drawString(font, font.plainSubstrByWidth((i + 1) + "  " + names.getCompound(i).getString("name"), under ? PLAN - 52 : lw - 4), under ? px : x + 8, ny, 0x9FB3C8, false);
             ny += 9;
         }
     }
@@ -234,7 +243,14 @@ final class SitesScreen extends FitScreen {
     private void box(GuiGraphics g, int px, int py, int side, int[] r, int color, String name) {
         int ax = px + r[0] * PLAN / side, ay = py + r[1] * PLAN / side, bx = px + (r[2] + 1) * PLAN / side, by = py + (r[3] + 1) * PLAN / side;
         g.fill(ax, ay, Math.max(bx, ax + 1), Math.max(by, ay + 1), color);
-        if (!name.isEmpty() && by - ay >= 9 && bx - ax >= 20) g.drawString(font, font.plainSubstrByWidth(name, bx - ax - 2), ax + 2, ay + 2, 0x101418, false);
+        if (!name.isEmpty()) g.drawString(font, name, (ax + bx - font.width(name) + 1) / 2, (ay + by - 7) / 2, 0x101418, false);
+    }
+    /** 040 leadfix: the buildings of an order, numbered; the same number stands on the plan and in the list. */
+    private static int[] numbers(ListTag slots) {
+        int[] out = new int[slots.size()];
+        int n = 0;
+        for (int i = 0; i < out.length; i++) if (slots.getCompound(i).getString("kind").equals("building")) out[i] = ++n;
+        return out;
     }
     private void outline(GuiGraphics g, int px, int py, int side, int[] r, int color) {
         box(g, px, py, side, new int[]{r[0], r[1], r[2], r[1]}, color, "");
@@ -266,6 +282,7 @@ final class SitesScreen extends FitScreen {
             ty += 16;
         }
         ListTag lines = rows(o, gone ? "gone" : "slots");
+        int[] numbers = numbers(rows(o, "slots"));
         boolean review = state.equals("REVIEW"), mine = o.getBoolean("mine");
         if (review) button(x + 6, ty, lw, gone ? "Show the plan of work" : "Show what gets removed", true, () -> { gone = !gone; scroll = 0; });
         if (review) ty += 16;
@@ -280,7 +297,7 @@ final class SitesScreen extends FitScreen {
             } else {
                 String st = s.getString("state");
                 String right = st.equals("DONE") ? "done" : st.equals("SKIPPED") ? "left out" : st.equals("WAITING") ? "waiting" : st.equals("BUILDING") ? s.getInt("pct") + "%" : money(s.getLong("price"));
-                g.drawString(font, font.plainSubstrByWidth(s.getString("name"), lw - 68 - font.width(right)), x + 8, ty, st.equals("DONE") ? 0x80D080 : 0xC0C8D0, false);
+                g.drawString(font, font.plainSubstrByWidth((numbers[i] > 0 ? numbers[i] + "  " : "") + s.getString("name"), lw - 68 - font.width(right)), x + 8, ty, st.equals("DONE") ? 0x80D080 : 0xC0C8D0, false);
                 g.drawString(font, right, x + lw - 60 - font.width(right), ty, 0x9FB3C8, false);
                 String kind = s.getString("kind");
                 if (mine && state.equals("ACTIVE") && !st.equals("DONE") && !st.equals("SKIPPED") && (kind.equals("building") || kind.equals("block") || kind.equals("foundation"))) {
@@ -314,15 +331,16 @@ final class SitesScreen extends FitScreen {
         if (b.length == 4) {
             int side = Math.max(b[2] - b[0], b[3] - b[1]) + 1;
             g.fill(px, py, px + (b[2] - b[0] + 1) * PLAN / side, py + (b[3] - b[1] + 1) * PLAN / side, 0xFF2E4A2E);
-            for (Tag t : rows(o, "slots")) {
-                CompoundTag s = (CompoundTag) t;
+            ListTag slots = rows(o, "slots");
+            for (int i = 0; i < slots.size(); i++) {
+                CompoundTag s = slots.getCompound(i);
                 String kind = s.getString("kind"), st = s.getString("state");
                 if (kind.equals("clear") || kind.equals("level") || kind.equals("foundation") || st.equals("SKIPPED")) continue;
                 int color = st.equals("DONE") ? 0xFF80D080 : st.equals("WAITING") ? 0xFFE0A040 : st.equals("BUILDING") ? 0xFFE0E060
                         : kind.equals("fill") ? 0xFFD97030 : kind.equals("smooth") ? 0xFF8A6A3A
                         : kind.equals("road") ? 0xFF555555 : kind.equals("parking") ? 0xFF9A9A9A : kind.equals("power") ? 0xFFB08A40 : 0xFFB8C4D0;
                 if (kind.equals("fence")) outline(g, px, py, side, s.getIntArray("r"), color);
-                else box(g, px, py, side, s.getIntArray("r"), color, kind.equals("building") ? s.getString("name") : "");
+                else box(g, px, py, side, s.getIntArray("r"), color, numbers[i] > 0 ? String.valueOf(numbers[i]) : "");
             }
             if (rows(o, "slots").stream().anyMatch(t -> ((CompoundTag) t).getString("kind").equals("fill") || ((CompoundTag) t).getString("kind").equals("smooth"))) {
                 g.drawString(font, "Green: your land", px, py + PLAN + 2, 0x80D080, false);

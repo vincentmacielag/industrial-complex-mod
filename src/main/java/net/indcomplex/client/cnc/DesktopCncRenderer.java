@@ -6,11 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.cnc;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.cnc.Cnc;
 import net.indcomplex.cnc.DesktopCncBlock;
@@ -97,6 +98,12 @@ public class DesktopCncRenderer implements BlockEntityRenderer<DesktopCncBlockEn
 
     private void lathe(DesktopCncBlockEntity be, RenderCtx c, PoseStack ps, MultiBufferSource buf, int light,
                        SimResult res, ToolState tool, boolean spinning, float anim) {
+        Mesh mm = MeshDraw.pick("robots");
+        boolean far = mm != null && MeshDraw.far(be.getBlockPos());
+        if (mm != null) {
+            MeshDraw.part(c, mm, far, "dl");
+            MeshDraw.spun(c, mm, far, "dl_chuck", 0, spinning ? anim * 55f : 20f, CHUCK_X, AXIS_Y, AXIS_Z);
+        } else {
         // base, bed, ways
         c.sprite("paint_dark").box(0, 0, 0, 16, 2, 16);
         c.sprite("cast_iron").box(1, 2, 3, 15, 4, 13);
@@ -117,6 +124,7 @@ public class DesktopCncRenderer implements BlockEntityRenderer<DesktopCncBlockEn
             c.sprite("cast_iron").box(CHUCK_X - 0.1f, AXIS_Y + 1.7f, AXIS_Z - 0.55f, CHUCK_X + 0.7f, AXIS_Y + 3.0f, AXIS_Z + 0.55f);
             c.pop();
         }
+        }
         // workpiece
         if (res instanceof LatheProfile pr) {
             float s = latheScale(pr);
@@ -133,6 +141,13 @@ public class DesktopCncRenderer implements BlockEntityRenderer<DesktopCncBlockEn
             float[] tp = toolTip(be);
             tx = tp[0]; ty = tp[1];
         } else { tx = 13.0f; ty = 11.6f; }
+        if (mm != null) {
+            MeshDraw.moved(c, mm, far, "dl_car", tx, 0, AXIS_Z);
+            MeshDraw.moved(c, mm, far, "dl_tool", tx, ty, AXIS_Z);
+            c.sprite("steel_bare").box(tx + 0.9f, ty + 1, 7.4f, tx + 2.1f, 12.3f, 8.6f);
+            MeshDraw.part(c, mm, far, "dc_glass");
+            return;
+        }
         c.sprite("steel_bare").box(CHUCK_X + 1, 13.1f, 6.6f, 15, 13.9f, 9.4f);  // cross rail
         c.sprite("paint_light").box(tx - 1.0f, 12.2f, 6.9f, tx + 2.8f, 13.9f, 9.1f);  // carriage
         c.sprite("steel_bare").box(tx + 0.9f, ty, 7.4f, tx + 2.1f, 12.3f, 8.6f);       // tool shank
@@ -146,6 +161,9 @@ public class DesktopCncRenderer implements BlockEntityRenderer<DesktopCncBlockEn
 
     private void mill(DesktopCncBlockEntity be, RenderCtx c, PoseStack ps, MultiBufferSource buf, int light,
                       SimResult res, ToolState tool, boolean spinning, float anim) {
+        Mesh mm = MeshDraw.pick("robots");
+        boolean far = mm != null && MeshDraw.far(be.getBlockPos());
+        if (mm != null) MeshDraw.part(c, mm, far, "dm"); else {
         c.sprite("paint_dark").box(0, 0, 0, 16, 2.5f, 16);
         c.sprite("steel_bare").box(2, 2.5f, 3, 14, TABLE_Y, 14);
         c.sprite("cast_iron");
@@ -154,12 +172,18 @@ public class DesktopCncRenderer implements BlockEntityRenderer<DesktopCncBlockEn
         c.sprite("paint_blue").box(0, 14.4f, 0, 16, 15.2f, 16);
         // gantry rails on the side walls
         c.sprite("chrome").box(1, 12.0f, 1.4f, 2.0f, 12.6f, 14.4f).box(14, 12.0f, 1.4f, 15, 12.6f, 14.4f);
+        }
         float[] tp = toolTip(be);
         float tx = tp != null ? tp[0] : 8, ty = tp != null ? tp[1] : 10.6f, tz = tp != null ? tp[2] : 8;
         // beam (moves in Y = z), carriage (moves in X), spindle
+        if (mm != null) {
+            MeshDraw.moved(c, mm, far, "dm_beam", 0, 0, tz);
+            MeshDraw.moved(c, mm, far, "dm_head", tx, 0, tz);
+        } else {
         c.sprite("paint_blue").box(1, 12.3f, tz - 1.1f, 15, 13.9f, tz + 1.1f);
         c.sprite("paint_light").box(tx - 1.8f, 10.0f, tz - 1.5f, tx + 1.8f, 14.0f, tz + 1.5f);
         c.sprite("paint_dark").box(tx - 1.0f, 11.0f, tz - 1.7f, tx + 1.0f, 12.0f, tz - 1.4f);
+        }
         float toolR = 0.3f;
         if (tool != null && be.csim != null) {
             ToolTable.Tool tt = be.csim.toolTable().get(tool.tool);
@@ -179,6 +203,7 @@ public class DesktopCncRenderer implements BlockEntityRenderer<DesktopCncBlockEn
             PartMesh.mill(new Painter(buf, ps, light), h, s, zs, Cnc.materialColor(be.material));
             ps.popPose();
         }
+        if (mm != null) { MeshDraw.part(c, mm, far, "dc_glass"); return; }
         c.sprite("paint_dark").box(8.6f, 0, 14.0f, 15.6f, 3.4f, 16);
         c.sprite("control_panel").box(8.6f, 3.4f, 14.0f, 15.6f, 3.9f, 16, 2);
         glass(c);

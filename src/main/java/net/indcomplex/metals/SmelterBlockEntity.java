@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.metals;
 
 import net.indcomplex.machine.MultiblockBlockEntity;
@@ -133,6 +132,7 @@ public class SmelterBlockEntity extends MultiblockBlockEntity implements MenuPro
 
     public static void serverTick(Level level, BlockPos pos, BlockState state, SmelterBlockEntity be) {
         boolean was = be.running; int h0 = be.heat, p0 = be.progress;
+        if ((level.getGameTime() + pos.asLong()) % 200 == 0 && level instanceof net.minecraft.server.level.ServerLevel sl) Furnaces.note(sl, pos, be);   // 040 parity2
         List<SmeltRecipe> rs = Smelters.forKind(be.kind());
         if (be.units > 0 && be.active >= 0) {
             // a cycle is running
@@ -205,6 +205,9 @@ public class SmelterBlockEntity extends MultiblockBlockEntity implements MenuPro
         return new SmelterMenu(id, inv, this);
     }
     private java.util.UUID researcher;
+    public void worksFor(java.util.UUID who) {
+        if (level != null && level.getServer() != null && net.indcomplex.progress.Research.anyAlloy(level.getServer(), who)) { researcher = who; setChanged(); }
+    }
 
     @Override protected void saveAdditional(CompoundTag tag, HolderLookup.Provider reg) {
         super.saveAdditional(tag, reg);

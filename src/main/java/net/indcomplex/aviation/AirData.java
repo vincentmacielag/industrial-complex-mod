@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.aviation;
 
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -40,10 +39,13 @@ public final class AirData extends SavedData {
     public static AirData get(MinecraftServer sv) {
         return sv.overworld().getDataStorage().computeIfAbsent(new SavedData.Factory<>(AirData::new, AirData::load, null), "indc_air");
     }
+    /** 040 leadfix: built chunks that were looked over once for plants left on the paving. */
+    final Map<String, LongOpenHashSet> swept = new HashMap<>();
     LongOpenHashSet of(String id) { return built.computeIfAbsent(id, k -> new LongOpenHashSet()); }
 
     static AirData load(CompoundTag t, HolderLookup.Provider p) {
         AirData d = new AirData();
+        for (Tag e : t.getList("swept", Tag.TAG_COMPOUND)) d.swept.put(((CompoundTag) e).getString("id"), new LongOpenHashSet(((CompoundTag) e).getLongArray("c")));
         ListTag l = t.getList("built", Tag.TAG_COMPOUND);
         for (int i = 0; i < l.size(); i++) { CompoundTag c = l.getCompound(i); d.built.put(c.getString("id"), new LongOpenHashSet(c.getLongArray("c"))); }
         ListTag n = t.getList("done", Tag.TAG_STRING);
@@ -60,6 +62,9 @@ public final class AirData extends SavedData {
         ListTag l = new ListTag();
         for (var e : built.entrySet()) { CompoundTag c = new CompoundTag(); c.putString("id", e.getKey()); c.putLongArray("c", e.getValue().toLongArray()); l.add(c); }
         t.put("built", l);
+        ListTag sw = new ListTag();
+        for (var e : swept.entrySet()) { CompoundTag c = new CompoundTag(); c.putString("id", e.getKey()); c.putLongArray("c", e.getValue().toLongArray()); sw.add(c); }
+        t.put("swept", sw);
         ListTag n = new ListTag();
         for (String s : done) n.add(StringTag.valueOf(s));
         t.put("done", n);

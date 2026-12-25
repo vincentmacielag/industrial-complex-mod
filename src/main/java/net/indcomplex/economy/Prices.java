@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.economy;
 
 import net.indcomplex.core.Companies;
@@ -48,7 +47,7 @@ public final class Prices {
     public static boolean exists(String id) { return item(id) != Items.AIR; }
     public static String nice(String id) {
         StringBuilder sb = new StringBuilder();
-        for (String w : path(id).split("_")) { if (w.isEmpty()) continue; sb.append(Character.toUpperCase(w.charAt(0))).append(w.substring(1)).append(' '); }
+        for (String w : path(id).split("_")) { if (w.isEmpty()) continue; if (w.equals("ai") || w.equals("uhp") || w.equals("gps")) { sb.append(w.toUpperCase(java.util.Locale.ROOT)).append(' '); continue; } sb.append(Character.toUpperCase(w.charAt(0))).append(w.substring(1)).append(' '); }
         return sb.toString().trim();
     }
 
@@ -252,7 +251,7 @@ public final class Prices {
         issuer("fdpa", 1.08, "pistol_barrel,rifle_barrel,receiver,motor_casing");
         issuer("northgate_arms", 1.20, "service_pistol,carbine,battle_rifle,shotgun,rail_rifle,pistol_ammo,rifle_ammo,shotgun_shells,rail_slug");
         issuer("northgate_arms", 1.12, "pistol_barrel,rifle_barrel,receiver,pistol_slide,trigger_group,cartridge_case");
-        issuer("fdpa", 1.15, "bullpup_rifle,anti_materiel_rifle,combat_shotgun,grenade_launcher,minigun,manpads,manpads_missile,heavy_mg_50cal,bmg_ammo,grenade_40mm,ammo_belt,ammo_can_50");
+        issuer("fdpa", 1.15, "bullpup_rifle,anti_materiel_rifle,combat_shotgun,grenade_launcher,minigun,manpads,manpads_missile,heavy_mg_50cal,bmg_ammo,grenade_40mm,ammo_belt,ammo_can_50,anti_ship_missile");
         issuer("northgate_arms", 1.20, "bullpup_rifle,combat_shotgun,bmg_ammo,grenade_40mm,ammo_belt");
         issuer("atlas_aerospace", 1.18, "rocket_engine,avionics_bay,payload_fairing,fuel_tank,recon_satellite,comms_satellite,gps_satellite");
         issuer("atlas_aerospace", 1.10, "nose_cone,fin_set,heat_shield_panel,solar_panel_frame,guidance_housing,gimbal_mount");
@@ -340,6 +339,20 @@ public final class Prices {
             if (f > 0) top = Math.max(top, base * f * dayMult(c, id, cat, day));
         }
         TOP.put(id, top);
+        return top;
+    }
+
+    /** 040 parity2: the most ANY buyer pays today for one in good shape, the counters you have to walk to included. */
+    public static double topAny(String id, long day) {
+        build();
+        boolean van = id.startsWith("minecraft:");
+        double base = van ? vanillaValue(id) : base(id), top = 0;
+        if (base <= 0) return 0;
+        String cat = cat(id);
+        for (Companies.Company c : Companies.ALL.values()) {
+            double f = buyFactor(c, id, cat, van, day);
+            if (f > 0) top = Math.max(top, base * f * dayMult(c, id, cat, day));
+        }
         return top;
     }
 

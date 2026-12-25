@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.garrison;
 
 import net.indcomplex.construct.ConstructData;
@@ -101,10 +100,10 @@ final class SiteSecCheck {
             for (var e : d.roster.entrySet()) if (ow.getEntity(e.getKey()) instanceof HiredGuard g) guards.add(g);
             r.check("they report when the site loads, once each", d.tickets.stream().noneMatch(t -> ID.equals(t.owner)) && d.staffCount(ID) == 7
                     && guards.size() == 6 && Hooks.balance.balance(p) == paid && paid == full, d.staffCount(ID) + " staff, " + guards.size() + " guards");
-            r.check("each stands on his site, outdoors, not in a heap", guards.stream().allMatch(g -> GuardSites.at(server, ID, g.blockPosition()) != null && ow.canSeeSky(g.blockPosition()))
-                    && guards.stream().map(g -> g.blockPosition().asLong()).distinct().count() == guards.size(), "" + guards.stream().map(g -> g.blockPosition().toShortString()).toList());
-            HiredGuard one = guards.stream().filter(g -> a.contains(g.blockPosition())).findFirst().orElse(null);
-            r.check("Guard here works on a shop lot", one != null && one.orderGuard(one.blockPosition()) && !one.orderGuard(shop.center(one.blockPosition().getY()))
+            r.check("each stands on his site, outdoors, not in a heap", guards.stream().map(SiteSecCheck::given).allMatch(q -> GuardSites.at(server, ID, q) != null && ow.canSeeSky(q))
+                    && guards.stream().map(SiteSecCheck::given).distinct().count() == guards.size(), "" + guards.stream().map(g -> given(g).toShortString()).toList());
+            HiredGuard one = guards.stream().filter(g -> a.contains(given(g))).findFirst().orElse(null);
+            r.check("Guard here works on a shop lot", one != null && one.orderGuard(given(one)) && !one.orderGuard(shop.center(given(one).getY()))
                     && one.orderRefused.contains("full"), one == null ? "no guard" : one.orderRefused);
             r.check("off your own land it is refused", one != null && !one.orderGuard(new BlockPos(BASE + 100, -60, BASE)));
             r.check("a double click is one hire", !GarrisonNet.tooSoon(ID, 100) && GarrisonNet.tooSoon(ID, 102) && !GarrisonNet.tooSoon(ID, 130));
@@ -127,7 +126,7 @@ final class SiteSecCheck {
             var fort = FortPieces.plan(List.of(), List.of(new FortPieces.Inside(new FortGrid.Cell(0, 0), FortGrid.Choice.BARRACKS, 2, 64, 1)), (x, z) -> 64);
             r.check("the defense planner builds one too", fort.get(0).blocks.containsValue("indcomplex:barracks") && FortOrders.price(FortGrid.Choice.BARRACKS, "fence", 0, false) == price);
             // replacement
-            HiredGuard at = one, bt = guards.stream().filter(g -> b.contains(g.blockPosition())).findFirst().orElse(null);
+            HiredGuard at = one, bt = guards.stream().filter(g -> b.contains(given(g))).findFirst().orElse(null);
             if (at != null && bt != null) {
                 long now = ow.getGameTime();
                 at.hurt(ow.damageSources().genericKill(), Float.MAX_VALUE);
@@ -142,7 +141,7 @@ final class SiteSecCheck {
                     came &= Respawns.report(ow, d, t, p);
                     d.tickets.remove(t);
                 }
-                r.check("replacements stand outdoors, also where there is a Barracks", d.roster.keySet().stream().allMatch(u -> !(ow.getEntity(u) instanceof HiredGuard h) || !h.isAlive() || !ID.equals(h.ownerId()) || ow.canSeeSky(h.blockPosition())));
+                r.check("replacements stand outdoors, also where there is a Barracks", d.roster.keySet().stream().allMatch(u -> !(ow.getEntity(u) instanceof HiredGuard h) || !h.isAlive() || !ID.equals(h.ownerId()) || ow.canSeeSky(given(h))));
                 r.check("the replacements report on their sites for the same fee", came && m2 - Hooks.balance.balance(p) == fee && d.staffCount(ID) == 7, (m2 - Hooks.balance.balance(p)) + " of " + fee);
             } else r.check("two guards to kill", false);
             // wages after a long absence: the days there is money for are paid, and nobody leaves
@@ -157,6 +156,10 @@ final class SiteSecCheck {
             } else r.check("a guard to pay", false);
             clean(r, p, forced, had, deed, shop, mine);
         });
+    }
+
+    private static BlockPos given(HiredGuard g) {
+        return BlockPos.of(g.profile().getLong("site"));
     }
 
     private static void clean(Checks.Report r, ServerPlayer p, List<long[]> forced, long had, Claim... claims) {

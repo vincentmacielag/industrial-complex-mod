@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.cargo.show;
 
 import net.minecraft.core.BlockPos;
@@ -15,7 +14,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.Level;
 
 /**
- * Where a show piece fits: a driveway for a truck, flat room for a plane, water for a ship. The server asks it for the desk
+ * Where a show piece fits: a driveway for a truck, water for a ship. The server asks it for the desk
  * note, the client for where to draw, so both say the same. Reads loaded ground only and changes nothing.
  */
 public final class Spots {
@@ -96,25 +95,6 @@ public final class Spots {
                     }
                 }
         return null;
-    }
-
-    /** Flat open room for a plane: its middle, or null. */
-    public static BlockPos apron(Ground g, Height h, int cx, int cz) {
-        for (int r = 0; r <= 56; r += 7)
-            for (int dx = -r; dx <= r; dx += 7)
-                for (int dz = -r; dz <= r; dz += 7) {
-                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r || !g.loaded(cx + dx, cz + dz)) continue;
-                    int x = cx + dx, z = cz + dz, y = h.at(x, z);
-                    if (flat(g, x, y, z, 9)) return new BlockPos(x, y, z);
-                }
-        return null;
-    }
-
-    private static boolean flat(Ground g, int x, int y, int z, int half) {
-        for (int dx = -half; dx <= half; dx += 3)
-            for (int dz = -half; dz <= half; dz += 3)
-                if (!g.loaded(x + dx, z + dz) || !g.solid(x + dx, y - 1, z + dz) || g.solid(x + dx, y + 1, z + dz) || g.solid(x + dx, y + 5, z + dz)) return false;
-        return true;
     }
 
     /**

@@ -6,9 +6,9 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.vehicles;
 
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.vehicles.*;
 import net.minecraft.util.Mth;
@@ -21,6 +21,15 @@ final class AirModels {
     private static final int W = 0xFFFFFFFF;
 
     static void missile(RenderCtx r, boolean flame, float t) {
+        if (!AirMesh.store(r, "missile")) missileBoxes(r);
+        if (flame) {
+            float L = 9 + (float) Math.sin(t * 2.3f) * 2.5f;
+            cone(r, FLAME, 0xFFFF9030, 2, 0, 0, -8 - L / 2, 0.2f, 1.2f, L, 8);
+            r.glow(true).sprite(FLAME).tint(0xFFFFE090).cone(2, 0, 0, -8 - L * 0.3f, 0.1f, 0.8f, L * 0.6f, 6);
+            r.glow(false).noTint();
+        }
+    }
+    private static void missileBoxes(RenderCtx r) {
         cyl(r, PANEL, 0xFFE0E4EA, 2, 0, 0, 0, 1.3f, 16, 8);
         cone(r, PAINT, 0xFFB03028, 2, 0, 0, 10.5f, 1.3f, 0.2f, 5, 8);
         cyl(r, DARK, W, 2, 0, 0, 3f, 1.35f, 1.2f, 8);
@@ -30,15 +39,11 @@ final class AirModels {
             box(r, PAINT, 0xFF6A727E, -0.2f, 1.2f, 1, 0.2f, 2.3f, 4);
             r.pop();
         }
-        if (flame) {
-            float L = 9 + (float) Math.sin(t * 2.3f) * 2.5f;
-            cone(r, FLAME, 0xFFFF9030, 2, 0, 0, -8 - L / 2, 0.2f, 1.2f, L, 8);
-            r.glow(true).sprite(FLAME).tint(0xFFFFE090).cone(2, 0, 0, -8 - L * 0.3f, 0.1f, 0.8f, L * 0.6f, 6);
-            r.glow(false).noTint();
-        }
     }
 
     static void jet(Fighter v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_jet");
+        if (m != null) { jetMesh(v, r, pt, m); return; }
         int body = 0xFF98A2B2, belly = 0xFF7E8898, accent = 0xFFB03028;
         float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg);
         float wheelSpin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
@@ -106,6 +111,7 @@ final class AirModels {
                 r.pop();
                 box(r, DARK, W, 23.5f * s, 9.6f, -6, 24.5f * s, 11, 0);
             }
+            net.indcomplex.client.naval.ShipMissileModel.onWing(r, v, s);
         }
         // nose gear (z forward)
         r.push().rotate(0, (1 - gp) * 90, 0, 8, 33);
@@ -127,6 +133,44 @@ final class AirModels {
             box(r, STEEL, 0xFF404348, 4.3f * s, 20, 17.6f, 4.9f * s, 28, 18.2f);
             box(r, STEEL, 0xFF404348, 4.3f * s, 20, 25.4f, 4.9f * s, 27, 26.2f);
         }
+    }
+
+    private static void jetMesh(Fighter v, RenderCtx r, float pt, Mesh m) {
+        boolean far = AirMesh.far(v, v.cullRadius());
+        float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle), power = v.power(), time = v.tickCount + pt;
+        float elev = Mth.clamp((v.xRotO - v.getXRot()) * 0.8f, -14, 14), ail = Mth.clamp(v.tailRoll * 0.5f, -14, 14), rud = Mth.clamp((v.yRotO - v.getYRot()) * 2f, -16, 16);
+        int accent = mk(v, 0xFFB03028);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "mark", accent, false);
+        AirMesh.strips(r, m, far, v);
+        AirMesh.part(r, m, far, "burn", AirMesh.burn(power), power > 0.05f);
+        for (int s = -1; s <= 1; s += 2) {
+            AirMesh.surface(r, m, far, "flap_l", "flap_r", s, -gp * 16, 9.6f, 11.96f, -12.9f, 22.8f, 11.8f, -16.15f);
+            AirMesh.surface(r, m, far, "ail_l", "ail_r", s, -ail * s * 0.8f, 23.2f, 11.8f, -16.2f, 36.8f, 11.62f, -19.6f);
+            AirMesh.turn(r, m, far, s > 0 ? "stab_l" : "stab_r", elev - ail * s * 0.3f, 0, 11.9f, -36, 1, 0, 0);
+            AirMesh.turn(r, m, far, s > 0 ? "rud_l" : "rud_r", rud, 6.2f * s, 16.5f, -34.2f, 5.1f * s, 20.3f, -7.1f);
+            AirMesh.flame(r, 4.5f * s, 11.8f, -47.3f, 3.1f, power, v.afterburner(), time);
+            if (gp > 0.02f) {
+                r.push().rotate(2, -s * (1 - gp) * 88, 9 * s, 6, -6);
+                AirMesh.part(r, m, far, s > 0 ? "gear_l" : "gear_r");
+                AirMesh.wheel(r, far, 9.9f * s, 3.4f, -6, 3.4f, spin);
+                r.pop();
+            }
+            AirMesh.turn(r, m, far, s > 0 ? "door_l" : "door_r", s * gp * 74, 7.6f * s, 4.4f, 0, 0, 0, 1);
+            if (v.missiles() > (s > 0 ? 0 : 1)) { r.push().translate(24 * s, 8.4f, -4); missile(r, false, 0); r.pop(); }
+            net.indcomplex.client.naval.ShipMissileModel.onWing(r, v, s);
+        }
+        if (gp > 0.02f) {
+            r.push().rotate(0, (1 - gp) * 90, 0, 8, 33);
+            AirMesh.part(r, m, far, "nose_gear");
+            AirMesh.wheel(r, far, 0, 2.6f, 33, 2.6f, spin);
+            r.pop();
+        }
+        AirMesh.turn(r, m, far, "nose_door", gp * 86, 1.9f, 5.4f, 0, 0, 0, 1);
+        AirMesh.nav(r, v, time, 39.6f, 11.6f, -5, 23.9f, -10);
+        AirMesh.badge(r, 12.95f, 10.6f, -2.5f, 0.85f, accent);
+        markNumber(r, v, 12.7f, 15, 13, 0.9f);
+        AirMesh.part(r, m, far, "glass");
     }
 
     static void heli(Helicopter v, RenderCtx r, float pt) {

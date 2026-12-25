@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.economy;
 
 import net.indcomplex.IndComplex;
@@ -219,6 +218,13 @@ public final class EconNet {
         Bank.deposit(p, pay, "Sold " + n + "x " + name);
         Bank.cash(p);
         return good("Sold " + n + "x " + name + " to " + Companies.get(best.company()).name() + " for " + Money.fmt(pay) + ".");
+    }
+
+    /** 040 parity: what the best everyday buyer pays today for n out of this stack, as a sale from the backpack; 0 = nobody buys. */
+    public static long worth(ItemStack s, int n, long day) {
+        String id = Prices.idOf(s.getItem());
+        var bids = Prices.bids(id, day, s, "");
+        return bids.isEmpty() ? 0 : Math.max(0, payFor(bids.get(0), id, day, n));
     }
 
     private static long satBase(String id) { return id.startsWith("minecraft:") ? Math.max(1, Math.round(Prices.vanillaValue(id))) : Prices.base(id); }

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -56,7 +55,7 @@ public final class Travel {
     private Travel() {}
 
     public static final DeferredBlock<TicketCounterBlock> COUNTER = Reg.BLOCKS.register("ticket_counter",
-            () -> new TicketCounterBlock(BlockBehaviour.Properties.of().strength(2.5f, 8f).sound(SoundType.WOOD)));
+            () -> new TicketCounterBlock(BlockBehaviour.Properties.of().strength(2.5f, 8f).noOcclusion().sound(SoundType.WOOD)));
     public static final DeferredItem<Item> COUNTER_ITEM = Reg.item("ticket_counter", p -> new BlockItem(COUNTER.get(), p), Reg.Tab.ECONOMY);
 
     public static final int PARTY_RADIUS = 6, FERRY_MIN = 50, FERRY_MAX = 150, FLIGHT_MIN = 300, FLIGHT_MAX = 600;

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship.heli;
 
 import com.mojang.authlib.GameProfile;
@@ -107,6 +106,35 @@ final class HeliCheck {
         }
 
         long bank() { return EconData.get(sv).balance(id); }
+
+        /** why the button is grey, "" = it works, null = there is none */
+        String why(HeliMenu.Ctx c, String act) {
+            for (var row : HeliMenu.state(p, c, 0).getList("rows", 10)) for (var b : ((net.minecraft.nbt.CompoundTag) row).getList("b", 10)) {
+                var t = (net.minecraft.nbt.CompoundTag) b;
+                if (t.getString("a").equals(act)) return t.getBoolean("on") ? "" : t.getString("why");
+            }
+            return null;
+        }
+
+        /** clear of the drawn body and stub wings, and on the ground */
+        boolean outside(Helicopter e, net.minecraft.world.phys.Vec3 v) {
+            var o = v.subtract(e.position()).yRot(e.getYRot() * net.minecraft.util.Mth.DEG_TO_RAD);
+            double s = e.modelScale() / 16, side = Math.abs(o.x) - 0.3, half = (e instanceof net.indcomplex.vehicles.AttackHeli ? 9.8 : 14.6) * s;
+            boolean wing = e instanceof net.indcomplex.vehicles.AttackHeli && side < 33.2 * s && o.z - 0.3 < 14 * s;
+            return side > half && !wing && Math.abs(o.y) < 1.1;
+        }
+
+        void exits(Helicopter e) {
+            String bad = "";
+            float was = e.getYRot();
+            for (int yaw = 0; yaw < 360; yaw += 15) {
+                e.setYRot(yaw);
+                var v = e.getDismountLocationForPassenger(p);
+                if (!outside(e, v)) bad += yaw + ": " + v.subtract(e.position()) + " ";
+            }
+            e.setYRot(was);
+            r.check("getting out of the " + e.getType().toShortString() + " is beside it at every heading", bad.isEmpty(), bad);
+        }
 
         List<Helicopter> helis(Claim c) {
             return ow.getEntitiesOfClass(Helicopter.class, new AABB(c.x0 - 120, Y - 5, c.z0 - 120, c.x1 + 120, Y + 90, c.z1 + 120), e -> !e.isRemoved());
@@ -219,8 +247,43 @@ final class HeliCheck {
             Heli.takeOut(p, h, pad);
             Heli.entity(sv, h).setHealth(0);
             r.check("a dying helicopter cannot be stored or recalled away", !Heli.store(p, h, pad).ok() && !Heli.recall(p, h, pad).ok() && h.state.equals(FlightData.OUT));
+            d.pilots.add(Heli.account(h));
+            HeliMenu.Ctx here = new HeliMenu.Ctx(Heli.terminalOf(sv, pad), a, pad);
+            for (String act : new String[]{"store", "recall", "call", "drop", "mypilot"})
+                r.check("while it burns the " + act + " button is grey and says so", "It is on fire.".equals(why(here, act)), why(here, act));
             Heli.entity(sv, h).setHealth(Heli.HULL);
+            r.check("not burning: Store and Recall work again", "".equals(why(here, "store")) && "".equals(why(here, "recall")), why(here, "store") + " / " + why(here, "recall"));
+            var poor = new net.indcomplex.business.BizData.Biz();
+            poor.id = "heli-poor"; poor.name = "Heli Poor"; poor.members.put(id, net.indcomplex.business.BizData.OWNER);
+            firms.biz.put(poor.id, poor);
+            h.biz = poor.id;
+            d.pilots.add(Heli.account(h));
+            r.check("a company helicopter's flight button looks at the company's money", why(here, "mypilot") != null && why(here, "mypilot").startsWith("Heli Poor pays"), why(here, "mypilot"));
+            d.pilots.remove(Heli.account(h));
+            h.biz = "";
+            firms.biz.remove(poor.id);
+            d.pilots.remove(Heli.account(h));
             Helicopter up = Heli.entity(sv, h);
+            exits(up);
+            Helicopter war = net.indcomplex.vehicles.Vehicles.ATTACK_HELI.get().create(ow);
+            war.moveTo(pad.getX() + .5, pad.getY(), pad.getZ() + .5);
+            up.moveTo(pad.getX() + 20.5, pad.getY() + 30, pad.getZ() + .5);
+            exits(war);
+            up.moveTo(pad.getX() + .5, pad.getY(), pad.getZ() + .5);
+            var at = p.position();
+            p.moveTo(up.getX(), up.getY(), up.getZ());
+            var aside = up.beside(p, up.position(), true);   // the stand-in has no connection, so the move itself is not seen here
+            r.check("landing on somebody: there is a spot beside it for him", aside != null && outside(up, aside), aside);
+            // a wall close by on every side: nobody comes out behind it
+            List<BlockPos> wall = new ArrayList<>();
+            for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) for (int y = 0; y < 4; y++) {
+                BlockPos q = pad.offset(x, y, z);
+                if (Math.max(Math.abs(x), Math.abs(z)) == 3 && ow.getBlockState(q).isAir()) { wall.add(q); ow.setBlock(q, net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(), 18); }
+            }
+            var in = up.getDismountLocationForPassenger(p);
+            for (BlockPos q : wall) ow.setBlock(q, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), 18);
+            r.check("getting out never puts anybody behind a wall", !wall.isEmpty() && Math.abs(in.x - up.getX()) < 3 && Math.abs(in.z - up.getZ()) < 3, in);
+            p.moveTo(at);
             up.moveTo(pad.getX() + .5, pad.getY() + 12, pad.getZ() + .5);
             p.startRiding(up, true);
             up.setOnGround(false);

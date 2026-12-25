@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -48,6 +47,7 @@ final class FamilyModels3 {
         }
 
         @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) {
+            if (style == TOOLROOM && MeshDraw.pick("shops") != null) return new float[]{15.5f + trav(be, pt) * 5, ay, az + chR * 0.42f};
             return new float[]{carX(be, pt) + carLen / 2, ay, az + chR * 0.45f};
         }
 
@@ -60,6 +60,21 @@ final class FamilyModels3 {
                 default -> null;
             };
             if (m != null) { mesh(be, r, m, pt); return; }
+            Mesh mm = style == TOOLROOM ? MeshDraw.pick("shops") : null;
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                float tool = 15.5f + trav(be, pt) * 5;
+                MeshDraw.part(r, mm, far, "tl");
+                r.push().translate(11, ay, az).rotate(0, be.animActive() ? be.animTime(pt) * 260f % 360 : 0, 0, 0, 0);
+                MeshDraw.part(r, mm, far, "tl_chuck");
+                r.pop();
+                r.sprite(FamilyModels2.metal(be)).noTint().cylinder(0, 18, ay, az, chR * 0.42f, 8.4f, 12);
+                MeshDraw.moved(r, mm, far, "tl_car", tool, 0, 0);
+                r.sprite("control_screen").glow(true).box(20.8f, 14, 30.4f, 27.2f, 22.6f, 30.6f, 8).glow(false);
+                MachineModels.lightStack(r, be, 27, 29.4f, 6);
+                MeshDraw.part(r, mm, far, "tl_glass");
+                return;
+            }
             boolean on = be.animActive();
             float spin = on ? be.animTime(pt) * 260f : 0;
             float cx = carX(be, pt);

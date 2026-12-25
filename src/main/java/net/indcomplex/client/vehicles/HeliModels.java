@@ -6,9 +6,9 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.vehicles;
 
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.vehicles.*;
 import net.minecraft.util.Mth;
@@ -34,6 +34,8 @@ final class HeliModels {
 
     // ================================================================= civilian
     static void civil(Helicopter v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_heli_civil");
+        if (m != null) { civilMesh(v, r, pt, m, AirMesh.far(v, v.cullRadius())); return; }
         float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         int body = 0xFFE8EAEE, accent = mk(v, 0xFF2F6DB5), glassT = 0xFF4A7A98;
         float time = v.tickCount + pt;
@@ -103,6 +105,8 @@ final class HeliModels {
 
     // ================================================================= attack
     static void attack(AttackHeli v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_heli_attack");
+        if (m != null) { attackMesh(v, r, pt, m, AirMesh.far(v, v.cullRadius())); return; }
         float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         float time = v.tickCount + pt;
         int hull = 0xFFB8C0B0, dark = 0xFF2C3038, accent = mk(v, 0xFFB03028), glassT = 0xFF6A9AAE;
@@ -200,6 +204,7 @@ final class HeliModels {
 
     /** compact guided missile for the pylons (z forward, ~14 px) */
     static void missileMini(RenderCtx r) {
+        if (AirMesh.store(r, "missile_s")) return;
         cyl(r, PANEL, 0xFFE0E4EA, 2, 0, 0, 0, 1.1f, 12, 8);
         cone(r, PAINT, 0xFFB03028, 2, 0, 0, 7.5f, 1.1f, 0.2f, 3.5f, 8);
         for (int i = 0; i < 4; i++) { r.push().rotate(2, i * 90 + 45, 0, 0, 0); box(r, PAINT, 0xFF6A727E, -0.2f, 1, -5.5f, 0.2f, 2.6f, -2.5f); r.pop(); }
@@ -207,6 +212,8 @@ final class HeliModels {
 
     // ================================================================= transport
     static void transport(TransportHeli v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_heli_transport");
+        if (m != null) { transportMesh(v, r, pt, m, AirMesh.far(v, v.cullRadius())); return; }
         float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         float time = v.tickCount + pt;
         float door = Mth.lerp(pt, v.prevDoorProg, v.doorProg);
@@ -280,6 +287,8 @@ final class HeliModels {
 
     // ================================================================= heavy lift (tandem rotor)
     static void heavy(HeavyLift v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_heli_heavy");
+        if (m != null) { heavyMesh(v, r, pt, m, AirMesh.far(v, v.cullRadius())); return; }
         float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         float time = v.tickCount + pt;
         float ramp = Mth.lerp(pt, v.prevDoorProg, v.doorProg);
@@ -344,6 +353,12 @@ final class HeliModels {
         float spool = Mth.clamp(v.rotorSpeed / 50f, 0, 1);
         rotor(r, rot, spool, 57.6f, 54, 3, 96, 5f, 0, false);
         rotor(r, rot + 60f, spool, 66.6f, -62, 3, 96, 5f, 0, true);
+        cable(v, r);
+        navLights(r, v, time, 21.6f, 30, 20, 47, 20);
+        lamp(r, v.flag(VehicleBase.F_ENGINE) ? 0xFFFF2020 : 0xFF5A1010, -1, 64, -78, 1, 66, -76);
+    }
+
+    private static void cable(HeavyLift v, RenderCtx r) {
         // winch cable + hook
         int id = v.hookedId();
         float cable = 16 * (float) HeavyLift.CABLE;
@@ -356,7 +371,96 @@ final class HeliModels {
         box(r, STEEL, 0xFF9AA0A8, 1.2f, -cable - 5f, -1f, 2f, -cable - 1.5f, 1f);
         box(r, STEEL, 0xFF9AA0A8, -2f, -cable - 5f, -1f, 2f, -cable - 4.2f, 1f);
         if (id >= 0) for (int s = -1; s <= 1; s += 2) { r.push().rotate(2, s * 25f, 0, -cable - 2, 0); box(r, STEEL, 0xFF404348, 0, -cable - 1 - 24, -0.4f, 0.8f * s, -cable - 2, 0.4f); r.pop(); }
-        navLights(r, v, time, 21.6f, 30, 20, 47, 20);
-        lamp(r, v.flag(VehicleBase.F_ENGINE) ? 0xFFFF2020 : 0xFF5A1010, -1, 64, -78, 1, 66, -76);
+    }
+
+    // ================================================================= mesh drawings (tools/mesh/aircraft.py); same places for rotors, guns, doors and crew
+    private static float spool(Helicopter v) { return Mth.clamp(v.rotorSpeed / 50f, 0, 1); }
+
+    private static void civilMesh(Helicopter v, RenderCtx r, float pt, Mesh m, boolean far) {
+        float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
+        int accent = mk(v, 0xFF2F6DB5);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "skin", 0xFFF0F2F6, false);
+        AirMesh.part(r, m, far, "trim", accent, false);
+        if (crewed(v)) { pilot(r, 6.6f, 9.1f, 17, 0xFF505A66); pilot(r, -6.6f, 9.1f, 17, 0xFF505A66); }
+        AirMesh.tail(r, m, far, rot, 2.3f, 31, -62, 8);
+        AirMesh.nav(r, v, v.tickCount + pt, 12.1f, 30.4f, -50, 40.9f, -68);
+        markNumber(r, v, 4.1f, 27.4f, -28, 1.0f);
+        AirMesh.rotor(r, m, far, rot, spool(v), 45.6f, -4, 4, 58, 4.4f, false);
+        AirMesh.part(r, m, far, "glass");
+        AirMesh.disc(r, spool(v), 45.6f, -4, 58);
+    }
+
+    private static void attackMesh(AttackHeli v, RenderCtx r, float pt, Mesh m, boolean far) {
+        float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
+        int accent = mk(v, 0xFFB03028);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "mark", accent, false);
+        if (crewed(v)) { pilot(r, 0, 17, 0, 0xFF3C4450); pilot(r, 0, 13, 21, 0xFF3C4450); }
+        for (int s = -1; s <= 1; s += 2) {
+            AirMesh.wheel(r, far, 8.8f * s, 4, 4.7f, 4, 0);
+            if (v.missiles() > (s > 0 ? 0 : 1)) { r.push().translate(30.2f * s, 11, 2); missileMini(r); r.pop(); }
+        }
+        AirMesh.wheel(r, far, 0, 3, -57.5f, 3, 0);
+        AirMesh.tail(r, m, far, rot, 2.2f, 32, -84, 7);
+        float ty = Mth.rotLerp(pt, v.prevTurretYaw, v.turretYaw), gp = Mth.lerp(pt, v.prevGunPitch, v.gunPitch), rc = Mth.lerp(pt, v.prevRecoil, v.recoil);
+        r.push().translate(0, 5.2f, 38.5f).rotate(1, -ty, 0, 0, 0);
+        AirMesh.part(r, m, far, "turret");
+        r.push().rotate(0, gp, 0, 0, 1.2f).translate(0, 0, -rc * 1.6f);
+        AirMesh.part(r, m, far, "gun");
+        if (v.flag(VehicleBase.F_FIRE) && rc > 0.2f) { r.glow(true); cone(r, FLAME, 0xFFFFD060, 2, 0, 0, 16.2f, 0.2f, 1.5f, 4, 6); r.glow(false).noTint(); }
+        r.pop().pop();
+        AirMesh.nav(r, v, v.tickCount + pt, 33.2f, 13.6f, 2, 37.6f, -8);
+        AirMesh.badge(r, 9.7f, 10.3f, 15, 0.6f, accent);
+        markNumber(r, v, 3.2f, 20, -44, 0.8f);
+        AirMesh.rotor(r, m, far, rot, spool(v), 41.6f, -4, 4, 64, 4.2f, false);
+        AirMesh.part(r, m, far, "glass");
+        AirMesh.disc(r, spool(v), 41.6f, -4, 64);
+    }
+
+    private static void transportMesh(TransportHeli v, RenderCtx r, float pt, Mesh m, boolean far) {
+        float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle), dz = -26 * Mth.lerp(pt, v.prevDoorProg, v.doorProg);
+        int accent = mk(v, 0xFF38403A);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "mark", accent, false);
+        for (int s = -1; s <= 1; s += 2) {
+            AirMesh.wheel(r, far, 13.4f * s, 4.4f, -5.3f, 4.4f, 0);
+            AirMesh.wheel(r, far, 7.6f * s, 3.4f, 38.6f, 3.4f, 0);
+            r.push().translate(0, 0, dz);
+            AirMesh.part(r, m, far, s > 0 ? "door_l" : "door_r");
+            r.pop();
+        }
+        if (crewed(v)) { pilot(r, 8, 17, 30.2f, 0xFF4A5240); pilot(r, -8, 17, 30.2f, 0xFF4A5240); }
+        AirMesh.tail(r, m, far, rot, 2.6f, 42, -90, 9.5f);
+        AirMesh.nav(r, v, v.tickCount + pt, 14.3f, 31.4f, -86, 52, -92);
+        AirMesh.badge(r, 14.9f, 18, 21.5f, 0.8f, accent);
+        markNumber(r, v, 6.2f, 30, -52, 1.1f);
+        AirMesh.rotor(r, m, far, rot, spool(v), 44.4f, 2, 4, 73, 4.4f, false);
+        AirMesh.part(r, m, far, "glass");
+        r.push().translate(0, 0, dz);
+        AirMesh.part(r, m, far, "door_glass_l"); AirMesh.part(r, m, far, "door_glass_r");
+        r.pop();
+        AirMesh.disc(r, spool(v), 44.4f, 2, 73);
+    }
+
+    private static void heavyMesh(HeavyLift v, RenderCtx r, float pt, Mesh m, boolean far) {
+        float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
+        int accent = mk(v, 0xFF38403A);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "mark", accent, false);
+        for (int s = -1; s <= 1; s += 2) for (int i = 0; i < 2; i++) AirMesh.wheel(r, far, 20.4f * s, 5, i == 0 ? 31 : -47, 5, 0);
+        if (crewed(v)) { pilot(r, 8, 25.5f, 68, 0xFF4A5240); pilot(r, -8, 25.5f, 68, 0xFF4A5240); }
+        r.push().rotate(0, Mth.lerp(Mth.lerp(pt, v.prevDoorProg, v.doorProg), 68f, -8f), 0, 5, -80);   // foot on the ground, not below it
+        AirMesh.part(r, m, far, "ramp");
+        r.pop();
+        AirMesh.badge(r, 21.3f, 36, 47, 1.1f, accent);
+        markNumber(r, v, 21.2f, 43.6f, -44, 1.3f);
+        cable(v, r);
+        AirMesh.nav(r, v, v.tickCount + pt, 21.4f, 42, 50, 64.4f, -74);
+        AirMesh.rotor(r, m, far, rot, spool(v), 57.6f, 54, 3, 96, 5, false);
+        AirMesh.rotor(r, m, far, rot + 60f, spool(v), 66.6f, -62, 3, 96, 5, true);
+        AirMesh.part(r, m, far, "glass");
+        AirMesh.disc(r, spool(v), 57.6f, 54, 96);
+        AirMesh.disc(r, spool(v), 66.6f, -62, 96);
     }
 }

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.naval;
 
 /** Warship classes. Dimensions in blocks, model space: x = left, y = up from keel, z = forward (bow). */
@@ -57,7 +56,7 @@ public enum WarClass {
         return switch (c) {
             case PATROL -> new float[]{0, 2.6f, -2.2f};
             case CORVETTE -> new float[]{0, 5.5f, -3.5f};
-            case FRIGATE -> new float[]{0, 7.3f, -5.4f};
+            case FRIGATE -> new float[]{0, 7.3f, -3.5f};
             case DESTROYER -> new float[]{0, 7.6f, -2.5f};
             default -> new float[]{0, 3.6f, -3.3f};
         };

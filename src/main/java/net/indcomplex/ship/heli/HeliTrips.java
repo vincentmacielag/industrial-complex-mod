@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship.heli;
 
 import net.indcomplex.aviation.Airports;
@@ -381,6 +380,14 @@ public final class HeliTrips {
 
     private static void off(Entity rider) { moving = true; try { rider.stopRiding(); } finally { moving = false; } }
 
+    static void stepAside(Helicopter e, Vec3 ground, List<ServerPlayer> there) {
+        for (ServerPlayer p : there) {
+            if (p.isSpectator() || p.getVehicle() != null) continue;
+            Vec3 to = e.beside(p, ground, true);
+            if (to != null) p.teleportTo(to.x, to.y, to.z);
+        }
+    }
+
     private static void tell(MinecraftServer sv, Trip t, String s) {
         for (UUID u : t.riders.isEmpty() ? Set.of(t.booker) : t.riders) {
             ServerPlayer p = player(sv, u);
@@ -421,6 +428,8 @@ public final class HeliTrips {
             if (ps.isEmpty()) { fail(sv, t, "nobody was left aboard", false); return; }
             t.riders.retainAll(ps.stream().map(Entity::getUUID).toList());
         }
+        if ((t.phase == Phase.APPROACH || t.phase == Phase.ARRIVE) && t.goal.distanceToSqr(e.position()) < 9)
+            stepAside(e, t.goal, ow.getEntitiesOfClass(ServerPlayer.class, new net.minecraft.world.phys.AABB(t.goal, t.goal).inflate(1.9, 0.5, 1.9).expandTowards(0, 2, 0)));
         switch (t.phase) {
             case APPROACH -> {
                 if (step(ow, e, t.goal)) {
@@ -724,5 +733,5 @@ public final class HeliTrips {
     }
 
     static void onStarted(ServerStartedEvent ev) { TRIPS.clear(); restore(ev.getServer()); }
-    static void onStopped(ServerStoppedEvent ev) { TRIPS.clear(); TEST.clear(); HeliMenu.SPOTS.clear(); }
+    static void onStopped(ServerStoppedEvent ev) { TRIPS.clear(); TEST.clear(); HeliMenu.SPOTS.clear(); PadJob.stopped(); }
 }

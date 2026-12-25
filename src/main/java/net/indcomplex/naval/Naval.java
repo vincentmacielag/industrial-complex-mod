@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.naval;
 
 import net.indcomplex.core.Reg;
@@ -58,11 +57,15 @@ public final class Naval {
     public static final DeferredHolder<EntityType<?>, EntityType<ShellProjectile>> SHELL = Reg.ENTITIES.register("naval_shell",
             () -> EntityType.Builder.<ShellProjectile>of(ShellProjectile::new, MobCategory.MISC).sized(0.4f, 0.4f)
                     .clientTrackingRange(64).updateInterval(1).noSave().fireImmune().build("naval_shell"));
+    public static final DeferredHolder<EntityType<?>, EntityType<ShipMissileEntity>> SHIP_MISSILE = Reg.ENTITIES.register("anti_ship_missile",
+            () -> EntityType.Builder.<ShipMissileEntity>of(ShipMissileEntity::new, MobCategory.MISC).sized(0.6f, 0.6f)
+                    .clientTrackingRange(24).updateInterval(1).noSave().fireImmune().build("anti_ship_missile"));
 
     public static final DeferredItem<ShipItem> PATROL_BOAT_ITEM = Reg.item("patrol_boat", p -> new ShipItem(PATROL_BOAT, p), Reg.Tab.DEFENSE);
     public static final DeferredItem<ShipItem> CARGO_FREIGHTER_ITEM = Reg.item("cargo_freighter", p -> new ShipItem(CARGO_FREIGHTER, p), Reg.Tab.DEFENSE);
     public static final DeferredItem<ShipItem> GUNBOAT_ITEM = Reg.item("gunboat", p -> new ShipItem(GUNBOAT, p), Reg.Tab.DEFENSE);
     public static final DeferredItem<Item> CANNON_SHELL = Reg.item("cannon_shell", Reg.Tab.DEFENSE);
+    public static final DeferredItem<ShipMissileItem> ANTI_SHIP_MISSILE = Reg.item("anti_ship_missile", ShipMissileItem::new, Reg.Tab.DEFENSE);
     public static final DeferredItem<Item> MARINE_ENGINE = Reg.item("marine_engine", Reg.Tab.PARTS);
 
     public static final DeferredBlock<HarborMasterBlock> HARBOR_MASTER = Reg.BLOCKS.register("harbor_master",
@@ -102,5 +105,6 @@ public final class Naval {
         Jobs.register(new Job("cannon_shell", CANNON_SHELL, 8, MachineType.Kind.MUNITIONS, 1, List.of(
                 Job.in(() -> Parts.get("hull_plate").get(), 1), Job.in(() -> net.minecraft.world.item.Items.GUNPOWDER, 4)),
                 20 * 20, null, false));
+        net.indcomplex.core.Checks.add(ShipMissiles.LANE, ShipMissileCheck::run);
     }
 }

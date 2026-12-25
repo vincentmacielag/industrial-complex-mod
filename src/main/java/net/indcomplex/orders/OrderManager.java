@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.orders;
 
 import net.indcomplex.aero.AeroGate;
@@ -98,6 +97,7 @@ public final class OrderManager {
         final List<Task> tasks = new ArrayList<>();
         final Set<BlockPos> containers = new LinkedHashSet<>(), outputs = new LinkedHashSet<>();
         BlockPos crate, dock;
+        final Map<Integer, BlockPos> own = new HashMap<>();   // 040 leadfix: orders of a facility with a Shipping Crate of its own: they go there, not to the one found first
         Set<Item> reserved;              // the crate is a robot's own chest: the items that stay in it (null = everything does)
         Set<BlockPos> linked = Set.of();
         boolean lacking;                 // an order waits for a thing or a machine: look around again now and then
@@ -174,7 +174,7 @@ public final class OrderManager {
         LinkedHashSet<BlockPos> all = new LinkedHashSet<>(v.containers);
         all.addAll(v.outputs);
         for (BlockPos p : all) {
-            if (p.equals(to) && (v.reserved == null || v.reserved.contains(item)) || !ChunkGate.has(v.level, p)) continue;
+            if ((p.equals(to) || v.own.containsKey(o.id) && p.equals(v.crate)) && (v.reserved == null || v.reserved.contains(item)) || !ChunkGate.has(v.level, p)) continue;
             IItemHandler h = supply(v.level, p);
             if (h == null) continue;
             for (int i = 0; i < h.getSlots(); i++) if (h.getStackInSlot(i).is(item)) { out.add(p); break; }
@@ -240,7 +240,7 @@ public final class OrderManager {
     /** Where finished goods go: the Export Dock for exports, else the shipping crate. Null = none. */
     public BlockPos target(Order o) {
         View v = views.get(o.owner);
-        return v == null ? null : o.kind == Order.EXPORT ? v.dock : v.crate;
+        return v == null ? null : o.kind == Order.EXPORT ? v.dock : v.own.getOrDefault(o.id, v.crate);
     }
 
     // ------------------------------------------------------------------ changing
@@ -265,7 +265,7 @@ public final class OrderManager {
 
     // ------------------------------------------------------------------ hired workers
     /** A tending robot or a hired worker who can work on this owner's orders. */
-    boolean hasHands(UUID owner) { return hasRobot(owner) || !Triggers.workersOf(server, owner).isEmpty(); }
+    public boolean hasHands(UUID owner) { return hasRobot(owner) || !Triggers.workersOf(server, owner).isEmpty(); }
     int base(UUID who) { OrderData.Held h = data().held.get(who); return h == null ? 0 : h.base(); }
     /** The part count the task is counted from: the moment the worker really starts it. */
     void rebase(UUID who, int base) { OrderData.Held h = data().held.get(who); if (h != null) { data().held.put(who, new OrderData.Held(h.task(), base)); data().setDirty(); } }
@@ -457,6 +457,32 @@ public final class OrderManager {
 
     public BlockPos crateOf(UUID owner) { View v = views.get(owner); return v == null ? null : v.crate; }
 
+    // 040 parity: below
+    /** Of the has pieces of this item in a crate: how many no open order needs or counts as its own. */
+    public int loose(BlockPos crate, Item item, int has) {
+        int free = has;
+        for (Order o : openOrders()) {
+            if (Prices.item(o.item) != item) continue;
+            BlockPos his = o.kind == Order.MANUAL ? target(o) : crateOf(o.owner);
+            if (his == null) his = settings(o.owner).crate;
+            if (his != null ? !his.equals(crate) : !Sites.mayUse(server.overworld(), o.owner, crate)) continue;   // a stranger's order holds nothing back here
+            // a new order counts what already lies there as not its own the first time it is planned
+            free = o.kind != Order.MANUAL || o.skip < 0 ? 0 : Math.min(free, o.skipAt == crate.asLong() ? o.skip : has);
+        }
+        return Math.max(0, free);
+    }
+
+    /** n of the loose pieces were sold out of the crate: the open orders go on counting from what is left. */
+    public void took(BlockPos crate, Item item, int n) {
+        for (Order o : openOrders()) {
+            if (o.kind != Order.MANUAL || o.skip < 0 || o.skipAt != crate.asLong() || Prices.item(o.item) != item) continue;
+            o.skip = Math.max(0, o.skip - n);
+            o.seen = Math.max(0, o.seen - n);
+            o.held = Math.max(0, o.held - n);
+            data().setDirty();
+        }
+    }
+
     public boolean hasCrate(net.minecraft.server.level.ServerPlayer p) { return findCrate(p) != null; }
 
     private BlockPos findCrate(net.minecraft.server.level.ServerPlayer p) {
@@ -502,7 +528,7 @@ public final class OrderManager {
         OrderData d = data();
         Item it = Prices.item(item);
         if (it == null || !Planner.makeable(it) || !hasHands(owner)) return null;
-        if (net.indcomplex.machine.PlateMill.rolled(it) && !net.indcomplex.economy.OrderPay.equipped(server, server.getPlayerList().getPlayer(owner), Prices.idOf(it))) return null;
+        if (net.indcomplex.machine.PlateMill.rolled(it) && !net.indcomplex.hq.my.PlantDesk.rolls(server, owner) && !net.indcomplex.economy.OrderPay.equipped(server, server.getPlayerList().getPlayer(owner), Prices.idOf(it))) return null;
         Order o = new Order();
         o.owner = owner; o.kind = kind; o.item = Prices.idOf(it); o.qty = qty;
         if (kind == Order.MANUAL) {
@@ -1325,6 +1351,23 @@ public final class OrderManager {
             }
         }
 
+        // 040 leadfix: below - a facility's own crate takes its orders; counted apart, so nothing is seen twice
+        Map<BlockPos, Count> ownCrates = new LinkedHashMap<>();
+        v.own.clear();
+        if (lv == server.overworld()) for (Order o : list) {
+            BlockPos own1 = o.state.over() ? null : net.indcomplex.hq.my.PlantDesk.crateOf(server, o, crate);
+            // what already lies in another crate for this order stays there, and the order with it
+            if (own1 == null || v.containers.contains(own1) || o.skip >= 0 && o.skipAt != own1.asLong() && o.held > o.skip) continue;
+            if (!ChunkGate.has(lv, own1)) { v.own.put(o.id, own1); continue; }   // not loaded is not empty
+            IItemHandler h = Links.handler(lv, own1);
+            if (h == null) continue;
+            v.own.put(o.id, own1);
+            if (ownCrates.containsKey(own1)) continue;
+            Count in = new Count();
+            for (int i = 0; i < h.getSlots(); i++) if (!h.getStackInSlot(i).isEmpty()) in.add(h.getStackInSlot(i));
+            ownCrates.put(own1, in);
+        }
+
         // what claimed tasks are still going to make
         for (OrderData.Held h : d.held.values()) {
             Task t = h.task();
@@ -1337,7 +1380,8 @@ public final class OrderManager {
             print.append(t.key()).append(sets).append('|');
         }
 
-        print.append(stock).append(stock.checked).append('#').append(inCrate).append('#').append(Arrays.toString(ledger.inserts)).append(crate).append(dock).append(linked).append(v.operated.keySet()).append(mySettings.pauseAll);
+        print.append(stock).append(stock.checked).append('#').append(inCrate).append('#').append(Arrays.toString(ledger.inserts)).append(crate).append(dock).append(linked).append(v.operated.keySet()).append(mySettings.pauseAll).append(v.own);
+        ownCrates.values().forEach(x -> print.append('+').append(x));
         ContractBoard board = ContractBoard.get(server);
         for (Order o : list) {
             ContractBoard.Contract c = o.contractId < 0 ? null : board.find(o.contractId);
@@ -1365,8 +1409,15 @@ public final class OrderManager {
         v.base = ledger.copy();
         v.spots = spots;
         Set<BlockPos> used = new HashSet<>();
-        Map<Item, Integer> freed = new HashMap<>();   // left in the crate by manual orders finished in this pass
+        Map<BlockPos, Map<Item, Integer>> freedAt = new HashMap<>();   // left in the crate by manual orders finished in this pass
         for (Order o : list) {
+            // 040 leadfix: the crate this order goes to
+            boolean apart = v.own.containsKey(o.id);
+            BlockPos oCrate = apart ? v.own.get(o.id) : crate;
+            Count oIn = apart ? ownCrates.getOrDefault(oCrate, new Count()) : inCrate;
+            boolean oRead = apart ? ownCrates.containsKey(oCrate) : crateRead;
+            Map<Item, Integer> freed = freedAt.computeIfAbsent(oCrate == null ? BlockPos.ZERO : oCrate, k -> new HashMap<>());
+            if (apart && oRead && o.skip >= 0 && o.skipAt != oCrate.asLong()) { o.skip = -1; o.held = 0; }   // it moves here with nothing delivered: counted from what lies here now
             Item item = Prices.item(o.item);
             if (item == null) { end(o, Order.State.CANCELLED, "That part is not there any more"); continue; }
             ContractBoard.Contract c = o.contractId < 0 ? null : board.find(o.contractId);
@@ -1374,33 +1425,35 @@ public final class OrderManager {
             if (o.contractId >= 0 && Ship.inTransit(server, o.contractId)) { set(o, Order.State.SHIPPING, "Shipping"); continue; }
             if (o.state == Order.State.SHIPPING) o.state = Order.State.PLANNING;   // the shipment is gone, the contract is not
             // a paused order keeps its parts in the crate: the orders after it must not take them for their own
-            if (o.paused || mySettings.pauseAll) { inCrate.take(item, o.held, -1); set(o, o.state, "Paused"); continue; }
-            if (!o.noWay.isEmpty()) { inCrate.take(item, o.held, -1); o.trouble = "way"; set(o, Order.State.BLOCKED, o.noWay); continue; }
+            if (o.paused || mySettings.pauseAll) { oIn.take(item, o.held, -1); set(o, o.state, "Paused"); continue; }
+            if (!o.noWay.isEmpty()) { oIn.take(item, o.held, -1); o.trouble = "way"; set(o, Order.State.BLOCKED, o.noWay); continue; }
+            // 040 leadfix: what lies in there is not known now: nothing is made a second time
+            if (apart && !oRead) { o.trouble = "target"; set(o, Order.State.BLOCKED, "The shipping crate at " + Where.at(oCrate) + " is too far away from everybody. Go there and it goes on"); continue; }
             int want = o.qty - (o.kind == Order.EXPORT && c != null ? c.delivered : 0);
             int skipped = 0;
-            if (o.kind == Order.MANUAL && crate != null && crateRead) {
-                int has = inCrate.total(item);
+            if (o.kind == Order.MANUAL && oCrate != null && oRead) {
+                int has = oIn.total(item);
                 if (o.skip < 0) o.skip = has + freed.getOrDefault(item, 0);
                 // taken out of the crate: that comes off what was not this order's first
-                else if (o.skipAt == crate.asLong() && has < o.seen) o.skip = Math.max(0, o.skip - (o.seen - has));
-                if (o.seen != has || o.skipAt != crate.asLong()) { o.seen = has; o.skipAt = crate.asLong(); data().setDirty(); }
-                // what an order finished in this pass left is already off inCrate: not a second time, or this one's own parts go with it
-                skipped = inCrate.take(item, Math.max(0, o.skip - freed.getOrDefault(item, 0)), -1);
+                else if (o.skipAt == oCrate.asLong() && has < o.seen) o.skip = Math.max(0, o.skip - (o.seen - has));
+                if (o.seen != has || o.skipAt != oCrate.asLong()) { o.seen = has; o.skipAt = oCrate.asLong(); data().setDirty(); }
+                // what an order finished in this pass left is already off oIn: not a second time, or this one's own parts go with it
+                skipped = oIn.take(item, Math.max(0, o.skip - freed.getOrDefault(item, 0)), -1);
             }
-            int loaded = o.kind == Order.EXPORT ? 0 : inCrate.take(item, want, o.minGrade);
-            if (crateRead && o.held != skipped + loaded) { o.held = skipped + loaded; data().setDirty(); }
+            int loaded = o.kind == Order.EXPORT ? 0 : oIn.take(item, want, o.minGrade);
+            if (oRead && o.held != skipped + loaded) { o.held = skipped + loaded; data().setDirty(); }
             int loose = stock.take(item, want - loaded, o.minGrade);
             Planner.Ledger.take(ledger.stock, item, loose);
             int made = Planner.Ledger.take(ledger.coming, item, want - loaded - loose);
             int need = want - loaded - loose - made;
             v.need.put(o.id, new int[]{Math.max(0, need), loose, made});
             String noTarget = o.kind == Order.EXPORT ? (dock == null ? "No Export Dock you placed within " + RANGE + " blocks of the machines" : "")
-                    : crate == null ? needsCrate(owner) : "";
+                    : oCrate == null ? needsCrate(owner) : "";
             if (loaded >= want) {
                 if (o.kind == Order.MANUAL) { freed.merge(item, o.held, Integer::sum); finish(o, "Order ready: " + what(o) + " in the shipping crate."); continue; }
                 if (!o.told) { o.told = true; data().setDirty(); Bank.tell(server, owner, "Order ready: " + what(o) + " is in the shipping crate.", true); }
-                if (o.shipProblem.isEmpty()) set(o, Order.State.LOADING, robots.isEmpty() && o.contractId >= 0 && o.kind != Order.EXPORT && crate != null
-                        ? "Ready in the crate at " + Where.at(crate) + ", book shipping there" : "Ready in the crate");
+                if (o.shipProblem.isEmpty()) set(o, Order.State.LOADING, robots.isEmpty() && o.contractId >= 0 && o.kind != Order.EXPORT && oCrate != null
+                        ? "Ready in the crate at " + Where.at(oCrate) + ", book shipping there" : "Ready in the crate");
                 else { o.trouble = "ship"; set(o, Order.State.BLOCKED, o.shipProblem); }
                 continue;
             }
@@ -1416,7 +1469,7 @@ public final class OrderManager {
                     }
                     if (!room) noTarget = "Finished parts are in the " + pm.machineType().display + ", put a chest next to it or take them out";
                 }
-                BlockPos to = o.kind == Order.EXPORT ? dock : crate;
+                BlockPos to = o.kind == Order.EXPORT ? dock : oCrate;
                 if (noTarget.isEmpty() && to != null && v.level != null) {
                     var h = net.indcomplex.automation.Links.handler(v.level, to);
                     if (h != null && AutomatonEntity.fits(h, new ItemStack(item)) <= 0) noTarget = "The " + (o.kind == Order.EXPORT ? "dock" : "shipping crate") + " at " + Where.at(to) + " is full: make room";
@@ -1428,7 +1481,7 @@ public final class OrderManager {
             if (need <= 0) { set(o, Order.State.MAKING, "Making " + what(o)); continue; }
             if (o.minGrade >= 0 && stock.rejects(item, o.minGrade) >= 2 * o.qty) { o.trouble = "grade"; set(o, Order.State.BLOCKED, "Parts keep coming out below grade " + "ABC".charAt(Math.min(2, o.minGrade))); continue; }
             // medicine without the mark lying in the crate or the supply chest: say why it is left there
-            String shop = o.minGrade >= 0 && net.indcomplex.economy.PharmaOrders.medicine(o.item) && inCrate.unmarked(item) + stock.unmarked(item) > 0
+            String shop = o.minGrade >= 0 && net.indcomplex.economy.PharmaOrders.medicine(o.item) && oIn.unmarked(item) + stock.unmarked(item) > 0
                     ? "; clean room made only, the shop medicine here does not count" : "";
             Planner.Ledger before = ledger.copy();
             Set<BlockPos> mineUsed = solo ? new HashSet<>(used) : used;

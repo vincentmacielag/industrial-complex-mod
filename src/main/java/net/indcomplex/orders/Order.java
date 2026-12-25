@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.orders;
 
 import net.minecraft.nbt.CompoundTag;
@@ -43,7 +42,7 @@ public final class Order {
     public String shipMethod = "";     // "" = pick the cheapest that arrives in time
     public boolean buyMissing, paused;
     public int skip = -1;              // manual orders: pieces in the crate that are not this order's (leftovers, earlier orders)
-    long skipAt;                       // the crate that count belongs to
+    public long skipAt;                     // the crate that count belongs to
     int seen, held;                    // what was in the crate at this order's turn; what the order claims of it
     boolean told;
 

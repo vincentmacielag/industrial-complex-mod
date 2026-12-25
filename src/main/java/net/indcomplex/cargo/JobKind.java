@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.cargo;
 
 /** HAUL: company cargo by truck, yard to the line's ship (port) or the air firm's plane (airport). BRING: own goods by truck

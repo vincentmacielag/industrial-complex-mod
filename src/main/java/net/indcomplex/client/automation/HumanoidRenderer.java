@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.automation;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -39,6 +38,7 @@ public class HumanoidRenderer extends EntityRenderer<HumanoidRobotEntity> {
 
     /** Model space: 16 units = 1 block, x 8 / z 8 is the middle, front = +z. */
     public static void body(RenderCtx r, float swing, float arm, float other, int glow) {
+        if (RobotMeshes.humanoid(r, swing, arm, arm * other, glow)) return;
         for (int s = -1; s <= 1; s += 2) {
             float cx = 8 + s * 2.5f;
             r.push();

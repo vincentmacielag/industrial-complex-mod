@@ -6,12 +6,13 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.automation;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.indcomplex.automation.ConveyorBE;
 import net.indcomplex.automation.ConveyorBlock;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
@@ -87,6 +88,17 @@ public class ConveyorRenderer implements BlockEntityRenderer<ConveyorBE> {
 
     /** The belt itself in local coordinates (front = +z, length L). */
     private static void body(RenderCtx r, float L, float phase, boolean openL, boolean openR) {
+        Mesh m = MeshDraw.pick("props");
+        if (m != null) {
+            boolean far = MeshDraw.far(r, 20);
+            MeshDraw.part(r, m, far, "cv");
+            MeshDraw.part(r, m, far, openL ? "cv_lo" : "cv_l");
+            MeshDraw.part(r, m, far, openR ? "cv_ro" : "cv_r");
+            cleats(r, L, phase);
+            r.sprite("red_button").glow(true).box(0.6f, 5.6f, 1.2f, 1.2f, 6.2f, 2f);
+            r.glow(false);
+            return;
+        }
         // frame
         r.sprite("paint_dark").box(1.5f, 0, 0, 14.5f, 2.6f, L);
         // support cross-members underneath
@@ -98,17 +110,21 @@ public class ConveyorRenderer implements BlockEntityRenderer<ConveyorBE> {
         r.sprite("steel_bare").box(0, 5.6f, 0, 1.8f, 6f, L, 2).box(14.2f, 5.6f, 0, 16, 6f, L, 2);
         // belt surface + moving cleats
         r.sprite("rubber_black").box(1.8f, 2.6f, 0, 14.2f, 4.3f, L);
-        r.sprite("steel_bare");
-        for (float z = phase - 4f; z < L; z += 4f) {
-            float z0 = Math.max(0, z), z1 = Math.min(L, z + 1f);
-            if (z1 > z0) r.box(2.1f, 4.3f, z0, 13.9f, 4.9f, z1);
-        }
+        cleats(r, L, phase);
         // end rollers
         r.sprite("chrome").cylinder(0, 8, 3.4f, 1.6f, 1.7f, 12.4f, 10).cylinder(0, 8, 3.4f, L - 1.6f, 1.7f, 12.4f, 10);
         // motor drum on the output end + status LED
         r.sprite("paint_dark").box(5, 0.5f, L - 0.2f, 11, 2.4f, L + 0.001f, 8);
         r.sprite("red_button").glow(true).box(0.6f, 5.6f, 1.2f, 1.2f, 6.2f, 2f);
         r.glow(false);
+    }
+
+    private static void cleats(RenderCtx r, float L, float phase) {
+        r.sprite("steel_bare");
+        for (float z = phase - 4f; z < L; z += 4f) {
+            float z0 = Math.max(0, z), z1 = Math.min(L, z + 1f);
+            if (z1 > z0) r.box(2.1f, 4.3f, z0, 13.9f, 4.9f, z1);
+        }
     }
 
     @Override public boolean shouldRenderOffScreen(ConveyorBE be) { return false; }

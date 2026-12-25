@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.chips;
 
 import net.indcomplex.machine.MachineType;
@@ -67,7 +66,18 @@ public enum FabRole {
             "Builds tanks, fairings, satellites and spacecraft sections", "no tank or satellite is built"),
     RK_MACHINIST(Plant.ROCKET, "rk_machinist", "Rocket Machinist", 600, "machinist", "", "*",
             "Makes the chambers, pumps, nozzles and other parts on your other machines", "parts have to be bought or made by others"),
-    RK_HANDLER(Plant.ROCKET, "rk_handler", "Pad Stores Clerk", 350);
+    RK_HANDLER(Plant.ROCKET, "rk_handler", "Pad Stores Clerk", 350),
+
+    // 040 parity: the plate mill
+    ML_ROLL(Plant.MILL, "ml_roll", "Rolling Mill Operator", 450, "smelter_worker", "kind:ROLL", "",
+            "Rolls ingots into plate on the Plate Rolling Mill", "no plate is rolled"),
+    ML_HANDLER(Plant.MILL, "ml_handler", "Plate Yard Clerk", 350),
+    // 040 parity2: below - ingot mill
+    ING_FURNACE(Plant.INGOT, "ing_furnace", "Furnace Operator", 450, "smelter_worker", "", "",
+            "Loads ore and fuel from the chests by the furnace and takes the ingots out", "nothing is melted"),
+    ING_BUYER(Plant.INGOT, "ing_buyer", "Ore and Fuel Buyer", 400, "exec", "", "",
+            "Buys ore and coal into the chests, up to the amount you set for a game day", "you bring the ore and coal"),
+    ING_HANDLER("ing_handler", Plant.INGOT, "Ingot Yard Clerk", 350, "Sells the ingots you tick from the shipping crate", "you sell the ingots yourself");
 
     /** The kind of factory: its crew, the machines that make it one, and what can be ordered (nothing for weapons). */
     public enum Plant {
@@ -75,7 +85,14 @@ public enum FabRole {
         COMPUTER("Computer Plant", "computer", 4, "boxed_cpu ram_kit graphics_card laptop gaming_desktop workstation loaded_server_rack desktop_computer compute_server storage_server"),
         PHARMA("Pharma Plant", "medicine", 4, "allergy_tablets rehydration_salts saline_vials vaccine_vials injector_pens painkillers antidote trauma_kit adrenaline_shot stim_shot"),
         JET("Jet Factory", "aircraft", 1, "turbofan_ti_engine turbofan_cf_engine civil_plane private_jet passenger_airliner business_jet airliner"),
-        ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine comms_satellite gps_satellite orbital_rocket");
+        ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine comms_satellite gps_satellite orbital_rocket"),
+        /** 040 parity. Keep it last: a place is named after the first kind it has. */
+        MILL("Plate Mill", "plate", 8, "steel_plate aluminum_plate titanium_plate inconel_plate"),
+        /** 040 parity2: furnaces. Has no machines with orders: its desk runs it (hq.my.Ingots). */
+        INGOT("Ingot Mill", "ingot", 16, "");
+
+        /** 040 parity2: metal works that many workshops also have; such a place stays a workshop when more stands on it. */
+        public boolean metal() { return this == MILL || this == INGOT; }
 
         public final String title, word;
         /** How many runs of the last job one press of Make orders. */
@@ -96,6 +113,8 @@ public enum FabRole {
                 case PHARMA -> t.kind == PHARMALAB || t.kind == MachineType.Kind.PHARMA;
                 case JET -> t.kind == JETASM || t.kind == JIG;
                 case ROCKET -> t.kind == ROCKASM || t.kind == FIRE;
+                case MILL -> t.kind == MachineType.Kind.ROLL;
+                case INGOT -> false;   // furnaces are on their own list
             };
         }
 
@@ -131,6 +150,11 @@ public enum FabRole {
         this.plant = plant; this.id = id; this.title = title; this.wage = wage; this.skin = "machinist"; this.kinds = Set.of(); this.extra = Set.of();
         this.does = "Carries goods between the chests and machines, and finished goods to the shipping crate";
         this.without = "goods move only through chests touching the machines"; this.porter = true; this.own = ""; this.support = "";
+    }
+
+    FabRole(String id, Plant plant, String title, int wage, String does, String without) {
+        this.plant = plant; this.id = id; this.title = title; this.wage = wage; this.skin = "machinist"; this.kinds = Set.of(); this.extra = Set.of();
+        this.does = does; this.without = without; this.porter = true; this.own = ""; this.support = "";
     }
 
     /** One of this role's own machines (not for the chip fab, which goes by {@link #kinds}). */

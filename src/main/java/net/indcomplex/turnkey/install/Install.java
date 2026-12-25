@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.turnkey.install;
 
 import net.indcomplex.business.Business;
@@ -134,11 +133,46 @@ public final class Install {
             for (int z = a.getZ() >> 4; z <= b.getZ() >> 4; z++) if (!lv.hasChunk(x, z)) return false;
         return true;
     }
+    private static final net.minecraft.server.level.TicketType<net.minecraft.world.level.ChunkPos> LOOK =
+            net.minecraft.server.level.TicketType.create("indcomplex_install_look", java.util.Comparator.comparingLong(net.minecraft.world.level.ChunkPos::toLong), 600);
+    static void reach(MinecraftServer s, Target t) {
+        if (!t.built) return;
+        ServerLevel lv = s.overworld();
+        ConstructData.Site c = ConstructData.get(lv).sites.get(t.site);
+        if (c == null) return;
+        java.util.Set<Long> need = new java.util.LinkedHashSet<>();
+        for (Spot spot : Rooms.spots(lv, t.piece, t.tier, t.style)) {
+            Placed at = at(s, c, spot);
+            if (at == null) continue;
+            for (int x = at.min().getX() >> 4; x <= at.max().getX() >> 4; x++)
+                for (int z = at.min().getZ() >> 4; z <= at.max().getZ() >> 4; z++) need.add(net.minecraft.world.level.ChunkPos.asLong(x, z));
+        }
+        for (long k : need) {
+            var cp = new net.minecraft.world.level.ChunkPos(k);
+            lv.getChunkSource().addRegionTicket(LOOK, cp, 0, cp);
+            lv.getChunk(cp.x, cp.z);
+        }
+    }
     static boolean filled(MinecraftServer s, Target t, Spot spot) {
         if (!t.built) return false;
         ConstructData.Site c = ConstructData.get(s.overworld()).sites.get(t.site);
         Placed at = c == null ? null : at(s, c, spot);
         return at != null && loaded(s.overworld(), at.min(), at.max()) && Spots.filled(s.overworld(), at);
+    }
+
+    /** 040 leadfix: "" = the installer finds the spot free, else what stands in it. A building that is not loaded or not up yet counts as free. */
+    static String blocked(MinecraftServer s, Target t, Spot spot) {
+        if (!t.built) return "";
+        ServerLevel lv = s.overworld();
+        ConstructData.Site c = ConstructData.get(lv).sites.get(t.site);
+        Placed at = c == null ? null : at(s, c, spot);
+        if (at == null || !loaded(lv, at.min(), at.max())) return "";
+        MachineType type = BuiltInRegistries.BLOCK.get(ResourceLocation.parse(spot.item())) instanceof MultiblockControllerBlock ? Rooms.type(spot.item()) : null;
+        for (BlockPos q : type == null ? List.of(at.min()) : Multiblock.cells(origin(at.min(), at.facing(), type), at.facing(), type)) {
+            BlockState now = lv.getBlockState(q);
+            if (!now.isAir() && !(now.canBeReplaced() && now.getFluidState().isEmpty())) return now.getBlock().getName().getString() + " at " + q.getX() + ", " + q.getY() + ", " + q.getZ();
+        }
+        return "";
     }
 
     // ------------------------------------------------------------------ buying
@@ -163,13 +197,14 @@ public final class Install {
                 ConstructData.Site c = ConstructData.get(s.overworld()).sites.get(t.site);
                 if (c == null || !may(p, c)) return "That building is not yours.";
             }
+            reach(s, t);
             for (Spot spot : Rooms.spots(s.overworld(), t.piece, t.tier, t.style)) {
-                if (!matches(spot, t.piece, ids) || spot.auto() || price(spot) <= 0 || line(d, t, spot.id()) != null || filled(s, t, spot)) continue;
+                if (!matches(spot, t.piece, ids) || spot.auto() || price(spot) <= 0 || line(d, t, spot.id()) != null || filled(s, t, spot) || !blocked(s, t, spot).isEmpty()) continue;
                 picks.add(new Pick(t, spot));
                 total += total(spot);
             }
         }
-        if (picks.isEmpty()) return "Nothing to buy there: those spots are filled, already ordered or have no free place.";
+        if (picks.isEmpty()) return "Nothing to buy there: those spots are filled, already ordered or not free.";
         Account a = Account.charge(p, total, "Equipment with installation: " + picks.size() + " items");
         if (a == null) return (Business.payerOf(p).isEmpty() ? "You need $" : Business.nameOf(Business.payerOf(p)) + " needs $") + String.format("%,d", total) + " for the equipment."
                 + (Business.payerOf(p).isEmpty() ? "" : " Put money in with the Company bank app.");

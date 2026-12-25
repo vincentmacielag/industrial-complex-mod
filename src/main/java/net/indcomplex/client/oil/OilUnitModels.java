@@ -6,9 +6,10 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.oil;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 
 public final class OilUnitModels {
@@ -28,6 +29,50 @@ public final class OilUnitModels {
             default -> 0xFF3A4047;
         };
     }
+
+    // ------------------------------------------------------------------ the meshes (tools/mesh/oil.py); null = draw the boxes below
+
+    private static Mesh mesh() { return MeshDraw.pick("oil"); }
+
+    /** from the middle of the unit, so that a big one is near on all its sides */
+    private static boolean far(RenderCtx r, float w, float d) {
+        r.push().translate(w / 2, 16, d / 2);
+        boolean f = MeshDraw.far(r, 24 + w / 32);
+        r.pop();
+        return f;
+    }
+
+    /** pump coupling, turning */
+    private static void coupling(RenderCtx r, Mesh m, boolean far, float x, float z, float t) {
+        if (far) return;
+        r.push().translate(x + 2.3f, 9, z).rotate(0, t * 40, 0, 0, 0);
+        MeshDraw.part(r, m, false, "coupling");
+        r.pop();
+    }
+
+    /** the two fans of an air cooler */
+    private static void fans(RenderCtx r, Mesh m, boolean far, float x0, float x1, float z0, float z1, float y, float t) {
+        float rad = Math.min((x1 - x0) / 4, (z1 - z0) / 2) - 2;
+        for (int k = 0; k < 2; k++) {
+            r.push().translate(x0 + (x1 - x0) * (k == 0 ? 0.27f : 0.73f), y + 12.6f, (z0 + z1) / 2).rotate(1, t * (k == 0 ? 33 : -29), 0, 0, 0).scale(rad / 10);
+            MeshDraw.part(r, m, far, "fan");
+            r.pop();
+        }
+    }
+
+    /** lit screen and stack lamp of a mesh cabinet */
+    private static void lampsOf(RenderCtx r, float x, float z, int lamp) {
+        r.noTint().sprite("control_screen").glow(lamp == 1 || lamp == 2).box(x - 8, 12, z + 3, x + 8, 24, z + 3.6f, 8);
+        r.glow(false);
+        for (int i = 0; i < 3; i++) {
+            boolean lit = lamp == 3 - i;
+            paint(r, lit ? LAMPS[i] : 0xFF4A4F55);
+            r.glow(lit).cylinder(1, x + 7.5f, 37.8f + i * 4, z, 2.1f, 3.6f, 10);
+            r.glow(false);
+        }
+        done(r);
+    }
+    private static final int[] LAMPS = {0xFFE23A2E, 0xFFF2B01E, 0xFF35D35F};
 
     // ------------------------------------------------------------------ parts
 
@@ -187,6 +232,21 @@ public final class OilUnitModels {
 
     /** 15 x 13 x 24: atmospheric and vacuum columns, fired heater with stack, air cooler, desalter drum, pumps */
     public static void crude(RenderCtx r, float t, int lamp) {
+        Mesh m = mesh();
+        if (m != null) {
+            boolean far = far(r, 240, 208);
+            MeshDraw.part(r, m, far, "crude");
+            for (float x : new float[]{166, 196}) {
+                r.noTint().sprite("carbon").box(x, 30, 176, x + 20, 48, 177);
+                r.sprite(lamp == 1 ? "flame" : "carbon").glow(lamp == 1).box(x + 3, 33, 177, x + 17, 45, 177.6f, 8);
+                r.glow(false);
+            }
+            fans(r, m, far, 92, 148, 96, 136, 78, t);
+            coupling(r, m, far, 128, 186, t);
+            coupling(r, m, far, 156, 186, t);
+            lampsOf(r, 40, 194, lamp);
+            return;
+        }
         pad(r, 240, 208);
         column(r, 56, 64, 26, 340, ORANGE, 96, 184, 272, 340);
         column(r, 128, 56, 18, 240, ORANGE, 112, 240);
@@ -231,6 +291,17 @@ public final class OilUnitModels {
 
     /** 13 x 11 x 20: cat cracker - regenerator on legs, tall reactor, sloped riser, cyclone stack, air blower */
     public static void gasoline(RenderCtx r, float t, int lamp) {
+        Mesh m = mesh();
+        if (m != null) {
+            boolean far = far(r, 208, 176);
+            MeshDraw.part(r, m, far, "gasoline");
+            r.push().translate(148, 19, 149.6f).rotate(2, t * 24, 0, 0, 0);
+            MeshDraw.part(r, m, far, "wheel");
+            r.pop();
+            coupling(r, m, far, 108, 162, t);
+            lampsOf(r, 36, 158, lamp);
+            return;
+        }
         pad(r, 208, 176);
         paint(r, DARK);
         for (float x : new float[]{26, 82}) for (float z : new float[]{42, 98}) {
@@ -292,6 +363,23 @@ public final class OilUnitModels {
 
     /** 13 x 11 x 16: hydrotreater - two reactors, separator drum, open compressor shed with a working piston set */
     public static void diesel(RenderCtx r, float t, int lamp) {
+        Mesh m = mesh();
+        if (m != null) {
+            boolean far = far(r, 208, 176);
+            MeshDraw.part(r, m, far, "diesel");
+            for (int i = 0; i < 3; i++) {
+                float x = 140 + i * 16, up = (float) Math.sin(t * 0.55f + i * 2.1f) * 4;
+                MeshDraw.moved(r, m, far, "cylinder", x, 20.6f, 124);
+                MeshDraw.moved(r, m, far, "piston", x, 25 + up, 124);
+            }
+            r.push().translate(160, 24, 146).rotate(2, t * 20, 0, 0, 0);
+            MeshDraw.part(r, m, far, "flywheel");
+            r.pop();
+            fans(r, m, far, 132, 190, 20, 74, 84, t);
+            coupling(r, m, far, 94, 140, t);
+            lampsOf(r, 32, 164, lamp);
+            return;
+        }
         pad(r, 208, 176);
         column(r, 45, 51, 23, 176, GREEN, 96, 176);
         column(r, 112, 51, 23, 208, GREEN, 96, 208);
@@ -338,6 +426,15 @@ public final class OilUnitModels {
 
     /** 11 x 11 x 18: fractionator, hydrogen ball on legs, treating drum */
     public static void jet(RenderCtx r, float t, int lamp) {
+        Mesh m = mesh();
+        if (m != null) {
+            boolean far = far(r, 176, 176);
+            MeshDraw.part(r, m, far, "jet");
+            coupling(r, m, far, 100, 154, t);
+            coupling(r, m, far, 148, 154, t);
+            lampsOf(r, 36, 158, lamp);
+            return;
+        }
         pad(r, 176, 176);
         column(r, 48, 48, 22, 240, BLUE, 80, 160, 240);
         float cx = 120, cz = 56, cy = 76, R = 34;
@@ -369,6 +466,25 @@ public final class OilUnitModels {
 
     /** 7 x 5 x 5: filling gantry with three heads over drums moving along a roller table */
     public static void filler(RenderCtx r, float t, int lamp) {
+        Mesh m = mesh();
+        if (m != null) {
+            boolean far = far(r, 112, 80);
+            MeshDraw.part(r, m, far, "filler");
+            for (float x = 6; x < 108; x += 7) {
+                r.push().translate(x, 9, 47).rotate(2, t * 12, 0, 0, 0);
+                MeshDraw.part(r, m, far, "roller");
+                r.pop();
+            }
+            float go = (t % 60) < 20 ? (t % 60) / 20f * 30 : 0;
+            for (int i = -1; i < 3; i++) {
+                float x = 24 + i * 30 + go;
+                if (x >= 10 && x <= 102) { r.push().translate(x, 11.2f, 47); MeshDraw.part(r, m, far, "barrel", 0xFF3F74B5, false); r.pop(); }
+            }
+            float down = (t % 60) >= 24 && lamp == 1 ? 8 : 0;
+            for (int i = 0; i < 3; i++) MeshDraw.moved(r, m, far, "spout", 24 + i * 30, 52 - down, 47);
+            lampsOf(r, 96, 72, lamp);
+            return;
+        }
         pad(r, 112, 80);
         paint(r, SILVER);
         r.box(4, 0, 19, 12, 62, 29).box(100, 0, 19, 108, 62, 29).box(4, 56, 19, 108, 64, 29);
@@ -414,6 +530,15 @@ public final class OilUnitModels {
     public static void tank(RenderCtx r, float fill, int product, String look) {
         float cx = 120, cz = 120, R = 106, H = 168;
         int c = product < 0 ? SILVER : PRODUCT[product % PRODUCT.length];
+        Mesh m = mesh();
+        if (m != null) {
+            boolean far = far(r, 240, 240);
+            MeshDraw.part(r, m, far, "tank");
+            MeshDraw.part(r, m, far, "tank_colour", c, false);
+            MeshDraw.part(r, m, far, "tank_trim", trim(look), false);
+            level(r, cx + 52, cz + (float) Math.sqrt(R * R - 52 * 52) + 1, 16, 112, fill, c);
+            return;
+        }
         shell(r, "concrete", -1, cx, cz, R + 6, 0, 8, 40);
         head(r, "concrete", -1, cx, cz, 8, R + 6, R, 0.6f, 40);
         shell(r, "paint_light", WHITE, cx, cz, R, 8, H, 40);
@@ -449,12 +574,7 @@ public final class OilUnitModels {
         r.box(gx - 4, y0 - 2, z - 3, gx + 4, y0, z + 3).box(gx - 4, y1, z - 3, gx + 4, y1 + 2, z + 3);
         r.box(gx - 3, y0, z - 2, gx - 2, y1, z + 1.6f).box(gx + 2, y0, z - 2, gx + 3, y1, z + 1.6f);
         done(r);
-        if (fill > 0.002f) {
-            paint(r, c == PRODUCT[0] ? 0xFF6B5A48 : c);
-            r.glow(true).box(gx - 2, y0, z - 1, gx + 2, y0 + (y1 - y0) * Math.min(1, fill), z + 1.8f, 8);
-            r.glow(false);
-            done(r);
-        }
+        level(r, gx, z, y0, y1, fill, c);
         paint(r, WHITE);
         for (int i = 0; i <= 4; i++) {
             float y = y0 + (y1 - y0) * i / 4f;
@@ -471,6 +591,16 @@ public final class OilUnitModels {
         r.sprite("paint_red").cylinder(1, 66, 28, front + 1, 6, 1.6f, 12).cylinder(1, 66, 24, front + 1, 1.4f, 8, 8);
         pipeX(r, SILVER, cx + R - 4, 240, 24, cz, 5);
         r.sprite("paint_red").cylinder(1, cx + R + 6, 34, cz, 5, 1.6f, 12).cylinder(1, cx + R + 6, 30, cz, 1.4f, 8, 8);
+    }
+
+    /** the glowing column in the level gauge */
+    private static void level(RenderCtx r, float gx, float z, float y0, float y1, float fill, int c) {
+        if (fill > 0.002f) {
+            paint(r, c == PRODUCT[0] ? 0xFF6B5A48 : c);
+            r.glow(true).box(gx - 2, y0, z - 1, gx + 2, y0 + (y1 - y0) * Math.min(1, fill), z + 1.8f, 8);
+            r.glow(false);
+            done(r);
+        }
     }
 
     // ------------------------------------------------------------------ for tools/looks: running, as seen in the game

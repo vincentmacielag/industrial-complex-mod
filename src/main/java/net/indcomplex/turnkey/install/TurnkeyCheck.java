@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.turnkey.install;
 
 import net.indcomplex.IndComplex;
@@ -379,6 +378,29 @@ final class TurnkeyCheck {
         }
 
         /** Money back: one item by the button, the rest when the building is cancelled halfway. */
+        /** 040 leadfix: "Buy all" counts and charges only machines that have room. */
+        private void packs(ConstructData.Site c, List<Spot> spots, String set, Spot one, String name) {
+            Install.Target t = Install.target(server, c);
+            CompoundTag open = pack(t, spots, set);
+            List<Spot> want = Install.pack(spots, set, true).stream().filter(s -> !s.auto() && Install.price(s) > 0).toList();
+            r.check(name + ": the package counts the free spots", open.getInt("n") == want.size() && open.getLong("list") + open.getLong("fee") == price(want), open);
+            Placed at = Install.at(server, c, one);
+            List<BlockPos> stones = new ArrayList<>();
+            for (BlockPos q : BlockPos.betweenClosed(at.min(), at.max())) if (lv.getBlockState(q).isAir()) { stones.add(q.immutable()); lv.setBlock(q, Blocks.STONE.defaultBlockState(), FLAGS); }
+            boolean in = want.contains(one);
+            CompoundTag shut = pack(t, spots, set);
+            r.check(name + ": a spot something stands in is not counted and not priced", shut.getInt("n") == open.getInt("n") - (in ? 1 : 0) && shut.getInt("left") == open.getInt("left") + (in ? 1 : 0)
+                    && shut.getLong("list") + shut.getLong("fee") == price(want) - (in ? price(List.of(one)) : 0), shut);
+            long before = Bank.balance(p);
+            String no = Install.buy(p, List.of(t), ids(c, List.of(one)));
+            r.check(name + ": and not sold", !no.isEmpty() && Bank.balance(p) == before && waiting(c.id) == 0, no);
+            for (BlockPos q : stones) lv.setBlock(q, Blocks.AIR.defaultBlockState(), FLAGS);
+        }
+
+        private CompoundTag pack(Install.Target t, List<Spot> spots, String set) {
+            return InstallNet.packs(server, t, spots, true).stream().map(x -> (CompoundTag) x).filter(x -> x.getString("set").equals(set)).findFirst().orElseGet(CompoundTag::new);
+        }
+
         private void cancels(Catalogue.Piece piece, int style) {
             String name = piece.id() + " cancel";
             ConstructData.Site c = alone(piece, style, name);
@@ -387,6 +409,7 @@ final class TurnkeyCheck {
             String set = Install.sets(spots).get(0);
             List<Spot> all = spots.stream().filter(t -> !t.auto() && (t.set().isEmpty() || t.set().equals(set)) && Install.price(t) > 0).toList();
             long start = Bank.balance(p);
+            if (!all.isEmpty()) packs(c, spots, set, all.get(0), name);
             if (!all.isEmpty() && buy(c.id, false, ids(c, all), price(all), name)) {
                 InstallData d = InstallData.get(server);
                 if (all.size() > 1) place(c.id, all.size() - 1);

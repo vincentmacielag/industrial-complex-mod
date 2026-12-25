@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship.heli;
 
 import net.indcomplex.business.BizData;
@@ -273,6 +272,11 @@ public final class Heli {
     static boolean inUse(Helicopter e, FlightData.Heli h) {
         for (Entity r : e.getPassengers()) if (r instanceof ServerPlayer x && controls(x, h)) return true;
         return false;
+    }
+
+    /** why it can not be moved, stored or sent for right now, or null (the same reasons the actions give) */
+    static String stays(Helicopter e, FlightData.Heli h) {
+        return doomed(e) ? "It is on fire." : aloft(e) ? ALOFT : e != null && inUse(e, h) ? "Someone is sitting in it." : null;
     }
 
     /** every few ticks: where the parked ones stand now; a stranger left in the pilot seat is put off on the ground */

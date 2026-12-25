@@ -6,11 +6,13 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.traffic;
 
 import net.indcomplex.cars.CarKind;
 import net.indcomplex.cars.CivilianCar;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.minecraft.util.Mth;
 
@@ -41,6 +43,16 @@ public final class CarModels {
     private static void police(CivilianCar v, RenderCtx r, int col, float spin, float steer, boolean night, boolean brake) {
         TrafficModels.car(r, true, 0xFFF2F2F2, 0, spin, steer, night, brake);
         int navy = 0xFF1A2A55;
+        Mesh m = VehicleMeshes.cars();
+        if (m != null) {
+            boolean far = VehicleMeshes.far(r), on = v.getFirstPassenger() != null && v.headlights(), red = v.level().getGameTime() / 6 % 2 == 0;
+            MeshDraw.part(r, m, far, "cop_doors", navy, false);
+            MeshDraw.part(r, m, far, "cop_bar");
+            box(r, DARK, 0xFF16181C, -9, 24.6f, -3.4f, 9, 25.7f, 3.4f);
+            lamp(r, on && red ? 0xFFFF2A2A : 0xFF8A1A1A, -9, 25.7f, -3f, -0.4f, 27.1f, 3f);
+            lamp(r, on && !red ? 0xFF2A5CFF : 0xFF1A2E80, 0.4f, 25.7f, -3f, 9, 27.1f, 3f);
+            return;
+        }
         for (int s = -1; s <= 1; s += 2) box(r, PAINT, navy, 14.85f * s, 7.2f, -12, 15.15f * s, 13.6f, 18);   // door stripe
         box(r, PAINT, navy, -14.3f, 14.6f, 12, 14.3f, 16.2f, 36.5f);                                          // dark hood panel
         boolean flash = v.level().getGameTime() / 6 % 2 == 0 && v.getFirstPassenger() != null && v.headlights();
@@ -52,6 +64,13 @@ public final class CarModels {
     private static void van(RenderCtx r, int col, float spin, float steer, boolean night, boolean brake) {
         float hl = 42f, hw = 16f;
         int dk = shade(col, 0.72f);
+        Mesh m = VehicleMeshes.cars();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "van", col, night, brake);
+            TrafficModels.wheels(r, 13.2f, 6f, 26, -26, 5.4f, spin, steer);
+            if (night) { beam(r, 10f, 13.8f, hl + 1, 56, 8); beam(r, -10f, 13.8f, hl + 1, 56, 8); }
+            return;
+        }
         box(r, PAINT, 0xFF16181C, -12, 5f, -hl + 2, 12, 9, hl - 2);
         for (int s = -1; s <= 1; s += 2) {
             float f = s;
@@ -91,6 +110,14 @@ public final class CarModels {
     private static void sports(RenderCtx r, int col, float spin, float steer, boolean night, boolean brake) {
         float hl = 35f, hw = 15.2f;
         int dk = shade(col, 0.7f);
+        Mesh m = VehicleMeshes.cars();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "sports", col, night, brake);
+            TrafficModels.wheels(r, 12.4f, 5.6f, 22.5f, -22.5f, 6.4f, spin, steer);
+            if (night) { beam(r, 10f, 9f, hl + 1, 52, 8); beam(r, -10f, 9f, hl + 1, 52, 8); }
+            VehicleMeshes.glass(r, m, "sports");
+            return;
+        }
         box(r, PAINT, 0xFF14161A, -11, 3.6f, -hl + 2, 11, 7, hl - 2);
         for (int s = -1; s <= 1; s += 2) {
             float f = s;

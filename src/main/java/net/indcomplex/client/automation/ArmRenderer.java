@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.automation;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -60,6 +59,7 @@ public class ArmRenderer implements BlockEntityRenderer<RobotArmBE> {
         double base = Math.atan2(dy, Math.max(hr, 0.01f)), a = Math.acos(d / (2 * L));
         float th1 = (float) Math.toDegrees(base + a), th2 = (float) Math.toDegrees(base - a);
 
+        if (RobotMeshes.arm(r, yaw, th1, th2, open, be)) { pose.popPose(); return; }
         // ---- base: floor plate, pedestal
         r.sprite("paint_dark").box(1, 0, 1, 15, 3, 15);
         r.sprite("cast_iron").box(2, 3, 2, 14, 5, 14);

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.property;
 
 import net.indcomplex.core.Hooks;
@@ -52,6 +51,8 @@ public final class Property {
 
     public static void init(IEventBus modBus) {
         net.indcomplex.core.Checks.add("parkground", ParkCheck::run);
+        net.indcomplex.core.Checks.add("lotclear", LotClearCheck::run);
+        net.indcomplex.core.Checks.add("saves", r -> net.indcomplex.core.SaveCheck.run(r));
         Hooks.services.put("cornerstone_realty", Property::openRealty);
         Hooks.canBuild = Protection::canBuild;
         Hooks.registerLot = PropertyExt::register;

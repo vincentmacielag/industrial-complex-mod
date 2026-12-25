@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.mining;
 
 import net.indcomplex.business.BizData;
@@ -184,6 +183,9 @@ public final class OreWork {
             if (site == null) continue;
             boolean away = !env.anyOnline(p.account) && env.onShift(p.account), here = away || env.anyOnline(p.account);
             if (p.rented && !rent(env, d, p, site, here)) continue;
+            // 040 parity2: below - paused: nobody digs and nobody is paid; the rent runs on
+            if (p.pause == 2 && MineStaff.contract(env.server, p) == null) { p.pause = 1; d.setDirty(); }
+            if (p.still()) continue;
             if (!here || p.miners.isEmpty() && p.robots == 0 || away && p.rented && env.now() / DAY >= p.rentUntil) continue;
             step(p);
             if (away) p.awayTime += STEP;

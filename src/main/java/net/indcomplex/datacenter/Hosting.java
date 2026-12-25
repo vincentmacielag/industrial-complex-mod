@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.datacenter;
 
 import net.indcomplex.business.Business;
@@ -43,6 +42,8 @@ public final class Hosting {
         public int compute, storage, ai, cooled, cooledAi, coolers, rating;
         public double load, gross, bill, extraKw;
         public boolean console, power, generator, hot, away, nearGen, mains, backup;
+        /** 040 parity2: 0 = working, 1 = all of it paused, 2 = only its hosting deals go on */
+        public int paused;
         public String biz = "";
         public UUID buyer;
         public double upsKw;
@@ -140,7 +141,9 @@ public final class Hosting {
         consoles.forEach((c, pos) -> {
             UUID who = key(c);
             PowerGrid.GenInfo gen = PowerGrid.generatorFor(lv, BlockPos.of(pos));
-            int[] h = have.get(c);
+            int[] h = have.get(c).clone();
+            int pause = !net.indcomplex.core.Lanes.on("parity2") ? 0 : DcData.get(server).paused.getOrDefault(pos, 0);   // 040 parity2: paused servers are off: no pay, no power, no deal
+            if (pause == 1) h[0] = h[1] = h[3] = 0;
             BlockPos at = BlockPos.of(pos);
             BlockPos genSite = gen == null ? null : net.indcomplex.turnkey.power.SitePower.siteKey(lv, gen.pos());
             int rating = (int) Math.max(0, rating(lv, at) - (gen == null ? 0 : taken.getOrDefault(gen.pos(), 0.0) + siteUse.getOrDefault(genSite, 0.0)));
@@ -157,6 +160,8 @@ public final class Hosting {
                     net.indcomplex.tech.factory.TechFactory.extraKw(lv, c, h[5]));
             s.key = pos; s.mains = mains; s.backup = backup; s.upsKw = ups;
             if (backup) s.bill = 0;
+            s.paused = pause;
+            if (pause == 2) s.gross = 0;
             if (s.generator && s.load > 0 && gen != null && !bySite) taken.merge(gen.pos(), s.load, Double::sum);
             if (s.generator && s.load > 0 && bySite) siteUse.merge(siteKey, s.load, Double::sum);
             if (s.generator && s.load > 0 && !bySite && genSite != null && !genSite.equals(siteKey)) taken.merge(genSite, s.load, Double::sum);
@@ -226,8 +231,10 @@ public final class Hosting {
             taken.merge(person, h + held, Double::sum);
             if (!list.get(0).biz.isEmpty()) d.companies.put(owner, list.get(0).biz + "|" + list.get(0).buyer);
             double before = d.due.getOrDefault(owner, 0.0), after = d.due.merge(owner, h * EVERY / TICKS_PER_HOUR + bonus, Double::sum);
-            if (!on) net.indcomplex.manage.Away.earned(server, account, (long) Math.floor(after) - (long) Math.floor(before));
-            for (Site s : list) if (s.gross > 0) for (long rack : s.racks) d.worked.merge(rack, EVERY, Integer::sum);
+            long more = (long) Math.floor(after) - (long) Math.floor(before);
+            if (!on) net.indcomplex.manage.Away.earned(server, account, more);
+            if (more > 0) net.indcomplex.hq.my.PlaceBook.take(server, "data:" + account, more);   // 040 parity: shown as earned today
+            for (Site s : list) if (s.gross > 0 || s.paused == 2 && s.power) for (long rack : s.racks) d.worked.merge(rack, EVERY, Integer::sum);
             d.setDirty();
         });
         if (!payNow) return;

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.estate;
 
 import net.indcomplex.economy.Money;
@@ -59,7 +58,7 @@ public final class SortLine implements Line {
                 case JOBS -> {
                     boolean busy = false;
                     for (UUID u : s.sorters) if (ow.getEntity(u) instanceof IndustrialNpc n && !n.isPaused()) busy = true;
-                    out.add(new Row(id(), "site:" + s.id, name, buildings + " facilities, " + crew + " sorters", "", open).asGoing(busy));
+                    out.add(new Row(id(), "site:" + s.id, name, buildings + (buildings == 1 ? " facility, " : " facilities, ") + crew + (crew == 1 ? " sorter" : " sorters"), "", open).asGoing(busy));
                 }
                 case NEEDS -> {
                     if (crew == 0) out.add(new Row(id(), "need:" + s.id, name, "No sorter: nothing is moved between its chests and machines.", "", open));

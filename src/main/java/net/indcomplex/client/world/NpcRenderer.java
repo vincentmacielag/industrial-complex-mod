@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.world;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -32,6 +31,13 @@ import org.joml.Matrix4f;
 public class NpcRenderer extends MobRenderer<IndustrialNpc, PlayerModel<IndustrialNpc>> {
     public NpcRenderer(EntityRendererProvider.Context ctx) {
         super(ctx, new PlayerModel<>(ctx.bakeLayer(ModelLayers.PLAYER), false), 0.5f);
+        // 041 moon2: people in space suits on the Moon; nobody else shows armour
+        addLayer(new net.minecraft.client.renderer.entity.layers.HumanoidArmorLayer<IndustrialNpc, PlayerModel<IndustrialNpc>, net.minecraft.client.model.HumanoidArmorModel<IndustrialNpc>>(this,
+                new net.minecraft.client.model.HumanoidArmorModel<>(ctx.bakeLayer(ModelLayers.PLAYER_INNER_ARMOR)), new net.minecraft.client.model.HumanoidArmorModel<>(ctx.bakeLayer(ModelLayers.PLAYER_OUTER_ARMOR)), ctx.getModelManager()) {
+            @Override public void render(PoseStack ps, MultiBufferSource buf, int light, IndustrialNpc npc, float a, float b, float c, float d, float e, float f) {
+                if (npc.role().equals("mine_show_suit")) super.render(ps, buf, light, npc, a, b, c, d, e, f);
+            }
+        });
         addLayer(new CustomHeadLayer<>(this, ctx.getModelSet(), ctx.getItemInHandRenderer()));
     }
 

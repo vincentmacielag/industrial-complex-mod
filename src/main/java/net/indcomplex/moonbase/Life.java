@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.indcomplex.core.CalmTeleport;
@@ -87,7 +86,7 @@ public final class Life {
     /** inside a finished pressurised module of a powered base */
     public static boolean breathable(ServerLevel lv, BlockPos pos) {
         if (lv.dimension() != Moonbase.MOON) return false;
-        if (StationItem.inside(lv, pos) || lander(lv, pos)) return true;
+        if (StationItem.inside(lv, pos) || lander(lv, pos) || net.indcomplex.space.science.Places.air(lv, pos)) return true;
         for (String key : Base.owners(lv.getServer())) {
             CompoundTag b = Base.record(lv.getServer(), key);
             if (Base.powered(b) && Tubes.inside(b, pos)) return true;
@@ -182,7 +181,7 @@ public final class Life {
     private static boolean shell(BlockState s) {
         return s.is(Moonbase.HULL.get()) || s.is(Moonbase.WINDOW.get()) || s.is(Moonbase.LAMP.get()) || s.is(Moonbase.SOLAR.get())
                 || s.is(Moonbase.PAD.get()) || s.is(Moonbase.AIRLOCK.get()) || s.is(Moonbase.ROBOT.get())
-                || s.is(Moonbase.STATION_CORE.get());
+                || s.is(Moonbase.STATION_CORE.get()) || s.is(Moonbase.SHELL.get()) || s.is(Moonbase.FRAME.get());
     }
     /** a base on the moon belongs to its members, 64 blocks around the site */
     private static boolean foreign(ServerPlayer p, BlockPos pos) {

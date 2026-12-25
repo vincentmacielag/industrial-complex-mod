@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.turnkey.install;
 
 import net.indcomplex.core.Reg;
@@ -98,6 +97,7 @@ public final class InstallNet {
             Claim cl = Install.claimAt(s, site.cx, site.cz);
             if (cl != null) out.putString("power", Turnkey.powerLine.of(s, cl));
         }
+        Install.reach(s, sel);
         InstallData data = InstallData.get(s);
         List<Spot> spots = Rooms.spots(lv, sel.piece(), sel.tier(), sel.style());
         ListTag rows = new ListTag();
@@ -109,7 +109,9 @@ public final class InstallNet {
             c.putBoolean("inset", !t.set().isEmpty());
             c.putLong("price", price); c.putLong("fee", Spots.fee(price));
             InstallData.Line l = Install.line(data, sel, t.id());
-            String state = l != null ? "ordered" : Install.filled(s, sel, t) ? "filled" : t.auto() ? "no free place" : "empty";
+            String in = l != null || t.auto() ? "" : Install.blocked(s, sel, t);   // 040 leadfix
+            String state = l != null ? "ordered" : Install.filled(s, sel, t) ? "filled" : t.auto() ? "no free place" : in.isEmpty() ? "empty" : "blocked";
+            if (state.equals("blocked")) c.putString("why", "Not free: " + in + " stands there. Take it away first.");
             c.putString("state", state);
             if (l != null) { c.putInt("line", l.id); c.putString("why", l.why); }
             rows.add(c);
@@ -125,13 +127,14 @@ public final class InstallNet {
         ListTag out = new ListTag();
         for (String set : Install.sets(spots)) {
             long list = 0, fee = 0;
-            int n = 0;
+            int n = 0, left = 0;
             for (Spot t : Install.pack(spots, set, gens)) {
-                if (t.auto() || Install.line(data, sel, t.id()) != null || Install.filled(s, sel, t)) continue;
+                if (Install.price(t) <= 0 || Install.line(data, sel, t.id()) != null || Install.filled(s, sel, t)) continue;
+                if (t.auto() || !Install.blocked(s, sel, t).isEmpty()) { left++; continue; }   // 040 leadfix: no room for it: not counted, not charged
                 list += Install.price(t); fee += Spots.fee(Install.price(t)); n++;
             }
             CompoundTag c = new CompoundTag();
-            c.putString("set", set); c.putString("label", Install.setName(set)); c.putInt("n", n); c.putLong("list", list); c.putLong("fee", fee);
+            c.putString("set", set); c.putString("label", Install.setName(set)); c.putInt("n", n); c.putInt("left", left); c.putLong("list", list); c.putLong("fee", fee);
             out.add(c);
         }
         return out;

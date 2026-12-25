@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.naval;
 
 import java.util.ArrayList;
@@ -196,6 +195,7 @@ public final class ShipGeo {
             float hx = mt.type() == WarClass.GUN ? 1.5f : 1.8f;
             g.blockAt(mt.x(), hx, c.deck, mt.z() - hx, Math.max(c.deck + 0.9f, mt.y()), mt.z() + hx);
         }
+        ShipMissiles.solids(g, c);
         g.ladderZ = new float[]{-0.12f * c.len, 0.12f * c.len};
         return g;
     }

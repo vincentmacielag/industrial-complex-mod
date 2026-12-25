@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.core;
 
 import com.google.gson.JsonElement;
@@ -39,7 +38,11 @@ public final class KeepOut {
 
     /** Does a map road, highway or rail line run through this x/z box? */
     public static boolean onRoad(int x0, int z0, int x1, int z1) {
-        if (!on() || !NationMap.mapMode) return false;   // the lines exist only on the nations map
+        return NationMap.mapMode && onLine(x0, z0, x1, z1);   // the lines exist only on the nations map
+    }
+
+    public static boolean onLine(int x0, int z0, int x1, int z1) {
+        if (!on()) return false;
         Map<Long, List<int[]>> g = grid();
         var b = new net.minecraft.world.level.levelgen.structure.BoundingBox(x0, 0, z0, x1, 0, z1);
         for (int i = Math.floorDiv(x0, CELL); i <= Math.floorDiv(x1, CELL); i++)
@@ -174,8 +177,8 @@ public final class KeepOut {
             r.check("a planted clash is found", probe.equals(List.of("a | b", "a | line:l")), probe);
             r.check("lane fit is on", on());
             var l = ways().get(0).legs().get(0);
-            r.check("a map road is kept clear", onRoad(l[0] - 2, l[1] - 2, l[0] + 2, l[1] + 2));
-            r.check("open sea is free", !onRoad(15900, 15900, 15910, 15910));
+            r.check("a map road is kept clear", onLine(l[0] - 2, l[1] - 2, l[0] + 2, l[1] + 2));
+            r.check("open sea is free", !onLine(15900, 15900, 15910, 15910));
             r.done();
         });
     }

@@ -6,12 +6,13 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.bigrides.client;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import net.indcomplex.bigrides.WreckEntity;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.entity.EntityRenderer;
@@ -35,6 +36,8 @@ public class WreckRenderer extends EntityRenderer<WreckEntity> {
     }
 
     static void draw(int kind, RenderCtx r) {
+        Mesh m = MeshDraw.pick("props");
+        if (m != null) { MeshDraw.part(r, m, MeshDraw.far(r, 40), "wreck" + (kind == 0 ? 0 : kind == 1 ? 1 : 2)); return; }
         if (kind == 0) freighter(r); else if (kind == 1) trawler(r); else plane(r);
     }
 

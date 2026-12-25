@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.turnkey.install;
 
 import net.indcomplex.client.news.BuyUi;
@@ -106,8 +105,9 @@ public final class EquipScreen extends FitScreen {
             int n = p.getInt("n");
             String set = p.getString("set");
             long total = p.getLong("list") + p.getLong("fee");
-            String sub = n == 0 ? "Nothing left to buy." : "Everything this building needs: " + n + " items.";
-            row = card(g, x, row, w, p.getString("label") + " package", sub, "pack:" + set, n == 0 ? "Complete" : "Buy all", n == 0 ? 0 : total,
+            int left = p.getInt("left");
+            String sub = left > 0 ? n + " fit, " + left + " have no free spot and are not charged." : n == 0 ? "Nothing left to buy." : "Everything this building needs: " + n + " items.";
+            row = card(g, x, row, w, p.getString("label") + " package", sub, "pack:" + set, n == 0 && left == 0 ? "Complete" : "Buy all", n == 0 ? 0 : total,
                     n == 0 ? "" : off, on && n > 0, p.getLong("list"), p.getLong("fee"), inside, mx, my,
                     () -> { CompoundTag d = new CompoundTag(); d.putString("set", set); ask("pack", d); });
         }
@@ -128,6 +128,7 @@ public final class EquipScreen extends FitScreen {
                     });
                     row += 30;
                 }
+                case "blocked" -> row = card(g, x, row, w, name, why, "spot:" + id, "Buy", price + fee, "Something stands in its spot.", false, price, fee, inside, mx, my, buy);
                 case "no free place" -> row = card(g, x, row, w, name, "", "spot:" + id, "Buy", price + fee, "No free place in this building.", false, price, fee, inside, mx, my, buy);
                 default -> row = card(g, x, row, w, name, "One, set up by a crew.", "spot:" + id, "Buy", price + fee, off, on, price, fee, inside, mx, my, buy);
             }

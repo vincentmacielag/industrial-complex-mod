@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.vehicles;
 
 import net.indcomplex.client.model.RenderCtx;
@@ -130,6 +129,7 @@ final class Mdl {
     }
     /** seated crew figure (NPC army vehicles with nobody aboard); y = cushion top */
     static void pilot(RenderCtx r, float x, float y, float z, int suit) {
+        if (AirMesh.crew(r, x, y, z)) return;
         box(r, PAINT, suit, x - 3, y + 1, z - 2.5f, x + 3, y + 11, z + 1.5f);
         box(r, PAINT, suit, x - 3, y, z, x + 3, y + 2.5f, z + 7);
         box(r, PAINT, 0xFFC8A078, x - 2, y + 11, z - 2, x + 2, y + 14, z + 2);

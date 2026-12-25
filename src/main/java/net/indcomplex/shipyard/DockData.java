@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.shipyard;
 
 import net.minecraft.core.BlockPos;
@@ -39,6 +38,10 @@ public class DockData extends SavedData {
         public final Map<String, Integer> extras = new LinkedHashMap<>();   // fit-out parts on a finished ship
         public String pending = "";           // "keep" or "sell" while a launch runs
         public String owner = "";
+        /** 040 parity2: 0 = working, 1 = nothing is built, 2 = only a ship for a won order goes on; saved */
+        public int pause;
+        /** Paused now; with the pause buttons switched off nothing stays paused for good. */
+        public boolean still() { return pause == 1 && net.indcomplex.core.Lanes.on("parity2"); }
         public int shape;                     // ShipModel shape the project was started with; 0 = from before the number
         /** player uuid -> item -> parts that player handed into the running project (stages already built included) */
         public final Map<String, Map<String, Integer>> paid = new LinkedHashMap<>();
@@ -103,7 +106,7 @@ public class DockData extends SavedData {
         ListTag l = new ListTag();
         for (var e : docks.entrySet()) {
             State s = e.getValue(); CompoundTag c = new CompoundTag();
-            c.putString("id", e.getKey()); c.putBoolean("built", s.built); c.putBoolean("skipped", s.skipped); c.putBoolean("registered", s.registered); c.putBoolean("checked", s.checked);
+            c.putString("id", e.getKey()); c.putBoolean("built", s.built); c.putBoolean("skipped", s.skipped); if (s.pause != 0) c.putInt("pause", s.pause); c.putBoolean("registered", s.registered); c.putBoolean("checked", s.checked);
             c.putLong("board", s.board); c.putInt("phase", s.phase); c.putInt("phaseTick", s.phaseTick); c.putString("ship", s.ship);
             c.putInt("stage", s.stage); c.putDouble("work", s.work); c.putInt("placed", s.placed); c.putInt("welders", s.welders); c.putLong("wageDay", s.wageDay);
             c.putString("pending", s.pending); c.putString("owner", s.owner); c.putInt("shape", s.shape);
@@ -120,7 +123,7 @@ public class DockData extends SavedData {
         DockData d = new DockData();
         for (Tag x : t.getList("docks", Tag.TAG_COMPOUND)) {
             CompoundTag c = (CompoundTag) x; State s = new State();
-            s.built = c.getBoolean("built"); s.skipped = c.getBoolean("skipped"); s.registered = c.getBoolean("registered"); s.checked = c.getBoolean("checked"); s.board = c.getLong("board");
+            s.built = c.getBoolean("built"); s.skipped = c.getBoolean("skipped"); s.pause = c.getInt("pause"); s.registered = c.getBoolean("registered"); s.checked = c.getBoolean("checked"); s.board = c.getLong("board");
             s.phase = c.getInt("phase"); s.phaseTick = c.getInt("phaseTick"); s.ship = c.getString("ship"); s.stage = c.getInt("stage"); s.work = c.getDouble("work");
             s.placed = c.getInt("placed"); s.welders = c.getInt("welders"); s.wageDay = c.getLong("wageDay"); s.pending = c.getString("pending"); s.owner = c.getString("owner"); s.shape = c.getInt("shape");
             CompoundTag dl = c.getCompound("deliv"); for (String k : dl.getAllKeys()) s.delivered.put(k, dl.getInt(k));

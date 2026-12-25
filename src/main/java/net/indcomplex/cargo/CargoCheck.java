@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.cargo;
 
 import net.indcomplex.business.BizData;
@@ -230,6 +229,15 @@ public final class CargoCheck {
         CargoData.Job back = g.jobOf(w.vehicle(box).id);
         w.step(600);
         Result turn = back == null ? Result.no("not sent") : g.turnBack(w.me, w.boss, back.id);
+        if (back != null) {   // turned back before it had fetched its goods: the text names the place it stands at
+            CargoData.Vehicle tv = w.vehicle(box);
+            String stood = tv.place;
+            Step was = back.step;
+            tv.place = "port:valemont"; back.step = Step.RETURN;
+            String say = g.sentence(back);
+            tv.place = stood; back.step = was;
+            r.check("turn back: the text names where the vehicle really goes", !back.aboard.isEmpty() && say.startsWith("Turning back to " + Places.name("port:valemont")), say);
+        }
         w.settle();
         r.check("turn back: the goods are in the bay again, unused costs refunded", go.ok() && turn.ok() && w.items(Items.GOLD_INGOT) == 320
                 && w.data.used(w.me, CargoData.BAY) >= 5 && w.changed() == w.expected() && w.changed() <= 0,
@@ -366,6 +374,7 @@ public final class CargoCheck {
         r.check("Dispatch Desk and Loading Bay are sold with a price",
                 net.indcomplex.economy.Prices.priced("indcomplex:dispatch_desk") && net.indcomplex.economy.Prices.priced("indcomplex:loading_bay"));
         net.indcomplex.cargo.show.ShowCheck.run(r);
+        PlaneShowCheck.run(r);
         net.indcomplex.cargo.port.PortCheck.run(r);   // ends the report
     }
 

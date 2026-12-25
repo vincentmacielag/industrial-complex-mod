@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.chips;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -80,13 +79,13 @@ public final class EuvModel extends FabModel {
         meshCassette(r, m, far, 155, 20, 19, 8 - done, 0xFFC0C8E0);
         meshCassette(r, m, far, 155, 20, 43, done, 0xFF9C80C0);
         MeshDraw.part(r, m, far, "pods");
+        MeshDraw.part(r, m, far, "lamps");
         float x = 16 + 130 * (on ? 0.5f - 0.5f * (float) Math.cos(t * 0.8f) : 1);
         r.push().translate(x, 0, 0);
         MeshDraw.part(r, m, far, "oht");
         MeshDraw.part(r, m, far, "oht_wafer", 0xFFC0C8E0, false);
         MeshDraw.part(r, m, far, "oht_glass");
         r.pop();
-        MeshDraw.part(r, m, far, "lamps");
         meshLamps(r, m, far, on);
         screen(r, 138, 34, 68, p, on);
         MeshDraw.part(r, m, far, "glass");

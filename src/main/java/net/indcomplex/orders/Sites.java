@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.orders;
 
 import net.indcomplex.economy.Bank;
@@ -79,6 +78,15 @@ public final class Sites {
         Claim c = claim(lv, p);
         return c != null && c.isMember(owner) && shared(lv, c, owner) && !Placed.get(lv).by.containsKey(p.asLong())
                 && !(lv.getBlockEntity(p) instanceof net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity r && r.getLootTable() != null);
+    }
+
+    /** 040 leadfix: a container a page put down for this player; null = it is gone again. */
+    public static void put(ServerLevel lv, BlockPos p, UUID who) {
+        Placed d = Placed.get(lv);
+        if (who == null) d.by.remove(p.asLong()); else d.by.put(p.asLong(), who);
+        d.bulk.remove(p.asLong());
+        d.setDirty();
+        OrderManager.get(lv.getServer()).forgetStores();
     }
 
     public record Mark(boolean ok, String text) {}

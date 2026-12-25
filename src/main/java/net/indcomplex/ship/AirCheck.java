@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship;
 
 import net.indcomplex.automation.Automation;
@@ -57,6 +56,7 @@ final class AirCheck {
     private AutomatonEntity robot;
     private Job job;
     private MachineType type;
+    private long more;   // the trust bonus due on the delivery being looked at
 
     private AirCheck(Checks.Report r) {
         this.r = r;
@@ -111,6 +111,12 @@ final class AirCheck {
         robot.setMode(AutomatonEntity.Mode.TEND);
     }
 
+    private long regular(ContractBoard.Contract c) {
+        long more = net.indcomplex.progress.Regulars.extra(r.server, c, bot.getUUID());
+        r.check("a regular customer adds at most 8%", more >= 0 && more <= c.winBid * 8 / 100, more);
+        return more;
+    }
+
     private ContractBoard.Contract contract(int qty, long ticks) {
         ContractBoard b = board();
         ContractBoard.Contract c = new ContractBoard.Contract();
@@ -142,6 +148,7 @@ final class AirCheck {
     private void first() {
         Ship.speedUp = 10;
         ContractBoard.Contract c = contract(2 * job.outCount(), 12000);
+        more = regular(c);
         watch(c, Bank.balance(bot), null, 0);
     }
 
@@ -161,7 +168,7 @@ final class AirCheck {
         ShipData.Shipment sent = seen;
         step(100, () -> {
             r.check("delivered and paid", c.state == ContractBoard.S_DONE && sent != null, "state " + c.state + " order " + (order(c.id) == null ? "none" : order(c.id).state + " " + order(c.id).note));
-            r.check("paid once: pay less the fee", sent != null && Bank.balance(bot) - money == 20000 - sent.fee, Bank.balance(bot) - money);
+            r.check("paid once: pay less the fee", sent != null && Bank.balance(bot) - money == 20000 + more - sent.fee, Bank.balance(bot) - money + ", regular customer adds " + more + ", fee " + (sent == null ? "none" : sent.fee));
             r.check("the parts left the crate once", inCrate() == 0 && shipment(c.id) == null, inCrate() + " still there");
             late();
         });
@@ -174,6 +181,7 @@ final class AirCheck {
         EconData.get(r.server).bal.put(bot.getUUID(), 0L);   // no money for the fee: it is booked anyway and taken from the pay
         ContractBoard.Contract c = contract(job.outCount(), 200);
         long deadline = c.deliverBy, money = Bank.balance(bot);
+        more = regular(c);
         box().setItem(0, new ItemStack(job.output().get(), job.outCount()));
         box().method = "heli";   // no pad anywhere
         Order o = new Order();
@@ -185,7 +193,7 @@ final class AirCheck {
         r.check("it lands before the first deadline", s != null && s.eta < deadline, s == null ? "" : deadline - s.eta);
         long fee = s == null ? 0 : s.fee;
         step(300, () -> {
-            r.check("late one delivered and paid once", c.state == ContractBoard.S_DONE && Bank.balance(bot) - money == 20000 - fee, c.state + " " + (Bank.balance(bot) - money));
+            r.check("late one delivered and paid once", c.state == ContractBoard.S_DONE && Bank.balance(bot) - money == 20000 + more - fee, c.state + " " + (Bank.balance(bot) - money) + ", regular customer adds " + more + ", fee " + fee);
             box().method = "";
             where();
         });

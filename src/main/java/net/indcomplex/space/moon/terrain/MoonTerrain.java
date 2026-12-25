@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.space.moon.terrain;
 
 import com.mojang.serialization.MapCodec;
@@ -20,15 +19,15 @@ import net.neoforged.bus.api.IEventBus;
 import net.neoforged.neoforge.registries.DeferredBlock;
 import net.neoforged.neoforge.registries.DeferredRegister;
 
-/** The Moon's two kinds of ground (they give nothing when dug) and its generator. */
+/** The Moon's two kinds of ground (now and then a sample when dug) and its generator. */
 public final class MoonTerrain {
     private MoonTerrain() {}
 
     public static DeferredBlock<Block> REGOLITH, ROCK;
 
     public static void init(IEventBus modBus) {
-        REGOLITH = Reg.BLOCKS.register("moon_regolith", () -> new Block(BlockBehaviour.Properties.of().strength(0.6f).sound(SoundType.GRAVEL).noLootTable()));
-        ROCK = Reg.BLOCKS.register("moon_rock", () -> new Block(BlockBehaviour.Properties.of().strength(1.5f, 6.0f).sound(SoundType.STONE).noLootTable()));
+        REGOLITH = Reg.BLOCKS.register("moon_regolith", () -> new Block(BlockBehaviour.Properties.of().strength(0.6f).sound(SoundType.GRAVEL)));
+        ROCK = Reg.BLOCKS.register("moon_rock", () -> new Block(BlockBehaviour.Properties.of().strength(1.5f, 6.0f).sound(SoundType.STONE)));
         DeferredRegister<MapCodec<? extends ChunkGenerator>> gen = DeferredRegister.create(Registries.CHUNK_GENERATOR, Reg.MODID);
         gen.register("moon", () -> MoonChunkGenerator.CODEC);
         gen.register(modBus);

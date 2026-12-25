@@ -6,12 +6,13 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.law;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.model.RenderCtx;
+import net.indcomplex.client.vehicles.AirMesh;
 import net.indcomplex.law.PoliceHeli;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.entity.EntityRenderer;
@@ -34,6 +35,52 @@ public class HeliRenderer extends EntityRenderer<PoliceHeli> {
         float tilt = Mth.lerp(pt, e.tiltO, e.tilt);
         ps.mulPose(Axis.XP.rotationDegrees(tilt));
         RenderCtx r = new RenderCtx(ps, buf, light);
+        Mesh m = AirMesh.get("air_heli_civil");
+        if (m != null) mesh(e, r, pt, m); else boxes(e, r, pt);
+        ps.popPose();
+
+        if (e.beamOn()) {
+            // the beam is in world space: from the lamp to the lit spot (pointing is computed from the entity position, not the model frame)
+            double dx = e.beamX - Mth.lerp(pt, e.xo, e.getX()), dy = e.beamY - (Mth.lerp(pt, e.yo, e.getY()) + 0.3), dz = e.beamZ - Mth.lerp(pt, e.zo, e.getZ());
+            double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (len > 2 && len < 80) {
+                ps.pushPose();
+                ps.translate(0, 0.3, 0);
+                ps.mulPose(Axis.YP.rotationDegrees((float) Math.toDegrees(Math.atan2(dx, dz))));
+                ps.mulPose(Axis.XP.rotationDegrees((float) -Math.toDegrees(Math.asin(dy / len))));
+                RenderCtx b = new RenderCtx(ps, buf, light);
+                b.sprite("glass").tint(0x55FFF4C0).glow(true);
+                float L = (float) len * 16f;
+                for (int i = 0; i < 3; i++) b.cone(2, 0, 0, L / 2, 1.2f + i * 1.4f, (L * 0.11f) * (0.5f + i * 0.28f), L, 12);
+                b.glow(false);
+                ps.popPose();
+            }
+        }
+    }
+
+    /** The light helicopter in police colours, 18 px lower so the skids and the rotor sit where the old ones did. */
+    private static void mesh(PoliceHeli e, RenderCtx r, float pt, Mesh m) {
+        boolean far = AirMesh.far(e, 10);
+        float rot = Mth.lerp(pt, e.rotorO, e.rotor);
+        r.push().translate(0, -18, 0);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "skin", 0xFF2A3860, false);
+        AirMesh.part(r, m, far, "trim", 0xFFF0F2F6, false);
+        AirMesh.crew(r, 6.6f, 9.1f, 17); AirMesh.crew(r, -6.6f, 9.1f, 17);
+        AirMesh.badge(r, 11.9f, 6.4f, -7, 0.9f, 0xFF2050C0);
+        AirMesh.tail(r, m, far, rot * 0.65f, 2.3f, 31, -62, 8);
+        AirMesh.rotor(r, m, far, -rot, 1, 45.6f, -4, 4, 58, 4.4f, false);
+        boolean f = (e.tickCount / 5) % 2 == 0;
+        CarRenderer.lamp(r, f ? 0xFFFF2020 : 0xFF501010, -5, 2.9f, 10, -2.4f, 3.9f, 13);
+        CarRenderer.lamp(r, f ? 0xFF101850 : 0xFF2050FF, 2.4f, 2.9f, 10, 5, 3.9f, 13);
+        CarRenderer.lamp(r, 0xFFE02020, -0.5f, 41, -70, 0.5f, 42, -68);
+        CarRenderer.box(r, "steel_bare", 0xFF50565E, -2, 2.4f, 19, 2, 4.4f, 24);      // searchlight under the nose
+        CarRenderer.lamp(r, e.beamOn() ? 0xFFFFFFE0 : 0xFF707060, -1.7f, 1.9f, 19.6f, 1.7f, 2.5f, 23.4f);
+        AirMesh.part(r, m, far, "glass");
+        r.pop();
+    }
+
+    private static void boxes(PoliceHeli e, RenderCtx r, float pt) {
         int NAVY = 0xFF1B2540, WHT = 0xFFE8EAEE;
         CarRenderer.box(r, "paint_dark", NAVY, -11, -8, -12, 11, 14, 22);                 // cabin pod
         CarRenderer.box(r, "paint_dark", NAVY, -9, -8, 22, 9, 8, 30);                     // nose cone
@@ -70,24 +117,5 @@ public class HeliRenderer extends EntityRenderer<PoliceHeli> {
         // searchlight lamp under the nose
         CarRenderer.box(r, "steel_bare", 0xFF50565E, -2.5f, -11, 18, 2.5f, -8, 24);
         CarRenderer.lamp(r, e.beamOn() ? 0xFFFFFFE0 : 0xFF707060, -2, -11.6f, 19, 2, -11, 23);
-        ps.popPose();
-
-        if (e.beamOn()) {
-            // the beam is in world space: from the lamp to the lit spot (pointing is computed from the entity position, not the model frame)
-            double dx = e.beamX - Mth.lerp(pt, e.xo, e.getX()), dy = e.beamY - (Mth.lerp(pt, e.yo, e.getY()) + 0.3), dz = e.beamZ - Mth.lerp(pt, e.zo, e.getZ());
-            double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            if (len > 2 && len < 80) {
-                ps.pushPose();
-                ps.translate(0, 0.3, 0);
-                ps.mulPose(Axis.YP.rotationDegrees((float) Math.toDegrees(Math.atan2(dx, dz))));
-                ps.mulPose(Axis.XP.rotationDegrees((float) -Math.toDegrees(Math.asin(dy / len))));
-                RenderCtx b = new RenderCtx(ps, buf, light);
-                b.sprite("glass").tint(0x55FFF4C0).glow(true);
-                float L = (float) len * 16f;
-                for (int i = 0; i < 3; i++) b.cone(2, 0, 0, L / 2, 1.2f + i * 1.4f, (L * 0.11f) * (0.5f + i * 0.28f), L, 12);
-                b.glow(false);
-                ps.popPose();
-            }
-        }
     }
 }

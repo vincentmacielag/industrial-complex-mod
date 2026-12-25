@@ -6,13 +6,14 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.aviation;
 
 import net.indcomplex.IndComplex;
 import net.indcomplex.aviation.AirCraft;
 import net.indcomplex.aviation.CivilPlane;
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.model.RenderCtx;
+import net.indcomplex.client.vehicles.AirMesh;
 import net.indcomplex.client.vehicles.VehicleRenderer;
 import net.minecraft.util.Mth;
 import net.neoforged.api.distmarker.Dist;
@@ -47,6 +48,8 @@ public final class AvClient {
 
     // ------------------------------------------------------------------------------------------------ small plane (about 64 px long)
     static void small(CivilPlane v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_plane_small");
+        if (m != null) { smallMesh(v, r, pt, m); return; }
         float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         float prop = v.power() > 0.05f ? (v.tickCount + pt) * 90f : 0;
         cyl(r, PANEL, WHITE, 2, 0, 13, -2, 6.5f, 44, 10);
@@ -70,6 +73,8 @@ public final class AvClient {
 
     // ------------------------------------------------------------------------------------------------ business jet (about 100 px long)
     static void biz(CivilPlane v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_plane_biz");
+        if (m != null) { bizMesh(v, r, pt, m); return; }
         float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         float power = v.power();
         cyl(r, PANEL, WHITE, 2, 0, 15, -4, 7.5f, 80, 12);
@@ -99,6 +104,8 @@ public final class AvClient {
 
     // ------------------------------------------------------------------------------------------------ airliner (about 170 px long)
     static void liner(CivilPlane v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_plane_liner");
+        if (m != null) { linerMesh(v, r, pt, m); return; }
         float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         float power = v.power();
         cyl(r, PANEL, WHITE, 2, 0, 17, -4, 9.5f, 140, 14);
@@ -129,5 +136,82 @@ public final class AvClient {
             wheel(r, s * 12, 3.8f + dn, -8.5f, 3.8f, 2.4f, spin); wheel(r, s * 12, 3.8f + dn, -1.8f, 3.8f, 2.4f, spin);
         }
         box(r, PANEL, GREY, -0.6f, 7 + dn, 62, 0.6f, 14, 63.4f); wheel(r, -1.8f, 3.4f + dn, 63, 3.4f, 2f, spin); wheel(r, 1.8f, 3.4f + dn, 63, 3.4f, 2f, spin);
+    }
+
+    // ------------------------------------------------------------------------------------------------ mesh drawings (tools/mesh/aircraft.py)
+    /** Body, livery, flaps (down with the wheels), ailerons, elevators and rudder; hinge lines run from (x0, y0, z0) to (x1, y1, z1). */
+    private static void airframe(CivilPlane v, RenderCtx r, Mesh m, boolean far, float gp, int livery, float[] flap, float[] ail, float ey, float ez, float ry, float rz, float rl) {
+        float elev = Mth.clamp((v.xRotO - v.getXRot()) * 0.8f, -14, 14), roll = Mth.clamp(v.tailRoll * 0.4f, -12, 12), rud = Mth.clamp((v.yRotO - v.getYRot()) * 2f, -16, 16);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "mark", livery, false);
+        for (int s = -1; s <= 1; s += 2) {
+            AirMesh.surface(r, m, far, "flap_l", "flap_r", s, -gp * 14, flap[0], flap[1], flap[2], flap[3], flap[4], flap[5]);
+            AirMesh.surface(r, m, far, "ail_l", "ail_r", s, -roll * s, ail[0], ail[1], ail[2], ail[3], ail[4], ail[5]);
+            AirMesh.turn(r, m, far, s > 0 ? "elev_l" : "elev_r", elev, 0, ey, ez, 1, 0, 0);
+        }
+        r.push().translate(0, ry, rz).rotate(0, -rl, 0, 0, 0).rotate(1, rud, 0, 0, 0).rotate(0, rl, 0, 0, 0).translate(0, -ry, -rz);   // rl = lean of the rudder hinge
+        AirMesh.part(r, m, far, "rud", livery, false);
+        r.pop();
+    }
+    private static void fans(CivilPlane v, RenderCtx r, float pt, Mesh m, boolean far, float x, float y, float z) {
+        float turn = v.power() > 0.02f ? (v.tickCount % 360 + pt) * (20 + v.power() * 50) : 0;
+        AirMesh.part(r, m, far, "burn", v.power() > 0.15f ? 0xFFFFA050 : 0xFF2A2420, v.power() > 0.15f);
+        for (int s = -1; s <= 1; s += 2) { r.push().translate(x * s, y, z).rotate(2, turn, 0, 0, 0); AirMesh.part(r, m, far, "fan"); r.pop(); }
+    }
+    private static final float[] F_S = {7.2f, 25.1f, -1.25f, 24, 25.5f, -1.2f}, A_S = {24.3f, 25.5f, -1.2f, 42.8f, 25.9f, -0.6f},
+            F_B = {8.2f, 9.9f, -7.6f, 25, 11, -14.4f}, A_B = {25.3f, 11, -14.6f, 42.8f, 12.2f, -29.4f},
+            F_L = {10.3f, 10.9f, -8.2f, 44, 14.2f, -20.6f}, A_L = {44.4f, 14.2f, -20.9f, 68.6f, 16.5f, -42};
+
+    private static void smallMesh(CivilPlane v, RenderCtx r, float pt, Mesh m) {
+        boolean far = AirMesh.far(v, v.cullRadius());
+        float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
+        airframe(v, r, m, far, gp, RED, F_S, A_S, 17.4f, -32, 18, -30.3f, 28);
+        r.push().translate(0, 13, 32.5f).rotate(2, v.power() > 0.05f ? (v.tickCount % 360 + pt) * 90f + spin : spin, 0, 0, 0);
+        AirMesh.part(r, m, far, "prop");
+        r.pop();
+        r.push().translate(0, (1 - gp) * 6, 0);
+        for (int s = -1; s <= 1; s += 2) { AirMesh.part(r, m, far, s > 0 ? "gear_l" : "gear_r"); AirMesh.wheel(r, far, 8.4f * s, 3.2f, 6.5f, 3.2f, spin); }
+        AirMesh.part(r, m, far, "nose_gear"); AirMesh.wheel(r, far, 0, 2.6f, 20.5f, 2.6f, spin);
+        r.pop();
+        AirMesh.nav(r, v, v.tickCount + pt, 46.2f, 26, 4, 34.4f, -36);
+        AirMesh.part(r, m, far, "glass");
+        if (v.power() > 0.3f) { r.sprite(GLASS).tint(0x3020242C).cylinder(2, 0, 13, 32.6f, 10.4f, 0.2f, 20); r.noTint(); }
+    }
+
+    private static void bizMesh(CivilPlane v, RenderCtx r, float pt, Mesh m) {
+        boolean far = AirMesh.far(v, v.cullRadius());
+        float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
+        airframe(v, r, m, far, gp, BLUE, F_B, A_B, 45.3f, -58, 21, -48.6f, 18);
+        fans(v, r, pt, m, far, 14.6f, 18.4f, -24.2f);
+        if (gp > 0.02f) {
+            for (int s = -1; s <= 1; s += 2) {
+                r.push().rotate(2, -s * (1 - gp) * 88, 6.6f * s, 10.4f, 0);
+                AirMesh.part(r, m, far, s > 0 ? "gear_l" : "gear_r"); AirMesh.wheel(r, far, 7.8f * s, 3.6f, -5.5f, 3.6f, spin);
+                r.pop();
+            }
+            r.push().rotate(0, -(1 - gp) * 90, 0, 9, 34.5f);
+            AirMesh.part(r, m, far, "nose_gear"); AirMesh.wheel(r, far, 0, 3, 34.5f, 3, spin);
+            r.pop();
+        }
+        AirMesh.nav(r, v, v.tickCount + pt, 46.4f, 12.6f, -25.6f, 22.6f, -10);
+    }
+
+    private static void linerMesh(CivilPlane v, RenderCtx r, float pt, Mesh m) {
+        boolean far = AirMesh.far(v, v.cullRadius());
+        float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
+        airframe(v, r, m, far, gp, BLUE, F_L, A_L, 24.4f, -92, 25.4f, -83, 24);
+        fans(v, r, pt, m, far, 26.5f, 7.6f, 23.6f);
+        if (gp > 0.02f) {
+            for (int s = -1; s <= 1; s += 2) {
+                r.push().rotate(2, -s * (1 - gp) * 88, 12 * s, 12.4f, 0);
+                AirMesh.part(r, m, far, s > 0 ? "gear_l" : "gear_r");
+                for (int i = 0; i < 4; i++) AirMesh.wheel(r, far, (i < 2 ? 10.2f : 13.8f) * s, 3.8f, i % 2 == 0 ? -8.5f : -1.8f, 3.8f, spin);
+                r.pop();
+            }
+            r.push().rotate(0, -(1 - gp) * 90, 0, 9, 63);
+            AirMesh.part(r, m, far, "nose_gear"); AirMesh.wheel(r, far, -1.8f, 3.4f, 63, 3.4f, spin); AirMesh.wheel(r, far, 1.8f, 3.4f, 63, 3.4f, spin);
+            r.pop();
+        }
+        AirMesh.nav(r, v, v.tickCount + pt, 74.6f, 17.2f, -39, 26.6f, -4);
     }
 }

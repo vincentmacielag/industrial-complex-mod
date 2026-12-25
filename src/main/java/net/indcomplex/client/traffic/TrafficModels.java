@@ -6,9 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.traffic;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
+import net.indcomplex.client.mesh.VehicleMeshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.traffic.Kinds;
 import net.indcomplex.traffic.TrafficVehicle;
@@ -36,12 +38,31 @@ final class TrafficModels {
         }
     }
 
+    /** two axles, single wheels */
+    static void wheels(RenderCtx r, float x, float rad, float front, float rear, float w, float spin, float steer) {
+        for (int s = -1; s <= 1; s += 2) {
+            wheel(r, x * s, rad, front, rad, w, spin, steer, s, false);
+            wheel(r, x * s, rad, rear, rad, w, spin, 0, s, false);
+        }
+    }
+
     // =========================================================================== sedan / hatchback
     static void car(RenderCtx r, boolean sedan, int col, int seed, float spin, float steer, boolean night, boolean brake) {
         float hl = sedan ? 37.5f : 32f, hw = 14.8f, belt = 14.5f;
         float hoodY = sedan ? 16f : 15.6f, cabF = sedan ? 9f : 8f, roofF = sedan ? 5f : 4.5f, roofB = sedan ? -11f : -22f, cabB = sedan ? -14.5f : -29f, roofY = sedan ? 23f : 24f;
         float wf = sedan ? 24f : 20.5f, wr = sedan ? -23f : -19f, rad = sedan ? 5.4f : 5.3f;
         int dk = shade(col, 0.72f);
+        Mesh m = VehicleMeshes.cars();
+        if (m != null) {
+            String n = sedan ? "sedan" : "hatch";
+            VehicleMeshes.body(r, m, n, col, night, brake);
+            wheels(r, 12.3f, rad, wf, wr, 5, spin, steer);
+            if (night) { beam(r, 10.8f, 11.8f, hl + 1f, 52, 8); beam(r, -10.8f, 11.8f, hl + 1f, 52, 8); }
+            person(r, seed, 6.3f, 10.8f, -3.4f, true);
+            if ((seed & 3) != 0) person(r, seed >> 4, -6.3f, 10.8f, -3.4f, false);
+            VehicleMeshes.glass(r, m, n);
+            return;
+        }
         box(r, PAINT, 0xFF16181C, -12, 4.2f, -hl + 1.5f, 12, 8, hl - 1.5f);
         box(r, PAINT, col, -12.2f, 7, -hl, 12.2f, belt, hl);
         for (int s = -1; s <= 1; s += 2) {
@@ -103,6 +124,17 @@ final class TrafficModels {
     static void pickup(RenderCtx r, int col, int seed, float spin, float steer, boolean night, boolean brake) {
         float hl = 43f, hw = 16.2f, belt = 20f;
         int dk = shade(col, 0.72f);
+        Mesh m = VehicleMeshes.cars();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "pickup", col, night, brake);
+            wheels(r, 13.4f, 6.6f, 28, -26, 5.6f, spin, steer);
+            if (night) { beam(r, 13f, 17f, hl + 1f, 58, 9); beam(r, -13f, 17f, hl + 1f, 58, 9); }
+            person(r, seed, 6.3f, 15.4f, -4f, true);
+            if ((seed & 1) == 0) person(r, seed >> 3, -6.3f, 15.4f, -4f, false);
+            if ((seed & 6) == 6) { box(r, PAINT, 0xFF7A5A3A, -9, 11.4f, -39, 1, 17, -30); box(r, PAINT, 0xFF8A8F96, 4, 11.4f, -36, 8, 14, -28); }
+            VehicleMeshes.glass(r, m, "pickup");
+            return;
+        }
         box(r, PAINT, 0xFF16181C, -12.5f, 6.5f, -hl + 2, 12.5f, 10, hl - 2);
         for (int s = -1; s <= 1; s += 2) {
             float f = s;
@@ -151,6 +183,16 @@ final class TrafficModels {
     // =========================================================================== box truck
     static void boxTruck(RenderCtx r, int col, int seed, float spin, float steer, boolean night, boolean brake) {
         int dk = shade(col, 0.7f);
+        Mesh m = VehicleMeshes.trucks();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "box", col, night, brake);
+            for (int s = -1; s <= 1; s += 2) {
+                wheel(r, 16.5f * s, 8.3f, 48, 8.3f, 7.5f, spin, steer, s, false);
+                wheel(r, 16.5f * s, 8.3f, -34, 8.3f, 7.5f, spin, 0, s, true);
+            }
+            if (night) { beam(r, 16f, 20.5f, 64f, 70, 11); beam(r, -16f, 20.5f, 64f, 70, 11); }
+            return;
+        }
         box(r, PAINT, 0xFF14161A, -14, 10.5f, -62, 14, 14.5f, 62);
         cyl(r, STEEL, 0xFF70767E, 0, 0, 12.5f, 48, 1.4f, 28, 8);
         cyl(r, STEEL, 0xFF70767E, 0, 0, 12.5f, -34, 1.4f, 28, 8);
@@ -197,6 +239,24 @@ final class TrafficModels {
     // =========================================================================== semi truck + trailer
     static void semi(RenderCtx r, int col, int seed, float spin, float steer, float art, boolean night, boolean brake) {
         int dk = shade(col, 0.7f);
+        Mesh m = VehicleMeshes.trucks();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "semi", col, night, brake);
+            for (int s = -1; s <= 1; s += 2) {
+                wheel(r, 17f * s, 8.4f, 108, 8.4f, 7.5f, spin, steer, s, false);
+                wheel(r, 17f * s, 8.4f, 50, 8.4f, 7.5f, spin, 0, s, true);
+                wheel(r, 17f * s, 8.4f, 38, 8.4f, 7.5f, spin, 0, s, true);
+            }
+            if (night) { beam(r, 16.5f, 19.6f, 132.5f, 80, 12); beam(r, -16.5f, 19.6f, 132.5f, 80, 12); }
+            r.push().rotate(1, art, 0, 0, 34);
+            VehicleMeshes.body(r, m, "trailer", col, night, brake);
+            for (int s = -1; s <= 1; s += 2) {
+                wheel(r, 17f * s, 8.4f, -96, 8.4f, 7.5f, spin, 0, s, true);
+                wheel(r, 17f * s, 8.4f, -111, 8.4f, 7.5f, spin, 0, s, true);
+            }
+            r.pop();
+            return;
+        }
         box(r, PAINT, 0xFF14161A, -13, 12, 30, 13, 16, 132);
         cyl(r, STEEL, 0xFF70767E, 0, 0, 14f, 108, 1.5f, 36, 8);
         cyl(r, STEEL, 0xFF70767E, 0, 0, 14f, 50, 1.5f, 36, 8);
@@ -258,6 +318,16 @@ final class TrafficModels {
     static void bus(RenderCtx r, int col, int seed, float spin, float steer, boolean night, boolean brake) {
         float hw = 20.4f;
         int dk = shade(col, 0.7f);
+        Mesh m = VehicleMeshes.trucks();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "bus", col, night, brake);
+            for (int s = -1; s <= 1; s += 2) {
+                wheel(r, 17.6f * s, 8.4f, 62, 8.4f, 7.5f, spin, steer, s, false);
+                wheel(r, 17.6f * s, 8.4f, -52, 8.4f, 7.5f, spin, 0, s, true);
+            }
+            if (night) { beam(r, 16.5f, 18f, 97.5f, 70, 11); beam(r, -16.5f, 18f, 97.5f, 70, 11); }
+            return;
+        }
         box(r, PAINT, 0xFF14161A, -14, 9, -92, 14, 13, 92);
         box(r, PAINT, 0xFFF0F0EC, -hw, 13, -96, hw, 51, 96);
         box(r, PAINT, col, -hw - 0.2f, 13, -96, hw + 0.2f, 24, 96);
@@ -307,6 +377,17 @@ final class TrafficModels {
     // =========================================================================== military supply truck
     static void milTruck(RenderCtx r, int col, int seed, float spin, float steer, boolean night, boolean brake) {
         int oliv = 0xFF6B7545, dk = 0xFF4E5733;
+        Mesh m = VehicleMeshes.trucks();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "army", col, night, brake);
+            for (int s = -1; s <= 1; s += 2) {
+                wheel(r, 16f * s, 8.8f, 46, 8.8f, 7.5f, spin, steer, s, false);
+                wheel(r, 16f * s, 8.8f, -22, 8.8f, 7.5f, spin, 0, s, false);
+                wheel(r, 16f * s, 8.8f, -40, 8.8f, 7.5f, spin, 0, s, false);
+            }
+            if (night) { beam(r, 17f, 24f, 63.5f, 60, 10); beam(r, -17f, 24f, 63.5f, 60, 10); }
+            return;
+        }
         box(r, PAINT, 0xFF14161A, -14, 12, -62, 14, 17, 62);
         for (float az : new float[]{46, -22, -40}) cyl(r, STEEL, 0xFF70767E, 0, 0, 12.5f, az, 1.5f, 34, 8);
         for (int s = -1; s <= 1; s += 2) {
@@ -349,6 +430,18 @@ final class TrafficModels {
     // =========================================================================== escort car (light armoured 4x4)
     static void escort(RenderCtx r, int col, int seed, float spin, float steer, boolean night, boolean brake) {
         int oliv = 0xFF6B7545;
+        Mesh m = VehicleMeshes.trucks();
+        if (m != null) {
+            VehicleMeshes.body(r, m, "escort", col, night, brake);
+            for (int s = -1; s <= 1; s += 2) {
+                wheel(r, 18f * s, 8f, 30, 8f, 8f, spin, steer, s, false);
+                wheel(r, 18f * s, 8f, -28, 8f, 8f, spin, 0, s, false);
+            }
+            person(r, seed >> 4, 0, 36, -10, false);
+            if (night) { beam(r, 18f, 19f, 44.5f, 62, 10); beam(r, -18f, 19f, 44.5f, 62, 10); }
+            MeshDraw.part(r, m, VehicleMeshes.far(r), "escort_lamp", brake ? 0xFFFFA010 : 0xFF6A4A10, brake);
+            return;
+        }
         box(r, PAINT, 0xFF14161A, -14, 8, -44, 14, 13, 44);
         for (int s = -1; s <= 1; s += 2) {
             float f = s;

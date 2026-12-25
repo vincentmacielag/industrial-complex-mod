@@ -6,10 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.energy;
 
 import net.indcomplex.client.machine.MachineModel;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
 
@@ -23,6 +24,22 @@ public final class CoilWinderModel implements MachineModel {
     @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
         boolean on = be.animActive();
         float p = on ? Math.max(0, Math.min(1, be.animProgress(pt))) : 0, t = on ? be.animTime(pt) : 0;
+        Mesh mm = MeshDraw.pick("shops");
+        if (mm != null) {
+            boolean far = MeshDraw.far(be.getBlockPos());
+            MeshDraw.part(r, mm, far, "cw");
+            r.push().translate(0, AY, AZ).rotate(0, t * 40 % 360, 0, 0, 0);
+            MeshDraw.part(r, mm, far, "cw_former");
+            float th = 2.6f + 3.4f * p;
+            r.sprite("copper_coil").tint(0xFFFFFFFF).box(22, -th, -th * 0.7f, 42, th, th * 0.7f).box(22, -th * 0.7f, -th, 42, th * 0.7f, th).noTint();
+            r.pop();
+            float g = on ? 23 + 18 * (0.5f - 0.5f * (float) Math.cos(t * 0.25f)) : 24;
+            MeshDraw.moved(r, mm, far, "cw_guide", g, 0, 0);
+            r.sprite("paint_white").tint(0xFFD07830).box(g - 0.15f, 20.9f, 8.2f, g + 0.15f, 21.2f, AZ - 1).noTint();
+            r.sprite("control_screen").glow(on).box(56.6f, 21, 28, 61.4f, 26.2f, 28.2f, 8).glow(false);
+            MeshDraw.part(r, mm, far, "cw_glass");
+            return;
+        }
         // bed on two feet, slide rails on top
         r.sprite("paint_dark").noTint().box(4, 0, 8, 12, 3, 28).box(52, 0, 8, 60, 3, 28);
         r.sprite("paint_blue").noTint().box(2, 3, 9, 62, 8, 27);

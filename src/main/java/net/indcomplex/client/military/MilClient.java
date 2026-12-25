@@ -6,12 +6,13 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.military;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
 import net.indcomplex.IndComplex;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.military.Gear;
 import net.indcomplex.military.Mil;
@@ -78,7 +79,7 @@ public final class MilClient {
             // smooth the aim client-side
             be.yaw = lerpAngle(be.yaw, be.aimYaw, 0.15f);
             float idleP = sam ? -50f : -25f;
-            be.pitch = Mth.lerp(0.15f, be.pitch, be.aimPitch == 0 ? idleP : be.aimPitch);
+            be.pitch = Mth.lerp(0.15f, be.pitch, be.aimPitch == 0 || sam && be.aimPitch > 0 ? idleP : be.aimPitch);
             RenderCtx c = new RenderCtx(ps, buf, light);
             ps.pushPose(); c.translate(8, 0, 8);
             if (sam) sam(c, be); else aa(c, be);
@@ -111,8 +112,10 @@ public final class MilClient {
             c.sprite("steel_bare").box(-40, 0, -40, 40, 3, 40);
         }
 
-        /** SAM launcher truck: 12 x 3 m chassis (8 wheels), cab, turntable and four canisters; erects to ~13 m. */
+        /** SAM launcher truck: 12 x 3 m chassis (8 wheels), cab, turntable and four canisters; erects to ~13 m. Mesh sam_truck (tools/mesh/sam_truck.py), else boxes. */
         void sam(RenderCtx c, Gear.TurretBE be) {
+            var mesh = MeshDraw.pick("sam_truck");
+            if (mesh != null) { samMesh(c, be, mesh, MeshDraw.far(c, 40)); return; }
             c.sprite("paint_olive").box(-96, 18, -22, 70, 30, 22);                    // chassis frame (12 m with cab)
             c.sprite("rubber_black").box(-92, 14, -20, 66, 18, 20);
             for (int a = 0; a < 4; a++) {                                              // 8 wheels
@@ -135,11 +138,31 @@ public final class MilClient {
             float rec = be.recoil > 0 ? be.recoil * 2f : 0;
             for (int ix = -1; ix <= 1; ix += 2) for (int iy = 0; iy < 2; iy++) {
                 float cx = ix * 12, cy = 62 + iy * 24;
-                c.sprite("paint_light").cylinder(2, -30 + cx * 0, cy, 70 + rec, 10, 150, 10);   // canister, 9 m
-                c.sprite("paint_dark").cylinder(2, -30 + cx * 0, cy, 148 + rec, 10.5f, 4, 10);  // end ring
+                c.sprite("paint_light").cylinder(2, -30 + cx, cy, 70 + rec, 10, 150, 10);   // canister, 9 m
+                c.sprite("paint_dark").cylinder(2, -30 + cx, cy, 148 + rec, 10.5f, 4, 10);  // end ring
             }
             c.sprite("steel_bare").box(-42, 58, -4, -18, 62, 150);                    // launch rail frame
             c.pop();
+            c.pop();
+        }
+        /** Turning centre x = -30, tilt axis y = 56, as in the box drawing; the rams reach from the turntable (43, 20) to the frame (50.5, 60). */
+        static void samMesh(RenderCtx c, Gear.TurretBE be, Mesh mesh, boolean far) {
+            MeshDraw.part(c, mesh, far, "base");
+            c.push().translate(-30, 0, 0).rotate(1, -be.yaw, 0, 0, 0);
+            MeshDraw.part(c, mesh, far, "turret");
+            float pitch = Mth.clamp(be.pitch, -90f, -5f), a = pitch * Mth.DEG_TO_RAD;   // lower, and the canisters would lie in the truck
+            float y = 56 - 5.5f * Mth.cos(a) - 60 * Mth.sin(a) - 43, z = -5.5f * Mth.sin(a) + 60 * Mth.cos(a) - 20;
+            float reach = Mth.sqrt(y * y + z * z), tilt = -(float) Math.atan2(y, z) * Mth.RAD_TO_DEG;
+            for (float x = -7.5f; x < 8; x += 15) {
+                c.push().translate(x, 43, 20).rotate(0, tilt, 0, 0, 0);
+                MeshDraw.part(c, mesh, far, "ram_body");
+                MeshDraw.moved(c, mesh, far, "ram_mid", 0, 0, (reach - 36) / 2);
+                MeshDraw.moved(c, mesh, far, "ram_rod", 0, 0, reach - 36);
+                c.pop();
+            }
+            c.rotate(0, pitch, 0, 56, 0);
+            MeshDraw.part(c, mesh, far, "frame");
+            MeshDraw.moved(c, mesh, far, "pack", 0, 0, be.recoil > 0 ? be.recoil * 2f : 0);
             c.pop();
         }
         @Override public AABB getRenderBoundingBox(Gear.TurretBE be) { return new AABB(be.getBlockPos()).inflate(14, 14, 14); }
@@ -159,6 +182,16 @@ public final class MilClient {
             ps.translate(0, 0.2, 0);
             ps.mulPose(Axis.YP.rotationDegrees(-yRot)); ps.mulPose(Axis.XP.rotationDegrees(xRot));
             RenderCtx c = new RenderCtx(ps, buf, 0xF000F0);
+            var mesh = MeshDraw.pick("sam_missile");
+            if (mesh != null) {
+                MeshDraw.part(c, mesh, MeshDraw.far(c, 40), "body");
+                float f = 1f + 0.25f * Mth.sin((e.tickCount + pt) * 2.3f), l = e.tickCount < 12 ? 1.6f : 1f;
+                c.glow(true).sprite("flame").noTint();
+                c.box(-2f, -0.4f, -40 - 18 * f * l, 2f, 0.4f, -39.5f).box(-0.4f, -2f, -40 - 18 * f * l, 0.4f, 2f, -39.5f).box(-1.2f, -1.2f, -40 - 10 * f * l, 1.2f, 1.2f, -39.4f);
+                c.glow(false);
+                ps.popPose();
+                return;
+            }
             c.sprite("paint_white").cylinder(2, 0, 0, 0, 2.6f, 80, 8);
             c.sprite("paint_red").cone(2, 0, 0, 48, 2.6f, 0.4f, 20, 8);
             c.sprite("steel_bare").box(-0.6f, -9, -36, 0.6f, 9, -24).box(-9, -0.6f, -36, 9, 0.6f, -24);

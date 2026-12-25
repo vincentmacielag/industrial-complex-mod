@@ -6,10 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.printing;
 
 import net.indcomplex.client.machine.MachineModel;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
 import net.indcomplex.printing.Printing;
@@ -31,6 +32,8 @@ final class PrintModels {
         float partH = showPart ? sh.height * prog : 0;
         float bedTop = 9.1f - partH;
         int fil = s.color();
+        Mesh mm = MeshDraw.pick("shops");
+        if (mm != null) { mesh(r, mm, s, time, prog, showPart, spoolR, led, partH, bedTop); return; }
         // ---- base
         r.noTint(); spr(r, "printer_shell").box(1, 0.5f, 1, 11.5f, 3, 15);
         r.sprite("rubber_black").box(1.2f, 0, 1.2f, 2.6f, .5f, 2.6f).box(9.9f, 0, 1.2f, 11.3f, .5f, 2.6f).box(1.2f, 0, 13.4f, 2.6f, .5f, 14.8f).box(9.9f, 0, 13.4f, 11.3f, .5f, 14.8f);
@@ -96,6 +99,32 @@ final class PrintModels {
         r.sprite("paint_dark").box(2, 3, 15, 10.5f, 3.2f, 15.35f);
     }
 
+    /** The same printer from tools/mesh/shops.py; places and moves as in the boxes above. */
+    private static void mesh(RenderCtx r, Mesh m, St s, float time, float prog, boolean showPart, float spoolR, int led, float partH, float bedTop) {
+        boolean act = s.active, far = MeshDraw.far(r, 26);
+        MeshDraw.part(r, m, far, "dp");
+        spr(r.noTint(), "screen_print").glow(true).box(5.6f, .9f, 15.02f, 10.4f, 2.4f, 15.1f, 8);
+        spr(r, "bar_green").box(5.7f, 1.0f, 15.1f, 5.7f + 4.6f * Math.max(.02f, showPart ? prog : 0), 1.35f, 15.16f, 8).glow(false);
+        float[] pp = act ? path(s.shape, time, 0) : new float[]{2.4f, 2.6f};
+        float hx = act ? 6.25f + Math.max(-2.8f, Math.min(2.8f, pp[0])) : 8.2f, hz = act ? 8 + pp[1] : 3.8f;
+        MeshDraw.moved(r, m, far, "dp_beam", 0, 0, hz);
+        MeshDraw.moved(r, m, far, "dp_head", hx, 0, hz);
+        if (act) spr(r, "plastic_hot").glow(true).tint(0xFFFFA050).box(hx - .18f, 9.02f, hz - .18f, hx + .18f, 9.3f, hz + .18f).glow(false).noTint();
+        MeshDraw.moved(r, m, far, "dp_bed", 0, bedTop, 0);
+        if (showPart && partH > 0.05f) { r.push().translate(6.25f, bedTop, 8); Shapes.draw(r, s.shape, partH, act, s.color()); r.pop(); }
+        spr(r, "led_white").glow(true).tint(act ? 0xFFFFFFFF : 0xFF7C8494).box(2, 13.85f, 14, 10.5f, 14.15f, 14.4f);
+        r.sprite("paint_white").tint(led).box(9.2f, 15.2f, 12.6f, 10.6f, 15.5f, 14).noTint().glow(false);
+        if (spoolR > 0) {
+            MeshDraw.part(r, m, far, "dp_arm");
+            r.push().translate(0, 9.2f, 8).rotate(0, act ? time * 55 : 0, 0, 0, 0);
+            r.pose.scale(1, spoolR / 5.2f, spoolR / 5.2f);
+            MeshDraw.part(r, m, far, "dp_spool");
+            MeshDraw.part(r, m, far, "dp_fil", s.color(), false);
+            r.pop();
+        }
+        MeshDraw.part(r, m, far, "dp_glass");
+    }
+
     static int ledColor(St s) {
         if (s.active) return 0xFF40FF60;
         return switch (s.status) { case "IDLE", "NO_JOB" -> 0xFFFFB030; default -> 0xFFFF3830; };
@@ -116,6 +145,8 @@ final class PrintModels {
         static final int[] SPOOLS = {0xFFE8802A, 0xFF2AA3A0, 0xFFE8ECEF, 0xFF3A3E46, 0xFFD84A3A, 0xFF4AA860};
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             St s = state(be, pt);
+            Mesh rack = MeshDraw.pick("shops");
+            if (rack != null) { MeshDraw.part(r, rack, MeshDraw.far(be.getBlockPos()), "pf"); r.noTint(); } else {
             // ---- rack frame (blue powder-coated uprights, wire shelves)
             float[] px = {0, 15.6f, 31.1f, 46.8f};
             for (float x : px) for (float z : new float[]{.4f, 14.4f}) spr(r, "rack_blue").box(x, 0.6f, z, x + 1.2f, 32f, z + 1.2f);
@@ -124,6 +155,7 @@ final class PrintModels {
             for (float y : new float[]{1.4f, 16.1f, 30.9f}) {
                 spr(r, "wire_shelf").box(.4f, y, .4f, 47.6f, y + .7f, 15.6f);
                 spr(r, "rack_blue").box(.4f, y, 15.2f, 47.6f, y + .7f, 15.6f).box(.4f, y, .4f, 47.6f, y + .7f, .8f);
+            }
             }
             // ---- six desktop printers, each out of phase, each its own spool colour
             for (int i = 0; i < 6; i++) {
@@ -136,6 +168,7 @@ final class PrintModels {
                 desktopTinted(r, u, ph, SPOOLS[i], ledColor(u));
                 r.pop();
             }
+            if (rack == null) {
             // ---- cables, power strips, network
             r.sprite("rubber_black").box(1.3f, 2f, .2f, 2.0f, 31f, .8f).box(16.9f, 2f, .2f, 17.5f, 31f, .8f).box(32.4f, 2f, .2f, 33f, 31f, .8f).box(2f, 15.3f, .2f, 46.4f, 16f, .8f).box(2f, 30f, .2f, 46.4f, 30.5f, .8f);
             r.sprite("paint_blue").box(2f, 9.5f, .2f, 46f, 9.9f, .6f).box(2f, 24.3f, .2f, 46f, 24.7f, .6f);
@@ -143,15 +176,16 @@ final class PrintModels {
                 r.sprite("paint_white").box(x, 8, .2f, x + 5, 9.2f, 1.2f).box(x, 22.8f, .2f, x + 5, 24f, 1.2f);
                 r.sprite("paint_green").glow(true).box(x + 3.8f, 8.4f, 1.2f, x + 4.4f, 8.8f, 1.35f).box(x + 3.8f, 23.2f, 1.2f, x + 4.4f, 23.6f, 1.35f).glow(false);
             }
+            }
             // ---- farm controller + spare spools on top
-            r.sprite("paint_dark").box(17, 31.6f, 3, 31, 35.5f, 11);
+            if (rack == null) r.sprite("paint_dark").box(17, 31.6f, 3, 31, 35.5f, 11);
             r.sprite("control_screen").glow(true).box(18, 32.3f, 11, 30, 35f, 11.2f, 8).glow(false);
             spr(r, "bar_green").glow(true).box(19, 32.6f, 11.2f, 19 + 10 * (s.active ? Math.max(.05f, s.prog) : 0.0f), 33f, 11.3f, 8).glow(false);
             for (int i = 0; i < 3; i++) {
                 spr(r, "plastic_layers").tint(SPOOLS[i]).cylinder(1, 7, 31.6f + 1.3f + i * 2.7f, 7.5f, 3.8f, 2.4f, 14).noTint();
-                r.sprite("paint_dark").cylinder(1, 7, 31.6f + 1.3f + i * 2.7f, 7.5f, 4.2f, .3f, 14);
+                if (rack == null) r.sprite("paint_dark").cylinder(1, 7, 31.6f + 1.3f + i * 2.7f, 7.5f, 4.2f, .3f, 14);
                 spr(r, "plastic_layers").tint(SPOOLS[3 + i]).cylinder(1, 41, 31.6f + 1.3f + i * 2.7f, 7.5f, 3.8f, 2.4f, 14).noTint();
-                r.sprite("paint_dark").cylinder(1, 41, 31.6f + 1.3f + i * 2.7f, 7.5f, 4.2f, .3f, 14);
+                if (rack == null) r.sprite("paint_dark").cylinder(1, 41, 31.6f + 1.3f + i * 2.7f, 7.5f, 4.2f, .3f, 14);
             }
             spr(r, "logo_layerline").box(18, 17.2f, 15.6f, 30, 18.9f, 15.8f, 8);
         }

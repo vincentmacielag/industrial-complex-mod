@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.naval;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -78,7 +77,7 @@ public class ShipRenderer<T extends ShipBase> extends EntityRenderer<T> {
         float u = 16f;
         r.sprite("steel_bare").noTint();
         for (float zl : g.ladderZ) for (int sd = -1; sd <= 1; sd += 2) {
-            float h = g.halfAt(zl) + 0.1f, top = g.railTop + 0.5f, y0 = 0.4f;
+            float h = g.halfAt(zl) + 0.1f, top = g.top.at(zl) + net.indcomplex.naval.ShipGeo.RAIL_H + 0.15f, y0 = 0.4f;   // to the local rail, not the raised bow
             for (int q = -1; q <= 1; q += 2) r.box(sd * h * u - 1f, y0 * u, (zl + q * 0.35f) * u - 0.8f, sd * h * u + 1f + sd * 3f, top * u, (zl + q * 0.35f) * u + 0.8f);
             for (float y = y0 + 0.2f; y < top; y += 0.35f) r.box(sd * h * u - 0.6f, y * u, (zl - 0.35f) * u, sd * h * u + sd * 4f, (y + 0.07f) * u, (zl + 0.35f) * u);
         }
@@ -93,6 +92,13 @@ public class ShipRenderer<T extends ShipBase> extends EntityRenderer<T> {
             }
         }
         ps.popPose();
+    }
+
+    /** true when the whole ship is well away: draw the light mesh */
+    static boolean far(ShipBase s, double halfLen) {
+        var mc = net.minecraft.client.Minecraft.getInstance();
+        double d = halfLen + 45;
+        return mc != null && mc.gameRenderer.getMainCamera().getPosition().distanceToSqr(s.position()) > d * d;
     }
 
     public static ShipRenderer<PatrolBoat> patrol(EntityRendererProvider.Context c) { return new ShipRenderer<>(c, PatrolModel::render, 8f, 0.03f, e -> net.indcomplex.naval.PatrolBoat.K); }

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.chips;
 
 import net.indcomplex.automation.AutomatonEntity;
@@ -79,8 +78,22 @@ public final class FabCrew {
 
     private static final Map<String, MachineType> BY_NAME = new HashMap<>();
 
+    /** 040 parity2: the furnaces of an ingot mill; the arc furnace of a chip fab belongs to its Crystal Grower. */
+    private static List<ShopRegistry.Rec> furnaces(MinecraftServer server, int x0, int z0, int x1, int z1) {
+        if (!net.indcomplex.core.Lanes.on("parity2")) return List.of();
+        List<ShopRegistry.Rec> out = net.indcomplex.metals.Furnaces.in(server, x0, z0, x1, z1);
+        String arc = Smelters.Kind.ARC.display;
+        if (out.stream().anyMatch(r -> arc.equals(r.snap.getString("type"))) && !machines(server, FabRole.Plant.CHIP, x0, z0, x1, z1).isEmpty())
+            out.removeIf(r -> arc.equals(r.snap.getString("type")));
+        return out;
+    }
+
+    /** 040 parity2: what one of the ingot mill does, told by the desk that runs it. */
+    public static java.util.function.Function<IndustrialNpc, String> ingot = n -> "";
+
     /** The machines of one kind of factory on the register inside the box, loaded or not. */
     public static List<ShopRegistry.Rec> machines(MinecraftServer server, FabRole.Plant plant, int x0, int z0, int x1, int z1) {
+        if (plant == FabRole.Plant.INGOT) return furnaces(server, x0, z0, x1, z1);   // 040 parity2
         if (BY_NAME.isEmpty()) for (MachineType t : MachineType.values()) BY_NAME.put(t.display, t);
         List<ShopRegistry.Rec> out = new ArrayList<>();
         if (x1 <= x0) return out;
@@ -359,11 +372,37 @@ public final class FabCrew {
         if (!n.level().isClientSide) n.getPersistentData().remove(JOBS);
     }
 
+    private static String why(IndustrialNpc n) {
+        FabRole role = FabRole.of(n.role());
+        int[] s = n.getPersistentData().getIntArray(SITE);
+        if (role == null || s.length != 4 || !(n.level() instanceof ServerLevel sl)) return "nothing to do here yet";
+        String taken = "", crew = "", usable = "";
+        boolean far = false;
+        List<IndustrialNpc> others = Triggers.hired(sl.getServer());
+        List<AutomatonEntity> robots = Triggers.robotsNow(sl.getServer(), n.owner());
+        for (ShopRegistry.Rec r : ShopRegistry.get(sl.getServer()).recs.values()) {
+            BlockPos at = r.pos;
+            if (!"minecraft:overworld".equals(r.dim) || at.getX() < s[0] || at.getZ() < s[1] || at.getX() > s[2] || at.getZ() > s[3]) continue;
+            if (!ChunkGate.has(sl, at)) { far = true; continue; }
+            if (!(sl.getBlockEntity(at) instanceof ProductionMachineBlockEntity pm) || takes(role, pm) == null) continue;
+            String name = pm.machineType().display;
+            if (others.stream().anyMatch(o -> at.equals(o.machinePos()))) taken = "a machinist already runs the " + name + ". Let the machinist go, or let this worker go";
+            else if (robots.stream().anyMatch(a -> a.machines.contains(at) || a.covers(at))) taken = "a robot already runs the " + name + ". Give the robot other work, or let this worker go";
+            else if (others.stream().anyMatch(o -> o != n && o.fab.containsKey(at))) crew = "another worker already runs the " + name + ". One of the two is enough";
+            else usable = !OrderManager.get(sl.getServer()).usable(n.owner(), r) ? "the " + name + " belongs to somebody else. Buy one for this place" : "about to start at the " + name;
+        }
+        if (!usable.isEmpty()) return usable;
+        if (!taken.isEmpty()) return taken;
+        if (!crew.isEmpty()) return crew;
+        return far ? "part of the building is too far away from everybody to work. Go there and it goes on" : "there is no machine for this job here yet. Get one on the Machines tab";
+    }
+
     public static String status(IndustrialNpc n) {
         if (!on()) return "Stopped: switched off on this server";
         if (n.isPaused()) return "Paused";
+        if (plantOf(n) == FabRole.Plant.INGOT) return ingot.apply(n);   // 040 parity2
         if (FabRole.porter(n.role())) return n.order.status().isEmpty() ? "No open order needs anything carried" : n.order.status();
-        if (n.fab.isEmpty()) return "Waiting: none of their machines is free here (not loaded, or a machinist or robot has it). Go to the building, or take the machinist or robot off one of them.";
+        if (n.fab.isEmpty()) return "Waiting: " + why(n);
         String idle = "";
         for (WorkerJob w : n.fab.values()) if (w.status().startsWith("Making")) return w.status();
         String silicon = n.getPersistentData().getString(SILICON);

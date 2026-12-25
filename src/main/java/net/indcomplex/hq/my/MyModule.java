@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.hq.my;
 
 import net.indcomplex.core.Checks;
@@ -24,6 +23,10 @@ public final class MyModule {
         PlacesCheck.register();
         AssignCheck.register();
         FloorCheck.register();
+        PlantDeskCheck.register();
+        Parity2Check.register();   // 040 parity2
+        net.indcomplex.chips.FabCrew.ingot = Ingots::status;   // 040 parity2
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.tick.ServerTickEvent.Post e) -> PlantDesk.tick(e.getServer()));
         Checks.add("manage_screens", r -> {
             Row offer = row("", Action.of("accept", "Accept")), idle = row("", Action.of("staff", "Staff")),
                     run = row("", Action.of("fire", "Fire")), bad = row("No money.");

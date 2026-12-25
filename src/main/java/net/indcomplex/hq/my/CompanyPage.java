@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.hq.my;
 
 import java.util.ArrayList;
@@ -60,7 +59,7 @@ final class CompanyPage {
                     Map<String, List<Row>> held = new LinkedHashMap<>();
                     List<Row> rows = new ArrayList<>();
                     if (q.shop != null) for (int i = 0; i < q.shop.stock.size(); i++) rows.add(row("stock" + q.key + i, q.shop.stock.get(i), ""));
-                    else PlaceStock.add(p, q, held);
+                    else PlaceStock.add(p, q, held, PlantDesk.stock(p, q, held));
                     // the buttons of a facility's rows work on its own page, so only the words are taken
                     held.values().forEach(list -> list.forEach(r -> rows.add(r.withActions(List.of()))));
                     rows.add(0, row("at" + q.key, "This facility", rows.isEmpty() ? "Nothing is stored here." : "", open(q)));

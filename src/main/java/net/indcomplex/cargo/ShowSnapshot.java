@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.cargo;
 
 import net.minecraft.core.BlockPos;
@@ -17,7 +16,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * What can be seen near one player (places within 96 blocks), for the visuals. Sent every second while there is something,
+ * What can be seen near one player (places within 96 blocks, airports within 260 for planes), for the visuals. Sent every second while there is something,
  * and once empty when it stops. Show only: nothing here is ever read back. At most {@link CargoShow#MAX} scenes, one per spot.
  */
 public record ShowSnapshot(long time, List<Scene> scenes) {

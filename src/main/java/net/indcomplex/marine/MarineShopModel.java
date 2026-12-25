@@ -6,11 +6,12 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.marine;
 
 import net.indcomplex.client.machine.MachineModel;
 import net.indcomplex.client.machine.MachineModels;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.Job;
 import net.indcomplex.machine.MachineType;
@@ -43,6 +44,24 @@ public final class MarineShopModel implements MachineModel {
         float t = be.animTime(pt), p = on ? Mth.clamp(be.animProgress(pt), 0, 1) : 0;
         Job j = be instanceof ProductionMachineBlockEntity pm ? pm.job() : null;
 
+        Mesh mm = MeshDraw.pick("shops");
+        if (mm != null) {
+            boolean far = MeshDraw.far(be.getBlockPos());
+            float x = on ? 62 + Mth.sin(t * 0.7f) * 26 : 20, z = on ? 38 + Mth.sin(t * 1.1f) * 8 : 38, h = on ? 46 + Mth.sin(t * 1.6f) * 5 : 56;
+            MeshDraw.part(r, mm, far, "ms");
+            MeshDraw.moved(r, mm, far, "ms_bridge", x, 0, 0);
+            MeshDraw.moved(r, mm, far, "ms_trolley", x, 0, z);
+            r.noTint().sprite("paint_dark").box(x - 1.2f, h, z - 0.25f, x - 0.7f, 69, z + 0.25f).box(x + 0.7f, h, z - 0.25f, x + 1.2f, 69, z + 0.25f);
+            MeshDraw.moved(r, mm, far, "ms_hook", x, h, z);
+            r.push().rotate(0, 30, 17, 24, 33).translate(17, 24.6f, 33).rotate(1, on ? t * 60 % 360 : 0, 0, 0, 0);
+            MeshDraw.part(r, mm, far, "ms_turn");
+            r.pop();
+            for (float q : new float[]{51, 61}) r.sprite("control_screen").glow(true).box(114.4f, 19.6f, q + 0.4f, 114.6f, 29.4f, q + 7.6f).glow(false);
+            r.sprite("paint_white").glow(on).tint(on ? 0xFF40E060 : 0xFF607060).cylinder(1, 104.5f, 18.4f, 53.5f, 1.4f, 1.6f, 10).glow(false).noTint();
+            if (j != null) part(r, j.id(), on ? p : 0.35f, t, on);
+            r.noTint();
+            return;
+        }
         box(r, "concrete", WHITE, 1, 0, 1, 127, 2, 79);
         box(r, "warning_stripes", WHITE, 30, 2, 64, 98, 2.4f, 66);
         box(r, "warning_stripes", WHITE, 30, 2, 14, 98, 2.4f, 16);

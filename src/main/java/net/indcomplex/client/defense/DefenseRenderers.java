@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.defense;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -51,7 +50,8 @@ public final class DefenseRenderers {
             pose.mulPose(Axis.XP.rotationDegrees(Mth.lerp(b, -90f, pitch)));
             pose.translate(0, 0, -5.5);   // model is 11 m long; centre it on the entity position
             RenderCtx r = new RenderCtx(pose, buf, 0xF000F0);
-            MissileModel.drawBig(r, 1f, (e.tickCount + pt) / 20f);
+            float time = (e.tickCount + pt) / 20f;   // only the Missile Launcher truck fires this one
+            if (!BallisticModel.fly(r, false, time)) MissileModel.drawBig(r, 1f, time);
             pose.popPose();
         }
     }

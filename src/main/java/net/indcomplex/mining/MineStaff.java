@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.mining;
 
 import net.indcomplex.cargo.CargoData;
@@ -45,9 +44,42 @@ public final class MineStaff extends StaffLine {
     @Override protected void jobs(ServerPlayer p, String account, List<Row> out) {
         for (OreData.Plot x : plots(p, account)) {
             MineSites.Site s = MineSites.byId(x.site);
-            out.add(row(x.pad, (s == null ? x.site : s.name) + ": " + x.miners.size() + " miners, " + x.robots + " robots", x.status.isEmpty() ? "working" : x.status,
-                    x.status.isEmpty() ? "" : "A mine has stopped: " + x.status + ".", crewButtons(x)).asGoing(x.status.isEmpty() && (x.miners.size() > 0 || x.robots > 0)));
+            boolean still = x.still();   // 040 parity2
+            out.add(row(x.pad, (s == null ? x.site : s.name) + ": " + x.miners.size() + " miners, " + x.robots + " robots", still ? "paused" : x.status.isEmpty() ? "working" : x.status,
+                    x.status.isEmpty() || still ? "" : "A mine has stopped: " + x.status + ".", crewButtons(x)).asGoing(!still && x.status.isEmpty() && (x.miners.size() > 0 || x.robots > 0)));
+            if (net.indcomplex.core.Lanes.on("parity2")) out.add(pauseRow(p, x));
         }
+    }
+
+    // 040 parity2: below
+    static net.indcomplex.economy.ContractBoard.Contract contract(net.minecraft.server.MinecraftServer s, OreData.Plot x) {
+        MineSites.Site site = MineSites.byId(x.site);
+        if (site == null) return null;
+        java.util.Set<String> digs = new java.util.HashSet<>();
+        for (int i = 0; i < 4; i++) for (ItemStack o : OreWork.haul(site, 64, i)) digs.add(Prices.idOf(o.getItem()));
+        String account = x.account.startsWith("biz:") ? "b:" + x.account.substring(4) : "p:" + x.account;
+        return net.indcomplex.economy.ContractBoard.get(s).contracts.stream().filter(c -> c.state == net.indcomplex.economy.ContractBoard.S_AWARDED && c.winner != null && digs.contains(c.item)
+                && Crew.role(s, account, c.winner) >= net.indcomplex.business.BizData.EMPLOYEE).min(java.util.Comparator.comparingLong(c -> c.deliverBy)).orElse(null);
+    }
+
+    private static Action pause(OreData.Plot x, int to, String label, String ask) {
+        net.minecraft.nbt.CompoundTag a = new net.minecraft.nbt.CompoundTag();
+        a.putString("pad", x.pad);
+        a.putInt("to", to);
+        if (!ask.isEmpty()) a.putString("ask", ask);
+        return new Action("pause", label, a, !ask.isEmpty());
+    }
+
+    private Row pauseRow(ServerPlayer p, OreData.Plot x) {
+        var c = contract(p.server, x);
+        String need = c == null ? "" : "the won contract for " + c.qty + " " + Prices.nice(c.item) + ", " + Math.max(0, (c.deliverBy - Bank.now(p.server)) / 1200) + " min left";
+        String rent = x.rented ? " The rent runs on." : "";
+        if (x.pause == 1) return row(x.pad + ":pause", "Paused", "Nobody digs and nobody is paid." + rent, c == null ? "" : "Paused while a contract needs this ore: " + need + ".",
+                List.of(pause(x, 0, "Start again", "")));
+        if (x.pause == 2) return row(x.pad + ":pause", "Pauses by itself later", "It digs on for " + (need.isEmpty() ? "the last contract" : need) + ", then stops.", "",
+                List.of(pause(x, 0, "Do not pause", ""), pause(x, 1, "Pause now", "This stops the ore for " + (need.isEmpty() ? "your contract" : need) + ". Pause now?")));
+        return row(x.pad + ":pause", "Running", c == null ? "Pause it to stop digging and wages." + rent : "Its ore is wanted for " + need + ".", "", c == null ? List.of(pause(x, 1, "Pause this mine", ""))
+                : List.of(pause(x, 2, "Pause after the contract", ""), pause(x, 1, "Pause now", "This stops the ore for " + need + ". Pause now?")));
     }
 
     private static List<Action> crewButtons(OreData.Plot x) {
@@ -66,6 +98,17 @@ public final class MineStaff extends StaffLine {
     }
 
     @Override protected Outcome press(ServerPlayer p, String account, String action, CompoundTag args) {
+        if (action.equals("pause")) {   // 040 parity2
+            for (OreData.Plot x : plots(p, account)) if (x.pad.equals(args.getString("pad"))) {
+                int to = args.getInt("to");
+                if (to < 0 || to > 2) break;
+                if (to == 1 && x.pause != 1 && !args.contains("ask") && contract(p.server, x) != null) return Outcome.no("A won contract needs this ore. Look at the page again and choose.");
+                x.pause = to;
+                OreData.get(p.server).setDirty();
+                return Outcome.yes(to == 0 ? "Digging again." : to == 1 ? "Paused. Nobody digs and nobody is paid." : "It pauses when the contract is done.");
+            }
+            return Outcome.no("No such mine plot of yours.");
+        }
         if (!action.equals("miner") && !action.equals("fire")) return super.press(p, account, action, args);
         for (OreData.Plot x : plots(p, account)) {
             if (!x.pad.equals(args.getString("pad"))) continue;

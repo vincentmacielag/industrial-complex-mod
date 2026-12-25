@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.vehicles;
 
 import net.indcomplex.core.ModSounds;
@@ -44,6 +43,7 @@ public class AttackHeli extends Helicopter {
     @Override public int maxSeats() { return 2; }
     @Override public Item vehicleItem() { return Vehicles.ATTACK_HELI_ITEM.get(); }
     @Override public float modelScale() { return 1.8f; }
+    @Override protected double exitZ() { return 2.8; }
     @Override protected double[][] partSpec() { return new double[][]{{5.5, 1.5, 2.0}, {-4.5, 1.2, 1.6}, {-7, 1.0, 2.2}, {0.2, 5.0, 1.0}}; }
     @Override public double cullRadius() { return 11.0; }
     @Override public boolean gunnerSeat(int seat) { return seat == 1; }

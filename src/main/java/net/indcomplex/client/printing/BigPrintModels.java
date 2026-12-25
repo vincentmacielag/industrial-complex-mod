@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.printing;
 
 import net.indcomplex.client.mesh.MeshDebug;
@@ -26,11 +25,41 @@ final class BigPrintModels {
 
     // ------------------------------------------------------------------ large format 32 x 32 x 48
     static final class Large implements MachineModel {
+        /** tools/mesh/shops.py: stands inside its own 2 x 2 x 3 blocks (the boxes below reach a block out in front). */
+        private static void mesh(MultiblockBlockEntity be, RenderCtx r, Mesh m, St s, float partH) {
+            boolean act = s.active, far = MeshDraw.far(be.getBlockPos());
+            float prog = s.shown(), bed = 33 - partH;
+            r.noTint();
+            MeshDraw.part(r, m, far, "lp");
+            r.sprite("control_screen").glow(true).box(2, 4, 31.72f, 13, 9.4f, 31.85f, 8);
+            spr(r, "bar_green").box(2.6f, 4.4f, 31.85f, 2.6f + 9.8f * Math.max(.02f, prog), 5.2f, 31.95f, 8);
+            spr(r, "heater_glow").tint(act ? 0xFFFFFFFF : 0xFF6A6A70).box(3, 13, 1.4f, 29, 34, 1.6f, 8);
+            spr(r, "led_white").tint(act ? 0xFFFFFFFF : 0xFF7C8494).box(3, 37.5f, 28.6f, 29, 38, 29.2f).glow(false).noTint();
+            float[] pp = act ? path(s.shape, s.time, 0) : new float[]{-3.6f, -3};
+            float hx = Math.max(6, Math.min(26, 16 + pp[0] * 2.2f)), hz = Math.max(6, Math.min(26, 16 + pp[1] * 2.2f));
+            MeshDraw.moved(r, m, far, "lp_beam", 0, 0, hz);
+            MeshDraw.moved(r, m, far, "lp_head", hx, 0, hz);
+            MeshDraw.moved(r, m, far, "lp_bed", 0, bed, 0);
+            if (s.hasJob && partH > .05f) { r.push().translate(16, bed, 16).scale(2.2f); Shapes.draw(r, s.shape, partH / 2.2f, act, s.color()); r.pop(); }
+            for (int i = 0; i < 2; i++) {
+                r.push().translate(9 + i * 14, 44, 0).rotate(2, act ? s.time * (i == 0 ? 50 : -44) : 0, 0, 0, 0);
+                MeshDraw.part(r, m, far, "lp_spool");
+                MeshDraw.part(r, m, far, "lp_fil", i == 0 ? s.color() : 0xFF2AA3A0, false);
+                r.pop();
+            }
+            boolean bad = !act && !s.hasJob;
+            r.sprite("paint_green").tint(act ? 0xFF40FF60 : 0xFF204020).glow(act).cylinder(1, 6, 42.8f, 7, 1.2f, 1.5f, 10);
+            r.sprite("paint_red").tint(bad ? 0xFFFF3030 : 0xFF401010).glow(bad).cylinder(1, 6, 44.4f, 7, 1.2f, 1.5f, 10).glow(false).noTint();
+            MeshDraw.part(r, m, far, "lp_glass");
+        }
+
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
             St s = state(be, pt);
             boolean act = s.active; float prog = s.shown();
             Shapes.Shape sh = s.shape;
             float partH = s.hasJob ? sh.height * 2.2f * prog : 0;      // large bed: part drawn at 2.2x
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) { mesh(be, r, mm, s, partH); return; }
             // ---- base cabinet
             r.noTint(); spr(r, "printer_shell_white").box(0, 0, 0, 32, 10, 48);
             r.sprite("paint_dark").box(0, 0, 0, 32, 1.2f, 48);

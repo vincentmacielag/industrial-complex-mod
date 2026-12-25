@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship.heli;
 
 import net.indcomplex.core.Reg;
@@ -332,6 +331,7 @@ public final class HeliMenu {
             };
             CompoundTag r = row(rows, "Helicopter " + h.id + (h.biz.isEmpty() ? "" : " (company)") + ": " + where,
                     "Hull " + Math.round(hp * 100 / Heli.HULL) + "%, fuel " + (int) fuel + " of " + (int) Heli.TANK + " L. " + (pilot ? "Pilot hired." : "No pilot."));
+            String stays = Heli.stays(e, h);
             boolean wrecked = h.state.equals(FlightData.WRECKED), flying = h.state.equals(FlightData.FLYING);
             if (wrecked) button(r, "Recover - " + Money.fmt(Heli.RECOVER), "recover", first(term, poor(p, h.biz, Heli.RECOVER)), true).putInt("id", h.id);
             else if (!flying) {
@@ -339,16 +339,16 @@ public final class HeliMenu {
                 long cost = Heli.fuelCost(sv.overworld(), fuel);
                 if (h.state.equals(FlightData.STORED)) button(r, "Take out", "takeout", first(term, c.pad != null && Heli.padBusy(sv, c.pad, h.id) ? "The pad is taken." : null), false).putInt("id", h.id);
                 else {
-                    button(r, "Store", "store", first(term, here ? null : "Land it on this pad first."), false).putInt("id", h.id);
-                    button(r, "Recall", "recall", term, true).putInt("id", h.id);
+                    button(r, "Store", "store", first(term, stays, here ? null : "Land it on this pad first."), false).putInt("id", h.id);
+                    button(r, "Recall", "recall", first(term, stays), true).putInt("id", h.id);
                 }
                 button(r, cost <= 0 ? "Refuel" : "Refuel - " + Money.fmt(cost), "refuel", first(term, here ? null : "Land it on this pad first.", cost <= 0 ? "The tank is full." : null, poor(p, h.biz, cost)), false).putInt("id", h.id);
-                if (h.built && h.state.equals(FlightData.OUT)) button(r, "Unregister", "unregister", term, true).putInt("id", h.id);
+                if (h.built && h.state.equals(FlightData.OUT)) button(r, "Unregister", "unregister", first(term, Heli.doomed(e) || Heli.aloft(e) ? stays : null), true).putInt("id", h.id);
             }
             if (!pilot) button(r, "Hire pilot - " + Money.fmt(Heli.PILOT), "hire", first(off, term, poor(p, h.biz, Heli.PILOT)), true).putInt("id", h.id);
             else if (!wrecked && !flying && c.pad != null && HeliTrips.of(h.id) == null) {
                 long fee = HeliTrips.pilotPrice(HeliTrips.dist(at, c.pad));
-                String no = first(off, HeliTrips.cannotFly(p), fuel < HeliTrips.litres(HeliTrips.dist(at, c.pad)) ? "Not enough fuel." : null,
+                String no = first(off, HeliTrips.cannotFly(p), stays, fuel < HeliTrips.litres(HeliTrips.dist(at, c.pad)) ? "Not enough fuel." : null,
                         Heli.padBusy(sv, c.pad, h.id) ? "The pad is taken." : null, poor(p, h.biz, fee));
                 boolean onPad = h.state.equals(FlightData.OUT) && at.distSqr(c.pad) < 36;
                 button(r, "Call here - " + Money.fmt(fee), "call", first(no, onPad ? "It is already on this pad." : null), true).putInt("id", h.id);
@@ -401,8 +401,8 @@ public final class HeliMenu {
                 boolean mine = wait != null && its == wait;
                 if (its != null && !mine) continue;
                 CompoundTag bd = button(r, "Helicopter " + h.id + " - " + Money.fmt(fee), "mypilot",
-                        first(cannot, !mine && HeliTrips.booked(p.getUUID()) != null ? "You already have a flight booked." : null, busy,
-                                HeliTrips.litres(leg) > Heli.TANK ? "Too far for its tank." : Heli.fuelOf(sv, h) < HeliTrips.litres(leg) ? "Not enough fuel: refuel it." : null, poor(p, fee)), true);
+                        first(cannot, !mine && HeliTrips.booked(p.getUUID()) != null ? "You already have a flight booked." : null, mine ? null : Heli.stays(Heli.entity(sv, h), h), busy,
+                                HeliTrips.litres(leg) > Heli.TANK ? "Too far for its tank." : Heli.fuelOf(sv, h) < HeliTrips.litres(leg) ? "Not enough fuel: refuel it." : null, poor(p, h.biz, fee)), true);
                 bd.putInt("id", h.id); bd.putLong("dest", x.key());
             }
         }

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.power;
 
 import net.indcomplex.client.mesh.MeshDebug;
@@ -44,6 +43,17 @@ public final class GenModels {
         @Override public net.minecraft.sounds.SoundEvent loopSound() { return Power.GEN_LOOP.get(); }
         @Override public int effect() { return 2; }
         @Override public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                GeneratorBE g = (GeneratorBE) be0;
+                MeshDraw.part(r, mm, far, "gp");
+                r.push().translate(0, g.running ? (float) Math.sin(g.animTime(pt) * 55) * 0.12f * g.speed : 0, 0);
+                MeshDraw.part(r, mm, far, "gp_core");
+                led(r, g.running, 10.7f, 7, 12.55f, 8);
+                r.pop();
+                return;
+            }
             GeneratorBE be = (GeneratorBE) be0;
             float sh = be.running ? (float) Math.sin(be.animTime(pt) * 55) * 0.12f * be.speed : 0;
             // tube frame + feet
@@ -77,6 +87,20 @@ public final class GenModels {
         @Override public net.minecraft.sounds.SoundEvent loopSound() { return Power.GEN_LOOP.get(); }
         @Override public int effect() { return 2; }
         @Override public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                GeneratorBE g = (GeneratorBE) be0;
+                MeshDraw.part(r, mm, far, "gd");
+                r.push().translate(0, g.running ? (float) Math.sin(g.animTime(pt) * 40) * 0.07f * g.speed : 0, 0);
+                MeshDraw.part(r, mm, far, "gd_body");
+                r.sprite("control_screen").glow(g.running).box(39.2f, 15, 30.5f, 44, 21, 30.65f, 8).glow(false);
+                led(r, g.running, 39.6f, 10.4f, 30.6f, 8); r.sprite("red_button").box(42, 10.4f, 30.6f, 43.4f, 11.8f, 31, 8);
+                r.push().translate(47.7f, 15, 16).rotate(0, ang(g, pt, 9), 0, 0, 0);
+                MeshDraw.part(r, mm, far, "gd_fan");
+                r.pop().pop();
+                return;
+            }
             GeneratorBE be = (GeneratorBE) be0;
             float sh = be.running ? (float) Math.sin(be.animTime(pt) * 40) * 0.07f * be.speed : 0;
             r.sprite("paint_dark").box(0, 0, 0, 48, 3, 32);                                       // skid
@@ -117,6 +141,23 @@ public final class GenModels {
     public static final class Solar implements MachineModel {
         @Override public int effect() { return 2; }
         @Override public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                GeneratorBE g = (GeneratorBE) be0;
+                float d = g.getLevel() == null ? 6000 : (g.getLevel().getDayTime() % 24000);
+                float tr = Math.max(-1, Math.min(1, (d - 6000) / 5500f)) * 32f;
+                MeshDraw.part(r, mm, far, "so");
+                for (int row = 0; row < 2; row++) for (int i = 0; i < 4; i++) {
+                    float zc = row == 0 ? 26 : 8, yb = row == 0 ? 8 : 15, x0 = 1.5f + i * 15.2f;
+                    r.push().rotate(0, 32, 0, yb + 2, zc).push().rotate(2, tr * 0.4f, x0 + 7, yb + 3.5f, zc);
+                    MeshDraw.moved(r, mm, far, "so_panel", x0 + 7.2f, yb + 2.7f, zc);
+                    r.pop().pop();
+                }
+                r.sprite("control_screen").glow(g.running).box(54, 10, 46, 60, 12.6f, 46.2f, 8).glow(false);
+                led(r, g.running, 60.2f, 1.6f, 45.8f, 8);
+                return;
+            }
             GeneratorBE be = (GeneratorBE) be0;
             float day = be.getLevel() == null ? 6000 : (be.getLevel().getDayTime() % 24000);
             float track = Math.max(-1, Math.min(1, (day - 6000) / 5500f)) * 32f;       // follows the sun east to west
@@ -152,6 +193,16 @@ public final class GenModels {
         @Override public net.minecraft.sounds.SoundEvent loopSound() { return Power.TURBINE_LOOP.get(); }
         @Override public int effect() { return 2; }
         @Override public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                MeshDraw.part(r, mm, far, "wi");
+                r.sprite("paint_red").glow(true).cylinder(1, 8, 156.5f, 0, 0.6f, 1.8f, 8).glow(false);
+                r.push().translate(8, 150, 0).rotate(2, ang((GeneratorBE) be0, pt, 1), 0, 0, 0);
+                MeshDraw.part(r, mm, far, "wi_rotor");
+                r.pop();
+                return;
+            }
             GeneratorBE be = (GeneratorBE) be0;
             r.sprite("concrete").box(0.5f, 0, 0.5f, 15.5f, 3, 15.5f);
             r.sprite("paint_white").cone(1, 8, 80, 8, 6.6f, 3.6f, 150, 14);
@@ -191,6 +242,22 @@ public final class GenModels {
         @Override public net.minecraft.sounds.SoundEvent loopSound() { return Power.TURBINE_LOOP.get(); }
         @Override public int effect() { return 2; }
         @Override public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                GeneratorBE g = (GeneratorBE) be0;
+                MeshDraw.part(r, mm, far, "st");
+                r.sprite("firebrick").glow(g.running).box(0.25f, 8.4f, 12, 0.4f, 14.2f, 20, 16);
+                if (g.running) r.sprite("flame").glow(true).box(0.1f, 9, 13, 0.25f, 13, 19, 16);
+                float wl = g.water > 0 ? 7 : 1;
+                r.glow(false).sprite("paint_blue").cylinder(1, 19.5f, 11 + wl / 2, 26.4f, 0.6f, wl, 8);
+                r.push().rotate(2, g.running ? 40 + (float) Math.sin(g.animTime(pt) * 3) * 4 : -40, 13, 21, 26.4f).sprite("red_button").box(12.8f, 21, 26.3f, 13.2f, 22.8f, 26.5f).pop();
+                r.push().translate(47.6f, 16, 16).rotate(0, ang(g, pt, 14), 0, 0, 0);
+                MeshDraw.part(r, mm, far, "st_cpl");
+                r.pop();
+                led(r, g.running, 62.4f, 14, 25, 32);
+                return;
+            }
             GeneratorBE be = (GeneratorBE) be0;
             r.sprite("concrete").box(0, 0, 0, 64, 2, 32);
             r.sprite("paint_dark").box(2, 2, 3, 62, 5, 29);

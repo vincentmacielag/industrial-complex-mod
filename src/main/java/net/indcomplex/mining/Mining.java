@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.mining;
 
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -48,7 +47,7 @@ public final class Mining {
     private Mining() {}
 
     public static final DeferredBlock<MineDeskBlock> DESK = Reg.BLOCKS.register("mine_desk",
-            () -> new MineDeskBlock(BlockBehaviour.Properties.of().strength(-1f, 3600000f).sound(SoundType.METAL).requiresCorrectToolForDrops()));
+            () -> new MineDeskBlock(BlockBehaviour.Properties.of().strength(-1f, 3600000f).noOcclusion().sound(SoundType.METAL).requiresCorrectToolForDrops()));
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<MineDeskBE>> DESK_BE = Reg.BLOCK_ENTITIES.register("mine_desk",
             () -> BlockEntityType.Builder.of(MineDeskBE::new, DESK.get()).build(null));
     public static final DeferredBlock<OreCounterBlock> COUNTER = Reg.BLOCKS.register("ore_counter",

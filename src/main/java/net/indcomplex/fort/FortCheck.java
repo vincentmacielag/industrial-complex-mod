@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.fort;
 
 import net.indcomplex.core.Checks;
@@ -15,6 +14,26 @@ import java.util.*;
 
 public final class FortCheck {
     private FortCheck() {}
+
+    private static void payer(Checks.Report r) {
+        var ow = r.server.overworld();
+        var bd = net.indcomplex.business.BizData.get(r.server);
+        var firm = new net.indcomplex.business.BizData.Biz();
+        firm.id = "fortpayer-check"; firm.name = "Fort Payer Check";
+        bd.biz.put(firm.id, firm);
+        FortData d = new FortData();
+        FortData.Order o = new FortData.Order();
+        o.id = 1; o.owner = new UUID(0x0402L, 3); o.price = 1000; o.payer = firm.id;
+        FortData.Item it = new FortData.Item();
+        it.price = 1000;
+        o.items.add(it);
+        d.orders.put(1, o);
+        FortData back = FortData.load(d.save(new net.minecraft.nbt.CompoundTag(), ow.registryAccess()), ow.registryAccess());
+        long paid = FortOrders.stop(ow, back, back.orders.get(1), "check");
+        r.check("a stopped defense order pays the company back, also after a restart", paid == 1000 && firm.balance == 1000, paid + " / " + firm.balance);
+        bd.biz.remove(firm.id);
+        bd.setDirty();
+    }
 
     public static void init() {
         Checks.add("fort", r -> {
@@ -25,6 +44,7 @@ public final class FortCheck {
             }
             Set<FortGrid.Cell> hole = new LinkedHashSet<>(FortGrid.cells(0, 0, 159, 159));
             hole.removeAll(FortGrid.cells(64, 64, 95, 95));
+            payer(r);
             r.check("land with a hole has two rings", FortGrid.rings(hole, 0).size() == 2);
             var blocks = r.server.overworld().holderLookup(net.minecraft.core.registries.Registries.BLOCK);
             for (String wall : new String[]{"fence", "twall", "hesco"}) for (int tier = 0; tier < 3; tier++) {

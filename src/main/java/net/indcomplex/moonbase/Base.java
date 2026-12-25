@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.indcomplex.core.CalmTeleport;
@@ -55,7 +54,7 @@ public final class Base {
     public static final long CHARTER_FEE = 25000, OWN_SHIP_FEE = 8960, CREW_WAGE = 1500;
     static final int SHIFT_TICKS = 24000;
     /** ground a module may replace, besides air */
-    static final TagKey<Block> GROUND = TagKey.create(Registries.BLOCK, ResourceLocation.fromNamespaceAndPath("indcomplex", "moon_ground"));
+    public static final TagKey<Block> GROUND = TagKey.create(Registries.BLOCK, ResourceLocation.fromNamespaceAndPath("indcomplex", "moon_ground"));
 
     /** done modules that have had their repair pass since the server started */
     private static final Set<String> CHECKED = new HashSet<>();
@@ -124,7 +123,7 @@ public final class Base {
     }
 
     // ------------------------------------------------------------------ the record
-    static ListTag list(CompoundTag b, String key) {
+    public static ListTag list(CompoundTag b, String key) {
         if (!b.contains(key)) b.put(key, new ListTag());
         return b.getList(key, Tag.TAG_COMPOUND);
     }
@@ -188,6 +187,50 @@ public final class Base {
             if (before < MODULE_TICKS / 2 && before + 100 >= MODULE_TICKS / 2
                     && new java.util.Random(seed ^ m.getString("type").hashCode() * 31L + m.getInt("n")).nextInt(100) < 15) m.putInt("stall", 6000);
         }
+    }
+
+    /** 041 moon2: after a change to a record from outside */
+    public static void changed(MinecraftServer s) { BaseData.get(s).setDirty(); }
+    // 040 moonsci: the base store as the scientists use it
+    public static final int STORE_MOST = 60;
+    /** puts as much of the stack away as fits and shrinks it by that */
+    public static void stash(CompoundTag b, ItemStack st, MinecraftServer s) {
+        ListTag all = list(b, "store");
+        for (int i = 0; i < all.size() && !st.isEmpty(); i++) {
+            ItemStack has = ItemStack.parse(s.registryAccess(), all.getCompound(i)).orElse(ItemStack.EMPTY);
+            if (has.isEmpty() || !ItemStack.isSameItemSameComponents(has, st) || has.getCount() >= has.getMaxStackSize()) continue;
+            int n = Math.min(st.getCount(), has.getMaxStackSize() - has.getCount());
+            has.grow(n);
+            st.shrink(n);
+            all.set(i, has.save(s.registryAccess()));
+        }
+        while (!st.isEmpty() && all.size() < STORE_MOST) all.add(st.split(st.getMaxStackSize()).save(s.registryAccess()));
+    }
+    public static int stored(CompoundTag b, net.minecraft.world.item.Item item) {
+        String id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString();
+        int n = 0;
+        for (Tag x : list(b, "store")) if (((CompoundTag) x).getString("id").equals(id)) n += Math.max(1, ((CompoundTag) x).getInt("count"));
+        return n;
+    }
+    /** takes up to n out of the store and says how many it got */
+    public static int draw(CompoundTag b, net.minecraft.world.item.Item item, int n, MinecraftServer s) {
+        String id = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(item).toString();
+        ListTag all = list(b, "store");
+        int got = 0;
+        for (int i = all.size() - 1; i >= 0 && got < n; i--) {
+            if (!all.getCompound(i).getString("id").equals(id)) continue;
+            ItemStack has = ItemStack.parse(s.registryAccess(), all.getCompound(i)).orElse(ItemStack.EMPTY);
+            if (has.isEmpty()) continue;
+            int k = Math.min(n - got, has.getCount());
+            got += k;
+            has.shrink(k);
+            if (has.isEmpty()) all.remove(i); else all.set(i, has.save(s.registryAccess()));
+        }
+        return got;
+    }
+    public static boolean finished(CompoundTag b, String type) {
+        for (Tag m : list(b, "modules")) if (((CompoundTag) m).getString("type").equals(type) && done((CompoundTag) m)) return true;
+        return false;
     }
 
     // ------------------------------------------------------------------ cargo
@@ -257,6 +300,9 @@ public final class Base {
             net.indcomplex.moon2.Firsts.cargoLanded(s, key, f);
             for (ServerPlayer p : OwnerKey.online(s, key)) p.sendSystemMessage(net.minecraft.network.chat.Component.literal("Moon cargo has landed at your base."));
         }
+        // 040 moonsci: below
+        net.indcomplex.space.lab.Scientists.work(s, key, b);
+        if (b.getInt("sci") > 0) d.setDirty();   // the store, the pay and the clock belong in one save, also when nothing is being built
         if (!pending(b)) return;
         int builders = b.getInt("robots");
         int crew = b.getInt("crew");
@@ -295,6 +341,8 @@ public final class Base {
             if (place(moon, type, o, m, key + "/" + m.getString("type") + m.getInt("n"))) { d.setDirty(); return; }   // one module per pass
         }
     }
+    /** 040 moonsci: one of our own parts that should be another part by now */
+    static boolean swap(BlockState now, BlockState want) { return now != want && ModulePlans.ours(now); }
     static boolean free(ServerLevel lv, BlockPos p) {
         BlockState at = lv.getBlockState(p);
         return at.isAir() || at.is(GROUND) || at.is(Moonbase.ROBOT.get());
@@ -317,7 +365,14 @@ public final class Base {
         int to = pieces.size() * want / STEPS;
         for (int i = repair ? 0 : pieces.size() * have / STEPS; i < to; i++) {
             ModulePlans.Piece pc = pieces.get(i);
-            if (free(lv, pc.at())) lv.setBlock(pc.at(), pc.state(), 2);
+            if (free(lv, pc.at()) || repair && swap(lv.getBlockState(pc.at()), pc.state())) lv.setBlock(pc.at(), pc.state(), 2);
+        }
+        if (repair) {   // 040 moonsci: hull of an older layout that has no place in this one
+            java.util.Set<BlockPos> kept = new HashSet<>();
+            for (ModulePlans.Piece pc : pieces) kept.add(pc.at());
+            BoundingBox box = ModulePlans.outer(type, o);
+            for (BlockPos p : BlockPos.betweenClosed(box.minX(), box.minY() + 1, box.minZ(), box.maxX(), box.maxY(), box.maxZ()))
+                if (!kept.contains(p) && ModulePlans.ours(lv.getBlockState(p))) lv.removeBlock(p, false);
         }
         m.putInt("placed", want);
         return true;
@@ -342,9 +397,11 @@ public final class Base {
         send(p, pos, owner, "");
     }
     static void act(ServerPlayer p, BlockPos pos, String act, String arg) {
+        if (net.indcomplex.space.lab.LabScreen.act(p, pos, act, arg)) return;   // 040 moonsci: a lab machine uses the same screen
         String owner = ownerAt(p, pos);
         String no = refuse(p, pos, owner);
         if (no != null) { p.sendSystemMessage(net.minecraft.network.chat.Component.literal(no)); return; }
+        if (act.equals("moonjobs")) { net.indcomplex.space.science.ScienceNet.open(p); return; }   // 040 moonmis
         BaseData d = BaseData.get(p.server);
         CompoundTag b = d.base(owner);
         boolean moon = p.level().dimension() == Moonbase.MOON;
@@ -429,6 +486,16 @@ public final class Base {
                 b.putInt("crew", b.getInt("crew") - 1);
                 yield "Let go.";
             }
+            // 040 moonsci: below
+            case "sci_hire", "sci_fire" -> net.indcomplex.space.lab.Scientists.staff(p, b, act.equals("sci_hire"));
+            case "stash" -> {
+                ItemStack st = p.getMainHandItem();
+                if (!moon) yield "The base store is on the moon.";
+                if (st.isEmpty()) yield "Hold the stack you want to store.";
+                int before = st.getCount();
+                stash(b, st, p.server);
+                yield st.getCount() == before ? "The base store is full." : "Stored.";
+            }
             case "home" -> {
                 if (!moon) yield "You are on Earth.";
                 Life.home(p);
@@ -445,6 +512,13 @@ public final class Base {
     }
 
     // ------------------------------------------------------------------ view
+    /** 040 moonsci: a heading between the lines */
+    private static void head(ListTag out, String text) {
+        CompoundTag t = new CompoundTag();
+        t.putString("t", text);
+        t.putBoolean("h", true);
+        out.add(t);
+    }
     private static void line(ListTag out, String text, String... buttons) {
         CompoundTag t = new CompoundTag();
         t.putString("t", text);
@@ -468,15 +542,21 @@ public final class Base {
                 : "No site yet. Your first cargo flight takes one.");
         line(out, "Robots " + b.getInt("robots") + "/2. Crew " + b.getInt("crew") + "/2 at $" + CREW_WAGE + " a day each"
                 + (b.getInt("crew") > 0 && b.getInt("paid") <= 0 && pending(b) ? " (waiting for pay)" : ""), "Hire", "hire", "", "Let go", "fire", "");
+        // 040 moonsci: below
+        line(out, net.indcomplex.space.lab.Scientists.text(p.server, b), "Hire", "sci_hire", "", "Let go", "sci_fire", "");
+        if (moon) line(out, "Base store: " + list(b, "store").size() + "/" + STORE_MOST + " stacks.", "Put held in", "stash", "");
+        if (net.indcomplex.space.science.Science.on()) line(out, "Missions for countries, the chart and what you found.", "Moon contracts", "moonjobs", "");   // 040 moonmis
         if (moon) line(out, "Return to Earth (free).", "Go home", "home", "");
         else {
-            line(out, "CARGO. Flight $" + fee(p.server, owner) + (ownShip(p.server, owner) ? " (your own ship)" : " (chartered)") + ", " + FLIGHT_TICKS / 1200 + " min.",
+            head(out, "Cargo");
+            line(out, "Flight $" + fee(p.server, owner) + (ownShip(p.server, owner) ? " (your own ship)" : " (chartered)") + ", " + FLIGHT_TICKS / 1200 + " min.",
                     "Load held", "load_hand", "", "Load kits", "load_kits", "", "Launch", "launch", "");
             ListTag m = list(b, "manifest");
             for (int i = 0; i < m.size(); i++) line(out, "  In the hold: " + stackName(p.server, m.getCompound(i)), "Unload", "unload", "" + i);
         }
         for (Tag x : list(b, "transit")) line(out, "Cargo on the way: " + (((CompoundTag) x).getInt("left") / 20 + 59) / 60 + " min left.");
-        line(out, "BUILD. Each takes 5 minutes per builder.", "Starter base", "starter", "");
+        head(out, "Build");
+        line(out, "Each module takes 5 minutes per builder.", "Starter base", "starter", "");
         for (ModulePlans.Type t : ModulePlans.TYPES)
             line(out, t.name() + ": " + count(b, t.id()) + "/" + t.spots().length + " placed, kits there: " + kits(b).getInt(ModulePlans.kit(t)), "Build", "build", t.id());
         ListTag mods = list(b, "modules");
@@ -491,7 +571,8 @@ public final class Base {
             else line(out, step, m.getInt("ticks") == 0 ? new String[]{"Cancel", "cancel", "" + i} : new String[0]);
         }
         ListTag st = list(b, "store");
-        for (int i = 0; i < st.size(); i++) line(out, "Base store: " + stackName(p.server, st.getCompound(i)), moon ? new String[]{"Take", "take", "" + i} : new String[0]);
+        if (!st.isEmpty()) head(out, "Base store");
+        for (int i = 0; i < st.size(); i++) line(out, "  " + stackName(p.server, st.getCompound(i)), moon ? new String[]{"Take", "take", "" + i} : new String[0]);
         CompoundTag v = new CompoundTag();
         v.putString("title", "Moon base of " + OwnerKey.name(p.server, owner));
         v.put("lines", out);

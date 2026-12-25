@@ -6,9 +6,9 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.vehicles;
 
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.vehicles.*;
 import net.minecraft.util.Mth;
@@ -21,7 +21,49 @@ final class StealthModel {
     private static final int W = 0xFFFFFFFF;
     private static final int SKIN = 0xFF4A4F58, SKIN2 = 0xFF3A3E46, EDGE = 0xFF2A2D33;
 
+    private static void mesh(StealthJet v, RenderCtx r, float pt, Mesh m) {
+        boolean far = AirMesh.far(v, v.cullRadius());
+        float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle), bay = Mth.lerp(pt, v.prevDoorProg, v.doorProg);
+        float power = v.power(), time = v.tickCount + pt;
+        float elev = Mth.clamp((v.xRotO - v.getXRot()) * 0.8f, -14, 14), ail = Mth.clamp(v.tailRoll * 0.5f, -14, 14), rud = Mth.clamp((v.yRotO - v.getYRot()) * 2f, -16, 16);
+        int accent = mk(v, 0xFF6E7684);
+        AirMesh.part(r, m, far, "body");
+        AirMesh.part(r, m, far, "mark", accent, false);
+        AirMesh.strips(r, m, far, v);
+        AirMesh.part(r, m, far, "burn", AirMesh.burn(power), power > 0.05f);
+        for (int s = -1; s <= 1; s += 2) {
+            AirMesh.surface(r, m, far, "flap_l", "flap_r", s, -ail * s * 0.5f - elev * 0.4f - gp * 12, 13.3f, 11.5f, -12.7f, 26, 11.3f, -13.9f);
+            AirMesh.surface(r, m, far, "ail_l", "ail_r", s, -ail * s * 0.8f, 26.4f, 11.3f, -13.9f, 40.8f, 11.05f, -15.4f);
+            AirMesh.turn(r, m, far, s > 0 ? "stab_l" : "stab_r", elev - ail * s * 0.3f, 0, 11.6f, -40, 1, 0, 0);
+            AirMesh.turn(r, m, far, s > 0 ? "rud_l" : "rud_r", rud, 8.2f * s, 16.4f, -31, 10.4f * s, 20.1f, -6.1f);
+            AirMesh.flame(r, 4.6f * s, 11.8f, -46.8f, 2.1f, power, v.afterburner(), time);
+            if (gp > 0.02f) {
+                r.push().rotate(2, -s * (1 - gp) * 88, 9 * s, 6, -4);
+                AirMesh.part(r, m, far, s > 0 ? "gear_l" : "gear_r");
+                AirMesh.wheel(r, far, 9.5f * s, 3.4f, -4.4f, 3.4f, spin);
+                r.pop();
+            }
+            AirMesh.turn(r, m, far, s > 0 ? "bay_l" : "bay_r", s * bay * 86, 4.2f * s, 5.9f, 0, 0, 0, 1);
+        }
+        if (gp > 0.02f) {
+            r.push().rotate(0, (1 - gp) * 90, 0, 8, 40);
+            AirMesh.part(r, m, far, "nose_gear");
+            AirMesh.wheel(r, far, 0, 2.6f, 40, 2.6f, spin);
+            r.pop();
+        }
+        if (bay > 0.02f) for (int i = 0; i < Math.min(4, v.missiles()); i++) {
+            r.push().translate((i % 2 == 0 ? -1 : 1) * 2.1f, 8.6f - bay * 3.4f, i < 2 ? -8 : 2);
+            missileMini(r);
+            r.pop();
+        }
+        AirMesh.nav(r, v, time, 43.6f, 11, -9, 19, -20);
+        markNumber(r, v, 12.9f, 13.6f, 20, 0.7f);
+        AirMesh.part(r, m, far, "glass");
+    }
+
     static void render(StealthJet v, RenderCtx r, float pt) {
+        Mesh m = AirMesh.get("air_stealth");
+        if (m != null) { mesh(v, r, pt, m); return; }
         float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg);
         float spin = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
         float bay = Mth.lerp(pt, v.prevDoorProg, v.doorProg);

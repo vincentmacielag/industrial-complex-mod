@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.property;
 
 import net.indcomplex.core.Hooks;
@@ -40,12 +39,12 @@ public final class BuildQueue {
     private static final ArrayDeque<Task> TASKS = new ArrayDeque<>();
     public static boolean turbo;
     private static boolean groundQueued, extrasQueued;
-    private static final Set<Integer> BUILD_QUEUED = new HashSet<>();
+    private static final Set<Integer> BUILD_QUEUED = new HashSet<>(), CLEAR_QUEUED = new HashSet<>();
     private static final int F = 2 | 16;   // update clients, skip neighbour shape updates
 
     public static boolean busy() { return !TASKS.isEmpty(); }
     public static int queued() { return TASKS.size(); }
-    public static void reset() { TASKS.clear(); groundQueued = false; extrasQueued = false; BUILD_QUEUED.clear(); turbo = false; }
+    public static void reset() { TASKS.clear(); groundQueued = false; extrasQueued = false; BUILD_QUEUED.clear(); CLEAR_QUEUED.clear(); turbo = false; }
 
     // ---------------------------------------------------------------- tick
     public static void tick(MinecraftServer server) {
@@ -57,7 +56,7 @@ public final class BuildQueue {
         if (d.parkState == PropertyData.STATE_DONE) {
             if (!d.extrasPlaced && !extrasQueued) queueExtras(ow, d);
             if (d.extrasPlaced && (ow.getGameTime() % 40) == 13) { ParkSwap.arm(ow, d); ParkSwap.ownedDoors(ow, d); ParkSwap.moveLamps(ow, d); }
-            if (d.extrasPlaced) for (Claim c : d.lots.values()) if (c.owner != null && !c.built && BUILD_QUEUED.add(c.id)) queueBuild(ow, d, c);
+            if (d.extrasPlaced) lotWork(ow, d);
         }
         // owned park lots: the wall signs follow who owns them (a company rename or move made while unloaded) (loaded chunks only, written only on a change)
         if (ow.getGameTime() % 100 == 13) for (Claim c : d.lots.values()) if (c.owner != null && !c.signs.isEmpty()) refreshSigns(ow, c);
@@ -73,6 +72,17 @@ public final class BuildQueue {
         if (TASKS.isEmpty()) turbo = false;
         if ((ow.getGameTime() & 63) == 0) d.drift(ow.getGameTime(), ow.random);
         if ((ow.getGameTime() % 20) == 7 && !d.exts.isEmpty()) PropertyExt.tick(ow, d);
+    }
+
+    static void lotWork(ServerLevel ow, PropertyData d) {
+        for (Claim c : d.lots.values()) {
+            boolean clear = c.clearing || c.owner == null && c.built;
+            if (!clear && (c.owner == null || c.built)) continue;
+            if (clear && !c.clearing) { c.clearing = true; d.setDirty(); }   // now: bought before its chunks are there it must still be cleared first
+            if ((clear ? CLEAR_QUEUED : BUILD_QUEUED).contains(c.id) || !loaded(ow, c.x0 - 1, c.z0 - 1, c.x1 + 1, c.z1 + 1)) continue;
+            if (clear) { CLEAR_QUEUED.add(c.id); clear(d, c); }
+            else { BUILD_QUEUED.add(c.id); queueBuild(ow, d, c); }
+        }
     }
 
     // ---------------------------------------------------------------- park setup
@@ -137,7 +147,10 @@ public final class BuildQueue {
     }
 
     // ---------------------------------------------------------------- lot actions
-    public static void requestBuild(ServerLevel ow, PropertyData d, Claim lot) { if (BUILD_QUEUED.add(lot.id)) queueBuild(ow, d, lot); }
+    public static void requestBuild(ServerLevel ow, PropertyData d, Claim lot) {
+        // not loaded, or the last owner's building still comes down: lotWork starts it
+        if (!lot.clearing && loaded(ow, lot.x0, lot.z0, lot.x1, lot.z1) && BUILD_QUEUED.add(lot.id)) queueBuild(ow, d, lot);
+    }
     public static void queueBuild(ServerLevel ow, PropertyData d, Claim lot) {
         ParkLayout.LotSpec spec = ParkLayout.lot(lot.id);
         BlockPos fp = new BlockPos(d.ox + spec.bx0, d.groundY, d.oz + spec.bz0);
@@ -154,9 +167,13 @@ public final class BuildQueue {
 
     /** Wipe a sold-back lot (everything above ground), restore the yard and put the FOR SALE board back. */
     public static void queueClear(ServerLevel ow, PropertyData d, Claim lot) {
+        BUILD_QUEUED.remove(lot.id);
+        lot.clearing = true;   // saved; lotWork does it
+        d.setDirty();
+    }
+    private static void clear(PropertyData d, Claim lot) {
         ParkLayout.LotSpec spec = ParkLayout.lot(lot.id);
         int gy = d.groundY;
-        BUILD_QUEUED.remove(lot.id);
         TASKS.add(new Task() {
             int x = lot.x0 - 1, z = lot.z0 - 1;
             public boolean run(ServerLevel lv, int[] b) {
@@ -174,7 +191,7 @@ public final class BuildQueue {
                     }
                     x++;
                 }
-                if (x > lot.x1 + 1) { lot.built = false; NameBoard.clear(lv, lot.signs.stream().map(BlockPos::of).toList(), "lot" + lot.id); lot.signs.clear(); if (lot.owner == null) placeForSale(lv, d, lot); d.setDirty(); return true; }
+                if (x > lot.x1 + 1) { lot.built = false; lot.clearing = false; CLEAR_QUEUED.remove(lot.id); NameBoard.clear(lv, lot.signs.stream().map(BlockPos::of).toList(), "lot" + lot.id); lot.signs.clear(); if (lot.owner == null) placeForSale(lv, d, lot); d.setDirty(); return true; }
                 return false;
             }
         });

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.cargo.show;
 
 /** A loader's round: pick up, walk over with the crate, put down, walk back. A function of time, so nobody can get stuck. */

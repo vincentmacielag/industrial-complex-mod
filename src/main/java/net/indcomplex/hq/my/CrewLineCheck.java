@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.hq.my;
 
 import com.mojang.authlib.GameProfile;
@@ -72,6 +71,9 @@ final class CrewLineCheck {
     private int qty;
     private boolean restarted, power, lots;
     private Order order;
+    private Claim far;
+    private BlockPos other;
+    private boolean main;
 
     private static final int R = 36;
 
@@ -94,7 +96,7 @@ final class CrewLineCheck {
     }
 
     private void chunks(boolean on) {
-        for (int x = (o.getX() - R) >> 4; x <= (o.getX() + R) >> 4; x++)
+        for (int x = (o.getX() - R) >> 4; x <= (o.getX() + R + 10) >> 4; x++)
             for (int z = (o.getZ() - R) >> 4; z <= (o.getZ() + R) >> 4; z++) ow.setChunkForced(x, z, on);
     }
 
@@ -288,7 +290,7 @@ final class CrewLineCheck {
         for (BlockPos m : machines.keySet())
             if (ow.getBlockEntity(m) instanceof ProductionMachineBlockEntity pm && pm.status() != ProductionMachineBlockEntity.Status.IDLE) b.append(" | ").append(machines.get(m).id).append(' ').append(pm.status());
         for (IndustrialNpc n : people()) {
-            b.append(" | ").append(n.role()).append(": ").append(FabCrew.status(n)).append(" [");
+            b.append(" | ").append(n.role()).append(" at ").append(n.blockPosition().subtract(o).toShortString()).append(": ").append(FabCrew.status(n)).append(" [");
             for (BlockPos at : n.fab.keySet()) b.append(machines.containsKey(at) ? machines.get(at).id : "?").append(' ');
             b.append(']');
             n.fab.forEach((at, w) -> { if (!w.status().isEmpty() && !w.status().startsWith("No open")) b.append(" <").append(machines.containsKey(at) ? machines.get(at).id : "?").append(": ").append(w.status()).append('>'); });
@@ -353,6 +355,72 @@ final class CrewLineCheck {
         }
         r.check(tag + ": every item counted once", off.length() == 0, off);
         if (plant == FabRole.Plant.CHIP) r.check(tag + ": the Crystal Grower's arc furnace made the silicon", count(Items.QUARTZ) < 64, count(Items.QUARTZ));
+        if (plant == FabRole.Plant.MILL && PlantDesk.on()) { again(); return; }   // 040 parity
+        leave();
+    }
+
+    /** 040 parity: "Keep making" with bought material: two lots more by themselves, parts paid once, full stock stops, a sale starts it again. */
+    private void again() {
+        far = new Claim(Claim.Kind.DEED, PropertyData.get(ow).nextDeed++);
+        far.x0 = o.getX() + R + 2; far.z0 = o.getZ() - 4; far.x1 = far.x0 + 7; far.z1 = o.getZ() + 4;
+        far.owner = p.getUUID(); far.ownerName = c.ownerName;
+        PropertyData.get(ow).deeds.add(0, far);
+        other = o.offset(R + 5, 0, 0);
+        ow.setBlock(other, Ship.CRATE.get().defaultBlockState(), 3);
+        if (ow.getBlockEntity(other) instanceof ShipCrateBE sc) sc.owner = p.getUUID();
+        var set = OrderManager.get(r.server).settings(p.getUUID());
+        set.crate = other;
+        OrderManager.get(r.server).setSettings(p.getUUID(), set);
+        String id = "indcomplex:" + product;
+        CompoundTag a = new CompoundTag();
+        a.putString("item", id);
+        for (Item i : raw.keySet()) for (BlockPos b : chests) if (ow.getBlockEntity(b) instanceof Container k) for (int s = 0; s < k.getContainerSize(); s++)
+            if (k.getItem(s).is(i) && !BuiltInRegistries.ITEM.getKey(i).getPath().contains("insert")) k.setItem(s, ItemStack.EMPTY);
+        r.check(tag + ": keep making is switched on", Places.press(p, here(), "desk:keep", a).ok() && Places.press(p, here(), "desk:more", a).ok());
+        order = OrderManager.get(r.server).orders(p.getUUID()).stream().filter(x -> !x.state.over()).findFirst().orElse(null);
+        if (!r.check(tag + ": it makes the next order itself", order != null)) { leave(); return; }
+        step(40, () -> loop(0, 0, 0));
+    }
+
+    private void loop(int ticks, int bought, int last) {
+        OrderManager om = OrderManager.get(r.server);
+        Order now = om.orders(p.getUUID()).stream().filter(x -> !x.state.over()).findFirst().orElse(null);
+        main |= other.equals(om.crateOf(p.getUUID()));   // only known while an order is open
+        int crateHas = ow.getBlockEntity(crate) instanceof Container k ? k.countItem(product()) : 0;
+        DeskData.Desk d = PlantDesk.peek(r.server, here());
+        if (now != null && now.id != last && now.state == Order.State.BLOCKED) {
+            long had = Bank.balance(p);
+            var one = net.indcomplex.managerbuy.PartsNow.auto(p, now, 1);
+            r.check(tag + ": over the day's amount nothing is bought", one.paid() == 0 && Bank.balance(p) == had, one);
+            var buy = net.indcomplex.managerbuy.PartsNow.auto(p, now, 1_000_000);
+            if (buy.paid() > 0) {
+                r.check(tag + ": missing ingots are bought and paid once", Bank.balance(p) == had - buy.paid() && net.indcomplex.managerbuy.PartsNow.auto(p, now, 1_000_000).paid() == 0 && Bank.balance(p) == had - buy.paid(), buy);
+                last = now.id;
+                bought++;
+            }
+        }
+        if (now == null && d != null && d.goods().getOrDefault("indcomplex:" + product, 0) >= qty * 4 && crateHas == qty * 4) {
+            r.check(tag + ": the crate on other land got nothing, though his other goods go there", main && ow.getBlockEntity(other) instanceof Container k && k.isEmpty(), main);
+            r.check(tag + ": made lot after lot until the number lies in the crate, then it stops", bought >= 2, bought + " bought, " + crateHas);
+            var sold = Places.press(p, here(), "desk:sellall", new CompoundTag());
+            r.check(tag + ": all of it is sold", sold.ok() && count(product()) == 0, sold);
+            step(300, () -> {
+                r.check(tag + ": after the sale the next order comes by itself", om.orders(p.getUUID()).stream().anyMatch(x -> !x.state.over()));
+                leave();
+            });
+            return;
+        }
+        if (ticks > 200_000) {
+            order = now == null ? order : now;
+            r.check(tag + ": made again and again", false, crateHas + " in the crate, " + bought + " bought, " + where());
+            leave();
+            return;
+        }
+        int b = bought, l = last;
+        step(20, () -> loop(ticks + 20, b, l));
+    }
+
+    private void leave() {
         IndustrialNpc porter = people().stream().filter(n -> FabRole.porter(n.role())).findFirst().orElse(null);
         if (porter != null) {
             CompoundTag t = new CompoundTag();
@@ -374,7 +442,16 @@ final class CrewLineCheck {
     }
 
     private void end() {
+        if (far != null) {
+            if (ow.getBlockEntity(other) instanceof Container k) k.clearContent();
+            ow.setBlock(other, Blocks.AIR.defaultBlockState(), 2 | 16);
+            PropertyData.get(ow).deeds.remove(far);
+            var set = OrderManager.get(r.server).settings(p.getUUID());
+            set.crate = null;
+            OrderManager.get(r.server).setSettings(p.getUUID(), set);
+        }
         if (order != null && !order.state.over()) OrderManager.get(r.server).cancel(order.id);
+        if (DeskData.get(r.server).desks.removeIf(d -> p.getUUID().equals(d.owner))) for (Order x : List.copyOf(OrderManager.get(r.server).orders(p.getUUID()))) if (!x.state.over()) OrderManager.get(r.server).cancel(x.id);
         for (IndustrialNpc n : people()) { FabCrew.forget(n); n.discard(); }
         List<BlockPos> boxes = new ArrayList<>(chests);
         boxes.add(crate);

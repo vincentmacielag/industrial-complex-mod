@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -117,6 +116,20 @@ public final class MachineModels {
         static final float AXIS_Y = 24, AXIS_Z = 7.5f, XS = 13, XE = 23.5f, R0 = 2.1f, RF = 1.2f;
         Turn turn(MultiblockBlockEntity be, float pt) { return new Turn(be, pt, XS, XE, R0, RF, 3); }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                Turn q = turn(be, pt);
+                MeshDraw.part(r, mm, far, "ml");
+                r.push().translate(0, AXIS_Y, AXIS_Z).rotate(0, spin(be, pt, 900), 0, 0, 0);
+                MeshDraw.part(r, mm, far, "ml_chuck");
+                r.sprite(metalSprite(be.animMetal()));
+                q.drawStock(r, XS, XE, R0, 0, 0);
+                r.noTint().pop();
+                MeshDraw.moved(r, mm, far, "ml_car", q.toolX, 0, 0);
+                MeshDraw.moved(r, mm, far, "ml_post", q.toolX, 0, AXIS_Z + q.toolR);
+                return;
+            }
             int green = 0xFF7FA08A;
             Turn tn = turn(be, pt);
             // pedestals
@@ -274,6 +287,25 @@ public final class MachineModels {
             return new float[]{TOOL_X - px, TOOL_Z - pz, pk[2] * DEPTH};
         }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                float[] st = state(be, pt);
+                MeshDraw.part(r, mm, far, "mm");
+                r.push().translate(0, 0, st[1]);
+                MeshDraw.part(r, mm, far, "mm_saddle");
+                r.push().translate(st[0], 0, 0);
+                MeshDraw.part(r, mm, far, "mm_table");
+                r.sprite(metalSprite(be.animMetal()));
+                pocketStock(r, SX0 + .5f, 17.5f, SZ0, SX1 - .5f, STOP, SZ1, 1, st[2]);
+                r.pop(); r.pop();
+                float tip = STOP - st[2];
+                r.noTint().push().rotate(1, spin(be, pt, 1200), 16, 0, 20);
+                r.sprite("chrome").cylinder(1, 16, tip + 3, 20, 1.2f, 1.2f, 12).cylinder(1, 16, 22.4f + (tip + 3.2f - 22.4f) / 2, 20, 1.0f, Math.max(0.1f, 22.4f - (tip + 3.2f)), 10);
+                r.sprite("steel_bare").cylinder(1, 16, tip + 1.2f, 20, 0.6f, 2.4f, 8);
+                r.pop();
+                return;
+            }
             int green = 0xFF7FA08A;
             float[] st = state(be, pt);
             r.sprite("paint_green").tint(green).box(6, 0, 3, 26, 3, 29); // base
@@ -513,6 +545,23 @@ public final class MachineModels {
             return switch (m.id) { case "aluminum" -> 0xFFE2E6EA; case "titanium" -> 0xFFB4AEA4; case "inconel" -> 0xFFA6A894; default -> 0xFFC2C8D0; };
         }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                float[] h = head(be, pt);
+                boolean cut = be.animActive() && h[2] > 0 && (be.clientTicks / 2) % 7 != 0;
+                MeshDraw.part(r, mm, far, "lc");
+                r.sprite("steel_bare").tint(sheetTint(be.animMetal())).box(6, 12.6f, 5, 44, 13.1f, 27);
+                if (be.animActive()) kerf(r, be.animProgress(pt), 13.1f, 1, 0, 0);
+                r.noTint();
+                MeshDraw.moved(r, mm, far, "lc_gan", h[0], 0, 0);
+                MeshDraw.moved(r, mm, far, "lc_head", h[0], 0, h[1]);
+                if (cut) r.sprite("paint_red").tint(0xFFFF5030).glow(true).box(h[0] - .25f, 13.1f, h[1] - .25f, h[0] + .25f, 13.4f, h[1] + .25f);
+                r.noTint().glow(false);
+                screen(r, be, 52.5f, 16, 62.5f, 24, 29);
+                lightStack(r, be, 60, 26.4f, 25);
+                return;
+            }
             int yellow = 0xFFF2C230, light = 0xFFE4E8EC;
             r.sprite("paint_dark").box(0, 0, 0, 2, 11, 2).box(48, 0, 0, 50, 11, 2).box(0, 0, 30, 2, 11, 32).box(48, 0, 30, 50, 11, 32);
             r.box(0, 8, 0, 50, 12, 32);
@@ -547,6 +596,16 @@ public final class MachineModels {
 
     // ------------------------------------------------------------------ assembly bay
     static final class AssemblyBay implements MachineModel {
+        /** the mesh robot at (7, 0, 24) */
+        private static void arm(RenderCtx r, Mesh m, boolean far, float yaw, float sh, float el) {
+            r.push().translate(7, 0, 24).rotate(1, yaw, 0, 0, 0);
+            MeshDraw.part(r, m, far, "ab_turn");
+            r.push().translate(0, 8, 0).rotate(2, sh, 0, 0, 0);
+            MeshDraw.part(r, m, far, "ab_upper");
+            r.push().translate(0, 10, 0).rotate(2, el, 0, 0, 0);
+            MeshDraw.part(r, m, far, "ab_fore");
+            r.pop(); r.pop(); r.pop();
+        }
         void arm(RenderCtx r, float bx, float bz, float yaw, float sh, float el) {
             int yellow = 0xFFF2B21E;
             r.sprite("paint_dark").noTint().cylinder(1, bx, 3, bz, 3, 2, 10);
@@ -562,6 +621,21 @@ public final class MachineModels {
             r.noTint();
         }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                float t = be.animTime(pt), on = be.animActive() ? 1 : 0;
+                MeshDraw.part(r, mm, far, "ab");
+                arm(r, mm, far, on * Mth.sin(t * 1.3f) * 35, -40 + on * Mth.sin(t * 2.1f) * 15, 70 + on * Mth.cos(t * 1.7f) * 20);
+                r.push().rotate(1, 180, 24, 0, 24);
+                arm(r, mm, far, on * Mth.sin(t * 1.1f + 1) * 35, -40 + on * Mth.sin(t * 1.8f + 2) * 15, 70 + on * Mth.cos(t * 1.5f + 1) * 20);
+                r.pop();
+                if (be instanceof ProductionMachineBlockEntity m && m.job() != null && (m.animActive() || m.running()))
+                    item(r, m.job().result(), 24, 15, 24, 0.9f, be.animActive() ? t * 20 : 0, be, r.light());
+                screen(r, be, 39, 9, 45, 13.5f, 46);
+                lightStack(r, be, 43.9f, 14.6f, 43);
+                return;
+            }
             r.sprite("concrete").box(0, 0, 0, 48, 1, 48, 0b111110);
             r.sprite("warning_stripes").box(0, 1, 0, 48, 1.1f, 2, 2).box(0, 1, 46, 48, 1.1f, 48, 2).box(0, 1, 2, 2, 1.1f, 46, 2).box(46, 1, 2, 48, 1.1f, 46, 2);
             // bench

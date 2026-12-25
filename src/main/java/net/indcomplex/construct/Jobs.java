@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.construct;
 
 import net.indcomplex.compound.Compounds;
@@ -205,9 +204,10 @@ public final class Jobs {
         ops.sort(Comparator.<Map.Entry<BlockPos, BlockState>>comparingInt(e -> e.getValue().isAir() ? 0 : delicate(e.getValue()) ? 2 : 1)
                 .thenComparingInt(e -> e.getValue().isAir() ? -e.getKey().getY() : e.getKey().getY()));
         net.indcomplex.prog3.Loans.building();
+        String payer = net.indcomplex.business.Business.payerOf(p);   // a refund goes back there
         if (!free && price > 0 && !Hooks.charge.charge(p, price, f.name() + ": " + label)) return Result.no("That costs " + money(price) + ". You can't afford it.");
         if (!s.wall) net.indcomplex.war.ThreatHooks.covered.box(lv, new net.minecraft.world.level.levelgen.structure.BoundingBox(plan.x0, lv.getMinBuildHeight(), plan.z0, plan.x1, lv.getMaxBuildHeight(), plan.z1));
-        s.id = d.nextId++; s.owner = p.getUUID(); s.firm = f.id(); s.tier = tier; s.paid = free ? 0 : price; s.floorY = plan.floorY;
+        s.id = d.nextId++; s.owner = p.getUUID(); s.firm = f.id(); s.tier = tier; s.paid = free ? 0 : price; s.payer = payer; s.floorY = plan.floorY;
         for (var e : ops) { s.pos.add(e.getKey()); s.state.add(e.getValue()); }
         if (Halls.is(s.what)) Halls.remember(lv, s);
         for (BlockPos q : plan.gate) { BlockState g = plan.blocks.get(q); if (g != null && !g.isAir()) { s.gate.add(q); s.gateState.add(g); } }
@@ -217,8 +217,8 @@ public final class Jobs {
         // the finished record lists what stands, also the blocks that were already right
         List<Map.Entry<BlockPos, BlockState>> solid = new ArrayList<>();
         for (var e : plan.blocks.entrySet()) if (!e.getValue().isAir()) solid.add(Map.entry(e.getKey(), e.getValue()));
-        RECORD.put(s.id, solid);
-        if (old != null) { d.sites.remove(old.id); CARRY.put(s.id, old); }
+        s.record = solid;
+        if (old != null) { d.sites.remove(old.id); s.carry = old; }
         d.sites.put(s.id, s);
         if (instant) { apply(lv, s, s.pos.size()); finish(lv, s); }
         else prepare(lv, s);
@@ -226,11 +226,7 @@ public final class Jobs {
         return new Result(null, s.paid, s);
     }
 
-    /** Full block list of running jobs (lost on restart: then the ops themselves are the record). */
-    private static final Map<Integer, List<Map.Entry<BlockPos, BlockState>>> RECORD = new HashMap<>();
-    /** The building an upgrade replaces, so that cancelling puts its record back. */
-    private static final Map<Integer, Site> CARRY = new HashMap<>();
-    public static void reset() { RECORD.clear(); CARRY.clear(); Plans.reset(); }
+    public static void reset() { Plans.reset(); }
 
     private static boolean delicate(BlockState s) {
         Block b = s.getBlock();
@@ -299,8 +295,8 @@ public final class Jobs {
 
     static void finish(ServerLevel lv, Site s) {
         cleanup(lv, s);
-        var record = RECORD.remove(s.id);
-        CARRY.remove(s.id);
+        var record = s.record;
+        s.record = null; s.carry = null;
         List<BlockPos> pos = new ArrayList<>(); List<BlockState> st = new ArrayList<>();
         if (record != null) for (var e : record) { pos.add(e.getKey()); st.add(e.getValue()); }
         else for (int i = 0; i < s.pos.size(); i++) if (!s.state.get(i).isAir()) { pos.add(s.pos.get(i)); st.add(s.state.get(i)); }
@@ -352,11 +348,12 @@ public final class Jobs {
         if (s == null || !s.owner.equals(p.getUUID())) return Result.no("That isn't your job.");
         if (s.done) return Result.no("It is already finished.");
         cleanup(lv, s);
-        d.sites.remove(s.id); RECORD.remove(s.id);
-        Site old = CARRY.remove(s.id);
+        d.sites.remove(s.id);
+        Site old = s.carry;
         if (old != null) d.sites.put(old.id, old);
         long back = Catalogue.refund(s.paid, s.next, s.pos.size(), keptList(s.state, s.next));   // from progress, not from what still stands
-        if (back > 0) Hooks.deposit.deposit(p, back, "Construction cancelled");
+        if (back > 0 && s.payer != null) new net.indcomplex.campus.Account(s.owner, s.payer).refund(p.server, back, "Construction cancelled");
+        else if (back > 0) Hooks.deposit.deposit(p, back, "Construction cancelled");
         d.setDirty();
         return new Result(null, back, s);
     }

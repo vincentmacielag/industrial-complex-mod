@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.automation;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -25,6 +24,7 @@ public class BinRenderer implements BlockEntityRenderer<PartBinBE> {
     @Override
     public void render(PartBinBE be, float pt, PoseStack pose, MultiBufferSource bufs, int light, int overlay) {
         RenderCtx r = Gfx.begin(pose, bufs, light, be.getBlockState().getValue(PartBinBlock.FACING));
+        if (!RobotMeshes.bin(r)) {
         // pallet base
         r.sprite("paint_dark").box(1, 0, 1, 15, 1.6f, 15);
         r.sprite("cast_iron").box(1, 0, 1, 4, 2, 4).box(12, 0, 1, 15, 2, 4).box(1, 0, 12, 4, 2, 15).box(12, 0, 12, 15, 2, 15);
@@ -43,6 +43,7 @@ public class BinRenderer implements BlockEntityRenderer<PartBinBE> {
         r.sprite("warning_stripes").box(0.4f, 8, 15.5f, 15.6f, 9, 15.7f, 8);
         // handles
         r.sprite("chrome").box(-0.4f, 8, 6, 0.5f, 9.2f, 10).box(15.5f, 8, 6, 16.4f, 9.2f, 10);
+        }
         // contents
         float fill = be.fill;
         if (fill > 0.01f) {
@@ -54,7 +55,9 @@ public class BinRenderer implements BlockEntityRenderer<PartBinBE> {
                 Gfx.item(r, d, be.getLevel(), SPOTS[i][0] + 0.5f, top + 1.6f, SPOTS[i][1] + 2, 0.55f, i * 47f, true);
         }
         // front label
+        if (net.indcomplex.client.mesh.MeshDraw.pick("robots") == null)
         r.sprite("paint_white").box(3.5f, 3.4f, 15.5f, 12.5f, 7.6f, 16.1f);
+        if (net.indcomplex.client.mesh.MeshDraw.pick("robots") == null)
         r.sprite("paint_dark").box(3.2f, 3.2f, 15.45f, 12.8f, 3.6f, 16.05f).box(3.2f, 7.4f, 15.45f, 12.8f, 7.8f, 16.05f);
         if (!be.display.isEmpty()) Gfx.item(r, be.display, be.getLevel(), 8, 5.5f, 16.35f, 0.42f, 180, false);
         // fill gauge LEDs

@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.indcomplex.core.Checks;
@@ -22,7 +21,7 @@ public final class Tubes {
     private Tubes() {}
 
     /** west module type and number, east module type and number */
-    private static final Object[][] PAIRS = {{"hab", 0, "hab", 1}, {"greenhouse", 0, "hab", 0}};
+    private static final Object[][] PAIRS = {{"hab", 0, "hab", 1}, {"greenhouse", 0, "hab", 0}, {"quarters", 0, "lab", 0}};
 
     private static boolean finished(CompoundTag b, String type, int n) {
         for (Tag x : Base.list(b, "modules")) {
@@ -40,7 +39,21 @@ public final class Tubes {
     }
 
     private static boolean ours(BlockState s) {
-        return s.is(Moonbase.HULL.get()) || s.is(Moonbase.WINDOW.get()) || s.is(Moonbase.LAMP.get()) || s.is(Moonbase.AIRLOCK.get());
+        return ModulePlans.ours(s) || s.is(Moonbase.AIRLOCK.get());
+    }
+
+    private static BlockState DOOR() { return Moonbase.AIRLOCK.get().defaultBlockState().setValue(PartBlock.Airlock.AXIS, net.minecraft.core.Direction.Axis.X); }
+    /** 040 moonsci: the part at one place of the cross-section */
+    private static BlockState part(int dz, int y, boolean lamp) {
+        var out = dz < 0 ? net.minecraft.core.Direction.NORTH : net.minecraft.core.Direction.SOUTH;
+        BlockState shell = Moonbase.SHELL.get().defaultBlockState().setValue(PartBlock.FACING, out), frame = Moonbase.FRAME.get().defaultBlockState().setValue(PartBlock.FACING, out);
+        if (dz == 0) return shell.setValue(PartBlock.Shell.PART, y == 0 ? PartBlock.Shell.Part.FLOOR : lamp ? PartBlock.Shell.Part.CEILING_LAMP : PartBlock.Shell.Part.CEILING);
+        return switch (y) {
+            case 0 -> shell;
+            case 1 -> shell.setValue(PartBlock.Shell.PART, PartBlock.Shell.Part.WALL_LOW);
+            case 2 -> frame.setValue(PartBlock.Frame.PART, PartBlock.Frame.Part.PORT);
+            default -> frame.setValue(PartBlock.Frame.PART, PartBlock.Frame.Part.EDGE);
+        };
     }
 
     /** Puts up any tube that is due. Only air and moon ground are replaced; in the two walls only our own shell. */
@@ -48,7 +61,7 @@ public final class Tubes {
         for (Object[] pair : PAIRS) {
             BlockPos[] at = ends(b, pair);
             if (at == null || !lv.hasChunkAt(at[0]) || !lv.hasChunkAt(at[1])) continue;
-            if (lv.getBlockState(at[0].above()).is(Moonbase.AIRLOCK.get()) && lv.getBlockState(at[1].above()).is(Moonbase.AIRLOCK.get())) continue;
+            if (lv.getBlockState(at[0].above()) == DOOR() && lv.getBlockState(at[1].above()) == DOOR()) continue;   // a tube of an older version has its doors the other way round: it is done over
             boolean clear = true;   // something of a player's in the way: no doors yet, tried again later
             for (int x = at[0].getX() + 1; x < at[1].getX(); x++) for (int y = 1; y <= 2; y++) {
                 BlockState s = lv.getBlockState(new BlockPos(x, at[0].getY() + y, at[0].getZ()));
@@ -59,12 +72,19 @@ public final class Tubes {
                 BlockPos p = new BlockPos(x, at[0].getY() + y, at[0].getZ() + dz);
                 boolean inside = dz == 0 && (y == 1 || y == 2);
                 if (inside) { if (!lv.getBlockState(p).isAir() && Base.free(lv, p)) lv.setBlock(p, Blocks.AIR.defaultBlockState(), 2); continue; }
-                BlockState s = (dz != 0 && y == 2 ? Moonbase.WINDOW : y == 3 && dz == 0 && x == at[0].getX() + 2 ? Moonbase.LAMP : Moonbase.HULL).get().defaultBlockState();
-                if (Base.free(lv, p)) lv.setBlock(p, s, 2);
+                BlockState s = part(dz, y, x == at[0].getX() + 2);
+                if (Base.free(lv, p) || Base.swap(lv.getBlockState(p), s)) lv.setBlock(p, s, 2);
             }
             for (BlockPos end : at) for (int y = 1; y <= 2; y++)
-                if (ours(lv.getBlockState(end.above(y)))) lv.setBlock(end.above(y), Moonbase.AIRLOCK.get().defaultBlockState(), 2);
+                if (ours(lv.getBlockState(end.above(y)))) lv.setBlock(end.above(y), DOOR(), 2);
         }
+    }
+
+    /** 041 moon2: a whole tube between two doorways, for the outposts out on the Moon (their builder has looked at the ground) */
+    public static void join(ServerLevel lv, BlockPos west, BlockPos east) {
+        for (int x = west.getX() + 1; x < east.getX(); x++) for (int dz = -1; dz <= 1; dz++) for (int y = 0; y <= 3; y++)
+            lv.setBlock(new BlockPos(x, west.getY() + y, west.getZ() + dz), dz == 0 && (y == 1 || y == 2) ? Blocks.AIR.defaultBlockState() : part(dz, y, x == west.getX() + 2), 2);
+        for (BlockPos end : new BlockPos[] {west, east}) for (int y = 1; y <= 2; y++) lv.setBlock(end.above(y), DOOR(), 2);
     }
 
     /** inside a tube of a base */
@@ -95,9 +115,9 @@ public final class Tubes {
         for (int n = 0; n < 2; n++) for (ModulePlans.Piece pc : ModulePlans.pieces(hab, Base.origin(b, hab, n))) moon.setBlock(pc.at(), pc.state(), 2);
         ensure(moon, b);
         r.check("tube joins the two habitats", moon.getBlockState(a.offset(4, 1, 0)).is(Moonbase.AIRLOCK.get())
-                && moon.getBlockState(a.offset(6, 0, 0)).is(Moonbase.HULL.get()) && moon.getBlockState(a.offset(6, 1, 0)).isAir()
-                && moon.getBlockState(a.offset(6, 2, 1)).is(Moonbase.WINDOW.get()));
+                && moon.getBlockState(a.offset(6, 0, 0)).is(Moonbase.SHELL.get()) && moon.getBlockState(a.offset(6, 1, 0)).isAir()
+                && moon.getBlockState(a.offset(6, 2, 1)).is(Moonbase.FRAME.get()));
         r.check("tube counts as inside", inside(b, a.offset(6, 1, 0)) && !inside(b, a.offset(6, 1, 3)));
-        for (BlockPos q : BlockPos.betweenClosed(a.offset(-4, 0, -4), c.offset(4, 4, 4))) moon.setBlock(q, Blocks.AIR.defaultBlockState(), 2);
+        for (BlockPos q : BlockPos.betweenClosed(a.offset(-4, 0, -4), c.offset(4, 8, 4))) moon.setBlock(q, Blocks.AIR.defaultBlockState(), 2);
     }
 }

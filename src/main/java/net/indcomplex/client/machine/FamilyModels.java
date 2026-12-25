@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -515,6 +514,17 @@ final class FamilyModels {
     // =============================================================== band saw / cold saw
     static final class BandSaw implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                float k = be.animActive() ? (be.animProgress(pt) * 3) % 1f : 0;
+                MeshDraw.part(r, mm, far, "bs");
+                r.sprite(metal(be)).box(1, 8.3f, 6, 13.4f, 10.3f, 10).noTint();
+                r.push().rotate(2, -38 * (1 - k), 25, 13, 11);
+                MeshDraw.part(r, mm, far, "bs_head");
+                r.pop();
+                return;
+            }
             boolean on = be.animActive();
             float k = on ? (be.animProgress(pt) * 3) % 1f : 0;
             float ang = 38 * (1 - k);
@@ -578,6 +588,19 @@ final class FamilyModels {
     // =============================================================== tube bender
     static final class TubeBender implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                float k = be.animActive() ? (be.animProgress(pt) * 2 % 1f) : 0, bend = Math.min(1, k * 1.6f) * 70;
+                MeshDraw.part(r, mm, far, "tb");
+                r.sprite(metal(be)).cylinder(0, 22.5f, 9, 8, 1.5f, 27, 12);
+                r.push().rotate(1, -bend, 36, 9, 13);
+                r.cylinder(0, 41, 9, 8, 1.5f, 10, 12).noTint();
+                MeshDraw.part(r, mm, far, "tb_arm");
+                r.pop();
+                r.sprite("control_screen").glow(true).box(39.9f, 8, 15.8f, 45.1f, 13.2f, 16, 8).glow(false);
+                return;
+            }
             boolean on = be.animActive();
             float k = on ? (be.animProgress(pt) * 2 % 1f) : 0;
             float bend = on ? Math.min(1, k * 1.6f) * 70 : 0;
@@ -604,6 +627,30 @@ final class FamilyModels {
     // =============================================================== robot welding cell
     static final class WeldCell implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                boolean o = be.animActive();
+                float s = t(be, pt);
+                MeshDraw.part(r, mm, far, "wc");
+                // the arm works over the table: turned to it, elbow bent down
+                r.push().rotate(1, 90 + (o ? 8 * Mth.sin(s * 0.6f) : 0), 14, 0, 22);
+                MeshDraw.part(r, mm, far, "wc_turn");
+                r.push().rotate(0, o ? 4 * Mth.sin(s * 1.1f) : -14, 14, 14, 22);
+                MeshDraw.part(r, mm, far, "wc_upper");
+                r.push().rotate(0, o ? 13 + 4 * Mth.sin(s * 1.7f + 1) : 8, 14, 30, 22);
+                MeshDraw.part(r, mm, far, "wc_fore");
+                r.pop().pop().pop();
+                r.push().rotate(1, o ? s * 20 : 0, 38, 0, 23);
+                MeshDraw.part(r, mm, far, "wc_table");
+                r.sprite(metal(be)).box(32.6f, 12.4f, 17, 43.4f, 14, 29).box(35, 14, 20, 41, 24, 26).noTint();
+                r.pop();
+                if (o && ((int) (s * 12) % 3) != 0) r.sprite("flame").glow(true).tint(0xFFD8F0FF).box(37, 24, 21.6f, 39.5f, 25.6f, 24.4f).glow(false).noTint();
+                r.sprite("control_screen").glow(true).box(4, 17.4f, 39, 9.2f, 22.2f, 39.2f, 8).glow(false);
+                MachineModels.lightStack(r, be, 42, 3, 38);
+                r.sprite("glass").tint(0xFFE08A20).box(2.4f, 5.6f, 45.8f, 45.2f, 39.4f, 46.1f, 8 | 4).noTint();
+                return;
+            }
             boolean on = be.animActive();
             float tm = t(be, pt);
             r.sprite("concrete").noTint().box(1, 0, 1, 47, 2, 47);
@@ -641,6 +688,21 @@ final class FamilyModels {
     // =============================================================== heat-treat oven
     static final class Oven implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                boolean o = be.animActive();
+                MeshDraw.part(r, mm, far, "ov");
+                r.sprite("copper_coil").glow(o).tint(o ? 0xFFFF6030 : 0xFF7A4A3A);
+                for (int i = 0; i < 4; i++) r.cylinder(2, 4.8f, 6.5f + i * 4, 18, 0.5f, 22, 6).cylinder(2, 27.2f, 6.5f + i * 4, 18, 0.5f, 22, 6);
+                r.sprite(metal(be)).tint(o ? 0xFFFFA040 : 0xFFFFFFFF).box(9, 10, 20, 14, 14, 26).box(17, 10, 21, 23, 13, 27).box(11, 16, 20, 21, 19, 26).glow(false).noTint();
+                r.push().rotate(1, o ? 0 : -95, 2, 0, 31.6f);
+                MeshDraw.part(r, mm, far, "ov_door");
+                r.sprite("glass").glow(o).tint(o ? 0xFFFF9A40 : 0xFF5A3A2A).box(7.4f, 8.8f, 33.35f, 24.6f, 17, 33.5f, 8).glow(false).noTint();
+                r.pop();
+                r.sprite("control_screen").glow(true).box(3.8f, 23.2f, 31.9f, 12, 26.4f, 32.1f, 8).glow(false);
+                return;
+            }
             boolean on = be.animActive();
             r.sprite("rubber_black").noTint().box(1, 0, 1, 31, 1, 31);
             r.sprite("paint_light").tint(0xFF9E5A3A).box(1, 1, 3, 31, 28, 31);
@@ -672,6 +734,20 @@ final class FamilyModels {
             return new float[]{u, Math.min(1, row / 5f)};
         }
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                float[] q = pos(be, pt);
+                float x = 12 + q[0] * 38, z = 12 + q[1] * 20;
+                MeshDraw.part(r, mm, far, "ro");
+                MeshDraw.moved(r, mm, far, "ro_gan", x, 0, 0);
+                MeshDraw.moved(r, mm, far, "ro_head", x, 0, z);
+                r.push().rotate(1, be.animActive() ? t(be, pt) * 1500 : 0, x - 5.6f, 0, z);
+                r.sprite("steel_bare").cylinder(1, x - 5.6f, 15.6f, z, 0.45f, 2.6f, 6);
+                r.pop();
+                r.sprite("control_screen").glow(true).box(56.4f, 6, 48.9f, 62.4f, 11, 49.1f, 8).glow(false);
+                return;
+            }
             boolean on = be.animActive();
             float[] uv = pos(be, pt);
             float gx = 12 + uv[0] * 38, cz = 12 + uv[1] * 20;
@@ -695,7 +771,7 @@ final class FamilyModels {
             panel(r, 56, 3, 46);
             r.sprite("paint_red").noTint().box(2, 0, 44, 10, 10, 48);
         }
-        @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) { float[] uv = pos(be, pt); return new float[]{12 + uv[0] * 38 - 1.5f, 14.6f, 12 + uv[1] * 20}; }
+        @Override public float[] cutPoint(MultiblockBlockEntity be, float pt) { float[] uv = pos(be, pt); return new float[]{12 + uv[0] * 38 - (MeshDraw.pick("shops") != null ? 5.6f : 1.5f), 14.6f, 12 + uv[1] * 20}; }
     }
 
     // =============================================================== injection molder

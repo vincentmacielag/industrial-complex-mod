@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.aviation;
 
 import com.google.gson.Gson;
@@ -504,6 +503,47 @@ public final class Airports {
                 return;
             }
         }
+        // 3) 040 leadfix: built by an older version: each chunk is looked over once for plants left on the paving
+        for (Ap a : active) {
+            LongOpenHashSet have = d.of(a.id), swept = d.swept.computeIfAbsent(a.id, q -> new LongOpenHashSet());
+            if (swept.size() >= have.size()) continue;
+            for (long k : have) {
+                int cx = ChunkPos.getX(k), cz = ChunkPos.getZ(k);
+                if (swept.contains(k) || !ChunkGate.hasChunk(lv, cx, cz)) continue;
+                int n = sweep(lv, a, lay(a), cx, cz);
+                if (n > 0) IndComplex.LOG.info("[air] {}: {} loose plants taken off chunk {} {}", a.id, n, cx, cz);
+                swept.add(k);
+                d.setDirty();
+                return;
+            }
+        }
+    }
+
+    /**
+     * Plants that nothing holds up: an older build took the lower half of tall grass and left the upper one over the concrete.
+     * Only what could not stand there by itself goes (so nothing planted in earth or a pot), never on owned land or inside a building.
+     */
+    static int sweep(ServerLevel lv, Ap a, AirLayout lay, int cx, int cz) {
+        PropertyData pd = PropertyData.get(lv.getServer().overworld());
+        int x0 = cx << 4, z0 = cz << 4, n = 0;
+        List<AirLayout.Bld> near = java.util.stream.Stream.concat(lay.blds.stream(), lay.lotBlds.stream())
+                .filter(b -> b.x() + b.ex() > x0 && b.x() < x0 + 16 && b.z() + b.ez() > z0 && b.z() < z0 + 16).toList();
+        BlockPos.MutableBlockPos mp = new BlockPos.MutableBlockPos();
+        for (int x = x0; x < x0 + 16; x++) for (int z = z0; z < z0 + 16; z++) {
+            int top = lv.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
+            for (int y = top; y <= top + 1; y++) {
+                BlockState st = lv.getBlockState(mp.set(x, y, z));
+                if (!(st.getBlock() instanceof net.minecraft.world.level.block.BushBlock) || st.canSurvive(lv, mp)) continue;
+                if (lv.getBlockState(mp.below()).getBlock() instanceof net.minecraft.world.level.block.FarmBlock) break;   // a field in the dark is still somebody's field
+                int fx = x, fz = z;
+                if (weight(a, x, z)[0] < 0.03 || near.stream().anyMatch(b -> fx >= b.x() && fx < b.x() + b.ex() && fz >= b.z() && fz < b.z() + b.ez())) break;
+                Claim c = pd.claimAt(x, z);
+                if (c != null && c.owner != null) break;
+                lv.setBlock(mp, Blocks.AIR.defaultBlockState(), 18);
+                n++;
+            }
+        }
+        return n;
     }
 
     // ------------------------------------------------------------------------------------------------ terrain + blocks of one chunk
@@ -686,7 +726,9 @@ public final class Airports {
             if ((p.getX() >> 4) != cx || (p.getZ() >> 4) != cz || skip[(p.getX() - x0) * 16 + (p.getZ() - z0)]) continue;
             try { special(lv, d, a, s, idx); } catch (Exception ex) { IndComplex.LOG.warn("[air] {} special {} failed: {}", a.id, s.k(), ex.toString()); }
         }
+        sweep(lv, a, lay, cx, cz);
         d.of(a.id).add(ChunkPos.asLong(cx, cz));
+        d.swept.computeIfAbsent(a.id, k -> new LongOpenHashSet()).add(ChunkPos.asLong(cx, cz));
         d.setDirty();
     }
 

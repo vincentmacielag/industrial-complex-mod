@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.military;
 
 import net.indcomplex.core.Hooks;
@@ -55,7 +54,8 @@ public final class Gear {
         @Override public VoxelShape getShape(BlockState s, BlockGetter g, BlockPos p, CollisionContext c) { return kind == Kind.RADAR ? Shapes.box(0.2, 0, 0.2, 0.8, 1, 0.8) : Shapes.box(0.1, 0, 0.1, 0.9, 1, 0.9); }
         @Override public BlockEntity newBlockEntity(BlockPos p, BlockState s) { return kind == Kind.RADAR ? new RadarBE(p, s) : new TurretBE(p, s); }
         @Override public <T extends BlockEntity> BlockEntityTicker<T> getTicker(Level l, BlockState s, BlockEntityType<T> t) {
-            if (l.isClientSide || kind == Kind.RADAR) return null;
+            if (kind == Kind.RADAR) return null;
+            if (l.isClientSide) return (lv, pos, st, be) -> { if (be instanceof TurretBE tb && tb.recoil > 0) tb.recoil--; };
             return (lv, pos, st, be) -> { if (be instanceof TurretBE tb) tb.serverTick((ServerLevel) lv); };
         }
     }
@@ -79,9 +79,8 @@ public final class Gear {
         Kind kind() { return ((MilBlock) getBlockState().getBlock()).kind; }
         @Override public CompoundTag getUpdateTag(HolderLookup.Provider r) { CompoundTag t = new CompoundTag(); t.putFloat("ay", aimYaw); t.putFloat("ap", aimPitch); t.putInt("lf", lastFire); return t; }
         @Override public Packet<ClientGamePacketListener> getUpdatePacket() { return ClientboundBlockEntityDataPacket.create(this); }
-        /** 0362 sentryaim: the AA gun turns toward its target on screen. Every other kind keeps the default. */
         @Override public void onDataPacket(net.minecraft.network.Connection c, ClientboundBlockEntityDataPacket pkt, HolderLookup.Provider r) {
-            if (kind() == Kind.AA) handleUpdateTag(pkt.getTag(), r); else super.onDataPacket(c, pkt, r);
+            if (kind() == Kind.AA || kind() == Kind.SAM) handleUpdateTag(pkt.getTag(), r); else super.onDataPacket(c, pkt, r);
         }
         @Override public void handleUpdateTag(CompoundTag t, HolderLookup.Provider r) { aimYaw = t.getFloat("ay"); aimPitch = t.getFloat("ap"); if (t.getInt("lf") != lastFire) { lastFire = t.getInt("lf"); recoil = 6; } }
 

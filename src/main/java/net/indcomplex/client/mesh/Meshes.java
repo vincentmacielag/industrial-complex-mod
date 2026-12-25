@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.mesh;
 
 import net.indcomplex.IndComplex;
@@ -18,8 +17,6 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RegisterClientReloadListenersEvent;
 
-import java.io.BufferedInputStream;
-import java.io.DataInputStream;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -39,9 +36,8 @@ public final class Meshes {
     }
 
     private static Optional<Mesh> load(String name) {
-        try (var in = new DataInputStream(new BufferedInputStream(
-                Minecraft.getInstance().getResourceManager().getResourceOrThrow(Reg.id("mesh/" + name + ".icm")).open()))) {
-            return Optional.of(Mesh.read(in));
+        try (var in = Minecraft.getInstance().getResourceManager().getResourceOrThrow(Reg.id("mesh/" + name + ".icm")).open()) {
+            return Optional.of(Mesh.read(in.readAllBytes()));
         } catch (Exception e) {
             IndComplex.LOG.error("mesh {} could not be loaded, drawing the old model", name, e);
             return Optional.empty();

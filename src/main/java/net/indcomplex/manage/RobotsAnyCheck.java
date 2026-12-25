@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.manage;
 
 import net.indcomplex.automation.Automation;
@@ -192,6 +191,13 @@ final class RobotsAnyCheck {
             // the crate is crammed with material nobody ordered
             Item junk = Jobs.get("body_panel").inputs().get(0).ingredient().getItems()[0].getItem();
             if (junk == job.inputs().get(0).ingredient().getItems()[0].getItem()) junk = Jobs.get("frame_rail").inputs().get(0).ingredient().getItems()[0].getItem();
+            // an order for it left on the list (another check's, "crew_mill" for one) keeps it in every crate: then other material
+            for (String id : List.of("copper_plate", "titanium_plate", "nickel_plate", "steel_plate", "aluminum_plate")) {
+                if (Supplies.loose(s, junk)) break;
+                Item other = Prices.item("indcomplex:" + id);
+                if (job.inputs().stream().noneMatch(in -> in.ingredient().test(new ItemStack(other)))) junk = other;
+            }
+            r.check("robotsany: the crate is full of material nobody ordered", Supplies.loose(s, junk), Prices.idOf(junk));
             Container box = (Container) lv.getBlockEntity(crate);
             for (int i = 0; i < box.getContainerSize(); i++) box.setItem(i, new ItemStack(junk, junk.getDefaultMaxStackSize()));
             for (int i = 0; i < 4; i++) {

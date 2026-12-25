@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.managerbuy;
 
 import net.indcomplex.automation.Automation;
@@ -86,6 +85,14 @@ final class SupplyCheck {
 
     private void build() {
         clear();
+        // a market day on which every part is on sale, whatever day this world has
+        Map<Item, Integer> parts = new LinkedHashMap<>();
+        need(item(ITEM), 3, parts, 0);
+        for (long day = Bank.day(s), k = 0; k < 400 && Supplies.testDay < 0; k++) {
+            long on = day + k;
+            if (parts.keySet().stream().allMatch(i -> net.indcomplex.economy.Catalog.suppliers().stream().anyMatch(sup -> !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup)
+                    && net.indcomplex.economy.Catalog.unit(sup, Prices.idOf(i), on, 1) > 0))) Supplies.testDay = on;
+        }
         lv.setChunkForced(mid.getX() >> 4, mid.getZ() >> 4, true);
         claim.x0 = mid.getX() - 12; claim.z0 = mid.getZ() - 10; claim.x1 = mid.getX() + 12; claim.z1 = mid.getZ() + 10;
         claim.owner = ID;
@@ -107,6 +114,7 @@ final class SupplyCheck {
     }
 
     private void clear() {
+        Supplies.testDay = -1;
         OrderManager om = OrderManager.get(s);
         for (Order o : new ArrayList<>(om.orders(ID))) om.cancel(o.id);
         net.indcomplex.manage.line.OrderLine.noJobsFor = null;
@@ -305,7 +313,7 @@ final class SupplyCheck {
             net.indcomplex.IndComplex.LOG.info("CHECK managerbuy list: {}x {} from {}", x.getValue(), Prices.idOf(x.getKey()), f == null ? "NOBODY" : f.shop() + " " + f.price());
             if (f == null) { sold = false; continue; }
             expected += f.price();
-            noLoop &= f.price() > Prices.topBid(Prices.idOf(x.getKey()), Bank.day(s)) * x.getValue();
+            noLoop &= f.price() > Prices.topBid(Prices.idOf(x.getKey()), Supplies.marketDay(s)) * x.getValue();
         }
         r.check("managerbuy: the list has two or more steps' raw material and every item is sold", want.size() >= 3 && sold);
         r.check("managerbuy: every price is above what any buyer pays, so buying to sell loses money", noLoop);

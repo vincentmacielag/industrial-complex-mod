@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.vehicles;
 
 import net.indcomplex.core.ModSounds;
@@ -46,6 +45,7 @@ import org.joml.Vector3f;
 /** Arcade fighter. Mouse aims the nose, W/S throttle, Space afterburner, Ctrl airbrake, right-click cannon, V missile. Needs runway speed to lift off. */
 public class Fighter extends VehicleBase {
     protected static final EntityDataAccessor<Integer> MISSILES = SynchedEntityData.defineId(Fighter.class, EntityDataSerializers.INT);
+    private static final EntityDataAccessor<Integer> SHIP_MISSILES = SynchedEntityData.defineId(Fighter.class, EntityDataSerializers.INT);
     public static final double MAX = 1.55, AB_MAX = 2.25, ROTATE_SPEED = 0.52;
     public double speed;
     private int cannonCd, shotsSinceAmmo;
@@ -53,7 +53,9 @@ public class Fighter extends VehicleBase {
     public float tailRoll;
 
     public Fighter(EntityType<?> type, Level level) { super(type, level); setFlag(F_GEAR, true); }
-    @Override protected void defineSynchedData(SynchedEntityData.Builder b) { super.defineSynchedData(b); b.define(MISSILES, maxMissiles()); }
+    @Override protected void defineSynchedData(SynchedEntityData.Builder b) { super.defineSynchedData(b); b.define(MISSILES, maxMissiles()); b.define(SHIP_MISSILES, 0); }
+    public int maxShipMissiles() { return maxMissiles() > 0 ? 2 : 0; }
+    public int shipMissiles() { return entityData.get(SHIP_MISSILES); }
     public int maxMissiles() { return 2; }
     public int missiles() { return entityData.get(MISSILES); }
 
@@ -202,6 +204,7 @@ public class Fighter extends VehicleBase {
 
     public void launchMissile(LivingEntity pilot) {
         if (missileCd > 0 || !(level() instanceof ServerLevel sl)) return;
+        if (pilot instanceof ServerPlayer sp && shipMissiles() > 0 && launchShipMissile(sl, sp)) return;
         boolean free = (pilot instanceof Player p && p.getAbilities().instabuild) || pilot == null;
         if (missiles() <= 0 && !free) { if (pilot instanceof Player p) p.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.no_missiles", "Out of missiles. Right-click the jet with a tactical missile to reload."), true); return; }
         missileCd = 25;
@@ -218,6 +221,33 @@ public class Fighter extends VehicleBase {
         sl.playSound(null, pos.x, pos.y, pos.z, ModSounds.MISSILE_LAUNCH.get(), SoundSource.NEUTRAL, 1.6f, 1.2f);
     }
 
+    /** Loaded anti-ship missiles are items someone paid for: they come back when the jet is packed or lost. */
+    private void returnShipMissiles(Player to) {
+        if (shipMissiles() <= 0) return;
+        ItemStack st = new ItemStack(net.indcomplex.naval.Naval.ANTI_SHIP_MISSILE.get(), shipMissiles());
+        entityData.set(SHIP_MISSILES, 0);
+        if (to == null || !to.getInventory().add(st)) spawnAtLocation(st);
+    }
+    @Override protected void dropContents(ServerLevel sl) { super.dropContents(sl); returnShipMissiles(null); }
+    @Override protected boolean packUp(Player player) {
+        boolean done = super.packUp(player);
+        if (done && isRemoved() && !level().isClientSide) returnShipMissiles(player);
+        return done;
+    }
+
+    /** A warship in front of the nose: it gets an anti-ship missile. Anything else is left to the normal missiles. */
+    private boolean launchShipMissile(ServerLevel sl, ServerPlayer p) {
+        if (!net.indcomplex.naval.ShipMissiles.on()) return false;
+        var t = net.indcomplex.naval.ShipMissiles.inView(sl, this, position().add(0, 0.5, 0), nose());
+        if (t == null) return false;
+        Vec3 n = nose();
+        if (net.indcomplex.naval.ShipMissiles.fire(sl, missileOrigin(shipMissiles() % 2 == 0 ? 1.6 : -1.6, n).add(n.scale(speed * 2)), n, "player", p.getUUID(), null, t) == null) return false;
+        missileCd = 25;
+        if (!p.getAbilities().instabuild) entityData.set(SHIP_MISSILES, shipMissiles() - 1);
+        p.displayClientMessage(Component.translatable("msg.indcomplex.shipmissile.away", t.getDisplayName(), shipMissiles(), maxShipMissiles()), true);
+        return true;
+    }
+
     protected Vec3 missileOrigin(double side, Vec3 n) {
         Vec3 left = new Vec3(Mth.cos(getYRot() * Mth.DEG_TO_RAD), 0, Mth.sin(getYRot() * Mth.DEG_TO_RAD));
         return position().add(0, 0.2 * modelScale(), 0).add(left.scale(side * modelScale() / 2.0)).add(n.scale(1.2 * modelScale()));
@@ -225,6 +255,15 @@ public class Fighter extends VehicleBase {
 
     @Override protected InteractionResult useVehicle(Player player, InteractionHand hand, Vec3 local) {
         ItemStack held = player.getItemInHand(hand);
+        if (held.is(net.indcomplex.naval.Naval.ANTI_SHIP_MISSILE.get()) && !player.isSecondaryUseActive() && shipMissiles() < maxShipMissiles() && net.indcomplex.naval.ShipMissiles.on()) {
+            if (!level().isClientSide) {
+                entityData.set(SHIP_MISSILES, shipMissiles() + 1);
+                if (!player.getAbilities().instabuild) held.shrink(1);
+                playSound(net.minecraft.sounds.SoundEvents.IRON_DOOR_CLOSE, 0.8f, 1.4f);
+                player.displayClientMessage(Component.translatable("msg.indcomplex.shipmissile.loaded", shipMissiles(), maxShipMissiles()), true);
+            }
+            return InteractionResult.sidedSuccess(level().isClientSide);
+        }
         Item tm = BuiltInRegistries.ITEM.getOptional(ResourceLocation.fromNamespaceAndPath("indcomplex", "tactical_missile")).orElse(null);
         if (tm != null && held.is(tm) && !player.isSecondaryUseActive()) {
             if (missiles() >= maxMissiles()) return InteractionResult.PASS;
@@ -239,8 +278,8 @@ public class Fighter extends VehicleBase {
         return super.useVehicle(player, hand, local);
     }
 
-    @Override protected void addAdditionalSaveData(CompoundTag t) { super.addAdditionalSaveData(t); t.putInt("Missiles", missiles()); }
-    @Override protected void readAdditionalSaveData(CompoundTag t) { super.readAdditionalSaveData(t); if (t.contains("Missiles")) entityData.set(MISSILES, t.getInt("Missiles")); }
+    @Override protected void addAdditionalSaveData(CompoundTag t) { super.addAdditionalSaveData(t); t.putInt("Missiles", missiles()); t.putInt("ShipMissiles", shipMissiles()); }
+    @Override protected void readAdditionalSaveData(CompoundTag t) { super.readAdditionalSaveData(t); if (t.contains("Missiles")) entityData.set(MISSILES, t.getInt("Missiles")); entityData.set(SHIP_MISSILES, Mth.clamp(t.getInt("ShipMissiles"), 0, maxShipMissiles())); }
 
     // ---------------------------------------------------------------- visuals
     @Override protected void visualTick(double signed, float accel, float yawRate, Vec3 mv) {

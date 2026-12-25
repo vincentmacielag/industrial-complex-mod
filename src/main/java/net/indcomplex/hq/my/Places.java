@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.hq.my;
 
 import net.indcomplex.construct.Catalogue;
@@ -175,12 +174,17 @@ public final class Places {
                 if (q.kind.equals("Land") || q.kind.equals("Business lot") || q.kind.equals("Data center")) q.kind = "Data center";
             }
         }
+        if (Lanes.on("parity2") && Lanes.on("data")) for (long n : net.indcomplex.datacenter.DcData.get(p.server).nodes.keySet()) {   // 040 parity2: also one that is not finished
+            Place q = at(out, BlockPos.getX(n), BlockPos.getZ(n));
+            if (q != null && (q.kind.equals("Land") || q.kind.equals("Business lot")) && !machinesOnly(p, q)) q.kind = "Data center";
+        }
         ConstructData cd = ConstructData.get(ow);
         for (ConstructData.Site c : cd.sites.values()) {
             if (c.wall) continue;
             Place q = at(out, c.cx, c.cz);
             if (q != null && (q.kind.equals("Land") || q.kind.equals("Business lot"))) q.kind = "Factory";
         }
+        for (Place q : out) if ((q.kind.equals("Land") || q.kind.equals("Business lot")) && station(p, q) && !machinesOnly(p, q)) q.kind = "Power station";   // 040 parity2
         for (PlaceBook.Shop s : PlaceBook.get(p.server).shops.values()) {
             if (!shopMine(p, s)) continue;
             BlockPos at = BlockPos.of(s.pos);
@@ -191,6 +195,7 @@ public final class Places {
         if (Floor.on()) for (Place q : out) {
             if (q.claim == null || !(q.kind.equals("Factory") || q.kind.equals("Land") || q.kind.equals("Business lot"))) continue;
             var plant = java.util.Arrays.stream(net.indcomplex.chips.FabRole.Plant.values())
+                    .filter(x -> !x.metal() || onlyMill(p, q))   // 040 parity: a workshop with a plate mill stays a workshop
                     .filter(x -> q.claims.stream().anyMatch(c -> !net.indcomplex.chips.FabCrew.machines(p.server, x, c.x0, c.z0, c.x1, c.z1).isEmpty()))
                     .findFirst().orElse(null);
             if (plant != null) q.kind = "Factory";
@@ -210,6 +215,13 @@ public final class Places {
                     + (own && q.buildings.get(0).endsWith(UNBUILT) ? UNBUILT : "");
         }
         return out.size() > MAX ? new ArrayList<>(out.subList(0, MAX)) : out;
+    }
+
+    static boolean onlyMill(ServerPlayer p, Place q) {
+        String mill = net.indcomplex.machine.MachineType.PLATE_MILL.display;
+        for (ShopRegistry.Rec r : ShopRegistry.get(p.server).recs.values())
+            if ("minecraft:overworld".equals(r.dim) && q.in(r.pos.getX(), r.pos.getZ()) && !mill.equals(r.snap.getString("type"))) return false;
+        return true;
     }
 
     private static void at(ServerPlayer p, Place q, net.indcomplex.chips.FabRole.Plant plant) {
@@ -275,7 +287,7 @@ public final class Places {
         Set<String> out = new java.util.HashSet<>();
         for (Claim c : q.claims) {
             for (var plant : net.indcomplex.chips.FabRole.Plant.values())
-                if (!net.indcomplex.chips.FabCrew.machines(p.server, plant, c.x0, c.z0, c.x1, c.z1).isEmpty()) out.add(plant.name());
+                if (!plant.metal() && !net.indcomplex.chips.FabCrew.machines(p.server, plant, c.x0, c.z0, c.x1, c.z1).isEmpty()) out.add(plant.name());
             for (ConstructData.Site s : cons.sites.values()) {
                 Catalogue.Piece piece = s.wall || !c.contains(s.cx, s.cz) ? null : Catalogue.piece(s.what);
                 if (piece != null) out.add(piece.label());
@@ -340,6 +352,13 @@ public final class Places {
     }
 
     // ------------------------------------------------------------------ rows of one place
+    /** 040 parity2: generators that can feed others stand here. */
+    private static boolean station(ServerPlayer p, Place q) {
+        if (q.claim == null || !net.indcomplex.power.PowerBiz.on()) return false;
+        var d = net.indcomplex.power.PowerBiz.get(p.server);
+        return d.any() && q.claims.stream().anyMatch(c -> !d.on(c).isEmpty());
+    }
+
     private static boolean belongs(ServerPlayer p, Place q, Row r) {
         String k = r.key();
         for (String t : q.tokens) {
@@ -351,6 +370,10 @@ public final class Places {
             for (String n : new String[]{"plot", "pad", "dock"}) if (g.contains(n) && q.tokens.contains(g.getString(n))) return true;
             if (g.contains("x") && g.contains("z") && q.claim != null && q.in(g.getInt("x"), g.getInt("z"))) return true;
         }
+        // 040 parity2: rows of a whole account that have only this kind of place to be shown on
+        if (k.startsWith("staff:")) return r.provider().equals("data") && q.kind.equals("Data center") || r.provider().equals("power") && station(p, q);
+        if (r.provider().equals("shipyard") && q.kind.equals("Dock") && k.matches("(won|offer|bid)\\d+")) return true;
+        if (r.provider().equals("data") && q.kind.equals("Data center") && r.key().indexOf("dc") != 0) return true;   // hosting deals
         if (r.provider().equals("sites") && q.claim != null) {
             int colon = k.indexOf(':');
             String id = colon < 0 ? "" : k.substring(colon + 1);
@@ -420,10 +443,17 @@ public final class Places {
             if (r.provider().equals("power") && !r.alert().isEmpty() && q.claims.stream().anyMatch(c -> net.indcomplex.power.TownPower.key(c).equals(r.key())))
                 return new MyState.Light(MyState.RED, "Needs attention: " + r.alert());
         RefinerySite oil = q.plot.isEmpty() || !Lanes.on("oil") ? null : OilSites.get(p.server).sites.get(q.plot);
+        if (oil == null && q.shop == null) {   // 040 parity: a factory with its own crew says what is in the way, like the refinery
+            PlantDesk.Status st = PlantDesk.status(p, q);
+            if (st != null) return new MyState.Light(st.light(), st.text());
+        }
         if (oil != null) {
             var st = net.indcomplex.oil.site.OilStatus.of(p.server, oil);
             return new MyState.Light(st.state() == net.indcomplex.oil.site.OilStatus.GOOD ? MyState.GREEN : MyState.AMBER, st.text());
         }
+        Row gap = gap(p, q, cache);   // 040 parity
+        if (gap != null && gap.going()) return new MyState.Light(MyState.GREEN, gap.title());   // 040 parity2
+        if (gap != null) return new MyState.Light(MyState.AMBER, gap.title());
         for (InstallData.Line w : waiting(p, q)) if (!w.why.isEmpty()) return new MyState.Light(MyState.AMBER, "A machine is waiting: " + w.why);
         if (l.light() != MyState.GREY) return l;
         Order o = building(p, q);
@@ -436,8 +466,16 @@ public final class Places {
         PlaceBook b = PlaceBook.get(p.server);
         long day = Bank.day(p.server), sum = 0;
         if (q.shop != null) return b.today("shop:" + q.shop.pos, day);
-        if (q.tokens.isEmpty() || !(q.kind.equals("Refinery") || q.kind.equals("Mine"))) return -1;
-        for (String t : q.tokens) sum += b.today("oil:" + t, day) + b.today("mine:" + t, day);
+        long desk = PlantDesk.today(p.server, q);   // 040 parity
+        if (station(p, q)) {   // 040 parity2
+            long power = 0;
+            for (Claim c : q.claims) power += b.today("power:" + net.indcomplex.power.TownPower.key(c), day);
+            if (power > 0 || q.kind.equals("Power station")) desk = Math.max(0, desk) + power;
+        }
+        boolean one = q.kind.equals("Data center") && centres(p).getOrDefault(hostKey(q.account), List.of()).size() == 1;
+        if (!one && (q.tokens.isEmpty() || !(q.kind.equals("Refinery") || q.kind.equals("Mine") || q.kind.equals("Dock")))) return desk;
+        sum = Math.max(0, desk) + (one ? b.today("data:" + q.account, day) : 0);
+        for (String t : q.tokens) sum += b.today("oil:" + t, day) + b.today("mine:" + t, day) + b.today("dock:" + t, day);
         return sum;
     }
 
@@ -514,7 +552,8 @@ public final class Places {
                         q.x == 0 && q.z == 0 ? new Action[0] : new Action[]{showMe(p, q)}));
                 here.add(Assign.belongs(p, q));
                 Row step = next(p, q);
-                if (step != null) here.add(step);
+                here.add(0, status(p, q, cache, step));   // 040 parity: what is in the way comes first
+                if (step != null && here.get(0) != step) here.add(step);
                 here.addAll(Floor.overview(p, q));
                 Order o = building(p, q);
                 if (o != null) here.add(row("order", "Building order " + o.id, "The builders are on it.", "",
@@ -546,7 +585,8 @@ public final class Places {
                     }
                     if (here.isEmpty()) here.add(row("stock", "Nothing on the counter", "Use the counter to list goods.", ""));
                 } else {
-                    PlaceStock.add(p, q, out);
+                    boolean seen = PlantDesk.stock(p, q, out);   // 040 parity: chests and crates, from any distance
+                    PlaceStock.add(p, q, out, seen);
                     here.addAll(ownRows(p, q, Line.Page.NEEDS, cache));
                     if (out.isEmpty() && here.isEmpty()) here.add(row("nostock", "Nothing is stored at this facility", "Ore, fuel, ship parts and Loading Bay goods show here. Buy a mine under Services, or put a Loading Bay on your land.", ""));
                 }
@@ -573,6 +613,9 @@ public final class Places {
                 if (q.shop != null) here.add(row("take", "Earned today " + Money.fmt(Math.max(0, t)), "All time " + Money.fmt(q.shop.total), ""));
                 else if (t >= 0) here.add(row("take", "Earned today " + Money.fmt(t), "Sales from this facility since the game day began.", ""));
                 else here.add(row("take", "Earnings are counted per account", "No separate record for this facility: they show under " + ownerName(p, q.account) + ".", ""));
+                PlantDesk.money(p, q, here);   // 040 parity
+                if (q.kind.equals("Data center")) here.add(row("hosting", "Hosting earned today " + Money.fmt(PlaceBook.get(p.server).today("data:" + q.account, Bank.day(p.server))),
+                        "All data centers of " + ownerName(p, q.account) + " together, paid out by itself.", ""));
                 here.addAll(ownRows(p, q, Line.Page.MONEY, cache));
                 out.put("This facility", here);
                 if (whole) {
@@ -589,7 +632,7 @@ public final class Places {
                             "Paid " + Money.fmt(l.paid) + ". " + (l.why.isEmpty() ? "The crew installs it when the building is ready." : l.why), "",
                             act("refund", "Cancel and refund " + Money.fmt(l.paid), true, a)));
                 }
-                if (here.isEmpty()) here.add(row("none", "No machine is on its way", "Buy them under Buy machines.", ""));
+                if (here.isEmpty()) here.add(row("none", "No machine is on its way", "Buy them on the Machines tab.", ""));
                 out.put("Machines on the way", here);
                 if (whole) {
                     List<Row> all = new ArrayList<>();
@@ -599,6 +642,7 @@ public final class Places {
                 }
             }
             case "MACHINES" -> machines(p, q, out);
+            case "MAKE" -> PlantDesk.rows(p, q, out);   // 040 parity
             default -> {}
         }
         return out;
@@ -615,13 +659,16 @@ public final class Places {
             if (!page.getString("power").isEmpty()) rows.add(row(key + "power", "Power", page.getString("power"), ""));
             for (Tag t : page.getList("packs", Tag.TAG_COMPOUND)) {
                 CompoundTag k = (CompoundTag) t;
-                if (k.getInt("n") == 0) continue;
+                int fit = k.getInt("n"), left = k.getInt("left");
+                if (fit == 0 && left == 0) continue;
+                String rest = left == 0 ? "" : " " + left + (left == 1 ? " more has" : " more have") + " no free spot: not counted, not charged.";   // 040 leadfix
+                if (fit == 0) { rows.add(row(key + "pack" + k.getString("set"), k.getString("label") + ": no free spot for the rest", rest.trim(), "")); continue; }
                 long total = k.getLong("list") + k.getLong("fee");
                 CompoundTag a = tag("target", key);
                 a.putString("set", k.getString("set"));
                 a.putLong("shown", total);
-                rows.add(row(key + "pack" + k.getString("set"), "All of it: " + k.getString("label") + ", " + k.getInt("n") + " machines",
-                        Money.fmt(k.getLong("list")) + " plus " + Money.fmt(k.getLong("fee")) + " fitting = " + Money.fmt(total) + " installed. Paid from " + payer + ".", "",
+                rows.add(row(key + "pack" + k.getString("set"), "All of it: " + k.getString("label") + ", " + fit + (fit == 1 ? " machine fits" : " machines fit") + " here",
+                        Money.fmt(k.getLong("list")) + " plus " + Money.fmt(k.getLong("fee")) + " fitting = " + Money.fmt(total) + " installed. Paid from " + payer + "." + rest, "",
                         act("pack", "Buy all for " + Money.fmt(total) + " - " + payer, true, a)));
             }
             Map<String, List<CompoundTag>> byName = new LinkedHashMap<>();
@@ -631,7 +678,12 @@ public final class Places {
                 long filled = spots.stream().filter(s -> s.getString("state").equals("filled")).count();
                 long coming = spots.stream().filter(s -> s.getString("state").equals("ordered")).count();
                 String have = filled + " in place" + (coming > 0 ? ", " + coming + " on the way" : "");
-                if (free.isEmpty()) { rows.add(row(key + name, name + ": no free spot", have, "")); return; }
+                if (free.isEmpty()) {   // 040 leadfix: finished, or no room: two different things
+                    String in = spots.stream().filter(s -> s.getString("state").equals("blocked")).map(s -> s.getString("why")).findFirst().orElse("");
+                    boolean room = spots.stream().allMatch(s -> s.getString("state").equals("filled") || s.getString("state").equals("ordered"));
+                    rows.add(row(key + name, name + (room ? coming > 0 ? ": bought" : ": complete" : ": no free spot"), have + (room ? "" : !in.isEmpty() ? ". " + in : ". This building has no more room for it."), ""));
+                    return;
+                }
                 CompoundTag s = free.get(0);
                 long total = s.getLong("price") + s.getLong("fee");
                 CompoundTag a = tag("target", key);
@@ -660,11 +712,15 @@ public final class Places {
         if (factory) return row("paid", "Making and getting paid", "Staff tab: hire the crew, then choose what they make. Keep a Shipping Crate within 32 blocks of the machines: "
                 + "finished goods go into it, a won contract's pickup takes them from there, and Market sells the rest.", "", act("client:page", "Open Staff", false, tag("page", "STAFF")));
         if (q.buildings.isEmpty()) {
+            // 040 parity: a refinery, mine, dock, data center or a place with machines is not empty ground
+            if (!(q.kind.equals("Land") || q.kind.equals("Business lot")) || !q.plot.isEmpty() || PlantDesk.peek(p.server, q) != null || building(p, q) != null || machinesHere(p, q)) return null;
             for (Claim c : q.claims) if (c.kind == Claim.Kind.DEED && c.isMember(p.getUUID()) && net.indcomplex.estate.Estate.on()) {
                 CompoundTag a = new CompoundTag();
                 a.putInt("claim", c.id);
                 return row("next", "Next step: put up a building", "Nothing is built here yet.", "", act("client:build", "Choose a building", false, a));
             }
+            if (Lanes.on("parity2")) return row("next", "Nothing earns money here yet", "Buy machines, a generator, server racks or furnaces and set them up here, or buy a mine, dock or refinery under Services.", "",
+                    act("client:app", "Machines", false, tag("app", "machines")), act("client:app", "Services", false, tag("app", "services")));   // 040 parity2
             return null;
         }
         if (Turnkey.on()) for (CompoundTag page : targets(p, q))
@@ -672,6 +728,101 @@ public final class Places {
                 return row("next", "Next step: buy its machines", "The building is up. Its crew can be hired once the machines are in.", "",
                         act("client:page", "Buy machines", false, tag("page", "MACHINES")));
         return null;
+    }
+
+    private static boolean machinesOnly(ServerPlayer p, Place q) {
+        for (ShopRegistry.Rec r : ShopRegistry.get(p.server).recs.values())
+            if ("minecraft:overworld".equals(r.dim) && q.in(r.pos.getX(), r.pos.getZ())) return true;
+        return false;
+    }
+
+    private static boolean machinesHere(ServerPlayer p, Place q) {
+        if (machinesOnly(p, q)) return true;
+        return net.indcomplex.space.SpaceData.get(p.server).pieces().stream().anyMatch(r -> r.owner().equals(q.account) && q.in(r.pos().getX(), r.pos().getZ()));
+    }
+
+    /** 040 parity: a mine or dock that stands still because nobody was hired or nothing was started. */
+    private static Row gap(ServerPlayer p, Place q, Map<String, List<Row>> cache) {
+        List<Row> power = ownRows(p, q, Line.Page.JOBS, cache).stream().filter(r -> r.provider().equals("power")).toList();
+        if (power.stream().noneMatch(r -> r.detail().startsWith("Town power on")))
+            for (Row r : power) if (r.detail().startsWith("Stopped")) return new Row("power", "status", "A generator stands still", r.title() + ". " + r.detail(), "", r.actions());
+        if (q.kind.equals("Power station")) {   // 040 parity2
+            var now = net.indcomplex.manage.line.PowerLine.now(p, q.account, q.claims);
+            if (now != null) return now.row().asGoing(now.green());
+        }
+        if (q.kind.equals("Data center")) for (Row r : ownRows(p, q, Line.Page.JOBS, cache))
+            if (r.provider().equals("data") && r.title().startsWith("Paused")) return new Row("data", "status", r.title(), r.detail(), "", r.actions());
+        if (q.tokens.isEmpty()) return Lanes.on("parity2") && q.claim != null && q.plot.isEmpty() && machinesOnly(p, q) ? workshop(p, q) : null;
+        for (Row r : ownRows(p, q, Line.Page.STAFF, cache)) for (String t : q.tokens) {
+            if (!r.key().equals("crew" + t)) continue;
+            if (r.provider().equals("mines")) {
+                OreData.Plot m = OreData.get(p.server).plots.values().stream().filter(x -> x.pad.equals(t)).findFirst().orElse(null);
+                if (m != null && m.still()) return new Row("mines", "status", "The mine is paused", "Nobody digs and nobody is paid.", "",
+                        ownRows(p, q, Line.Page.JOBS, cache).stream().filter(x -> x.key().equals(t + ":pause")).flatMap(x -> x.actions().stream()).toList());   // 040 parity2
+                if (m != null && m.miners.isEmpty() && m.robots == 0) return new Row("mines", "status", "Nobody digs here", "Hire miners, or bring mining robots. " + r.detail(), "",
+                        r.actions().stream().filter(a -> a.id().equals("miner") || a.id().equals("client:mine")).toList());
+            }
+            if (r.provider().equals("shipyard")) {
+                var st = net.indcomplex.shipyard.DockData.get(p.server.overworld()).docks.get(t);
+                if (st != null && st.still()) return new Row("shipyard", "status", "The dock is paused", "Nothing is built here.", "",
+                        ownRows(p, q, Line.Page.JOBS, cache).stream().filter(x -> x.key().equals(t + ":pause")).flatMap(x -> x.actions().stream()).toList());   // 040 parity2
+                List<Action> hire = r.actions().stream().filter(a -> a.id().equals("welder")).toList();
+                if (st == null || st.ship.isEmpty()) for (Row w : ownRows(p, q, Line.Page.JOBS, cache))   // 040 parity2: an order that is won comes first
+                    if (w.key().startsWith("won") && !w.actions().isEmpty()) return new Row("shipyard", "status", "You won a ship order: start building", w.title() + ". " + w.detail(), "", w.actions());
+                if (st == null || st.ship.isEmpty()) return new Row("shipyard", "status", "No ship is being built", "Bid on a ship order below, or start a ship at the project board of the dock.", "", List.of(showMe(p, q)));
+                if (st.stage >= net.indcomplex.shipyard.ShipTypes.STAGES) return new Row("shipyard", "status", "The ship is finished", "Launch her here and she is sold, or go to the dock to keep her or load her.", "",
+                        Lanes.on("parity2") ? List.of(new Action("launch", "Launch and sell", dockTag(t), true), showMe(p, q)) : List.of(showMe(p, q)));
+                if (st.welders == 0) return new Row("shipyard", "status", "No welders work on the ship", r.detail(), "", hire);
+            }
+        }
+        return null;
+    }
+
+    /** 040 parity2: machines without a factory crew: somebody must run them, and they work by orders. */
+    private static Row workshop(ServerPlayer p, Place q) {
+        net.indcomplex.orders.OrderManager om = net.indcomplex.orders.OrderManager.get(p.server);
+        if (!om.hasHands(p.getUUID())) return row("status", "Nobody runs the machines", "Hire a machinist for a machine, or use the machines yourself. Robots work too.", "",
+                act("client:page", "Hire a machinist", false, tag("page", "STAFF")));
+        long open = om.orders(p.getUUID()).stream().filter(o -> !o.state.over()).count();
+        CompoundTag to = tag("key", "");
+        to.putString("account", q.account);
+        Action see = act("client:place", "See orders", false, to);
+        return open > 0 ? row("status", open == 1 ? "1 order is open" : open + " orders are open", "Your machinists and robots work on them.", "", see).asGoing(true)
+                : row("status", "The machines have no order", "Take one: the machinists and robots make it and it is paid when it is delivered.", "", see);
+    }
+
+    private static CompoundTag dockTag(String dock) {
+        CompoundTag a = tag("dock", dock);
+        a.putString("ask", "Launch the ship and sell her? A won ship order is delivered with it.");
+        return a;
+    }
+
+    /** 040 parity: the first line of every facility: what runs, or the first thing in the way with the button that fixes it. */
+    private static Row status(ServerPlayer p, Place q, Map<String, List<Row>> cache, Row next) {
+        MyState.Light l = light(p, q, cache);
+        if (l.light() == MyState.RED) {
+            List<Row> all = new ArrayList<>();
+            for (Line.Page g : List.of(Line.Page.JOBS, Line.Page.NEEDS, Line.Page.STAFF)) {
+                for (Row r : ownRows(p, q, g, cache)) if (!r.alert().isEmpty()) all.add(r);
+                for (Row r : lineRows(p, q.account, g, cache)) if (!r.alert().isEmpty() && (q.kind.equals("Data center") && r.provider().equals("data")
+                        || r.provider().equals("power") && q.claims.stream().anyMatch(c -> net.indcomplex.power.TownPower.key(c).equals(r.key())))) all.add(r);
+            }
+            for (Row r : all) if (l.text().endsWith(r.alert())) {
+                List<Action> fix = new ArrayList<>(r.actions().subList(0, Math.min(2, r.actions().size())));
+                if (fix.isEmpty()) fix.add(PlantDesk.page("STAFF", "Open Staff"));
+                String more = r.title() + (r.detail().isEmpty() || r.detail().equals(r.alert()) ? "" : ". " + r.detail());
+                return new Row(r.provider(), "status", r.alert(), more, r.alert(), fix);
+            }
+        }
+        PlantDesk.Status st = q.plot.isEmpty() && q.shop == null ? PlantDesk.status(p, q) : null;
+        if (st != null && st.text().equals(l.text())) return new Row(BUY, "status", st.text(), st.detail(), st.light() == MyState.RED ? st.detail() : "", st.fix());
+        if (!q.plot.isEmpty()) return new Row("oil", "status", l.text(), "", "", List.of(new Action("desk", "Refinery screen", tag("plot", q.plot), false)));
+        Row gap = q.shop == null ? gap(p, q, cache) : null;
+        if (gap != null && gap.title().equals(l.text())) return gap;
+        if (l.text().startsWith("A machine is waiting")) return row("status", l.text(), "", "", PlantDesk.page("DELIVER", "See deliveries"));
+        if (q.shop != null) return row("status", l.text(), l.light() == MyState.GREEN ? "" : "Stock and open it at the counter.", l.light() == MyState.RED ? l.text() : "", showMe(p, q));
+        if (next != null) return next;
+        return row("status", l.text(), "", l.light() == MyState.RED ? l.text() : "");
     }
 
     /** The equipment pages of the buildings on this place, the same ones the equipment screen shows. */
@@ -713,6 +864,7 @@ public final class Places {
 
     private static net.indcomplex.hq.Outcome run(ServerPlayer p, Place q, String action, CompoundTag a) {
         if (action.startsWith("floor:")) return Floor.press(p, q, action, a);
+        if (action.startsWith("desk:")) return PlantDesk.press(p, q, action, a);   // 040 parity
         if (action.equals("operator")) return operator(p, q, a);
         if (action.equals("oil")) {
             RefinerySite s = OilSites.get(p.server).sites.get(q.plot);
@@ -843,6 +995,7 @@ public final class Places {
         t.putString("place", q.key);
         t.putString("page", page);
         t.putString("name", q.name);
+        t.putBoolean("make", q.plot.isEmpty() && (PlantDesk.peek(p.server, q) != null || !PlantDesk.plants(p, q).isEmpty() || q.claim != null && q.shop == null && PlantDesk.on() && machinesOnly(p, q)));   // 040 parity: the tab
         BizData.Biz b = q.account.startsWith("b:") ? BizData.get(p.server).biz.get(q.account.substring(2)) : null;
         t.putLong("bal", b != null ? b.balance : Bank.balance(p));
         ListTag rows = new ListTag();

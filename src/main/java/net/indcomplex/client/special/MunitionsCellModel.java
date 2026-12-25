@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.special;
 
 import net.indcomplex.client.mesh.MeshDebug;
@@ -172,7 +171,7 @@ public final class MunitionsCellModel implements MachineModel {
                 taper(r, in(q, 0.75f, 0.85f), 20, 24, 3.4f, 2.6f, "steel_bare", 0xFFFFFFFF);
                 fins(r, in(q, 0.85f, 1), 25, 33, 2.6f, 4, "steel_bare", 0xFFA0A8B0);
             }
-            case "tactical_missile" -> missile(r, q);
+            case "tactical_missile", "anti_ship_missile" -> missile(r, q);
             default -> {   // nothing chosen: an empty casing waits on the cradle
                 saddle(r, 30, 5.5f); saddle(r, 62, 5.5f);
                 tube(r, 1, 22, 70, 5.5f, "steel_bare", 0xFFA8AEB8);
@@ -340,6 +339,7 @@ public final class MunitionsCellModel implements MachineModel {
         r.glow(false).noTint();
         String name = switch (id) {
             case "tactical_missile" -> "MISSILE";
+            case "anti_ship_missile" -> "ANTI-SHIP";
             case "solid_rocket_motor" -> "MOTOR";
             case "guidance_unit" -> "GUIDANCE";
             case "warhead" -> "WARHEAD";

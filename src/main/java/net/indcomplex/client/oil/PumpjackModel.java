@@ -6,10 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.oil;
 
 import net.indcomplex.client.machine.MachineModel;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
 import net.indcomplex.oil.Oil;
@@ -50,6 +51,8 @@ public final class PumpjackModel implements MachineModel {
         float phi = (float) (st * Math.PI * 2);
         float alpha = solve(phi);                      // degrees
         float ar = (float) Math.toRadians(alpha);
+        Mesh m = MeshDraw.pick("oil");
+        if (m != null) { mesh(r, m, be, phi, alpha, ar); return; }
         // ------------------------------------------------------------ pad + skid
         r.sprite("concrete").box(0, 0, 0, 48, 2, 144, 0b111110);
         r.sprite("rust").box(0, 2, 0, 48, 2.2f, 1, 0b111110);
@@ -132,5 +135,26 @@ public final class PumpjackModel implements MachineModel {
         // safety rail around the wellhead
         r.sprite("paint_yellow").box(8, 3, WZ + 12, 40, 4, WZ + 13).box(8, 8, WZ + 12, 40, 9, WZ + 13);
         for (int x : new int[]{8, 24, 40}) r.sprite("paint_yellow").box(x - 0.5f, 3, WZ + 12, x + 0.5f, 10, WZ + 13);
+    }
+
+    /** the same linkage from tools/mesh/oil.py */
+    private static void mesh(RenderCtx r, Mesh m, PumpjackBlockEntity be, float phi, float alpha, float ar) {
+        boolean far = MeshDraw.far(be.getBlockPos());
+        MeshDraw.part(r, m, far, "pj");
+        r.push().rotate(0, alpha, 0, PY, PX);
+        MeshDraw.part(r, m, far, "pj_beam");
+        r.pop();
+        r.push().rotate(0, -(float) Math.toDegrees(phi), 0, CY, CZ);
+        MeshDraw.part(r, m, far, "pj_crank");
+        r.pop();
+        float pz = CZ + RC * (float) Math.cos(phi), py = CY + RC * (float) Math.sin(phi);
+        float bz = PX - LR * (float) Math.cos(ar), by = PY + LR * (float) Math.sin(ar);
+        r.push().translate(0, (py + by) / 2, (pz + bz) / 2).rotate(0, (float) Math.toDegrees(Math.atan2(bz - pz, by - py)), 0, 0, 0);
+        MeshDraw.part(r, m, far, "pj_pitman");
+        r.pop();
+        float rodY = 46 - R * ar, head = PY + R * (float) Math.sin(-ar);
+        r.noTint().sprite("chrome").cylinder(1, 24, (rodY + 25) / 2, WZ, 1.2f, rodY - 25, 8);
+        MeshDraw.moved(r, m, far, "pj_bar", 0, rodY, WZ);
+        r.sprite("paint_dark").box(19, rodY + 3, WZ - 0.4f, 19.8f, Math.max(PY, head), WZ + 0.4f).box(28.2f, rodY + 3, WZ - 0.4f, 29, Math.max(PY, head), WZ + 0.4f);
     }
 }

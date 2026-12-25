@@ -6,10 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.composites;
 
 import net.indcomplex.client.machine.MachineModel;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
 
@@ -72,6 +73,51 @@ final class LayupCellModel implements MachineModel {
         else { armYaw = 180; armD = 14.5f; armH = 8f; }
         if (!act) { fe = XC + PLY_LEN * .45f; }
 
+        Mesh mm = MeshDraw.pick("shops");
+        if (mm != null) {
+            boolean far = MeshDraw.far(be.getBlockPos());
+            MeshDraw.part(r, mm, far, "lu");
+            // fabric: roll, web to the guide roller, sheet on the bed, the cut ply
+            float rad = 3.6f - 1.5f * clamp(used), ay = 17.5f - rad, web = (float) Math.toDegrees(Math.atan2(ay - 14.9f, 3.1f));
+            r.sprite("paint_white").tint(0xFFD9C9A5).cylinder(2, 3.5f, 17.5f, 16, 1.5f, 17.6f, 12);
+            r.sprite("carbon").noTint().cylinder(2, 3.5f, 17.5f, 16, rad, 16.4f, 20);
+            r.push().rotate(2, -web, 3.7f, ay, 0).box(3.7f, ay - .2f, 7.2f, 3.7f + (float) Math.hypot(3.1f, ay - 14.9f), ay + .2f, 24.8f).pop();
+            if (fe > 7.5f) r.box(6.8f, 13.03f, 7.2f, fe, 13.35f, 24.8f);
+            if (plyOnTable) r.box(XC + .3f, 13.03f, 7.2f, XC + PLY_LEN, 13.35f, 24.8f);
+            // knife bridge
+            MeshDraw.moved(r, mm, far, "lu_gan", gx, 0, 0);
+            MeshDraw.moved(r, mm, far, "lu_car", gx, 0, cz);
+            float up = cutting ? (float) Math.sin(time * 70f) * 0.9f : 1;
+            r.sprite("steel_bare").tint(0xFFE4E8F0).box(gx + 1.55f, 13.3f + up, cz - .5f, gx + 1.85f, 16.6f, cz + .5f);
+            r.sprite("paint_red").glow(act).tint(act ? 0xFFFF5A44 : 0xFF6A2A24).cylinder(1, gx + 2.6f, 26.6f, 15.8f, 0.8f, 1.8f, 10).glow(false).noTint();
+            // plies on the mould, then the bag
+            for (int i = 0; i < laid; i++) r.sprite("carbon").tint(0xFF34353C).cylinder(2, 40, 14.2f, 16, 5.3f + .3f * i, 17.5f, 24);
+            if (bagPhase > 0) {
+                r.sprite("glass").tint(0x7A9FD4F0).push().translate(0, (1 - bagPhase) * 10f, 0);
+                r.cylinder(2, 40, 14.2f, 16, 6.7f + .3f * laid - .5f * bagPhase, 21f, 20).pop();
+                r.sprite("paint_yellow").noTint().box(33.6f, 13.0f, 5, 34.6f, 13.7f, 27).box(45.4f, 13.0f, 5, 46.4f, 13.7f, 27);
+            }
+            boolean pump = bagPhase > .5f;
+            r.sprite("paint_green").glow(pump).tint(pump ? 0xFF55FF55 : 0xFF2F5530).cylinder(1, 45.6f, 8.3f, 28.7f, 0.8f, 0.7f, 8).glow(false).noTint();
+            // arm
+            float reach = (float) Math.min(Math.hypot(armD, armH), 2 * L - .05f), lift = (float) Math.atan2(armH, armD), q = (float) Math.acos(reach / (2 * L));
+            float a1 = (float) Math.toDegrees(lift + q), a2 = (float) Math.toDegrees(lift - q);
+            r.push().translate(ARM_X, SHOULDER_Y, ARM_Z);
+            r.pose.mulPose(com.mojang.math.Axis.YP.rotationDegrees(armYaw));
+            MeshDraw.part(r, mm, far, "lu_sh");
+            r.push().rotate(2, a1, 0, 0, 0);
+            MeshDraw.part(r, mm, far, "lu_a1");
+            r.translate(L, 0, 0).rotate(2, a2 - a1, 0, 0, 0);
+            MeshDraw.part(r, mm, far, "lu_a2");
+            r.translate(L, 0, 0).rotate(2, -a2, 0, 0, 0);
+            MeshDraw.part(r, mm, far, "lu_wr");
+            if (plyInHand) r.sprite("carbon").tint(0xFF2C2D34).box(-PLY_LEN / 2f, -4.35f, -8f, PLY_LEN / 2f, -4.0f, 8f).noTint();
+            r.pop().pop();
+            // operator screen
+            r.sprite("control_screen").glow(true).box(22.3f, 11.8f, 30.47f, 30.7f, 18.2f, 30.6f, 8);
+            r.sprite("paint_green").tint(0xFF55FF77).box(23, 12.5f, 30.6f, 23.02f + 7 * (act ? p : 0), 13.6f, 30.7f, 8).glow(false).noTint();
+            return;
+        }
         cutterTable(r, time, act);
         roll(r, used, fe, act, plyOnTable, u);
         gantry(r, gx, cz, time, cutting, act);

@@ -6,9 +6,10 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.naval;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.naval.CargoFreighter;
 import net.minecraft.util.Mth;
@@ -43,6 +44,21 @@ public final class FreighterModel {
     public static void render(CargoFreighter b, RenderCtx r, float pt) {
         float time = b.tickCount + pt;
         boolean hurt = b.hurtFlash > 0;
+        Mesh mesh = MeshDraw.pick("ship_freighter");
+        if (mesh != null) {
+            boolean far = ShipRenderer.far(b, 25);
+            MeshDraw.part(r, mesh, far, "body", hurt ? 0xFFFFE6DE : 0xFFFFFFFF, false);
+            for (int i = 0; i < b.stacks() && i < 4; i++) for (int lv = 0; lv < 3; lv++) {
+                r.push().translate(i % 2 == 0 ? -11.5f : 11.5f, DECK + 4.7f + lv * 14.1f, i < 2 ? -34f : 28f);
+                MeshDraw.part(r, mesh, far, "box", ContainerShipModel.BOX[(i + lv) % 4], false);
+                r.pop();
+            }
+            r.push().translate(0, DECK + 64f, -78f).rotate(1, time * 9f, 0, 0, 0);
+            MeshDraw.part(r, mesh, far, "radar");
+            r.pop();
+            r.noTint().glow(false);
+            return;
+        }
         ShipHull.F step = z -> z < -96 ? 4f : z < 58 ? Math.min(24f, 58 - z) : 4f;
         ShipHull.F half = FreighterModel::half;
         float Z0 = -112, Z1 = 112;

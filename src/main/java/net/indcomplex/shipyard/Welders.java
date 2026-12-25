@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.shipyard;
 
 import net.indcomplex.core.ChunkGate;
@@ -69,7 +68,7 @@ final class Welders {
         String tag = "indc_welder_" + d.id;
         for (Mob m : lv.getEntitiesOfClass(Mob.class, box, e -> e.getTags().contains(tag))) mine.add(m);
         ShipTypes.Type t = ShipTypes.get(st.ship);
-        boolean working = t != null && st.phase == DockData.DRY && st.stage < ShipTypes.STAGES && st.welders > 0;
+        boolean working = t != null && st.phase == DockData.DRY && st.stage < ShipTypes.STAGES && st.welders > 0 && !st.still();
         int want = working ? Math.min(st.welders, 8) : 0;
         while (mine.size() > want) mine.remove(mine.size() - 1).discard();
         if (!working) return;

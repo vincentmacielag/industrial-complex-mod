@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.cargo;
 
 import net.indcomplex.business.BizData;
@@ -1099,6 +1098,12 @@ public final class CargoEngine {
 
     private static String minutes(long ticks) { return Math.max(1, (ticks + 1199) / 1200) + " min"; }
 
+    /** Turned back on the empty leg, it returns to where it stood and not to the place it was to load at. */
+    private String turnedTo(CargoData.Job j) {
+        CargoData.Vehicle v = data.vehicles.get(j.vehicle);
+        return v != null ? v.place : j.from;   // own goods are aboard from the start, so they say nothing about where it is
+    }
+
     public String sentence(CargoData.Job j) {
         String left = minutes(Math.max(0, j.stepEnd - env.now()));
         return switch (j.step) {
@@ -1106,7 +1111,7 @@ public final class CargoEngine {
             case LOAD -> "Loading at " + Places.name(j.from) + ", " + left + " left.";
             case TRAVEL -> "On the way to " + Places.name(j.to) + ", " + left + " left.";
             case UNLOAD -> "Unloading at " + Places.name(j.turned ? j.from : j.to) + ", " + left + " left.";
-            case RETURN -> (j.turned ? "Turning back to " + Places.name(j.from) : "Coming back empty to " + Places.name(j.home)) + ", " + left + " left.";
+            case RETURN -> (j.turned ? "Turning back to " + Places.name(turnedTo(j)) : "Coming back empty to " + Places.name(j.home)) + ", " + left + " left.";
             case SETTLE -> "Booking the pay.";
             case WAIT -> "Waiting: the storage at " + Places.name(j.turned ? j.from : j.to) + " is full; make room and it unloads by itself.";
             case DONE -> "Finished.";

@@ -6,23 +6,19 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.naval;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.naval.NavalWar;
 import net.indcomplex.naval.WarClass;
 import net.indcomplex.naval.WarShip;
 import net.minecraft.util.Mth;
 
-/**
- * Pixel models of the warships (1 block = 16 px; bow toward +z, left = +x, keel at y = 0).
- * Haze-grey hull, antifouling red, waterline boot stripe, hull number on the bow, superstructure, mast with a flag in the
- * nation's color, turrets that train and elevate with recoil and muzzle flash, and a few visual crew.
- */
 public final class WarshipModel {
     private WarshipModel() {}
-    static final int GREY = 0xFF8E9AA6, DECKC = 0xFF4F565D, OLIVE = 0xFF6E7A58, NAVY = 0xFF24304A, SKIN = 0xFFE3B48C, WHITE = 0xFFFFFFFF;
+    static final int GREY = 0xFF8E9AA6, DECKC = 0xFF4F565D, OLIVE = 0xFF6E7A58, WHITE = 0xFFFFFFFF;
     static final String[] GLYPH = { "111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001",
             "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111" };
 
@@ -47,10 +43,20 @@ public final class WarshipModel {
         float L = c.len / k * 16f, hb = c.half / k * 16f, W = c.draft / k * 16f, D = c.deck / k * 16f;
         r.push().scale(k);
         float time = s.tickCount + pt;
-        int hull = s.hurtFlash > 0 ? 0xFFFF9080 : (c.player() ? OLIVE : GREY);
+        int hull = s.hurtFlash > 0 ? 0xFFFFE6DE : (c.player() ? OLIVE : GREY);
         int fcol = NavalWar.color(s.faction());
-        var cam = net.minecraft.client.Minecraft.getInstance().gameRenderer.getMainCamera();
-        boolean detail = cam.getPosition().distanceToSqr(s.position()) < 110 * 110;
+        var mc = net.minecraft.client.Minecraft.getInstance();   // null in headless pictures (look.py)
+        boolean detail = mc == null || mc.gameRenderer.getMainCamera().getPosition().distanceToSqr(s.position()) < 110 * 110;
+
+        var mesh = MeshDraw.pick("war_" + c.id);
+        if (mesh != null) {
+            mesh(s, r, c, mesh, ShipRenderer.far(s, c.len * 0.5), D, fcol, pt, time);
+            ShipMissileModel.racks(s, r, D);
+            if (detail) number(r, s.hullNumber(), 0.12f * L, W + 0.32f * Math.min(16f / k, W * 0.28f) + 1.2f, (D - W) * 0.13f, hb);
+            r.pop();
+            r.noTint().glow(false);
+            return;
+        }
 
         // ---------------------------------------------------------------- hull
         ShipHull.F half = z -> half(z, L, hb);
@@ -85,9 +91,94 @@ public final class WarshipModel {
         }
         // weapons
         for (int i = 0; i < c.mounts.length; i++) mount(r, s, c, i, hull, pt, time);
+        ShipMissileModel.racks(s, r, D);
         r.pop();
         r.noTint().glow(false);
     }
+
+    // ---------------------------------------------------------------- mesh drawing (same places, angles and recoil as the boxes)
+    private static final int WHITE_TINT = 0xFFFFFFFF, HURT = 0xFFFFE6DE;
+
+    private static void mesh(WarShip s, RenderCtx r, WarClass c, Mesh m, boolean far, float D, int fcol, float pt, float time) {
+        int col = s.hurtFlash > 0 ? HURT : WHITE_TINT;
+        MeshDraw.part(r, m, far, "body", col, false);
+        MeshDraw.part(r, m, far, "fac", fcol, false);
+        float M = 16f / c.k;
+        switch (c) {
+            case PATROL -> { spin(r, m, far, "radar", 0, D + 31f, -25f, time * 14f); pennant(r, 0, D + 29f, -26.2f, M * 0.7f, fcol, time); }
+            case CORVETTE -> { spin(r, m, far, "radar", 0, D + 72f, -0.6f, time * 12f); pennant(r, 0, D + 14.2f, -159f, M, fcol, time); pennant(r, 0, D + 90f, -6.4f, M * 0.8f, fcol, time); }
+            case FRIGATE -> { spin(r, m, far, "radar", 0, D + 112f, 72f, time * 6f); pennant(r, 0, D + 18f, -255f, M, fcol, time); pennant(r, 0, D + 107f, 70f, M * 0.8f, fcol, time); }
+            case DESTROYER -> {
+                spin(r, m, far, "radar", 0, D + 150f, 84f, time * 9f); spin(r, m, far, "radar2", 0, D + 138f, 84f, time * -22f);
+                pennant(r, 0, D + 18.8f, -351f, M * 1.1f, fcol, time); pennant(r, 0, D + 165f, 83.4f, M * 0.8f, fcol, time);
+            }
+            default -> { spin(r, m, far, "radar", 0, D + 52f, -30f, time * 13f); pennant(r, 0, D + 47f, -32f, M * 0.8f, fcol, time); }
+        }
+        for (int i = 0; i < c.mounts.length; i++) meshMount(s, r, c, m, far, i, col, pt);
+    }
+
+    private static void spin(RenderCtx r, Mesh m, boolean far, String part, float x, float y, float z, float deg) {
+        r.push().translate(x, y, z).rotate(1, deg, 0, 0, 0);
+        MeshDraw.part(r, m, far, part);
+        r.pop();
+    }
+
+    /** the nation's flag streaming aft from its staff; u = pixels per metre */
+    private static void pennant(RenderCtx r, float x, float yTop, float z, float u, int color, float time) {
+        float seg = 0.6f * u, h = 1.5f * u;
+        for (int k = 0; k < 4; k++) {
+            float wv = (float) Math.sin(time * 0.35f - k * 1.1f) * (0.03f + k * 0.05f) * u, zz = z - k * seg;
+            S(r, "paint_white", color).box(x - 0.04f * u + wv, yTop - h, zz - seg, x + 0.04f * u + wv, yTop, zz);
+            S(r, "paint_white", 0xFFF2F2F2).box(x - 0.05f * u + wv, yTop - h * 0.6f, zz - seg, x + 0.05f * u + wv, yTop - h * 0.4f, zz);
+        }
+        r.noTint();
+    }
+
+    private static void meshMount(WarShip s, RenderCtx r, WarClass c, Mesh mesh, boolean far, int i, int col, float pt) {
+        WarClass.Mount m = c.mounts[i];
+        float yaw = Mth.lerp(pt, s.mYawO[i], s.mYaw[i]), pitch = Mth.lerp(pt, s.mPitchO[i], s.mPitch[i]);
+        float rec = Mth.lerp(pt, s.recoilO[i], s.recoil[i]);
+        int fl = s.flash[i];
+        r.push().translate(m.x() / c.k * 16f, m.y() / c.k * 16f, m.z() / c.k * 16f).scale(mountScale(c));
+        switch (m.type()) {
+            case WarClass.GUN -> {
+                MeshDraw.part(r, mesh, far, "ring", col, false);
+                r.push().rotate(1, -yaw, 0, 0, 0);
+                MeshDraw.part(r, mesh, far, "turret", col, false);
+                r.push().rotate(0, pitch, 0, 7.5f, 7.5f).translate(0, 0, -rec * 6f);
+                MeshDraw.part(r, mesh, far, "barrel", col, false);
+                if (fl > 0) {
+                    boolean twin = c == WarClass.DESTROYER;
+                    for (int b = 0; b < (twin ? 2 : 1); b++) {
+                        float bx = twin ? (b == 0 ? -3f : 3f) : 0f;
+                        S(r, "flame", WHITE).glow(true);
+                        r.box(bx - 5f, 6.4f, 45f, bx + 5f, 8.6f, 58f).box(bx - 1.1f, 2.5f, 45f, bx + 1.1f, 12.5f, 58f).box(bx - 2.6f, 5f, 45f, bx + 2.6f, 10f, 66f);
+                        r.glow(false);
+                    }
+                }
+                r.pop().pop();
+            }
+            case WarClass.ROCKET -> {
+                r.push().rotate(1, -yaw, 0, 0, 0);
+                MeshDraw.part(r, mesh, far, "launcher", col, false);
+                r.push().rotate(0, pitch, 0, 9f, 0f).translate(0, 0, -rec * 3f);
+                MeshDraw.part(r, mesh, far, "tubes", col, false);
+                if (fl > 0) { S(r, "flame", WHITE).glow(true).box(-9f, 8f, 21.5f, 9f, 18f, 32f).glow(false); }
+                r.pop().pop();
+            }
+            default -> {
+                r.push().rotate(1, -yaw, 0, 6f, 0);
+                MeshDraw.part(r, mesh, far, "mg", col, false);
+                r.push().translate(0, 0, -rec * 2f);
+                MeshDraw.part(r, mesh, far, "mgbarrel", col, false);
+                if (fl > 0) { S(r, "flame", WHITE).glow(true).box(-1.8f, 7f, 18.4f, 1.8f, 9f, 23f).glow(false); }
+                r.pop().pop();
+            }
+        }
+        r.pop();
+        r.noTint().glow(false);
+    }
+    private static float mountScale(WarClass c) { return c == WarClass.DESTROYER ? 1.4f : c == WarClass.FRIGATE ? 1.2f : c == WarClass.GUNBOAT ? 0.9f : 1.0f; }
 
     // ---------------------------------------------------------------- pieces
     private static void number(RenderCtx r, int n, float zc, float y0, float ps, float hb) {
@@ -143,17 +234,6 @@ public final class WarshipModel {
         }
         r.noTint();
     }
-    private static void crew(RenderCtx r, float x, float y, float z, float yaw, int helmet, float time, float seed) {
-        float sway = (float) Math.sin(time * 0.05f + seed) * 0.6f;
-        r.push().rotate(1, yaw, x, y, z);
-        S(r, "paint_navy", NAVY).box(x - 3.2f, y, z - 1.6f, x - 0.2f, y + 9f, z + 1.6f).box(x + 0.2f, y, z - 1.6f, x + 3.2f, y + 9f, z + 1.6f);
-        S(r, "paint_navy", 0xFF3A4C6E).box(x - 3.4f, y + 9f, z - 2f, x + 3.4f, y + 19f, z + 2f);
-        S(r, "paint_navy", 0xFF3A4C6E).box(x - 5.4f + sway, y + 10f, z - 1.4f, x - 3.4f, y + 18f, z + 1.4f).box(x + 3.4f, y + 10f, z - 1.4f, x + 5.4f - sway, y + 18f, z + 1.4f);
-        S(r, "paint_light", SKIN).box(x - 2.6f, y + 19f, z - 2.4f, x + 2.6f, y + 24.2f, z + 2.4f);
-        S(r, "paint_white", helmet).box(x - 3.1f, y + 24.2f, z - 2.9f, x + 3.1f, y + 26.2f, z + 2.9f);
-        r.pop();
-        r.noTint();
-    }
     private static void rail(RenderCtx r, float x, float y, float z0, float z1) {
         S(r, "chrome", 0xFFD0D4D8).box(x - 0.3f, y, z0 - 0.3f, x + 0.3f, y + 6f, z0 + 0.3f).box(x - 0.3f, y, z1 - 0.3f, x + 0.3f, y + 6f, z1 + 0.3f)
                 .box(x - 0.25f, y + 5.6f, z0, x + 0.25f, y + 6.1f, z1);
@@ -166,7 +246,7 @@ public final class WarshipModel {
         float yaw = Mth.lerp(pt, s.mYawO[i], s.mYaw[i]), pitch = Mth.lerp(pt, s.mPitchO[i], s.mPitch[i]);
         float rec = Mth.lerp(pt, s.recoilO[i], s.recoil[i]);
         int fl = s.flash[i];
-        float f = c == WarClass.DESTROYER ? 1.4f : c == WarClass.FRIGATE ? 1.2f : c == WarClass.GUNBOAT ? 0.9f : 1.0f;
+        float f = mountScale(c);
         r.push().translate(m.x() / c.k * 16f, m.y() / c.k * 16f, m.z() / c.k * 16f).scale(f);
         switch (m.type()) {
             case WarClass.GUN -> {
@@ -245,7 +325,6 @@ public final class WarshipModel {
             S(r, "carbon", 0xFF2A2E33).box(sd * 8f - 3f, D - 6f, -TAIL(L), sd * 8f + 3f, D + 6f, -TAIL(L) + 6f);
         }
         S(r, "paint_light", hull).box(-3f, D, 42f, 3f, 24f, 49f);
-        if (detail) { crew(r, 0, D, 36f, 0, fcol, time, 1f); crew(r, 6f, D, -52f, 200f, fcol, time, 2f); }
         r.noTint();
     }
     private static float TAIL(float L) { return L * 0.5f + 4f; }
@@ -278,11 +357,6 @@ public final class WarshipModel {
         S(r, "paint_yellow", 0xFFE2792B).cylinder(2, -22f, D + 4f, -96f, 4f, 16f, 8).cylinder(2, 22f, D + 4f, -96f, 4f, 16f, 8);
         S(r, "paint_light", hull).box(-6f, D, 40f, 6f, D + 8f, 54f);   // anchor windlass house
         for (int sd = -1; sd <= 1; sd += 2) rail(r, sd * (hb - 2f), D + 3.6f, -140f, -80f);
-        if (detail) {
-            crew(r, 16f, D, 92f, 60f, fcol, time, 1f); crew(r, -16f, D, 106f, -60f, fcol, time, 2f);
-            crew(r, 23f, D + 27f, -14f, 90f, fcol, time, 3f); crew(r, -23f, D + 27f, -14f, -90f, fcol, time, 4f);
-            crew(r, 0, D, -98f, 180f, fcol, time, 5f);
-        }
         r.noTint();
     }
 
@@ -315,12 +389,6 @@ public final class WarshipModel {
         S(r, "paint_white", 0xFFEDEDED).box(-10f, D + 0.9f, -216f, -7f, D + 1.5f, -194f).box(7f, D + 0.9f, -216f, 10f, D + 1.5f, -194f).box(-7f, D + 0.9f, -206f, 7f, D + 1.5f, -203f);
         S(r, "paint_light", hull).box(-6f, D, 60f, 6f, D + 8f, 76f);
         for (int sd = -1; sd <= 1; sd += 2) { rail(r, sd * (hb - 2f), D + 3.6f, -230f, -140f); rail(r, sd * (hb - 2f), D + 3.6f, 110f, 200f); }
-        if (detail) {
-            crew(r, 14f, D, 160f, 70f, fcol, time, 1f); crew(r, -14f, D, 176f, -70f, fcol, time, 2f);
-            crew(r, 14f, D, -140f, 110f, fcol, time, 3f); crew(r, -14f, D, -156f, -110f, fcol, time, 4f);
-            crew(r, 34f, D + 25.6f, 60f, 90f, fcol, time, 5f); crew(r, 0, D + 46f, 80f, 0f, fcol, time, 6f);
-            crew(r, 0, D, -188f, 180f, fcol, time, 7f);
-        }
         r.noTint();
     }
 
@@ -366,13 +434,6 @@ public final class WarshipModel {
         S(r, "paint_dark", 0xFF3A4048).box(-18f, D, -262f, -6f, D + 6f, -240f).box(6f, D, -262f, 18f, D + 6f, -240f);
         S(r, "paint_light", hull).box(-8f, D, 90f, 8f, D + 8f, 104f);
         for (int sd = -1; sd <= 1; sd += 2) { rail(r, sd * (hb - 2f), D + 3.6f, -300f, -170f); rail(r, sd * (hb - 2f), D + 3.6f, 150f, 260f); }
-        if (detail) {
-            crew(r, 16f, D, 232f, 70f, fcol, time, 1f); crew(r, -16f, D, 250f, -70f, fcol, time, 2f);
-            crew(r, 28f, D, 196f, 90f, fcol, time, 3f);
-            crew(r, 16f, D, -194f, 110f, fcol, time, 4f); crew(r, -16f, D, -222f, -110f, fcol, time, 5f);
-            crew(r, 38f, D + 44.8f, 30f, 90f, fcol, time, 6f); crew(r, -38f, D + 44.8f, 30f, -90f, fcol, time, 7f);
-            crew(r, 0, D + 54f, 70f, 0f, fcol, time, 8f); crew(r, 10f, D, -90f, 90f, fcol, time, 9f);
-        }
         r.noTint();
     }
 

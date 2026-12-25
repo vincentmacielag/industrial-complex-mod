@@ -6,10 +6,11 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.metals;
 
 import net.indcomplex.client.machine.MachineModel;
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.machine.MultiblockBlockEntity;
 import net.indcomplex.metals.SmelterBlockEntity;
@@ -19,6 +20,14 @@ public final class SmelterModels {
     private SmelterModels() {}
 
     static boolean on(MultiblockBlockEntity be) { return be.animActive(); }
+
+    /** The lit parts of panel(), on the mesh case. */
+    private static void lit(RenderCtx r, boolean o, float x, float y, float z) {
+        r.noTint().sprite("control_screen").glow(true).box(x + 1, y + 6, z, x + 8, y + 11, z + 0.2f, 8);
+        r.sprite("paint_green").glow(o).tint(o ? 0xFF55FF55 : 0xFF2A4A2A).box(x + 1.5f, y + 2.5f, z, x + 3.5f, y + 4.5f, z + 0.4f);
+        r.sprite("red_button").noTint().glow(false).box(x + 5, y + 2.5f, z, x + 7, y + 4.5f, z + 0.4f);
+    }
+    private static RenderCtx hot(RenderCtx r, boolean on, int a, int b) { return r.sprite("flame").glow(on).tint(on ? a : b); }
 
     /** Small control box with a lit lamp and a button, facing the front (+z). */
     static void panel(RenderCtx r, MultiblockBlockEntity be, float x, float y, float z) {
@@ -37,6 +46,21 @@ public final class SmelterModels {
         @Override public int effect() { return 2; }
         @Override
         public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                boolean o = on(be0);
+                float turn = be0 instanceof SmelterBlockEntity s ? s.phase + pt * s.speed : 0;
+                MeshDraw.part(r, mm, far, "cr");
+                r.push().translate(16, 21, 28.6f).rotate(2, turn * 4, 0, 0, 0);
+                MeshDraw.part(r, mm, far, "cr_wheel");
+                r.pop();
+                hot(r, o, 0xFFFF9A30, 0xFF3A2418).box(11.4f, 4, 29.45f, 20.6f, 8, 29.6f, 8);
+                hot(r, o, 0xFFFFC040, 0xFF40302A).cylinder(1, 16, 34.4f, 16, 8.2f, 0.4f, 20);
+                r.noTint().glow(false);
+                lit(r, o, 21, 2, 31);
+                return;
+            }
             boolean on = on(be0);
             float ph = be0 instanceof SmelterBlockEntity s ? s.phase + pt * s.speed : 0;
             // plinth with firebox
@@ -76,6 +100,25 @@ public final class SmelterModels {
         @Override public int effect() { return 2; }
         @Override
         public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                boolean o = on(be0);
+                float dip = o ? (float) Math.sin(be0.animTime(pt) * 2.2f) * 1.5f + be0.animProgress(pt) * 4 : 0;
+                MeshDraw.part(r, mm, far, "ar");
+                for (int i = -1; i <= 1; i++) {
+                    float ex = 24 + i * 7.5f, ez = 22 + (i == 0 ? 0 : -3.5f);
+                    MeshDraw.moved(r, mm, far, "ar_el", ex, 5 - dip, ez);
+                    hot(r, o, 0xFFFFE9B0, 0xFF202830).cylinder(1, ex, 40.4f, ez, 2.9f, 0.5f, 12);
+                    if (o) hot(r, true, 0xFFFFD890, 0).cylinder(1, ex, 41.6f, ez, 2.35f, 2.6f, 12);
+                    r.noTint().glow(false);
+                }
+                hot(r, o, 0xFFFFA838, 0xFF3A2418).box(15, 19.5f, 39.1f, 33, 24.5f, 39.3f, 8).box(32, 10, 39, 37, 16, 39.2f, 8).cylinder(1, 24, 8.7f, 43, 3.7f, 0.3f, 14);
+                r.sprite("paint_red").tint(o ? 0xFFFF4444 : 0xFF552222).cylinder(1, 4.5f, 16.6f, 39.5f, 1.2f, 2.8f, 10);
+                r.noTint().glow(false);
+                lit(r, o, 3, 2, 40);
+                return;
+            }
             boolean on = on(be0);
             float t = be0.animTime(pt);
             float prog = be0.animProgress(pt);
@@ -131,6 +174,21 @@ public final class SmelterModels {
         @Override public int effect() { return 2; }
         @Override
         public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("works");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be0.getBlockPos());
+                boolean o = on(be0);
+                float turn = be0 instanceof SmelterBlockEntity s ? s.phase + pt * s.speed : 0;
+                MeshDraw.part(r, mm, far, "va");
+                r.push().translate(54, 14, 38.4f).rotate(2, turn * 14, 0, 0, 0);
+                MeshDraw.part(r, mm, far, "va_fan");
+                r.pop();
+                r.sprite("glass").glow(o).tint(o ? 0xFFFFC868 : 0xFF506070).box(20, 17.6f, 38.9f, 32, 27.4f, 39.1f, 8);
+                if (o) for (int i = 0; i < 4; i++) hot(r, true, 0xFFFF8A30, 0).cylinder(0, 21.4f + i * 3.1f, 22, 24, 14.96f, 0.8f, 24);
+                r.noTint().glow(false);
+                lit(r, o, 3, 2, 45);
+                return;
+            }
             boolean on = on(be0);
             float ph = be0 instanceof SmelterBlockEntity s ? s.phase + pt * s.speed : 0;
             r.sprite("concrete").box(0, 0, 0, 64, 2, 48);

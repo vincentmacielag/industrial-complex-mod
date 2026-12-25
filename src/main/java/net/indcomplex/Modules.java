@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex;
 
 import net.neoforged.bus.api.IEventBus;
@@ -139,7 +138,10 @@ public final class Modules {
         net.indcomplex.clients.Clients.init(modBus);   // electronics customers
         net.indcomplex.clients.avionics.Avionics.init(modBus);
         net.indcomplex.moonbase.Moonbase.init(modBus);
-        net.indcomplex.moon2.Moon2.init(modBus);
+        net.indcomplex.space.lab.Lab.init(modBus);   // 040 moonsci: lab machines, scientists, rover survey
+        net.indcomplex.moon2.Moon2.init(modBus); // ships, firsts, crew jobs, ice, samples, station (after moontrip and moonbase)
+        // 040 moonmis: below
+        net.indcomplex.space.science.Science.init(modBus);
         net.indcomplex.rides.Rides.init(modBus);
         net.indcomplex.goods.Goods.init(modBus);   // workholding, drill, shop and home goods, medical gear
         net.indcomplex.machine.PlateMill.init();

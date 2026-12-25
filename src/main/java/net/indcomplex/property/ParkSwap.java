@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.property;
 
 import java.util.HashSet;
@@ -115,7 +114,7 @@ public final class ParkSwap {
 
     static void ownedDoors(ServerLevel lv, PropertyData d) {
         for (Claim c : d.lots.values()) {
-            if (c.owner == null || !c.built || !DOOR_LOTS.contains(c.id)) continue;
+            if (c.owner == null || !c.built || c.clearing || !DOOR_LOTS.contains(c.id)) continue;
             String key = "ownerdoor:lot" + c.id;
             if (SafeSwap.version(lv, key) >= VERSION || !loaded(lv, d, c)) continue;
             String why = door(lv, d, c);

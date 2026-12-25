@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.rail;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -25,7 +24,9 @@ public class TrainRenderer extends EntityRenderer<TrainEntity> {
     public TrainRenderer(EntityRendererProvider.Context ctx) { super(ctx); this.shadowRadius = 0; }
 
     @Override public ResourceLocation getTextureLocation(TrainEntity e) { return ResourceLocation.withDefaultNamespace("textures/entity/boat/oak.png"); }
-    @Override public boolean shouldRender(TrainEntity e, net.minecraft.client.renderer.culling.Frustum f, double x, double y, double z) { return e.track != null; }
+    @Override public boolean shouldRender(TrainEntity e, net.minecraft.client.renderer.culling.Frustum f, double x, double y, double z) { view = f; return e.track != null; }
+    /** what the camera sees: a train is longer than its own box, so render() asks per car */
+    private net.minecraft.client.renderer.culling.Frustum view;
 
     @Override
     public void render(TrainEntity e, float yaw, float pt, PoseStack ps, MultiBufferSource buf, int light) {
@@ -39,6 +40,8 @@ public class TrainRenderer extends EntityRenderer<TrainEntity> {
         float wheelDeg = (float) Math.toDegrees(e.wheel + e.cv * 0.05 * pt / 0.46);
         for (int i = 0; i < cars.length; i++) {
             TrainPose.Car c = cars[i];
+            double half = c.len / 2 + 3;
+            if (view != null && !view.isVisible(new net.minecraft.world.phys.AABB(c.x - half, c.y - half, c.z - half, c.x + half, c.y + half, c.z + half))) continue;
             ps.pushPose();
             ps.translate(c.x - bx, c.y - by, c.z - bz);
             boolean rev = c.type.equals("LOCOR");

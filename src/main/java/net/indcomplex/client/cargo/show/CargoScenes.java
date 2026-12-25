@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.cargo.show;
 
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -14,6 +13,7 @@ import com.mojang.math.Axis;
 import net.indcomplex.IndComplex;
 import net.indcomplex.cargo.CargoNet;
 import net.indcomplex.cargo.ShowSnapshot;
+import net.indcomplex.cargo.show.PlaneWay;
 import net.indcomplex.cargo.show.Spots;
 import net.indcomplex.cargo.show.Walk;
 import net.indcomplex.client.model.RenderCtx;
@@ -83,6 +83,7 @@ public final class CargoScenes {
         scenes = List.of();
         SPOTS.clear();
         MODELS.clear();
+        PlaneSound.clear();
         world = null;
     }
 
@@ -91,6 +92,7 @@ public final class CargoScenes {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null) return;
         if (mc.level != world) { SPOTS.clear(); MODELS.clear(); world = mc.level; }
+        if (scenes.isEmpty()) PlaneSound.clear();
         if (scenes.isEmpty() || mc.level.dimension() != net.minecraft.world.level.Level.OVERWORLD) return;   // cargo scenes are overworld places
         PoseStack ps = e.getPoseStack();
         Vec3 cam = e.getCamera().getPosition();
@@ -108,12 +110,12 @@ public final class CargoScenes {
         switch (s.vehicle()) {
             case "box_truck", "semi", "haulier" -> {
                 truck(lv, ps, buf, s, now, pt);
-                // the line's ship or the air firm's plane the truck is unloading into
-                boolean port = s.place().startsWith("port:"), air = s.place().startsWith("air:");
-                if ((port || air) && !s.doing().equals("arrive") && !s.doing().equals("leave")
+                // the line's ship the truck is unloading into (the air firm's plane comes from the server)
+                boolean port = s.place().startsWith("port:");
+                if (port && !s.doing().equals("arrive") && !s.doing().equals("leave")
                         && scenes.stream().noneMatch(o -> o != s && o.place().equals(s.place()) && !o.vehicle().equals("box_truck") && !o.vehicle().equals("semi") && !o.vehicle().equals("haulier"))) {
-                    ShowSnapshot.Scene other = new ShowSnapshot.Scene(0, port ? "line" : "airfirm", "WAIT", "wait", s.place(), s.pos(), "", 0, 0, "", "", 0xFF707880, 0);
-                    if (port) ship(lv, ps, buf, other, now, pt); else plane(lv, ps, buf, other, now);
+                    ShowSnapshot.Scene other = new ShowSnapshot.Scene(0, "line", "WAIT", "wait", s.place(), s.pos(), "", 0, 0, "", "", 0xFF707880, 0);
+                    ship(lv, ps, buf, other, now, pt);
                 }
             }
             case "coaster", "freighter", "line" -> ship(lv, ps, buf, s, now, pt);
@@ -298,43 +300,62 @@ public final class CargoScenes {
 
     // ------------------------------------------------------------------ plane
 
+    /** On the way and stand the server gave it (PlaneShow); y = the air above the pavement there. */
     private static void plane(ClientLevel lv, PoseStack ps, MultiBufferSource buf, ShowSnapshot.Scene s, float now) {
-        BlockPos at = spot(lv, "apron|" + s.place(), () -> Spots.apron(Spots.of(lv), height(lv), s.pos().getX(), s.pos().getZ()));
-        if (at == null) return;
-        boolean prop = s.vehicle().equals("turboprop");
-        float u = moving(s, now);
-        double along = 0, up = 0;
-        float pitch = 0;
-        if (s.doing().equals("arrive")) {          // comes down the last way and rolls in
-            float k = (1 - u) * (1 - u);
-            along = -90 * k;
-            up = 28 * Math.max(0, (k - 0.15) / 0.85);
-            pitch = up > 0 ? -5 : 0;
-        }
-        if (s.doing().equals("leave")) {           // rolls, lifts off and climbs away
-            if (u >= 1) return;
-            float k = u * u;
-            along = 130 * k;
-            up = 40 * Math.max(0, k - 0.25) / 0.75;
-            pitch = up > 0 ? -10 : 0;
-        }
-        // nose to the south; +x is the left side, where the jet's door is
-        double x = at.getX() + 0.5, y = at.getY() + up, z = at.getZ() + 0.5 + along;
-        boolean move = s.doing().equals("arrive") || s.doing().equals("leave");
+        if (s.in().size() != 3) return;
+        boolean jet = !s.vehicle().equals("turboprop"), arrive = s.doing().equals("arrive"), leave = s.doing().equals("leave");
+        String at = s.place() + "|" + s.pos().asLong();
+        PlaneWay way = spot(lv, "air|" + at, () -> new PlaneWay(s.in()));
+        PlaneWay.Pose p;
+        if (arrive || leave) {
+            float u = Mth.clamp((now - s.start()) / Math.max(1, s.end() - s.start()), 0, 1);
+            if (leave && u >= 1) return;
+            double slope = slope(lv, way, at, arrive, jet, s.pos().getY());
+            p = arrive ? way.arrive(u, slope) : way.leave(u, slope);
+        } else p = way.parked();
+        if (p.power() > 0.02f) PlaneSound.at(at + s.job() + s.doing(), jet, p.x(), p.y(), p.z(), p.power());
+        float scale = jet ? ShowPlanes.JET : ShowPlanes.PROP;
+        // the door opens first and is shut again before the step ends
+        float open = loading(s) ? Mth.clamp(Math.min(now - s.start(), s.end() - now) / 70, 0, 1) : 0, cargo = -1;
+        boolean load = s.doing().equals("load");
+        double t = now - s.start();
+        if (open >= 1) { cargo = (float) (t % ROUND / ROUND); if (!load) cargo = 1 - cargo; }
+        else if (open > 0.9f) cargo = load ? 0 : 1;
         ps.pushPose();
-        ps.translate(x, y, z);
-        float scale = prop ? 1.4f : 1.5f;
+        ps.translate(p.x(), p.y(), p.z());
+        ps.mulPose(Axis.YP.rotationDegrees(-p.yaw()));
+        ps.mulPose(Axis.XP.rotationDegrees(-p.pitch()));
         ps.scale(scale, scale, scale);
-        ps.mulPose(Axis.XP.rotationDegrees(pitch));
-        RenderCtx r = new RenderCtx(ps, buf, light(lv, x, y + 3, z));
-        if (prop) ShowPlanes.turboprop(r, s.colour(), move ? now * 67 % 360 : 0);
-        else ShowPlanes.jet(r, s.colour());
+        ShowPlanes.draw(new RenderCtx(ps, buf, light(lv, p.x(), p.y() + 3, p.z())), new ShowPlanes.Look(jet, s.colour(), now % 72000, p.gear(), p.flap(), p.power(),
+                (float) p.rolled(), open, cargo, p.tug()));
         ps.popPose();
-        sign(ps, buf, s, x, y + 8, z);
-        if (move || s.doing().equals("wait")) return;
-        double floor = at.getY();
-        Vec3 door = prop ? new Vec3(x, floor, at.getZ() + 0.5 - 9) : new Vec3(x + 2.2, floor, at.getZ() + 0.5 + 39 * scale / 16);
-        Vec3 store = prop ? door.add(0, 0, -7) : door.add(8, 0, 0);
-        crew(lv, ps, buf, s, now, door, store);
+        sign(ps, buf, s, p.x(), p.y() + (jet ? 11 : 8), p.z());
+        if (cargo < 0) return;
+        // two people: one with the piece on its way, one beside the door who waves it in
+        float[] c = jet ? ShowPlanes.container(cargo) : ShowPlanes.pallet(cargo);
+        boolean moving = open >= 1 && (jet ? cargo > 0.44f && cargo < 0.84f : cargo < 0.86f);
+        if (!jet || cargo > 0.44f) person(lv, ps, buf, p, scale, 0, c[0], c[1] + (jet ? 9 : -9), jet == load, s.job() * 4, t * 0.05, moving);
+        person(lv, ps, buf, p, scale, jet ? 15 : 13, 0, jet ? 76 : -44, false, s.job() * 4 + 1, 0, false);
+        if (!jet) crew(lv, ps, buf, s, now, spotAt(p, scale, -9, -52), spotAt(p, scale, -56, -52));
+    }
+
+    /** Ticks one piece of freight takes. */
+    private static final float ROUND = 420;
+
+    /** A point of the plane (pixels, x to its left) in the world. */
+    private static Vec3 spotAt(PlaneWay.Pose p, float scale, double x, double z) {
+        double a = p.yaw() * Mth.DEG_TO_RAD, c = Math.cos(a), n = Math.sin(a), k = scale / 16;
+        return new Vec3(p.x() + (x * c - z * n) * k, p.y(), p.z() + (x * n + z * c) * k);
+    }
+    private static void person(ClientLevel lv, PoseStack ps, MultiBufferSource buf, PlaneWay.Pose p, float scale, double x, double y, double z, boolean back, int who, double swing, boolean moving) {
+        Vec3 at = spotAt(p, scale, x, z);
+        double up = at.y + y * scale / 16;
+        ShowPeople.person(ps, buf, light(lv, at.x, up, at.z), at.x, up, at.z, p.yaw() + (back ? 180 : 0), who, swing, moving, false);
+    }
+
+    /** How steep it comes and goes: as flat as the hills beyond the runway allow. */
+    private static double slope(ClientLevel lv, PlaneWay way, String at, boolean arrive, boolean jet, int floor) {
+        return spot(lv, (arrive ? "in|" : "out|") + jet + at, () -> way.slope(arrive, arrive ? 0.14 : 0.2, jet ? 9 : 6,
+                (x, z) -> lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, Mth.floor(x), Mth.floor(z)) - floor));
     }
 }

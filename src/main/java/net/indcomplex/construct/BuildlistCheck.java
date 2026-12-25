@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.construct;
 
 import com.google.gson.JsonArray;
@@ -36,6 +35,7 @@ final class BuildlistCheck {
     private static final int Y = 250;
 
     static void init() {
+        Checks.add("buildpayer", PayerCheck::run);
         Checks.add("buildlist", r -> {
             ServerLevel lv = r.server.overworld();
             var nobody = net.neoforged.neoforge.common.util.FakePlayerFactory.getMinecraft(lv);

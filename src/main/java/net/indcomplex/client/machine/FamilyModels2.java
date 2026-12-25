@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.machine;
 
 import net.indcomplex.client.mesh.Mesh;
@@ -70,6 +69,25 @@ final class FamilyModels2 {
     // =============================================================== drill-tap center: open C-frame, quill pecking, umbrella tool carousel
     static final class DrillTap implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                boolean o = be.animActive();
+                float s = t(be, pt);
+                MeshDraw.part(r, mm, far, "dt");
+                r.push().translate(o ? 2.5f * Mth.sin(s * 1.3f) : 0, 0, o ? 1.5f * Mth.sin(s * 2.1f) : 0);
+                MeshDraw.part(r, mm, far, "dt_table");
+                stock(r, be, 13, 15.8f, 19, 19, 19.4f, 24);
+                r.pop();
+                MeshDraw.moved(r, mm, far, "dt_quill", 0, 3 - (o ? Math.abs(Mth.sin(s * 4f)) * 3.4f : 0), 0);
+                r.push().translate(26, 0, 16).rotate(1, o ? s * 30 % 360 : 0, 0, 0, 0).translate(-26, 0, -16);
+                MeshDraw.part(r, mm, far, "dt_car");
+                r.pop();
+                r.sprite("control_screen").glow(true).box(24, 15.4f, 32.9f, 30.2f, 24.4f, 33.1f, 8).glow(false);
+                MachineModels.lightStack(r, be, 4, 27.4f, 5);
+                MeshDraw.part(r, mm, far, "dt_glass");
+                return;
+            }
             boolean on = be.animActive();
             float tx = on ? 2.5f * Mth.sin(t(be, pt) * 1.3f) : 0, tz = on ? 1.5f * Mth.sin(t(be, pt) * 2.1f) : 0;
             float peck = on ? Math.abs(Mth.sin(t(be, pt) * 4f)) * 4 : 0;
@@ -360,6 +378,20 @@ final class FamilyModels2 {
     // =============================================================== compact fiber laser: small cabinet with a tinted lid, exhaust duct
     static final class CompactLaser implements MachineModel {
         @Override public void render(MultiblockBlockEntity be, RenderCtx r, float pt) {
+            Mesh mm = MeshDraw.pick("shops");
+            if (mm != null) {
+                boolean far = MeshDraw.far(be.getBlockPos());
+                boolean o = be.animActive();
+                float hx = 6 + (o ? .5f + .5f * Mth.sin(t(be, pt) * 1.4f) : .3f) * 16, hz = 5 + (o ? .5f + .5f * Mth.sin(t(be, pt) * 2.6f) : .5f) * 7;
+                MeshDraw.part(r, mm, far, "cl");
+                stock(r, be, 5, 9, 4, 23, 9.4f, 13);
+                MeshDraw.moved(r, mm, far, "cl_beam", 0, 0, hz);
+                MeshDraw.moved(r, mm, far, "cl_head", hx, 0, hz);
+                if (o) r.sprite("flame").glow(true).tint(0xFFFFB060).box(hx - .4f, 9.4f, hz - .4f, hx + .4f, 9.9f, hz + .4f).glow(false).noTint();
+                r.sprite("control_screen").glow(true).box(26.4f, 2.9f, 15.04f, 30.4f, 6.3f, 15.2f, 8).glow(false);
+                MeshDraw.part(r, mm, far, "cl_lid");
+                return;
+            }
             boolean on = be.animActive();
             float u = on ? .5f + .5f * Mth.sin(t(be, pt) * 1.4f) : .3f, v = on ? .5f + .5f * Mth.sin(t(be, pt) * 2.6f) : .5f;
             r.sprite("rubber_black").noTint().box(1, 0, 1, 31, 1.5f, 15);

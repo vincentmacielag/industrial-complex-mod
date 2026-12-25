@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.ship;
 
 import net.indcomplex.automation.Delivery;
@@ -51,7 +50,7 @@ public final class Ship {
 
     // ---- content
     public static final DeferredBlock<ShipCrateBlock> CRATE = Reg.BLOCKS.register("ship_crate", () -> new ShipCrateBlock(BlockBehaviour.Properties.of()
-            .strength(2.0f, 6.0f).sound(SoundType.WOOD)));
+            .strength(2.0f, 6.0f).noOcclusion().sound(SoundType.WOOD)));
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<ShipCrateBE>> CRATE_BE = Reg.BLOCK_ENTITIES.register("ship_crate",
             () -> BlockEntityType.Builder.of(ShipCrateBE::new, CRATE.get()).build(null));
     public static final DeferredItem<Item> CRATE_ITEM = Reg.item("ship_crate", p -> new BlockItem(CRATE.get(), p), Reg.Tab.ECONOMY);

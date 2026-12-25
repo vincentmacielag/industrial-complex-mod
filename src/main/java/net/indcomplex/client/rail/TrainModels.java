@@ -6,9 +6,10 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.client.rail;
 
+import net.indcomplex.client.mesh.Mesh;
+import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.rail.TrainPose;
 
@@ -124,6 +125,15 @@ final class TrainModels {
     /** the player's locomotive: crimson and cream, long hood with two fans, an open cab with a seat and desk to see out of */
     static void playerLoco(RenderCtx r, int dye, boolean headlightsOn, float wheelDeg, boolean night) {
         int hood = dye < 0 ? 0xFF8E1F2B : 0xFF000000 | net.minecraft.world.item.DyeColor.byId(dye).getTextureDiffuseColor();
+        Mesh m = MeshDraw.pick("trains");
+        if (m != null) {
+            boolean far = MeshDraw.far(r, 40);
+            gear(r, m, far, 103, true, wheelDeg);
+            MeshDraw.part(r, m, far, "ploco_paint", hood, false);
+            MeshDraw.part(r, m, far, "ploco_body");
+            lights(r, m, far, "ploco", headlightsOn, night);
+            return;
+        }
         float L = 164f;
         bogie(r, -103f, wheelDeg, true); bogie(r, 103f, wheelDeg, true);
         couplers(r, L);
@@ -284,7 +294,57 @@ final class TrainModels {
         r.sprite("paint_dark"); r.box(-9f, 63f, -14f, 9f, 78f, 14f); r.sprite("glass"); r.box(-9.2f, 66f, -10f, 9.2f, 76f, 10f, 0b001100 | 0b110000);
     }
 
+    /** the car from tools/mesh/trains.py; false: no mesh, draw the boxes */
+    private static boolean mesh(String type, RenderCtx r, boolean looted, boolean headlights, float wheelDeg, boolean night) {
+        Mesh m = MeshDraw.pick("trains");
+        if (m == null) return false;
+        boolean far = MeshDraw.far(r, 40);
+        boolean powered = type.startsWith("LOCO");
+        float bz = switch (type) { case "LOCO", "LOCOR" -> 103; case "TANK" -> 78; case "FLAT" -> 88; case "COACH" -> 118; case "VAN" -> 56; default -> 83; };
+        gear(r, m, far, bz, powered, wheelDeg);
+        switch (type) {
+            case "LOCO", "LOCOR" -> { MeshDraw.part(r, m, far, "loco_body"); lights(r, m, far, "loco", headlights, night); }
+            case "TANK" -> MeshDraw.part(r, m, far, "tanker");
+            case "FLAT" -> MeshDraw.part(r, m, far, "flatcar");
+            case "COACH" -> {
+                MeshDraw.part(r, m, far, "coach");
+                if (night) MeshDraw.part(r, m, far, "coach_lit", 0xFFFFE2A0, true); else MeshDraw.part(r, m, far, "coach_day");
+            }
+            case "VAN" -> { MeshDraw.part(r, m, far, "guard"); MeshDraw.part(r, m, far, "guard_tail", night ? 0xFFFF2A20 : 0xFF8A1712, night); }
+            default -> { MeshDraw.part(r, m, far, "boxcar"); MeshDraw.moved(r, m, far, "boxcar_door", 0, 0, looted ? 44 : 0); }
+        }
+        return true;
+    }
+
+    /** two bogies with turning axles */
+    private static void gear(RenderCtx r, Mesh m, boolean far, float bz, boolean powered, float wheelDeg) {
+        for (int e = -1; e <= 1; e += 2) {
+            r.push().translate(0, 0, bz * e);
+            MeshDraw.part(r, m, far, "bogie");
+            if (powered) MeshDraw.part(r, m, far, "motor");
+            for (int ax = -1; ax <= 1; ax += 2) {
+                r.push().translate(0, 7.4f, 26 * ax).rotate(0, wheelDeg, 0, 0, 0);
+                MeshDraw.part(r, m, far, "axle");
+                r.pop();
+            }
+            r.pop();
+        }
+    }
+
+    private static void lights(RenderCtx r, Mesh m, boolean far, String n, boolean on, boolean night) {
+        MeshDraw.part(r, m, far, n + "_head", on ? 0xFFFFF4C0 : 0xFFC8CCD0, on);
+        MeshDraw.part(r, m, far, n + "_tail", night ? 0xFFFF2A20 : 0xFF8A1712, night);
+    }
+
+    static void showBox(RenderCtx r) { draw("BOX", r, false, false, false, 0, false); }
+    static void showTank(RenderCtx r) { draw("TANK", r, false, false, false, 0, false); }
+    static void showCoach(RenderCtx r) { draw("COACH", r, false, false, false, 0, false); }
+    static void showLoco(RenderCtx r) { draw("LOCO", r, false, true, false, 0, false); }
+    static void showFlat(RenderCtx r) { draw("FLAT", r, false, true, false, 0, false); }
+    static void showVan(RenderCtx r) { draw("VAN", r, false, true, false, 0, false); }
+
     static void draw(String type, RenderCtx r, boolean looted, boolean headlights, boolean disabled, float wheelDeg, boolean night) {
+        if (mesh(type, r, looted, headlights, wheelDeg, night)) return;
         switch (type) {
             case "LOCO", "LOCOR" -> loco(r, headlights, disabled, wheelDeg, night);
             case "BOX" -> boxcar(r, looted, wheelDeg);

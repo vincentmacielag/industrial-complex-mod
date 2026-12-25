@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.living.town;
 
 import net.indcomplex.IndComplex;
@@ -414,7 +413,7 @@ public final class TownFix {
             BlockPos sp = lv.getSharedSpawnPos();
             BlockPos o = new BlockPos(sp.getX(), lv.getMaxBuildHeight() - 24, sp.getZ());
             for (BlockPos p : BlockPos.betweenClosed(o.offset(-7, -2, -7), o.offset(7, 6, 7)))
-                if (!lv.getBlockState(p).isAir()) { r.check("test space above spawn is empty", false); r.done(); return; }
+                if (!lv.getBlockState(p).isAir()) { r.check("test space above spawn is empty", false, lv.getBlockState(p) + " at " + p.toShortString()); r.done(); return; }
             BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState(), air = Blocks.AIR.defaultBlockState();
             for (int x = -6; x <= 6; x++) for (int z = -6; z <= 6; z++) lv.setBlock(o.offset(x, -1, z), grass, 2);
             BlockState melon = Blocks.MELON.defaultBlockState();

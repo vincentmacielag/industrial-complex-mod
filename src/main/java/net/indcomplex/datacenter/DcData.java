@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.datacenter;
 
 import net.minecraft.core.BlockPos;
@@ -40,6 +39,8 @@ public final class DcData extends SavedData {
     public final Map<UUID, String> companies = new HashMap<>();
     /** The own generator each console runs on, so an unloaded one is known after a restart too. */
     public final Map<Long, Long> gens = new HashMap<>();
+    /** 040 parity2: consoles whose data center is paused: 1 = all of it, 2 = only the hosting deals go on. */
+    public final Map<Long, Integer> paused = new HashMap<>();
     /** Money earned and not yet paid out, per owner. */
     public final Map<UUID, Double> due = new HashMap<>();
 
@@ -54,7 +55,7 @@ public final class DcData extends SavedData {
     }
 
     public void remove(ServerLevel lv, BlockPos pos) {
-        if (lv.dimension() == Level.OVERWORLD) { worked.remove(pos.asLong()); charge.remove(pos.asLong()); }
+        if (lv.dimension() == Level.OVERWORLD) { worked.remove(pos.asLong()); paused.remove(pos.asLong()); charge.remove(pos.asLong()); }
         if (lv.dimension() == Level.OVERWORLD && nodes.remove(pos.asLong()) != null) setDirty();
     }
 
@@ -73,6 +74,8 @@ public final class DcData extends SavedData {
             CompoundTag c = (CompoundTag) raw;
             d.gens.put(c.getLong("p"), c.getLong("g"));
         }
+        CompoundTag still = t.getCompound("paused");   // 040 parity2
+        for (String k : still.getAllKeys()) d.paused.put(Long.parseLong(k), still.getInt(k));
         for (Tag raw : t.getList("co", Tag.TAG_COMPOUND)) {
             CompoundTag c = (CompoundTag) raw;
             d.companies.put(c.getUUID("o"), c.getString("v"));
@@ -101,6 +104,9 @@ public final class DcData extends SavedData {
         });
         t.put("due", m);
         t.put("deals", Deals.save(deals));
+        CompoundTag still = new CompoundTag();
+        paused.forEach((k, v) -> still.putInt(Long.toString(k), v));
+        if (!still.isEmpty()) t.put("paused", still);
         ListTag co = new ListTag();
         companies.forEach((o, v) -> {
             CompoundTag c = new CompoundTag();

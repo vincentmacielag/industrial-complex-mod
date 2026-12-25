@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.moonbase;
 
 import net.indcomplex.world.IndustrialNpc;
@@ -39,6 +38,22 @@ final class Crew {
             npc.setup("", ROLE, "engineer", "Base technician", spot);
             moon.addFreshEntity(npc);
             list.add(npc);
+        }
+        // 040 moonsci: scientists in the laboratory
+        List<IndustrialNpc> sci = SHOWN.computeIfAbsent(key + "/lab", k -> new ArrayList<>());
+        sci.removeIf(n -> n.isRemoved() || n.level() != moon);
+        ModulePlans.Type lab = ModulePlans.type("lab");
+        BlockPos in = Base.origin(b, lab, 0).above();
+        int people = near && Base.powered(b) && b.contains("y") && Base.finished(b, "lab") && moon.hasChunkAt(in) ? b.getInt("sci") : 0;
+        while (sci.size() > people) sci.remove(sci.size() - 1).discard();
+        while (sci.size() < people) {
+            IndustrialNpc npc = net.indcomplex.world.World.NPC.get().create(moon);
+            if (npc == null) return;
+            BlockPos spot = in.offset(sci.isEmpty() ? -2 : 1, 0, -1);
+            npc.moveTo(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, sci.isEmpty() ? 90 : -90, 0);
+            npc.setup("", "mine_show_labtech", "engineer", "Lunar scientist", spot);
+            moon.addFreshEntity(npc);
+            sci.add(npc);
         }
     }
 }

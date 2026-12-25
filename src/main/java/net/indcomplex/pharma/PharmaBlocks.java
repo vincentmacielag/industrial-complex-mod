@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.pharma;
 
 import net.indcomplex.core.Reg;
@@ -19,8 +18,8 @@ import net.neoforged.neoforge.registries.DeferredBlock;
 
 public final class PharmaBlocks {
     private PharmaBlocks() {}
-    private static Properties locked(SoundType s) { return Properties.of().strength(-1f, 3600000f).sound(s).noLootTable(); }
-    private static Properties desk() { return Properties.of().strength(-1f, 3600000f).sound(SoundType.WOOD).noLootTable(); }
+    private static Properties locked(SoundType s) { return Properties.of().strength(-1f, 3600000f).sound(s).noOcclusion().noLootTable(); }
+    private static Properties desk() { return Properties.of().strength(-1f, 3600000f).sound(SoundType.WOOD).noOcclusion().noLootTable(); }
 
     public static final DeferredBlock<ShopBlock> COUNTER = Reg.BLOCKS.register("pharmacy_counter", () -> new ShopBlock(desk(), 0));
     public static final DeferredBlock<ShopBlock> DESK = Reg.BLOCKS.register("pharma_desk", () -> new ShopBlock(desk(), 1));

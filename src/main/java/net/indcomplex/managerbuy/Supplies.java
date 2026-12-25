@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: LGPL-3.0-only
  * Additional terms under GPLv3 section 7 (keep this credit): see NOTICE.
  */
-
 package net.indcomplex.managerbuy;
 
 import net.indcomplex.business.BizData;
@@ -94,12 +93,16 @@ public final class Supplies {
                 && !path.matches("car_.*|.*_truck|.*_robot|.*_drone|.*_plane|.*_sword|manpads.*");
     }
 
+    /** The day the shops' goods and prices are read for: today, or the day a self-check picked (some goods are only on sale on some days). */
+    static long testDay = -1;
+    static long marketDay(MinecraftServer s) { return testDay >= 0 ? testDay : Bank.day(s); }
+
     static Offer offer(ServerPlayer boss, UUID owner, Item item, int n) {
         if (!allowed(item)) return null;
         MinecraftServer s = boss.server;
         EconData d = EconData.get(s);
         String id = Prices.idOf(item);
-        long day = Bank.day(s);
+        long day = marketDay(s);
         double factor = (Hooks.hasPerk.has(boss, "comms") ? 1.0 : 1.10) + (MarketEvents.has(day, MarketEvents.Type.PORT_CLOSURE) ? 0.15 : 0);
         Offer best = null;
         for (String sup : Catalog.suppliers()) {
@@ -110,14 +113,52 @@ public final class Supplies {
             long price = Math.round(u * (double) n * factor);
             if (best == null || price < best.price) best = new Offer(sup, Companies.get(sup).name(), price);
         }
+        if (best == null) {   // 040 parity2: base metals never run out for the supply buyer, only the price is higher
+            double each = wholesale(id, day);
+            if (each > 0) best = new Offer(WHOLESALE, "Metal wholesaler", (long) Math.ceil(each * n * factor));
+        }
         return best;
     }
+
+    // 040 parity2: below
+    private static final String WHOLESALE = "metal_wholesaler";
+    /** Metal -> what it is melted or packed into, "id:how many of the metal one takes": nobody may pay more for that than the metal costs. */
+    private static final Map<String, List<String>> METALS = Map.ofEntries(
+            Map.entry("minecraft:coal", List.of()),   // every furnace burns it
+            Map.entry("minecraft:iron_ingot", List.of("minecraft:iron_block:9", "indcomplex:steel_ingot:1")), Map.entry("minecraft:copper_ingot", List.of("minecraft:copper_block:9")),
+            Map.entry("minecraft:gold_ingot", List.of("minecraft:gold_block:9")), Map.entry("indcomplex:steel_ingot", List.of("indcomplex:steel_block:9")),
+            Map.entry("indcomplex:aluminum_ingot", List.of("indcomplex:aluminum_block:9")), Map.entry("indcomplex:titanium_ingot", List.of("indcomplex:titanium_block:9")),
+            Map.entry("indcomplex:nickel_ingot", List.of("indcomplex:nickel_block:9")), Map.entry("indcomplex:chromium_ingot", List.of("indcomplex:chromium_block:9")),
+            Map.entry("indcomplex:raw_bauxite", List.of("indcomplex:aluminum_ingot:0.88")), Map.entry("indcomplex:raw_nickel", List.of("indcomplex:nickel_ingot:0.88")),
+            Map.entry("indcomplex:raw_titanium", List.of("indcomplex:titanium_ingot:1")), Map.entry("indcomplex:raw_chromite", List.of("indcomplex:chromium_ingot:1")));
+
+    /** One piece of a base metal when no shop has it: half above list price, and a fifth above what any buyer pays for it or what it is made into. 0 = not such a metal. */
+    public static double wholesale(String id, long day) {
+        List<String> into = METALS.get(id);
+        if (into == null || !Lanes.on("parity2")) return 0;
+        double top = Prices.topAny(id, day), base = Prices.base(id);
+        if (base <= 0) base = Prices.vanillaValue(id);
+        if (base <= 0) return 0;
+        for (String x : into) {
+            int at = x.lastIndexOf(':');
+            top = Math.max(top, Prices.topAny(x.substring(0, at), day) / Double.parseDouble(x.substring(at + 1)));
+        }
+        return Math.max(base * 1.5, top * 1.2);
+    }
+
+    public record Quote(long price, String shop) {}
+    public static Quote quote(ServerPlayer boss, UUID owner, Item item, int n) {
+        Offer f = n <= 0 ? null : offer(boss, owner, item, n);
+        return f == null ? null : new Quote(f.price, f.shop);
+    }
+    /** Why quote() has nothing. */
+    public static String why(MinecraftServer s, Item item) { return source(s, item); }
 
     /** Why nothing can be bought of it, and where else it comes from. */
     static String source(MinecraftServer s, Item item) {
         String name = Prices.nice(Prices.idOf(item)), id = Prices.idOf(item);
         for (String sup : Catalog.suppliers())
-            if (allowed(item) && !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup) && Catalog.sells(sup, id, Bank.day(s)))
+            if (allowed(item) && !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup) && Catalog.sells(sup, id, marketDay(s)))
                 return name + ": meet " + Companies.get(sup).name() + " in town first, or bring it yourself.";
         Set<String> by = new LinkedHashSet<>();
         for (MachineType t : MachineType.values())
@@ -152,7 +193,7 @@ public final class Supplies {
             if (n > 0) here.add(n + "x " + name);
             if (n >= e.getValue()) continue;
             if (!allowed(e.getKey()) || Catalog.suppliers().stream().noneMatch(sup -> !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup)
-                    && Catalog.unit(sup, Prices.idOf(e.getKey()), Bank.day(s), 1) > 0)) return "";
+                    && Catalog.unit(sup, Prices.idOf(e.getKey()), marketDay(s), 1) > 0) && wholesale(Prices.idOf(e.getKey()), marketDay(s)) <= 0) return "";
             later.add((e.getValue() - n) + "x " + name);
         }
         String out = Order.WAITING + ":";
@@ -183,6 +224,9 @@ public final class Supplies {
     static String accountOf(ManageData m, SupplyData data, Order o) {
         String offer = offerOf(m, data, o);
         if (offer != null) return "b:" + offer.substring(0, offer.indexOf('|'));
+        var server = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
+        String here = server == null ? null : net.indcomplex.hq.my.PlantDesk.accountOf(server, o);   // 040 parity: made on a facility page
+        if (here != null) return here;
         String a = o.contractId < 0 ? null : m.contracts.get(o.contractId);
         return a != null ? a : "p:" + o.owner;
     }
@@ -466,6 +510,9 @@ public final class Supplies {
         for (String biz : BizData.get(s).biz.keySet()) for (CompanyOrders.Offer o : CompanyOrders.open(s, biz)) keep.add(o.item);
         return keep;
     }
+
+    /** For the self-checks: nobody is to hand this material over, so a crate full of it is emptied. */
+    public static boolean loose(MinecraftServer s, Item item) { return allowed(item) && input(item) && !promised(s).contains(Prices.idOf(item)); }
 
     static void tidy(MinecraftServer s, UUID owner) {
         boolean rooms = Lanes.on("crateroom"), any = Lanes.on("robotsany");
