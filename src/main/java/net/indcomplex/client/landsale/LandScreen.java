@@ -123,7 +123,8 @@ final class LandScreen extends FitScreen {
         buy.active = can;
         buy.visible = !more;
         button("Find free land", LandLayout.FIND, () -> { CompoundTag t = args(); t.putInt("x", (int) vx); t.putInt("z", (int) vz); find("find", t); }).visible = !more;
-        button("Next to my dock", LandLayout.DOCK, () -> find("dock", args())).visible = !more;
+        button("At my dock", LandLayout.DOCK, () -> find("dock", args())).visible = !more;
+        button("At my land", LandLayout.LAND, () -> find("mine", args())).visible = !more && net.indcomplex.core.Lanes.on("milsite");
         button("Show edges", LandLayout.EDGES, () -> LandClient.send("edges", args())).visible = !more;
         button("Where I am", LandLayout.WHERE, () -> { vx = state.getInt("px"); vz = state.getInt("pz"); place((int) vx, (int) vz); }).visible = !more;
         button("Close", LandLayout.CLOSE, this::onClose);
@@ -202,6 +203,7 @@ final class LandScreen extends FitScreen {
             ty = text(g, quote.getString("country") + (quote.getBoolean("coast") ? ", coast" : ", inland") + ", " + quote.getInt("far") + " blocks from town", tx, ty, 0xFFCBD5E1, limit);
             if (!quote.getBoolean("own")) {
                 ty = text(g, "Price " + money(quote.getLong("price")) + ", sells back for " + money(quote.getLong("sell")), tx, ty, 0xFFFFFFFF, limit);
+                if (!quote.getString("joins").isEmpty()) ty = text(g, quote.getString("joins"), tx, ty, 0xFF86EFAC, limit);   // 042 milsite
                 ty = text(g, "Town power " + money(quote.getLong("fee")) + " a day while empty, more as you build", tx, ty, 0xFFCBD5E1, limit);
             }
             ty = text(g, "Paying with " + quote.getString("paying") + "; parcels held: " + quote.getInt("held") + " of " + quote.getInt("most"), tx, ty, 0xFFCBD5E1, limit);

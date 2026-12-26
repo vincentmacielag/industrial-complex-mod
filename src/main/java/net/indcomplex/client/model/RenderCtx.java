@@ -82,6 +82,7 @@ public final class RenderCtx {
     public int color() { return color; }
     public TextureAtlasSprite current() { return sprite; }
     public RenderCtx scale(float s) { pose.scale(s, s, s); return this; }
+    public RenderCtx scale(float x, float y, float z) { pose.scale(x, y, z); return this; }   // 042 airdef
 
     private VertexConsumer vc() {
         return buffers.getBuffer(glass ? RenderType.entityTranslucentCull(TextureAtlas.LOCATION_BLOCKS)

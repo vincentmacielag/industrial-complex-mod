@@ -92,7 +92,7 @@ public final class Trade {
         int n = 0, ung = 0; double v = 0;
         for (int i = 0; i < p.getInventory().getContainerSize() && n < o.remaining(); i++) {
             ItemStack st = p.getInventory().getItem(i);
-            if (st.isEmpty() || !Prices.idOf(st.getItem()).equals(o.item())) continue;
+            if (st.isEmpty() || net.indcomplex.airdef.AirDef.isUsed(st) || !Prices.idOf(st.getItem()).equals(o.item())) continue;
             Integer g = st.get(Machines.GRADE.get());
             if (g != null && co.minGrade() >= 0 && g > co.minGrade()) continue;
             double f = g == null ? (co.minGrade() >= 0 ? 0.85 : 1.0) : Machines.qualityMultiplier(st);
@@ -106,7 +106,7 @@ public final class Trade {
     static void take(ServerPlayer p, DefCo.Co co, String item, int n) {
         for (int i = 0; i < p.getInventory().getContainerSize() && n > 0; i++) {
             ItemStack st = p.getInventory().getItem(i);
-            if (st.isEmpty() || !Prices.idOf(st.getItem()).equals(item)) continue;
+            if (st.isEmpty() || net.indcomplex.airdef.AirDef.isUsed(st) || !Prices.idOf(st.getItem()).equals(item)) continue;
             Integer g = st.get(Machines.GRADE.get());
             if (g != null && co.minGrade() >= 0 && g > co.minGrade()) continue;
             int t = Math.min(n, st.getCount()); st.shrink(t); n -= t;

@@ -993,6 +993,18 @@ public final class PlotRoads {
         if (any) publish(s);
     }
 
+    /** 042 final: finished walls on all four sides (a military base): no drive can get in, the base has its own roads and gate. Not planned, not reported. */
+    private static boolean walledIn(ServerLevel lv, int x0, int z0, int x1, int z1) {
+        int sides = 0;
+        for (ConstructData.Site w : ConstructData.get(lv).sites.values()) {
+            if (!w.wall || !w.done || w.what.equals("campus_fence") || w.x0b > x1 + 400 || w.x1b < x0 - 400 || w.z0b > z1 + 400 || w.z1b < z0 - 400) continue;
+            boolean overX = w.x0b <= x1 && w.x1b >= x0, overZ = w.z0b <= z1 && w.z1b >= z0;
+            if (overX && w.z1b < z0) sides |= 1; else if (overX && w.z0b > z1) sides |= 2;
+            else if (overZ && w.x1b < x0) sides |= 4; else if (overZ && w.x0b > x1) sides |= 8;
+        }
+        return sides == 15;
+    }
+
     /** Plans the drive of the first finished building that has none. */
     private static void startDrive(ServerLevel lv) {
         MinecraftServer s = lv.getServer();
@@ -1016,6 +1028,7 @@ public final class PlotRoads {
             for (ConstructData.Site b : all) {
                 String key = "drive:" + b.id;
                 if (d.old.contains(b.id) || d.roads.containsKey(key) || later.contains(key)) continue;
+                if (walledIn(lv, b.x0b, b.z0b, b.x1b, b.z1b)) continue;
                 if (!ChunkGate.hasChunk(lv, (b.x0b + b.x1b) >> 5, (b.z0b + b.z1b) >> 5)) continue;
                 try { plan = drivePlan(lv, land, all, b); } catch (Exception ex) { later.add(key); throw ex; }
                 if (plan.failed) { finishPlan(s, plan); plan = null; }
@@ -1025,7 +1038,7 @@ public final class PlotRoads {
                 if (land.stream().noneMatch(x -> x.id == y[0])) continue;
                 String key = yardKey(y);
                 Area a = new Area(y[1], y[2], y[3], y[4]);
-                if (d.roads.containsKey(key) || later.contains(key) || touches(s, land, all, a)) continue;
+                if (d.roads.containsKey(key) || later.contains(key) || touches(s, land, all, a) || walledIn(lv, a.x0(), a.z0(), a.x1(), a.z1())) continue;
                 if (!ChunkGate.hasChunk(lv, (a.x0() + a.x1()) >> 5, (a.z0() + a.z1()) >> 5)) continue;
                 try { plan = yardPlan(lv, land, all, a, key); } catch (Exception ex) { later.add(key); throw ex; }
                 if (plan.failed) { finishPlan(s, plan); plan = null; }
@@ -1114,7 +1127,7 @@ public final class PlotRoads {
             p.paved.add(BuildPlan.apron(Estate.footprint(o), o.rot));
         }
         for (Order o : CampusData.get(lv.getServer()).orders.values()) {
-            if (o.claimKind != Claim.Kind.DEED || claims.stream().noneMatch(c -> c.id == o.claimId)) continue;
+            if (claims.stream().noneMatch(o::on)) continue;
             for (Slot s : o.slots) if (s.kind.equals("road") || s.kind.equals("parking")) p.paved.add(new Area(s.x0, s.z0, s.x1, s.z1));
         }
         if (yard != null) p.paved.add(yard);

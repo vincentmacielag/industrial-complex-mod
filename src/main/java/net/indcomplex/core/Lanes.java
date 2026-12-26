@@ -107,6 +107,15 @@ public final class Lanes {
     }
 
     static { of("millserv", "app:mill", "topic:mill_service"); }
+    // 042 milbase: below
+    static { of("milbase", "app:base", "topic:my_base"); }
+    // 042 milsite: below
+    static { of("milsite", "topic:military_site"); }
+    // 042 airdef: below
+    static {
+        goods("airdef", "heavy_truck_chassis", "array_radar", "missile_battery", "interceptor_missile", "airdef_station", "airdef_wall", "ops_chair", "ops_cabinet");
+        of("airdef", "topic:air_defense");
+    }
 
     public static boolean hidden(String key) {
         String lane = SHOWN_BY.get(key);

@@ -25,14 +25,26 @@ public final class Respawns {
     private Respawns() {}
 
     static long fee(String kind, CompoundTag profile) {
-        int base = kind.equals("runner") ? Tier.RUNNER_HIRE : Tier.of(profile.getInt("tier")).hire;
+        net.indcomplex.milbase.CrewRole role = net.indcomplex.milbase.CrewRole.of(kind);
+        int base = role != null ? role.hire : kind.equals("runner") ? Tier.RUNNER_HIRE : Tier.of(profile.getInt("tier")).hire;
         return Math.round(base * Tier.RESPAWN_FEE);
     }
 
-    public static void queue(ServerLevel sl, HiredGuard g) { add(sl, g.ownerId(), "guard", g.rosterName(), g.profile(), g.blockPosition()); }
-    public static void queue(ServerLevel sl, AmmoRunner r) { add(sl, r.ownerId(), "runner", r.rosterName(), r.profile(), r.blockPosition()); }
+    public static <T extends net.minecraft.world.entity.Entity & Staff> void queue(ServerLevel sl, T s) { add(sl, s.getUUID(), s.ownerId(), s.kind(), s.rosterName(), s.profile(), s.blockPosition()); }
 
-    private static void add(ServerLevel sl, UUID owner, String kind, String name, CompoundTag profile, BlockPos at) {
+    /** milbase: a person of this kind enters the world. */
+    private static net.minecraft.world.entity.Entity make(ServerLevel ow, BlockPos at, GarrisonData.Ticket t) {
+        net.minecraft.world.entity.Entity dead = ow.getEntity(t.id);
+        if (dead != null && !dead.isAlive()) dead.discard();
+        t.profile.putUUID("uid", t.id);
+        net.indcomplex.milbase.CrewRole role = net.indcomplex.milbase.CrewRole.of(t.kind);
+        if (role != null) return net.indcomplex.milbase.CrewMember.create(ow, at, t.owner, role, t.profile);
+        if (t.kind.equals("runner")) return AmmoRunner.create(ow, at, t.owner, t.profile);
+        return HiredGuard.create(ow, at, t.owner, t.profile.getInt("tier"), t.profile);
+    }
+    private static String called(String kind, CompoundTag profile) { return GuardSites.title(kind, profile.getInt("tier")); }
+
+    private static void add(ServerLevel sl, UUID id, UUID owner, String kind, String name, CompoundTag profile, BlockPos at) {
         GarrisonData d = GarrisonData.get(sl);
         ServerPlayer p = sl.getServer().getPlayerList().getPlayer(owner);
         // sitesec: below
@@ -41,23 +53,23 @@ public final class Respawns {
         if (site != null) {
             boolean quick = GuardSites.barracks(sl.getServer(), site);
             GarrisonData.Ticket k = new GarrisonData.Ticket();
-            k.owner = owner; k.kind = kind; k.name = name; k.profile = profile; k.profile.putLong("site", anchor.asLong());
+            k.id = id; k.owner = owner; k.kind = kind; k.name = name; k.profile = profile; k.profile.putLong("site", anchor.asLong());
             k.readyAt = sl.getGameTime() + (quick ? Tier.RESPAWN_TICKS / 2 : Tier.RESPAWN_TICKS);
             d.tickets.add(k); d.setDirty();
-            if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + name + " (" + kind + ") was killed. A replacement reports to " + site.name() + " in "
+            if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + name + " (" + called(kind, profile) + ") was killed. A replacement reports to " + site.name() + " in "
                     + (quick ? "2 and a half minutes" : "5 minutes") + " for $" + String.format("%,d", fee(kind, profile)) + ".").withStyle(ChatFormatting.GOLD));
             return;
         }
         profile.remove("site");
         if (d.barracksCount(owner) == 0) {
-            if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + name + " (" + kind + ") was killed. You have no Barracks, so nobody replaces them.").withStyle(ChatFormatting.RED));
+            if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + name + " (" + called(kind, profile) + ") was killed. You have no Barracks, so nobody replaces them.").withStyle(ChatFormatting.RED));
             return;
         }
         GarrisonData.Ticket t = new GarrisonData.Ticket();
-        t.owner = owner; t.kind = kind; t.name = name; t.profile = profile; t.profile.putLong("deathAt", at.asLong());
+        t.id = id; t.owner = owner; t.kind = kind; t.name = name; t.profile = profile; t.profile.putLong("deathAt", at.asLong());
         t.readyAt = sl.getGameTime() + Tier.RESPAWN_TICKS;
         d.tickets.add(t); d.setDirty();
-        if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + name + " (" + kind + ") was killed. A replacement reports to your Barracks in 5 minutes for $" + String.format("%,d", fee(kind, profile)) + ".").withStyle(ChatFormatting.GOLD));
+        if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + name + " (" + called(kind, profile) + ") was killed. A replacement reports to your Barracks in 5 minutes for $" + String.format("%,d", fee(kind, profile)) + ".").withStyle(ChatFormatting.GOLD));
     }
 
     public static void tick(MinecraftServer s) {
@@ -66,7 +78,7 @@ public final class Respawns {
     }
 
     /** Everybody who is due and whose site is loaded reports now. */
-    static void deliver(MinecraftServer s) {
+    public static void deliver(MinecraftServer s) {
         ServerLevel ow = s.overworld();
         GarrisonData d = GarrisonData.get(ow);
         if (d.tickets.isEmpty()) return;
@@ -94,9 +106,8 @@ public final class Respawns {
             }
             BlockPos at = Garrison.freeSpot(ow, b.above());
             t.profile.putLong("home", b.asLong());
-            t.profile.putInt("owed", 0);
-            if (t.kind.equals("runner")) AmmoRunner.create(ow, at, t.owner, t.profile);
-            else HiredGuard.create(ow, at, t.owner, t.profile.getInt("tier"), t.profile);
+            t.profile.putInt("owed", 0); t.profile.remove("warned");
+            make(ow, at, t);
             it.remove(); d.setDirty();
             p.sendSystemMessage(Component.literal("[Garrison] " + t.name + " reported to the Barracks ($" + String.format("%,d", fee) + ").").withStyle(ChatFormatting.GREEN));
         }
@@ -106,13 +117,14 @@ public final class Respawns {
     private static void tell(ServerPlayer p, ChatFormatting c, String s) { if (p != null) p.sendSystemMessage(Component.literal("[Garrison] " + s).withStyle(c)); }
 
     /** The hire price goes back to who paid it, whatever pays for this player now. */
-    static boolean cancel(ServerPlayer p, java.util.UUID id) {
+    public static boolean cancel(ServerPlayer p, java.util.UUID id) {
         ServerLevel ow = p.server.overworld();
         GarrisonData d = GarrisonData.get(ow);
         for (var it = d.tickets.iterator(); it.hasNext(); ) {
             GarrisonData.Ticket t = it.next();
             if (!t.id.equals(id) || !p.getUUID().equals(t.owner) || d.roster.containsKey(id)) continue;
             it.remove();
+            net.indcomplex.milbase.Posts.release(p.server, id);   // milbase
             d.setDirty();
             if (t.paid > 0) refund(ow, t, p.getUUID(), "Hire cancelled");
             p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Garrison] " + t.name + " is let go." + (t.paid > 0 ? " $" + t.paid + " paid back." : "")));
@@ -130,7 +142,7 @@ public final class Respawns {
     }
 
     /** One ticket for a site; true when it is used up. A first report is already paid; a replacement is paid here, by the owner online. */
-    static boolean report(ServerLevel ow, GarrisonData d, GarrisonData.Ticket t, ServerPlayer p) {
+    public static boolean report(ServerLevel ow, GarrisonData d, GarrisonData.Ticket t, ServerPlayer p) {
         if (d.roster.containsKey(t.id)) return true;   // already here
         // a paid hire waiting for an unloaded site is left alone without a walk over every claim
         if (t.paid > 0 && !ow.isPositionEntityTicking(t.anchor()) && GuardSites.owns(ow, t.anchor(), t.owner)) return false;
@@ -154,22 +166,18 @@ public final class Respawns {
             if (ow.getGameTime() % 1200 < 20) tell(p, ChatFormatting.RED, t.name + " is ready at " + site.name() + " but the $" + String.format("%,d", fee) + " fee is not covered.");
             return false;
         }
-        t.profile.putUUID("uid", t.id);
         t.profile.putLong("home", (home != null ? home : at).asLong());
         BlockPos post = t.profile.contains("post") ? BlockPos.of(t.profile.getLong("post")) : null;
-        if (post == null || !site.contains(post)) t.profile.remove("post");
+        if (post == null || !site.contains(post)) { t.profile.remove("post"); t.profile.remove("pface"); }
         t.profile.putLong("site", (site.contains(post) ? post : at).asLong());
-        t.profile.putInt("owed", 0);
+        t.profile.putInt("owed", 0); t.profile.remove("warned");
         if (t.profile.getInt("order") == HiredGuard.O_FOLLOW || t.profile.getInt("order") == HiredGuard.O_PATROL && t.profile.getLongArray("route").length < 2) t.profile.putInt("order", HiredGuard.O_GUARD);
-        net.minecraft.world.entity.Entity made;
-        Staff staff;
-        if (t.kind.equals("runner")) { AmmoRunner r = AmmoRunner.create(ow, at, t.owner, t.profile); made = r; staff = r; }
-        else { HiredGuard g = HiredGuard.create(ow, at, t.owner, t.profile.getInt("tier"), t.profile); made = g; staff = g; }
+        net.minecraft.world.entity.Entity made = make(ow, at, t);
         if (made == null || !made.isAddedToLevel()) {
             if (fee > 0) Hooks.deposit.deposit(p, fee, "Garrison replacement refund");
             return false;
         }
-        d.note(made.getUUID(), staff);
+        d.note(made.getUUID(), (Staff) made);
         if (fee > 0) tell(p, ChatFormatting.GREEN, t.name + " reported to " + site.name() + " ($" + String.format("%,d", fee) + ").");
         else tell(p, ChatFormatting.GREEN, t.name + " reported for duty at " + site.name() + ".");
         return true;

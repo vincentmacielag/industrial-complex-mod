@@ -207,10 +207,12 @@ public final class Ship {
         }
         return out;
     }
+    /** The best express bonus there is, as a share of the pay. */
+    public static final double BEST_BONUS = 0.12;
     private static Opt opt(String key, String label, long fee, int secs, boolean contract, boolean ok, String why, String note, long leftTicks) {
         // express: contracts only, and only when the goods really arrive early (within half the time left). Bonus = the fee back + a share of the contract pay.
         boolean early = contract && secs * 20L / speedUp <= leftTicks / 2;
-        double bonus = !early ? 0 : switch (key) { case "heli" -> 0.12; case "truck", "truck_u" -> 0.08; case "drone" -> 0.07; case "train" -> 0.05; default -> 0; };
+        double bonus = !early ? 0 : switch (key) { case "heli" -> BEST_BONUS; case "truck", "truck_u" -> 0.08; case "drone" -> 0.07; case "train" -> 0.05; default -> 0; };
         if (ok && contract && secs * 20L / speedUp > leftTicks) { ok = false; why = "too slow for the deadline"; }
         return new Opt(key, label, fee, secs, bonus, ok, why, note);
     }

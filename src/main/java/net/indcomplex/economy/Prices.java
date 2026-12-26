@@ -297,6 +297,14 @@ public final class Prices {
 
     /** Items worth less than this are left alone: buying cheap in one region and selling in another is part of the game. */
     static final double PROTECT_FROM = 10;
+    /** 042 airdef: whole dollars to charge for one thing bought at a fixed spot or as a reload: list price + 10%, or more when somebody would pay more than that
+     *  today or on one of the next 60 days, so nobody can buy here and sell there. 0 = no price, do not sell. */
+    public static long spotPrice(String id, long day) {
+        double p = base(id) * 1.1;
+        if (p <= 0) return 0;
+        for (long d = day; d <= day + 60; d++) p = Math.max(p, topAny(id, d) * 1.02);
+        return (long) Math.ceil(p);
+    }
     private static double dayMult(Companies.Company c, String id, String cat, long day) {
         return (0.92 + 0.16 * rnd(day, "bid" + c.id(), id)) * MarketEvents.bidMult(c.id(), id, cat, day);
     }
@@ -359,7 +367,8 @@ public final class Prices {
     public static final double USED_SHARE = 0.30;
     /** A pickup, forklift or APC that has been placed before (it carries the hull stamp). */
     public static boolean usedMilitary(ItemStack s) {
-        return !s.isEmpty() && Contracts.used(s) && path(idOf(s.getItem())).matches("pickup_truck|forklift|apc");
+        return !s.isEmpty() && (net.indcomplex.airdef.AirDef.isUsed(s)   // 042: radars, launchers and rounds that were set up before
+                || Contracts.used(s) && path(idOf(s.getItem())).matches("pickup_truck|forklift|apc"));
     }
 
     /** Old list prices: what one taken from an army (hotwired or repainted) is still worth, so stealing pays no more than it did. */

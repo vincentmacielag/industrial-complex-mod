@@ -138,9 +138,10 @@ public final class Contracts {
         p("lockdown_switch", 4, 16, "fdpa", 2, -1);
     }
 
-    public static final String USED = "Orders take new vehicles only, this one has been used.";
+    public static final String USED = "Orders take new goods only, this one has been used.";
     /** a vehicle item that was placed before: packUp and wreckStack put the hull (stampHealth) on it, a freshly built one has nothing */
-    public static boolean used(ItemStack s) { return s.getItem() instanceof net.indcomplex.vehicles.VehicleItem && s.has(net.minecraft.core.component.DataComponents.CUSTOM_DATA); }
+    public static boolean used(ItemStack s) { return s.getItem() instanceof net.indcomplex.vehicles.VehicleItem && s.has(net.minecraft.core.component.DataComponents.CUSTOM_DATA)
+            || net.indcomplex.airdef.AirDef.isUsed(s); }   // 042 airdef: radars, launchers and rounds that were set up before
     /** the player is short of this item and carries a used one of it */
     public static boolean onlyUsed(ServerPlayer p, String item, int minGrade, int qty) {
         if (count(p, item, minGrade) >= qty) return false;
@@ -198,7 +199,7 @@ public final class Contracts {
     }
 
     /** Their orders are left as they were before this fix, old and new (standing order on launcher and radar items). Empty it to drop that. */
-    private static final Set<String> KEEP_AS_IS = Set.of("indcomplex:manpads_missile", "indcomplex:sam_launcher", "indcomplex:radar_dish");
+    private static final Set<String> KEEP_AS_IS = Set.of("indcomplex:manpads_missile");   // 042: launcher and dish have places of their own (OrderSlots) and are handed in; an old order keeps its pay
 
     /** Only what the launch pad takes as payload can be an orbital order: orbited() is all that pays one. */
     static boolean satellite(String item) {
@@ -237,6 +238,10 @@ public final class Contracts {
         c.launchOnly = OrderPay.ship(pl.item) != null;
         long floor = OrderPay.shipFloor(pl.item, c.qty);
         if (floor > 0) c.budget = Math.max(c.budget, (long) Math.ceil(floor * (1.10 + 0.10 * r.nextDouble()) / 100) * 100);
+        // 042 airdef: below (after every bonus: buying one ready-made and handing it in always loses)
+        boolean boom = MarketEvents.has(day, MarketEvents.Type.DEFENSE_BOOST) && (pl.issuer.equals("fdpa") || pl.issuer.equals("ironvale_defense"));
+        long set = net.indcomplex.airdef.AirMake.budget(pl.item, c.qty, (mult - 1.35) / 0.55, boom ? 1.25 : 1);
+        if (set > 0) c.budget = set;
         c.deliverBy = c.closeAt + 3 * ContractBoard.DAY;
         return c;
     }
@@ -263,10 +268,14 @@ public final class Contracts {
     }
     /** The old sum, or goods + fee + equipment bonus where that is more (a high AeroPay/PharmaPay factor is kept). */
     private static double newRaw(Pool pl, int kind, int qty, double mult, long now) {
+        long set = net.indcomplex.airdef.AirMake.budget(pl.item, qty, (mult - 1.35) / 0.55, 1);   // 042: air defense pays by the ready-made price
+        if (set > 0) return set;
         double goods = (double) Prices.base(pl.item) * qty * mult + orderFee(pl, kind, qty, now);
         goods += OrderPay.extra(pl.item);
         return Math.max(oldRaw(pl, kind, qty, mult, now), goods);
     }
+    /** For checks: one full board of its own (the live board is not touched). */
+    static ContractBoard scratch(MinecraftServer s, long day, int firstId) { ContractBoard b = new ContractBoard(); b.nextId = firstId; generate(s, b, day); return b; }
     /** Milliseconds for one full day's orders on an empty scratch board (the live board is not touched). */
     static long timeGenerate(MinecraftServer s, long day) {
         long t = System.nanoTime();

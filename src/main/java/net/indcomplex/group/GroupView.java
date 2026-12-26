@@ -54,7 +54,7 @@ public final class GroupView {
             if (!o.open() || o.waiting.isEmpty()) continue;
             List<Claim> claims = new ArrayList<>(land.deeds);
             claims.addAll(land.exts); claims.addAll(land.lots.values());
-            for (Claim c : claims) if (c.kind == o.claimKind && c.id == o.claimId && b.id.equals(c.biz)) { out.add("Building order " + o.id + ": " + o.waiting); listed.add(o.id); break; }
+            for (Claim c : claims) if (o.on(c) && b.id.equals(c.biz)) { out.add("Building order " + o.id + ": " + o.waiting); listed.add(o.id); break; }
         }
         for (var d : g.deals.values())
             if (!d.paid && d.buyer.equals(b.id) && b.balance < d.price) out.add("Order " + d.id + " cannot be handed over: " + Money.fmt(d.price - b.balance) + " is missing.");

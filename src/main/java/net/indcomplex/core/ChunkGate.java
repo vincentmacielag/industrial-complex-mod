@@ -68,7 +68,7 @@ public final class ChunkGate {
     }
     public static final OutOfTime OUT_OF_TIME = new OutOfTime();
 
-    static int noise(ServerLevel lv, Heightmap.Types type, int x, int z) {
+    public static int noise(ServerLevel lv, Heightmap.Types type, int x, int z) {
         var cs = lv.getChunkSource();
         if (!lv.getServer().isSameThread()) return cs.getGenerator().getBaseHeight(x, z, type, lv, cs.randomState());
         var arr = CACHES.computeIfAbsent(lv, k -> new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap[Heightmap.Types.values().length]);

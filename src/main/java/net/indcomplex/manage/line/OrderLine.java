@@ -70,8 +70,9 @@ public final class OrderLine extends StaffLine {
     /** May this person take the order now? "" = yes. */
     private static String locked(ServerPlayer p, ContractBoard.Contract c) {
         if (EconData.get(p.server).tier(p.getUUID()) < c.tier) return "Needs " + EconData.TIER_NAMES[c.tier] + " reputation";
-        if (!OrderPay.offered(p.server, p, c) || !OrderPay.equipped(p.server, p, c.item)) return "Needs the machine that makes it";
-        return OrderSlots.need(p.server, p, c);
+        String need = OrderSlots.need(p.server, p, c);   // 042: first, it names the machine
+        if (!need.isEmpty()) return need;
+        return !OrderPay.offered(p.server, p, c) || !OrderPay.equipped(p.server, p, c.item) ? "Needs the machine that makes it" : "";
     }
 
     public static java.util.UUID noJobsFor;

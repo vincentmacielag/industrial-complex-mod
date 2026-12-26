@@ -82,7 +82,12 @@ final class TurnkeyCheck {
     static void init() {
         Checks.add("turnkey", r -> {
             if (!r.check("turnkey is switched on", Turnkey.on())) { r.done(); return; }
-            new Run(r).start();
+            new Run(r, PIECES, true).start();
+        });
+        // 042 airdef: the control center alone, in every look: whole room and small room
+        Checks.add("turnkey_ops", r -> {
+            if (!r.check("turnkey is switched on", Turnkey.on())) { r.done(); return; }
+            new Run(r, new String[]{net.indcomplex.airdef.AirDef.CENTER}, false).start();
         });
     }
 
@@ -103,8 +108,11 @@ final class TurnkeyCheck {
         Claim deed;
         int gap = 1;
 
-        Run(Checks.Report r) {
-            this.r = r;
+        final String[] pieces;
+        final boolean launch;
+
+        Run(Checks.Report r, String[] pieces, boolean launch) {
+            this.r = r; this.pieces = pieces; this.launch = launch;
             server = r.server;
             lv = server.overworld();
             p = net.neoforged.neoforge.common.util.FakePlayerFactory.get(lv, new com.mojang.authlib.GameProfile(ID, "TurnkeyBuyer"));
@@ -115,11 +123,12 @@ final class TurnkeyCheck {
         void start() {
             Bank.pay(server, ID, GIVEN, "Self check");
             Install.standIn = p;
-            for (String id : PIECES) {
+            for (String id : pieces) {
                 Catalogue.Piece piece = Catalogue.piece(id);
                 if (!r.check(id + " is on the price list", piece != null)) continue;
                 List<Integer> looks = Looks.of(id).isEmpty() ? List.of(0) : Looks.of(id);
                 steps.add(() -> cancels(piece, looks.get(0)));
+                if (id.equals(net.indcomplex.airdef.AirDef.CENTER)) for (int style : looks) steps.add(() -> chest(piece, style));
                 for (int style : looks) {
                     String look = id + " " + (style == 0 ? "plain" : Looks.name(style));
                     List<Spot> spots = Rooms.spots(lv, id, 0, style);
@@ -127,7 +136,7 @@ final class TurnkeyCheck {
                     for (String set : Install.sets(spots)) facility(piece, style, set, look + (set.isEmpty() ? "" : " " + set));
                 }
             }
-            for (int style : Looks.of("launch_control")) steps.add(() -> launch(style));
+            if (launch) for (int style : Looks.of("launch_control")) steps.add(() -> launch(style));
             steps.add(() -> {
                 for (String n : notes) IndComplex.LOG.info("CHECK turnkey NOTE {}", n);
                 end();
@@ -375,6 +384,47 @@ final class TurnkeyCheck {
                 }
                 clear();
             });
+        }
+
+        /** 042 airdef: a chest in the second cell of a paid station: the station waits, the chest and what is in it stay, Refund pays it back. */
+        private void chest(Catalogue.Piece piece, int style) {
+            String name = piece.id() + " chest, look " + style;
+            ConstructData.Site c = alone(piece, style, name);
+            if (c == null) { clear(); return; }
+            Spot t = spots(c).stream().filter(s -> s.item().endsWith(":" + net.indcomplex.airdef.AirDef.STATION)).findFirst().orElse(null);
+            if (r.check(name + ": there is a place for a station", t != null) && buy(c.id, false, ids(c, List.of(t)), price(List.of(t)), name)) {
+                Placed at = Install.at(server, c, t);
+                BlockPos q = at.max();
+                put.add(q);
+                lv.setBlock(q, Blocks.CHEST.defaultBlockState(), FLAGS);
+                if (lv.getBlockEntity(q) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity box) box.setItem(0, new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND, 7));
+                place(c.id, 0);
+                boolean kept = lv.getBlockEntity(q) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity box && box.getItem(0).getCount() == 7;
+                InstallData.Line l = InstallData.get(server).lines.values().stream().filter(x -> x.site == c.id).findFirst().orElse(null);
+                r.check(name + ": the chest stays and the station waits with a reason", kept && l != null && l.why.contains("Blocked by") && lv.getBlockState(at.min()).isAir(), l == null ? "no line" : l.why);
+                long before = Bank.balance(p), paid = l == null ? -1 : l.paid;
+                String no = l == null ? "" : Install.refund(p, l.id);
+                r.check(name + ": Refund pays it back", no.isEmpty() && Bank.balance(p) - before == paid, no);
+                if (lv.getBlockEntity(q) instanceof net.minecraft.world.level.block.entity.ChestBlockEntity box) box.clearContent();
+            }
+            // 042: a ceiling lamp where the wall display goes: one of a player stays, the hall's own comes down with its chain
+            Spot w = spots(c).stream().filter(s -> s.item().endsWith(":" + net.indcomplex.airdef.AirDef.WALL)).findFirst().orElse(null);
+            if (r.check(name + ": there is a place for the wall display", w != null)) {
+                Placed at = Install.at(server, c, w);
+                List<BlockPos> hung = new ArrayList<>();
+                for (BlockPos q = at.min().above(); q.getY() <= at.max().getY() + 1; q = q.above()) if (lv.getBlockState(q).isAir()) hung.add(q);
+                for (BlockPos q : hung) { put.add(q); lv.setBlock(q, (q == hung.get(0) ? Blocks.LANTERN : Blocks.CHAIN).defaultBlockState(), FLAGS); }
+                r.check(name + ": a player's lamp blocks the display", hung.size() > 4 && !Install.blocked(server, Install.target(server, c), w).isEmpty());
+                for (BlockPos q : hung) { c.pos.add(q); c.state.add(lv.getBlockState(q)); }
+                int own = c.pos.size();
+                r.check(name + ": the hall's own lamp does not", Install.blocked(server, Install.target(server, c), w).isEmpty());
+                if (buy(c.id, false, ids(c, List.of(w)), price(List.of(w)), name)) {
+                    place(c.id, 0);
+                    r.check(name + ": the display hangs, the lamp, its chain and their record are gone", waiting(c.id) == 0 && Spots.filled(lv, at) && hung.stream().noneMatch(q -> lv.getBlockState(q).is(Blocks.CHAIN) || lv.getBlockState(q).is(Blocks.LANTERN) || c.pos.contains(q))
+                            && c.pos.size() == own - hung.size() && c.state.size() == c.pos.size(), hung.size() + " hung");
+                }
+            }
+            clear();
         }
 
         /** Money back: one item by the button, the rest when the building is cancelled halfway. */

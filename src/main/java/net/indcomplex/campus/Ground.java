@@ -84,8 +84,7 @@ final class Ground {
 
     /** The world generator's solid ground at this column (no chunk is read). */
     static int gen(ServerLevel lv, int x, int z) {
-        var cs = lv.getChunkSource();
-        return cs.getGenerator().getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, lv, cs.randomState()) - 1;
+        return ChunkGate.noise(lv, Heightmap.Types.OCEAN_FLOOR_WG, x, z) - 1;   // 042 airdef: remembered, and stops inside ChunkGate.within
     }
 
     static boolean wild(Entity e) {
@@ -96,12 +95,20 @@ final class Ground {
         if (e.isPassenger() || !e.getPassengers().isEmpty()) return false;
         if (e instanceof net.minecraft.world.entity.animal.Bee) return true;
         BlockPos at = e.blockPosition();
-        if (e.level().getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, at.getX(), at.getZ()) > at.getY() + 1) return false;   // in a barn or shed
+        int roof = e.level().getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, at.getX(), at.getZ());
+        if (roof > at.getY() + 1 && !(e.level() instanceof ServerLevel lv && ledge(lv, at, roof))) return false;   // in a barn or shed
         for (BlockPos q : BlockPos.betweenClosed(at.offset(-5, -1, -5), at.offset(5, 1, 5))) {
             BlockState s = e.level().getBlockState(q);
             if (s.is(BlockTags.FENCES) || s.is(BlockTags.FENCE_GATES) || s.is(BlockTags.WALLS)
                     || s.getBlock() instanceof net.minecraft.world.level.block.IronBarsBlock) return false;   // penned: fence, wall, bars or glass panes
         }
+        return true;
+    }
+
+    /** 042 final: the roof over it is the hillside itself (a cave mouth, an overhang), not somebody's barn: only earth, no higher than the generator's ground. */
+    private static boolean ledge(ServerLevel lv, BlockPos at, int roof) {
+        if (roof > gen(lv, at.getX(), at.getZ()) + 2) return false;
+        for (int y = at.getY() + 1; y < roof; y++) { BlockState s = lv.getBlockState(at.atY(y)); if (!soft(s) && !earth(s)) return false; }
         return true;
     }
 

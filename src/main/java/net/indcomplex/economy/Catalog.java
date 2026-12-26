@@ -49,7 +49,10 @@ public final class Catalog {
     private static final Set<String> NEVER_SOLD = Set.of("fighter_jet", "stealth_jet", "helicopter", "attack_helicopter", "transport_helicopter", "heavy_lift_helicopter",
             "jet_engine", "rocket_engine", "orbital_rocket", "recon_satellite", "comms_satellite", "gps_satellite", "patrol_boat", "gunboat", "cargo_freighter",
             "cold_plate", "rack_rails",
-            "silicon_ore", "deepslate_silicon_ore");
+            "silicon_ore", "deepslate_silicon_ore",
+            // 042 airdef: below (ready-made only at the air defense spots and the fit-out crew; "launcher" is on a nation shop's word list)
+            "radar_dish", "sam_launcher", "missile_battery", "array_radar", "interceptor_missile", "airdef_station", "airdef_wall", "ops_chair", "ops_cabinet",
+            "heavy_truck_chassis", "antenna_panel", "radar_processor", "launch_canister", "launcher_turntable");
 
     /** Markup of a supplier for an item (0 = not sold). */
     public static double markup(String sup, String id, long day) {

@@ -30,7 +30,7 @@ public final class SpecialJobs {
             // road vehicles
             "pickup_truck", "forklift", "apc", "car_hatchback", "car_sedan", "car_pickup", "car_van", "car_box_truck", "car_sports", "car_police",
             // second move: defense equipment
-            "aa_gun", "missile_launcher",
+            "aa_gun", "missile_launcher", "sam_launcher",
             // second move: heavy industry, Robotic Assembly Line only
             "power_plant_kit",
             "steam_turbine_set_s", "steam_turbine_set_m", "steam_turbine_set_l", "gas_turbine_set_s", "gas_turbine_set_m", "gas_turbine_set_l",
@@ -40,7 +40,7 @@ public final class SpecialJobs {
 
     /** The job as machines run it. The price table keeps reading the declared job, so a move never changes a price. */
     static Job place(Job j) {
-        boolean cell = j.id().equals("aa_gun") || j.id().equals("missile_launcher");
+        boolean cell = j.id().equals("aa_gun") || j.id().equals("missile_launcher") || j.id().equals("sam_launcher");
         boolean robot = !cell && LEFT_BAY.indexOf(j.id()) >= LEFT_BAY.indexOf("power_plant_kit");
         if (!cell && !robot) return j;
         return new Job(j.id(), j.output(), j.outCount(), cell ? MachineType.Kind.MUNITIONS : MachineType.Kind.ASSEMBLY,

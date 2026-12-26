@@ -31,6 +31,8 @@ public final class MilData extends SavedData {
         public int id, tier, w, d; public String nation, kind; public BlockPos center = BlockPos.ZERO, groundSpawn, airSpawn;
         public final List<Slot> slots = new ArrayList<>();
         public final List<BlockPos> alarmLamps = new ArrayList<>(), floodLamps = new ArrayList<>(), gateClosed = new ArrayList<>(), gateOpen = new ArrayList<>();
+        /** 042 airdef: where this base's radar dishes stand or stood; none standing = its SAMs see less far */
+        public final java.util.Set<BlockPos> dishes = new java.util.LinkedHashSet<>();
         public long alertUntil; public UUID alertVehicle; public BlockPos alertPos;
         public String name() { String n = nation == null ? "" : Character.toUpperCase(nation.charAt(0)) + nation.substring(1).replace('_', ' '); return kind.equals("base") ? n + " air base" : n + " " + new String[]{"", "checkpoint", "watch post", "fortified outpost", "forward base"}[Math.max(1, Math.min(4, tier))]; }
         static long[] arr(List<BlockPos> l) { long[] a = new long[l.size()]; for (int i = 0; i < a.length; i++) a[i] = l.get(i).asLong(); return a; }
@@ -40,6 +42,7 @@ public final class MilData extends SavedData {
             if (groundSpawn != null) t.putLong("gs", groundSpawn.asLong()); if (airSpawn != null) t.putLong("as", airSpawn.asLong());
             t.put("al", new LongArrayTag(arr(alarmLamps))); t.put("fl", new LongArrayTag(arr(floodLamps))); t.put("gc", new LongArrayTag(arr(gateClosed))); t.put("go", new LongArrayTag(arr(gateOpen)));
             ListTag l = new ListTag(); for (Slot s : slots) l.add(s.save()); t.put("slots", l);
+            if (!dishes.isEmpty()) t.put("dish", new LongArrayTag(arr(new ArrayList<>(dishes))));   // 042 airdef
             return t;
         }
         static Site load(CompoundTag t) {
@@ -47,6 +50,7 @@ public final class MilData extends SavedData {
             if (t.contains("gs")) s.groundSpawn = BlockPos.of(t.getLong("gs")); if (t.contains("as")) s.airSpawn = BlockPos.of(t.getLong("as"));
             read(s.alarmLamps, t.getLongArray("al")); read(s.floodLamps, t.getLongArray("fl")); read(s.gateClosed, t.getLongArray("gc")); read(s.gateOpen, t.getLongArray("go"));
             ListTag l = t.getList("slots", Tag.TAG_COMPOUND); for (int i = 0; i < l.size(); i++) s.slots.add(Slot.load(l.getCompound(i)));
+            for (long v : t.getLongArray("dish")) s.dishes.add(BlockPos.of(v));   // 042 airdef
             return s;
         }
     }

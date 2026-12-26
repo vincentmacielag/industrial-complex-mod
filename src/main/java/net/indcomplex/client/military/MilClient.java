@@ -51,6 +51,16 @@ public final class MilClient {
             RenderCtx c = new RenderCtx(ps, buf, light);
             ps.pushPose();
             c.translate(8, 0, 8);
+            var mesh = MeshDraw.pick("radar_dish");
+            if (mesh != null) {
+                boolean far = MeshDraw.far(c, 40), blink = (long) t % 40 < 6;
+                MeshDraw.part(c, mesh, far, "base");
+                c.rotate(1, t % 60f * 6f, 0, 0, 0);
+                MeshDraw.part(c, mesh, far, "head");
+                MeshDraw.part(c, mesh, far, "lamp", blink ? 0xFFFF4030 : 0xFF5A2020, blink);
+                ps.popPose();
+                return;
+            }
             c.sprite("cast_iron").cylinder(1, 0, 6, 0, 14, 12, 12);                // drive housing
             c.sprite("paint_dark").cylinder(1, 0, 14, 0, 9, 6, 12);
             c.push().rotate(1, t * 6f, 0, 0, 0);                                    // 1 rev per 3 s
@@ -69,6 +79,7 @@ public final class MilClient {
         }
         @Override public AABB getRenderBoundingBox(Gear.RadarBE be) { return new AABB(be.getBlockPos()).inflate(8, 8, 8); }
         @Override public boolean shouldRenderOffScreen(Gear.RadarBE be) { return true; }
+        @Override public int getViewDistance() { return 128; }
     }
 
     // ---------------------------------------------------------------- AA gun + SAM launcher
@@ -137,6 +148,7 @@ public final class MilClient {
             c.push().rotate(0, be.pitch, -30, 56, 0);
             float rec = be.recoil > 0 ? be.recoil * 2f : 0;
             for (int ix = -1; ix <= 1; ix += 2) for (int iy = 0; iy < 2; iy++) {
+                if (be.rounds >= 0 && iy * 2 + (ix > 0 ? 1 : 0) >= be.rounds) continue;
                 float cx = ix * 12, cy = 62 + iy * 24;
                 c.sprite("paint_light").cylinder(2, -30 + cx, cy, 70 + rec, 10, 150, 10);   // canister, 9 m
                 c.sprite("paint_dark").cylinder(2, -30 + cx, cy, 148 + rec, 10.5f, 4, 10);  // end ring
@@ -145,9 +157,11 @@ public final class MilClient {
             c.pop();
             c.pop();
         }
+        private static final String[] TUBES = {"tube_1", "tube_2", "tube_3", "tube_4"};
         /** Turning centre x = -30, tilt axis y = 56, as in the box drawing; the rams reach from the turntable (43, 20) to the frame (50.5, 60). */
         static void samMesh(RenderCtx c, Gear.TurretBE be, Mesh mesh, boolean far) {
             MeshDraw.part(c, mesh, far, "base");
+            MeshDraw.part(c, mesh, far, "lamp", be.rounds < 0 ? 0xFF6A7060 : be.rounds > 0 ? 0xFF40FF60 : 0xFFFF3020, be.rounds >= 0);
             c.push().translate(-30, 0, 0).rotate(1, -be.yaw, 0, 0, 0);
             MeshDraw.part(c, mesh, far, "turret");
             float pitch = Mth.clamp(be.pitch, -90f, -5f), a = pitch * Mth.DEG_TO_RAD;   // lower, and the canisters would lie in the truck
@@ -162,11 +176,14 @@ public final class MilClient {
             }
             c.rotate(0, pitch, 0, 56, 0);
             MeshDraw.part(c, mesh, far, "frame");
-            MeshDraw.moved(c, mesh, far, "pack", 0, 0, be.recoil > 0 ? be.recoil * 2f : 0);
+            c.translate(0, 0, be.recoil > 0 ? be.recoil * 2f : 0);
+            MeshDraw.part(c, mesh, far, "pack");
+            for (int i = 0; i < 4; i++) if (be.rounds < 0 || i < be.rounds) MeshDraw.part(c, mesh, far, TUBES[i]);   // a fired tube is gone
             c.pop();
         }
         @Override public AABB getRenderBoundingBox(Gear.TurretBE be) { return new AABB(be.getBlockPos()).inflate(14, 14, 14); }
         @Override public boolean shouldRenderOffScreen(Gear.TurretBE be) { return true; }
+        @Override public int getViewDistance() { return 128; }
     }
 
     // ---------------------------------------------------------------- SAM missile (6 m)

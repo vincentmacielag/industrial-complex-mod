@@ -171,7 +171,12 @@ public final class MunitionsCellModel implements MachineModel {
                 taper(r, in(q, 0.75f, 0.85f), 20, 24, 3.4f, 2.6f, "steel_bare", 0xFFFFFFFF);
                 fins(r, in(q, 0.85f, 1), 25, 33, 2.6f, 4, "steel_bare", 0xFFA0A8B0);
             }
-            case "tactical_missile", "anti_ship_missile" -> missile(r, q);
+            case "tactical_missile", "anti_ship_missile", "interceptor_missile" -> missile(r, q);
+            case "sam_launcher" -> {   // 042: four tubes over a base, one after the other
+                r.sprite("paint_dark").noTint().box(30, 5, 27, 62, 8, 41);
+                for (int i = 0; i < 4; i++) tube(r, in(q, 0.1f + i * 0.2f, 0.28f + i * 0.2f), 24, 68 - i * 5, 2.4f + i * 1.3f, "paint_olive", 0xFFFFFFFF);
+                tube(r, in(q, 0.9f, 1), 26, 29, 6.8f, "paint_yellow", 0xFFFFFFFF);
+            }
             default -> {   // nothing chosen: an empty casing waits on the cradle
                 saddle(r, 30, 5.5f); saddle(r, 62, 5.5f);
                 tube(r, 1, 22, 70, 5.5f, "steel_bare", 0xFFA8AEB8);
@@ -340,6 +345,8 @@ public final class MunitionsCellModel implements MachineModel {
         String name = switch (id) {
             case "tactical_missile" -> "MISSILE";
             case "anti_ship_missile" -> "ANTI-SHIP";
+            case "interceptor_missile" -> "INTERCEPT";
+            case "sam_launcher" -> "SAM";
             case "solid_rocket_motor" -> "MOTOR";
             case "guidance_unit" -> "GUIDANCE";
             case "warhead" -> "WARHEAD";

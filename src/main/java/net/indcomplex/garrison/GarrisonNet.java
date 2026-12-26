@@ -85,8 +85,8 @@ public final class GarrisonNet {
         }
         for (GarrisonData.Ticket k : d.tickets) if (me.equals(k.owner)) {
             CompoundTag s = new CompoundTag();
-            s.putString("kind", "wait"); s.putUUID("id", k.id); s.putString("line", k.paid > 0 ? k.name + " (" + k.kind + "): paid, waits for site. Dismiss = refund"   // sitesec
-                    : k.name + " (" + k.kind + "): back in " + Math.max(0, (k.readyAt - ow.getGameTime()) / 20) + " s, fee $" + Respawns.fee(k.kind, k.profile));
+            s.putString("kind", "wait"); s.putUUID("id", k.id); s.putString("line", k.paid > 0 ? k.name + " (" + GuardSites.title(k.kind, k.profile.getInt("tier")) + "): paid, waits for site. Dismiss = refund"   // sitesec
+                    : k.name + " (" + GuardSites.title(k.kind, k.profile.getInt("tier")) + "): back in " + Math.max(0, (k.readyAt - ow.getGameTime()) / 20) + " s, fee $" + Respawns.fee(k.kind, k.profile));
             staff.add(s);
         }
         t.put("staff", staff);
@@ -102,10 +102,10 @@ public final class GarrisonNet {
                 for (CompoundTag r : d.roster.values()) if (r.contains("s") && x.contains(BlockPos.of(r.getLong("s"))) && GuardSites.shares(x, r.getUUID("o"))) {
                     boolean own = me.equals(r.getUUID("o"));
                     if (own) wages += r.getInt("w");
-                    who.add(net.minecraft.nbt.StringTag.valueOf((r.getString("k").equals("runner") ? "Runner " : "Guard ") + r.getString("n") + (own ? ", $" + r.getInt("w") + "/day" : " (a partner's)")));
+                    who.add(net.minecraft.nbt.StringTag.valueOf(job(r.getString("k")) + " " + r.getString("n") + (own ? ", $" + r.getInt("w") + "/day" : " (a partner's)")));
                 }
                 for (GarrisonData.Ticket k : d.tickets) if (x.contains(k.anchor()) && GuardSites.shares(x, k.owner))
-                    who.add(net.minecraft.nbt.StringTag.valueOf((k.kind.equals("runner") ? "Runner " : "Guard ") + k.name + (k.paid > 0 ? ": reports when loaded" : ": replacement coming")));
+                    who.add(net.minecraft.nbt.StringTag.valueOf(job(k.kind) + " " + k.name + (k.paid > 0 ? ": reports when loaded" : ": replacement coming")));
                 s.put("who", who); s.putInt("wages", wages);
                 sites.add(s);
             }
@@ -134,7 +134,13 @@ public final class GarrisonNet {
         PacketDistributor.sendToPlayer(p, new State(t));
     }
 
-    private static void act(ServerPlayer p, CompoundTag a) {
+    /** milbase: what the site list calls somebody. */
+    private static String job(String kind) {
+        net.indcomplex.milbase.CrewRole role = net.indcomplex.milbase.CrewRole.of(kind);
+        return role != null ? role.label : kind.equals("runner") ? "Runner" : "Guard";
+    }
+
+    static void act(ServerPlayer p, CompoundTag a) {
         String what = a.getString("a");
         if (what.equals("deposit") || what.equals("withdraw")) { dumpAct(p, a, what); return; }
         ServerLevel ow = p.server.overworld();
@@ -152,18 +158,39 @@ public final class GarrisonNet {
                     if (me.equals(e.getValue().getUUID("o")) && (a.getBoolean("all") || (a.hasUUID("id") && a.getUUID("id").equals(e.getKey())))) targets.add(Map.entry(e.getKey(), e.getValue()));
                 if (what.equals("dismiss") && a.getBoolean("all")) return;
                 List<BlockPos> route = null;
+                // 042: an order never ends in silence
+                boolean order = what.equals("order");
+                if (!what.equals("dismiss") && targets.isEmpty()) {
+                    say(p, a.getBoolean("all") ? "[Garrison] No guard has reported for duty yet." : a.hasUUID("id") ? "[Garrison] That guard has not reported yet. He takes orders once he is at his site."
+                            : "[Garrison] Pick a guard first: press the small box left of his name, or set it to ALL guards.");
+                    break;
+                }
+                java.util.Set<BlockPos> used = new java.util.HashSet<>();
+                for (var e : d.roster.entrySet())   // the spots others already stand on
+                    if (order && targets.stream().noneMatch(x -> x.getKey().equals(e.getKey())) && ow.getEntity(e.getKey()) instanceof HiredGuard h && h.posted() && h.profile().contains("post"))
+                        used.add(BlockPos.of(h.profile().getLong("post")));
+                int obeyed = 0, away = 0, other = 0;
+                String name = "";
                 for (var e : targets) {
                     Entity en = ow.getEntity(e.getKey());
+                    if (order && en == null) away++; else if (order && !(en instanceof HiredGuard)) other++;
                     if (what.equals("dismiss")) {
-                        if (en instanceof Staff s) s.dismiss(); else { d.dismissed.add(e.getKey()); d.forget(e.getKey()); d.setDirty(); }
+                        if (en instanceof Staff s) s.dismiss(); else { d.dismissed.add(e.getKey()); d.forget(e.getKey()); d.setDirty(); net.indcomplex.milbase.Posts.release(p.server, e.getKey()); }
                     } else if (en instanceof HiredGuard g && g.isAlive()) {
                         if (what.equals("upgrade")) { if (!upgrade(p, g, a.getString("what"))) break; }
                         else {
                             String o = a.getString("o");
                             if (GuardSites.on() && (o.equals("post") || o.equals("patrol"))) {
                                 if (o.equals("patrol") && route == null) for (ItemStack s : p.getInventory().items) if (s.getItem() instanceof GuardRadioItem && GuardRadioItem.route(s).size() >= 2) { route = GuardRadioItem.route(s); break; }
-                                boolean done = o.equals("post") ? p.level() == ow && g.orderGuard(Garrison.freeSpot(ow, p.blockPosition())) : route != null && g.orderPatrol(route);
+                                boolean done;
+                                if (o.equals("post")) {
+                                    BlockPos spot = postSpot(ow, p.blockPosition(), used);
+                                    done = p.level() == ow && g.orderStand(spot, p.getDirection());
+                                    if (done) used.add(spot);
+                                } else done = route != null && g.orderPatrol(route);
                                 if (!done) { say(p, "[Garrison] " + (!g.orderRefused.isEmpty() ? g.orderRefused : o.equals("post") ? "Stand on your own land to set a post." : "Patrol: carry a Guard Radio with 2 to 8 points clicked on your own land.")); break; }
+                                net.indcomplex.milbase.Posts.release(p.server, e.getKey());   // milbase
+                                obeyed++; name = e.getValue().getString("n");
                                 d.note(e.getKey(), g); continue;
                             }
                             if (o.equals("follow")) g.orderFollow();
@@ -174,8 +201,16 @@ public final class GarrisonNet {
                                 if (route == null || !g.orderPatrol(route)) { say(p, "[Garrison] Patrol: carry a Guard Radio with 2 to 8 points clicked on your deed land."); break; }
                             }
                         }
+                        if (what.equals("order") && !g.posted()) net.indcomplex.milbase.Posts.release(p.server, e.getKey());   // milbase
+                        if (order) { obeyed++; name = e.getValue().getString("n"); }
                         d.note(e.getKey(), g);
                     }
+                }
+                if (order) {
+                    String o = a.getString("o"), who = obeyed == 1 ? name : obeyed + " guards";
+                    if (obeyed > 0) say(p, "[Garrison] " + who + ": " + switch (o) { case "post" -> "on the way to this spot"; case "patrol" -> "on patrol"; case "follow" -> "following you"; default -> "looking for a gun to man"; } + ".");
+                    if (away > 0) say(p, "[Garrison] " + (away == 1 ? "One guard is" : away + " guards are") + " too far away to hear you. Go to the site first, then give the order.");
+                    if (other > 0) say(p, "[Garrison] Ammo runners take no orders. They work on their own.");
                 }
             }
             default -> {}
@@ -201,6 +236,16 @@ public final class GarrisonNet {
 
     private static final java.util.Map<UUID, Long> lastHire = new java.util.HashMap<>();
     /** A double click is one hire, not two payments. */
+    /** 042: the free spot nearest to the player that nobody else was just sent to. */
+    static BlockPos postSpot(ServerLevel lv, BlockPos at, java.util.Set<BlockPos> used) {
+        for (int r = 0; r <= 5; r++) for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
+            if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+            BlockPos q = Garrison.freeSpot(lv, at.offset(dx, 0, dz));
+            if (!used.contains(q)) return q;
+        }
+        return Garrison.freeSpot(lv, at);
+    }
+
     static boolean tooSoon(UUID who, long now) {
         Long was = lastHire.get(who);
         if (was != null && now >= was && now - was < 10) return true;

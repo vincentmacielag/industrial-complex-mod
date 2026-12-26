@@ -23,6 +23,8 @@ public final class InstallData extends SavedData {
     public static final class Line {
         public int id, site, order, slot;     // site = standing or ordered construction site; else campus order + slot
         public String piece = "", spot = "", item = "", why = "";
+        /** 042: part of a whole operations room: one line in the chat for all of it */
+        public boolean room;
         public long paid;                      // list price plus installation fee
         public Account account;
     }
@@ -40,7 +42,7 @@ public final class InstallData extends SavedData {
             CompoundTag c = (CompoundTag) x;
             Line l = new Line();
             l.id = c.getInt("id"); l.site = c.getInt("site"); l.order = c.getInt("order"); l.slot = c.getInt("slot");
-            l.piece = c.getString("piece"); l.spot = c.getString("spot"); l.item = c.getString("item"); l.why = c.getString("why");
+            l.piece = c.getString("piece"); l.spot = c.getString("spot"); l.item = c.getString("item"); l.why = c.getString("why"); l.room = c.getBoolean("room");
             l.paid = c.getLong("paid"); l.account = Account.load(c.getCompound("account"));
             d.lines.put(l.id, l);
         }
@@ -53,7 +55,7 @@ public final class InstallData extends SavedData {
         for (Line l : lines.values()) {
             CompoundTag c = new CompoundTag();
             c.putInt("id", l.id); c.putInt("site", l.site); c.putInt("order", l.order); c.putInt("slot", l.slot);
-            c.putString("piece", l.piece); c.putString("spot", l.spot); c.putString("item", l.item); c.putString("why", l.why);
+            c.putString("piece", l.piece); c.putString("spot", l.spot); c.putString("item", l.item); c.putString("why", l.why); if (l.room) c.putBoolean("room", true);
             c.putLong("paid", l.paid); c.put("account", l.account.save());
             all.add(c);
         }

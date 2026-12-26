@@ -35,7 +35,7 @@ public final class FlightData extends SavedData {
     /** money paid for a flight that has not arrived yet. from = where the riders and helicopter go back to */
     public record Fare(int id, UUID payer, String biz, long amount, String label, int heli, long from, List<UUID> riders) {}
 
-    /** a paid pad the crew is still laying. cursor = columns levelled, then deck rows laid */
+    /** a paid pad the crew is still laying. kind = the land's kind, or "air:..." for an air defense unit (AirSpots.kind). cursor = columns levelled, then deck rows laid */
     public record Build(long base, String kind, int claim, UUID owner, String biz, UUID payer, String payBiz, long amount, boolean level, int cursor, int[] was) {}
 
     public final Map<Long, Build> builds = new LinkedHashMap<>();

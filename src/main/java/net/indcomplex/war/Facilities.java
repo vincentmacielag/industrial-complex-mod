@@ -126,7 +126,7 @@ public final class Facilities {
     }
 
     /** Deed claims of one owner (and one company) that touch are one group, its oldest claim first. Everything else stays alone. */
-    static List<List<Claim>> merge(List<Claim> claims) {
+    public static List<List<Claim>> merge(List<Claim> claims) {
         List<Claim> todo = new ArrayList<>(claims);
         todo.sort(Comparator.comparingInt(c -> c.id));
         List<List<Claim>> out = new ArrayList<>();

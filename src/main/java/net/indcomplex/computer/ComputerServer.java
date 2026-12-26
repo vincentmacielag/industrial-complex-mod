@@ -45,7 +45,7 @@ public final class ComputerServer {
 
     public static final int MAX_QTY = 999;
     /** Never orderable by robots. */
-    private static final Set<String> NEVER = Set.of("manpads_missile", "manpads", "sam_launcher", "radar_dish");
+    private static final Set<String> NEVER = Set.of("manpads_missile", "manpads");
     private static final List<String> METHODS = List.of("", "drone", "truck", "train", "heli", "ship");
 
     /** True when the item can be put in as a new order (also used by the screen to build its list). */

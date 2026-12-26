@@ -38,7 +38,7 @@ public final class MachineContracts {
     private MachineContracts() {}
 
     /** Contract goods this display never names. */
-    private static final Set<String> HIDDEN = Set.of("indcomplex:manpads_missile", "indcomplex:manpads", "indcomplex:sam_launcher", "indcomplex:radar_dish");
+    private static final Set<String> HIDDEN = Set.of("indcomplex:manpads_missile", "indcomplex:manpads");
     private static final int MAX_LINES = 64, DEPTH = 6;
 
     /** Set by the client at startup; stays a no-op on a dedicated server. */

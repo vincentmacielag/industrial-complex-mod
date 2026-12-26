@@ -587,6 +587,7 @@ public final class EconNet {
         t.put("clients", net.indcomplex.clients.ClientView.state(p));
         t.putLong("shipWait", OrderSlots.msToNextSlot(p.server, false));
         t.putLong("airWait", OrderSlots.msToNextSlot(p.server, true));
+        t.putLong("airdefWait", OrderSlots.msToNextSlot(p.server, OrderSlots.Group.AIRDEF));   // 042
 
         // exchange
         ListTag ex = list();

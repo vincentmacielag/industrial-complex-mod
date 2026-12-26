@@ -152,6 +152,28 @@ public final class Land {
         return s.done();
     }
 
+    // 042 milsite: below
+    public static Found nextToLand(ServerPlayer p, LandSize size) {
+        ServerLevel ow = p.server.overworld();
+        Search s = new Search(p, size);
+        String biz = Business.payerOf(p);
+        long end = System.nanoTime() + SEARCH;
+        List<Claim> mine = new ArrayList<>(PropertyData.get(ow).deeds);
+        mine.removeIf(c -> !p.getUUID().equals(c.owner) || !biz.equals(c.biz));
+        mine.sort(Comparator.comparingLong(c -> Math.abs((long) (c.x0 + c.x1) / 2 - p.getBlockX()) + Math.abs((long) (c.z0 + c.z1) / 2 - p.getBlockZ())));
+        int side = size.side, half = side / 2;
+        for (Claim c : mine) {
+            int[] xs = {c.x0, c.x1 + 1 - side, (c.x0 + c.x1 + 1 - side) / 2}, zs = {c.z0, c.z1 + 1 - side, (c.z0 + c.z1 + 1 - side) / 2};
+            for (int i = 0; i < 3; i++) for (int[] t : new int[][]{{c.x1 + 1, zs[i]}, {c.x0 - side, zs[i]}, {xs[i], c.z1 + 1}, {xs[i], c.z0 - side}}) {
+                if (System.nanoTime() > end || s.taken() >= 5) return s.done();
+                Area a = size.at(t[0] + half, t[1] + half);
+                Area b = Area.of(c);
+                if (a.x0() <= b.x1() + 1 && b.x0() <= a.x1() + 1 && a.z0() <= b.z1() + 1 && b.z0() <= a.z1() + 1 && !a.intersects(b)) consider(s, a);
+            }
+        }
+        return s.done();
+    }
+
     /** "Find free land": the nearest few parcels that pass, around near. */
     public static Found findFree(ServerPlayer p, LandSize size, BlockPos near) { return findFree(p, size, near, false); }
 

@@ -60,6 +60,11 @@ public final class VehicleLineModel implements MachineModel {
                     new float[]{7, -15}, 10.5f, 5.5f, 5, new float[0][], -15, 12);
             case "apc" -> new Spec("APC", Kind.APC, 0xFF6B7048, 0.95f, 46, 22.5f, 17, 31, 28, 27, -46, -46,
                     new float[]{37, 13, -13, -37}, 22, 7.5f, 5.5f, new float[0][], -28, 15);
+            // 042 airdef: below (the truck without and with what it carries)
+            case "heavy_truck_chassis" -> new Spec("TRUCK CHASSIS", Kind.CAR, 0xFF5F6B45, 0.95f, 43, 16.2f, 20, 32, 20, 12, -13, -15,
+                    new float[]{28, -26}, 13.4f, 6.6f, 5.6f, new float[][]{{-12, 1}, {2, 18}}, 32, 15);
+            case "array_radar", "missile_battery" -> new Spec(id.equals("array_radar") ? "RADAR TRUCK" : "MISSILE TRUCK", Kind.BOX, 0xFF5F6B45, 0.76f, 63, 19.5f, 28, 48, 62, 62, 36, 36,
+                    new float[]{48, -34}, 16.5f, 8.3f, 7.5f, new float[][]{{39, 58}}, 50, 19);
             default -> new Spec("SEDAN", Kind.CAR, 0xFF2A5FA8, 1.15f, 37.5f, 14.8f, 14.5f, 23, 9, 5, -11, -14.5f,
                     new float[]{24, -23}, 12.3f, 5.4f, 5, FOUR, 26, 12);
         };

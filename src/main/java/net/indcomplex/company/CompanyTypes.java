@@ -33,13 +33,16 @@ public final class CompanyTypes {
             new Type("energy", "Energy", List.of("power_cell", "generator_set_m", "gas_blade_set_m", "nozzle_ring_m")),
             new Type("marine", "Shipbuilding", List.of("welded_hull_section", "propeller", "hull_plate", "marine_engine")),
             new Type("auto", "Automotive", List.of("brake_rotor", "flywheel", "gearbox_housing", "roll_cage_tubes", "vehicle_fender")),
-            new Type("retail", "Retail", List.of("gear_fidget", "desk_dragon", "rocket_model")));
+            new Type("retail", "Retail", List.of("gear_fidget", "desk_dragon", "rocket_model")),
+            new Type("security", "Private security", List.of()));   // 042 milbase: works through its bases and contracts
 
     public static Type byId(String id) {
         if ("holding".equals(id)) return new Type("holding", "Parent company", List.of());
         for (Type t : ALL) if (t.id.equals(id)) return t;
         return ALL.get(0);
     }
+    /** The kinds a player can pick now. */
+    public static List<Type> offered() { return net.indcomplex.core.Lanes.on("milbase") ? ALL : ALL.stream().filter(t -> !t.id.equals("security")).toList(); }
     public static boolean exists(String id) { for (Type t : ALL) if (t.id.equals(id)) return true; return false; }
 
     /** The kind of one company ("" = general). */

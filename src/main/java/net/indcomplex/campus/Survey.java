@@ -71,7 +71,7 @@ final class Survey {
             if (o.works()) { Works.floor(o, s); continue; }
             s.floorY = y;
             if (s.kind.equals("building") || s.kind.equals("foundation")) {
-                var plan = Builds.piece(run.lv, s.piece, s.tier, s.style, s.rot, s.cx, s.cz, y);
+                var plan = Stepper.plan(run.lv, s);
                 s.templateVersion = plan == null ? 0 : Work.version(plan);
             }
         }
@@ -131,12 +131,29 @@ final class Survey {
         o.logs = logs.stream().mapToLong(Long::longValue).toArray();
     }
 
+    static String wayIn(net.minecraft.server.level.ServerLevel lv, Order o) {
+        if (o.works() || o.water()) return "";
+        int sea = ChunkGate.sea(lv);
+        String[] sides = {"south", "west", "north", "east"};
+        for (Slot s : o.slots) {
+            if (!s.kind.equals("road")) continue;
+            int f = o.front & 3, x = (s.x0 + s.x1) / 2, z = (s.z0 + s.z1) / 2;
+            if (f == 0 && s.z1 >= o.z1) z = o.z1; else if (f == 1 && s.x0 <= o.x0) x = o.x0; else if (f == 2 && s.z0 <= o.z0) z = o.z0; else if (f == 3 && s.x1 >= o.x1) x = o.x1; else continue;
+            int g = o.gen[Work.index(o, x, z)], off = o.floorY - g;
+            if (g < sea - 1) return "The road out on the " + sides[f] + " side ends at water. Turn the front to drive in and out.";
+            if (Math.abs(off) > CrewRates.SLOPE) return "The road out on the " + sides[f] + " side ends " + Math.abs(off) + " blocks " + (off > 0 ? "above" : "below") + " the ground, too steep to drive. Turn the front.";
+        }
+        return "";
+    }
+
     private static void done(Stepper.Run run, Order o) {
         o.state = Order.State.REVIEW;
         o.cursor = 0;
         o.waiting = "Waiting: look at what gets removed and the price, then press Confirm.";
         String left = Stepper.leftAlone(o);
         if (!left.isEmpty()) o.note = (o.note + " " + left).trim();
+        String out = wayIn(run.lv, o);
+        if (!out.isEmpty()) o.note = (o.note + " " + out).trim();
         ServerPlayer p = run.lv.getServer().getPlayerList().getPlayer(o.account.player());
         if (p != null) p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Builders] The survey is finished. Open Sites on your tablet to see the price and confirm."));
     }

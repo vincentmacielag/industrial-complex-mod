@@ -17,6 +17,13 @@ import java.util.function.Function;
 public final class Busy {
     private Busy() {}
     private static final List<Function<Claim, String>> HOLDERS = new CopyOnWriteArrayList<>();
+    private static final java.util.Map<Function<Claim, String>, Function<Claim, String>> MOVES = new java.util.concurrent.ConcurrentHashMap<>();
+    public static void add(Function<Claim, String> sell, Function<Claim, String> move) { MOVES.put(sell, move); HOLDERS.add(sell); }
+    /** 042: for a move to or from a company; why() is for a sale. */
+    public static String whyMove(Claim c) {
+        for (var h : HOLDERS) { String s = MOVES.getOrDefault(h, h).apply(c); if (s != null) return s; }
+        return null;
+    }
     /** holder: null = free, else one sentence saying what to do first. */
     public static void add(Function<Claim, String> holder) { HOLDERS.add(holder); }
     public static String why(Claim c) {

@@ -15,11 +15,15 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 
 /** Daily wage of one hired person (game days). Unpaid: one warning, then they quit. Offline owners pay at the next login. */
-final class Payroll {
-    long lastDay = -1; int owed; private int warned;
+public final class Payroll {
+    public long lastDay = -1; public int owed;
+    /** Days owed when the owner was told; saved with the person where not being paid stops the work (control center crew). */
+    public int warned;
+    /** The owner was here and could not pay. */
+    public boolean unpaid() { return warned > 0; }
 
     /** Call about once a second. Returns true when the person should quit. */
-    boolean tick(ServerLevel sl, Staff s) {
+    public boolean tick(ServerLevel sl, Staff s) {
         long day = net.indcomplex.core.Days.of(sl);
         if (lastDay < 0 || day < lastDay) lastDay = day;
         if (day > lastDay) { owed += (int) Math.min(30, day - lastDay); lastDay = day; }
@@ -29,7 +33,7 @@ final class Payroll {
     }
 
     /** The owner is here: take what is owed. True when the person should quit. */
-    boolean pay(ServerPlayer p, Staff s) {
+    public boolean pay(ServerPlayer p, Staff s) {
         if (Hooks.charge.charge(p, (long) owed * s.wage(), "Garrison wages: " + s.rosterName())) { owed = 0; warned = 0; return false; }
         if (GuardSites.on() && s.wage() > 0) {
             int days = (int) Math.min(owed, Hooks.balance.balance(p) / s.wage());

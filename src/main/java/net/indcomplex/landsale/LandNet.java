@@ -79,20 +79,22 @@ public final class LandNet {
                 send(p, "said", t);
                 send(p, "quote", quoted(p, size, x, z));
             }
-            case "find", "dock" -> {
-                boolean dock = action.equals("dock");
-                Land.Found f = dock ? Land.nextToDock(p, size) : Land.findFree(p, size, new BlockPos(x, 0, z));
+            case "find", "dock", "mine" -> {
+                boolean dock = action.equals("dock"), mine = action.equals("mine");
+                Land.Found f = mine ? Land.nextToLand(p, size) : dock ? Land.nextToDock(p, size) : Land.findFree(p, size, new BlockPos(x, 0, z));
                 List<Area> found = f.spots();
                 CompoundTag t = new CompoundTag();
                 ListTag l = new ListTag();
                 for (Area a : found) l.add(a.toTag());
                 t.put("spots", l);
                 t.putBoolean("wait", f.waiting());
+                if (mine && Land.parcelsOf(p).isEmpty() && found.isEmpty()) { t.putString("say", "You own no land yet. Buy a first plot, then this shows what is free beside it."); send(p, "spots", t); return; }
                 boolean owns = !dock || PropertyData.get(ow).exts.stream().anyMatch(c -> "drydock".equals(c.lotKind) && c.owner != null && c.isMember(p.getUUID()));
                 t.putString("say", !owns ? "You own no dock yet." : f.waiting() ? "Still checking the ground, one moment."
                         : !found.isEmpty() ? "Press a number to look at that square." + (f.poor() ? " You cannot pay for all of these yet." : "")
                                 + (f.unseen() ? " Some are on land nobody has visited: what stands there is only known once you go." : "")
                         : f.why() != null ? f.why()
+                        : mine ? "No free square of this size touches your land. Try another size, or pay the way that land was paid."
                         : dock ? "There is no free land of this size beside your dock. A headquarters can stand on the dock lot itself."
                         : "No free square found near the middle of the map view. Move the view and press Find again.");
                 send(p, "spots", t);
@@ -174,6 +176,7 @@ public final class LandNet {
             if (near.size() >= 400 || !view.intersects(Area.of(c)) || c.isMember(p.getUUID())) continue;
             near.add(Area.of(c).toTag());
         }
+        t.putString("joins", net.indcomplex.campus.SiteLand.joins(ow, p.getUUID(), Business.payerOf(p), a));   // 042 milsite
         t.put("near", near);
         return t;
     }

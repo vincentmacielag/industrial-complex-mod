@@ -134,6 +134,7 @@ public class GarrisonScreen extends net.indcomplex.client.news.FitScreen {
         String[][] tabs = {{"force", "Force"}, {"hire", "Hire"}, {"ammo", "Ammo"}};
         for (int i = 0; i < 3; i++) { String id = tabs[i][0]; button(tabs[i][1], x0 + 8 + i * 62, y0 + 20, 60, () -> { tab = id; scroll = 0; rebuildWidgets(); }); }
         button("Refresh", x0 + W - 68, y0 + 20, 60, () -> send("view", new CompoundTag()));
+        if (net.indcomplex.core.Lanes.on("milbase")) button("Base", x0 + W - 184, y0 + 20, 48, () -> net.indcomplex.client.milbase.BaseClient.open(site));   // 042 milbase
         if (net.indcomplex.core.Lanes.on("menus")) button("Home", x0 + W - 132, y0 + 20, 60, () -> net.indcomplex.client.news.TabletApps.home());
         if (tab.equals("hire") && st.contains("sites")) {   // sitesec
             initSites();
@@ -156,7 +157,7 @@ public class GarrisonScreen extends net.indcomplex.client.news.FitScreen {
             for (int i = 0; i < 4; i++) { String g = gear[i][0]; button(gear[i][1], x0 + 8 + i * 92, y, 88, () -> { CompoundTag t = target(); t.putString("what", g); send("upgrade", t); }); }
             String[][] orders = {{"post", "Post here"}, {"follow", "Follow"}, {"patrol", "Patrol"}, {"crew", "Crew post"}};
             for (int i = 0; i < 4; i++) { String o = orders[i][0]; button(orders[i][1], x0 + 8 + i * 92, y + 19, 88, () -> { CompoundTag t = target(); t.putString("o", o); send("order", t); }); }
-            button(all ? "Applies to: ALL guards" : "Applies to: selected", x0 + 8, y + 38, 180, () -> { all = !all; rebuildWidgets(); });
+            button(all ? "Applies to: ALL guards" : sel == null ? "Nobody picked. Press for ALL" : "Applies to: selected", x0 + 8, y + 38, 180, () -> { all = !all; rebuildWidgets(); });
             button("Dismiss selected", x0 + W - 128, y + 38, 120, () -> { if (sel != null) { CompoundTag t = target(); t.putBoolean("all", false); if (waiting(sel)) t.putBoolean("waiting", true); send("dismiss", t); sel = null; } });
         }
     }

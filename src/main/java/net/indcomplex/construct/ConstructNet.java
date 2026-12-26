@@ -63,6 +63,11 @@ public final class ConstructNet {
                 if (t.getString("what").startsWith("launch_") && !net.indcomplex.turnkey.Turnkey.on()) r = Jobs.Result.no(net.indcomplex.turnkey.Turnkey.OFF);
                 else if (near(p, t.getInt("x"), t.getInt("z"))) r = Jobs.order(p, t.getString("firm"), t.getString("what"), t.getInt("tier"), t.getInt("style"), t.getInt("rot"), t.getInt("x"), t.getInt("z"), false, false);
                 if (r != null && r.error() == null && t.getBoolean("equip")) net.indcomplex.turnkey.install.InstallNet.withBuilding(p, r.site(), t.getString("set"), t.getBoolean("gens"));
+                // 042 milbase: below (weapons chosen for its mounts and sentry spots: a second payment with its own line)
+                if (r != null && r.error() == null) {
+                    String arms = net.indcomplex.milbase.Mounts.fromPacket(p, r.site(), t);
+                    if (!arms.isEmpty()) p.sendSystemMessage(Component.literal("[Construction] " + arms));
+                }
                 ok = "Work has started";
             }
             case "wall" -> {
@@ -125,9 +130,14 @@ public final class ConstructNet {
             for (int tier = 0; tier < x.tiers(); tier++) for (int s = 0; s < Math.max(1, x.styles().size()); s++) sizes.add(new net.minecraft.nbt.IntArrayTag(size(x, tier, s)));
             c.put("sizes", sizes);
             c.put("eq", net.indcomplex.turnkey.install.InstallNet.offer(p.server.overworld(), x.id()));
+            // 042 milbase: below (per tier the weapon spots that can be filled with the order)
+            ListTag mounts = new ListTag();
+            for (int tier = 0; tier < x.tiers(); tier++) { CompoundTag m = new CompoundTag(); m.put("spots", net.indcomplex.milbase.Mounts.offer(x.id(), tier)); mounts.add(m); }
+            c.put("mounts", mounts);
             pieces.add(c);
         }
         t.put("pieces", pieces);
+        if (net.indcomplex.milbase.MilBase.on()) t.put("weapons", net.indcomplex.milbase.Mounts.shop(p.server));   // 042 milbase
         ListTag walls = new ListTag();
         for (Catalogue.Wall w : Catalogue.walls()) {
             CompoundTag c = new CompoundTag(); c.putString("id", w.id()); c.putString("label", w.label());

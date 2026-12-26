@@ -129,7 +129,7 @@ public final class OrderPay {
                 path(id), v[0], Math.round(qty), Math.round(pay), v[3], v[4], Math.round(cost), Math.round(profit), Math.round(slow), String.format("%.2f", hours), Math.round(profit / Math.max(hours, 1e-9)), secs);
     }
 
-    private static double cost(Item it, double n, long day, Map<MachineType.Kind, Double> secs, int depth) {
+    static double cost(Item it, double n, long day, Map<MachineType.Kind, Double> secs, int depth) {
         String id = BuiltInRegistries.ITEM.getKey(it).toString();
         Job job = null;
         for (Job j : Jobs.all()) if (j.output().get() == it && !Jobs.SIDE.contains(j.id()) && j.kind() != MachineType.Kind.ROLL && cheapest(j) != null) { job = j; break; }
@@ -188,12 +188,62 @@ public final class OrderPay {
             return false;
         }
         if (OrderSlots.group(item) == OrderSlots.Group.FAB) return missingStep(s, p, item) == null;
+        if (OrderSlots.group(item) == OrderSlots.Group.AIRDEF) return unmade(s, item, usable(s, p)).isEmpty();   // 042: no shop sells the parts
         Item it = item(item);
         for (ShopRegistry.Rec r : ShopRegistry.get(s).recs.values()) {
             if (!makes(r.snap.getString("typeId"), it)) continue;
             if (p == null ? r.owner != null : ShopRegistry.mayUse(s, p, r)) return true;
         }
         return false;
+    }
+
+    /** 042: one thing on the way that has to be made: no shop sells it and no crafting table makes it. on = every machine that can. */
+    record Step(String item, List<MachineType> on) {}
+    private static final Map<String, List<Step>> STEPS = new HashMap<>();
+
+    static synchronized List<Step> steps(MinecraftServer s, String item) {
+        List<Step> had = STEPS.get(item);
+        if (had != null) return had;
+        Set<Item> crafted = new HashSet<>();
+        for (var h : s.getRecipeManager().getRecipes()) if (h.value().getType() == net.minecraft.world.item.crafting.RecipeType.CRAFTING) crafted.add(h.value().getResultItem(s.registryAccess()).getItem());
+        List<Step> out = new ArrayList<>();
+        step(item(item), true, crafted, new HashSet<>(), out);
+        STEPS.put(item, out);
+        return out;
+    }
+    private static void step(Item it, boolean first, Set<Item> crafted, Set<Item> seen, List<Step> out) {
+        String id = BuiltInRegistries.ITEM.getKey(it).toString();
+        if (!seen.add(it) || !first && (!id.startsWith("indcomplex:") || crafted.contains(it) || !soldBy(id).isEmpty())) return;
+        Job job = null; Set<MachineType> on = EnumSet.noneOf(MachineType.class);
+        for (Job j : Jobs.all()) {
+            if (j.output().get() != it || Jobs.SIDE.contains(j.id())) continue;
+            if (j.kind() == MachineType.Kind.ROLL) return;   // plate can still be crafted
+            for (MachineType m : MachineType.values()) if (m.canRun(j) && net.indcomplex.machine.brand.Sizing.fits(m, j) && net.indcomplex.machine.brand.Sizing.allowed(m, j)) { on.add(m); if (job == null) job = j; }
+        }
+        if (job == null) return;
+        out.add(new Step(id, List.copyOf(on)));
+        for (Job.Input in : job.inputs()) { ItemStack[] alts = in.ingredient().getItems(); if (alts.length > 0) step(alts[0].getItem(), false, crafted, seen, out); }
+    }
+
+    /** Ids of the machine types this player (null: anybody) may use. */
+    static Set<String> usable(MinecraftServer s, ServerPlayer p) {
+        Set<String> types = new HashSet<>();
+        for (ShopRegistry.Rec r : ShopRegistry.get(s).recs.values()) {
+            String t = r.snap.getString("typeId");
+            if (!types.contains(t) && (p == null ? r.owner != null : ShopRegistry.mayUse(s, p, r))) types.add(t);
+        }
+        return types;
+    }
+
+    /** 042: the machines still to buy before all of it can be made, each the cheapest that does its steps; big lots first, then the dearest. */
+    static List<MachineType> unmade(MinecraftServer s, String item, Set<String> have) {
+        List<Step> open = new ArrayList<>(steps(s, item));
+        open.removeIf(x -> x.on().stream().anyMatch(m -> have.contains(m.id)));
+        open.sort(Comparator.comparingInt(x -> x.on().size()));   // the picky steps first: their machine may do others too
+        List<MachineType> out = new ArrayList<>();
+        for (Step x : open) if (x.on().stream().noneMatch(out::contains)) out.add(Collections.min(x.on(), Comparator.comparingLong(m -> m.price)));
+        out.sort(Comparator.comparingInt((MachineType m) -> -net.indcomplex.aero.AeroGate.needRank(m)).thenComparingLong(m -> -m.price));
+        return out;
     }
 
     static MachineType missingStep(MinecraftServer s, ServerPlayer p, String item) {

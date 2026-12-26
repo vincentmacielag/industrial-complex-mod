@@ -298,8 +298,8 @@ public final class Places {
 
     private static boolean mine(Claim c) { return net.indcomplex.mining.OreWork.mineSite(c) != null; }
 
-    private static boolean onClaim(Place q, Claim.Kind kind, int id) {
-        for (Claim c : q.claims) if (c.kind == kind && c.id == id) return true;
+    private static boolean onClaim(Place q, Order o) {
+        for (Claim c : q.claims) if (o.on(c)) return true;
         return false;
     }
 
@@ -312,7 +312,7 @@ public final class Places {
             if (piece != null && sites.add(c.id)) found.add(new B(piece.label(), c.done, c.paid));
         }
         for (Order o : CampusData.get(p.server).orders.values()) {
-            if (!o.open() || !onClaim(q, o.claimKind, o.claimId)) continue;
+            if (!o.open() || !onClaim(q, o)) continue;
             for (Slot s : o.slots) {
                 Catalogue.Piece piece = !s.kind.equals("building") || s.state == Slot.State.DONE || s.state == Slot.State.SKIPPED
                         || s.siteId > 0 && sites.contains(s.siteId) ? null : Catalogue.piece(s.piece);
@@ -408,7 +408,7 @@ public final class Places {
     private static Order building(ServerPlayer p, Place q) {
         if (q.claim == null) return null;
         for (Order o : CampusData.get(p.server).orders.values())
-            if (o.open() && onClaim(q, o.claimKind, o.claimId)) return o;
+            if (o.open() && onClaim(q, o)) return o;
         return null;
     }
 
@@ -420,7 +420,7 @@ public final class Places {
         for (InstallData.Line l : InstallData.get(p.server).lines.values()) {
             ConstructData.Site c = l.site > 0 ? cd.sites.get(l.site) : null;
             Order o = c != null ? null : campus.orders.get(l.order);
-            if (c != null ? q.in(c.cx, c.cz) : o != null && o.open() && onClaim(q, o.claimKind, o.claimId)) out.add(l);
+            if (c != null ? q.in(c.cx, c.cz) : o != null && o.open() && onClaim(q, o)) out.add(l);
         }
         return out;
     }

@@ -24,6 +24,7 @@ public final class Slot {
     public String waiting = "";
     public int size;                     // how many steps the whole slot is, set when work starts (for the refund)
     public int siteId;                   // ConstructData.Site once done
+    public int[] run = new int[0];       // 042 milsite: a wall run x1, z1, x2, z2, gate x, gate z, 1 with a gate; empty for everything else
     public int[] left = new int[0];      // ground work: columns passed over because something stood there, still to do
 
     public CompoundTag save() {
@@ -31,6 +32,7 @@ public final class Slot {
         t.putString("piece", piece); t.putString("kind", kind);
         t.putIntArray("n", new int[]{tier, style, rot, cx, cz, floorY, x0, z0, x1, z1, templateVersion, cursor, siteId});
         t.putLong("price", price); t.putLong("paid", paid); t.putString("state", state.name()); t.putString("waiting", waiting); t.putInt("size", size); t.putIntArray("left", left.clone());
+        if (run.length > 0) t.putIntArray("run", run.clone());
         return t;
     }
     public static Slot load(CompoundTag t) {
@@ -40,7 +42,7 @@ public final class Slot {
         if (n.length >= 13) { s.tier = n[0]; s.style = n[1]; s.rot = n[2]; s.cx = n[3]; s.cz = n[4]; s.floorY = n[5]; s.x0 = n[6]; s.z0 = n[7]; s.x1 = n[8]; s.z1 = n[9]; s.templateVersion = n[10]; s.cursor = n[11]; s.siteId = n[12]; }
         s.price = t.getLong("price"); s.paid = t.getLong("paid");
         for (State v : State.values()) if (v.name().equals(t.getString("state"))) s.state = v;
-        s.waiting = t.getString("waiting"); s.size = t.getInt("size"); s.left = t.getIntArray("left").clone();
+        s.waiting = t.getString("waiting"); s.size = t.getInt("size"); s.left = t.getIntArray("left").clone(); s.run = t.getIntArray("run").clone();
         return s;
     }
 }

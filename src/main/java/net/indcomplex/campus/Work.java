@@ -123,6 +123,16 @@ final class Work {
         return n;
     }
 
+    static void padTop(ServerLevel lv, Order o, Slot s) {
+        int h = net.indcomplex.ship.heli.SitePad.HALF;
+        for (int x = s.cx - h; x <= s.cx + h; x++) for (int z = s.cz - h; z <= s.cz + h; z++) {
+            if (!inBox(o, x, z) || kept(o, index(o, x, z))) continue;
+            BlockPos at = new BlockPos(x, Ground.top(lv, x, z), z);
+            BlockState was = lv.getBlockState(at);
+            if (at.getY() == s.floorY && at.getY() <= gen(o, x, z) && was.getFluidState().isEmpty() && Ground.earth(was) && !bare(was) && !was.is(BlockTags.DIRT)) lv.setBlock(at, cover(lv, o), FLAGS);
+        }
+    }
+
     static boolean bare(BlockState s) {
         return s.is(Blocks.DIRT) || s.is(Blocks.GRAVEL) || s.is(BlockTags.BASE_STONE_OVERWORLD);
     }

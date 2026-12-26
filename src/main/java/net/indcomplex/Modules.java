@@ -132,6 +132,8 @@ public final class Modules {
         net.indcomplex.turnkey.power.SitePowerModule.init(modBus);
         net.indcomplex.turnkey.install.InstallModule.init(modBus);
         net.indcomplex.turnkey.launch.LaunchModule.init(modBus);
+        // 042 milbase: below
+        net.indcomplex.milbase.MilBase.init(modBus);
         net.indcomplex.hq.my.MyModule.init(modBus);
         net.indcomplex.manage.ManageModule.init();
         net.indcomplex.estate.EstateModule.init(modBus);
@@ -165,6 +167,7 @@ public final class Modules {
         net.indcomplex.world.CombBuild.init();
         net.indcomplex.minemgmt.MineMgmt.init(modBus);
         net.indcomplex.world.TerrainMend.init(); // repair of named places in open country
+        net.indcomplex.airdef.AirDef.init(modBus);   // 042: radars, missile battery, control center
         net.indcomplex.Links.init(); // stays last
     }
 }

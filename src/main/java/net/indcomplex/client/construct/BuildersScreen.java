@@ -129,10 +129,27 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
                 tip = Component.literal(pk.getString("items") + (gens ? pk.getString("genItems") : "No generators.\n")
                         + "List " + ConstructClient.money(list) + " + install " + ConstructClient.money(fee) + "\nTotal " + ConstructClient.money(list + fee));
             }
-            button(label, rx + 102, py + H - 30, 128, true, () -> { equip++; rebuildWidgets(); }).setTooltip(net.minecraft.client.gui.components.Tooltip.create(tip));
+            boolean arm = !sel.getList("mounts", Tag.TAG_COMPOUND).getCompound(tier).getList("spots", Tag.TAG_COMPOUND).isEmpty();   // 042 milbase
+            button(label, arm ? rx + 146 : rx + 102, py + H - 30, arm ? 84 : 128, true, () -> { equip++; rebuildWidgets(); }).setTooltip(net.minecraft.client.gui.components.Tooltip.create(tip));
         }
-        button(tab.equals("walls") ? "Draw the wall" : "Place the outline", !tab.equals("walls") && !eq.isEmpty() ? rx : rx + 55, py + H - 30, !tab.equals("walls") && !eq.isEmpty() ? 98 : 120, true, () -> place(sel, firm));
+        // 042 milbase: below (weapons and sentries for the spots of this piece, installed when it stands)
+        var spots = tab.equals("walls") ? List.<net.indcomplex.client.milbase.Arms.Spot>of() : net.indcomplex.client.milbase.Arms.spots(sel.getList("mounts", Tag.TAG_COMPOUND).getCompound(tier).getList("spots", Tag.TAG_COMPOUND));
+        boolean both = !spots.isEmpty() && !eq.isEmpty();   // equipment and weapons: three buttons share the row
+        String armsFor = id + "/" + tier;
+        if (!armsFor.equals(armsOf)) { arms.clear(); armsOf = armsFor; }
+        boolean two = !tab.equals("walls") && !eq.isEmpty() || !spots.isEmpty();
+        if (!spots.isEmpty()) {
+            long cost = arms.total();
+            button(arms.isEmpty() ? "Weapons: none" : "+ " + arms.count("") + (arms.count("") == 1 ? " weapon " : " weapons ") + (cost < 0 ? "..." : ConstructClient.money(cost)), both ? rx + 66 : rx + 102, py + H - 30, both ? 78 : 128, true,
+                    () -> minecraft.setScreen(new net.indcomplex.client.milbase.ArmsPick(this, arms, "", rowName(sel), spots)))
+                    .setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal("Choose mounted guns, rocket launchers and sentries. They are installed when the building stands. You can also add them later in the Base app.")));
+        }
+        button(tab.equals("walls") ? "Draw the wall" : both ? "Place" : "Place the outline", two ? rx : rx + 55, py + H - 30, both ? 64 : two ? 98 : 120, true, () -> place(sel, firm));
     }
+
+    // 042 milbase: below
+    private final net.indcomplex.client.milbase.Arms arms = new net.indcomplex.client.milbase.Arms();
+    private String armsOf = "";
 
     private int equip;   // 0 = building only, then per package: with generators, without
     private int equipStep(CompoundTag sel) { return Math.floorMod(equip, sel.getList("eq", Tag.TAG_COMPOUND).size() * 2 + 1); }
@@ -154,7 +171,8 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
             int[] size = sel.getList("sizes", Tag.TAG_INT_ARRAY).getIntArray(tier * styles + s);
             CompoundTag pk = equipment(sel);
             if (pk != null) { t.putBoolean("equip", true); t.putString("set", pk.getString("set")); t.putBoolean("gens", equipGens(sel)); }
-            Ghost.site(t, sel.getString("label"), size[0], size[1], size[2], ConstructClient.price(base, mult));
+            arms.write(t);   // 042 milbase
+            Ghost.site(t, sel.getString("label"), size[0], size[1], size[2], ConstructClient.price(base, mult) + Math.max(0, arms.total()));
         }
         onClose();
     }
@@ -255,7 +273,7 @@ class BuildersScreen extends net.indcomplex.client.news.FitScreen {
         if (sel == null) return;
         int rx = px + 160;
         g.drawString(font, cut(rowName(sel), 232), rx, py + 28, TEXT, false);
-        g.drawString(font, walls ? "Wall with one gate" : cut(sel.getString("group"), 232), rx, py + 40, DIM, false);
+        g.drawString(font, walls ? !net.indcomplex.core.Lanes.on("milbase") ? "Wall with one gate" : sel.getString("id").equals("hesco") && tier == 2 ? "One gate. Sentries and guards fit on top" : "One gate. Sentries fit on top" : cut(sel.getString("group"), 232), rx, py + 40, DIM, false);
         g.drawString(font, cut(sel.getList("tiers", Tag.TAG_STRING).getString(Math.min(tier, tiers(sel) - 1)), 232), rx, py + 77, DIM, false);
         List<CompoundTag> firms = firmsFor(sel);
         if (firms.isEmpty()) return;

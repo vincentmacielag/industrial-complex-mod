@@ -81,7 +81,7 @@ public final class People {
         String p = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath();
         String role = roleOf(e);
         if (p.contains("insurgent")) return isDust(e) ? "insurgent" : "syndicate";
-        if (p.contains("security_guard")) return "guard";
+        if (p.contains("security_guard") || p.equals("hired_guard")) return "guard";
         if (p.contains("police")) return role.equals("2") ? "riot" : "police";
         if (p.contains("bandit")) return "bandit";
         return jobOfRole(role);

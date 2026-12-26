@@ -159,6 +159,9 @@ public final class FortNet {
                     else {
                         ringPicks = new ListTag(); insidePicks = new ListTag();
                         out = Out.yes(r.money() >= 0 ? "Ordered. Bastion Works starts now." : "Done. You got $" + String.format("%,d", -r.money()) + " back.");
+                        // 042 milbase: below (weapons for the new towers and bunkers: a second payment)
+                        String arms = net.indcomplex.milbase.Mounts.fromPacket(p, null, in);
+                        if (!arms.isEmpty()) out = new Out(out.say() + " " + arms, out.ok() && arms.startsWith("Weapons bought"));
                     }
                 }
             }
@@ -337,6 +340,16 @@ public final class FortNet {
         if (v.open().startsWith("Ring open")) warn.add(StringTag.valueOf(v.open()));
         t.put("warn", warn);
 
+        // 042 milbase: below (the weapon spots of each piece at this height, and what can be installed)
+        if (net.indcomplex.milbase.MilBase.on()) {
+            CompoundTag mounts = new CompoundTag();
+            for (FortGrid.Choice k : FortGrid.Choice.values()) {
+                ListTag m = net.indcomplex.milbase.Mounts.offer(k, wall, tier);
+                if (!m.isEmpty()) mounts.put(k.name(), m);
+            }
+            t.put("mounts", mounts);
+            t.put("weapons", net.indcomplex.milbase.Mounts.shop(p.server));
+        }
         boolean command = FortOrders.hasCommandPost(p.server, p.getUUID());
         t.putBoolean("command", command);
         ListTag shop = new ListTag();
@@ -390,12 +403,13 @@ public final class FortNet {
         int kept = 0;
         for (HiredGuard g : guards) {
             if (g.gunPost() != null) continue;
+            if (net.indcomplex.milbase.Mounts.posted(p.server, g.getUUID())) continue;
             BlockPos at = g.crewingAt();
             if (at != null) { g.orderCrew(at); continue; }
             if (kept < 4 && command.stream().anyMatch(c -> g.blockPosition().closerThan(c, 12))) { kept++; continue; }
             free.add(g);
         }
-        int sent = 0, left = 0;
+        int sent = net.indcomplex.milbase.Mounts.fill(p, free, net.indcomplex.milbase.SpotKind.MOUNT), left = 0;   // 042 milbase: guns on a numbered spot get a lasting gunner
         for (CompoundDevice d : guns(p)) {
             if (manned(d, guards)) continue;
             HiredGuard best = null;
@@ -414,13 +428,19 @@ public final class FortNet {
         List<BlockPos> spots = new ArrayList<>();
         for (BlockPos c : FortOrders.marks(p.server, p.getUUID(), "command_post")) for (int i = 0; i < 4; i++) spots.add(c);
         spots.addAll(FortOrders.marks(p.server, p.getUUID(), "guard"));
+        // 042 milbase: below (numbered posts first: they are kept after a fight, a respawn and a restart)
+        List<HiredGuard> idle = new ArrayList<>();
+        for (HiredGuard g : guards(p)) if (g.gunPost() == null && g.crewingAt() == null && !net.indcomplex.milbase.Mounts.posted(p.server, g.getUUID())) idle.add(g);
+        int fixed = net.indcomplex.milbase.Mounts.fill(p, idle, net.indcomplex.milbase.SpotKind.GUARD);
+        spots.removeIf(q -> net.indcomplex.milbase.Mounts.taken(p.server, q));
+        if (spots.isEmpty() && fixed > 0) return Out.yes(fixed == 1 ? "1 guard posted." : fixed + " guards posted.");
         if (spots.isEmpty()) return Out.no("No guard posts yet: build a command post, a checkpoint or a tower first.");
         int n = 0;
-        for (HiredGuard g : guards(p)) {
+        for (HiredGuard g : idle) {
             if (n >= spots.size()) break;
-            if (g.gunPost() != null || g.crewingAt() != null) continue;
             if (g.orderGuard(spots.get(n))) n++;
         }
+        n += fixed;
         if (n == 0) return Out.no("No guard is free to post. Hire guards, or they are all on guns.");
         return Out.yes(n == 1 ? "1 guard posted." : n + " guards posted.");
     }

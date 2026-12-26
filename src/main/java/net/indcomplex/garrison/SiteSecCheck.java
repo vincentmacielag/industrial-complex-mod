@@ -154,7 +154,23 @@ final class SiteSecCheck {
                 boolean quit = pay.pay(p, g);
                 r.check("30 days owed with the money there: paid, stays", !quit && pay.owed == 0 && m3 - Hooks.balance.balance(p) == 30L * g.wage());
             } else r.check("a guard to pay", false);
-            clean(r, p, forced, had, deed, shop, mine);
+            // 042: "Post here" pressed on the screen, for two guards one after the other from the same place, close to where they already stand
+            List<HiredGuard> two = new ArrayList<>();
+            for (var e : d.roster.entrySet()) if (ID.equals(e.getValue().getUUID("o")) && ow.getEntity(e.getKey()) instanceof HiredGuard h && h.isAlive() && a.contains(h.blockPosition()) && two.size() < 2) two.add(h);
+            if (!r.check("two guards on the deed for a post", two.size() == 2, two.size() + "")) { clean(r, p, forced, had, deed, shop, mine); return; }
+            BlockPos here = Garrison.freeSpot(ow, two.get(0).blockPosition().offset(6, 0, 3));
+            p.setPos(here.getX() + .5, here.getY(), here.getZ() + .5);
+            for (HiredGuard h : two) {
+                CompoundTag press = new CompoundTag();
+                press.putBoolean("all", false); press.putUUID("id", h.getUUID()); press.putString("o", "post");
+                press.putString("a", "order"); GarrisonNet.act(p, press);
+            }
+            r.check("Post here: both are on their way", two.stream().allMatch(HiredGuard::posted));
+            r.after(500, () -> {
+                r.check("Post here: both walked over and stand on a spot of their own beside it", two.stream().allMatch(h -> h.atPost() && h.blockPosition().distSqr(here) <= 9)
+                        && two.get(0).blockPosition().distSqr(two.get(1).blockPosition()) >= 1, here.toShortString() + " / " + two.stream().map(h -> h.blockPosition().toShortString()).toList());
+                clean(r, p, forced, had, deed, shop, mine);
+            });
         });
     }
 

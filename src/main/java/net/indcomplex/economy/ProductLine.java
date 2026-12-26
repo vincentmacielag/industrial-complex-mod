@@ -67,6 +67,12 @@ public final class ProductLine {
         buyer("meridian_motors", 0.88, "display_panel", "control_deck", "monitor", "keyboard", "mouse");
     }
 
+    /** 042: after the jobs above are all in: these two are mostly display panels, which had no price yet when ProductLine.jobs ran. */
+    public static void airdefRoom() {
+        job("airdef_station", ASSEMBLY, 1, 45f, 1, null, "display_panel", 3, "control_deck", 1, "electronics_enclosure", 2, "circuit_board", 4, "wiring_harness", 2);
+        job("airdef_wall", ASSEMBLY, 1, 120f, 1, null, "display_panel", 24, "electronics_enclosure", 4, "wiring_harness", 8, "circuit_board", 8);
+    }
+
     private static void buyer(String company, double f, String... paths) {
         Set<String> s = new HashSet<>();
         for (String p : paths) s.add("indcomplex:" + p);
@@ -120,8 +126,21 @@ public final class ProductLine {
         job("car_sports", VEHICLE, 2, 200f, 1, null, "vehicle_engine", 16, "servo_pack", 10, "titanium_plate", 40, "body_panel", 40, "circuit_board", 30, "battery_pack", 10, "wiring_harness", 12, "aluminum_plate", 40, "minecraft:glass_pane", 8);
         job("car_police", VEHICLE, 2, 100f, 1, null, "car_sedan", 1, "circuit_board", 4, "battery_pack", 1, "wiring_harness", 2, "steel_plate", 6);
         job("aa_gun", ASSEMBLY, 1, 60f, 1, null, "rifle_barrel", 4, "receiver", 3, "gear", 6, "frame_rail", 6, "motor_casing", 3, "servo_pack", 1, "circuit_board", 4, "wiring_harness", 3);
-        job("sam_launcher", ASSEMBLY, 1, 80f, 1, null, "frame_rail", 8, "hull_plate", 4, "gear", 6, "guidance_housing", 2, "motor_casing", 4, "circuit_board", 6, "wiring_harness", 4, "servo_pack", 2, "datalink_radio", 1);
-        job("radar_dish", ASSEMBLY, 1, 70f, 1, null, "body_panel", 10, "frame_rail", 6, "servo_pack", 2, "datalink_radio", 1, "circuit_board", 6, "wiring_harness", 4, "sensor_suite", 1);
+        // 042 airdef: below. Truck from the vehicle line, antenna and computer from the electronics line, tubes welded, ring turned; then put together.
+        job("heavy_truck_chassis", VEHICLE, 2, 180f, 1, null, "vehicle_engine", 6, "frame_rail", 24, "gear", 16, "steel_plate", 40, "wiring_harness", 12, "battery_pack", 6, "circuit_board", 8, "body_panel", 16, "minecraft:glass_pane", 8);
+        job("antenna_panel", ELECTRONICS, 3, 20f, 1, null, "circuit_board", 5, "aluminum_plate", 2, "minecraft:copper_ingot", 6, "connector_set", 1);
+        job("radar_processor", ELECTRONICS, 2, 40f, 1, null, "logic_chip", 8, "memory_chip", 4, "power_chip", 2, "circuit_board", 4, "electronics_enclosure", 1);
+        job("launch_canister", WELD, 2, 40f, 1, null, "hull_plate", 2, "aluminum_plate", 4, "steel_plate", 2);
+        job("launcher_turntable", TURNING, 2, 50f, 1, Metal.STEEL, "bearing_ring", 2, "gear", 4, "steel_plate", 8);
+        Sizing.job("launcher_turntable", PartSize.XL); Sizing.only("launcher_turntable", MachineType.VTL, MachineType.LATHE_15, MachineType.BIG_BORE_LATHE);
+        Sizing.job("launch_canister", PartSize.L);
+        job("sam_launcher", ASSEMBLY, 1, 80f, 1, null, "launcher_turntable", 1, "launch_canister", 4, "radar_processor", 1, "guidance_housing", 2, "servo_pack", 2, "datalink_radio", 1, "circuit_board", 6, "wiring_harness", 4, "frame_rail", 6);
+        job("radar_dish", ASSEMBLY, 1, 70f, 1, null, "antenna_panel", 4, "radar_processor", 1, "launcher_turntable", 1, "servo_pack", 2, "datalink_radio", 1, "frame_rail", 6, "wiring_harness", 4);
+        job("array_radar", VEHICLE, 2, 360f, 1, null, "heavy_truck_chassis", 1, "gen_diesel", 1, "antenna_panel", 32, "radar_processor", 4, "launcher_turntable", 1, "servo_pack", 4, "datalink_radio", 2, "cooling_fin_stack", 4, "hull_plate", 12);
+        job("missile_battery", VEHICLE, 2, 360f, 1, null, "heavy_truck_chassis", 1, "launcher_turntable", 1, "launch_canister", 8, "servo_pack", 6, "hydraulic_ram_rod", 4, "datalink_radio", 2, "radar_processor", 1, "circuit_board", 12, "hull_plate", 12, "wiring_harness", 12);
+        job("interceptor_missile", MUNITIONS, 2, 40f, 1, null, "solid_rocket_motor", 2, "guidance_unit", 2, "warhead", 1, "fin_set", 2, "circuit_board", 4);
+        job("ops_chair", ASSEMBLY, 1, 10f, 1, null, "plastic_housing", 2, "bracket", 2);
+        job("ops_cabinet", ASSEMBLY, 1, 25f, 1, null, "electronics_enclosure", 2, "circuit_board", 6, "wiring_harness", 2);
         job("missile_launcher", ASSEMBLY, 1, 90f, 1, null, "frame_rail", 8, "hull_plate", 6, "gear", 8, "motor_casing", 4, "circuit_board", 6, "wiring_harness", 4, "servo_pack", 2);
         job("target_designator", ASSEMBLY, 1, 24f, 1, null, "camera_module", 1, "circuit_board", 2, "battery_pack", 1, "plastic_housing", 1, "bracket", 1);
         job("satellite_uplink", ASSEMBLY, 1, 36f, 1, null, "datalink_radio", 1, "circuit_board", 4, "battery_pack", 2, "solar_cell", 4, "body_panel", 2);
@@ -195,6 +214,10 @@ public final class ProductLine {
         buyer("fdpa", 1.1, "car_police", "police_baton", "police_taser", "security_camera", "alarm_siren", "tactical_helmet", "tactical_pants", "tactical_boots",
                 "eod_helmet", "eod_chestplate", "eod_leggings", "eod_boots", "radar_dish", "sam_launcher", "aa_gun", "target_designator", "breaching_charge",
                 "thermal_drill", "bolt_cutters", "lockpick", "guard_radio");
+        // 042 airdef: below (never over list price + 10%: AirPartsCheck)
+        buyer("ironvale_defense", 0.85, "heavy_truck_chassis", "antenna_panel", "radar_processor", "launch_canister", "launcher_turntable", "array_radar", "missile_battery",
+                "interceptor_missile", "airdef_station", "airdef_wall");
+        buyer("ironvale_defense", 0.75, "ops_chair", "ops_cabinet");
         buyer("northgate_arms", 0.9, "propellant_charge", "explosive_charge", "breaching_charge");
         buyer("helix_propulsion", 0.9, "aluminum_powder", "titanium_powder", "inconel_powder", "carbon_fiber_spool", "epoxy_resin", "carbon_nylon_spool");
         buyer("meridian_motors", 0.65, "spindle_upgrade_2", "spindle_upgrade_3");

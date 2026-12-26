@@ -34,6 +34,7 @@ public class JetMissile extends Entity {
     public void setHoming(Entity e) { homingId = e == null ? -1 : e.getId(); }
     public JetMissile(EntityType<?> type, Level level) { super(type, level); noPhysics = true; }
 
+    public UUID owner() { return owner; }
     public void setOwner(LivingEntity e) { owner = e == null ? null : e.getUUID(); }
     public void shoot(Vec3 dir, double speed) {
         setDeltaMovement(dir.normalize().scale(speed));

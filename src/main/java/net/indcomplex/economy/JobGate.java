@@ -18,6 +18,7 @@ public final class JobGate {
             Map.entry("helicopter", 100), Map.entry("transport_helicopter", 105), Map.entry("attack_helicopter", 115),
             Map.entry("heavy_lift_helicopter", 190), Map.entry("fighter_jet", 230), Map.entry("tank", 285), Map.entry("gunboat", 285),
             Map.entry("stealth_jet", 400),
+            Map.entry("interceptor_missile", 90), Map.entry("missile_battery", 230), Map.entry("array_radar", 230),   // 042 airdef
             Map.entry("rocket_engine", 450), Map.entry("recon_satellite", 500), Map.entry("comms_satellite", 560),
             Map.entry("gps_satellite", 620), Map.entry("orbital_rocket", 700));
 

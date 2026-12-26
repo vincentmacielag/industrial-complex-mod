@@ -111,7 +111,7 @@ public final class Assign {
         if (moving.isEmpty()) return (to.startsWith("b:") ? nameOf(s, to) + " already has it." : "It is already yours.");
         for (Claim c : moving) {
             if (!c.heirs.isEmpty()) return "This land came from a closed company and stays as it is until it is sold.";
-            String held = net.indcomplex.landsale.Busy.why(c);
+            String held = net.indcomplex.landsale.Busy.whyMove(c);   // 042: a running refinery moves with all that is in it
             if (held != null) return held;
             String racks = net.indcomplex.datacenter.DataCenter.handover(s, c);
             if (racks != null) return racks;
@@ -125,6 +125,8 @@ public final class Assign {
             if (site != null && !OreApi.hasAccess(s, Crew.cargoId(to), site.id))
                 return (to.startsWith("b:") ? nameOf(s, to) + " needs" : "You need") + " site access to " + site.name + " first.";
         }
+        String cut = net.indcomplex.campus.SiteSale.cut(s.overworld(), moving);   // 042 milsite
+        if (cut != null) return cut;
         LandData land = LandData.get(s);
         int parcels = 0, held = 0;
         for (Claim c : moving) if (c.kind == Claim.Kind.DEED && land.isParcel(c.id)) parcels++;
@@ -153,7 +155,7 @@ public final class Assign {
             boolean here;
             if (l.order > 0) {
                 Order o = CampusData.get(s).orders.get(l.order);
-                here = o != null && o.claimKind == c.kind && o.claimId == c.id;
+                here = o != null && o.on(c);
             } else {
                 ConstructData.Site site = cons.sites.get(l.site);
                 here = site != null && c.contains(site.cx, site.cz);

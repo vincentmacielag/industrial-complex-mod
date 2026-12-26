@@ -89,6 +89,8 @@ final class SiteScreen extends FitScreen {
         if (!st.contains("claim")) { button("Close", x + PX + 128, y + 236, 62, this::onClose); return; }
         boolean owner = st.getBoolean("owner");
         button("Helipad", x + PX + 96, y + 2, 52, () -> net.indcomplex.client.ship.FlightClient.openParcel(st.getInt("claim")));
+        net.indcomplex.client.MenuUi.why(button("Air defense", x + PX + 26, y + 2, 68, () -> net.indcomplex.client.airdef.AirDefClient.openSpots(st.getInt("claim"))),   // 042 airdef
+                net.indcomplex.core.Lanes.on(net.indcomplex.airdef.AirDef.LANE), net.indcomplex.airdef.AirDef.OFF_TEXT);
         ListTag sites = st.getList("sites", Tag.TAG_INT);
         if (sites.size() > 1) {
             button("<", x + PX + 154, y + 2, 16, () -> other(-1));
@@ -114,7 +116,9 @@ final class SiteScreen extends FitScreen {
                 t.putString("biz", i + 1 < cos.size() ? cos.getCompound(i + 1).getString("id") : "");
                 SiteClient.send("company", t);
             }).active = owner && (!cos.isEmpty() || !now.isEmpty());
-            button("Shares the warehouse: " + (b.getBoolean("shares") ? "yes" : "no"), x + PX, y + 158, PW, () -> {
+            boolean equip = b.getBoolean("done") && net.indcomplex.core.Lanes.on("turnkey");   // 042 airdef: from a building to its furniture
+            if (equip) button("Equipment", x + PX + PW - 62, y + 158, 62, () -> net.indcomplex.client.turnkey.install.EquipScreen.open("s" + b.getInt("id")));
+            button((equip ? "Shares stock: " : "Shares the warehouse: ") + (b.getBoolean("shares") ? "yes" : "no"), x + PX, y + 158, equip ? PW - 64 : PW, () -> {
                 CompoundTag t = args(); t.putInt("building", b.getInt("id"));
                 SiteClient.send("share", t);
             }).active = owner;

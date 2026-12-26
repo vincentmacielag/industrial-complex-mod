@@ -94,7 +94,7 @@ public final class Buildings {
         List<BuildPlan.Spot> out = new ArrayList<>();
         for (ConstructData.Site b : Estate.buildings(ow, site)) out.add(new BuildPlan.Spot(Estate.lot(b), Estate.footprint(b), b.rot));
         for (Order o : CampusData.get(ow.getServer()).orders.values()) {
-            if (!o.open() || o.claimKind != Claim.Kind.DEED || !site.claims.contains(o.claimId)) continue;
+            if (!o.open() || site.claims.stream().noneMatch(id -> o.on(Claim.Kind.DEED, id))) continue;
             for (Slot s : o.slots) {
                 if (!s.kind.equals("building") || s.state == Slot.State.DONE || s.state == Slot.State.SKIPPED) continue;
                 ConstructData.Site b = new ConstructData.Site();

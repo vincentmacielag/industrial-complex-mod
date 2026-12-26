@@ -100,7 +100,7 @@ final class Stepper {
     }
 
     private static int order(String kind) {
-        return switch (kind) { case "clear" -> 0; case "level", "fill", "smooth" -> 1; case "road", "parking", "power" -> 2; case "foundation" -> 3; case "building", "block" -> 4; default -> 5; };
+        return switch (kind) { case "clear" -> 0; case "level", "fill", "smooth" -> 1; case "road", "parking", "power" -> 2; case "foundation" -> 3; case "building", "block", "pad" -> 4; default -> 5; };
     }
     static Stage stageOf(String kind) { return Stage.values()[order(kind)]; }
     private static boolean over(Slot s) { return s.state == Slot.State.DONE || s.state == Slot.State.SKIPPED; }
@@ -118,10 +118,8 @@ final class Stepper {
     }
 
     static boolean ownsStill(ServerLevel lv, Order o) {
-        PropertyData d = PropertyData.get(lv);
-        for (Claim c : o.claimKind == Claim.Kind.DEED ? d.deeds : d.exts)
-            if (c.kind == o.claimKind && c.id == o.claimId) return c.isMember(o.account.player()) || (!o.account.bizId().isEmpty() && o.account.bizId().equals(c.biz));
-        return false;
+        List<Claim> land = Campus.land(lv.getServer(), o);   // 042 milsite: every plot it stands on
+        return land.size() == 1 + o.land.length && land.stream().allMatch(c -> c.isMember(o.account.player()) || (!o.account.bizId().isEmpty() && o.account.bizId().equals(c.biz)));
     }
 
     /** Works on one order for one tick. False = it only waits, so it takes no crew and no chunk ticket. */
@@ -185,12 +183,22 @@ final class Stepper {
 
     private static String name(Slot s) {
         Catalogue.Piece p = Catalogue.piece(s.piece);
-        return p != null ? p.label().toLowerCase(Locale.ROOT) : switch (s.kind) { case "power" -> "power yard"; case "parking" -> "parking"; default -> s.kind.equals("block") ? Campus.blockName(s.piece) : s.kind; };
+        if (SiteWalls.is(s)) return "wall";   // 042 milsite
+        return p != null ? p.label().toLowerCase(Locale.ROOT) : switch (s.kind) { case "power" -> "power yard"; case "parking" -> "parking"; case "pad" -> "helipad"; default -> s.kind.equals("block") ? Campus.blockName(s.piece) : s.kind; };
     }
 
     /** One tick of one slot. null = it is working (or done), else the one sentence it waits for. */
     private static String work(Run run, Order o, Memory m, Slot s) {
         if (s.kind.equals("block")) return block(run, o, s);
+        if (s.kind.equals("pad")) {   // 042 milsite: handed to the pad crew together with its money
+            if (!run.ready(s.x0 - 16, s.z0 - 16, s.x1 + 16, s.z1 + 16)) return null;
+            Work.padTop(run.lv, o, s);
+            String no = net.indcomplex.ship.heli.SitePad.lay(run.lv, s.cx, s.cz, s.floorY, o.account.player(), o.account.bizId(), s.price);
+            if (no != null) return "Waiting: the helipad cannot be laid, " + no + ". Press Skip to leave it out.";
+            pay(o, s);
+            s.state = Slot.State.DONE; s.waiting = "";
+            return null;
+        }
         if (s.kind.equals("building") || s.kind.equals("foundation")) return building(run, o, m, s);
         List<int[]> cols = m.columns.computeIfAbsent(s, Work::columns);
         pay(o, s);
@@ -269,7 +277,7 @@ final class Stepper {
 
     static final String NEEDS_TICK = "Waiting: natural ground stands above the land";
 
-    static Plans.Plan plan(ServerLevel lv, Slot s) { return Builds.piece(lv, s.piece, s.tier, s.style, s.rot, s.cx, s.cz, s.floorY); }
+    static Plans.Plan plan(ServerLevel lv, Slot s) { return SiteWalls.is(s) ? SiteWalls.plan(lv, s) : Builds.piece(lv, s.piece, s.tier, s.style, s.rot, s.cx, s.cz, s.floorY); }
 
     private static String building(Run run, Order o, Memory m, Slot s) {
         ServerLevel lv = run.lv;
@@ -343,7 +351,9 @@ final class Stepper {
         for (var e : plan.blocks.entrySet()) if (!e.getValue().isAir() && lv.getBlockState(e.getKey()).getBlock() == e.getValue().getBlock()) at.add(e.getKey());
         Work.join(lv, at);
         for (BlockPos q : at) { c.pos.add(q); c.state.add(lv.getBlockState(q)); }
+        SiteWalls.record(s, plan, c);   // 042 milsite
         register(lv, s, c);
+        SiteWalls.finished(lv, c);
         if (o.over > 0 && ConstructData.get(lv).sites.remove(o.over) != null) ConstructData.get(lv).setDirty();
         tell(lv.getServer(), o, "The " + name(s) + " is finished at " + s.cx + ", " + s.cz + ".", ChatFormatting.GREEN);
     }
@@ -406,7 +416,7 @@ final class Stepper {
     static String leftAlone(Order o) {
         int n = o.hard.cardinality(), i = o.hard.nextSetBit(0), w = o.x1 - o.x0 + 1;
         if (n == 0 || o.claimKind == Claim.Kind.EXT) return "";
-        return n + (n == 1 ? " spot of ground has" : " spots of ground have") + " something the crew leaves (your own blocks, rock or earth you did not tick, a building or deep water), the first at "
+        return n + (n == 1 ? " spot of ground stays" : " spots of ground stay") + " as before (your blocks, rock, a building or deep water), the first at "
                 + (o.x0 + i % w) + ", " + (o.z0 + i / w) + ".";
     }
 

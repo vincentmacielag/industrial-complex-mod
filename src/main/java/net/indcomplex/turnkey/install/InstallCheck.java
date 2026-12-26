@@ -42,7 +42,7 @@ import java.util.List;
 final class InstallCheck {
     private InstallCheck() {}
     private static final String[] PIECES = {"chip_fab_shell", "computer_factory", "med_works", "warehouse", "data_hall", "power_yard",
-            "factory", "complex", "aerospace_works", "hangar", "test_site"};
+            "factory", "complex", "aerospace_works", "hangar", "test_site", "command_center_hall"};
 
     static void init() {
         Checks.add("turnkey_install", r -> {
@@ -79,7 +79,8 @@ final class InstallCheck {
                         Placed pl = t.auto() ? null : Spots.place(p, 0, tier, style, rot, 0, 0, 64, t);
                         if (pl == null) { bad.put(t, "no place"); continue; }
                         MachineType m = Rooms.type(t.item());
-                        List<BlockPos> cells = m == null ? List.of(pl.min()) : Multiblock.cells(Install.origin(pl.min(), pl.facing(), m), pl.facing(), m);
+                        List<BlockPos> cells = Install.cells(pl, m);
+                        boolean hangs = Install.hangs(BuiltInRegistries.BLOCK.get(net.minecraft.resources.ResourceLocation.parse(t.item())));
                         if (!cells.stream().allMatch(pl::has)) bad.put(t, "does not fit its box");
                         at.put(t, cells);
                         for (BlockPos q : cells) {
@@ -87,12 +88,14 @@ final class InstallCheck {
                             if (now != null && !now.isAir() && !(now.canBeReplaced() && now.getFluidState().isEmpty()))
                                 bad.putIfAbsent(t, "blocked by " + BuiltInRegistries.BLOCK.getKey(now.getBlock()).getPath() + " at " + q.toShortString());
                             if (q.getX() < plan.x0 || q.getX() > plan.x1 || q.getZ() < plan.z0 || q.getZ() > plan.z1) bad.putIfAbsent(t, "outside at " + q.toShortString());
+                            if (hangs && !faces(plan.blocks.get(q.relative(pl.facing().getOpposite())), pl.facing())) bad.putIfAbsent(t, "no wall behind at " + q.toShortString());
                             for (Direction d : Direction.Plane.HORIZONTAL) if (door(plan.blocks.get(q.relative(d)))) bad.putIfAbsent(t, "in front of a door at " + q.toShortString());
                             Spot other = used.put(q, t);
                             if (other != null && other != t && (other.set().isEmpty() || t.set().isEmpty() || other.set().equals(t.set()))) bad.putIfAbsent(t, "overlaps " + other.id());
                         }
                     }
                     at.forEach((t, cells) -> {
+                        if (Install.hangs(BuiltInRegistries.BLOCK.get(net.minecraft.resources.ResourceLocation.parse(t.item())))) return;
                         for (BlockPos q : cells) if (q.getY() == cells.get(0).getY() && q.getY() > 65 && !used.containsKey(q.below()) && !sturdy(plan.blocks.get(q.below()))
                                 && !t.item().contains("tower") && !t.item().contains("arm")) bad.putIfAbsent(t, "no floor under " + q.toShortString());
                     });
@@ -113,6 +116,7 @@ final class InstallCheck {
 
     private static boolean door(BlockState b) { return b != null && BuiltInRegistries.BLOCK.getKey(b.getBlock()).getPath().contains("door"); }
 
+    private static boolean faces(BlockState b, Direction f) { return b != null && b.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, f); }
     private static boolean sturdy(BlockState b) { return b != null && b.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, Direction.UP); }
 
     /** Where a player on foot gets to from outside, on the ground floor and up single steps. */
@@ -125,7 +129,8 @@ final class InstallCheck {
             for (Direction d : Direction.Plane.HORIZONTAL) for (int dy = -1; dy <= 1; dy++) {
                 BlockPos n = q.relative(d).above(dy);
                 if (n.getX() < plan.x0 - 1 || n.getX() > plan.x1 + 1 || n.getZ() < plan.z0 - 1 || n.getZ() > plan.z1 + 1 || n.getY() < 65 || n.getY() > 68) continue;
-                if (n.getY() > 65 && !sturdy(plan.blocks.get(n.below()))) continue;
+                BlockState under = plan.blocks.get(n.below());   // 042: stairs are walked on too (the old control center is entered over its lobby stairs)
+                if (n.getY() > 65 && !sturdy(under) && !(under != null && under.getBlock() instanceof net.minecraft.world.level.block.StairBlock)) continue;
                 if (open(plan, machines, n) && open(plan, machines, n.above()) && seen.add(n)) todo.add(n);
             }
         }

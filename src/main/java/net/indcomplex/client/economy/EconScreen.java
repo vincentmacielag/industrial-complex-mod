@@ -627,10 +627,10 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
 
         List<CompoundTag> list = contracts();
         // A won ship or aircraft order leaves its place empty for a while: the section says when the next one comes.
-        long wait = !sectioned ? 0 : ContractView.section.equals("ships") ? st.getLong("shipWait") : ContractView.section.equals("aircraft") ? st.getLong("airWait") : 0;
+        long wait = !sectioned ? 0 : ContractView.section.equals("ships") ? st.getLong("shipWait") : ContractView.section.equals("aircraft") ? st.getLong("airWait") : ContractView.section.equals("defense") ? st.getLong("airdefWait") : 0;
         if (wait > 0) {
             long min = (wait + 59_999) / 60_000;
-            txt(g, "Next " + (ContractView.section.equals("ships") ? "ship" : "aircraft") + " order in " + (min < 60 ? min + "m" : min / 60 + "h " + min % 60 + "m"), x + 4, y + 31, AMBER);
+            txt(g, "Next " + (ContractView.section.equals("ships") ? "ship" : ContractView.section.equals("defense") ? "air defense" : "aircraft") + " order in " + (min < 60 ? min + "m" : min / 60 + "h " + min % 60 + "m"), x + 4, y + 31, AMBER);
         }
         int gap = wait > 0 ? 12 : 0;
         int ly = y + 30 + gap, lh = h - 30 - gap - (customers ? 16 : 0), rh = 24, vis = Math.max(1, lh / rh);
@@ -703,12 +703,22 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
     /** A list row is narrow: put the price first so a long name cannot cut it off. The full sentence is on the right. */
     private static final java.util.regex.Pattern NEEDS = java.util.regex.Pattern.compile("Needs an? (.+?) \\((?:from )?\\$([0-9,]+)\\)(.*)");
 
+    private static final java.util.regex.Pattern DOLLARS = java.util.regex.Pattern.compile("\\$([0-9,]+)");
     private static final java.util.regex.Pattern STANDING = java.util.regex.Pattern.compile("standing -?[0-9]+ with (.+?) \\(you");
 
     private static String rowReason(String why) {
         java.util.regex.Matcher st = STANDING.matcher(why);
         if (st.find()) return "Standing: " + st.group(1);   // only the standing is missing: the full sentence is on the right
         if (why.endsWith("(none can be built in this world)")) return "No shipyard possible here";
+        int rep = why.indexOf(". Also needs reputation "), more = why.indexOf(". Also needs machines: ");   // 042: air defense orders (OrderSlots.airText)
+        if (rep >= 0) why = why.substring(0, rep);
+        if (more >= 0) {
+            long sum = 0; int n = 1;
+            java.util.regex.Matcher d = DOLLARS.matcher(why);
+            while (d.find()) sum += amount(d.group(1));
+            for (int i = more; (i = why.indexOf(" ($", i + 1)) >= 0; ) n++;
+            return money(sum) + ": " + n + " machines" + (why.substring(0, more).contains(" lot") ? " + lot" : "");
+        }
         java.util.regex.Matcher m = NEEDS.matcher(why);
         if (!m.matches()) return why;
         long v = amount(m.group(2));
@@ -786,7 +796,7 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
         boolean eligible = ranked && c.getString(ContractView.NEED).isEmpty();
         boolean med = c.getBoolean(ContractView.MED);
         if (ContractView.locked(c, st.getInt("tier"))) {   // the whole reason, above everything else
-            for (String part : wrap("Locked: " + lockReason(c), cw, 8)) { txt(g, part, rx, ly, RED); ly += 10; }
+            for (String part : wrap("Locked: " + lockReason(c), cw, 14)) { txt(g, part, rx, ly, RED); ly += 10; }
             ly += 3;
         }
         String[][] lines = {

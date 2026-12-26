@@ -258,6 +258,14 @@ public final class OilLand {
         return held(s, c.id, server.overworld().getGameTime());
     }
 
+    public static String busyMove(Claim c) {
+        OilPlots.Plot plot = plotOf(c);
+        MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
+        if (plot == null || server == null) return null;
+        RefinerySite s = OilSites.get(server).sites.get(plot.id());
+        return s != null && Lanes.on("oil") && !s.facility && Facility.ordered(server, s.plot) ? "The builders are still at work on this plot. Stay near it until they finish." : null;
+    }
+
     /** A company that still holds an oil plot is not closed: nobody could run or empty the site afterwards. Null = free. */
     public static String closeBlock(MinecraftServer server, String biz) {
         for (var e : OilSites.get(server).sites.entrySet()) {

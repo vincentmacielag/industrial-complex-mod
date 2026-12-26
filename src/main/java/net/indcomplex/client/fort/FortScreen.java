@@ -64,6 +64,7 @@ public class FortScreen extends FitScreen {
     void update(CompoundTag d) {
         if (d.getInt("claim") != data.getInt("claim") || d.getInt("depth") != data.getInt("depth")) { opts = null; selX = Integer.MIN_VALUE; list.off = 0; }
         data = d;
+        net.indcomplex.client.milbase.BaseClient.learn(d.getList("weapons", Tag.TAG_COMPOUND));   // 042 milbase
         if (!d.getString("say").isEmpty()) { say = d.getString("say"); sayOk = d.getBoolean("ok"); }
     }
 
@@ -252,6 +253,42 @@ public class FortScreen extends FitScreen {
             default -> 0xFFCCCCCC;
         };
     }
+    // 042 milbase: below
+    private final net.indcomplex.client.milbase.Arms arms = new net.indcomplex.client.milbase.Arms();
+    /** The picked pieces that have spots for a weapon or sentry: "f:cellX,cellZ" -> those spots. */
+    private java.util.Map<String, List<net.indcomplex.client.milbase.Arms.Spot>> armed(java.util.Map<String, String> names) {
+        java.util.Map<String, List<net.indcomplex.client.milbase.Arms.Spot>> out = new java.util.LinkedHashMap<>();
+        for (String list : new String[]{"picks", "inside"}) for (Tag t : data.getList(list, Tag.TAG_COMPOUND)) {
+            CompoundTag p = (CompoundTag) t;
+            int x = p.getInt("x"), z = p.getInt("z");
+            if (list.equals("picks")) {
+                boolean found = false;
+                for (Tag q : data.getList("spots", Tag.TAG_COMPOUND)) { CompoundTag s = (CompoundTag) q; if (s.getInt("n") == p.getInt("n")) { x = s.getInt("x"); z = s.getInt("z"); found = true; break; } }
+                if (!found) continue;
+            }
+            String what = switch (p.getString("c")) {
+                case "CORNER_TOWER" -> "Corner tower"; case "WATCHTOWER" -> "Watchtower"; case "BUNKER" -> "Bunker"; case "COMMAND_POST" -> "Command post";
+                case "GUN" -> "Gun position"; case "VEHICLE_GATE" -> "Gate"; case "CHECKPOINT" -> "Checkpoint gate"; default -> "";
+            };
+            var spots = net.indcomplex.client.milbase.Arms.spots(data.getCompound("mounts").getList(p.getString("c"), Tag.TAG_COMPOUND));
+            if (spots.isEmpty()) continue;
+            out.put("f:" + x + "," + z, spots);
+            names.put("f:" + x + "," + z, what + " at " + (x * 8 + 4) + ", " + (z * 8 + 4));
+        }
+        return out;
+    }
+    private void armsLines() {
+        java.util.Map<String, String> names = new java.util.HashMap<>();
+        var all = armed(names);
+        arms.keep(all);
+        if (all.isEmpty()) return;
+        lines.add(new Line("Weapons and sentries to install", "", GOLD, null));
+        all.forEach((key, spots) -> {
+            int n = arms.count(key);
+            lines.add(new Line(names.get(key), n == 0 ? "choose" : n + " of " + spots.size(), TXT, () -> minecraft.setScreen(new net.indcomplex.client.milbase.ArmsPick(this, arms, key, names.get(key), spots))));
+        });
+    }
+
     private static String letter(String c) {
         return switch (c) {
             case "VEHICLE_GATE" -> "G"; case "CHECKPOINT" -> "C"; case "CORNER_TOWER" -> "T"; case "WATCHTOWER" -> "W"; case "GUN" -> "U";
@@ -286,15 +323,18 @@ public class FortScreen extends FitScreen {
         y += 17;
 
         if (opts == null) {
-            for (FormattedCharSequence l : wrap("Click a spot on the map to choose what stands there, or press a level to fill them all. Nothing is charged before you press Order.", PW)) {
+            for (FormattedCharSequence l : wrap("Click a spot on the map to choose what stands there, or press a level to fill them all. Nothing is charged before you press Order."
+                    + (net.indcomplex.core.Lanes.on("milbase") ? " Every wall takes sentries on top, a High Heavy wall guards too: Base app, when it stands." : ""), PW)) {
                 g.drawString(font, l, x, y, DIM, false); y += 10;
             }
             ListTag info = data.getList("info", Tag.TAG_STRING);
             y += 4;
             for (int i = 0; i < info.size(); i++) for (FormattedCharSequence l : wrap(info.getString(i), PW)) {
-                if (y > top() + H - FOOT - 10) return;
+                if (y > top() + H - FOOT - 10 || y > top() + H - FOOT - 60 && !data.getList("picks", Tag.TAG_COMPOUND).isEmpty()) break;
                 g.drawString(font, l, x, y, GOLD, false); y += 10;
             }
+            armsLines();   // 042 milbase
+            if (!lines.isEmpty()) drawList(g, x, y + 2, top() + H - FOOT - 4 - y, mx, my);
             return;
         }
         g.drawString(font, font.plainSubstrByWidth(opts.getString("title"), PW), x, y, TXT, false);
@@ -312,8 +352,11 @@ public class FortScreen extends FitScreen {
     }
 
     private void drawPeople(GuiGraphics g, int x, int y, int mx, int my) {
-        button(g, x, y, 96, "Post the guards", true, mx, my, () -> ask("post", "", 0));
-        button(g, x + 99, y, 96, "Man the guns", true, mx, my, () -> ask("man", "", 0));
+        boolean base = net.indcomplex.core.Lanes.on("milbase");   // 042 milbase
+        int bw = base ? 64 : 96;
+        button(g, x, y, bw, base ? "Post guards" : "Post the guards", true, mx, my, () -> ask("post", "", 0));
+        button(g, x + bw + 3, y, bw, base ? "Man guns" : "Man the guns", true, mx, my, () -> ask("man", "", 0));
+        if (base) button(g, x + 2 * bw + 6, y, 64, "Base page", true, mx, my, () -> net.indcomplex.client.milbase.BaseClient.open(""));
         y += 16;
         for (Tag t : data.getList("warn", Tag.TAG_STRING))
             for (String s : plain(t.getAsString(), PW - 8)) lines.add(new Line(s, "", RED, null));
@@ -377,11 +420,14 @@ public class FortScreen extends FitScreen {
         }
         long total = data.getLong("total");
         boolean can = !(data.getList("picks", Tag.TAG_COMPOUND).isEmpty() && data.getList("inside", Tag.TAG_COMPOUND).isEmpty()) && data.getString("bad").isEmpty();
-        g.drawString(font, total < 0 ? "You get back " + Money.fmt(-total) : "Builders, total " + Money.fmt(total), x + W - 158, y + 5, TXT, false);
+        long guns = arms.total();   // 042 milbase: weapons are charged with the order, on their own line
+        g.drawString(font, !arms.isEmpty() ? font.plainSubstrByWidth("Total " + (guns < 0 ? "..." : Money.fmt(Math.max(0, total) + guns) + ", weapons " + Money.fmt(guns)), 152)
+                : total < 0 ? "You get back " + Money.fmt(-total) : "Builders, total " + Money.fmt(total), x + W - 158, y + 5, TXT, false);
         button(g, x + W - 158, y + 17, 100, confirm ? "Press again: pay" : "Order", can, mx, my, () -> {
             if (!confirm) { confirm = true; say = ""; return; }
             CompoundTag t = draft();
             t.putLong("price", total);
+            arms.write(t);   // 042 milbase
             confirm = false;
             send("order", t);
         });

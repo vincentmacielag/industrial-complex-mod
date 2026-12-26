@@ -80,6 +80,10 @@ public final class Heli {
     }
 
     // ------------------------------------------------------------------ who may
+    /** 042 airdef: the player, or the stand-in a self-check put there with testPlayer */
+    public static ServerPlayer player(MinecraftServer sv, UUID u) { return HeliTrips.player(sv, u); }
+    public static void testPlayer(UUID u, ServerPlayer p) { if (p == null) HeliTrips.TEST.remove(u); else HeliTrips.TEST.put(u, p); }
+
     static Claim claimAt(MinecraftServer sv, BlockPos p) { return PropertyData.get(sv.overworld()).claimAt(p.getX(), p.getZ()); }
 
     /** May buy on this land, and take the terminal away: the owner, a company's partners, a refinery's managers. */
@@ -112,9 +116,9 @@ public final class Heli {
 
     // ------------------------------------------------------------------ money
     /** error = null when paid; biz = the company account it came from ("" = the player's own) */
-    record Paid(String error, String biz) {}
+    public record Paid(String error, String biz) {}
 
-    static Paid pay(ServerPlayer p, String company, long amount, String why) {
+    public static Paid pay(ServerPlayer p, String company, long amount, String why) {
         BizData bd = BizData.get(p.server);
         BizData.Biz b = company.isEmpty() ? null : bd.biz.get(company);
         if (b != null) {
@@ -125,7 +129,7 @@ public final class Heli {
         return new Paid(null, Business.takePaid(p));
     }
 
-    static void giveBack(MinecraftServer sv, UUID payer, String biz, long amount, String why) {
+    public static void giveBack(MinecraftServer sv, UUID payer, String biz, long amount, String why) {
         BizData bd = BizData.get(sv);
         BizData.Biz b = biz.isEmpty() ? null : bd.biz.get(biz);
         if (b != null) BizOps.income(bd, b, payer, amount, why, Bank.day(sv));

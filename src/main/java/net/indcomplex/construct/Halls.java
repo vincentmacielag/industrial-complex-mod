@@ -36,6 +36,7 @@ public final class Halls {
     /** base price before the firm's markup */
     private static final Info[] ALL = {
             new Info("command_center_hall", "Command Center Hall", 150_000),
+            new Info("vehicle_hall", "Vehicle Hall", 120_000),   // 042 milsite
             new Info("chip_fab_shell", "Chip Fab", 225_000),
             new Info("data_hall", "Data Hall", 185_000),
             new Info("computer_factory", "Computer Factory", 230_000),

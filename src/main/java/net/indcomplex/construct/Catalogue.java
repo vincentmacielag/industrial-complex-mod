@@ -120,11 +120,12 @@ public final class Catalogue {
             case "launch_anvil" -> "Launch Site part: tower and arms for the larger Anvil.";
             case "launch_ground" -> "Flat ground kept free for the Anvil add-on.";
             case "launch_power" -> "Launch Site part: room for three generators.";
-            case "command_center_hall" -> "War command room. You add the consoles.";
+            case "command_center_hall" -> "Air defense control room. Buy it furnished under Fit out; opens numbered spots for radars and missile launchers.";
             case "chip_fab_shell" -> "Chip making hall with room for the whole chip line.";
             case "computer_factory" -> "Computer assembly hall.";
             case "data_hall" -> "Hall for server racks.";
             case "hospital" -> "Hospital building.";
+            case "vehicle_hall" -> "Hall with big doors and a yard for trucks and tanks.";
             case "estate_yard" -> "Yard for a shipping company.";
             case "estate_rocket_factory" -> "Tall hall for rocket engines.";
             default -> "";
@@ -137,6 +138,7 @@ public final class Catalogue {
     private static long round(double v) { return Math.max(10, Math.round(v / 10.0) * 10L); }
     public static long price(Firm f, Piece p, int tier) { return round(p.base()[Math.min(tier, p.tiers() - 1)] * f.mult()); }
     public static long wallPerCell(Firm f, Wall w, int tier) { return round(w.perCell()[tier] * f.mult()); }
+    public static long gateBase(int tier) { return gatePrice[tier]; }   // 042 milsite
     public static long gatePrice(Firm f, int tier) { return round(gatePrice[tier] * f.mult()); }
     /** Paid upgrade from one tier to a higher one: the price difference plus 15 % for tearing out the old work. */
     public static long upgradePrice(Firm f, Piece p, int from, int to) { return round(Math.max(0, price(f, p, to) - price(f, p, from)) * upgradeFactor); }

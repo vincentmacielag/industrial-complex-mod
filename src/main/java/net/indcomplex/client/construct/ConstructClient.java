@@ -55,6 +55,7 @@ public final class ConstructClient {
     static void send(CompoundTag t) { PacketDistributor.sendToServer(new ConstructNet.Req(t)); }
     static void state(CompoundTag t) {
         last = t;
+        net.indcomplex.client.milbase.BaseClient.learn(t.getList("weapons", net.minecraft.nbt.Tag.TAG_COMPOUND));   // 042 milbase
         if (Minecraft.getInstance().screen instanceof BuildersScreen s) s.refresh();
     }
 

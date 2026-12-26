@@ -50,6 +50,7 @@ public final class GarrisonData extends SavedData {
         CompoundTag t = new CompoundTag();
         t.putUUID("o", s.ownerId()); t.putString("k", s.kind()); t.putString("n", s.rosterName()); t.putInt("w", s.wage()); t.putString("l", s.line());
         if (s.anchor() != null) t.putLong("s", s.anchor().asLong());   // sitesec
+        if (s.idle()) t.putBoolean("idle", true);   // milbase
         if (!t.equals(roster.get(id))) { roster.put(id, t); setDirty(); }
     }
     public void forget(UUID id) { if (roster.remove(id) != null) setDirty(); }

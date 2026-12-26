@@ -62,6 +62,7 @@ public final class GarrisonClient {
     @SubscribeEvent public static void renderers(EntityRenderersEvent.RegisterRenderers e) {
         e.registerEntityRenderer(Garrison.GUARD.get(), GuardR::new);
         e.registerEntityRenderer(Garrison.RUNNER.get(), RunnerR::new);
+        e.registerEntityRenderer(net.indcomplex.milbase.Crew.MEMBER.get(), net.indcomplex.client.milbase.CrewRenderer::new);
     }
 
     /** The Ironclad guard look plus the armor the player paid for. */

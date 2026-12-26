@@ -107,7 +107,7 @@ public final class Jobs {
             Catalogue.Wall w = Catalogue.wall(s.what);
             if (w == null || to > 2) return -1;
             return Catalogue.upgradeWallPerCell(f, w, s.tier, to) * wallLength(s.x1, s.z1, s.x2, s.z2)
-                    + Math.round((Catalogue.gatePrice(f, to) - Catalogue.gatePrice(f, s.tier)) * Catalogue.upgradeFactor);
+                    + (Plans.NO_GATE.equals(s.gateAt) ? 0 : 1) * Math.round((Catalogue.gatePrice(f, to) - Catalogue.gatePrice(f, s.tier)) * Catalogue.upgradeFactor);
         }
         Catalogue.Piece p = Catalogue.piece(s.what);
         return p == null || !p.fort() || to >= p.tiers() ? -1 : Catalogue.upgradePrice(f, p, s.tier, to);
@@ -316,6 +316,7 @@ public final class Jobs {
     }
 
     /** The ammo dump / command post / barracks blocks on the template marks. An offline owner claims them later by right-clicking. */
+    public static void siteSpecials(ServerLevel lv, Site s) { specials(lv, s); }   // 042 milsite: the site builders finish a piece the same way
     private static void specials(ServerLevel lv, Site s) {
         ServerPlayer o = lv.getServer().getPlayerList().getPlayer(s.owner);
         for (String kind : SPECIALS) {
@@ -354,6 +355,8 @@ public final class Jobs {
         long back = Catalogue.refund(s.paid, s.next, s.pos.size(), keptList(s.state, s.next));   // from progress, not from what still stands
         if (back > 0 && s.payer != null) new net.indcomplex.campus.Account(s.owner, s.payer).refund(p.server, back, "Construction cancelled");
         else if (back > 0) Hooks.deposit.deposit(p, back, "Construction cancelled");
+        // 042 milbase: below (weapons bought with it; a stopped upgrade keeps the old building and its weapons)
+        if (old == null) net.indcomplex.milbase.Mounts.cancelled(p.server, net.indcomplex.milbase.Mounts.key(s));
         d.setDirty();
         return new Result(null, back, s);
     }

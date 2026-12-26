@@ -14,12 +14,13 @@ import java.util.*;
 public final class DefCo {
     private DefCo() {}
 
+    /** 042: finished air defense units are not in here: they are ordered on the Contracts page, which pays many times the list price. */
     public enum Cat {
         SMALL_ARMS("Small arms", "service_pistol", "carbine", "shotgun", "battle_rifle", "smg", "assault_rifle", "marksman_rifle", "light_machine_gun", "pistol_ammo", "rifle_ammo", "shotgun_shells", "bullpup_rifle", "combat_shotgun", "anti_materiel_rifle", "minigun", "bmg_ammo", "ammo_belt"),
         ARMOR("Armor", "ballistic_vest", "ballistic_helmet", "ballistic_pants", "ballistic_boots", "tactical_carrier", "tactical_helmet", "composite_armor_plate", "steel_plate"),
         MISSILES("Missiles and rockets", "tactical_missile", "warhead", "guidance_unit", "solid_rocket_motor", "rpg_launcher", "rpg_rocket", "frag_grenade", "manpads", "manpads_missile", "grenade_launcher", "grenade_40mm", "heavy_mg_50cal", "cannon_shell", "tank_shell", "anti_ship_missile"),
-        VEHICLES("Vehicles", "pickup_truck", "apc", "tank", "mini_tank", "track_drive_kit", "vehicle_engine", "frame_rail", "body_panel"),
-        AIRCRAFT("Aircraft parts", "jet_engine", "composite_rotor_blade", "stealth_skin_panel", "avionics_bay", "flight_controller", "uav_airframe", "propeller", "recon_uav", "fin_set"),
+        VEHICLES("Vehicles", "pickup_truck", "apc", "tank", "mini_tank", "track_drive_kit", "vehicle_engine", "frame_rail", "body_panel", "heavy_truck_chassis"),
+        AIRCRAFT("Aircraft parts", "jet_engine", "composite_rotor_blade", "stealth_skin_panel", "avionics_bay", "flight_controller", "uav_airframe", "propeller", "recon_uav", "fin_set", "antenna_panel"),
         METALS("Metals", "steel_ingot", "steel_plate", "aluminum_ingot", "aluminum_plate", "titanium_ingot", "titanium_plate", "nickel_ingot", "inconel_ingot", "inconel_plate");
         public final String label; public final List<String> items = new ArrayList<>();
         Cat(String label, String... ids) { this.label = label; for (String s : ids) items.add("indcomplex:" + s); }

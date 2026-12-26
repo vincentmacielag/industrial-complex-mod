@@ -313,7 +313,7 @@ public final class MapPlaces {
         mine.addAll(d.deeds); mine.addAll(d.exts);
         mine.removeIf(c -> c.owner == null || !c.isMember(p.getUUID()));
         for (Order o : CampusData.get(p.server).orders.values()) {
-            if (mine.stream().noneMatch(c -> c.kind == o.claimKind && c.id == o.claimId)) continue;
+            if (mine.stream().noneMatch(o::on)) continue;
             int i = 0;
             for (Slot s : o.slots) {
                 i++;

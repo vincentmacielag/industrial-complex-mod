@@ -52,7 +52,7 @@ public final class ContractBoard extends SavedData {
             c.put("bids", b);
             c.putInt("own", own);
             if (!mark.isEmpty()) c.putString("mark", mark);
-            c.putInt("ver", 1);
+            c.putInt("ver", 2);
             ListTag ex = new ListTag();
             for (UUID u : excused) { CompoundTag x = new CompoundTag(); x.putUUID("u", u); ex.add(x); }
             c.put("excused", ex);
@@ -79,6 +79,10 @@ public final class ContractBoard extends SavedData {
                 if (k.state == S_AWARDED && k.winner != null) k.excused.add(k.winner);
                 if (k.state == S_BIDDING) k.excused.addAll(k.bids.keySet());
             }
+            if (c.getInt("ver") < 2 && (k.item.equals("indcomplex:sam_launcher") || k.item.equals("indcomplex:radar_dish"))) {   // 042: taken before their recipe changed
+                if (k.state == S_AWARDED && k.winner != null) k.excused.add(k.winner);
+                if (k.state == S_BIDDING) k.excused.addAll(k.bids.keySet());
+            }
             return k;
         }
     }
@@ -97,7 +101,7 @@ public final class ContractBoard extends SavedData {
     public int nextId = 1, nextListing = 1;
     public long lastDay = -1;
     /** Ship and aircraft places held empty after a player win: the real time (epoch ms) each one opens again. */
-    public final List<Long> shipWaits = new ArrayList<>(), airWaits = new ArrayList<>(), fabWaits = new ArrayList<>(), drugWaits = new ArrayList<>();
+    public final List<Long> shipWaits = new ArrayList<>(), airWaits = new ArrayList<>(), fabWaits = new ArrayList<>(), drugWaits = new ArrayList<>(), airdefWaits = new ArrayList<>();
     /** Set after loading and on a new day: Contracts.fill adds the missing orders over the next ticks. Not saved. */
     public transient boolean filling = true;
 
@@ -135,7 +139,7 @@ public final class ContractBoard extends SavedData {
         }
         tag.put("listings", ll);
         tag.putInt("nextId", nextId); tag.putInt("nextListing", nextListing); tag.putLong("lastDay", lastDay);
-        tag.putLongArray("shipWaits", shipWaits); tag.putLongArray("airWaits", airWaits); tag.putLongArray("fabWaits", fabWaits); tag.putLongArray("drugWaits", drugWaits);
+        tag.putLongArray("shipWaits", shipWaits); tag.putLongArray("airWaits", airWaits); tag.putLongArray("fabWaits", fabWaits); tag.putLongArray("drugWaits", drugWaits); tag.putLongArray("airdefWaits", airdefWaits);
         return tag;
     }
     public static ContractBoard load(CompoundTag tag, HolderLookup.Provider reg) {
@@ -171,6 +175,7 @@ public final class ContractBoard extends SavedData {
         for (long t : tag.getLongArray("airWaits")) b.airWaits.add(t);
         for (long t : tag.getLongArray("fabWaits")) b.fabWaits.add(t);   // empty in older saves
         for (long t : tag.getLongArray("drugWaits")) b.drugWaits.add(t);
+        for (long t : tag.getLongArray("airdefWaits")) b.airdefWaits.add(t);   // 042: empty in older saves
         if (b.nextId < 1) b.nextId = 1;
         if (b.nextListing < 1) b.nextListing = 1;
         return b;

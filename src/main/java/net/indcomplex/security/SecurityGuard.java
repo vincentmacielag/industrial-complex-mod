@@ -220,13 +220,14 @@ public class SecurityGuard extends PathfinderMob {
     }
 
     // ------------------------------------------------------------------ shooting
+    protected boolean spares(Entity e) { return false; }
     public void shoot(LivingEntity t) {
         if (!(level() instanceof ServerLevel sl)) return;
         int diff = SecConfig.difficulty();
         double spread = switch (diff) { case 0 -> 2.8; case 2 -> 0.7; default -> 1.4; } * spreadScale();
         float dmg = switch (diff) { case 0 -> 4f; case 2 -> 8f; default -> 6f; } * damageScale();
-        Vec3 eye = getEyePosition().add(getLookAngle().scale(0.5)).add(0, -0.15, 0);
         Vec3 aim = new Vec3(t.getX(), t.getY() + t.getBbHeight() * 0.62, t.getZ());
+        Vec3 eye = getEyePosition().add(aim.subtract(getEyePosition()).normalize().scale(0.5)).add(0, -0.15, 0);
         if (t.getDeltaMovement().horizontalDistanceSqr() > 0.01) spread *= 1.7;
         Vec3 dir = aim.subtract(eye).normalize();
         double sp = Math.toRadians(spread);
@@ -236,7 +237,7 @@ public class SecurityGuard extends PathfinderMob {
         Vec3 stop = bh.getType() == HitResult.Type.MISS ? end : bh.getLocation();
         EntityHitResult eh = ProjectileUtil.getEntityHitResult(sl, this, eye, stop, new AABB(eye, stop).inflate(1.0),
                 e -> e instanceof LivingEntity le && le != this && le.isAlive() && (!(le instanceof SecurityGuard) || le == t) && !e.isSpectator());
-        if (eh != null && eh.getEntity() != t && (eh.getEntity() instanceof Player || Security.isCompanyNpc(eh.getEntity()))) { net.indcomplex.rules.Rules.heldFire(this, eh.getEntity(), t); return; }
+        if (eh != null && eh.getEntity() != t && (eh.getEntity() instanceof Player || Security.isCompanyNpc(eh.getEntity()) || spares(eh.getEntity()))) { net.indcomplex.rules.Rules.heldFire(this, eh.getEntity(), t); return; }
         if (eh != null) {
             stop = eh.getLocation();
             if (eh.getEntity() instanceof LivingEntity le) {

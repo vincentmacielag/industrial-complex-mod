@@ -236,7 +236,7 @@ public final class Works {
     public static int made(ServerLevel lv, int[] claims, int x, int z, int gen) {
         int top = gen;
         for (Order o : CampusData.get(lv.getServer()).orders.values()) {
-            if (o.claimKind != Claim.Kind.DEED || java.util.Arrays.stream(claims).noneMatch(id -> id == o.claimId)) continue;
+            if (java.util.Arrays.stream(claims).noneMatch(id -> o.on(Claim.Kind.DEED, id))) continue;
             for (Slot s : o.slots) {
                 // only ground that was really worked on: not a survey, a waiting order or one cancelled untouched
                 if (s.state != Slot.State.DONE && s.cursor == 0 || x < s.x0 || x > s.x1 || z < s.z0 || z > s.z1) continue;

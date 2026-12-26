@@ -162,10 +162,11 @@ public final class PropertyNet {
 
     public static String sell(ServerPlayer p, ServerLevel ow, PropertyData d, Claim c) {
         if (c == null || !p.getUUID().equals(c.owner)) return "You don't own that.";
+        String both = net.indcomplex.campus.SiteSale.sell(p, ow, d, c); if (both != null) return both;   // 042 milsite: a building across the border
         String racks = net.indcomplex.datacenter.DataCenter.handover(p.server, c);
         if (racks != null) return racks;
         String held = net.indcomplex.landsale.Busy.why(c); if (held != null) return held;
-        String site = net.indcomplex.estate.Estate.sellRefusal(ow, c); if (site != null) return site;
+        String site = net.indcomplex.campus.SiteSale.together() ? null : net.indcomplex.estate.Estate.sellRefusal(ow, c); if (site != null) return site;
         long back = d.sellBack(c);
         String bizId = c.company() ? c.biz : "", co = c.company() ? c.ownerLabel() : "";   // read before the claim is cleared
         var heirs = new java.util.LinkedHashMap<>(c.heirs);   // a closed company's members: the money is theirs even after a move to another company
@@ -203,7 +204,9 @@ public final class PropertyNet {
         if (c == null || !p.getUUID().equals(c.owner)) return;
         CompoundTag q = new CompoundTag();
         q.putInt("kind", c.kind == Claim.Kind.DEED ? 1 : c.kind == Claim.Kind.EXT ? 2 : 0); q.putInt("id", c.id);
-        List<BlockPos> found = net.indcomplex.landsale.Land.isParcel(ow, c) ? net.indcomplex.landsale.ChunkLook.stocked(ow, net.indcomplex.landsale.Area.of(c)).waiting() ? null : net.indcomplex.landsale.ChunkLook.stocked(ow, net.indcomplex.landsale.Area.of(c)).hits() : stocked(ow, c, c.kind == Claim.Kind.LOT ? d.groundY : ow.getMinBuildHeight(), false);
+        var joint = net.indcomplex.campus.SiteSale.look(p, ow, d, c);   // 042 milsite: every plot that goes with it
+        if (joint != null) { q.putString("with", joint.say()); q.putLong("total", joint.total()); }
+        List<BlockPos> found = joint != null ? joint.ready() ? joint.inside() : null : net.indcomplex.landsale.Land.isParcel(ow, c) ? net.indcomplex.landsale.ChunkLook.stocked(ow, net.indcomplex.landsale.Area.of(c)).waiting() ? null : net.indcomplex.landsale.ChunkLook.stocked(ow, net.indcomplex.landsale.Area.of(c)).hits() : stocked(ow, c, c.kind == Claim.Kind.LOT ? d.groundY : ow.getMinBuildHeight(), false);
         if (found == null) q.putBoolean("wait", true);
         else {
             q.putInt("n", found.size());

@@ -54,7 +54,7 @@ public class AmmoRunner extends PathfinderMob implements Staff {
         r.owner = owner; r.home = p;
         if (profile != null && profile.hasUUID("uid")) r.setUUID(profile.getUUID("uid"));   // sitesec
         if (profile != null) r.loadProfile(profile);
-        if (r.rosterName.isEmpty()) r.rosterName = HiredGuard.Names.pick(l.random);
+        if (r.rosterName.isEmpty()) r.rosterName = HiredGuard.Names.pick(l, owner, p);
         r.setCustomName(Component.literal("Ammo runner " + r.rosterName));
         r.setItemSlot(EquipmentSlot.HEAD, HiredGuard.stack("ballistic_helmet"));
         for (EquipmentSlot s : EquipmentSlot.values()) r.setDropChance(s, 0f);

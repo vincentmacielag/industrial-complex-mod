@@ -31,7 +31,7 @@ final class Planner {
     private Planner() {}
 
     /** No robot makes these, not even as a step on the way. */
-    static final Set<String> FORBIDDEN = Set.of("indcomplex:manpads_missile", "indcomplex:manpads", "indcomplex:sam_launcher", "indcomplex:radar_dish");
+    static final Set<String> FORBIDDEN = Set.of("indcomplex:manpads_missile", "indcomplex:manpads");
     static boolean forbidden(Item i) { return FORBIDDEN.contains(Prices.idOf(i)); }
 
     private static Map<Item, List<Job>> makers;

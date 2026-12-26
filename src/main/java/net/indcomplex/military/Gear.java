@@ -54,19 +54,61 @@ public final class Gear {
         @Override public VoxelShape getShape(BlockState s, BlockGetter g, BlockPos p, CollisionContext c) { return kind == Kind.RADAR ? Shapes.box(0.2, 0, 0.2, 0.8, 1, 0.8) : Shapes.box(0.1, 0, 0.1, 0.9, 1, 0.9); }
         @Override public BlockEntity newBlockEntity(BlockPos p, BlockState s) { return kind == Kind.RADAR ? new RadarBE(p, s) : new TurretBE(p, s); }
         @Override public <T extends BlockEntity> BlockEntityTicker<T> getTicker(Level l, BlockState s, BlockEntityType<T> t) {
-            if (kind == Kind.RADAR) return null;
+            if (kind == Kind.RADAR) return l.isClientSide ? null : (lv, pos, st, be) -> { if (be instanceof RadarBE rb) rb.serverTick((ServerLevel) lv); };
             if (l.isClientSide) return (lv, pos, st, be) -> { if (be instanceof TurretBE tb && tb.recoil > 0) tb.recoil--; };
             return (lv, pos, st, be) -> { if (be instanceof TurretBE tb) tb.serverTick((ServerLevel) lv); };
+        }
+        // 042 airdef: below
+        @Override public BlockState getStateForPlacement(net.minecraft.world.item.context.BlockPlaceContext c) {
+            if (kind != Kind.AA && c.getLevel() instanceof ServerLevel lv && c.getPlayer() instanceof ServerPlayer sp) {
+                String full = net.indcomplex.airdef.AirDefServer.full(lv, c.getClickedPos());
+                if (!full.isEmpty()) { sp.displayClientMessage(net.minecraft.network.chat.Component.literal(full), true); return null; }
+            }
+            return super.getStateForPlacement(c);
+        }
+        @Override public void setPlacedBy(Level l, BlockPos p, BlockState s, net.minecraft.world.entity.LivingEntity by, net.minecraft.world.item.ItemStack st) {
+            super.setPlacedBy(l, p, s, by, st);
+            if (by instanceof net.minecraft.world.entity.player.Player && l.getBlockEntity(p) instanceof RadarBE r) { r.byPlayer = true; r.setChanged(); }
+        }
+        @Override protected net.minecraft.world.InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, net.minecraft.world.entity.player.Player by, net.minecraft.world.phys.BlockHitResult hit) {
+            if (kind == Kind.AA) return super.useWithoutItem(s, l, p, by, hit);
+            if (by instanceof ServerPlayer sp) net.indcomplex.airdef.AirDefServer.useUnit(sp, p);
+            return net.minecraft.world.InteractionResult.sidedSuccess(l.isClientSide);
+        }
+        /** On owned land a dish or SAM comes back as an item. A nation's never does: a new one grows back there. */
+        @Override public void playerDestroy(Level l, net.minecraft.world.entity.player.Player by, BlockPos p, BlockState s, BlockEntity be, net.minecraft.world.item.ItemStack tool) {
+            super.playerDestroy(l, by, p, s, be, tool);
+            if (kind != Kind.AA && l instanceof ServerLevel lv && net.indcomplex.command.Site.claimAt(lv, p.getX(), p.getZ()) != null) popResource(l, p, net.indcomplex.airdef.AirDef.used(new net.minecraft.world.item.ItemStack(this)));   // it has stood somewhere: orders do not take it
+        }
+        @Override protected void onRemove(BlockState s, Level l, BlockPos p, BlockState now, boolean moved) {
+            if (!s.is(now.getBlock()) && kind != Kind.AA && l instanceof ServerLevel lv) {
+                net.indcomplex.airdef.AirDefServer.removed(l, p);
+                if (kind == Kind.RADAR && lv == lv.getServer().overworld()) for (MilData.Site m : MilData.get(lv).sites) if (m.dishes.contains(p)) { net.indcomplex.rules.Rules.noteLoss(lv, p, "dish"); break; }
+            }
+            super.onRemove(s, l, p, now, moved);
         }
     }
 
     /** Spins forever; the renderer derives the angle from game time. */
     public static final class RadarBE extends BlockEntity {
         public RadarBE(BlockPos p, BlockState s) { super(Mil.RADAR_BE.get(), p, s); }
+        // 042 airdef: a dish on owned land joins the holder's network; one of a base is remembered with that base
+        boolean byPlayer; private int age;
+        @Override protected void saveAdditional(CompoundTag t, HolderLookup.Provider r) { super.saveAdditional(t, r); if (byPlayer) t.putBoolean("byPlayer", true); }
+        @Override protected void loadAdditional(CompoundTag t, HolderLookup.Provider r) { super.loadAdditional(t, r); byPlayer = t.getBoolean("byPlayer"); }
+        void serverTick(ServerLevel lv) {
+            if (++age % 40 != 5 || lv != lv.getServer().overworld()) return;
+            if (net.indcomplex.command.Site.claimAt(lv, worldPosition.getX(), worldPosition.getZ()) != null) { net.indcomplex.airdef.AirDefServer.added(lv, worldPosition, net.indcomplex.airdef.AirTypes.Unit.DISH); return; }
+            if (byPlayer) return;
+            MilData d = MilData.get(lv);
+            for (MilData.Site s : d.sites)
+                if (Math.abs(worldPosition.getX() - s.center.getX()) <= s.w / 2 + 1 && Math.abs(worldPosition.getZ() - s.center.getZ()) <= s.d / 2 + 1) { if (s.dishes.add(worldPosition.immutable())) d.setDirty(); return; }
+        }
     }
 
     public static boolean isAircraft(Entity e) {
         if (!(e instanceof VehicleBase)) return false;
+        if (!(e instanceof net.indcomplex.vehicles.Helicopter || e instanceof net.indcomplex.vehicles.Fighter)) return false;   // 042 airdef: a jet ski does not fly
         String p = BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath();
         return p.contains("jet") || p.contains("heli");
     }
@@ -74,26 +116,46 @@ public final class Gear {
     /** AA gun or SAM launcher: tracks hostile aircraft; the client lerps toward the synced aim. */
     public static final class TurretBE extends BlockEntity {
         public float yaw, pitch, aimYaw, aimPitch; public int recoil, lastFire;
+        public int rounds = -1;
+        private boolean counted = true, mine;
+        @Override protected void saveAdditional(CompoundTag t, HolderLookup.Provider r) { super.saveAdditional(t, r); t.putBoolean("air1", counted); }
+        @Override protected void loadAdditional(CompoundTag t, HolderLookup.Provider r) { super.loadAdditional(t, r); counted = t.getBoolean("air1"); }
+        /** What the clients see of a player's launcher; fired starts the launch look. */
+        public void show(int rounds, float yaw, float pitch, boolean fired) {
+            if (!fired && rounds == this.rounds && Math.abs(yaw - aimYaw) < 0.5f && Math.abs(pitch - aimPitch) < 0.5f) return;
+            this.rounds = rounds; aimYaw = yaw; aimPitch = pitch; if (fired) lastFire++;
+            if (level != null) level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 2);
+        }
+        /** A SAM launcher on owned land belongs to that land's network and never fights for a nation. */
+        private boolean owned(ServerLevel lv) {
+            if (scan % 20 == 0) {
+                mine = net.indcomplex.command.Site.claimAt(lv, worldPosition.getX(), worldPosition.getZ()) != null;
+                if (mine) { if (net.indcomplex.airdef.AirDefServer.sam(lv, worldPosition, !counted) && !counted) { counted = true; setChanged(); } }
+                else if (rounds != -1) show(-1, aimYaw, aimPitch, false);
+            }
+            return mine;
+        }
         private int cooldown, scan; private UUID target; private int siteId = -1;
         public TurretBE(BlockPos p, BlockState s) { super(Mil.TURRET_BE.get(), p, s); }
         Kind kind() { return ((MilBlock) getBlockState().getBlock()).kind; }
-        @Override public CompoundTag getUpdateTag(HolderLookup.Provider r) { CompoundTag t = new CompoundTag(); t.putFloat("ay", aimYaw); t.putFloat("ap", aimPitch); t.putInt("lf", lastFire); return t; }
+        @Override public CompoundTag getUpdateTag(HolderLookup.Provider r) { CompoundTag t = new CompoundTag(); t.putFloat("ay", aimYaw); t.putFloat("ap", aimPitch); t.putInt("lf", lastFire); t.putInt("rn", rounds); return t; }
         @Override public Packet<ClientGamePacketListener> getUpdatePacket() { return ClientboundBlockEntityDataPacket.create(this); }
         @Override public void onDataPacket(net.minecraft.network.Connection c, ClientboundBlockEntityDataPacket pkt, HolderLookup.Provider r) {
             if (kind() == Kind.AA || kind() == Kind.SAM) handleUpdateTag(pkt.getTag(), r); else super.onDataPacket(c, pkt, r);
         }
-        @Override public void handleUpdateTag(CompoundTag t, HolderLookup.Provider r) { aimYaw = t.getFloat("ay"); aimPitch = t.getFloat("ap"); if (t.getInt("lf") != lastFire) { lastFire = t.getInt("lf"); recoil = 6; } }
+        @Override public void handleUpdateTag(CompoundTag t, HolderLookup.Provider r) { rounds = t.contains("rn") ? t.getInt("rn") : -1; aimYaw = t.getFloat("ay"); aimPitch = t.getFloat("ap"); if (t.getInt("lf") != lastFire) { lastFire = t.getInt("lf"); recoil = 6; } }
 
         void serverTick(ServerLevel lv) {
             if (cooldown > 0) cooldown--;
             if (++scan % 4 != 0) return;
+            if (kind() == Kind.SAM && owned(lv)) return;   // 042 airdef
             MilData.Site site = siteId < 0 ? null : null;
             MilData d = MilData.get(lv.getServer().overworld());
             MilData.Site s = d.nearest(worldPosition, 220);
             String nation = s == null ? "" : s.nation;
             boolean alert = s != null && s.alertUntil > lv.getGameTime();
             boolean sam = kind() == Kind.SAM;
-            double range = sam ? 160 : 110, minR = sam ? 22 : 0;
+            double range = sam ? net.indcomplex.airdef.AirDef.baseSees(lv, worldPosition) ? 160 : net.indcomplex.airdef.AirDef.BASE_BLIND_RANGE : 110, minR = sam ? 22 : 0;
             Vec3 me = Vec3.atCenterOf(worldPosition).add(0, 1.2, 0);
             VehicleBase best = null; double bd = 1e18;
             for (VehicleBase v : lv.getEntitiesOfClass(VehicleBase.class, new AABB(worldPosition).inflate(range + 4, 200, range + 4), Gear::isAircraft)) {

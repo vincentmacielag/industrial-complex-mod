@@ -49,6 +49,13 @@ public class CompaniesScreen extends PanelScreen {
         opened = done;
     }
 
+    // 042 milbase: below
+    /** "Found your security company" of the Base app: the register page with the kind already picked. */
+    public static void openSecurity(java.util.function.Consumer<String> done) {
+        openRegister(done);
+        ((CompaniesScreen) Minecraft.getInstance().screen).type = "security";
+    }
+
     public static void openApp() {
         opened = null;
         Minecraft.getInstance().setScreen(new CompaniesScreen(new CompoundTag()));
@@ -189,7 +196,7 @@ public class CompaniesScreen extends PanelScreen {
         button(g, mx, my, x + 73, y + 1, 70, 16, "Orders", on && !CompanyTypes.byId(c.getString("type")).items().isEmpty(), () -> show("orders", id));
         button(g, mx, my, x + 146, y + 1, 70, 16, "Books", true, () -> show("books", id));
         button(g, mx, my, x, y + 18, 70, 16, "Kind, logo", boss, () -> show("look", id));
-        button(g, mx, my, x + 73, y + 18, 70, 16, "Move money", boss && two, () -> show("money", id));
+        button(g, mx, my, x + 73, y + 18, 70, 16, "Move money", on, () -> show("money", id));
         button(g, mx, my, x + 146, y + 18, 70, 16, "Move land", boss && two, () -> show("land", id));
     }
 
@@ -295,17 +302,32 @@ public class CompaniesScreen extends PanelScreen {
         CompoundTag c = company();
         if (c == null) return;
         text(g, "Balance " + money(c.getLong("bal")), px + 10, py + 32, GREEN);
-        text(g, "Move money to", px + 10, py + 50, DIM);
-        destinations(g, mx, my, py + 62);
-        text(g, "Amount", px + 10, py + 92, DIM);
-        amount.visible = true; amount.setX(px + 60); amount.setY(py + 88);
-        long n = parse(amount.getValue());
-        go(g, mx, my, px + 160, py + 87, 100, 18, "Move", !to.isEmpty() && n > 0 && n <= c.getLong("bal"), () -> {
+        // 042: first the player's own money in and out, then the way to another company
+        int role = c.getInt("role");
+        long n = parse(amount.getValue()), own = st.getLong("own"), bal = c.getLong("bal");
+        boolean on = !st.getBoolean("off");
+        text(g, "Amount", px + 10, py + 54, DIM);
+        amount.visible = true; amount.setX(px + 60); amount.setY(py + 50);
+        go(g, mx, my, px + 160, py + 49, 110, 18, "Put my money in", on && n > 0 && n <= own, () -> {
+            act("putin", a -> a.putLong("n", n));
+            amount.setValue("");
+        });
+        button(g, mx, my, px + 276, py + 49, 110, 18, "Take it out", on && role >= BizData.PARTNER && n > 0 && n <= bal, () -> {
+            act("takeout", a -> a.putLong("n", n));
+            amount.setValue("");
+        });
+        String note = n <= 0 ? "Type an amount first." : n > own && n > bal ? "Neither you nor this company has that much."
+                : n > bal ? "This company has only " + money(bal) + ", so you can only put money in." : n > own ? "You have only " + money(own) + " of your own." : "";
+        text(g, note, px + 10, py + 74, AMBER);
+        if (role != BizData.OWNER || list().size() < 2) return;
+        text(g, "Or send it from " + font.plainSubstrByWidth(c.getString("name"), 130) + " to another company of yours:", px + 10, py + 96, DIM);
+        destinations(g, mx, my, py + 108);
+        go(g, mx, my, px + 10, py + 150, 160, 18, "Send to that company", on && !to.isEmpty() && n > 0 && n <= bal, () -> {
             act("move", a -> { a.putString("to", to); a.putLong("n", n); });
             amount.setValue("");
         });
-        text(g, "Partners of the receiving company now share this money.", px + 10, py + 116, AMBER);
-        text(g, "Nothing is charged and nothing is lost.", px + 10, py + 130, DIM);
+        text(g, bal <= 0 ? "Nothing to send: this company has no money yet." : to.isEmpty() ? "Pick the company first." : "Partners of the receiving company then share this money.", px + 10, py + 174, AMBER);
+        text(g, "Nothing is charged and nothing is lost.", px + 10, py + 188, DIM);
     }
 
     private void drawLand(GuiGraphics g, int mx, int my) {
@@ -338,8 +360,9 @@ public class CompaniesScreen extends PanelScreen {
     }
 
     private void kinds(GuiGraphics g, int mx, int my, int y) {
-        for (int i = 0; i < CompanyTypes.ALL.size(); i++) {
-            CompanyTypes.Type t = CompanyTypes.ALL.get(i);
+        java.util.List<CompanyTypes.Type> kinds = CompanyTypes.offered();   // 042 milbase
+        for (int i = 0; i < kinds.size(); i++) {
+            CompanyTypes.Type t = kinds.get(i);
             boolean on = t.id().equals(type);
             button(g, mx, my, px + 10 + (i % 4) * 103, y + (i / 4) * 19, 100, 17, t.label(), true, on ? BTN_GO : BTN, on ? BTN_GO_HI : BTN_HI, () -> type = t.id());
         }
@@ -352,7 +375,7 @@ public class CompaniesScreen extends PanelScreen {
         kinds(g, mx, my, py + 79);
         text(g, "Color", px + 10, py + 146, DIM);
         swatches(g, mx, my, px + 10, py + 157, color, v -> color = v);
-        text(g, "You own it alone. A kind never locks anything.", px + 10, py + 184, DIM);
+        text(g, type.equals("security") ? "You own it alone. It takes security contracts for the guards at your bases." : "You own it alone. A kind never locks anything.", px + 10, py + 184, DIM);   // 042 milbase
         go(g, mx, my, px + 10, py + 198, 200, 20, "Register for " + money(BizOps.FEE), name.getValue().trim().length() >= 3 && st.getLong("own") >= BizOps.FEE,
                 () -> act("register", a -> { a.putString("name", name.getValue()); a.putInt("color", color); a.putString("type", type); }));
     }

@@ -183,6 +183,17 @@ final class CompanyCheck {
                 && one.balance == 10_000 && two.balance == 5_000 && one.startTotal == 10_000 && two.startTotal == 5_000);
         r.check("move money: then the partners' own money", CompanyMove.money(bd, A, "m1", "m2", 4_000, 8) == null && one.startTotal == 6_000 && two.startTotal == 9_000);
         r.check("move money: nothing made or lost", BizOps.total(ed, bd) == start);
+        // 042: own money goes into the company that is named (m2), also while another one (m1) is selected
+        ed.add(A, 3_000, "check", 8);
+        long own = ed.balance(A), all = BizOps.total(ed, bd), b1 = one.balance, b2 = two.balance;
+        r.check("own money goes into the company on the page, not the selected one", BizOps.deposit(ed, bd, A, "m2", 2_500, 8) == null
+                && two.balance == b2 + 2_500 && one.balance == b1 && ed.balance(A) == own - 2_500);
+        r.check("and comes out again, nothing made or lost", BizOps.withdraw(ed, bd, A, "m2", 2_500, 8) == null
+                && two.balance == b2 && one.balance == b1 && ed.balance(A) == own && BizOps.total(ed, bd) == all);
+        r.check("own money: refused for too much, zero, a stranger, and an employee may not take", BizOps.deposit(ed, bd, A, "m2", own + 1, 8) != null
+                && BizOps.deposit(ed, bd, A, "m2", 0, 8) != null && BizOps.deposit(ed, bd, C, "m2", 1, 8) != null && BizOps.withdraw(ed, bd, C, "m2", 1, 8) != null
+                && BizOps.withdraw(ed, bd, B, "m2", 1, 8) != null && BizOps.withdraw(ed, bd, A, "m2", b2 + 1, 8) != null
+                && two.balance == b2 && ed.balance(A) == own);
         r.check("move money: refused for too much, zero, a stranger and a non-owner", CompanyMove.money(bd, A, "m1", "m2", 6_001, 8) != null
                 && CompanyMove.money(bd, A, "m1", "m2", 0, 8) != null && CompanyMove.money(bd, C, "m1", "m2", 1, 8) != null
                 && CompanyMove.money(bd, B, "m2", "m1", 1, 8) != null && one.balance == 6_000);

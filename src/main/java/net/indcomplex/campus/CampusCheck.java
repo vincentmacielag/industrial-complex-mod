@@ -34,7 +34,7 @@ public final class CampusCheck {
         for (String id : new String[]{"industrial_park", "pharma_campus", "port"}) r.check("builders: preset " + id + " is read", Presets.get(id) != null);
         for (String id : CampusView.SINGLES) r.check("builders: plans for " + id, Catalogue.piece(id) != null);
         for (Preset pre : Presets.all()) {
-            int side = pre.parcel().side, inside = 0;
+            int inside = 0;
             String out = "", absent = "", missing = "";
             for (Preset.Part part : pre.pieces()) {
                 Catalogue.Piece piece = Catalogue.piece(part.piece());
@@ -46,7 +46,7 @@ public final class CampusCheck {
                 inside++;
                 int w = piece.sizes()[0][(part.rot() & 1)], d = piece.sizes()[0][1 - (part.rot() & 1)];
                 int ax = part.x() - w / 2, az = part.z() - d / 2;
-                if (ax <= CrewRates.SLOPE || az <= CrewRates.SLOPE || ax + w >= side - CrewRates.SLOPE || az + d >= side - CrewRates.SLOPE) out += part.piece() + " ";
+                if (ax <= CrewRates.SLOPE || az <= CrewRates.SLOPE || ax + w >= pre.w() - CrewRates.SLOPE || az + d >= pre.d() - CrewRates.SLOPE) out += part.piece() + " ";
             }
             r.check("builders: layout " + pre.id() + " has its buildings and they fit inside the fence", inside > 0 && out.isEmpty() && missing.isEmpty(),
                     inside + " pieces, outside: " + out + ", missing: " + missing + ", left out (other lanes): " + absent);

@@ -26,7 +26,8 @@ public final class PriceRules {
     public static final Map<String, Long> ASKS = Map.of(
             "indcomplex:passenger_airliner", 5_500_000L, "indcomplex:private_jet", 900_000L, "indcomplex:civil_plane", 85_000L,
             "indcomplex:drill_rig", 16_500L, "indcomplex:jackhammer", 2_600L, "indcomplex:ore_scanner", 1_500L,
-            "indcomplex:tank", 90_000L);
+            "indcomplex:tank", 90_000L,
+            "indcomplex:sam_launcher", 90_000L);   // 042 airdef: above the 75,000 of a numbered spot, even with every discount
 
     /** The most anyone pays for something a shop sells, in percent: of list at a counter, and of today's cheapest shop price everywhere. */
     public static final int COUNTER_PERCENT = 85;

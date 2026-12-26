@@ -34,8 +34,13 @@ final class CampusView {
 
     static String slotName(Slot s) {
         Catalogue.Piece p = Catalogue.piece(s.piece);
+        // 042 milsite: below
+        if (SiteWalls.is(s)) {
+            Catalogue.Wall w = Catalogue.wall(s.piece);
+            return (s.kind.equals("foundation") ? "Foundation: " : "") + (w == null ? s.piece : w.label()) + ", " + SiteWalls.length(s) + " blocks" + (s.run[6] == 1 ? " and gate" : "");
+        }
         if (p != null) return (s.kind.equals("foundation") ? "Foundation: " : "") + p.label();
-        return switch (s.kind) { case "clear" -> "Clearing"; case "level" -> "Levelling"; case "road" -> "Road"; case "parking" -> "Parking";
+        return switch (s.kind) { case "clear" -> "Clearing"; case "level" -> "Levelling"; case "road" -> "Road"; case "parking" -> "Parking"; case "pad" -> "Helipad";
             case "fill" -> "Filling lava and holes"; case "smooth" -> "Softening steep ground"; case "lamps" -> "Street lamp";
             case "power" -> "Power yard"; case "fence" -> "Fence and gate"; default -> Campus.blockName(s.piece); };
     }
@@ -56,7 +61,7 @@ final class CampusView {
         for (Slot s : o.slots) {
             if (s.kind.equals("foundation")) continue;
             if (s.state == Slot.State.SKIPPED) skipped++;
-            else if (s.kind.equals("building") || s.kind.equals("block")) built++;
+            else if (s.kind.equals("building") || s.kind.equals("block") || s.kind.equals("pad")) built++;
         }
         if (skipped == 0) return "Finished.";
         return (built == 0 ? "Closed: nothing was built, " : "Finished, but ") + skipped + (skipped == 1 ? " part was" : " parts were") + " skipped. The money for skipped parts went back.";
@@ -104,13 +109,19 @@ final class CampusView {
                 n.putInt("id", c.id); n.putString("kind", c.kind.name()); n.putString("name", landName(c));
                 n.putInt("w", c.x1 - c.x0 + 1); n.putInt("d", c.z1 - c.z0 + 1);
                 n.putIntArray("box", new int[]{c.x0, c.z0, c.x1, c.z1});
+                // 042 milsite: the plots touching it, so the screen knows what fits across them
+                if (SiteLand.on() && c.kind == Claim.Kind.DEED) {
+                    ListTag near = new ListTag();
+                    for (int[] b : SiteLand.boxes(SiteLand.group(p.server.overworld(), c))) near.add(new net.minecraft.nbt.IntArrayTag(b));
+                    n.put("land", near);
+                }
                 claims.add(n);
             }
         t.put("claims", claims);
         ListTag firms = new ListTag();
         for (Catalogue.Firm f : Campus.firms()) {
             CompoundTag n = new CompoundTag();
-            n.putString("id", f.id()); n.putString("name", f.name()); n.putDouble("mult", f.mult());
+            n.putString("id", f.id()); n.putString("name", f.name()); n.putDouble("mult", f.mult()); n.putBoolean("fort", f.fort());
             firms.add(n);
         }
         t.put("firms", firms);
@@ -118,7 +129,9 @@ final class CampusView {
         for (Preset pre : Presets.all()) {
             if (pre.id().startsWith("launch_site") && !net.indcomplex.turnkey.Turnkey.on()) continue;
             CompoundTag n = new CompoundTag();
-            int side = pre.parcel().side;
+            if (pre.military() && !SiteLand.on()) continue;   // 042 milsite
+            int side = Math.max(pre.w(), pre.d());
+            n.putInt("w", pre.w()); n.putInt("d", pre.d()); n.putBoolean("fort", pre.fort()); n.putInt("look", pre.look());
             n.putString("id", pre.id()); n.putString("name", pre.label()); n.putInt("side", side); n.putBoolean("water", pre.water()); n.putBoolean("fence", pre.fence());
             ListTag parts = new ListTag();
             long base = 0;
@@ -130,10 +143,11 @@ final class CampusView {
                 CompoundTag r = new CompoundTag();
                 int w = bay != null ? 3 : 0, d = w;
                 if (piece != null) {
-                    int[] size = piece.sizes()[0];
+                    int tier = Math.min(part.tier(), piece.tiers() - 1);
+                    int[] size = piece.sizes()[Math.min(tier, piece.sizes().length - 1)];
                     boolean turned = (part.rot() & 1) == 1;
                     w = turned ? size[1] : size[0]; d = turned ? size[0] : size[1];
-                    base += piece.base()[0];
+                    base += piece.base()[tier];
                 }
                 if (w == 0) {
                     r.putString("name", (Campus.isBlock(part.piece()) ? Campus.blockName(part.piece()) : part.piece().replace('_', ' ')) + " (not on this server)");
@@ -143,10 +157,22 @@ final class CampusView {
                 }
                 parts.add(r);
             }
+            // 042 milsite: below
+            ListTag walls = new ListTag(), pads = new ListTag();
+            for (Preset.Wall r : pre.walls()) {
+                Catalogue.Wall wall = Catalogue.wall(r.wall());
+                if (wall == null) continue;
+                int len = Math.abs(r.x2() - r.x1()) + Math.abs(r.z2() - r.z1()) + 1;
+                base += wall.perCell()[r.tier()] * len + (r.gate() == null ? 0 : Catalogue.gateBase(r.tier()));
+                walls.add(new net.minecraft.nbt.IntArrayTag(new int[]{Math.min(r.x1(), r.x2()), Math.min(r.z1(), r.z2()), Math.max(r.x1(), r.x2()), Math.max(r.z1(), r.z2())}));
+            }
+            int h = net.indcomplex.ship.heli.SitePad.HALF;
+            if (net.indcomplex.ship.heli.SitePad.on()) for (int[] a : pre.pads()) pads.add(new net.minecraft.nbt.IntArrayTag(new int[]{a[0] - h + 2, a[1] - h + 2, a[0] + h - 2, a[1] + h - 2}));
+            n.put("walls", walls); n.put("pads", pads); n.putLong("flat", pads.size() * net.indcomplex.ship.heli.Heli.PAD);
             n.put("parts", parts);
             n.put("pieces", own);
             n.put("roads", rects(pre.roads())); n.put("parking", rects(pre.parking())); n.put("power", rects(pre.power()));
-            n.putLong("base", base + Math.round((double) side * side * CrewRates.GROUND_PER_BLOCK));
+            n.putLong("base", base + Math.round((double) pre.w() * pre.d() * CrewRates.GROUND_PER_BLOCK));
             layouts.add(n);
         }
         t.put("layouts", layouts);
@@ -174,7 +200,7 @@ final class CampusView {
         for (int i = 0; i < o.slots.size(); i++) {
             Slot s = o.slots.get(i);
             CompoundTag n = new CompoundTag();
-            n.putInt("i", i); n.putString("kind", s.kind); n.putString("name", slotName(s)); n.putString("state", s.state.name());
+            n.putInt("i", i); n.putString("kind", s.kind.equals("building") && SiteWalls.is(s) ? "wall" : s.kind); n.putString("name", slotName(s)); n.putString("state", s.state.name());
             n.putString("waiting", s.waiting); n.putLong("price", s.price);
             n.putInt("pct", s.state == Slot.State.DONE ? 100 : s.size > 0 ? (int) (s.cursor * 100L / s.size) : 0);
             n.putIntArray("r", new int[]{s.x0 - o.x0, s.z0 - o.z0, s.x1 - o.x0, s.z1 - o.z0});
@@ -183,7 +209,7 @@ final class CampusView {
         t.put("slots", slots);
         if (o.state == Order.State.ACTIVE) for (int i = 0; i < o.slots.size(); i++) {
             Slot s = o.slots.get(i);
-            if (s.state != Slot.State.WAITING || !s.kind.equals("building") && !s.kind.equals("foundation") && !s.kind.equals("block")) continue;
+            if (s.state != Slot.State.WAITING || !s.kind.equals("building") && !s.kind.equals("foundation") && !s.kind.equals("block") && !s.kind.equals("pad")) continue;
             if (t.contains("stuck") && !s.waiting.equals(o.waiting)) continue;
             t.putInt("stuck", i); t.putString("stuckName", slotName(s));
             if (s.waiting.equals(o.waiting)) break;

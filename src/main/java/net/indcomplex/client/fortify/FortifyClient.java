@@ -54,6 +54,8 @@ public final class FortifyClient {
         if (mc.level != null && mc.level.getEntity(entity) instanceof Emplaced g) mc.setScreen(new FortifyScreen(g));
     }
 
+    /** 042 milbase: the steel stand under a gun the installers put on a tower or in a bunker */
+    private static final ModelResourceLocation STAND = ModelResourceLocation.standalone(Reg.id("item/gun/mount_stand"));
     private static String model(Gun g) {
         return switch (g) { case MG50 -> "item/gun/heavy_mg_body"; case MG30 -> "item/gun/mg30_body"; case RECOILLESS -> "item/gun/recoilless_body";
             case TOW -> "item/gun/tow_body"; case SPIKE -> "item/gun/spike_body"; };
@@ -63,6 +65,7 @@ public final class FortifyClient {
     public static final class ModBus {
         @SubscribeEvent public static void models(ModelEvent.RegisterAdditional e) {
             for (Gun g : Gun.values()) if (g != Gun.MG50) e.register(ModelResourceLocation.standalone(Reg.id(model(g))));   // .50 is registered by GunModels
+            e.register(STAND);   // 042 milbase
         }
         @SubscribeEvent public static void layers(RegisterGuiLayersEvent e) { e.registerAboveAll(Reg.id("emplace_hud"), FortifyClient::hud); }
         @SubscribeEvent public static void renderers(EntityRenderersEvent.RegisterRenderers e) {
@@ -118,6 +121,14 @@ public final class FortifyClient {
             float aim = e.getEntityData().get(Emplaced.AIM_YAW);
             Entity rider = e.getFirstPassenger();
             if (rider != null) aim = Mth.rotLerp(pt, rider.yRotO, rider.getYRot());
+            if (e.raised()) {   // 042 milbase: stands still while the gun turns
+                pose.pushPose();
+                pose.mulPose(Axis.YP.rotationDegrees(180f - e.getYRot()));
+                pose.translate(-0.5, -Emplaced.STAND, -0.5);
+                Minecraft.getInstance().getBlockRenderer().getModelRenderer().renderModel(pose.last(), buf.getBuffer(Sheets.cutoutBlockSheet()), null,
+                        Minecraft.getInstance().getModelManager().getModel(STAND), 1f, 1f, 1f, light, OverlayTexture.NO_OVERLAY);
+                pose.popPose();
+            }
             pose.pushPose();
             pose.mulPose(Axis.YP.rotationDegrees(180f - aim));
             pose.translate(-0.5, 0, e.gun() == Gun.MG50 ? -0.5 - 9 / 16.0 : -0.5);   // the .50 json is shifted 9 px back

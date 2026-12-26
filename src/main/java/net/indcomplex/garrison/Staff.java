@@ -15,13 +15,14 @@ import java.util.UUID;
 public interface Staff {
     UUID ownerId();
     String rosterName();
-    /** "guard" or "runner". */
+    /** "guard", "runner" or the id of a {@link net.indcomplex.milbase.CrewRole}. */
     String kind();
     CompoundTag profile();
     /** One line for the roster. */
     String line();
     int wage();
     void dismiss();
+    default boolean idle() { return false; }
     /** sitesec: the spot that says which site this person belongs to; null while not on the owner's land. */
     net.minecraft.core.BlockPos anchor();
 }

@@ -24,6 +24,10 @@ public final class Order {
     public int id;
     public Claim.Kind claimKind = Claim.Kind.DEED;   // EXT only for the single headquarters piece on an owned dock lot
     public int claimId;
+    public int[] land = new int[0];                   // 042 milsite: the other deeded plots it stands on, touching the first
+    /** Does this order stand on that claim? */
+    public boolean on(Claim.Kind kind, int id) { return kind == claimKind && (id == claimId || java.util.Arrays.stream(land).anyMatch(i -> i == id)); }
+    public boolean on(Claim c) { return on(c.kind, c.id); }
     public Account account;
     public String firm = "", preset = "";            // preset "" = one single piece
     public int front;                                 // quarter turns, 0 = front south
@@ -62,6 +66,7 @@ public final class Order {
         t.putLong("total", total); t.putLong("siteAccount", siteAccount); t.putLong("spent", spent); t.putString("waiting", waiting); t.putBoolean("removeTall", removeTall);
         CompoundTag r = new CompoundTag(); removals.forEach(r::putInt); t.put("removals", r);
         t.putInt("cursor", cursor);
+        if (land.length > 0) t.putIntArray("land", land.clone());
         t.putIntArray("box", new int[]{x0, z0, x1, z1, floorY});
         t.putBoolean("seen", seen); t.putInt("over", over); t.putBoolean("cleared", cleared); t.putLong("refunded", refunded); t.putString("note", note);
         t.putIntArray("gen", gen.clone()); t.putLongArray("logs", logs.clone()); t.putLongArray("hard", hard.toLongArray()); t.putLongArray("tall", tall.toLongArray()); t.putLongArray("crane", crane.clone());
@@ -71,7 +76,7 @@ public final class Order {
         Order o = new Order();
         o.id = t.getInt("id");
         for (Claim.Kind v : Claim.Kind.values()) if (v.name().equals(t.getString("claimKind"))) o.claimKind = v;
-        o.claimId = t.getInt("claimId"); o.account = Account.load(t.getCompound("account"));
+        o.claimId = t.getInt("claimId"); o.land = t.getIntArray("land").clone(); o.account = Account.load(t.getCompound("account"));
         o.firm = t.getString("firm"); o.preset = t.getString("preset"); o.front = t.getInt("front");
         for (State v : State.values()) if (v.name().equals(t.getString("state"))) o.state = v;
         for (Stage v : Stage.values()) if (v.name().equals(t.getString("stage"))) o.stage = v;

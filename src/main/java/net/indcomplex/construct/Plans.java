@@ -153,7 +153,7 @@ public final class Plans {
 
     // ------------------------------------------------------------------ walls
     /** gateAt value for a run without a gate (operator demo). */
-    static final BlockPos NO_GATE = new BlockPos(0, -2000, 0);
+    public static final BlockPos NO_GATE = new BlockPos(0, -2000, 0);
     /** Straight runs along x, then along z. gateAt = point the gate is put nearest to (null = middle of the longer run). */
     public static Plan wall(ServerLevel lv, Catalogue.Wall w, int tier, int x1, int z1, int x2, int z2, BlockPos gateAt, Map<Long, Integer> known) {
         Plan out = new Plan();

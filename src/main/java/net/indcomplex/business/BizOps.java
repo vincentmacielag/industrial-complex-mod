@@ -230,9 +230,11 @@ public final class BizOps {
         }
     }
 
-    public static String deposit(EconData ed, BizData bd, UUID u, long amt, long day) {
-        Biz b = bd.biz.get(bd.memberOf.get(u));
-        if (b == null) return "You are not in a company.";
+    public static String deposit(EconData ed, BizData bd, UUID u, long amt, long day) { return deposit(ed, bd, u, bd.memberOf.get(u), amt, day); }
+    /** 042: into the company that is named, not the one that happens to be selected. */
+    public static String deposit(EconData ed, BizData bd, UUID u, String id, long amt, long day) {
+        Biz b = id == null ? null : bd.biz.get(id);
+        if (b == null || b.role(u) < 0) return "You are not in a company.";
         if (amt <= 0) return "Enter an amount.";
         if (ed.balance(u) < amt) return "You don't have " + Money.fmt(amt) + " in your own account.";
         ed.add(u, -amt, "Paid into " + b.name, day);
@@ -242,9 +244,10 @@ public final class BizOps {
         return null;
     }
 
-    public static String withdraw(EconData ed, BizData bd, UUID u, long amt, long day) {
-        Biz b = bd.biz.get(bd.memberOf.get(u));
-        if (b == null) return "You are not in a company.";
+    public static String withdraw(EconData ed, BizData bd, UUID u, long amt, long day) { return withdraw(ed, bd, u, bd.memberOf.get(u), amt, day); }
+    public static String withdraw(EconData ed, BizData bd, UUID u, String id, long amt, long day) {
+        Biz b = id == null ? null : bd.biz.get(id);
+        if (b == null || b.role(u) < 0) return "You are not in a company.";
         if (b.role(u) < BizData.PARTNER) return "Only partners and owners can withdraw.";
         if (amt <= 0) return "Enter an amount.";
         if (b.balance < amt) return "The company only has " + Money.fmt(b.balance) + ".";

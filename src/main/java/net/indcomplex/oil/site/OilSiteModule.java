@@ -61,7 +61,7 @@ public final class OilSiteModule {
         OilPlotSale.init();
         NeoForge.EVENT_BUS.addListener(OilPlotSale::commands);
         NeoForge.EVENT_BUS.addListener(OilLand::sync);
-        net.indcomplex.landsale.Busy.add(OilLand::busy);
+        net.indcomplex.landsale.Busy.add(OilLand::busy, OilLand::busyMove);   // 042: units, oil and crew go along to a company
         net.indcomplex.world.NoStructures.reserve(() -> Lanes.on("oil") ? OilPlots.all().stream()
                 .map(p -> new int[]{p.box().x0(), p.box().z0(), p.box().x1(), p.box().z1()}).toList() : java.util.List.of());
     }

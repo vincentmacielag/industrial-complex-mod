@@ -116,7 +116,7 @@ public final class GuardSites {
     }
 
     /** How far a posted guard may stray: half the narrow side of the land, 3 to 10 blocks. */
-    static int roam(ServerLevel lv, BlockPos post) {
+    public static int roam(ServerLevel lv, BlockPos post) {
         Claim c = PropertyData.get(lv.getServer().overworld()).claimAt(post.getX(), post.getZ());
         if (c == null || c.owner == null) return 10;
         return Math.max(3, Math.min(10, Math.min(c.x1 - c.x0 + 1, c.z1 - c.z0 + 1) / 2));
@@ -134,12 +134,12 @@ public final class GuardSites {
         return out;
     }
     /** People of somebody who sold or left this land do not fill the new owner's limit. */
-    static boolean shares(Site site, UUID who) { for (Claim c : site.land()) if (c.isMember(who)) return true; return false; }
+    public static boolean shares(Site site, UUID who) { for (Claim c : site.land()) if (c.isMember(who)) return true; return false; }
     public static int count(MinecraftServer s, Site site) { return posts(s, site).size(); }
 
     public static boolean barracks(MinecraftServer s, Site site) { return barracksPos(s.overworld(), site) != null; }
     /** A Barracks on the site (anybody's). A loaded one that is no longer there is forgotten; an unloaded one is trusted. */
-    static BlockPos barracksPos(ServerLevel ow, Site site) {
+    public static BlockPos barracksPos(ServerLevel ow, Site site) {
         GarrisonData d = GarrisonData.get(ow);
         for (Set<Long> set : new ArrayList<>(d.barracks.values())) for (long l : new ArrayList<>(set)) {
             BlockPos p = BlockPos.of(l);
@@ -156,7 +156,7 @@ public final class GuardSites {
     }
 
     /** Why nobody more can be hired here, or null. */
-    static String refuse(MinecraftServer s, Site site, UUID who) {
+    public static String refuse(MinecraftServer s, Site site, UUID who) {
         int have = count(s, site), cap = cap(s, site), mine = GarrisonData.get(s.overworld()).staffCount(who);
         if (have >= cap) return site.name() + " is full: " + have + " of " + cap + " guards."
                 + (cap >= GarrisonConfig.MAX_CAP.get() ? " That is the most one site takes." : " More land" + (barracks(s, site) ? "" : " or a Barracks there") + " raises it.");
@@ -165,24 +165,33 @@ public final class GuardSites {
     }
 
     /** Hires one guard or runner for a site, loaded or not. Returns the line to tell the player. */
-    static String hire(ServerPlayer p, Site site, boolean runner, int tier) {
+    static String hire(ServerPlayer p, Site site, boolean runner, int tier) { return hire(p, site, runner ? "runner" : "guard", tier); }
+    /** milbase: what a kind of staff is called; tier counts for guards. */
+    public static String title(String kind, int tier) {
+        net.indcomplex.milbase.CrewRole role = net.indcomplex.milbase.CrewRole.of(kind);
+        return role != null ? role.label.toLowerCase(java.util.Locale.ROOT) : kind.equals("runner") ? "ammo runner" : Tier.of(tier).title + " guard";
+    }
+    /** kind = "guard", "runner" or a control center role. */
+    public static String hire(ServerPlayer p, Site site, String kind, int tier) {
+        net.indcomplex.milbase.CrewRole role = net.indcomplex.milbase.CrewRole.of(kind);
+        boolean runner = kind.equals("runner"), guard = kind.equals("guard");
         String no = refuse(p.server, site, p.getUUID());
         if (no != null) return no;
         Tier t = Tier.of(tier);
-        int price = runner ? Tier.RUNNER_HIRE : t.hire, wage = runner ? Tier.RUNNER_WAGE : t.wage;
-        String what = runner ? "ammo runner" : t.title + " guard";
+        int price = role != null ? role.hire : runner ? Tier.RUNNER_HIRE : t.hire, wage = role != null ? role.wage : runner ? Tier.RUNNER_WAGE : t.wage;
+        String what = title(kind, tier);
         if (!Hooks.charge.charge(p, price, "Hire " + what + " for " + site.name())) return "Not enough money: hiring this " + what + " costs $" + String.format("%,d", price) + ".";
         ServerLevel ow = p.server.overworld();
         GarrisonData d = GarrisonData.get(ow);
         GarrisonData.Ticket k = new GarrisonData.Ticket();
         k.owner = p.getUUID();
-        k.kind = runner ? "runner" : "guard";
-        k.name = HiredGuard.Names.pick(ow.random);
+        k.kind = kind;
+        k.name = HiredGuard.Names.pick(ow, p.getUUID(), entrance(site));
         k.readyAt = ow.getGameTime();
         k.paid = price;
         k.profile.putString("payer", net.indcomplex.business.Business.payerOf(p));   // a refund goes back where the money came from
         k.profile.putString("name", k.name);
-        if (!runner) { k.profile.putInt("tier", t.ordinal()); k.profile.putInt("weapon", t.startWeapon()); }
+        if (guard) { k.profile.putInt("tier", t.ordinal()); k.profile.putInt("weapon", t.startWeapon()); }
         k.profile.putLong("site", entrance(site).asLong());
         d.tickets.add(k);
         d.setDirty();
@@ -191,9 +200,25 @@ public final class GuardSites {
                 : k.name + " (" + what + ") reported at " + site.name() + ".") + " Wages $" + wage + " a day.";
     }
 
+    public static GarrisonData.Ticket guard(ServerPlayer p, BlockPos at, int tier) {
+        ServerLevel ow = p.server.overworld();
+        Tier t = Tier.of(tier);
+        GarrisonData.Ticket k = new GarrisonData.Ticket();
+        k.owner = p.getUUID();
+        k.kind = "guard";
+        k.name = HiredGuard.Names.pick(ow, p.getUUID(), at);
+        k.readyAt = ow.getGameTime();
+        k.paid = t.hire;
+        k.profile.putString("payer", net.indcomplex.business.Business.payerOf(p));
+        k.profile.putString("name", k.name);
+        k.profile.putInt("tier", t.ordinal());
+        k.profile.putInt("weapon", t.startWeapon());
+        return k;
+    }
+
     // ------------------------------------------------------------------ where they stand
     /** The way in, from saved records only: the sale board or first wall sign, else the middle of the south edge. */
-    static BlockPos entrance(Site site) {
+    public static BlockPos entrance(Site site) {
         for (Claim c : site.land()) {
             long sign = c.signPos != 0 ? c.signPos : c.signs.isEmpty() ? 0 : c.signs.get(0);
             if (sign == 0) continue;
@@ -218,7 +243,7 @@ public final class GuardSites {
     }
 
     /** A safe outdoor spot on the site near the way in, apart from the others; null while nothing fits or is loaded. */
-    static BlockPos spot(ServerLevel lv, Site site) {
+    public static BlockPos spot(ServerLevel lv, Site site) {
         BlockPos in = entrance(site);
         List<BlockPos> open = new ArrayList<>();
         for (Claim c : site.land()) {

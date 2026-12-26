@@ -24,7 +24,7 @@ public final class LandLayout {
     private static int[] at(String label, int x, int y, int w) { int[] r = {x, y, w, 16}; ALL.put(label, r); return r; }
     public static final int[] FITS = at("What fits", 126, 1, 54), SITE = at("Your site", 183, 1, 54),
             PARKS = at("Industrial parks", PX, 1, 87), HUGE = at("Huge land for sale", PX + 89, 1, 101),
-            BUY = at("Buy", PX, 198, PW), FIND = at("Find free land", PX, 217, 94), DOCK = at("Next to my dock", PX + 96, 217, 94),
+            BUY = at("Buy", PX, 198, PW), FIND = at("Find free land", PX, 217, 74), DOCK = at("At my dock", PX + 76, 217, 56), LAND = at("At my land", PX + 134, 217, 56),
             EDGES = at("Show edges", PX, 236, 62), WHERE = at("Where I am", PX + 64, 236, 62), CLOSE = at("Close", PX + 128, 236, 62),
             HOME = at("Home", 70, 1, 44);
 

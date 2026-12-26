@@ -58,7 +58,7 @@ public final class Install {
     public record Target(String key, int site, int order, int slot, String piece, int tier, int style, boolean built, String label, int x, int z) {}
 
     // ------------------------------------------------------------------ prices
-    public static long price(Spot t) { return Lanes.hidden(t.item()) ? 0 : Spots.price(t); }
+    public static long price(Spot t) { return Lanes.hidden(t.item()) ? 0 : net.indcomplex.airdef.AirSpots.roomPrice(t.item(), Spots.price(t)); }
     public static long total(Spot t) { long p = price(t); return p + Spots.fee(p); }
 
     static boolean matches(Spot t, String piece, List<String> ids) { return ids.contains(t.id()) || ids.contains(piece + "/" + t.id()); }
@@ -67,16 +67,19 @@ public final class Install {
     public static List<String> sets(List<Spot> spots) {
         List<String> out = new ArrayList<>();
         for (Spot t : spots) if (t.needed() && !t.set().isEmpty() && price(t) > 0 && !out.contains(t.set())) out.add(t.set());
+        if (out.contains(OPS)) out.add(OPS_SMALL);   // 042 airdef: the whole room, or only what works at once
         if (out.isEmpty()) out.add("");
         return out;
     }
+    /** 042 airdef: OPS_SMALL is on no spot, so its package is the items without a set */
+    static final String OPS = "ops", OPS_SMALL = "ops_small";
     public static List<Spot> pack(List<Spot> spots, String set, boolean gens) {
         List<Spot> out = new ArrayList<>();
         for (Spot t : spots) if (t.needed() && (t.set().isEmpty() || t.set().equals(set)) && (gens || !t.generator()) && price(t) > 0) out.add(t);
         return out;
     }
     public static String setName(String set) {
-        return switch (set) { case "machining" -> "Machine shop"; case "auto" -> "Car line"; case "arms" -> "Arms works"; case "engines" -> "Engine works"; case "airframe" -> "Airframe line"; case "" -> "Equipment"; default -> set; };
+        return switch (set) { case "machining" -> "Machine shop"; case "auto" -> "Car line"; case "arms" -> "Arms works"; case "engines" -> "Engine works"; case "airframe" -> "Airframe line"; case OPS -> "Operations room"; case OPS_SMALL -> "Small operations room"; case "" -> "Equipment"; default -> set; };
     }
     public static String itemName(String item) {
         return BuiltInRegistries.BLOCK.get(ResourceLocation.parse(item)).getName().getString();
@@ -168,11 +171,40 @@ public final class Install {
         Placed at = c == null ? null : at(s, c, spot);
         if (at == null || !loaded(lv, at.min(), at.max())) return "";
         MachineType type = BuiltInRegistries.BLOCK.get(ResourceLocation.parse(spot.item())) instanceof MultiblockControllerBlock ? Rooms.type(spot.item()) : null;
-        for (BlockPos q : type == null ? List.of(at.min()) : Multiblock.cells(origin(at.min(), at.facing(), type), at.facing(), type)) {
+        for (BlockPos q : cells(at, type)) {
             BlockState now = lv.getBlockState(q);
+            if (ownLamp(lv, t.site, BuiltInRegistries.BLOCK.get(ResourceLocation.parse(spot.item())), q, now)) continue;
             if (!now.isAir() && !(now.canBeReplaced() && now.getFluidState().isEmpty())) return now.getBlock().getName().getString() + " at " + q.getX() + ", " + q.getY() + ", " + q.getZ();
         }
         return "";
+    }
+
+    /** Every cell the item will fill. 042 airdef: also of things that are bigger than one block without being machines. */
+    static List<BlockPos> cells(Placed at, MachineType type) {
+        if (type != null) return Multiblock.cells(origin(at.min(), at.facing(), type), at.facing(), type);
+        return BuiltInRegistries.BLOCK.get(ResourceLocation.parse(at.spot().item())) instanceof net.indcomplex.airdef.AirTypes.ManyCells m ? m.cells(at.min(), at.facing()) : List.of(at.min());
+    }
+    /** 042 airdef: the wall display and lamps hang on the wall behind them, everything else stands on the floor. */
+    static boolean hangs(Block block) { return block instanceof net.indcomplex.power.LightBlock || net.indcomplex.airdef.AirSpots.hangs(block); }
+
+    /** 042 airdef: older control centers have a ceiling lamp where the wall display goes. Only what the building crew hung there itself, by its record; never a block of a player. */
+    private static boolean ownLamp(ServerLevel lv, int site, Block item, BlockPos q, BlockState now) {
+        if (!net.indcomplex.airdef.AirSpots.hangs(item) || !lamp(now)) return false;
+        ConstructData.Site c = site <= 0 ? null : ConstructData.get(lv).sites.get(site);
+        int i = c == null || !c.what.equals(net.indcomplex.airdef.AirDef.CENTER) ? -1 : c.pos.indexOf(q);
+        return i >= 0 && c.state.get(i).is(now.getBlock());
+    }
+    private static boolean lamp(BlockState s) { return s.is(net.minecraft.world.level.block.Blocks.CHAIN) || s.getBlock() instanceof net.minecraft.world.level.block.LanternBlock || s.getBlock() instanceof net.indcomplex.power.LightBlock; }
+    /** Takes these down with the rest of their chain, and off the building's record so no repair hangs them up again. */
+    private static void unhang(ServerLevel lv, int site, Block item, List<BlockPos> lamps) {
+        ConstructData cd = ConstructData.get(lv);
+        ConstructData.Site c = cd.sites.get(site);
+        for (BlockPos from : lamps) for (BlockPos q = from; ownLamp(lv, site, item, q, lv.getBlockState(q)); q = q.above()) {
+            lv.setBlock(q, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), 3);
+            int i = c.pos.indexOf(q);
+            c.pos.remove(i); c.state.remove(i); c.next = c.pos.size();
+            cd.setDirty();
+        }
     }
 
     // ------------------------------------------------------------------ buying
@@ -212,6 +244,7 @@ public final class Install {
             InstallData.Line l = new InstallData.Line();
             l.id = d.nextId++;
             l.site = k.target.site; l.order = k.target.order; l.slot = k.target.slot;
+            l.room = picks.size() > 3 && k.target.piece.equals(net.indcomplex.airdef.AirDef.CENTER);
             l.piece = k.target.piece; l.spot = k.spot.id(); l.item = k.spot.item(); l.paid = total(k.spot); l.account = a;
             d.lines.put(l.id, l);
         }
@@ -323,15 +356,27 @@ public final class Install {
             String why = place(lv, at, l);
             if (why.isEmpty()) {
                 d.lines.remove(l.id);
-                tell(s, l, "The " + itemName(l.item) + " is installed at " + at.min().toShortString() + ".", ChatFormatting.GREEN);
+                if (l.room) room(s, d, l, "");
+                else tell(s, l, "The " + itemName(l.item) + " is installed at " + at.min().toShortString() + ".", ChatFormatting.GREEN);
             } else {
                 // medfix036: say once that a paid machine waits, so the money is never silently stuck
-                if (l.why.isEmpty()) tell(s, l, "The " + itemName(l.item) + " is paid but waits. " + why + " Clear it, or press Refund on the equipment screen.", ChatFormatting.YELLOW);
+                boolean first = l.why.isEmpty();
                 l.why = why;
+                if (first && l.room) room(s, d, l, why);
+                else if (first) tell(s, l, "The " + itemName(l.item) + " is paid but waits. " + why + " Clear it, or press Refund on the equipment screen.", ChatFormatting.YELLOW);
             }
             d.setDirty();
             return;
         }
+    }
+
+    /** 042: one line for the whole room, once everything that can go in is in. */
+    private static void room(MinecraftServer s, InstallData d, InstallData.Line l, String why) {
+        int left = 0, wait = 0;
+        for (InstallData.Line o : d.lines.values()) if (o.room && o.site == l.site) { left++; if (!o.why.isEmpty()) { wait++; if (why.isEmpty()) why = o.why; } }
+        if (left > wait) return;
+        if (wait == 0) tell(s, l, "The operations room is installed.", ChatFormatting.GREEN);
+        else tell(s, l, "The operations room is ready except for " + wait + (wait == 1 ? " thing that is" : " things that are") + " paid but " + (wait == 1 ? "waits. " : "wait. ") + why + " Clear it, or press Refund on the equipment screen.", ChatFormatting.YELLOW);
     }
 
     /** "" = placed, else why it waits. Never writes over anything but air and loose plants. */
@@ -344,20 +389,23 @@ public final class Install {
         MachineType type = block instanceof MultiblockControllerBlock ? Rooms.type(l.item) : null;
         Direction f = at.facing();
         BlockPos origin = at.min();
-        List<BlockPos> cells = List.of(origin);
-        if (type != null) {
-            origin = origin(at.min(), f, type);
-            cells = Multiblock.cells(origin, f, type);
-        }
+        List<BlockPos> cells = cells(at, type);
+        if (type != null) origin = origin(at.min(), f, type);
+        boolean hangs = hangs(block);
+        List<BlockPos> lamps = new ArrayList<>();
         for (BlockPos q : cells) {
             BlockState now = lv.getBlockState(q);
+            if (ownLamp(lv, l.site, block, q, now)) { lamps.add(q.immutable()); now = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(); }
             if (!now.isAir() && !(now.canBeReplaced() && now.getFluidState().isEmpty()))
                 return "Blocked by " + now.getBlock().getName().getString() + " at " + q.toShortString() + ".";
-            if (q.getY() == at.min().getY() && !lv.getBlockState(q.below()).isFaceSturdy(lv, q.below(), Direction.UP) && !onTower(lv, block, q))
+            BlockPos wall = q.relative(f.getOpposite());
+            if (hangs && !lv.getBlockState(wall).isFaceSturdy(lv, wall, f)) return "No solid wall behind it at " + wall.toShortString() + ".";
+            if (!hangs && q.getY() == at.min().getY() && !lv.getBlockState(q.below()).isFaceSturdy(lv, q.below(), Direction.UP) && !onTower(lv, block, q))
                 return "No solid floor at " + q.below().toShortString() + ".";
         }
         if (!lv.getEntitiesOfClass(LivingEntity.class, new AABB(at.min().getX(), at.min().getY(), at.min().getZ(), at.max().getX() + 1, at.max().getY() + 1, at.max().getZ() + 1)).isEmpty())
             return "Somebody is standing in the spot.";
+        if (!lamps.isEmpty()) unhang(lv, l.site, block, lamps);
         for (Gen g : Gen.values()) if (g.type == type) {
             Power.place(lv, origin, f, g);
             ShopRegistry.owner(lv, origin, l.account.player());

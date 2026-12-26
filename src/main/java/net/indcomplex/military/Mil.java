@@ -534,6 +534,14 @@ public final class Mil {
                 if (!force && sl.uuid != null && !net.indcomplex.rules.Rules.respawnReady(ow, sl.pos, "mil")) continue;
                 spawnSlot(ow, s, sl); if (sl.uuid != null) { n++; cap--; }
             }
+            // 042 airdef: a lost dish comes back like a lost soldier, never on bought land and never over a block
+            if (net.indcomplex.airdef.AirDef.on()) for (BlockPos p : s.dishes) {
+                if (!net.indcomplex.core.ChunkGate.has(ow, p)) continue;
+                if (ow.getBlockState(p).is(RADAR.get())) { net.indcomplex.rules.Rules.noteAlive(ow, p, "dish"); continue; }
+                if (!ow.getBlockState(p).isAir() || net.indcomplex.command.Site.claimAt(ow, p.getX(), p.getZ()) != null) continue;
+                if (!force && !net.indcomplex.rules.Rules.respawnReady(ow, p, "dish")) continue;
+                ow.setBlock(p, RADAR.get().defaultBlockState(), 3); n++;
+            }
         }
         MilData.get(ow).setDirty();
         return n;

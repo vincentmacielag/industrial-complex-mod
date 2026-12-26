@@ -121,6 +121,16 @@ public final class SentryBE extends BlockEntity implements MenuProvider, net.ind
 
     // ------------------------------------------------------------------ owner / friends
     public void setOwner(ServerPlayer p) { owner = p.getUUID(); ownerName = p.getGameProfile().getName(); mode = Sentry.HOSTILE; setChanged(); }
+    // 042 milbase: below
+    /** Set up by the installers for an owner who may be offline: normal mode (hostile mobs only), turned outward. */
+    public void install(UUID who, net.minecraft.core.Direction facing, String linkId) {
+        owner = who;
+        ownerName = level.getServer().getProfileCache() == null ? "its owner" : level.getServer().getProfileCache().get(who).map(com.mojang.authlib.GameProfile::getName).orElse("its owner");
+        mode = Sentry.HOSTILE;
+        yaw = prevYaw = aimYaw = curYaw = facing.toYRot();
+        setLinkId(linkId);
+        level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 3);
+    }
     public boolean isOwner(Player p) { return p.getUUID().equals(owner) || (p.isCreative() && p.hasPermissions(2)) || net.indcomplex.property.CompanyLand.shared(level, worldPosition, owner, p.getUUID()); }
     public boolean canOpen(Player p) { return isOwner(p) || friends.containsKey(p.getUUID()) || (claim != null && claim.isMember(p.getUUID())); }
     boolean isFriend(Entity p) { return p.getUUID().equals(owner) || (p instanceof Player && net.indcomplex.property.CompanyLand.member(level, worldPosition, p.getUUID())) || friends.containsKey(p.getUUID()) || (claim != null && claim.isMember(p.getUUID())); }

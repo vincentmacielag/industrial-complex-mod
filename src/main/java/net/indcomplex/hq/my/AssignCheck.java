@@ -276,6 +276,22 @@ final class AssignCheck {
                     OilSites.get(s).sites.put(oil.id(), new RefinerySite(oil.id(), me, ""));
                     r.check("an oil plot moves and the refinery follows at once", moved(p, c, a) && OilSites.get(s).sites.get(oil.id()).biz.equals("m039a")
                             && moved(p, c, mineNow) && OilSites.get(s).sites.get(oil.id()).biz.isEmpty());
+                    // 042: a running refinery goes to the company and back with everything in it; only a sale asks for the units to be taken off
+                    RefinerySite works = OilSites.get(s).sites.get(oil.id());
+                    works.units.put("check1", net.indcomplex.oil.site.UnitKind.CRUDE_UNIT);
+                    works.units.put("check2", net.indcomplex.oil.site.UnitKind.FILLER);
+                    works.add(net.indcomplex.oil.site.Product.CRUDE, 5_000);
+                    works.atFiller[1] = 3; works.depot[2] = 7;
+                    works.staff.add(net.indcomplex.oil.site.Role.REFINERY_OPERATOR);
+                    CompoundTag full = works.save();
+                    r.check("a running refinery: a sale is still held", net.indcomplex.landsale.Busy.why(c) != null);
+                    boolean in = moved(p, c, a);
+                    CompoundTag there = OilSites.get(s).sites.get(oil.id()).save();
+                    r.check("a running refinery moves to the company at once", in && there.getString("biz").equals("m039a"));
+                    there.putString("biz", "");
+                    r.check("its units, oil, barrels and crew went along", there.equals(full));
+                    r.check("and back to the owner, the same", moved(p, c, mineNow) && OilSites.get(s).sites.get(oil.id()).save().equals(full));
+                    OilSites.get(s).sites.put(oil.id(), new RefinerySite(oil.id(), me, ""));
                     // 040 parity: a standing refinery is not empty ground
                     String page = Places.state(p, Places.find(p, "c:DEED:" + c.id), "JOBS", "", true).toString();
                     r.check("the refinery Overview shows its state, not that nothing is built", !page.contains("Nothing is built here yet") && page.contains("Refinery screen"));

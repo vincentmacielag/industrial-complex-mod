@@ -102,10 +102,23 @@ public final class Fortify {
         };
     }
 
+    // 042 milbase: below
+    public static boolean install(Gun g, ServerLevel sl, net.minecraft.core.BlockPos at, net.minecraft.core.Direction facing, java.util.UUID owner, Item ammo, int count, String link, String tag, boolean raised) {
+        Emplaced e = create(g, sl);
+        e.moveTo(at.getX() + 0.5, at.getY(), at.getZ() + 0.5, facing.toYRot(), 0);
+        e.place(owner, 0);
+        if (count > 0) e.addAmmo(ammo, count);
+        e.setLinkId(link);
+        e.addTag(tag);
+        if (raised) e.raise();
+        return sl.addFreshEntity(e);
+    }
+
     public static final String COMPANY = "bastion_ordnance";
 
     public static void init(IEventBus modBus) {
         modBus.addListener(FortifyNet::register);
+        net.indcomplex.milbase.MountsCheck.register();   // 042 milbase
         NeoForge.EVENT_BUS.addListener(Fortify::commands);
         Companies.register(COMPANY, "Bastion Ordnance", Companies.Kind.SUPPLIER, "salesperson", "mounted weapons, their ammo and emplacement walls");
         String[][] prices = {{"mg_30cal", "14000"}, {"recoilless_rifle", "38000"}, {"tow_launcher", "95000"}, {"spike_launcher", "240000"},

@@ -122,12 +122,18 @@ final class ShipMissileCheck {
             clear();
             a = ship(WarClass.DESTROYER, "chk_a", -30); b = ship(WarClass.DESTROYER, "chk_b", 30);
             ShipMissiles.closeInOff = false;
-            m = ShipMissiles.fire(a, b, null);
-            m.setPos(b.position().add(-30, 6, 0));
-            int shots = 0;
-            while (!m.isRemoved() && shots < 2000) { ShipMissiles.closeIn(lv, b, m); shots++; }
+            // ten missiles: each one falls in the end, and not all of them to the very first burst (one alone may be a lucky hit)
+            int down = 0, shots = 0;
+            for (int i = 0; i < 10; i++) {
+                m = ShipMissiles.fire(lv, a.position().add(0, 20, 0), new Vec3(0, 1, 0), "chk_a", null, a, b);   // not from its racks: they stay full for the next point
+                if (m == null) continue;
+                m.setPos(b.position().add(-30, 6, 0));
+                for (int k = 0; k < 2000 && !m.isRemoved(); k++) { ShipMissiles.closeIn(lv, b, m); shots++; }
+                if (m.isRemoved()) down++;
+                m.discard();
+            }
             ShipMissiles.closeInOff = true;
-            r.check("close-in guns can shoot one down, not every time", m.isRemoved() && shots > 1, shots);
+            r.check("close-in guns can shoot one down, not every time", down == 10 && shots > down, down + " of 10 with " + shots + " bursts");
             List<ShipMissileEntity> many = new ArrayList<>();
             for (int i = 0; i < ShipMissiles.MAX_LIVE + 6; i++) { var x = ShipMissiles.fire(lv, a.position().add(0, 20, 0), new Vec3(0, 1, 0), "chk_a", null, a, b); if (x != null) many.add(x); }
             r.check("never more than " + ShipMissiles.MAX_LIVE + " in the air", many.size() == ShipMissiles.MAX_LIVE, many.size());

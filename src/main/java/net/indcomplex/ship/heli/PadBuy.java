@@ -31,11 +31,11 @@ public final class PadBuy {
     private PadBuy() {}
 
     /** pad 13 x 13 plus 2 around; 3 in from the plot's edge */
-    static final int HALF = 8, EDGE = 3, NEED = 2 * (HALF + EDGE) + 1;
+    public static final int HALF = 8, EDGE = 3, NEED = 2 * (HALF + EDGE) + 1;
     /** the most the ground under one pad may differ in height, and what one block of cut or fill costs */
     static final int MAX_SLOPE = 8, PER_BLOCK = 2;
     /** the self-check builds its hills above the world generator's ground */
-    static boolean testAnyHeight;
+    public static boolean testAnyHeight;   // 042: also set by the air defense check
 
     /** base = centre block of the deck (null = none), work = the price of levelling on top of the pad, why = the reason there is none */
     public record Quote(BlockPos base, long work, String why) {}
@@ -50,6 +50,7 @@ public final class PadBuy {
         FlightData f = FlightData.get(sv);
         for (FlightData.Build b : f.builds.values()) add(out, BlockPos.of(b.base()), HALF);
         for (FlightData.Site s : f.sites.values()) if (s.terminal()) add(out, BlockPos.of(s.pos()), 1);
+        out.addAll(net.indcomplex.airdef.AirSpots.areas(sv));   // 042 airdef: radars and launchers that stand
         return out;
     }
     private static void add(List<int[]> out, BlockPos p, int r) { out.add(new int[]{p.getX() - r, p.getZ() - r, p.getX() + r, p.getZ() + r}); }
@@ -106,7 +107,7 @@ public final class PadBuy {
 
     // ------------------------------------------------------------------ the holding
     /** This claim and every piece of the same owner (and company) that touches it, through each other. Park lots stand alone. */
-    static List<Claim> holding(PropertyData pd, Claim c) {
+    public static List<Claim> holding(PropertyData pd, Claim c) {
         List<Claim> out = new ArrayList<>();
         out.add(c);
         if (c.kind == Claim.Kind.LOT || c.owner == null) return out;
@@ -123,7 +124,7 @@ public final class PadBuy {
         }
         return out;
     }
-    static boolean covered(List<Claim> hold, int x0, int z0, int x1, int z1) {
+    public static boolean covered(List<Claim> hold, int x0, int z0, int x1, int z1) {
         for (Claim c : hold) if (c.x0 <= x0 && c.x1 >= x1 && c.z0 <= z0 && c.z1 >= z1) return true;
         if (hold.size() == 1) return false;
         for (int x = x0; x <= x1; x++) for (int z = z0; z <= z1; z++) {
@@ -137,10 +138,20 @@ public final class PadBuy {
     /** The skip-th spot (spots do not overlap): flat ones first, nearest the plot road, else nearest the player. */
     public static Quote quote(ServerLevel lv, Claim c, BlockPos near, int skip) {
         if (c.kind == Claim.Kind.LOT) return no("Park lots have no open ground for one: the building fills the lot. Factory and complex lots come with a roof pad; to build your own, buy a parcel of land of at least " + NEED + " x " + NEED + " (Sites).");
+        Found f = search(lv, c, near, skip, null);
+        return f.spots.isEmpty() ? no(f.why) : f.spots.get(skip % f.spots.size());
+    }
+
+    /** 042 airdef: spots in the order they are offered, at least skip + 1 when there are that many; empty = why says why */
+    public record Found(List<Quote> spots, String why) {}
+
+    /** The search behind quote(). avoid = centres of places already given out: nothing is found that touches one (null = the helipad search as it always was). */
+    public static Found search(ServerLevel lv, Claim c, BlockPos near, int skip, List<BlockPos> avoid) {
         List<Claim> hold = holding(PropertyData.get(lv), c);
+        int gap = avoid == null ? 2 * HALF : 2 * HALF + 1;   // pads may share an edge, numbered places may not
         int hx0 = c.x0, hz0 = c.z0, hx1 = c.x1, hz1 = c.z1;
         for (Claim o : hold) { hx0 = Math.min(hx0, o.x0); hz0 = Math.min(hz0, o.z0); hx1 = Math.max(hx1, o.x1); hz1 = Math.max(hz1, o.z1); }
-        if (hx1 - hx0 + 1 < NEED || hz1 - hz0 + 1 < NEED) return no("This plot is too small for a helipad (it needs " + NEED + " x " + NEED + " blocks of your land in one piece). Buy the land next to it (touching pieces count together) or a bigger parcel (Sites).");
+        if (hx1 - hx0 + 1 < NEED || hz1 - hz0 + 1 < NEED) return new Found(List.of(), "This plot is too small for a helipad (it needs " + NEED + " x " + NEED + " blocks of your land in one piece). Buy the land next to it (touching pieces count together) or a bigger parcel (Sites).");
         List<int[]> road = net.indcomplex.land.PlotRoads.points("claim:" + c.id);
         int ax = road.isEmpty() ? near.getX() : road.get(0)[0], az = road.isEmpty() ? near.getZ() : road.get(0)[1];
         List<int[]> at = new ArrayList<>();
@@ -164,25 +175,26 @@ public final class PadBuy {
             int t = tier(a[0], a[1], built, ways);
             if (t != rank) {
                 ranked.addAll(flat); ranked.addAll(hilly); flat.clear(); hilly.clear();
-                if (ranked.size() > skip) return ranked.get(skip);
+                if (ranked.size() > skip) return new Found(ranked, "");
                 rank = t;
             }
-            if (java.util.stream.Stream.of(ranked, flat, hilly).flatMap(List::stream).anyMatch(q -> Math.abs(q.base.getX() - a[0]) < 2 * HALF && Math.abs(q.base.getZ() - a[1]) < 2 * HALF)) continue;
+            if (java.util.stream.Stream.of(ranked, flat, hilly).flatMap(List::stream).anyMatch(q -> Math.abs(q.base.getX() - a[0]) < gap && Math.abs(q.base.getZ() - a[1]) < gap)) continue;
+            if (avoid != null && avoid.stream().anyMatch(q -> Math.abs(q.getX() - a[0]) < gap && Math.abs(q.getZ() - a[1]) < gap)) continue;   // 042 airdef
             if (++tried > 2500) break;
             Quote q = check(lv, c, hold, a[0], a[1], around, made, ranked.size() + hilly.size() <= skip);
             if (q.base == null) { why.merge(q.why, 1, Integer::sum); continue; }
             (q.work == 0 ? flat : hilly).add(q);
-            if (q.work == 0 && ranked.size() + flat.size() > skip) return q;
+            if (q.work == 0 && ranked.size() + flat.size() > skip) { ranked.addAll(flat); return new Found(ranked, ""); }
         }
         ranked.addAll(flat);
         ranked.addAll(hilly);
-        if (!ranked.isEmpty()) return ranked.get(skip % ranked.size());
+        if (!ranked.isEmpty()) return new Found(ranked, "");
         String most = why.entrySet().stream().max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse("No open ground was found.");
-        return no("No free spot: " + most);
+        return new Found(List.of(), "No free spot: " + most);
     }
 
     /** what is looked up once for a whole plot: road pieces near it, open building orders, wall columns not yet laid */
-    private record Around(List<int[][]> roads, List<int[]> orders, Set<Long> walls, List<Area> drives, Map<Long, Integer> ground) {}
+    private record Around(List<int[][]> roads, List<int[]> orders, Set<Long> walls, List<Area> drives, Map<Long, Integer> ground, List<int[]> units) {}
 
     private static Around around(ServerLevel lv, List<Claim> hold, int x0, int z0, int x1, int z1) {
         List<int[][]> roads = new ArrayList<>();
@@ -200,12 +212,25 @@ public final class PadBuy {
         }
         Set<Long> walls = new HashSet<>();
         for (BlockPos p : net.indcomplex.fort.FortOrders.pending(lv, x0, z0, x1, z1)) walls.add(BlockPos.asLong(p.getX(), 0, p.getZ()));
-        return new Around(roads, orders, walls, new ArrayList<>(net.indcomplex.land.PlotRoads.driveAreas(lv.getServer(), hold.stream().map(h -> h.id).toList())), new HashMap<>());
+        return new Around(roads, orders, walls, new ArrayList<>(net.indcomplex.land.PlotRoads.driveAreas(lv.getServer(), hold.stream().map(h -> h.id).toList())), new HashMap<>(), net.indcomplex.airdef.AirSpots.areas(lv.getServer()));
     }
 
     /** Everything that has to be true for the 17 x 17 centred on x, z. */
     public static Quote check(ServerLevel lv, Claim c, int x, int z) {
         return check(lv, c, holding(PropertyData.get(lv), c), x, z, around(lv, holding(PropertyData.get(lv), c), x - HALF, z - HALF, x + HALF, z + HALF), new HashMap<>(), true);
+    }
+
+    /** 042 airdef: the same for several centres of one holding; what lies around them is looked up once. */
+    public static List<Quote> checkAll(ServerLevel lv, Claim c, List<BlockPos> at) {
+        List<Claim> hold = holding(PropertyData.get(lv), c);
+        int x0 = Integer.MAX_VALUE, z0 = Integer.MAX_VALUE, x1 = Integer.MIN_VALUE, z1 = Integer.MIN_VALUE;
+        for (BlockPos p : at) { x0 = Math.min(x0, p.getX() - HALF); z0 = Math.min(z0, p.getZ() - HALF); x1 = Math.max(x1, p.getX() + HALF); z1 = Math.max(z1, p.getZ() + HALF); }
+        List<Quote> out = new ArrayList<>();
+        if (at.isEmpty()) return out;
+        Around around = around(lv, hold, x0, z0, x1, z1);
+        Map<Long, Integer> made = new HashMap<>();
+        for (BlockPos p : at) out.add(check(lv, c, hold, p.getX(), p.getZ(), around, made, true));
+        return out;
     }
 
     private static Quote check(ServerLevel lv, Claim c, List<Claim> hold, int x, int z, Around around, Map<Long, Integer> made, boolean level) {
@@ -234,8 +259,10 @@ public final class PadBuy {
         }
         for (FlightData.Build b : FlightData.get(lv.getServer()).builds.values()) {
             BlockPos at = BlockPos.of(b.base());
-            if (Math.abs(at.getX() - x) < 2 * HALF && Math.abs(at.getZ() - z) < 2 * HALF) return no("a helipad is being built there.");
+            if (Math.abs(at.getX() - x) < 2 * HALF && Math.abs(at.getZ() - z) < 2 * HALF) return no((net.indcomplex.airdef.AirSpots.ours(b.kind()) ? "an air defense unit" : "a helipad") + " is being built there.");
         }
+        for (int[] a : around.units)
+            if (a[0] <= x1 && a[2] >= x0 && a[1] <= z1 && a[3] >= z0) return no(a.length > 4 ? "a guard has his place at a door there." : "an air defense unit stands there.");
         int lo = Integer.MAX_VALUE, hi = Integer.MIN_VALUE, top = Integer.MIN_VALUE, w = 2 * HALF + 1;
         int[] ground = new int[w * w];
         BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
@@ -243,7 +270,7 @@ public final class PadBuy {
             int gx = bx, gz = bz;   // spots overlap: each column is looked up once per search
             int y = around.ground.computeIfAbsent(BlockPos.asLong(bx, 0, bz), key -> ground(lv, gx, gz));
             BlockState g = lv.getBlockState(m.set(bx, y, bz));
-            if (!natural(g)) return no("something stands or was built there (" + g.getBlock().getName().getString() + ").");
+            if (!natural(g) && !net.indcomplex.airdef.AirSpots.oldStand(g, bx - x, bz - z)) return no("something stands or was built there (" + g.getBlock().getName().getString() + ").");
             ground[(bx - x0) * w + bz - z0] = y;
             lo = Math.min(lo, y); hi = Math.max(hi, y);
             if (Math.abs(bx - x) <= 6 && Math.abs(bz - z) <= 6) top = Math.max(top, y);

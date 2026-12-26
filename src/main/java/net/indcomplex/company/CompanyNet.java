@@ -97,6 +97,14 @@ public final class CompanyNet {
                 Bank.give(p, Business.certificate(bd.biz.get(id).name));
                 return "New certificate in your inventory. " + Money.fmt(CompanyOps.CERTIFICATE_FEE) + " paid.";
             }
+            case "putin" -> {   // 042: own money into this company
+                r = BizOps.deposit(ed, bd, me, id, g.getLong("n"), day);
+                return r != null ? r : Money.fmt(g.getLong("n")) + " of your own money is now in " + bd.biz.get(id).name + ".";
+            }
+            case "takeout" -> {
+                r = BizOps.withdraw(ed, bd, me, id, g.getLong("n"), day);
+                return r != null ? r : Money.fmt(g.getLong("n")) + " taken from " + bd.biz.get(id).name + " to your own account.";
+            }
             case "move" -> {
                 r = net.indcomplex.group.GroupMoney.blockOneSided(bd, cd, me, id, g.getString("to"));
                 if (r == null) r = CompanyMove.money(bd, me, id, g.getString("to"), g.getLong("n"), day);

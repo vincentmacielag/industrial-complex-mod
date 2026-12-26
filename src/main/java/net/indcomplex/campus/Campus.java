@@ -99,17 +99,18 @@ public final class Campus {
     /** Foundation and building slots of one piece; null when there is nothing to build. */
     static List<Slot> building(ServerLevel lv, Catalogue.Firm f, String id, int cx, int cz, int rot) { return building(lv, f, id, cx, cz, rot, 0); }
     /** look: a number from construct/Looks, or 0 for the standard building; a piece without that look gets the standard one */
-    static List<Slot> building(ServerLevel lv, Catalogue.Firm f, String id, int cx, int cz, int rot, int look) {
+    static List<Slot> building(ServerLevel lv, Catalogue.Firm f, String id, int cx, int cz, int rot, int look) { return building(lv, f, id, cx, cz, rot, look, 0); }
+    static List<Slot> building(ServerLevel lv, Catalogue.Firm f, String id, int cx, int cz, int rot, int look, int tier) {
         if (id.startsWith("launch_") && !net.indcomplex.turnkey.Turnkey.on()) return null;
         Catalogue.Piece piece = Catalogue.piece(id);
         int style = net.indcomplex.construct.Looks.has(id, look) ? look : style(lv, piece, cx, cz);
-        var plan = Builds.piece(lv, id, 0, style, rot, cx, cz, 64);
+        var plan = Builds.piece(lv, id, tier, style, rot, cx, cz, 64);
         if (plan == null || plan.isEmpty()) return null;
-        long price = Catalogue.price(f, piece, 0), low = Math.round(price * CrewRates.FOUNDATION);
+        long price = Catalogue.price(f, piece, tier), low = Math.round(price * CrewRates.FOUNDATION);
         List<Slot> out = new ArrayList<>();
         for (String kind : new String[]{"foundation", "building"}) {
             Slot s = ground(kind, plan.x0, plan.z0, plan.x1, plan.z1);
-            s.piece = id; s.cx = cx; s.cz = cz; s.rot = rot; s.style = style;
+            s.piece = id; s.cx = cx; s.cz = cz; s.rot = rot; s.style = style; s.tier = tier;
             s.price = kind.equals("foundation") ? low : price - low;
             out.add(s);
         }
@@ -157,8 +158,31 @@ public final class Campus {
         return new int[]{x, z};
     }
 
+    // 042 milsite: below
+    /** The same for a layout that is not square: w x d is its size with the front south. */
+    public static int[] turn(int x, int z, int w, int d, int front) {
+        for (int k = 0; k < (front & 3); k++) { int nx = d - 1 - z; z = x; x = nx; int s = w; w = d; d = s; }
+        return new int[]{x, z};
+    }
+    static List<Claim> land(MinecraftServer s, Order o) {
+        List<Claim> out = new ArrayList<>();
+        Claim c = claim(s, o.claimKind, o.claimId);
+        if (c != null) out.add(c);
+        for (int id : o.land) { Claim more = claim(s, o.claimKind, id); if (more != null) out.add(more); }
+        return out;
+    }
+    private static boolean stillHis(ServerPlayer p, Order o) {
+        List<Claim> land = land(p.server, o);
+        return land.size() == 1 + o.land.length && land.stream().allMatch(c -> c.isMember(p.getUUID()));
+    }
+    private static String mayBuildAll(ServerPlayer p, Order o) {
+        for (Claim c : land(p.server, o)) { String no = mayBuild(p, c); if (no != null) return "On your plot at " + (c.x0 + c.x1) / 2 + ", " + (c.z0 + c.z1) / 2 + ": " + no; }
+        return null;
+    }
+
     /** New order in SURVEY state for a preset on a parcel. No money, no block changes. */
-    public static Outcome survey(ServerPlayer p, int claimId, String preset, String firm, int front) { return survey(p, claimId, preset, firm, front, 0); }
+    public static Outcome survey(ServerPlayer p, int claimId, String preset, String firm, int front) { return survey(p, claimId, preset, firm, front, -1); }
+    /** look: a number from construct/Looks, 0 = standard, -1 = the layout's own */
     public static Outcome survey(ServerPlayer p, int claimId, String preset, String firm, int front, int look) {
         if (!on()) return closed();
         Claim c = claim(p.server, Claim.Kind.DEED, claimId);
@@ -168,25 +192,38 @@ public final class Campus {
         if (preset.startsWith("launch_site") && !net.indcomplex.turnkey.Turnkey.on()) return Outcome.no(net.indcomplex.turnkey.Turnkey.OFF);
         Catalogue.Firm f = firm(firm);
         if (pre == null || f == null) return Outcome.no("Pick a layout and a builder firm first.");
-        int side = pre.parcel().side, w = c.x1 - c.x0 + 1, d = c.z1 - c.z0 + 1;
-        if (w < side || d < side)
-            return Outcome.no("The " + pre.label() + " needs " + side + " by " + side + " blocks and this land is " + w + " by " + d + ". Buy a bigger parcel or pick a smaller layout.");
         ServerLevel lv = p.server.overworld();
+        // 042 milsite: a layout may stand on touching plots together
+        if (pre.military() && !SiteLand.on()) return Outcome.no(HqConfig.OFF);
+        if (pre.fort() && !f.fort()) return Outcome.no(f.name() + " does not build walls and towers. Pick another builder firm.");
+        if (look < 0) look = pre.look();
+        boolean across = (front & 1) == 1;
+        int w = across ? pre.d() : pre.w(), d = across ? pre.w() : pre.d();
+        List<Claim> group = SiteLand.group(lv, c);
+        int[] at0 = SiteLand.place(new int[]{c.x0, c.z0, c.x1, c.z1}, SiteLand.boxes(group), w, d);
+        if (at0 == null && SiteLand.place(new int[]{c.x0, c.z0, c.x1, c.z1}, SiteLand.boxes(group), d, w) != null)
+            return Outcome.no("The " + pre.label() + " does not fit this way round. Turn the front to " + (across ? "south or north" : "east or west") + ": it fits your land that way.");
+        if (at0 == null)
+            return Outcome.no("The " + pre.label() + " needs " + w + " by " + d + " blocks and this land is " + (c.x1 - c.x0 + 1) + " by " + (c.z1 - c.z0 + 1)
+                    + (group.size() > 1 ? " and does not fit with the plots touching it either" : "") + ". Buy a bigger parcel, or one that touches it (Buy land, At my land), or pick a smaller layout.");
         Order o = open(p, c, f, front & 3);
         o.preset = preset;
-        o.x0 = c.x0 + (w - side) / 2; o.z0 = c.z0 + (d - side) / 2; o.x1 = o.x0 + side - 1; o.z1 = o.z0 + side - 1;
+        o.x0 = at0[0]; o.z0 = at0[1]; o.x1 = o.x0 + w - 1; o.z1 = o.z0 + d - 1;
+        o.land = SiteLand.others(group, c, o.x0, o.z0, o.x1, o.z1);
+        no = mayBuildAll(p, o);
+        if (no != null) return Outcome.no(no);
         if (fortPending(lv, o.x0, o.z0, o.x1, o.z1)) return Outcome.no(FORT_BUSY);
         o.slots.add(ground("clear", o.x0, o.z0, o.x1, o.z1));
         o.slots.add(ground("level", o.x0, o.z0, o.x1, o.z1));
         String[] kinds = {"road", "parking", "power"};
         List<List<int[]>> rects = List.of(pre.roads(), pre.parking(), pre.power());
         for (int k = 0; k < 3; k++) for (int[] r : rects.get(k)) {
-            int[] a = turn(r[0], r[1], side, front), b = turn(r[2], r[3], side, front);
+            int[] a = turn(r[0], r[1], pre.w(), pre.d(), front), b = turn(r[2], r[3], pre.w(), pre.d(), front);
             o.slots.add(ground(kinds[k], o.x0 + Math.min(a[0], b[0]), o.z0 + Math.min(a[1], b[1]), o.x0 + Math.max(a[0], b[0]), o.z0 + Math.max(a[1], b[1])));
         }
         StringBuilder note = new StringBuilder();
         for (Preset.Part part : pre.pieces()) {
-            int[] at = turn(part.x(), part.z(), side, front);
+            int[] at = turn(part.x(), part.z(), pre.w(), pre.d(), front);
             int cx = o.x0 + at[0], cz = o.z0 + at[1], rot = (part.rot() + front) & 3;
             if (isBlock(part.piece())) {
                 var price = blockPrice(part.piece());
@@ -196,7 +233,7 @@ public final class Campus {
                 o.slots.add(s);
                 continue;
             }
-            List<Slot> built = Builds.exists(part.piece()) ? building(lv, f, part.piece(), cx, cz, rot, look) : null;
+            List<Slot> built = Builds.exists(part.piece()) ? building(lv, f, part.piece(), cx, cz, rot, look, part.tier()) : null;
             if (built == null) { note.append("The ").append(part.piece().replace('_', ' ')).append(" is left out: it is not on this server. "); continue; }
             if (overlapsSite(lv, built.get(0).x0, built.get(0).z0, built.get(0).x1, built.get(0).z1)) {
                 note.append("The ").append(part.piece().replace('_', ' ')).append(" is left out: something is already built on its spot. "); continue;
@@ -204,6 +241,25 @@ public final class Campus {
             o.slots.addAll(built);
         }
         if (o.slots.stream().noneMatch(s -> s.kind.equals("building"))) return Outcome.no("Nothing of this layout can be built here. " + note);
+        // 042 milsite: below
+        for (Preset.Wall r : pre.walls()) {
+            int[] a = turn(r.x1(), r.z1(), pre.w(), pre.d(), front), b = turn(r.x2(), r.z2(), pre.w(), pre.d(), front), g = r.gate() == null ? new int[2] : turn(r.gate()[0], r.gate()[1], pre.w(), pre.d(), front);
+            List<Slot> run = SiteWalls.slots(lv, f, r.wall(), r.tier(), new int[]{o.x0 + Math.min(a[0], b[0]), o.z0 + Math.min(a[1], b[1]), o.x0 + Math.max(a[0], b[0]), o.z0 + Math.max(a[1], b[1]),
+                    o.x0 + g[0], o.z0 + g[1], r.gate() == null ? 0 : 1});
+            if (run == null) { note.append("A wall is left out: it is not on this server. "); continue; }
+            Slot s = run.get(0);
+            if (overlapsSite(lv, s.x0, s.z0, s.x1, s.z1)) { note.append("A piece of wall at ").append(s.cx).append(", ").append(s.cz).append(" is left out: something is already built there. "); continue; }
+            o.slots.addAll(run);
+        }
+        for (int[] pad : pre.pads()) {
+            int[] at = turn(pad[0], pad[1], pre.w(), pre.d(), front);
+            int h = net.indcomplex.ship.heli.SitePad.HALF;
+            Slot s = ground("pad", o.x0 + at[0] - h, o.z0 + at[1] - h, o.x0 + at[0] + h, o.z0 + at[1] + h);
+            if (!net.indcomplex.ship.heli.SitePad.on()) { note.append("The helipad is left out: helicopters are switched off. "); continue; }
+            if (overlapsSite(lv, s.x0, s.z0, s.x1, s.z1)) { note.append("The helipad is left out: something is already built on its spot. "); continue; }
+            s.price = net.indcomplex.ship.heli.Heli.PAD;
+            o.slots.add(s);
+        }
         if (pre.fence()) {
             Slot s = ground("fence", o.x0 + CrewRates.SLOPE, o.z0 + CrewRates.SLOPE, o.x1 - CrewRates.SLOPE, o.z1 - CrewRates.SLOPE);
             int gate = switch (pre.gate()) { case "west" -> 1; case "north" -> 2; case "east" -> 3; default -> 0; };
@@ -241,11 +297,27 @@ public final class Campus {
         List<Slot> built = building(lv, f, piece, x, z, rot & 3, look);
         if (built == null) return Outcome.no("There are no plans for that building.");
         Slot b = built.get(0);
-        if (b.x0 < c.x0 || b.z0 < c.z0 || b.x1 > c.x1 || b.z1 > c.z1)
+        // 042 milsite: it may stand across the border to a touching plot of the same owner
+        boolean within = b.x0 >= c.x0 && b.z0 >= c.z0 && b.x1 <= c.x1 && b.z1 <= c.z1;
+        List<Claim> group = within || !SiteLand.on() ? List.of(c) : SiteLand.group(lv, c);
+        int[][] land = SiteLand.boxes(group);
+        if (!within && !SiteLand.covers(land, b.x0, b.z0, b.x1, b.z1))
             return Outcome.no("The building needs " + (b.x1 - b.x0 + 1) + " by " + (b.z1 - b.z0 + 1) + " blocks around you and does not fit on your land there. Stand further from the edge.");
         if (overlapsSite(lv, b.x0, b.z0, b.x1, b.z1)) return Outcome.no("Something is already built on that spot.");
         Order o = open(p, c, f, rot & 3);
         o.x0 = Math.max(c.x0, b.x0 - 3); o.z0 = Math.max(c.z0, b.z0 - 3); o.x1 = Math.min(c.x1, b.x1 + 3); o.z1 = Math.min(c.z1, b.z1 + 3);
+        if (!within) {
+            o.x0 = b.x0; o.z0 = b.z0; o.x1 = b.x1; o.z1 = b.z1;
+            for (int i = 0; i < 3; i++) {
+                if (SiteLand.covers(land, o.x0 - 1, o.z0, o.x1, o.z1)) o.x0--;
+                if (SiteLand.covers(land, o.x0, o.z0 - 1, o.x1, o.z1)) o.z0--;
+                if (SiteLand.covers(land, o.x0, o.z0, o.x1 + 1, o.z1)) o.x1++;
+                if (SiteLand.covers(land, o.x0, o.z0, o.x1, o.z1 + 1)) o.z1++;
+            }
+            o.land = SiteLand.others(group, c, o.x0, o.z0, o.x1, o.z1);
+            no = mayBuildAll(p, o);
+            if (no != null) return Outcome.no(no);
+        }
         if (fortPending(lv, o.x0, o.z0, o.x1, o.z1)) return Outcome.no(FORT_BUSY);
         if (kind == Claim.Kind.DEED) {
             o.slots.add(ground("clear", o.x0, o.z0, o.x1, o.z1));
@@ -321,8 +393,7 @@ public final class Campus {
         if (o == null) return Outcome.no("That order is not open.");
         if (o.state == Order.State.SURVEY) return Outcome.no("Waiting: the survey is not finished yet.");
         if (o.state == Order.State.ACTIVE && removeTall && !o.removeTall) {
-            Claim at = claim(p.server, o.claimKind, o.claimId);
-            if (at == null || !at.isMember(p.getUUID())) return Outcome.no("That is not your land any more. Press Cancel.");
+            if (!stillHis(p, o)) return Outcome.no("That is not your land any more. Press Cancel.");
             o.removeTall = true; o.waiting = "";
             Stepper.memory(o).sleep = 0; Stepper.memory(o).retry.clear();
             CampusData.get(p.server).setDirty();
@@ -330,8 +401,7 @@ public final class Campus {
         }
         if (o.state != Order.State.REVIEW) return Outcome.no("This order is already confirmed.");
         if (!o.seen) return Outcome.no("Waiting: open Sites on your tablet and look at what gets removed, then press Confirm there.");
-        Claim c = claim(p.server, o.claimKind, o.claimId);
-        if (c == null || !c.isMember(p.getUUID())) return Outcome.no("That is not your land any more. Press Cancel.");
+        if (!stillHis(p, o)) return Outcome.no("That is not your land any more. Press Cancel.");
         if (fortPending(p.server.overworld(), o.x0, o.z0, o.x1, o.z1)) return Outcome.no(FORT_BUSY);
         if (!removeTall) {
             ServerLevel lv = p.server.overworld();
@@ -387,7 +457,7 @@ public final class Campus {
         Order o = mine(p, orderId);
         if (o == null || o.state != Order.State.ACTIVE || slot < 0 || slot >= o.slots.size()) return Outcome.no("That order is not running.");
         Slot s = o.slots.get(slot);
-        if (!s.kind.equals("building") && !s.kind.equals("foundation") && !s.kind.equals("block")) return Outcome.no("Only a building can be skipped.");
+        if (!s.kind.equals("building") && !s.kind.equals("foundation") && !s.kind.equals("block") && !s.kind.equals("pad")) return Outcome.no("Only a building can be skipped.");
         if (s.state == Slot.State.DONE || s.state == Slot.State.SKIPPED) return Outcome.no("That part is finished already.");
         long back = 0;
         // the foundation and the building of one spot go together
@@ -402,6 +472,17 @@ public final class Campus {
         o.waiting = "";
         CampusData.get(p.server).setDirty();
         return Outcome.yes("Left out." + (back > 0 ? " " + Stepper.money(back) + " went back to the account that paid." : " Its money is not taken."));
+    }
+
+    /** 042 milsite: the pad crew gave up on a pad of an order and paid the payer back: the list must not say it stands. */
+    public static void padFailed(MinecraftServer s, int x, int z, java.util.UUID payer, long back) {
+        CampusData d = CampusData.get(s);
+        d.orders.values().stream().filter(o -> payer.equals(o.account.player())).sorted(java.util.Comparator.comparingInt((Order o) -> -o.id))
+                .flatMap(o -> o.slots.stream().filter(t -> t.kind.equals("pad") && t.state == Slot.State.DONE && t.cx == x && t.cz == z).map(t -> java.util.Map.entry(o, t))).findFirst().ifPresent(e -> {
+                    e.getValue().state = Slot.State.SKIPPED;
+                    e.getKey().refunded += back; e.getKey().spent -= back;
+                    d.setDirty();
+                });
     }
 
     static void back(MinecraftServer s, Order o, long amount, String reason) {
@@ -441,11 +522,12 @@ public final class Campus {
     }
     public static boolean canSee(ServerPlayer p, Order o) { return canManage(p, o) || (o.open() && ownsLand(p, o)); }
     private static boolean ownsLand(ServerPlayer p, Order o) {
-        Claim c = claim(p.server, o.claimKind, o.claimId);
-        if (c == null) return false;
-        if (p.getUUID().equals(c.owner)) return true;
-        var b = c.biz.isEmpty() ? null : net.indcomplex.business.BizData.get(p.server).biz.get(c.biz);
-        return b != null && b.role(p.getUUID()) >= net.indcomplex.business.BizData.OWNER;
+        for (Claim c : land(p.server, o)) {
+            if (p.getUUID().equals(c.owner)) return true;
+            var b = c.biz.isEmpty() ? null : net.indcomplex.business.BizData.get(p.server).biz.get(c.biz);
+            if (b != null && b.role(p.getUUID()) >= net.indcomplex.business.BizData.OWNER) return true;
+        }
+        return false;
     }
     static Outcome clearRow(ServerPlayer p, int orderId) {
         CampusData d = CampusData.get(p.server);
@@ -476,7 +558,7 @@ public final class Campus {
 
     /** The open order on this claim, or null. */
     public static Order orderOn(MinecraftServer s, Claim.Kind kind, int claimId) {
-        for (Order o : CampusData.get(s).orders.values()) if (o.open() && o.claimKind == kind && o.claimId == claimId) return o;
+        for (Order o : CampusData.get(s).orders.values()) if (o.open() && o.on(kind, claimId)) return o;
         return null;
     }
     public static boolean busy(int claimId) { return busy(Claim.Kind.DEED, claimId); }

@@ -218,7 +218,7 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
         if (!confirmSell && owner && net.indcomplex.core.Lanes.on("tools"))
             addRenderableWidget(Button.builder(Component.literal("Hire movers"), b -> net.indcomplex.client.movers.MoversScreen.open(m.getInt("kind") == 1 ? "DEED" : m.getInt("kind") == 2 ? "EXT" : "LOT", m.getInt("id")))
                     .bounds(left + 8, top + BH - 22, 96, 16).build());
-        Button sell = Button.builder(Component.literal(confirmSell ? "Confirm " + money(m.getLong("sell")) : "Sell back 85%"), b -> {
+        Button sell = Button.builder(Component.literal(confirmSell ? "Confirm " + money(inside != null && inside.contains("total") ? inside.getLong("total") : m.getLong("sell")) : "Sell back 85%"), b -> {
             if (!confirmSell) { confirmSell = true; inside = null; insideAge = 0; send("peek", m.getInt("kind"), m.getInt("id"), ""); rebuildWidgets(); }
             else { send("sell", m.getInt("kind"), m.getInt("id"), ""); selMine = 0; confirmSell = false; }
         }).bounds(rx, top + BH - 22, 96, 16).build();
@@ -418,6 +418,12 @@ public class RealtyScreen extends net.indcomplex.client.news.FitScreen {
         boolean known = in != null && !in.getBoolean("wait") && in.getInt("kind") == m.getInt("kind") && in.getInt("id") == m.getInt("id");
         if (!known) { g.drawString(font, insideAge > 100 ? "Could not look inside. Check it yourself." : "Checking what is still inside...", x, y, GOLD, false); return; }
         int n = in.getInt("n"), w = W - 154;
+        if (in.contains("with")) {   // 042 milsite: plots under one building go together; short lines, so all of it has room
+            for (var line : font.split(Component.literal(in.getString("with")), w)) { g.drawString(font, line, x, y, GOLD, false); y += 9; }
+            String left = n == 0 ? "No containers with items on them." : n + (n == 1 ? " container with items stays" : " containers with items stay") + " there, open to anyone. One is at " + in.getString("at") + ".";
+            for (var line : font.split(Component.literal(left), w)) { g.drawString(font, line, x, y, n == 0 ? DIM : RED, false); y += 9; }
+            return;
+        }
         if (n == 0) { g.drawString(font, "No containers with items inside.", x, y, DIM, false); return; }
         String then = m.getInt("kind") == 0 ? "The building comes down: take your things out first, or lose them."
                 : m.getInt("kind") == 1 ? "They stay on the land, open to anyone."

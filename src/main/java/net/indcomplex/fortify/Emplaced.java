@@ -63,6 +63,9 @@ public class Emplaced extends Entity implements Mannable, CompoundDevice {
     public static final EntityDataAccessor<Boolean> JAM = SynchedEntityData.defineId(Emplaced.class, EntityDataSerializers.BOOLEAN);
     public static final EntityDataAccessor<Boolean> AUTO = SynchedEntityData.defineId(Emplaced.class, EntityDataSerializers.BOOLEAN);
     public static final EntityDataAccessor<Integer> RELOAD = SynchedEntityData.defineId(Emplaced.class, EntityDataSerializers.INT);
+    // 042 milbase: below (set up by the installers on a stand, so that it shoots over a parapet or through a bunker slit)
+    public static final EntityDataAccessor<Boolean> RAISED = SynchedEntityData.defineId(Emplaced.class, EntityDataSerializers.BOOLEAN);
+    public static final double STAND = 0.5;
     public static final int JAM_HEAT = 100, OK_HEAT = 40;
     public static final float UP = -35f, DOWN = 22f, VEHICLE_MUL = 2.5f, RANGE = 170f;
 
@@ -78,8 +81,11 @@ public class Emplaced extends Entity implements Mannable, CompoundDevice {
 
     @Override protected void defineSynchedData(SynchedEntityData.Builder b) {
         b.define(AMMO, 0); b.define(HEAT, 0); b.define(AIM_YAW, 0f); b.define(AIM_PITCH, 0f);
-        b.define(JAM, false); b.define(AUTO, true); b.define(RELOAD, 0);
+        b.define(JAM, false); b.define(AUTO, true); b.define(RELOAD, 0); b.define(RAISED, false);
     }
+    public boolean raised() { return entityData.get(RAISED); }
+    /** Puts it on its stand; the cell it stands in stays the same. */
+    public void raise() { if (!raised()) { entityData.set(RAISED, true); setPos(getX(), getY() + STAND, getZ()); } }
     public int ammo() { return entityData.get(AMMO); }
     public int heat() { return entityData.get(HEAT); }
     public int reloading() { return entityData.get(RELOAD); }
@@ -97,7 +103,7 @@ public class Emplaced extends Entity implements Mannable, CompoundDevice {
     @Override public boolean isPushable() { return false; }
     @Override protected boolean canAddPassenger(Entity e) { return getPassengers().isEmpty(); }
     @Override public ItemStack getPickResult() { return new ItemStack(Fortify.gunItem(gun())); }
-    @Override protected Vec3 getPassengerAttachmentPoint(Entity e, EntityDimensions d, float scale) { return new Vec3(0, 0.15, -0.85); }
+    @Override protected Vec3 getPassengerAttachmentPoint(Entity e, EntityDimensions d, float scale) { return new Vec3(0, raised() ? 0.15 - STAND : 0.15, -0.85); }
     @Override public LivingEntity getControllingPassenger() { return getFirstPassenger() instanceof LivingEntity le ? le : null; }
     @Override public void onPassengerTurned(Entity e) { clamp(e); }
     @Override protected void positionRider(Entity e, MoveFunction f) { super.positionRider(e, f); clamp(e); }
@@ -205,7 +211,7 @@ public class Emplaced extends Entity implements Mannable, CompoundDevice {
     @Override public boolean wantsCrew() { return !isRemoved() && crew == null && getPassengers().isEmpty(); }
     @Override public Mob crew() { return crew; }
     @Override public void setCrew(@Nullable Mob m) { if (m == null || getPassengers().isEmpty()) { crew = m; target = null; } }
-    @Override public Vec3 crewSpot() { return position().add(Vec3.directionFromRotation(0, getYRot()).scale(-1.0)); }
+    @Override public Vec3 crewSpot() { return position().add(Vec3.directionFromRotation(0, getYRot()).scale(-1.0)).add(0, raised() ? -STAND : 0, 0); }
 
     // ------------------------------------------------------------------ tick
     @Override public void tick() {
@@ -244,8 +250,17 @@ public class Emplaced extends Entity implements Mannable, CompoundDevice {
         float ny = cy + Mth.clamp(dy, -gun().turn, gun().turn), np = cp + Mth.clamp(dp, -gun().turn, gun().turn);
         entityData.set(AIM_YAW, ny); entityData.set(AIM_PITCH, np);
         if (crew != null) { crew.setYRot(ny); crew.setYHeadRot(ny); crew.setXRot(np); }
-        if (Math.abs(Mth.wrapDegrees(yaw - ny)) < 3f && Math.abs(pitch - np) < 6f && sl.getGameTime() >= nextShot && reloading() == 0 && !jammed())
+        if (Math.abs(Mth.wrapDegrees(yaw - ny)) < 3f && Math.abs(pitch - np) < 6f && sl.getGameTime() >= nextShot && reloading() == 0 && !jammed() && clearOfPeople(sl))
             shoot(sl, null, d.normalize());
+    }
+    // 042 milbase: below
+    /** A gunner holds fire while a bystander is in or close to the line, or near where a rocket would go off. */
+    private boolean clearOfPeople(ServerLevel sl) {
+        Vec3 from = muzzleBase(), to = center(target);
+        double near = gun().mg() ? 0.9 : 1.5, blast = gun().mg() ? 0 : 6;
+        for (Entity e : sl.getEntities(this, new AABB(from, to).inflate(Math.max(near, blast) + 1), x -> x != crew && x != target && x.isAlive() && !x.isSpectator() && !raider(x) && net.indcomplex.garrison.HiredGuard.bystander(x)))
+            if (net.indcomplex.garrison.HiredGuard.inLine(e, from, to, near) || blast > 0 && e.distanceToSqr(to) < blast * blast) return false;
+        return true;
     }
 
     private Vec3 muzzleBase() { return new Vec3(getX(), getY() + 0.95, getZ()); }
@@ -406,6 +421,7 @@ public class Emplaced extends Entity implements Mannable, CompoundDevice {
         order.sort(Comparator.comparingDouble(e -> eye.distanceToSqr(pts.get(e))));
         int n = 0; Vec3 tracerEnd = stop;
         for (Entity e : order) {
+            if (p == null && e != target && !raider(e) && net.indcomplex.garrison.HiredGuard.bystander(e)) { tracerEnd = pts.get(e); break; }   // 042 milbase: a stray round of a gunner never hurts a bystander
             double dist = eye.distanceTo(pts.get(e));
             float dmg = gun().damage * (float) (1 - 0.3 * Mth.clamp((dist - RANGE * 0.45) / (RANGE * 0.55), 0, 1))
                     * (net.indcomplex.core.Dmg.isVehicle(e) ? VEHICLE_MUL : 1f);
@@ -429,13 +445,13 @@ public class Emplaced extends Entity implements Mannable, CompoundDevice {
     @Override protected void readAdditionalSaveData(CompoundTag t) {
         setAmmo(t.getInt("ammo")); entityData.set(HEAT, t.getInt("heat")); entityData.set(RELOAD, t.getInt("reload"));
         if (t.hasUUID("owner")) owner = t.getUUID("owner");
-        link = t.getString("link");
+        link = t.getString("link"); entityData.set(RAISED, t.getBoolean("raised"));
         if (t.contains("auto")) entityData.set(AUTO, t.getBoolean("auto"));
         entityData.set(AIM_YAW, getYRot());
     }
     @Override protected void addAdditionalSaveData(CompoundTag t) {
         t.putInt("ammo", ammo()); t.putInt("heat", heat()); t.putInt("reload", reloading());
         if (owner != null) t.putUUID("owner", owner);
-        t.putString("link", link); t.putBoolean("auto", auto());
+        t.putString("link", link); t.putBoolean("auto", auto()); if (raised()) t.putBoolean("raised", true);
     }
 }

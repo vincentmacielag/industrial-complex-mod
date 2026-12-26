@@ -597,6 +597,8 @@ public final class FortOrders {
         else payBack(lv.getServer(), o.owner, back, why);
         BlockState[] pal = palette(lv, o);
         for (FortData.Item it : o.items) if (!it.built && it.placed > 0) settle(lv, o, it, pal);
+        // 042 milbase: below (weapons bought for pieces that are not built any more)
+        for (FortData.Item it : o.items) if (!it.built) net.indcomplex.milbase.Mounts.cancelled(lv.getServer(), net.indcomplex.milbase.Mounts.key(it));
         return back;
     }
 

@@ -47,7 +47,7 @@ final class CompanyPage {
                 for (Places.Place q : mine) {
                     List<String> work = new ArrayList<>();
                     for (Order o : CampusData.get(p.server).orders.values())
-                        if (o.open() && q.claims.stream().anyMatch(c -> c.kind == o.claimKind && c.id == o.claimId)) work.add("Building order " + o.id);
+                        if (o.open() && q.claims.stream().anyMatch(o::on)) work.add("Building order " + o.id);
                     int coming = Places.waiting(p, q).size();
                     if (coming > 0) work.add(coming + (coming == 1 ? " machine on the way" : " machines on the way"));
                     if (!work.isEmpty()) rows.add(row("work" + q.key, q.name, String.join(", ", work) + ".", open(q)));

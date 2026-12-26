@@ -37,6 +37,12 @@ public final class Looks {
         });
     }
 
+    /** 042 milsite: the style number of a look's id, 0 = standard */
+    public static int number(String id) {
+        for (int i = 0; i < IDS.length; i++) if (IDS[i].equals(id)) return BASE + i;
+        return 0;
+    }
+
     public static boolean has(String piece, int style) { return of(piece).contains(style); }
 
     public static String name(int style) {

@@ -29,7 +29,7 @@ public final class OrderSlots {
     private OrderSlots() {}
 
     enum Group {
-        MEDICINE(6), EQUIPMENT(4), SHIPS(6), AIRCRAFT(8), FAB(6), POWER(4), PHARMA_PRODUCT(3);
+        MEDICINE(6), EQUIPMENT(4), SHIPS(6), AIRCRAFT(8), FAB(6), POWER(4), PHARMA_PRODUCT(3), AIRDEF(5);
         final int want;
         Group(int want) { this.want = want; }
     }
@@ -50,11 +50,12 @@ public final class OrderSlots {
         if (net.indcomplex.pharmalab.PharmaLab.PRODUCTS.contains(path)) return Group.PHARMA_PRODUCT;
         if (FAB.contains(path)) return Group.FAB;
         if (POWER.contains(item)) return Group.POWER;
+        if (net.indcomplex.airdef.AirMake.UNITS.contains(path)) return Group.AIRDEF;   // 042
         return SHIPS.contains(path) ? Group.SHIPS : AIRCRAFT.contains(path) ? Group.AIRCRAFT : null;
     }
 
     private static java.util.List<Long> waits(ContractBoard b, Group g) {
-        return g == Group.PHARMA_PRODUCT ? b.drugWaits : g == Group.SHIPS ? b.shipWaits : g == Group.AIRCRAFT ? b.airWaits : g == Group.FAB ? b.fabWaits : null;
+        return g == Group.PHARMA_PRODUCT ? b.drugWaits : g == Group.SHIPS ? b.shipWaits : g == Group.AIRCRAFT ? b.airWaits : g == Group.FAB ? b.fabWaits : g == Group.AIRDEF ? b.airdefWaits : null;
     }
 
     /** A player won a ship or aircraft order: its place stays empty for the configured real time. Other groups: nothing. */
@@ -74,8 +75,10 @@ public final class OrderSlots {
 
     /** Milliseconds until the next held ship (or aircraft) order place opens; 0 = nothing is waiting. */
     public static long msToNextSlot(MinecraftServer s, boolean aircraft) {
+        return msToNextSlot(s, aircraft ? Group.AIRCRAFT : Group.SHIPS);
+    }
+    static long msToNextSlot(MinecraftServer s, Group g) {
         ContractBoard b = ContractBoard.get(s);
-        Group g = aircraft ? Group.AIRCRAFT : Group.SHIPS;
         if (waiting(b, g) == 0) return 0;
         long next = Long.MAX_VALUE;
         for (long t : waits(b, g)) next = Math.min(next, t);
@@ -87,7 +90,7 @@ public final class OrderSlots {
         if (g == Group.PHARMA_PRODUCT && !net.indcomplex.pharmalab.PharmaLab.on()) return false;   // off switch: no new pharma orders
         if (g == Group.SHIPS) return OrderPay.ship(item) != null && OrderPay.dockFor(OrderPay.ship(item)) != null;
         // medicine orders only take marked medicine, and ships are only taken from a dock; an aircraft a shop sells would be a money loop
-        return g != Group.AIRCRAFT || OrderPay.soldBy(item).isEmpty();
+        return g != Group.AIRCRAFT && g != Group.AIRDEF || OrderPay.soldBy(item).isEmpty();
     }
 
     /** "" = this player may bid on and deliver it; else why it is locked. An order they are already part of never is. */
@@ -96,6 +99,10 @@ public final class OrderSlots {
         Group g = group(c.item);
         if (g == null || g == Group.POWER || p.getUUID().equals(c.winner) || c.bids.containsKey(p.getUUID())) return "";
         if (g == Group.PHARMA_PRODUCT) return net.indcomplex.pharmalab.PharmaLab.need(s, p, OrderPay.chain(c.item));   // every machine of the chain, before equipped()
+        if (g == Group.AIRDEF) {   // 042: every machine on the way, and the reputation the machine asks for
+            var miss = OrderPay.unmade(s, c.item, OrderPay.usable(s, p));
+            return airText(miss, miss.isEmpty() ? "" : lot(s, p, AeroGate.needRank(miss.get(0))), JobGate.repFor(OrderPay.path(c.item)), EconData.get(s).rep(p.getUUID()));
+        }
         if (OrderPay.equipped(s, p, c.item)) return "";
         ShipTypes.Type t = OrderPay.ship(c.item);
         if (t != null) return yard(s, p, t);
@@ -107,6 +114,18 @@ public final class OrderSlots {
         for (MachineType x : MakesIndex.machinesFor(OrderPay.item(c.item))) if (m == null || x.price < m.price) m = x;
         if (m == null) return "Cannot be made yet";
         return "Needs " + a(m.display) + " (" + Money.fmt(m.price) + ")" + lot(s, p, AeroGate.needRank(m));
+    }
+
+    /** 042: what is missing for an air defense order, "" = nothing. The list row reads this text too (EconScreen.rowReason). */
+    static String airText(java.util.List<MachineType> miss, String lot, int repNeed, int rep) {
+        StringBuilder t = new StringBuilder();
+        for (int i = 0; i < miss.size(); i++) {
+            MachineType m = miss.get(i);
+            t.append(i == 0 ? "Needs " : i == 1 ? ". Also needs machines: " : ", ").append(a(m.display)).append(" (").append(Money.fmt(m.price)).append(")");
+            if (i == 0) t.append(lot);
+        }
+        if (rep < repNeed) t.append(t.isEmpty() ? "Needs reputation " : ". Also needs reputation ").append(repNeed).append(" to build it (you have ").append(rep).append(")");
+        return t.toString();
     }
 
     /** The cheapest dry dock this player can really buy for the ship. What the order pays still goes by OrderPay.dockFor. */
