@@ -410,7 +410,7 @@ public class TrafficVehicle extends Entity {
         if (hornCd == 0) { horn(sl); hornCd = 25; }
     }
     private void crime(ServerLevel sl, ServerPlayer p) {
-        try { Wanted.raise(p, 0, 1); } catch (Throwable t) { net.indcomplex.IndComplex.LOG.warn("traffic: wanted failed", t); }
+        try { Wanted.raise(p, 0, 1, "you attacked a civilian vehicle"); } catch (Throwable t) { net.indcomplex.IndComplex.LOG.warn("traffic: wanted failed", t); }
         p.displayClientMessage(Component.literal("Witnesses saw you attack a civilian vehicle.").withStyle(ChatFormatting.RED), true);
     }
 

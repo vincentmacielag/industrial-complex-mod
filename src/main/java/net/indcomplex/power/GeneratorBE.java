@@ -28,6 +28,8 @@ public class GeneratorBE extends MultiblockBlockEntity implements net.indcomplex
     public float phase, lastPhase, speed;
     private int timer;
     public int serviceTicks;
+    /** 043: a water pump keeps the boiler full (steam only, see TurbinePump). Not in older saves: no pump. */
+    public boolean pump;
     public boolean overdue() { return Wear.on() && Wear.wears(gen) && serviceTicks >= Wear.due(); }
     /** what the fuel in the tank was poured from, oldest first (it burns in that order); id "" = jerrycan litres */
     private record Load(String id, int per, int n) {}
@@ -84,6 +86,7 @@ public class GeneratorBE extends MultiblockBlockEntity implements net.indcomplex
         if (!(level instanceof net.minecraft.server.level.ServerLevel sl)) return;
         net.indcomplex.turnkey.power.SitePower.before(sl, be);
         if (be.timer == 0) { be.timer = 1; PowerGrid.addGen(sl, be); }
+        if (be.pump) be.water = be.gen.cap;
         boolean was = be.running; int wasFuel = be.fuel / 20, wasCharge = be.charge / 40, wasWater = be.water / 20;
         long t = level.getGameTime();
         if (t % 40 == (pos.hashCode() & 31)) be.countBatteries();
@@ -101,7 +104,7 @@ public class GeneratorBE extends MultiblockBlockEntity implements net.indcomplex
                     else if (be.charge > 0) { on = true; be.charge--; }
                 }
                 case WIND -> on = !sl.isThundering() && sl.canSeeSky(pos.above(be.machineType().h));
-                case STEAM -> { if (be.fuel > 0 && be.water > 0) { on = true; be.fuel--; be.water--; } }
+                case STEAM -> { if (be.fuel > 0 && be.water > 0) { on = true; be.fuel--; if (!be.pump) be.water--; } }
                 default -> { if (be.fuel > 0) { on = true; if (t % 5 != 0 || !be.saves()) be.fuel--; } }
             }
         }
@@ -191,6 +194,7 @@ public class GeneratorBE extends MultiblockBlockEntity implements net.indcomplex
         tag.putInt("fuel", fuel); tag.putInt("water", water); tag.putInt("charge", charge); tag.putInt("bat", batteries);
         tag.putBoolean("enabled", enabled); tag.putBoolean("running", running);
         if (serviceTicks > 0) tag.putInt("svc", serviceTicks);
+        if (pump) tag.putBoolean("pump", true);
         var list = new net.minecraft.nbt.ListTag();
         for (Load l : loads) { CompoundTag c = new CompoundTag(); c.putString("id", l.id()); c.putInt("per", l.per()); c.putInt("n", l.n()); list.add(c); }
         tag.put("loads", list);
@@ -199,7 +203,7 @@ public class GeneratorBE extends MultiblockBlockEntity implements net.indcomplex
         super.loadAdditional(tag, reg);
         fuel = tag.getInt("fuel"); water = tag.getInt("water"); charge = tag.getInt("charge"); batteries = tag.getInt("bat");
         enabled = !tag.contains("enabled") || tag.getBoolean("enabled"); running = tag.getBoolean("running");
-        serviceTicks = tag.getInt("svc");
+        serviceTicks = tag.getInt("svc"); pump = gen == Gen.STEAM && tag.getBoolean("pump");
         loads.clear();
         for (var x : tag.getList("loads", net.minecraft.nbt.Tag.TAG_COMPOUND)) { CompoundTag c = (CompoundTag) x; if (c.getInt("per") > 0) loads.add(new Load(c.getString("id"), c.getInt("per"), c.getInt("n"))); }
     }

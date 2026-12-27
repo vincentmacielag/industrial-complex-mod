@@ -210,6 +210,56 @@ public final class Install {
     // ------------------------------------------------------------------ buying
     private record Pick(Target target, Spot spot) {}
 
+    /** What buy() would charge for of these spots right now: not filled, not ordered, nothing in the way. After reach(). */
+    private static List<Spot> free(MinecraftServer s, InstallData d, Target t, List<String> ids) {
+        List<Spot> out = new ArrayList<>();
+        for (Spot spot : Rooms.spots(s.overworld(), t.piece, t.tier, t.style))
+            if (matches(spot, t.piece, ids) && !spot.auto() && price(spot) > 0 && line(d, t, spot.id()) == null && !filled(s, t, spot) && blocked(s, t, spot).isEmpty()) out.add(spot);
+        return out;
+    }
+    /** 043: exactly what buying these spots costs now (id = a standing building, or a campus order), so one page can show one sum. */
+    public static long cost(ServerPlayer p, int id, boolean campusOrder, List<String> ids) {
+        long sum = 0;
+        for (Target t : where(p, id, campusOrder)) { reach(p.server, t); for (Spot spot : free(p.server, InstallData.get(p.server), t, ids)) sum += total(spot); }
+        return sum;
+    }
+    /** 043: the same items of one standing building together. free = the spots that can still be bought, price = for all of those. */
+    public record Group(String item, boolean needed, int total, int filled, int ordered, List<String> free, String why, long price) {}
+    public static List<Group> groups(ServerPlayer p, int site) {
+        List<Group> out = new ArrayList<>();
+        ConstructData.Site c = ConstructData.get(p.server.overworld()).sites.get(site);
+        Target t = c == null || !may(p, c) ? null : target(p.server, c);
+        if (t == null) return out;
+        reach(p.server, t);
+        InstallData d = InstallData.get(p.server);
+        java.util.Map<String, List<Spot>> kinds = new java.util.LinkedHashMap<>();
+        for (Spot spot : Rooms.spots(p.server.overworld(), t.piece, t.tier, t.style)) if (price(spot) > 0) kinds.computeIfAbsent(spot.item() + (spot.needed() ? "" : "+"), k -> new ArrayList<>()).add(spot);
+        for (List<Spot> l : kinds.values()) {
+            int filled = 0, ordered = 0;
+            long sum = 0;
+            String why = "";
+            List<String> free = new ArrayList<>();
+            for (Spot spot : l) {
+                InstallData.Line line = line(d, t, spot.id());
+                if (line != null) { ordered++; if (!line.why.isEmpty()) why = line.why; continue; }
+                if (filled(p.server, t, spot)) { filled++; continue; }
+                String in = blocked(p.server, t, spot);
+                if (spot.auto()) why = "No free place in this building.";
+                else if (!in.isEmpty()) why = in + " stands in its place.";
+                else { free.add(t.piece + "/" + spot.id()); sum += total(spot); }
+            }
+            out.add(new Group(l.get(0).item(), l.get(0).needed(), l.size(), filled, ordered, free, why, sum));
+        }
+        return out;
+    }
+    /** items paid for and not in place yet, for the buildings of an order (and the finished ones that came from it) */
+    public static int waiting(MinecraftServer s, Order o) {
+        int n = 0;
+        for (InstallData.Line l : InstallData.get(s).lines.values())
+            if (l.order == o.id || l.site > 0 && o.slots.stream().anyMatch(b -> b.siteId == l.site)) n++;
+        return n;
+    }
+
     /** "" = bought and paid, else the sentence to show. */
     public static String buy(ServerPlayer p, List<Target> where, List<String> ids) {
         if (!Turnkey.on()) return Turnkey.OFF;
@@ -230,8 +280,7 @@ public final class Install {
                 if (c == null || !may(p, c)) return "That building is not yours.";
             }
             reach(s, t);
-            for (Spot spot : Rooms.spots(s.overworld(), t.piece, t.tier, t.style)) {
-                if (!matches(spot, t.piece, ids) || spot.auto() || price(spot) <= 0 || line(d, t, spot.id()) != null || filled(s, t, spot) || !blocked(s, t, spot).isEmpty()) continue;
+            for (Spot spot : free(s, d, t, ids)) {
                 picks.add(new Pick(t, spot));
                 total += total(spot);
             }
@@ -240,6 +289,7 @@ public final class Install {
         Account a = Account.charge(p, total, "Equipment with installation: " + picks.size() + " items");
         if (a == null) return (Business.payerOf(p).isEmpty() ? "You need $" : Business.nameOf(Business.payerOf(p)) + " needs $") + String.format("%,d", total) + " for the equipment."
                 + (Business.payerOf(p).isEmpty() ? "" : " Put money in with the Company bank app.");
+        List<InstallData.Line> bought = new ArrayList<>();
         for (Pick k : picks) {
             InstallData.Line l = new InstallData.Line();
             l.id = d.nextId++;
@@ -247,7 +297,9 @@ public final class Install {
             l.room = picks.size() > 3 && k.target.piece.equals(net.indcomplex.airdef.AirDef.CENTER);
             l.piece = k.target.piece; l.spot = k.spot.id(); l.item = k.spot.item(); l.paid = total(k.spot); l.account = a;
             d.lines.put(l.id, l);
+            if (!l.room) bought.add(l);
         }
+        d.batch(bought);
         d.setDirty();
         return "";
     }
@@ -259,41 +311,67 @@ public final class Install {
             return sum;
         }
         @Override public String buy(ServerPlayer p, int id, boolean campusOrder, List<String> spotIds) {
-            List<Target> where = new ArrayList<>();
-            if (campusOrder) {
-                Order o = CampusData.get(p.server).orders.get(id);
-                if (o == null) return "That order is not open.";
-                for (int i = 0; i < o.slots.size(); i++) {
-                    Slot b = o.slots.get(i);
-                    Target t = target(o, i);
-                    if (t == null && b.kind.equals("building") && b.state == Slot.State.DONE) {
-                        ConstructData.Site c = ConstructData.get(p.server.overworld()).sites.get(b.siteId);
-                        if (c != null) t = target(p.server, c);
-                    }
-                    if (t != null) where.add(t);
+            if (campusOrder && !CampusData.get(p.server).orders.containsKey(id)) return "That order is not open.";
+            return Install.buy(p, where(p, id, campusOrder), spotIds);
+        }
+    }
+    /** the buildings behind an order or a building number */
+    private static List<Target> where(ServerPlayer p, int id, boolean campusOrder) {
+        List<Target> where = new ArrayList<>();
+        if (campusOrder) {
+            Order o = CampusData.get(p.server).orders.get(id);
+            if (o == null) return where;
+            for (int i = 0; i < o.slots.size(); i++) {
+                Slot b = o.slots.get(i);
+                Target t = target(o, i);
+                if (t == null && b.kind.equals("building") && b.state == Slot.State.DONE) {
+                    ConstructData.Site c = ConstructData.get(p.server.overworld()).sites.get(b.siteId);
+                    if (c != null) t = target(p.server, c);
                 }
-            } else {
-                ConstructData.Site c = ConstructData.get(p.server.overworld()).sites.get(id);
-                Target t = c == null ? null : target(p.server, c);
                 if (t != null) where.add(t);
             }
-            return Install.buy(p, where, spotIds);
+        } else {
+            ConstructData.Site c = ConstructData.get(p.server.overworld()).sites.get(id);
+            Target t = c == null ? null : target(p.server, c);
+            if (t != null) where.add(t);
         }
+        return where;
     }
 
     /** A whole package: the needed items of one variant, with or without generators. */
     public static String buyPackage(ServerPlayer p, Target t, String set, boolean gens) {
+        return buy(p, List.of(t), packageIds(p, t, set, gens));
+    }
+    private static List<String> packageIds(ServerPlayer p, Target t, String set, boolean gens) {
         List<String> ids = new ArrayList<>();
         for (Spot s : pack(Rooms.spots(p.server.overworld(), t.piece, t.tier, t.style), set, gens)) ids.add(t.piece + "/" + s.id());
-        return buy(p, List.of(t), ids);
+        return ids;
+    }
+    /** 043: what buyPackage would charge now */
+    static long packageCost(ServerPlayer p, Target t, String set, boolean gens) {
+        long sum = 0;
+        reach(p.server, t);
+        for (Spot s : free(p.server, InstallData.get(p.server), t, packageIds(p, t, set, gens))) sum += total(s);
+        return sum;
     }
 
     // ------------------------------------------------------------------ money back
-    static void giveBack(MinecraftServer s, InstallData d, InstallData.Line l, String why) {
-        if (d.lines.remove(l.id) == null) return;
+    static void giveBack(MinecraftServer s, InstallData d, InstallData.Line l, String why) { giveBack(s, d, List.of(l), why); }
+    private static void giveBack(MinecraftServer s, InstallData d, List<InstallData.Line> lines, String why) {
+        long sum = 0;
+        int n = 0;
+        for (InstallData.Line l : lines) {
+            if (d.lines.remove(l.id) == null) continue;
+            l.account.refund(s, l.paid, "Equipment money back: " + itemName(l.item));
+            sum += l.paid;
+            n++;
+            int[] b = d.batches.get(l.batch);
+            if (b != null) b[0]--;
+        }
+        if (n == 0) return;
         d.setDirty();
-        l.account.refund(s, l.paid, "Equipment money back: " + itemName(l.item));
-        tell(s, l, "$" + String.format("%,d", l.paid) + " back for the " + itemName(l.item) + ": " + why + ".", ChatFormatting.YELLOW);
+        tell(s, lines.get(0), "$" + String.format("%,d", sum) + " back for " + (n == 1 ? "the " + itemName(lines.get(0).item) : n + " pieces of equipment") + ": " + why + ".", ChatFormatting.YELLOW);
+        for (InstallData.Line l : lines) progress(s, d, l);
     }
     public static String refund(ServerPlayer p, int lineId) {
         InstallData d = InstallData.get(p.server);
@@ -305,29 +383,37 @@ public final class Install {
         giveBack(p.server, d, l, "cancelled");
         return "";
     }
+    /** for the self-check: what went into the chat */
+    static List<String> heard;
     private static void tell(MinecraftServer s, InstallData.Line l, String text, ChatFormatting color) {
-        Bank.tell(s, l.account.player(), "Equipment: " + text, color == ChatFormatting.GREEN);
+        if (heard != null) heard.add(text);
+        Bank.tell(s, l.account.player(), (text.startsWith("installed: ") ? "Equipment " : "Equipment: ") + text, color == ChatFormatting.GREEN);
     }
 
+    /** for self-checks of other packages */
+    public static void sweepNow(MinecraftServer s) { sweep(s); }
     /** Follows campus orders to their finished sites and pays back what lost its building or its land. */
     static void sweep(MinecraftServer s) {
         InstallData d = InstallData.get(s);
         if (d.lines.isEmpty()) return;
         ConstructData cd = ConstructData.get(s.overworld());
+        java.util.Map<List<Object>, List<InstallData.Line>> back = new java.util.LinkedHashMap<>();
+        java.util.function.BiConsumer<InstallData.Line, String> lost = (l, why) -> back.computeIfAbsent(List.of(l.account.player(), l.account.bizId(), l.batch, why), k -> new ArrayList<>()).add(l);
         for (InstallData.Line l : new ArrayList<>(d.lines.values())) {
             if (l.order > 0) {
                 Order o = CampusData.get(s).orders.get(l.order);
                 Slot b = o == null || l.slot >= o.slots.size() ? null : o.slots.get(l.slot);
                 if (b != null && b.state == Slot.State.DONE && b.siteId > 0) { l.site = b.siteId; l.order = 0; d.setDirty(); }
-                else if (b == null || b.state == Slot.State.SKIPPED || o.state == Order.State.CANCELLED) { giveBack(s, d, l, "its building was not built"); continue; }
+                else if (b == null || b.state == Slot.State.SKIPPED || o.state == Order.State.CANCELLED) { lost.accept(l, "its building was not built"); continue; }
                 else continue;
             }
             ConstructData.Site c = cd.sites.get(l.site);
-            if (c == null) { giveBack(s, d, l, "its building is gone"); continue; }
+            if (c == null) { lost.accept(l, "its building is gone"); continue; }
             Claim cl = claimAt(s, c.cx, c.cz);
             if (cl != null && !cl.isMember(l.account.player()) && (l.account.bizId().isEmpty() || !l.account.bizId().equals(cl.biz)))
-                giveBack(s, d, l, "the land is not yours any more");
+                lost.accept(l, "the land is not yours any more");
         }
+        back.forEach((k, l) -> giveBack(s, d, l, (String) k.get(3)));
     }
 
     // ------------------------------------------------------------------ placing
@@ -357,17 +443,52 @@ public final class Install {
             if (why.isEmpty()) {
                 d.lines.remove(l.id);
                 if (l.room) room(s, d, l, "");
-                else tell(s, l, "The " + itemName(l.item) + " is installed at " + at.min().toShortString() + ".", ChatFormatting.GREEN);
+                else {
+                    int[] b = d.batches.get(l.batch);
+                    if (b != null) b[1]++;
+                    for (InstallData.Line o : d.lines.values()) if (o.batch == l.batch && o.site == l.site) o.why = "";
+                    progress(s, d, l);
+                }
             } else {
                 // medfix036: say once that a paid machine waits, so the money is never silently stuck
                 boolean first = l.why.isEmpty();
                 l.why = why;
                 if (first && l.room) room(s, d, l, why);
-                else if (first) tell(s, l, "The " + itemName(l.item) + " is paid but waits. " + why + " Clear it, or press Refund on the equipment screen.", ChatFormatting.YELLOW);
+                else if (first) progress(s, d, l);
             }
             d.setDirty();
             return;
         }
+    }
+
+    /** 043: counts above the hotbar while the crew works; one line in the chat when a building is done and one at the end. */
+    private static void progress(MinecraftServer s, InstallData d, InstallData.Line l) {
+        int[] b = d.batches.get(l.batch);
+        if (b == null) return;
+        int left = 0, here = 0, wait = 0;
+        String why = "";
+        for (InstallData.Line o : d.lines.values()) if (o.batch == l.batch) {
+            left++;
+            if (o.site != l.site || o.order != l.order) continue;
+            if (o.why.isEmpty()) here++; else { wait++; if (why.isEmpty()) why = o.why; }
+        }
+        ServerPlayer p = s.getPlayerList().getPlayer(l.account.player());
+        if (p == null && standIn != null && standIn.getUUID().equals(l.account.player())) p = standIn;
+        String line = "installed: " + b[1] + " of " + b[0];
+        if (left == 0) {
+            d.batches.remove(l.batch);
+            d.setDirty();
+            if (b[1] == 0) return;
+            ConstructData.Site c = l.site > 0 ? ConstructData.get(s.overworld()).sites.get(l.site) : null;
+            Claim land = c == null ? null : claimAt(s, c.cx, c.cz);
+            // more is on its way to this land: the last lot says what is missing
+            boolean busy = land != null && d.lines.values().stream().map(o -> ConstructData.get(s.overworld()).sites.get(o.site)).anyMatch(o -> o != null && land.contains(o.cx, o.cz));
+            String more = p == null || c == null || busy ? "" : Turnkey.afterInstall.of(p, c);
+            tell(s, l, (b[0] == 1 ? "installed: " + itemName(l.item) + "." : line + ", all done.") + (more.isEmpty() ? "" : " " + more), ChatFormatting.GREEN);
+        } else if (b[1] == 0 && wait == 0) { /* only money went back so far */ }
+        else if (here > 0 || l.order > 0) { if (p != null) p.displayClientMessage(Component.literal("Equipment " + line), true); }
+        else if (wait == 0) tell(s, l, line + ".", ChatFormatting.GRAY);
+        else tell(s, l, line + ". " + (wait == 1 ? "One waits: " : wait + " wait: ") + why + " Clear it, or press Refund on the Equipment page.", ChatFormatting.YELLOW);
     }
 
     /** 042: one line for the whole room, once everything that can go in is in. */

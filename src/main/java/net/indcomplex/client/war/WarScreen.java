@@ -51,6 +51,7 @@ public class WarScreen extends net.indcomplex.client.news.FitScreen {
         btn("Home", x + W - 52, y + 4, 48, TabletApps::home);
         btn(history ? "Threats" : "History", x + W - 104, y + 4, 50, () -> { history = !history; rebuildWidgets(); });
         CompoundTag d = WarClient.data;
+        if (d.getCompound("camp").getBoolean("on")) btn("Country war", x + W - 178, y + 4, 72, () -> minecraft.setScreen(new CampaignScreen(this)));   // 043 war
         if (!d.getString("terms").isEmpty()) btn("Accept surrender", x + 8, y + H - 20, 100, () -> WarClient.send("surrender", ""));
         if (d.getLong("bill") > 0) btn("Pay repairs $" + String.format("%,d", d.getLong("bill")), x + 112, y + H - 20, 130, () -> WarClient.send("repair", ""));
         if (d.getLong("bill") == 0 && DamageScreen.data.getBoolean("on")) {
@@ -92,8 +93,8 @@ public class WarScreen extends net.indcomplex.client.news.FitScreen {
         super.draw(g, mx, my, pt);
         CompoundTag d = WarClient.data;
         g.drawString(font, "War Room", x + 8, y + 8, 0xFFFFFFFF, false);
-        g.drawString(font, fit(d.getString("record"), 120), x + 80, y + 8, 0xFF9CA3AF, false);
-        String status = d.getBoolean("land") ? d.getString("status") : "No deed land: nobody can attack you.";
+        g.drawString(font, fit(d.getString("record"), 90), x + 68, y + 8, 0xFF9CA3AF, false);
+        String status = d.getBoolean("land") || d.getCompound("camp").getInt("stage") > 0 ? d.getString("status") : "No deed land: nobody can attack you.";
         g.drawString(font, fit(status, W - 16), x + 8, y + 30, 0xFFFBBF24, false);
         String terms = d.getString("terms");
         if (history) {

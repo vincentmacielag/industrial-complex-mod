@@ -141,7 +141,7 @@ final class VehicleMesh {
         r.push().translate(0, VehicleModel.engineY("heron_upper") * 16, 0);
         bell(r, m, far, "hu_bell", 0, 0, (lit & 1) != 0);
         MeshDraw.part(r, m, far, "hu_body");
-        if (sat) MeshDraw.part(r, m, far, "sat");
+        if (sat) VehicleModel.satellite(r);
         r.pop();
     }
 

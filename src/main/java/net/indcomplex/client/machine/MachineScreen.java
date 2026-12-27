@@ -149,6 +149,8 @@ public class MachineScreen extends AbstractContainerScreen<MachineMenu> {
         contracts.render(g, font, mx, my);
         if (contracts.open()) return;
         renderTooltip(g, mx, my);
+        Component need = needAt(mx, my);
+        if (need != null) g.renderTooltip(font, need, mx, my);
         int i = hoveredRow(mx, my);
         if (i >= 0) {
             Entry e = entries().get(i);
@@ -309,6 +311,44 @@ public class MachineScreen extends AbstractContainerScreen<MachineMenu> {
         g.drawString(font, Math.round(menu.progress() * 100) + "%", ax + 21, ay - 1, 0xFFB0B8C0, false);
     }
 
+    // ---------- 043 satellite station: the parts of the picked satellite, have / need, in the free rows under the list ----------
+    private boolean sat() { return menu.type.kind == MachineType.Kind.SATELLITE; }
+    private static final int NEED_W = 31, NEED_H = 15;
+    private int needsY(int rows) { return topPos + LIST_Y + rows * ROW_H + 10; }
+    private List<Job.Input> needs() {
+        List<Job> jobs = Jobs.forMachine(menu.type);
+        int sel = menu.selectedJob();
+        return sat() && entries().size() <= 3 && sel >= 0 && sel < jobs.size() ? jobs.get(sel).inputs() : List.of();
+    }
+    private int have(Job.Input in) {
+        int n = 0;
+        for (int i = 0; i < ProductionMachineBlockEntity.SLOTS; i++) {
+            Slot s = menu.slots.get(i);
+            if (ProductionMachineBlockEntity.isStock(s.getSlotIndex()) && in.ingredient().test(s.getItem())) n += s.getItem().getCount();
+        }
+        return n;
+    }
+    private void drawNeeds(GuiGraphics g, int rows) {
+        List<Job.Input> l = needs();
+        if (l.isEmpty()) return;
+        int x = leftPos + LIST_X + 1, y = needsY(rows);
+        g.drawString(font, "Parts for the next one:", x + 2, y - 9, 0xFFB0B8C0, false);
+        for (int i = 0; i < l.size(); i++) {
+            Job.Input in = l.get(i);
+            ItemStack[] it = in.ingredient().getItems();
+            int cx = x + i % 4 * NEED_W, cy = y + i / 4 * NEED_H, have = have(in);
+            if (it.length > 0) { g.pose().pushPose(); g.pose().translate(cx, cy, 0); g.pose().scale(0.8f, 0.8f, 0.8f); g.renderItem(it[0], 0, 0); g.pose().popPose(); }
+            g.drawString(font, Math.min(have, in.count()) + "/" + in.count(), cx + 13, cy + 3, have >= in.count() ? 0xFF6CE06C : 0xFFFFB040, false);
+        }
+    }
+    private Component needAt(int mx, int my) {
+        List<Job.Input> l = needs();
+        int cx = mx - leftPos - LIST_X - 1, cy = my - needsY(entries().size());
+        int i = cx < 0 || cy < 0 || cx >= 4 * NEED_W ? -1 : cy / NEED_H * 4 + cx / NEED_W;
+        if (i < 0 || i >= l.size() || l.get(i).ingredient().getItems().length == 0) return null;
+        return Component.literal(l.get(i).count() + " x ").append(l.get(i).ingredient().getItems()[0].getHoverName()).append(", " + have(l.get(i)) + " loaded");
+    }
+
     private void drawList(GuiGraphics g, int mx, int my) {
         int x = leftPos + LIST_X, y = topPos + LIST_Y;
         List<Entry> list = entries();
@@ -347,6 +387,7 @@ public class MachineScreen extends AbstractContainerScreen<MachineMenu> {
             g.drawString(font, fit(stack.getHoverName().getString(), LIST_W - 25), x + 21, ry + 2, nameCol, false);
             g.drawString(font, fit(line2, LIST_W - 25), x + 21, ry + 11, line2Col, false);
         }
+        if (sat()) drawNeeds(g, list.size());
         if (list.size() > ROWS) {
             int barH = ROWS * ROW_H, knob = Math.max(10, barH * ROWS / list.size());
             int ky = y + (barH - knob) * scroll / Math.max(1, list.size() - ROWS);
@@ -363,24 +404,26 @@ public class MachineScreen extends AbstractContainerScreen<MachineMenu> {
         List<Job> jobs = Jobs.forMachine(menu.type);
         int sel = menu.selectedJob();
         if (!moved.isEmpty()) {   // the job this machine had now needs other equipment
-            String at = "Now made on: " + MakesIndex.whereMade(moved.getItem(), 1);
+            String at = net.indcomplex.satellite.Retired.is(moved) ? "Not made any more." : "Now made on: " + MakesIndex.whereMade(moved.getItem(), 1);
             text = st == ProductionMachineBlockEntity.Status.MOVED ? at : "Last one here. " + at;
             col = 0xFFFFB040;
         } else if (!lab() && sel >= 0 && sel < jobs.size()) {
             String why = net.indcomplex.machine.brand.Sizing.why(menu.type, jobs.get(sel));
             if (why != null) { text = why; col = 0xFFFF8080; }
         }
+        // 043 crew: why the worker here waits
+        if (menu.be != null && !menu.be.crewNote().isEmpty() && (st != ProductionMachineBlockEntity.Status.WORKING || menu.be.crewNote().startsWith("Your run")) && moved.isEmpty()) { text = (menu.be.crewNote().startsWith("Your run") ? "" : "Crew: ") + menu.be.crewNote(); col = 0xFFFFB040; }
         List<FormattedCharSequence> lines = font.split(Component.literal(text), STATUS_W);
         for (int i = 0; i < Math.min(2, lines.size()); i++) g.drawString(font, lines.get(i), STATUS_X, STATUS_Y + i * 9, col, false);
         if (lines.size() < 2 && menu.be != null)
-            g.drawString(font, menu.be.powered ? "Power on: +10% speed" : "No power: normal speed", STATUS_X, STATUS_Y + 9, menu.be.powered ? 0xFF7FD0FF : 0xFF7A8490, false);
+            g.drawString(font, sat() ? menu.be.powered ? "Power on" : "It waits for a generator or town power" : menu.be.powered ? "Power on: +10% speed" : "No power: normal speed", STATUS_X, STATUS_Y + 9, menu.be.powered ? 0xFF7FD0FF : 0xFF7A8490, false);
     }
 
     @Override
     protected void renderLabels(GuiGraphics g, int mx, int my) {
         g.drawString(font, fit(title.getString() + (menu.be != null && menu.be.indicated() > 0 ? menu.be.indicated() == 2 ? " - Indicated" : " - Indicated (crew)" : ""), GUI_W - 12 - contracts.width(font)), 6, 3, 0xFFFFFFFF, false);
-        g.drawString(font, "Stock", IN_X, IN_Y - 9, 0xFFB0B8C0, false);
-        g.drawString(font, "Parts", OUT_X, OUT_Y - 9, 0xFFB0B8C0, false);
+        g.drawString(font, sat() ? "Parts" : "Stock", IN_X, IN_Y - 9, 0xFFB0B8C0, false);
+        g.drawString(font, sat() ? "Done" : "Parts", OUT_X, OUT_Y - 9, 0xFFB0B8C0, false);
         g.drawString(font, "Insert", INSERT_X, INSERT_Y - 9, 0xFFB0B8C0, false);
         g.drawString(font, "Upgrades", UP_X, UP_Y - 9, 0xFFB0B8C0, false);
         drawStatus(g);

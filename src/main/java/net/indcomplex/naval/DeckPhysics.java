@@ -85,7 +85,7 @@ public final class DeckPhysics {
         double sx = s.getX(), sy = s.getY(), sz = s.getZ();
         float yaw = s.getYRot();
         if (!st.init) { st.px = sx; st.py = sy; st.pz = sz; st.yaw = yaw; st.init = true; }
-        float[][] solids = g.solidsFor(s.gangSide(), s.gangTop(), s.quayTop());
+        float[][] all = g.solidsFor(s.gangSide(), s.gangTop(), s.quayTop());
         double R = g.halfLen + 8;
         AABB area = new AABB(sx - R, sy - 6, sz - R, sx + R, sy + g.maxY + 16, sz + R);
         List<Entity> list = lv.getEntities(s, area, e -> eligible(s, e, client));
@@ -112,9 +112,13 @@ public final class DeckPhysics {
             double hw = e.getBbWidth() * 0.5, h = e.getBbHeight();
             double vy = e.getDeltaMovement().y;
             double ox = lp[0], oy = lp[1], oz = lp[2];
-            boolean standing = resolve(solids, lp, hw, h, prevY, vy);
+            float[][] solids = g.near(all, oz);
+            net.indcomplex.naval.inside.Inside rooms = g.inside != null && s instanceof FleetShip fs ? fs.inside : null;
+            boolean standing = rooms != null ? rooms.move(g.inside, solids, e, lp, hw, h, vy) : resolve(solids, lp, hw, h, prevY, vy);
+            boolean in = rooms != null && g.inside.indoors(lp);
             boolean climbing = false;
-            if (e instanceof Player p && client) {
+            if (rooms != null && client && e instanceof Player p && rooms.climb(g.inside, p, lp)) climbing = true;
+            if (!climbing && !in && e instanceof Player p && client) {
                 int c = ladder(g, p, lp);
                 if (DBG && s.tickCount % 10 == 0) for (float zl : g.ladderZ) if (Math.abs(lp[2] - zl) < 1.5 && Math.abs(lp[0]) < g.halfAt(zl) + 5 && lp[1] < g.railTop + 2)
                     LOG.info("LADDERDBG ship #{} local=({}, {}, {}) zza={} inWater={} result={}", s.getId(), f1(lp[0]), f1(lp[1]), f1(lp[2]), f1(p.zza), p.isInWater(), c);
@@ -130,9 +134,14 @@ public final class DeckPhysics {
                     resolve(solids, lp, hw, h, lp[1], 0);
                 }
             }
+            if (!climbing && !in && e instanceof Player p && client && g.ladders.length > 0 && climb(g, p, lp, yaw)) {
+                climbing = true;
+                resolve(solids, lp, hw, h, lp[1], 0);
+            }
+            if (climbing && rooms != null) { rooms.put(e, lp, true); in = g.inside.indoors(lp); }
             boolean inLat = fx <= g.halfAt((float) Mth.clamp(lp[2], -g.halfLen, g.halfLen)) + 0.5 && Math.abs(lp[2]) <= g.halfLen + 0.5;
             float topHere = g.top.at((float) Mth.clamp(lp[2], -g.halfLen, g.halfLen));
-            boolean air = was && inLat && lp[1] > topHere - 0.05 && lp[1] < g.maxY + 8;
+            boolean air = was && inLat && lp[1] > topHere - 0.05 && lp[1] < g.maxY + 8 || in;
             boolean nowAboard = climbing || standing || air;
             boolean moved = Math.abs(lp[0] - ox) + Math.abs(lp[1] - oy) + Math.abs(lp[2] - oz) > 1e-6;
             if (DBG && nowAboard != was) {
@@ -144,7 +153,7 @@ public final class DeckPhysics {
             }
             if (nowAboard) {
                 toWorld(w, sx, sy, sz, yaw, lp[0], lp[1], lp[2]);
-                if (!intoTerrain(lv, e, w)) e.setPos(w[0], w[1], w[2]);
+                if (in || !intoTerrain(lv, e, w)) e.setPos(w[0], w[1], w[2]);
                 if (was && Math.abs(dyaw) > 1e-4) turn(e, dyaw);
                 Vec3 dm = e.getDeltaMovement();
                 if (standing && !climbing) {
@@ -205,6 +214,7 @@ public final class DeckPhysics {
 
     /** The zone where the server switches a player's gravity off (the client then does the gravity itself). */
     static boolean inGravZone(ShipGeo g, double[] lp) {
+        if (g.inside != null && g.inside.indoors(lp)) return true;
         float z = (float) Mth.clamp(lp[2], -g.halfLen, g.halfLen);
         return Math.abs(lp[0]) <= g.halfAt(z) + 1.6 && Math.abs(lp[2]) <= g.halfLen + 1.0 && lp[1] >= g.top.at(z) - 0.8 && lp[1] <= g.maxY + 6;
     }
@@ -269,6 +279,21 @@ public final class DeckPhysics {
             return p.isInWater() ? 0 : 3;
         }
         return 0;
+    }
+
+    static boolean climb(ShipGeo g, Player p, double[] lp, float shipYaw) {
+        for (float[] l : g.ladders) {
+            double dx = lp[0] - l[0], dz = lp[2] - l[1], out = dx * l[2] + dz * l[3], side = dx * l[3] - dz * l[2];
+            if (Math.abs(side) > 0.6 || out < -0.45 || out > l[6] + 0.75 || lp[1] < l[4] - 0.3 || lp[1] > l[5] + 0.3) continue;
+            if (out < 0.1 && lp[1] > l[5] - 0.05) continue;   // on the upper deck
+            double r = (p.getYRot() - shipYaw) * Mth.DEG_TO_RAD, look = -Math.sin(r) * l[2] + Math.cos(r) * l[3];   // > 0 = away from the wall
+            boolean at = look < 0, up = at && p.zza > 0.1f, down = p.isShiftKeyDown() || p.zza < -0.1f || !at && p.zza > 0.1f;
+            if (lp[1] < l[4] + 0.1 && !up) continue;
+            if (up) lp[1] += 0.2; else if (down) lp[1] = Math.max(l[4], lp[1] - 0.18);
+            if (up && lp[1] >= l[5]) { lp[0] = l[0] - l[2] * 0.6; lp[2] = l[1] - l[3] * 0.6; lp[1] = l[5]; }
+            return true;
+        }
+        return false;
     }
 
     /** distance (m) from a world point to the ship's deck area, for "close enough to the hold" checks */

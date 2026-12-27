@@ -30,6 +30,12 @@ final class V2Hud {
         for (int i = 1; i < 4; i++) g.fill(x + w * i / 4, y, x + w * i / 4 + 1, y + h, 0x66000000);
     }
 
+    private static String key(net.minecraft.client.KeyMapping k) {
+        String s = k.getTranslatedKeyMessage().getString();
+        return switch (s) { case "Left Button" -> "left"; case "Right Button" -> "right click"; default -> s.replace("Left Control", "L Ctrl"); };
+    }
+    private static String name(String item) { return net.minecraft.network.chat.Component.translatable("item.indcomplex." + item).getString(); }
+
     static void render(GuiGraphics g, DeltaTracker dt) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null || mc.options.hideGui || !(mc.player.getVehicle() instanceof VehicleBase v) || v.getControllingPassenger() == null && v.getPassengers().indexOf(mc.player) > 0 && false) return;
@@ -41,6 +47,25 @@ final class V2Hud {
         if (V2.maxAmmo2(v) > 0) ammo.add(new String[]{V2.ammo2Label(v), v.ammo2() + "/" + V2.maxAmmo2(v), v.ammo2() <= 2 ? "r" : "w"});
         if (v instanceof net.indcomplex.vehicles.Fighter f && f.shipMissiles() > 0) ammo.add(new String[]{"ANTI-SHIP", String.valueOf(f.shipMissiles()), "w"});
         if (V2.missiles(v) >= 0 && V2.maxMissiles(v) > 0) ammo.add(new String[]{"MISSILES", String.valueOf(V2.missiles(v)), V2.missiles(v) == 0 ? "r" : "w"});
+        // 043 jets: flares, what to load when something is empty, and every key
+        net.indcomplex.vehicles.Fighter jet = v instanceof net.indcomplex.vehicles.Fighter fj && fj.maxMissiles() > 0 ? fj : null;
+        List<String> tips = new ArrayList<>();
+        if (jet != null) {
+            boolean free = mc.player.getAbilities().instabuild;
+            ammo.add(new String[]{"FLARES", jet.flares() + "/" + jet.maxFlares(), jet.flares() == 0 ? "r" : "w"});
+            if (free) for (String[] a : ammo) { a[1] = "no limit"; a[2] = "w"; }
+            else {
+                if (v.ammo() <= 0) tips.add("!Empty: load " + name("rifle_ammo"));
+                if (jet.missiles() <= 0) tips.add("!Empty: load " + name("tactical_missile"));
+                if (jet.flares() <= 0) tips.add("!No flares: use an ammo crate");
+            }
+            var o = mc.options;
+            tips.add("Lock: hold an aircraft in the circle");
+            tips.add("Cannon: " + key(o.keyAttack) + " / " + key(o.keyUse));
+            tips.add("Missile: " + key(net.indcomplex.client.vehicles.VehicleClient.MISSILE) + "   Next target: " + key(net.indcomplex.client.aircombat.JetClient.NEXT));
+            tips.add("Flares: " + key(net.indcomplex.client.aircombat.JetClient.FLARES) + "   Brake: " + key(o.keyJump));
+            tips.add("Afterburner: hold " + key(o.keySprint));
+        }
         List<String> warn = new ArrayList<>();
         if (v.burning()) warn.add("ON FIRE - BAIL OUT");
         if (v.hasDmg(V2.ENG_DEAD)) warn.add("ENGINE OUT"); else if (v.hasDmg(V2.ENG)) warn.add("ENGINE DAMAGED");
@@ -53,8 +78,10 @@ final class V2Hud {
 
         String keys = v instanceof net.indcomplex.vehicles.Helicopter && v.getPassengers().indexOf(mc.player) == 0
                 ? "Up: " + mc.options.keyJump.getTranslatedKeyMessage().getString() + "  Down: " + net.indcomplex.client.vehicles.VehicleClient.DOWN.getTranslatedKeyMessage().getString() : "";
-        int pw = 132, rows = 2 + ammo.size() + warn.size();
-        int ph = 8 + 11 * (2 + ammo.size()) + 11 * warn.size() + 4 + (keys.isEmpty() ? 0 : 11);
+        int pw = 132;
+        for (String s : tips) pw = Math.max(pw, font.width(s));
+        int rows = 2 + ammo.size() + warn.size();
+        int ph = 8 + 11 * (2 + ammo.size()) + 11 * warn.size() + 4 + (keys.isEmpty() ? 0 : 11) + 10 * tips.size() + (jet != null ? 5 : 0);
         int x = w - pw - 8, y = h - ph - 30;
         g.fill(x - 4, y - 4, x + pw + 4, y + ph - 2, 0xA0000000);
         g.fill(x - 4, y - 4, x + pw + 4, y - 3, 0xFFB08A20);
@@ -81,5 +108,10 @@ final class V2Hud {
             yy += 11;
         }
         if (!keys.isEmpty()) g.drawString(font, keys, x, yy, 0xFFB8C0C8, false);
+        for (String s : tips) {
+            boolean red = s.startsWith("!");
+            g.drawString(font, red ? s.substring(1) : s, x, yy + 1, red ? 0xFFFFB030 : 0xFFA8B4C0, false);
+            yy += 10;
+        }
     }
 }

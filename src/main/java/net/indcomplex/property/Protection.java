@@ -64,7 +64,8 @@ public final class Protection {
     public static void onBreak(BlockEvent.BreakEvent e) {
         PropertyData d = data(e.getLevel());
         if (d == null) return;
-        if (!allowed(d, e.getPlayer(), e.getPos())) { e.setCanceled(true); deny(e.getPlayer(), e.getPos(), d); }
+        BlockPos at = net.indcomplex.sentry.GunPart.home(e.getLevel(), e.getPos());   // 043: a cell of a gun turret is protected like the turret
+        if (!allowed(d, e.getPlayer(), at)) { e.setCanceled(true); deny(e.getPlayer(), at, d); }
     }
 
     @SubscribeEvent
@@ -96,13 +97,13 @@ public final class Protection {
         if (e.getLevel().isClientSide) return;
         PropertyData d = data(e.getLevel());
         if (d == null) return;
-        if (!allowed(d, e.getEntity(), e.getPos())) e.setCanceled(true);
+        if (!allowed(d, e.getEntity(), net.indcomplex.sentry.GunPart.home(e.getLevel(), e.getPos()))) e.setCanceled(true);
     }
 
     @SubscribeEvent
     public static void onExplosion(ExplosionEvent.Detonate e) {
         PropertyData d = data(e.getLevel());
         if (d == null) return;
-        e.getAffectedBlocks().removeIf(pos -> protectedPos(d, pos));
+        e.getAffectedBlocks().removeIf(pos -> protectedPos(d, net.indcomplex.sentry.GunPart.home(e.getLevel(), pos)));
     }
 }

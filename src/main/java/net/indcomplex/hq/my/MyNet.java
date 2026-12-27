@@ -117,6 +117,51 @@ public final class MyNet {
                 say = o.say();
                 ok = o.ok();
             }
+            case "toggle_auto" -> {
+                if (!MyState.mine(p, account) || net.indcomplex.manage.Crew.role(p.server, account, p.getUUID()) < net.indcomplex.business.BizData.PARTNER) {
+                    say = "Only an owner or partner can change autonomous operations."; ok = false; break;
+                }
+                var md = net.indcomplex.manage.ManageData.get(p.server);
+                var acc = md.of(account);
+                acc.auto = !acc.auto;
+                md.setDirty();
+                if (acc.auto) net.indcomplex.chain.ChainNet.autoStartPending(p, account);
+                say = acc.auto ? "Autonomous mode ON: hired staff run operations & supply chains automatically."
+                        : "Autonomous mode OFF: staff will finish running work but start nothing new.";
+            }
+            case "hire_manager" -> {
+                if (!MyState.mine(p, account) || net.indcomplex.manage.Crew.role(p.server, account, p.getUUID()) < net.indcomplex.business.BizData.PARTNER) {
+                    say = "Only an owner or partner can hire a manager."; ok = false; break;
+                }
+                String why = Roster.api.hire(p, account, StaffRole.MANAGER);
+                if (why != null) { say = why; ok = false; break; }
+                if (net.indcomplex.managerbuy.Supplies.on() && MyState.suppliesBudget(p, account) <= 0) {
+                    CompoundTag b = new CompoundTag(); b.putLong("value", 50_000L);
+                    net.indcomplex.managerbuy.Supplies.press(p, account, "sup_budget", b);
+                }
+                net.indcomplex.chain.ChainNet.autoStartPending(p, account);
+                say = "Manager hired! Autonomous operations & $50,000/day auto-buy enabled.";
+            }
+            case "toggle_autobuy" -> {
+                if (!MyState.mine(p, account) || net.indcomplex.manage.Crew.role(p.server, account, p.getUUID()) < net.indcomplex.business.BizData.PARTNER) {
+                    say = "Only an owner or partner can change the supplies budget."; ok = false; break;
+                }
+                if (!net.indcomplex.managerbuy.Supplies.on()) { say = "Supply buying is switched off on this server."; ok = false; break; }
+                long cur = MyState.suppliesBudget(p, account);
+                CompoundTag b = new CompoundTag();
+                if (d.getBoolean("bump")) {
+                    long[] steps = {50_000L, 100_000L, 250_000L, 500_000L, 1_000_000L, 2_500_000L};
+                    long next = steps[0];
+                    for (long st : steps) if (st > cur) { next = st; break; }
+                    if (cur >= steps[steps.length - 1]) next = steps[0];
+                    b.putLong("value", next);
+                } else {
+                    b.putLong("value", cur > 0 ? 0L : 50_000L);
+                }
+                Outcome o = net.indcomplex.managerbuy.Supplies.press(p, account, "sup_budget", b);
+                say = o.say();
+                ok = o.ok();
+            }
             case "order" -> {   // the player's own robots, the same order as the shop computer's "New order"
                 String item = d.getString("item");
                 int qty = d.getInt("qty");
@@ -165,7 +210,8 @@ public final class MyNet {
             }
             default -> { return; }
         }
-        if (action.equals("act") || action.equals("money") || action.equals("order") || action.equals("paywith") || action.equals("move") || action.equals("rename")) MyState.changed();
+        if (action.equals("act") || action.equals("money") || action.equals("order") || action.equals("paywith") || action.equals("move") || action.equals("rename")
+                || action.equals("toggle_auto") || action.equals("hire_manager") || action.equals("toggle_autobuy")) MyState.changed();
         CompoundTag state = null;
         if (Places.on() && !d.getString("place").isEmpty()) {
             Places.Place q = Places.find(p, d.getString("place"));

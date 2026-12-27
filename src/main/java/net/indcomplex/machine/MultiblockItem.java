@@ -33,6 +33,14 @@ public class MultiblockItem extends BlockItem {
                     ctx.getPlayer().displayClientMessage(mb.sizeMessage().copy().withStyle(ChatFormatting.RED), true);
                 return InteractionResult.FAIL;
             }
+            // 043: every column it stands on, not only the block that was clicked
+            if (ctx.getPlayer() instanceof net.minecraft.server.level.ServerPlayer sp)
+                for (net.minecraft.core.BlockPos p : Multiblock.cells(ctx.getClickedPos(), f, mb.type))
+                    if (p.getY() == ctx.getClickedPos().getY() && !net.indcomplex.core.Hooks.canBuild.can(sp, p)) {
+                        sp.displayClientMessage(net.minecraft.network.chat.Component.literal("Part of it would stand on land where you may not build.").withStyle(ChatFormatting.RED), true);
+                        sp.containerMenu.sendAllDataToRemote();
+                        return InteractionResult.FAIL;
+                    }
         }
         return super.place(ctx);
     }
@@ -52,6 +60,7 @@ public class MultiblockItem extends BlockItem {
                 tip.add(Component.literal("Its turbine set is made on the Robotic Assembly Line").withStyle(ChatFormatting.GRAY));
             if (t.kind.production() && t.kind != MachineType.Kind.ASSEMBLY)
                 tip.add(Component.literal("Takes parts up to size " + net.indcomplex.machine.brand.Sizing.max(t).tag).withStyle(ChatFormatting.GRAY));
+            if (t == MachineType.GEN_STEAM && net.indcomplex.power.TurbinePump.in(stack)) tip.add(Component.literal("Water pump fitted: needs no water buckets").withStyle(ChatFormatting.AQUA));   // 043
             tip.add(Component.literal("Size: " + t.w + " wide x " + t.d + " deep x " + t.h + " tall").withStyle(ChatFormatting.GRAY));
             { String lot = net.indcomplex.aero.AeroGate.needText(t); if (lot != null) tip.add(Component.literal(lot).withStyle(ChatFormatting.GOLD)); }
             if (t.kind.production()) {

@@ -95,15 +95,15 @@ public class PoliceOfficer extends PathfinderMob {
     }
 
     @Override public boolean hurt(DamageSource src, float amt) {
-        if (level() instanceof ServerLevel sl && src.getEntity() instanceof ServerPlayer p && !Arrest.isJailed(p)) {
-            if (Wanted.level(p) < 2) Wanted.raise(p, 2, 0);
+        if (level() instanceof ServerLevel sl && src.getEntity() instanceof ServerPlayer p && !Arrest.isJailed(p) && (Wanted.level(p) >= 2 || !net.indcomplex.security.CrimeVictim.stray(this, p))) {
+            if (Wanted.level(p) < 2) Wanted.raise(p, 2, 0, "you hit a police officer");
             provoked.put(p.getUUID(), sl.getGameTime() + 1200);
             if (target == null) target = p.getUUID();
         }
         return super.hurt(src, amt);
     }
     @Override public void die(DamageSource src) {
-        if (level() instanceof ServerLevel && src.getEntity() instanceof ServerPlayer p) Wanted.raise(p, 4, 0);
+        if (level() instanceof ServerLevel && src.getEntity() instanceof ServerPlayer p) Wanted.raise(p, 4, 0, "you killed a police officer");
         super.die(src);
     }
 
@@ -150,7 +150,7 @@ public class PoliceOfficer extends PathfinderMob {
         if (tickCount % 5 != 0 && target == null) return;
         ServerPlayer p = (tickCount % 4 == 0 || target == null) ? pickTarget(sl, gt) : (target == null ? null : sl.getServer().getPlayerList().getPlayer(target));
         if (p == null || !p.isAlive()) {
-            entityData.set(AIMING, false);
+            entityData.set(AIMING, fightCrooks(sl, gt));
             if (tickCount % 200 == 0 && sl.getNearestPlayer(this, 130) == null) discard();
             return;
         }
@@ -188,6 +188,28 @@ public class PoliceOfficer extends PathfinderMob {
             Law.hit(p, this, 3f, false);
             nextHit = gt + 24;
         }
+    }
+
+    private net.indcomplex.crime.Insurgent crook;
+    /** Nobody to arrest: shoot insurgents in sight. */
+    private boolean fightCrooks(ServerLevel sl, long gt) {
+        if (crook == null || !crook.isAlive() || distanceToSqr(crook) > 40 * 40) {
+            crook = null;
+            if (tickCount % 20 != 0) return false;
+            for (var i : sl.getEntitiesOfClass(net.indcomplex.crime.Insurgent.class, getBoundingBox().inflate(28, 10, 28), net.indcomplex.crime.Insurgent::menace))
+                if (hasLineOfSight(i) && (crook == null || distanceToSqr(i) < distanceToSqr(crook))) crook = i;
+            if (crook == null) return false;
+        }
+        boolean los = hasLineOfSight(crook);
+        getLookControl().setLookAt(crook, 40, 40);
+        if (!los || distanceToSqr(crook) > 16 * 16) getNavigation().moveTo(crook, 1.1); else getNavigation().stop();
+        if (los && gt >= nextShot) {
+            nextShot = gt + 20;
+            beam(sl, getEyePosition(), crook.position().add(0, 1.1, 0), new Vector3f(1f, 0.85f, 0.3f));
+            sl.playSound(null, blockPosition(), SoundEvents.DISPENSER_LAUNCH, SoundSource.HOSTILE, 1.0f, 1.9f);
+            crook.hurt(sl.damageSources().mobAttack(this), 4f);
+        }
+        return true;
     }
 
     private void shootTaser(ServerLevel sl, ServerPlayer p) {

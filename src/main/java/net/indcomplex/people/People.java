@@ -63,7 +63,8 @@ public final class People {
         if (has(r, "police", "cop")) return "police";
         if (has(r, "doctor", "medic", "nurse")) return "doctor";
         if (has(r, "chemist", "scientist", "lab")) return "lab";
-        if (has(r, "sailor", "harbor", "shipwright", "captain", "dock")) return "sailor";
+        if (has(r, "atc", "controller", "radar", "tower")) return "navy_radar";
+        if (has(r, "sailor", "harbor", "shipwright", "captain", "dock", "logistics")) return "sailor";
         if (has(r, "farmer", "rancher")) return "farmer";
         if (has(r, "merchant", "trader", "buyer", "vendor")) return "trader";
         return "civilian";
@@ -119,7 +120,7 @@ public final class People {
         else if (!region.equals("spawn") && a % 10 == 0) set = "spawn";      // about 1 in 10 comes from elsewhere
         int nn = 1 + (b % baseCount(set));
         String outfit = job;
-        if (job.startsWith("gang_")) outfit = job;   // crimeguards: each group's own clothes
+        if (job.startsWith("gang_") || job.startsWith("navy_")) outfit = job;   // crimeguards and naval/ATC specialists: dedicated uniforms
         else if (VARIANTS.containsKey(job)) outfit = job + "_v" + (b / 7 % VARIANTS.get(job));
         else if (!job.equals("civilian")) outfit = job + "_" + region;
         return new String[]{set, String.format("%02d", nn), outfit};

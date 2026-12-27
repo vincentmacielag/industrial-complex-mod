@@ -117,21 +117,12 @@ public final class AirMesh {
         r.pop();
     }
 
-    /** Afterburner or dry flame behind a nozzle at (x, y, z) with radius rad. */
-    static void flame(RenderCtx r, float x, float y, float z, float rad, float power, boolean ab, float time) {
-        if (power <= 0.1f) return;
-        float L = ab ? rad * 6.4f + (float) Math.sin(time * 1.9f + x) * rad : rad + power * rad * 1.3f;
-        r.glow(true);
-        Mdl.cone(r, Mdl.FLAME, ab ? 0xFFFF8828 : 0xFFFFB060, 2, x, y, z - L / 2, 0.2f, rad, L, 12);
-        Mdl.cone(r, Mdl.FLAME, 0xFFFFF0B0, 2, x, y, z - L * 0.3f, 0.15f, rad * 0.58f, L * 0.6f, 8);
-        if (ab) for (int i = 0; i < 3; i++) {   // shock diamonds
-            float q = z - L * (0.2f + i * 0.2f), w = rad * (0.5f - i * 0.11f);
-            Mdl.cone(r, Mdl.PAINT, 0xFFFFF8E0, 2, x, y, q - 0.8f, 0.05f, w, 1.6f, 8);
-            Mdl.cone(r, Mdl.PAINT, 0xFFFFF8E0, 2, x, y, q + 0.8f, w, 0.05f, 1.6f, 8);
-        }
-        r.glow(false).noTint();
+    /** What comes out of a nozzle at (x, y, z) with radius rad: hot air, and with the burner (0..1) the flame. */
+    static void flame(RenderCtx r, float x, float y, float z, float rad, float power, float burner, float time) {
+        net.indcomplex.client.aircombat.Glow.flame(r.pose.last().pose(), x, y, z, rad, power, burner, time);   // 043 jets
     }
-    static int burn(float power) { return power > 0.05f ? Mdl.mix(0xFFB04818, 0xFFFFC070, Math.min(1, power)) : 0xFF2A2420; }
+    /** Colour of the nozzle's inside: a dim ember in normal flight, hot white with the burner. */
+    static int burn(float power, float burner) { return Mdl.mix(Mdl.mix(0xFF241C18, 0xFF7A3416, Math.min(1, power)), 0xFFF0E4FF, burner); }
 
     /** Small position lights (red left, green right) and a white strobe on the back; lit while the engine runs. */
     public static void nav(RenderCtx r, VehicleBase v, float time, float x, float y, float z, float sy, float sz) {

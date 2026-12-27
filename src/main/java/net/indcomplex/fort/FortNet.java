@@ -146,6 +146,7 @@ public final class FortNet {
                 ringPicks = new ListTag(); insidePicks = new ListTag();
                 for (FortOrders.Pick k : picks) put(v, k, ringPicks, insidePicks);
                 if (picks.isEmpty()) out = Out.no("No free spot here takes that. Clear or change spots one at a time.");
+                else if (level > 0 && !FortOrders.hasCommandPost(p.server, p.getUUID())) out = Out.yes("Walls, towers and guns are filled in. Order a Security Office in the Builders app too: guards and arms are sold once it stands.");
             }
             case "order" -> {
                 FortOrders.forget(p.getUUID());   // money moves: read the world again
@@ -395,10 +396,10 @@ public final class FortNet {
         return out;
     }
 
-    /** One crew order per free gun. Up to four guards posted at the command post stay there. */
+    /** One crew order per free gun. Up to four guards posted at the Security Office or Command Center stay there. */
     private static Out man(ServerPlayer p) {
         List<HiredGuard> guards = guards(p);
-        List<BlockPos> command = FortOrders.marks(p.server, p.getUUID(), "command_post");
+        List<BlockPos> command = CommandPlaces.posts(p.server, p.getUUID());
         List<HiredGuard> free = new ArrayList<>();
         int kept = 0;
         for (HiredGuard g : guards) {
@@ -423,10 +424,10 @@ public final class FortNet {
         return Out.yes(sent == 1 ? "1 guard sent to his gun." : sent + " guards sent to their guns.");
     }
 
-    /** Spreads the guards that have no gun over the posts of the finished pieces: command post first. */
+    /** Spreads the guards that have no gun over the posts of the finished pieces: Security Office and Command Center first. */
     private static Out post(ServerPlayer p) {
         List<BlockPos> spots = new ArrayList<>();
-        for (BlockPos c : FortOrders.marks(p.server, p.getUUID(), "command_post")) for (int i = 0; i < 4; i++) spots.add(c);
+        for (BlockPos c : CommandPlaces.posts(p.server, p.getUUID())) for (int i = 0; i < 4; i++) spots.add(c);
         spots.addAll(FortOrders.marks(p.server, p.getUUID(), "guard"));
         // 042 milbase: below (numbered posts first: they are kept after a fight, a respawn and a restart)
         List<HiredGuard> idle = new ArrayList<>();
@@ -434,7 +435,7 @@ public final class FortNet {
         int fixed = net.indcomplex.milbase.Mounts.fill(p, idle, net.indcomplex.milbase.SpotKind.GUARD);
         spots.removeIf(q -> net.indcomplex.milbase.Mounts.taken(p.server, q));
         if (spots.isEmpty() && fixed > 0) return Out.yes(fixed == 1 ? "1 guard posted." : fixed + " guards posted.");
-        if (spots.isEmpty()) return Out.no("No guard posts yet: build a command post, a checkpoint or a tower first.");
+        if (spots.isEmpty()) return Out.no("No guard posts yet: build a Security Office, a checkpoint or a tower first.");
         int n = 0;
         for (HiredGuard g : idle) {
             if (n >= spots.size()) break;
@@ -446,9 +447,9 @@ public final class FortNet {
     }
 
     // ------------------------------------------------------------------ arms and guards
-    private static final String[] ARMS = {"sentry_light", "sentry_rifle", "sentry_heavy", "sentry_50", "sentry_cram", "sentry_bofors",
+    private static final String[] ARMS = {"sentry_light", "sentry_rifle", "sentry_heavy", "sentry_50", "sentry_cram", "sentry_bofors", "sentry_5in",
             "mg_30cal", "recoilless_rifle", "tow_launcher", "spike_launcher",
-            "rifle_ammo", "ammo_762_box", "ammo_50bmg_can", "ammo_20mm_belt", "ammo_50mm_flak_can",
+            "rifle_ammo", "ammo_762_box", "ammo_50bmg_can", "ammo_20mm_belt", "ammo_50mm_flak_can", "ammo_5in_shell",
             "ammo_30cal_can", "recoilless_shell", "tow_missile", "spike_missile"};
 
     private static String company(String id) {
@@ -482,7 +483,7 @@ public final class FortNet {
     }
 
     private static Out buy(ServerPlayer p, String id) {
-        if (!FortOrders.hasCommandPost(p.server, p.getUUID())) return Out.no("Sold here once your command post stands.");
+        if (!FortOrders.hasCommandPost(p.server, p.getUUID())) return Out.no("Sold here once your Security Office or Command Center stands.");
         if (id.equals("runner")) { GarrisonNet.hireFor(p, true, 0); return Out.NONE; }
         for (Tier t : Tier.values()) if (id.equals("guard:" + t.ordinal())) { GarrisonNet.hireFor(p, false, t.ordinal()); return Out.NONE; }
         for (String a : ARMS) {

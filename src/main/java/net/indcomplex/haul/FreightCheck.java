@@ -96,7 +96,7 @@ public final class FreightCheck {
 
             FreightJobs.accept(bot, lv, kiosk, data, home, o);
             ship.hold.removeItem(item, 100);
-            FreightJobs.Cancel q = FreightJobs.cancelQuote(lv, kiosk, data.jobs.get(ID));
+            FreightJobs.Cancel q = FreightJobs.cancelQuote(bot, lv, kiosk, data.jobs.get(ID));
             r.check("the price of missing cargo is shown first", q.ship() && q.back() == 156 && q.missing() == 100 && q.cost() == part, q);
             r.check("no money, no cancel, nothing taken", !FreightJobs.cancel(bot, lv, kiosk, data) && data.jobs.containsKey(ID) && ship.hold.countItem(item) == 156);
             Bank.pay(lv.getServer(), ID, 100_000, "freight check");
@@ -105,11 +105,12 @@ public final class FreightCheck {
             r.check("a second cancel does nothing", !FreightJobs.cancel(bot, lv, kiosk, data) && money(lv) == before - part);
 
             otherShip(r, lv, kiosk, data, home, o, bot, ship, whole);
+            strangersShip(r, lv, kiosk, data, home, bot, ship);
 
             FreightJobs.accept(bot, lv, kiosk, data, home, o);
             ship.discard();
             before = money(lv);
-            q = FreightJobs.cancelQuote(lv, kiosk, data.jobs.get(ID));
+            q = FreightJobs.cancelQuote(bot, lv, kiosk, data.jobs.get(ID));
             r.check("a lost ship: the whole load is priced", !q.ship() && q.cost() == whole, q);
             r.check("a lost ship: paying ends the job", FreightJobs.cancel(bot, lv, kiosk, data) && !data.jobs.containsKey(ID) && money(lv) == before - whole);
         } finally {
@@ -127,7 +128,7 @@ public final class FreightCheck {
         other.setPos(kiosk.getX() + 3, kiosk.getY(), kiosk.getZ());
         lv.addFreshEntity(other);
         try {
-            FreightJobs.Cancel q = FreightJobs.cancelQuote(lv, kiosk, data.jobs.get(ID));
+            FreightJobs.Cancel q = FreightJobs.cancelQuote(bot, lv, kiosk, data.jobs.get(ID));
             r.check("an empty nearer freighter does not hide the loaded one", q.ship() && q.back() == 256 && q.cost() == 0, q);
             other.hold.addItem(new net.minecraft.world.item.ItemStack(item, 64));
             r.check("the ship a job was loaded on survives saving",
@@ -139,11 +140,49 @@ public final class FreightCheck {
             r.check("the job remembers its ship", other.getUUID().equals(j.ship));
             j.ship = ship.getUUID();
             ship.setPos(kiosk.getX() + 500, kiosk.getY(), kiosk.getZ());
-            q = FreightJobs.cancelQuote(lv, kiosk, j);
+            q = FreightJobs.cancelQuote(bot, lv, kiosk, j);
             r.check("another ship's cargo does not count for a job", !q.ship() && q.back() == 0 && q.cost() == whole, q);
             j.ship = null;
-            q = FreightJobs.cancelQuote(lv, kiosk, j);
+            q = FreightJobs.cancelQuote(bot, lv, kiosk, j);
             r.check("an older job takes its cargo from the freighter at the pier", q.ship() && q.back() == 256 && q.cost() == 0, q);
+        } finally {
+            data.jobs.remove(ID);
+            data.setDirty();
+            ship.hold.clearContent();
+            ship.setPos(kiosk.getX() + 8, kiosk.getY(), kiosk.getZ());
+            other.discard();
+        }
+    }
+
+    /** a freighter that belongs to somebody else lies nearer to the kiosk, full of the same goods */
+    private static void strangersShip(Checks.Report r, ServerLevel lv, BlockPos kiosk, NavalData data, NavalData.Port home, Bot bot, CargoFreighter ship) {
+        Item item = Items.COAL;
+        FreightJobs.Offer o = new FreightJobs.Offer(item, 256, kiosk, "Check Point", 1500, 600);   // delivered right here
+        CargoFreighter other = Naval.CARGO_FREIGHTER.get().create(lv);
+        other.setOwner(UUID.nameUUIDFromBytes("freight-check-stranger".getBytes()), "");
+        other.setPos(kiosk.getX() + 3, kiosk.getY(), kiosk.getZ());
+        for (int i = 0; i < 4; i++) other.hold.addItem(new net.minecraft.world.item.ItemStack(item, 64));   // one slot takes 64
+        lv.addFreshEntity(other);
+        try {
+            FreightJobs.accept(bot, lv, kiosk, data, home, o);
+            NavalData.ActiveJob j = data.jobs.get(ID);
+            if (!r.check("stranger's freighter: the load goes past her onto the player's ship", j != null && ship.getUUID().equals(j.ship) && ship.hold.countItem(item) == 256 && other.hold.countItem(item) == 256)) return;
+            ship.hold.clearContent();
+            FreightJobs.deliver(bot, lv, kiosk, data);
+            r.check("stranger's freighter: her cargo is not delivered for him", data.jobs.containsKey(ID) && other.hold.countItem(item) == 256);
+            j.ship = null;
+            FreightJobs.Cancel q = FreightJobs.cancelQuote(bot, lv, kiosk, j);
+            r.check("stranger's freighter: an older job takes nothing from her", q.back() == 0 && q.missing() == 256, q);
+            ship.setPos(kiosk.getX() + 500, kiosk.getY(), kiosk.getZ());
+            FreightJobs.deliver(bot, lv, kiosk, data);
+            boolean kept = data.jobs.remove(ID) != null;
+            FreightJobs.accept(bot, lv, kiosk, data, home, o);
+            r.check("stranger's freighter: alone at the pier she is no ship for him", kept && !data.jobs.containsKey(ID) && other.hold.countItem(item) == 256);
+            ship.setPos(kiosk.getX() + 8, kiosk.getY(), kiosk.getZ());
+            FreightJobs.accept(bot, lv, kiosk, data, home, o);
+            long before = money(lv);
+            FreightJobs.deliver(bot, lv, kiosk, data);
+            r.check("his own load next to her is delivered and paid", !data.jobs.containsKey(ID) && ship.hold.countItem(item) == 0 && other.hold.countItem(item) == 256 && money(lv) > before, money(lv) - before);
         } finally {
             data.jobs.remove(ID);
             data.setDirty();

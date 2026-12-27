@@ -12,6 +12,7 @@ import net.indcomplex.core.Hooks;
 import net.indcomplex.economy.Prices;
 import net.indcomplex.factions.Nation;
 import net.indcomplex.factions.Policy;
+import net.indcomplex.factions.Sides;
 import net.indcomplex.machine.Machines;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -63,18 +64,23 @@ public final class Trade {
     }
 
     /** Today's orders from this company. Sizes are bigger in wartime; good standing opens a premium order. */
-    public static List<Order> orders(net.minecraft.server.MinecraftServer s, ArmsData d, DefCo.Co co, long day, int standing) {
+    public static List<Order> orders(ServerPlayer p, ArmsData d, DefCo.Co co, long day, int standing) {
+        return orders(p.server, d, co, day, standing, Sides.stage(p, co.nation()), Sides.friend(p, co.nation()), Sides.pay(p, co.nation()));
+    }
+    public static List<Order> orders(net.minecraft.server.MinecraftServer s, ArmsData d, DefCo.Co co, long day, int standing, int stage, int friend, double side) {
+          // 043 sides: fewer and worse paid orders for who arms the other side, none under sanctions
+        if (stage >= Sides.SANCTIONS) return List.of();
         boolean war = atWar(co.nation());
         Random r = new Random(day * 7919L + co.id().hashCode() * 31L + s.overworld().getSeed());
         List<String> pool = new ArrayList<>();
-        for (DefCo.Cat c : co.wants()) for (String id : c.items) if (exists(id) && !pool.contains(id)) pool.add(id);
+        for (DefCo.Cat c : co.wants()) for (String id : c.items) if (exists(id) && Sides.allowsItem(s, co.nation(), id) && net.indcomplex.defense.industry.Bloc.allows(co.nation(), id) && !pool.contains(id)) pool.add(id);
         Collections.shuffle(pool, r);
-        int want = 4 + (standing >= 40 ? 1 : 0);
+        int want = 4 + (standing >= 40 && stage == 0 || friend >= 2 ? 1 : 0) - stage;
         List<Order> out = new ArrayList<>();
         for (int i = 0; i < pool.size() && out.size() < want; i++) {
             String id = pool.get(i);
             boolean prem = out.size() == 4;
-            long unit = Math.max(1, Math.round(listPrice(id) * priceFactor(co, standing, war, prem)));
+            long unit = Math.max(1, Math.round(listPrice(id) * priceFactor(co, standing, war, prem) * side));
             unit = Math.max(1, (long) Math.min(unit, Math.floor(net.indcomplex.economy.PriceRules.cap(id, day) + 1e-6)));
             double target = (2200 + r.nextInt(7000)) * co.bulk() * (war ? 1.8 : 1.0) * (prem ? 1.5 : 1.0);
             int cap = 16 + r.nextInt(49) + Math.max(0, standing) * 4;   // beginners see 16-64 pieces; big lots come with standing
@@ -92,7 +98,7 @@ public final class Trade {
         int n = 0, ung = 0; double v = 0;
         for (int i = 0; i < p.getInventory().getContainerSize() && n < o.remaining(); i++) {
             ItemStack st = p.getInventory().getItem(i);
-            if (st.isEmpty() || net.indcomplex.airdef.AirDef.isUsed(st) || !Prices.idOf(st.getItem()).equals(o.item())) continue;
+            if (st.isEmpty() || net.indcomplex.airdef.AirDef.isUsed(st) || net.indcomplex.managerbuy.Supplies.isImport(st) || !Prices.idOf(st.getItem()).equals(o.item())) continue;
             Integer g = st.get(Machines.GRADE.get());
             if (g != null && co.minGrade() >= 0 && g > co.minGrade()) continue;
             double f = g == null ? (co.minGrade() >= 0 ? 0.85 : 1.0) : Machines.qualityMultiplier(st);
@@ -106,7 +112,7 @@ public final class Trade {
     static void take(ServerPlayer p, DefCo.Co co, String item, int n) {
         for (int i = 0; i < p.getInventory().getContainerSize() && n > 0; i++) {
             ItemStack st = p.getInventory().getItem(i);
-            if (st.isEmpty() || net.indcomplex.airdef.AirDef.isUsed(st) || !Prices.idOf(st.getItem()).equals(item)) continue;
+            if (st.isEmpty() || net.indcomplex.airdef.AirDef.isUsed(st) || net.indcomplex.managerbuy.Supplies.isImport(st) || !Prices.idOf(st.getItem()).equals(item)) continue;
             Integer g = st.get(Machines.GRADE.get());
             if (g != null && co.minGrade() >= 0 && g > co.minGrade()) continue;
             int t = Math.min(n, st.getCount()); st.shrink(t); n -= t;
@@ -124,19 +130,18 @@ public final class Trade {
         return -(int) Math.max(1, Math.min(16, Math.round(v / 600.0 * (0.6 + pol.aggression() / 100.0))));
     }
     /** Text shown BEFORE a sale: who will be unhappy and by how much. Empty when nobody is. */
-    public static String warning(DefCo.Co co, long v) {
-        StringBuilder sb = new StringBuilder();
-        for (String e : enemiesOf(co.nation())) {
-            Nation n = Nation.get(e);
-            if (sb.length() > 0) sb.append("; ");
-            sb.append(n == null ? e : n.name().split(" ")[0]).append(" will not like this: about ").append(penaltyFor(e, v));
-        }
-        return sb.toString();
-    }
+    public static String warning(ServerPlayer p, DefCo.Co co, long v) { return Sides.warning(p, co.nation(), v); }   // 043 sides
+    static String warning(ServerPlayer p, DefCo.Co co, String item, long v) { return Sides.isArms(item) ? warning(p, co, v) : ""; }
     public static void applyEffects(ServerPlayer p, DefCo.Co co, long v, String why) {
         int gain = gainFor(co, v);
-        if (gain > 0) Hooks.addStanding.add(p, co.nation(), gain, why);
-        for (String e : enemiesOf(co.nation())) Hooks.addStanding.add(p, e, penaltyFor(e, v), "You armed their enemy");
+        if (gain > 0) Sides.stand(p.server, Sides.who(p), co.nation(), gain, why);
+        Sides.arms(p, co.nation(), v, why);   // 043 sides
+    }
+    /** 043 sides: metals and plain parts are civil goods, whoever buys them. */
+    static void applyEffects(ServerPlayer p, DefCo.Co co, String item, long v, String why) {
+        if (Sides.isArms(item)) { applyEffects(p, co, v, why); return; }
+        Sides.stand(p.server, Sides.who(p), co.nation(), (int) Math.min(2, Math.round(v / 1500.0)), why);
+        Sides.civil(p, co.nation(), v);
     }
 
     /** Hand over what the player has for one order. Returns a chat line. */
@@ -145,8 +150,9 @@ public final class Trade {
         if (co == null) return "Unknown company.";
         long day = net.indcomplex.core.Days.of(p.serverLevel());
         int st = standing(p, co.nation());
+        if (Sides.stage(p, co.nation()) >= Sides.SANCTIONS) return "Sanctions: " + co.name() + " buys nothing from you. See Nations, Sides for the ways back.";   // 043 sides
         if (st < -30) return co.name() + " will not deal with you (standing " + st + ").";
-        List<Order> os = orders(p.server, d, co, day, st);
+        List<Order> os = orders(p, d, co, day, st);
         if (idx < 0 || idx >= os.size()) return "No such order.";
         Order o = os.get(idx);
         if (o.remaining() <= 0) return "That order is filled.";
@@ -157,9 +163,9 @@ public final class Trade {
         ArmsData.P pd = d.of(p.getUUID());
         pd.openSold += of.value(); pd.soldTo.merge(co.id(), of.value(), Long::sum);
         Hooks.deposit.deposit(p, of.value(), co.name());
-        applyEffects(p, co, of.value(), "Sold arms to " + co.name());
+        String w = warning(p, co, o.item(), of.value());
+        applyEffects(p, co, o.item(), of.value(), (Sides.isArms(o.item()) ? "Sold arms to " : "Sold goods to ") + co.name());
         d.setDirty();
-        String w = warning(co, of.value());
         return "Sold " + of.qty() + " " + o.name() + " to " + co.name() + " for $" + of.value() + "." + (w.isEmpty() ? "" : " (" + w + ")");
     }
 }

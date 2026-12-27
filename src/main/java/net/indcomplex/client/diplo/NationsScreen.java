@@ -80,13 +80,22 @@ public class NationsScreen extends net.indcomplex.client.news.FitScreen {
         addRenderableWidget(Button.builder(Component.literal("Home"), b -> TabletApps.home()).bounds(px + W - 52, py + 4, 46, 14).build());
         if (st.isEmpty()) return;
         int tx = px + 136;
-        tab("Standing", "standing", tx, py + 24, 56);
-        tab("Relations", "relations", tx + 58, py + 24, 58);
-        tab("Actions", "actions", tx + 118, py + 24, 52);
-        tab("Policy", "policy", tx + 172, py + 24, 48);
-        tab("Map", "map", tx + 222, py + 24, 36);
+        tab("Standing", "standing", tx, py + 24, 54);
+        tab("Sides", "sides", tx + 56, py + 24, 38);   // 043 sides
+        tab("Relations", "relations", tx + 96, py + 24, 56);
+        tab("Actions", "actions", tx + 154, py + 24, 48);
+        tab("Policy", "policy", tx + 204, py + 24, 42);
+        tab("Map", "map", tx + 248, py + 24, 32);
         int rx = px + 136, ry = py + 46;
-        if (tab.equals("standing")) {
+        if (tab.equals("sides")) {   // 043 sides: the ways back with the picked nation
+            ListTag ws = side(sel).getList("ways", Tag.TAG_COMPOUND);
+            for (int i = 0; i < ws.size(); i++) {
+                CompoundTag w = ws.getCompound(i);
+                long cost = w.getLong("cost");
+                Button b = Button.builder(Component.literal(w.getString("label") + (cost > 0 ? " $" + String.format(java.util.Locale.ROOT, "%,d", cost) : "")), x -> req(w.getString("id"))).bounds(rx, py + WAYY + i * 15, 112, 14).build();
+                net.indcomplex.client.MenuUi.why(b, w.getString("no").isEmpty(), w.getString("no")); addRenderableWidget(b);
+            }
+        } else if (tab.equals("standing")) {
             CompoundTag n = nat(sel);
             boolean hc = n.contains("cx");
             Button way = Button.builder(Component.literal("Show me the way"), b -> { DiploClient.setTarget(n.getString("name") + " capital", n.getInt("cx"), n.getInt("cz")); note = "Look for the arrow at the top of your screen."; }).bounds(rx, py + H - 22, 100, 16).build();
@@ -159,15 +168,81 @@ public class NationsScreen extends net.indcomplex.client.news.FitScreen {
             int v = n.getInt("v");
             g.drawString(font, font.plainSubstrByWidth(n.getString("name"), 110), x + 7, y + (bh > 22 ? 3 : 2), TEXT, false);
             g.drawString(font, word(v) + "  " + (v > 0 ? "+" : "") + v, x + 7, y + (bh > 22 ? 14 : 10), wordColor(v), false);
+            if (tab.equals("sides")) {   // 043 sides: side and treatment
+                CompoundTag s = side(i);
+                String t = s.getString("word");
+                if (!s.isEmpty() && s.getInt("b") != 0) g.drawString(font, t, x + 121 - font.width(t), y + (bh > 22 ? 14 : 10), s.getInt("bad") > 0 ? RED : s.getInt("good") > 0 ? GREEN : DIM, false);
+                if (s.getInt("b") != 0) g.fill(x + 121, y, x + 124, y + bh, s.getInt("b") > 0 ? WEST : EAST);
+            }
         }
         int rx = px + 136;
         if (tab.equals("standing")) drawStanding(g, rx, py + 46);
+        else if (tab.equals("sides")) drawSides(g, rx, py + 46);
         else if (tab.equals("relations")) drawRelations(g, rx, py + 46, mx, my);
         else if (tab.equals("actions")) drawActions(g, rx + 160, py + 46);
         else if (tab.equals("map")) drawMap(g, rx, py + 46);
         else if (tab.equals("policy")) drawPolicy(g, rx, py + 46);
-        if (!note.isEmpty()) g.drawString(font, font.plainSubstrByWidth(note, 284), px + 136, py + H - (tab.equals("relations") || tab.equals("map") || tab.equals("policy") ? 12 : 32), AMBER, false);
+        if (!note.isEmpty()) g.drawString(font, font.plainSubstrByWidth(note, 284), px + 136, py + H - (tab.equals("relations") || tab.equals("map") || tab.equals("policy") || tab.equals("sides") ? 10 : 32), AMBER, false);
         super.draw(g, mx, my, pt);
+    }
+
+    // 043 sides: below
+    private static final int WEST = 0xFF3B82F6, EAST = 0xFFDC2626, WAYY = 190;
+    private CompoundTag side(int i) { return st.getCompound("sides").getCompound("n").getCompound(nat(i).getString("id")); }
+    /** Wrapped text, at most max lines; returns the y below it. */
+    private int para(GuiGraphics g, String s, int x, int y, int w, int max, int color) {
+        var ls = font.split(Component.literal(s), w);
+        for (int i = 0; i < ls.size() && i < max; i++) { g.drawString(font, ls.get(i), x, y, color, false); y += 10; }
+        return y;
+    }
+    private void drawSides(GuiGraphics g, int x, int y) {
+        CompoundTag s = st.getCompound("sides");
+        if (!s.getBoolean("on")) { g.drawString(font, "Sides are switched off on this server.", x, y, DIM, false); return; }
+        double v = s.getDouble("v");
+        int bw = 284, mid = x + bw / 2, pos = (int) Math.round(mid - v / 100 * bw / 2);
+        long a = Math.round(Math.abs(v));
+        String you = a == 0 ? "You: in the middle" : "You: " + a + (v > 0 ? " West" : " East");
+        g.drawString(font, "WEST", x, y, WEST, false);
+        g.drawString(font, you, mid - font.width(you) / 2, y, TEXT, false);
+        g.drawString(font, "EAST", x + bw - font.width("EAST"), y, RED, false);
+        int by = y + 11;
+        g.fill(x - 1, by - 1, x + bw + 1, by + 9, 0xFF000000);
+        g.fill(x, by, mid, by + 8, 0xFF1B3257); g.fill(mid, by, x + bw, by + 8, 0xFF4A1F22);
+        g.fill(Math.min(mid, pos), by, Math.max(mid, pos), by + 8, v > 0 ? WEST : EAST);
+        for (int k : new int[]{20, 35, 50, 65, 80}) for (int d : new int[]{-1, 1}) { int tx = mid + d * k * bw / 200; g.fill(tx, by, tx + 1, by + 8, 0x90FFFFFF); }
+        g.fill(mid, by - 1, mid + 1, by + 9, 0xFFFFFFFF);
+        g.fill(pos - 2, by - 3, pos + 2, by + 11, 0xFF000000); g.fill(pos - 1, by - 2, pos + 1, by + 10, AMBER);
+        y += 24;
+        ListTag nx = s.getList("next", Tag.TAG_STRING);
+        for (int i = 0; i < nx.size(); i++) y = para(g, nx.getString(i), x, y, bw, 2, i == 0 ? TEXT : 0xFFB6C2D2);
+        if (s.contains("for")) y = para(g, s.getString("for"), x, y, bw, 1, AMBER);
+        y += 4;
+        CompoundTag n = nat(sel), t = side(sel);
+        g.fill(x, y - 2, x + bw, y - 1, 0xFF2A3546);
+        int b = t.getInt("b");
+        g.drawString(font, n.getString("name"), x, y + 1, n.getInt("color") | 0xFF000000, false);
+        String slb = t.isEmpty() ? n.getString("sideLabel") : t.getString("sideLabel");
+        if (slb.isEmpty()) slb = b > 0 ? "Western alliance" : b < 0 ? "Eastern alliance" : "Middle";
+        String r = slb + ", standing " + (t.isEmpty() ? n.getInt("v") : t.getInt("st"));
+        g.drawString(font, r, x + bw - font.width(r), y + 1, b > 0 ? 0xFF93C5FD : b < 0 ? RED : slb.equals("Middle") ? AMBER : DIM, false);
+        y = para(g, t.isEmpty() ? "They take no side." : t.getString("now"), x, y + 11, bw, 2, t.getInt("bad") > 0 ? 0xFFFCA5A5 : t.getInt("good") > 0 ? 0xFF86EFAC : TEXT) + 4;
+        g.fill(x, y - 2, x + bw, y - 1, 0xFF2A3546);
+        ListTag mv = s.getList("moves", Tag.TAG_COMPOUND);
+        int end = py + WAYY - 12, fit = Math.max(1, (end - y) / 10);
+        if (mv.isEmpty()) g.drawString(font, "What you sell and do moves you. Nothing yet.", x, y + 1, DIM, false);
+        for (int i = 0; i < mv.size() && i < fit; i++) {
+            CompoundTag m = mv.getCompound(i); double d = m.getDouble("a");
+            String amt = String.format(java.util.Locale.ROOT, "%.1f %s", Math.abs(d), d >= 0 ? "West" : "East");
+            g.drawString(font, amt, x, y + 1 + i * 10, d >= 0 ? 0xFF93C5FD : RED, false);
+            g.drawString(font, font.plainSubstrByWidth(m.getString("t"), bw - 100), x + 52, y + 1 + i * 10, TEXT, false);
+            String dy = "day " + m.getLong("d"); g.drawString(font, dy, x + bw - font.width(dy), y + 1 + i * 10, DIM, false);
+        }
+        ListTag ws = t.getList("ways", Tag.TAG_COMPOUND);
+        g.drawString(font, "Make up with them: price, then standing and side", x, py + WAYY - 10, DIM, false);
+        for (int i = 0; i < ws.size(); i++) {
+            CompoundTag w = ws.getCompound(i);
+            para(g, font.plainSubstrByWidth(w.getString("effect"), 170), x + 116, py + WAYY + 3 + i * 15, 172, 1, w.getString("no").isEmpty() ? TEXT : DIM);
+        }
     }
 
     private void drawStanding(GuiGraphics g, int x, int y) {
@@ -183,6 +258,14 @@ public class NationsScreen extends net.indcomplex.client.news.FitScreen {
         g.fill(mid, by - 2, mid + 1, by + 12, 0xFFFFFFFF);
         g.fill(pos - 1, by - 3, pos + 2, by + 13, 0xFFFFFFFF);
         g.drawString(font, word(v) + " (" + v + ")", x, by + 15, wordColor(v), false);
+        String slb = n.getString("sideLabel");
+        if (!slb.isEmpty()) {
+            int sb = n.getInt("sideBloc");
+            int sc = sb > 0 ? 0xFF93C5FD : sb < 0 ? RED : slb.equals("Middle") ? AMBER : DIM;
+            int sx = x + bw - font.width(slb);
+            g.fill(sx - 5, by + 15, sx - 2, by + 23, sb > 0 ? WEST : sb < 0 ? EAST : sc);
+            g.drawString(font, slb, sx, by + 15, sc, false);
+        }
         int hostile = st.getInt("hostile");
         int lines = 0, ty = by + 28;
         String[] perk = {

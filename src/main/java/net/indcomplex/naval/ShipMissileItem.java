@@ -18,9 +18,11 @@ import java.util.List;
 
 /** Ammunition of the launchers on the gunboat, of the Missile Launcher truck and of the jets. */
 public class ShipMissileItem extends Item {
-    public ShipMissileItem(Properties p) { super(p.stacksTo(4)); }
+    private final String id;
+    public ShipMissileItem(Properties p) { this("anti_ship_missile", p); }
+    public ShipMissileItem(String id, Properties p) { super(p.stacksTo(4)); this.id = id; }
     @Override public void appendHoverText(ItemStack s, TooltipContext c, List<Component> tip, TooltipFlag f) {
-        tip.add(Component.translatable("tip.indcomplex.anti_ship_missile.use").withStyle(ChatFormatting.GRAY));
-        tip.add(Component.translatable("tip.indcomplex.anti_ship_missile.hit").withStyle(ChatFormatting.DARK_GRAY));
+        tip.add(Component.translatable("tip.indcomplex." + id + ".use").withStyle(ChatFormatting.GRAY));
+        tip.add(Component.translatable("tip.indcomplex." + id + ".hit").withStyle(ChatFormatting.DARK_GRAY));
     }
 }

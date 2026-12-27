@@ -36,7 +36,7 @@ final class AirDefScreen extends FitScreen {
     private static final int W = 380, H = 236, SX = 6, SY = 20, SW = 172, SH = 138, PX = 184, PW = 190, PH = 172;
     private static final int[] COLOR = {0xFF4ADE80, 0xFFE5E7EB, 0xFFFACC15, 0xFFF87171, 0xFFFF3B3B};
     private static final String[] SIGN = {"^", "o", "?", "x", "!"}, SIDE = {"friend", "civil", "not known", "enemy", "missile"};
-    private static final int[] RANGES = {100, 200, 400, 700, 1000};
+    private static final int[] RANGES = {100, 200, 400, 700, 1000, 2000};
 
     private final BlockPos station;
     private final BuyUi ui = new BuyUi();
@@ -125,20 +125,21 @@ final class AirDefScreen extends FitScreen {
             case ASLEEP -> { return n + " is asleep: nobody is near it. Somebody has to be there."; }
             case OFF -> { return n + " is switched off."; }
             case NO_POWER -> { return n + " has no power."; }
-            case NO_RADAR -> { return n + " has no working radar. It needs an Array Radar within " + AirDef.BATTERY_LINK + " blocks."; }
+            case NO_RADAR -> { return n + (v.unit() == Unit.STOLB ? " has no working Stolb radar within " + AirDef.STOLB_LINK + " blocks." : " has no working radar. It needs an Array Radar within " + AirDef.BATTERY_LINK + " blocks or a Radar Station within " + net.indcomplex.airdef.RadarStation.LINK + "."); }
             case EMPTY -> { return n + " is empty. Press Reload first."; }
             case COOLING -> { return n + " needs a moment before the next round."; }
             default -> { if (v.rounds() == 0) return n + " is empty. Press Reload first."; }
         }
         double d = dist(v, c);
-        int far = AirMap.reach(v), near = v.unit() == Unit.BATTERY ? AirDef.BATTERY_MIN : AirDef.SAM_MIN;
+        int far = AirMap.reach(v), near = v.unit() == Unit.STOLB ? AirDef.STOLB_MIN : v.unit() == Unit.BATTERY ? AirDef.BATTERY_MIN : AirDef.SAM_MIN;
         if (d > far) return "Too far for " + n + ": " + (int) d + " blocks. It reaches " + far + ".";
         if (d < near) return "Too close for " + n + ". It needs " + near + " blocks.";
         View r = unit(v.radar());
-        if (r != null && r.unit() == Unit.ARRAY && r.state() == State.READY && !(v.unit() == Unit.SAM && d <= AirDef.SAM_RANGE)) {
+        if (r != null && !Float.isNaN(r.half()) && r.state() == State.READY && !(v.unit() == Unit.SAM && d <= AirDef.SAM_RANGE)) {
             BlockPos at = BlockPos.of(r.pos());
+            int half = r.unit() == Unit.STOLB_RADAR ? AirDef.STOLB_HALF_SECTOR : AirDef.ARRAY_HALF_SECTOR;
             double to = Math.toDegrees(Math.atan2(at.getX() - c.x(), c.z() - at.getZ()));
-            if (Math.abs(net.minecraft.util.Mth.wrapDegrees(to - r.facing())) > AirDef.ARRAY_HALF_SECTOR + 2) return "It is outside the sector " + AirSpots.label(units, r) + " looks at. Press Turn there and click toward it.";
+            if (Math.abs(net.minecraft.util.Mth.wrapDegrees(to - r.facing())) > r.half() + 2) return "It is outside the sector " + AirSpots.label(units, r) + (r.unit().arrayLike() ? " looks at. Press Turn there and click toward it." : " looks at. A radar station cannot be turned.");
         }
         return "";
     }
@@ -155,8 +156,9 @@ final class AirDefScreen extends FitScreen {
         g.drawString(font, BuyUi.cut(font, "AIR DEFENSE  " + title, 119), x + 6, y + 6, BuyUi.ACC, false);
         boolean alarm = st.getBoolean("alarm"), boss = st.getBoolean("boss");
         boolean base = !st.getString("site").isEmpty();
-        ui.button(g, font, x + 127, y + 3, 84, 14, "Crew and base", true, base ? BuyUi.TXT : BuyUi.DIM, ax, ay, () -> { if (base) net.indcomplex.client.milbase.BaseClient.open(st.getString("site")); else hint("There is no base page for this land."); });
-        ui.button(g, font, x + 214, y + 3, 64, 14, alarm ? "Alarm: on" : "Alarm: off", true, alarm ? BuyUi.GOOD : BuyUi.DIM, ax, ay, () -> send("alarm", "on", !alarm));
+        ui.button(g, font, x + 127, y + 3, 32, 14, "Base", true, base ? BuyUi.TXT : BuyUi.DIM, ax, ay, () -> { if (base) net.indcomplex.client.milbase.BaseClient.open(st.getString("site")); else hint("There is no base page for this land."); });
+        ui.button(g, font, x + 161, y + 3, 60, 14, "Automation", true, base ? BuyUi.TXT : BuyUi.DIM, ax, ay, () -> { if (base) net.indcomplex.client.milbase.BaseClient.openAuto(st.getString("site")); else hint("There is no base page for this land."); });
+        ui.button(g, font, x + 223, y + 3, 56, 14, alarm ? "Alarm: on" : "Alarm: off", true, alarm ? BuyUi.GOOD : BuyUi.DIM, ax, ay, () -> send("alarm", "on", !alarm));
         ui.button(g, font, x + 281, y + 3, 74, 14, "Buy spots", true, BuyUi.TXT, ax, ay, () -> { if (boss) AirDefClient.openSpotsAt(station); else hint("Only the land's owner or a company partner may buy air defense."); });
         ui.button(g, font, x + W - 22, y + 3, 16, 14, "x", true, BuyUi.TXT, ax, ay, () -> { shut(); turning = 0; onClose(); });
         scope(g, x + SX, y + SY);
@@ -186,14 +188,14 @@ final class AirDefScreen extends FitScreen {
         g.fill(x, y, x + SW, y + SH, 0xFF05100C); g.renderOutline(x, y, SW, SH, BuyUi.EDGE);
         clip(g, x + 1, y + 1, x + SW - 1, y + SH - 1);
         BlockPos me = me();
-        for (int i = 1; i <= 2; i++) ring(g, px, py, r * i / 2.0 * scale, Float.NaN, 0xFF14422E);
+        for (int i = 1; i <= 2; i++) ring(g, px, py, r * i / 2.0 * scale, 0, Float.NaN, 0xFF14422E);
         g.fill(px, y, px + 1, y + SH, 0xFF0E2C1F); g.fill(x, py, x + SW, py + 1, 0xFF0E2C1F);
         for (View v : units) {
             BlockPos p = BlockPos.of(v.pos());
             double vx = px + (p.getX() - me.getX()) * scale, vz = py + (p.getZ() - me.getZ()) * scale;
             boolean on = v.state() == State.READY || v.state() == State.RELOADING || v.state() == State.COOLING;
-            if (v.unit().radar()) ring(g, vx, vz, AirMap.reach(v) * scale, v.unit() == Unit.ARRAY ? v.facing() : Float.NaN, on ? 0xFF2A8F63 : 0xFF39443F);
-            else if (v.pos() == launcher) ring(g, vx, vz, AirMap.reach(v) * scale, Float.NaN, 0xFF8A5A24);
+            if (v.unit().radar()) ring(g, vx, vz, AirMap.reach(v) * scale, v.facing(), v.half(), on ? 0xFF2A8F63 : 0xFF39443F);
+            else if (v.pos() == launcher) ring(g, vx, vz, AirMap.reach(v) * scale, 0, Float.NaN, 0xFF8A5A24);
             int col = !on ? 0xFF6B7280 : v.unit().radar() ? 0xFF38BDF8 : 0xFFFB923C;
             g.fill((int) vx - 2, (int) vz - 2, (int) vx + 2, (int) vz + 2, col);
         }
@@ -211,9 +213,9 @@ final class AirDefScreen extends FitScreen {
         if (turning != 0) BuyUi.text(g, font, "Click where the radar should look.", x + 4, y + SH - 22, SW - 8, 2, BuyUi.WARN);
     }
     /** A circle of dots, or for a radar that looks one way its slice. */
-    private static void ring(GuiGraphics g, double x, double y, double r, float yaw, int color) {
-        boolean all = Float.isNaN(yaw);
-        double from = all ? 0 : yaw - AirDef.ARRAY_HALF_SECTOR, span = all ? 360 : 2 * AirDef.ARRAY_HALF_SECTOR;
+    private static void ring(GuiGraphics g, double x, double y, double r, float yaw, float half, int color) {
+        boolean all = Float.isNaN(half) || Float.isNaN(yaw);
+        double from = all ? 0 : yaw - half, span = all ? 360 : 2 * half;
         int n = (int) Math.max(12, Math.min(240, r * Math.toRadians(span) / 2));
         for (int i = 0; i <= n; i++) {
             double a = Math.toRadians(from + span * i / n);
@@ -289,7 +291,7 @@ final class AirDefScreen extends FitScreen {
         if (radar) {
             boolean off = v.state() == State.OFF;
             ui.button(g, font, x + 4, b, 60, 12, off ? "Switch on" : "Switch off", true, BuyUi.TXT, mx, my, () -> send("off", "p", v.pos(), "off", !off));
-            if (v.unit() == Unit.ARRAY) ui.button(g, font, x + 67, b, 40, 12, turning == v.pos() ? "Stop" : "Turn", true, BuyUi.TXT, mx, my, () -> turning = turning == v.pos() ? 0 : v.pos());
+            if (v.unit().arrayLike()) ui.button(g, font, x + 67, b, 40, 12, turning == v.pos() ? "Stop" : "Turn", true, BuyUi.TXT, mx, my, () -> turning = turning == v.pos() ? 0 : v.pos());
             return;
         }
         int[] w = {28, 40, 54};
@@ -299,7 +301,7 @@ final class AirDefScreen extends FitScreen {
             boolean now = v.mode() == m, boss = m != Mode.AUTO || st.getBoolean("boss"), may = boss && (m != Mode.AUTO || now || st.getBoolean("crew"));
             int tone = m == Mode.AUTO && !st.getBoolean("crew") ? BuyUi.WARN : BuyUi.GOOD;   // chosen, but it only asks: the crew is not at work
             ui.button(g, font, at, b, w[m.ordinal()], 12, say[m.ordinal()], true, now ? tone : may ? BuyUi.TXT : BuyUi.DIM, mx, my,
-                    () -> { launcher = v.pos(); if (may) send("mode", "p", v.pos(), "m", m.ordinal()); else hint(boss ? "Automatic needs a hired crew at work here. " + st.getString("crewWhy") + " Press Crew and base to hire one." : "Only the land's owner or a company partner may choose Automatic."); });
+                    () -> { launcher = v.pos(); if (may) send("mode", "p", v.pos(), "m", m.ordinal()); else hint(boss ? "Automatic needs a hired crew at work here. " + st.getString("crewWhy") + " Press Automation to hire one." : "Only the land's owner or a company partner may choose Automatic."); });
             if (now) g.fill(at, b + 11, at + w[m.ordinal()], b + 12, tone);
             at += w[m.ordinal()] + 2;
         }
@@ -368,7 +370,7 @@ final class AirDefScreen extends FitScreen {
         if (v == null || v.unit().radar()) { shut(); return; }
         panel(g, x, y, 128, "Reload " + AirSpots.label(units, v) + ": " + v.rounds() + " of " + v.max() + " loaded");
         ui.button(g, font, x + 220, y + 4, 14, 13, "x", true, BuyUi.TXT, mx, my, this::shut);
-        String round = v.unit() == Unit.BATTERY ? "Interceptor Missile" : "small missile (shoulder-fired kind)";
+        String round = v.unit().longRange() ? "Interceptor Missile" : "small missile (shoulder-fired kind)";
         int room = Math.max(0, v.max() - v.rounds() - v.queued());
         BuyUi.text(g, font, "Takes the " + round + ". One goes in every 10 seconds.", x + 8, y + 20, 224, 2, BuyUi.DIM);
         rounds = Math.max(1, Math.min(rounds, Math.max(1, room)));
@@ -383,7 +385,12 @@ final class AirDefScreen extends FitScreen {
         ui.button(g, font, x + 8, y + 78, 224, 14, v.queued() > 0 ? "Stop: " + v.queued() + " still to come, money back" : "Nothing is being loaded", v.queued() > 0, BuyUi.TXT, mx, my, () -> { send("stop", "p", v.pos()); shut(); });
         // which radar it listens to: 0 = it picks one itself
         List<Long> radars = new ArrayList<>(List.of(0L));
-        for (View u : units) if (u.unit() == Unit.ARRAY || u.unit() == Unit.DISH && v.unit() == Unit.SAM) radars.add(u.pos());
+        for (View u : units) {
+            boolean ok = (v.unit() == Unit.STOLB && u.unit() == Unit.STOLB_RADAR)
+                    || (v.unit() == Unit.BATTERY && (u.unit() == Unit.ARRAY || u.unit() == Unit.STATION))
+                    || (v.unit() == Unit.SAM && u.unit().radar());
+            if (ok) radars.add(u.pos());
+        }
         View r = unit(v.radar());
         ui.button(g, font, x + 8, y + 104, 224, 14, "Radar: " + (r == null ? "none" : AirSpots.label(units, r)) + (radars.size() > 1 ? " (press for the next)" : ""), radars.size() > 1, BuyUi.TXT, mx, my,
                 () -> send("link", "p", v.pos(), "r", radars.get((radars.indexOf(v.radar()) + 1) % radars.size())));

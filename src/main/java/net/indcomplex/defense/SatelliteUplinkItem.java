@@ -37,7 +37,7 @@ public class SatelliteUplinkItem extends Item {
 
     public static void openConsole(ServerPlayer sp) {
         if (!Hooks.hasPerk.has(sp, "recon")) {
-            sp.displayClientMessage(Component.literal("No recon satellite in orbit. Launch one from a Launch Pad."), true);
+            sp.displayClientMessage(Component.literal("No recon satellite in orbit. Build one and fly it on a Heron from a Launch Mount."), true);
             return;
         }
         List<String> found = Hooks.findStructures.nearby((ServerLevel) sp.level(), sp.blockPosition(), 3000);

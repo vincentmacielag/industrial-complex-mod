@@ -29,10 +29,12 @@ public final class DamageData extends SavedData {
         public Status status = Status.OPEN;
         public long paid;                               // returned to the payer if the entry is dropped
         public String payer = "";                       // company id, or "" for the player
+        public int pct;                                 // 043 milbases: 0 = default repairPercent(), >0 = cheap base repair rate (e.g. 15)
         CompoundTag save() {
             CompoundTag t = new CompoundTag();
             t.putLong("p", pos); t.put("s", state); t.putLong("f", fight); t.putBoolean("c", onClaim);
             t.putString("st", status.name()); t.putLong("m", paid); t.putString("by", payer);
+            if (pct > 0) t.putInt("pc", pct);
             return t;
         }
         static Item load(CompoundTag t) {
@@ -40,6 +42,7 @@ public final class DamageData extends SavedData {
             i.pos = t.getLong("p"); i.state = t.getCompound("s"); i.fight = t.getLong("f"); i.onClaim = t.getBoolean("c");
             for (Status v : Status.values()) if (v.name().equals(t.getString("st"))) i.status = v;
             i.paid = t.getLong("m"); i.payer = t.getString("by");
+            i.pct = t.getInt("pc");
             return i;
         }
     }

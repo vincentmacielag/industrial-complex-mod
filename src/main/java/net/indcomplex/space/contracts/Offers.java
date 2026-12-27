@@ -9,8 +9,10 @@
 package net.indcomplex.space.contracts;
 
 import net.indcomplex.economy.Prices;
+import net.indcomplex.moon2.Kinds;
 import net.indcomplex.space.Kits;
 import net.indcomplex.space.SpaceConfig;
+import net.indcomplex.space.crew.Trip;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
@@ -110,68 +112,83 @@ final class Offers {
             e.putLong("pay", pay(fee, used, prop, satPrice));
             e.putString("sat", sat);
             e.putString("supply", sat.isEmpty() ? "They supply the satellite. You fly it on a Heron."
-                    : "You supply 1 " + satName(sat) + ": carry it to the mount and press Deliver.");
+                    : "You supply 1 " + satName(sat) + ": bring it, or buy it at the mount.");
             l.add(e);
         }
         for (String sat : SATS) {
             CompoundTag e = offer(nextId(bag), OWN, "", "Your own satellite", day);
             e.putString("sat", sat);
-            e.putString("supply", "No pay: " + bonus(sat) + " Carry 1 " + satName(sat) + " to the mount.");
+            e.putString("supply", "Bonus: " + bonus(sat) + " Carry it to the mount.");
             l.add(e);
         }
         return true;
     }
     static long heavyPropellant() { return value(net.indcomplex.space.Big.propellant(net.indcomplex.space.Big.ANVIL)); }
     static boolean isHeavy(CompoundTag offer) { return net.indcomplex.space.Big.HEAVY.equals(offer.getString("kind")); }
+    static boolean isStack(CompoundTag offer) { return Kinds.stack(offer.getString("kind")); }
+    static long service() { return value(Kits.SERVICE); }
+    /** Propellant for one trip from orbit to the Moon and back, at list price. */
+    static long moonLoad(int oxygen, int methane) { return Prices.base(Kits.OXYGEN) * oxygen + Prices.base(net.indcomplex.space.Big.METHANE) * methane; }
+    private static long argosyMoonLoad() { return moonLoad(Trip.MOON_OXYGEN, Trip.MOON_METHANE) * Trip.ARGOSY_FUEL; }
+    /** Offers of one kind a day: the big rocket's two of each, the others one. */
+    static final int BIG_A_DAY = 2;
+
     /**
-     * The "Heavy deploy" row: listed once a day, only to an owner with a built Anvil and Argosy (has). The customer supplies
-     * the load and no part is used up, so pay = fee + 1.1 x propellant. Returns true if the list changed.
+     * Heavy, crew and Moon jobs: "count" new ones a day of this kind, only while "has". Flown or given up ones never come back the same day.
+     * An open offer follows the fee as it is now; an accepted job keeps the pay it was accepted at. Returns true if the list changed.
      */
-    static boolean heavy(CompoundTag bag, String owner, long day, List<String[]> nations, boolean has) {
-        CompoundTag o = owner(bag, owner);
-        ListTag l = list(bag, owner);
-        boolean changed = l.removeIf(t -> isHeavy((CompoundTag) t) && !ACCEPTED.equals(((CompoundTag) t).getString("state"))
-                && ((CompoundTag) t).getLong("day") != day);
-        if (!has || nations.isEmpty() || o.contains("heavyDay") && o.getLong("heavyDay") == day) return changed;
-        for (Tag t : l) if (isHeavy((CompoundTag) t)) return changed;
-        o.putLong("heavyDay", day);
-        String[] n = nations.get(new Random(owner.hashCode() * 17L + day * 7_777L).nextInt(nations.size()));
-        CompoundTag e = offer(nextId(bag), net.indcomplex.space.Big.HEAVY, n[0], n[1] + " Space Agency", day);
-        e.putString("vehicle", "Anvil");
-        e.putLong("fee", net.indcomplex.space.Big.HEAVY_FEE);
-        e.putLong("expended", 0);
-        e.putLong("propellant", heavyPropellant());
-        e.putLong("pay", pay(net.indcomplex.space.Big.HEAVY_FEE, 0, heavyPropellant(), 0));
-        e.putString("sat", "");
-        e.putString("supply", "Heavy deploy: they supply the load. You fly it on your Anvil and Argosy.");
-        l.add(e);
-        return true;
-    }
-    /** A crew or Moon job: listed once a day per kind, only to an owner who has what flies it. Returns true if the list changed. */
-    static boolean crew(CompoundTag bag, String owner, long day, List<String[]> nations, String kind, boolean has) {
+    static boolean daily(CompoundTag bag, String owner, long day, List<String[]> nations, String kind, int count, boolean has) {
         CompoundTag o = owner(bag, owner);
         ListTag l = list(bag, owner);
         boolean changed = l.removeIf(t -> kind.equals(((CompoundTag) t).getString("kind")) && !ACCEPTED.equals(((CompoundTag) t).getString("state"))
                 && ((CompoundTag) t).getLong("day") != day);
-        if (!has || nations.isEmpty() || o.contains(kind + "Day") && o.getLong(kind + "Day") == day) return changed;
-        for (Tag t : l) if (kind.equals(((CompoundTag) t).getString("kind"))) return changed;
+        long fee = SpaceConfig.fee(kind);
+        // the lander's Moon job never had its Heron paid on top
+        long used = Kinds.CREW_ORBIT.equals(kind) ? expended() : 0;
+        long prop = Kinds.CREW_ORBIT.equals(kind) ? propellant() : Kinds.stack(kind) ? heavyPropellant() + (Kinds.ARGOSY_MOON.equals(kind) ? argosyMoonLoad() : 0) : 0;
+        for (Tag t : l) {
+            CompoundTag e = (CompoundTag) t;
+            if (!kind.equals(e.getString("kind")) || !OPEN.equals(e.getString("state")) || e.getLong("fee") == fee) continue;
+            price(e, fee, used, prop);
+            changed = true;
+        }
+        if (!has || count <= 0 || nations.isEmpty() || o.contains(kind + "Day") && o.getLong(kind + "Day") == day) return changed;
         o.putLong(kind + "Day", day);
-        String[] n = nations.get(new Random(owner.hashCode() * 13L + day * 5_555L + kind.hashCode()).nextInt(nations.size()));
-        CompoundTag e = offer(nextId(bag), kind, n[0], n[1] + " Space Agency", day);
-        boolean orbit = net.indcomplex.moon2.Kinds.CREW_ORBIT.equals(kind), crewMoon = net.indcomplex.moon2.Kinds.CREW_MOON.equals(kind);
-        long fee = orbit ? net.indcomplex.moon2.Kinds.CREW_ORBIT_FEE : crewMoon ? net.indcomplex.moon2.Kinds.CREW_MOON_FEE : net.indcomplex.moon2.Kinds.MOON_CARGO_FEE;
-        long used = orbit ? expended() : 0, prop = orbit ? propellant() : 0;
-        e.putString("vehicle", orbit ? "Heron" : crewMoon ? "Moon Lander" : "cargo ship");
+        Random r = new Random(owner.hashCode() * 13L + day * 5_555L + kind.hashCode());
+        for (int i = 0; i < count; i++) {
+            String[] n = nations.get(r.nextInt(nations.size()));
+            CompoundTag e = offer(nextId(bag), kind, n[0], n[1] + " Space Agency", day);
+            e.putString("vehicle", Kinds.stack(kind) ? "Anvil" : Kinds.CREW_ORBIT.equals(kind) ? "Heron" : Kinds.CREW_MOON.equals(kind) ? "Moon Lander" : "cargo ship");
+            price(e, fee, used, prop);
+            e.putString("sat", "");
+            e.putString("supply", switch (kind) {
+                case Kinds.CREW_ORBIT -> "Their crew rides in your capsule: keep it fitted at the gantry.";
+                case Kinds.CREW_MOON -> "Their crew rides along: fly your Moon Lander down yourself.";
+                case Kinds.ARGOSY_ORBIT -> "Their crew rides along. It pays when a player flies up with them.";
+                case Kinds.ARGOSY_MOON -> "Their crew rides along. It pays when a player lands on the Moon.";
+                case Kinds.MOON_CARGO -> "Their pod goes on your next cargo flight (Moon Base Console).";
+                default -> "They supply the load. It pays when the Argosy deploys it.";
+            });
+            l.add(e);
+        }
+        return true;
+    }
+    private static void price(CompoundTag e, long fee, long used, long prop) {
         e.putLong("fee", fee);
         e.putLong("expended", used);
         e.putLong("propellant", prop);
         e.putLong("pay", pay(fee, used, prop, 0));
-        e.putString("sat", "");
-        e.putString("supply", orbit ? "Their astronauts ride your crew capsule: keep it fitted at the gantry and launch a Heron."
-                : crewMoon ? "Their astronauts ride your Moon Lander: fly it to the Moon yourself."
-                : "Their pod goes up with your next cargo flight (Moon Base Console, Launch).");
-        l.add(e);
-        return true;
+    }
+
+    /**
+     * What flying this job uses up, at list price as it is now: parts, propellant, the satellite you supply, and the service afterwards.
+     * moon = one Moon load for a lander, cargo = the charge for a cargo flight.
+     */
+    static long cost(CompoundTag offer, long moon, long cargo) {
+        String kind = offer.getString("kind"), sat = offer.getString("sat");
+        if (Kinds.MOON_CARGO.equals(kind)) return cargo;
+        if (Kinds.stack(kind)) return heavyPropellant() + 2 * service() + (Kinds.ARGOSY_MOON.equals(kind) ? moon * Trip.ARGOSY_FUEL : 0);
+        return expended() + propellant() + service() + (sat.isEmpty() ? 0 : Prices.base(sat.contains(":") ? sat : "indcomplex:" + sat)) + (Kinds.CREW_MOON.equals(kind) ? moon : 0);
     }
     /** Books one government job taken by this person today. False = the day's number is used up. */
     static boolean count(CompoundTag bag, String person, long day, int most) {

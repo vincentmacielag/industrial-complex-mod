@@ -162,6 +162,19 @@ public final class CargoData extends SavedData {
         else for (ItemStack s : from) add(l, s, Integer.MAX_VALUE);
     }
 
+    /** 043: up to n plain ones of a kind out of any store of this account; empty = there is none. */
+    public ItemStack pull(String account, net.minecraft.world.item.Item it, int n) {
+        for (List<ItemStack> l : stores.getOrDefault(account, Map.of()).values()) for (int i = 0; i < l.size(); i++) {
+            ItemStack s = l.get(i);
+            if (n <= 0 || !s.is(it) || !s.getComponentsPatch().isEmpty()) continue;
+            ItemStack out = s.split(n);
+            if (s.isEmpty()) l.remove(i);
+            setDirty();
+            return out;
+        }
+        return ItemStack.EMPTY;
+    }
+
     /** Stacks in use. */
     public int used(String account, String key) {
         int n = 0;

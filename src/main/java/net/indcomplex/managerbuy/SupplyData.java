@@ -48,7 +48,7 @@ public final class SupplyData extends SavedData {
         UUID owner;
         int count;
         long arrive, pos;
-        boolean told;
+        boolean told, imported;
         transient long retry;
     }
 
@@ -56,6 +56,20 @@ public final class SupplyData extends SavedData {
     final List<Parcel> parcels = new ArrayList<>();
     /** order -> the company offer it was made for */
     final Map<Integer, String> offers = new LinkedHashMap<>();
+    /** 043 defense_industry: contractId -> (itemId -> count bought from Parts Desk) */
+    final Map<Integer, Map<String, Integer>> desk = new LinkedHashMap<>();
+
+    public static int deskBought(MinecraftServer s, int contractId, String itemId) {
+        Map<String, Integer> m = get(s).desk.get(contractId);
+        return m == null ? 0 : m.getOrDefault(itemId, 0);
+    }
+
+    public static void recordDesk(MinecraftServer s, int contractId, String itemId, int qty) {
+        if (qty <= 0) return;
+        SupplyData d = get(s);
+        d.desk.computeIfAbsent(contractId, k -> new LinkedHashMap<>()).merge(itemId, qty, Integer::sum);
+        d.setDirty();
+    }
 
     /** Paid supplies on their way to this container: the movers leave it where it is. */
     public static boolean awaits(MinecraftServer s, net.minecraft.core.BlockPos p) {
@@ -102,12 +116,20 @@ public final class SupplyData extends SavedData {
             CompoundTag x = new CompoundTag();
             x.putString("account", p.account); x.putString("item", p.item); x.putString("dim", p.dim); x.putUUID("owner", p.owner);
             x.putInt("n", p.count); x.putLong("arrive", p.arrive); x.putLong("pos", p.pos); x.putBoolean("told", p.told);
+            if (p.imported) x.putBoolean("import", true);
             ps.add(x);
         }
         tag.put("parcels", ps);
         CompoundTag of = new CompoundTag();
         offers.forEach((k, v) -> of.putString(String.valueOf(k), v));
         tag.put("offers", of);
+        CompoundTag dk = new CompoundTag();
+        desk.forEach((cid, map) -> {
+            CompoundTag sub = new CompoundTag();
+            map.forEach(sub::putInt);
+            dk.put(String.valueOf(cid), sub);
+        });
+        tag.put("desk", dk);
         return tag;
     }
 
@@ -133,11 +155,18 @@ public final class SupplyData extends SavedData {
             CompoundTag x = (CompoundTag) t;
             Parcel p = new Parcel();
             p.account = x.getString("account"); p.item = x.getString("item"); p.dim = x.getString("dim"); p.owner = x.getUUID("owner");
-            p.count = x.getInt("n"); p.arrive = x.getLong("arrive"); p.pos = x.getLong("pos"); p.told = x.getBoolean("told");
+            p.count = x.getInt("n"); p.arrive = x.getLong("arrive"); p.pos = x.getLong("pos"); p.told = x.getBoolean("told"); p.imported = x.getBoolean("import");
             d.parcels.add(p);
         }
         CompoundTag of = tag.getCompound("offers");
         for (String k : of.getAllKeys()) d.offers.put(Integer.parseInt(k), of.getString(k));
+        CompoundTag dk = tag.getCompound("desk");
+        for (String cid : dk.getAllKeys()) {
+            CompoundTag sub = dk.getCompound(cid);
+            Map<String, Integer> map = new LinkedHashMap<>();
+            for (String item : sub.getAllKeys()) map.put(item, sub.getInt(item));
+            if (!map.isEmpty()) d.desk.put(Integer.parseInt(cid), map);
+        }
         return d;
     }
 }

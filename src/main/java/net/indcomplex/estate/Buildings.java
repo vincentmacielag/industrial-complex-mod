@@ -49,7 +49,7 @@ public final class Buildings {
 
     // ------------------------------------------------------------------ lot rank
 
-    static int rankOf(String piece) {
+    public static int rankOf(String piece) {
         if ("hangar".equals(piece)) return 6;
         if ("aerospace_works".equals(piece)) return 7;
         if ("launch_test".equals(piece)) return 5;
@@ -58,7 +58,7 @@ public final class Buildings {
         return switch (f) {
             case AIRCRAFT_PLANT -> 6;
             case ENGINE_TEST_SITE -> 5;
-            case JET_PLANT, ROCKET_FACTORY, COMPLEX -> 4;
+            case JET_PLANT, ROCKET_FACTORY, COMPLEX, ARMOR_PLANT, WEAPONS_PLANT -> 4;
             default -> 0;
         };
     }

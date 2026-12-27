@@ -48,6 +48,7 @@ public class IndustrialNpc extends PathfinderMob {
     public static final EntityDataAccessor<String> COMPANY = SynchedEntityData.defineId(IndustrialNpc.class, EntityDataSerializers.STRING);
     public static final EntityDataAccessor<String> ROLE = SynchedEntityData.defineId(IndustrialNpc.class, EntityDataSerializers.STRING);
     public static final EntityDataAccessor<String> NPC_NAME = SynchedEntityData.defineId(IndustrialNpc.class, EntityDataSerializers.STRING);
+    public static final EntityDataAccessor<String> WAITS = SynchedEntityData.defineId(IndustrialNpc.class, EntityDataSerializers.STRING);
     public static final EntityDataAccessor<String> SKIN = SynchedEntityData.defineId(IndustrialNpc.class, EntityDataSerializers.STRING);
 
     private BlockPos home = BlockPos.ZERO;
@@ -65,6 +66,7 @@ public class IndustrialNpc extends PathfinderMob {
     public final net.indcomplex.orders.WorkerJob order = new net.indcomplex.orders.WorkerJob(this);   // open orders
     public UUID owner() { return owner; }
     public final java.util.Map<BlockPos, net.indcomplex.orders.WorkerJob> fab = new java.util.LinkedHashMap<>();
+    public boolean fabSeen, fabFar;
     /** The machines this worker runs. */
     public java.util.List<BlockPos> stations() { return machine != null ? java.util.List.of(machine) : java.util.List.copyOf(fab.keySet()); }
     /** The ids their order tasks are held under. */
@@ -87,7 +89,7 @@ public class IndustrialNpc extends PathfinderMob {
 
     @Override protected void defineSynchedData(SynchedEntityData.Builder b) {
         super.defineSynchedData(b);
-        b.define(COMPANY, "").define(ROLE, "clerk").define(NPC_NAME, "").define(SKIN, "machinist");
+        b.define(COMPANY, "").define(ROLE, "clerk").define(NPC_NAME, "").define(SKIN, "machinist").define(WAITS, "");
     }
 
     public String company() { return entityData.get(COMPANY); }
@@ -424,7 +426,7 @@ public class IndustrialNpc extends PathfinderMob {
     /** The block the worker is on its way to. */
     private BlockPos workBlock() {
         if (machine != null) return machine;
-        if (carriesForOrders()) return order.walk();
+        if (carriesForOrders()) return null;   // 043 crew: the job itself picks a side a path leads to, and another way when none does
         return switch (role()) {
             case "hauler" -> getMainHandItem().isEmpty() ? src : dst;
             case "loader", "salesperson" -> src;
@@ -482,6 +484,7 @@ public class IndustrialNpc extends PathfinderMob {
         pathing.tick();
         if (level().isClientSide || !isHired() || !(level() instanceof ServerLevel sl)) return;
         if (tickCount % 20 != 0) return;
+        if (tickCount % 40 == 0) entityData.set(WAITS, waits());
         net.indcomplex.prog3.Workers.tick(this, sl);
         if (net.indcomplex.chips.FabCrew.letGo(this)) return;
         if (machine != null) {
@@ -503,7 +506,12 @@ public class IndustrialNpc extends PathfinderMob {
         lastAt = blockPosition();
         if (tickCount % 40 == 0 && net.indcomplex.chips.FabCrew.note(this)) return;
         if (paused) { order.gone(); net.indcomplex.chips.FabCrew.gone(this); return; }
-        if (net.indcomplex.chips.FabRole.of(role()) != null && !net.indcomplex.chips.FabRole.porter(role())) { if (tickCount % 40 == 0) net.indcomplex.chips.FabCrew.work(this, sl); return; }
+        if (net.indcomplex.chips.FabRole.of(role()) != null && !net.indcomplex.chips.FabRole.porter(role())) {
+            if (tickCount % 40 != 0) return;
+            net.indcomplex.chips.FabCrew.work(this, sl);
+            if (!getMainHandItem().isEmpty() || order.fetches(sl)) order.carry(sl); else order.rest();   // 043 crew
+            return;
+        }
         if (carriesForOrders()) { if (tickCount % (role().equals("loader") ? 40 : 20) == 0) order.carry(sl); return; }
         switch (role()) {
             case "loader" -> { if (tickCount % 40 == 0 && routeByHand) loaderStep(sl); }
@@ -511,6 +519,13 @@ public class IndustrialNpc extends PathfinderMob {
             case "salesperson" -> { if (tickCount % 100 == 0) sellStep(sl); }
             default -> {}
         }
+    }
+
+    private String waits() {
+        if (paused) return "Paused";
+        if (!takesOrders()) return "";
+        if (!stuck().isEmpty()) return cantReach;
+        return machine != null || net.indcomplex.chips.FabRole.of(role()) == null ? order.brief() : net.indcomplex.chips.FabCrew.brief(this);
     }
 
     private void tellOwner(ServerLevel sl) {
@@ -597,7 +612,7 @@ public class IndustrialNpc extends PathfinderMob {
     BlockPos workTarget() {
         if (!isHired() || paused) return null;
         if (machine != null) { ProductionMachineBlockEntity be = machineBe(); return be == null ? null : workSpot(be); }
-        if (carriesForOrders()) return order.walk();
+        if (carriesForOrders() || net.indcomplex.chips.FabCrew.station(this)) return order.walk();   // 043 crew: they fetch too, and are no longer pulled back to where they were hired
         BlockPos t = switch (role()) {
             case "hauler" -> !routeByHand ? null : getMainHandItem().isEmpty() ? src : dst;
             case "loader" -> !routeByHand ? null : src;

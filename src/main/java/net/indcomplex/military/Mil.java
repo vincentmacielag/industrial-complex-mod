@@ -250,6 +250,7 @@ public final class Mil {
             String at = kind.equals("outpost") ? net.indcomplex.factions.MapSites.standing(lv, x0, z0, x0 + ww - 1, z0 + wd - 1, baseY, left) : null;
             if (at == null && kind.equals("outpost") && net.indcomplex.core.Planned.taken(lv, new BoundingBox(x0, 0, z0, x0 + ww - 1, 0, z0 + wd - 1), false)) at = "planned land";
             if (at == null && Hooks.claimed.test(new BoundingBox(x0 - 12, 0, z0 - 12, x0 + ww + 11, 0, z0 + wd + 11))) at = "a player's land claim";
+            if (at == null && net.indcomplex.aviation.AtcTower.inOffLimits(x0 - 12, z0 - 12, x0 + ww + 11, z0 + wd + 11)) at = "an off-limits repair zone";
             if (at == null && repair) at = theirsNear(lv, x0, z0, ww, wd);
             if (at != null) {
                 IndComplex.LOG.warn("military: {} outpost at {} {} stopped, {} stands on its land, nothing changed", nation, center.getX(), center.getZ(), at);
@@ -449,8 +450,25 @@ public final class Mil {
     }
     static void spawnSlot(ServerLevel lv, MilData.Site site, MilData.Slot sl) {
         lv.getChunk(sl.pos.getX() >> 4, sl.pos.getZ() >> 4);
-        Entity e = sl.kind.equals("soldier") ? spawnSoldier(lv, sl.pos, site.nation, sl.arg) : spawnVeh(lv, sl.pos, sl.arg, site.nation, sl.patrol);
+        if ("atc".equals(sl.kind)) {
+            Entity e = net.indcomplex.aviation.AtcTower.spawnController(lv, sl.pos, net.minecraft.core.Direction.fromYRot(sl.yaw), site.nation, site.name());
+            if (e != null) { e.addTag("indcmil_" + site.id); sl.uuid = e.getUUID(); }
+            else sl.uuid = null;
+            return;
+        }
+        String spawnArg = sl.arg;
+        String airframe = null;
+        if ("vehicle".equals(sl.kind) && sl.arg != null && sl.arg.contains(":")) {
+            int idx = sl.arg.indexOf(':');
+            spawnArg = sl.arg.substring(0, idx);
+            airframe = sl.arg.substring(idx + 1);
+        }
+        Entity e = sl.kind.equals("soldier") ? spawnSoldier(lv, sl.pos, site.nation, spawnArg) : spawnVeh(lv, sl.pos, spawnArg, site.nation, sl.patrol);
         if (e == null) { sl.uuid = null; return; }
+        if (airframe != null && !airframe.isEmpty()) {
+            e.addTag("indc_air:" + airframe);
+            if (e instanceof net.indcomplex.vehicles.Fighter f) f.rearmAll();
+        }
         e.setYRot(sl.yaw); e.setYHeadRot(sl.yaw); e.addTag("indcmil_" + site.id);
         sl.uuid = e.getUUID();
     }
@@ -562,7 +580,7 @@ public final class Mil {
     }
 
     private static void stolen(ServerLevel lv, Entity vehicle, String faction, String type, ServerPlayer thief) {
-        if (net.indcomplex.underworld.Gang.is(vehicle)) return;
+        if (net.indcomplex.underworld.Gang.is(vehicle) || net.indcomplex.underworld.Gang.crew(faction)) return;
         MilData.Site s = MilData.get(lv.getServer().overworld()).nearest(vehicle.blockPosition(), 200);
         if (s == null) return;
         startAlert(lv, s, vehicle, type == null ? "" : type);

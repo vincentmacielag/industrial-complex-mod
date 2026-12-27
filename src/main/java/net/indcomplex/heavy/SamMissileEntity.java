@@ -34,6 +34,11 @@ public class SamMissileEntity extends Entity {
     public static final float POWER = 1.8f, AIR_DAMAGE = 300f;
     private UUID owner;
     private int target = -1, age;
+    private net.indcomplex.aircombat.AirRules.Guide guide;
+
+    private int lostFor;
+    /** The entity it hit, for checks. */
+    public Entity struck;
 
     public SamMissileEntity(EntityType<?> t, Level l) { super(t, l); noPhysics = true; }
 
@@ -68,28 +73,31 @@ public class SamMissileEntity extends Entity {
         Vec3 dir = vel.normalize();
         Entity tgt = target >= 0 ? sl.getEntity(target) : null;
         if (tgt != null && !tgt.isAlive()) tgt = null;
-        double speed = Math.min(2.5, 0.6 + age * 0.12);
+        double speed = Math.min(4.8, 0.6 + age * 0.12);
         if (tgt != null && age >= 5) {
+            if (guide == null) guide = net.indcomplex.aircombat.AirRules.guide(this, tgt, dir);   // 043 jets: the same rules as a jet's missile
             Vec3 want = tgt.getBoundingBox().getCenter().subtract(old).normalize();
-            dir = dir.scale(0.72).add(want.scale(0.28)).normalize();
+            dir = guide != null ? guide.steer(dir, speed, 9) : dir.scale(0.72).add(want.scale(0.28)).normalize();
         }
         vel = dir.scale(speed);
         setDeltaMovement(vel);
         Vec3 next = old.add(vel);
         face(vel);
-        if (tgt != null && age >= 5 && tgt.getBoundingBox().inflate(2.5).contains(next)) { detonate(tgt.getBoundingBox().getCenter(), tgt); return; }   // proximity fuze
+        if (tgt != null && age >= 5 && (guide != null ? guide.caught(old, next, 2.5) != null : tgt.getBoundingBox().inflate(2.5).contains(next))) { detonate(tgt.getBoundingBox().getCenter(), tgt); return; }   // proximity fuze
         HitResult hit = sl.clip(new ClipContext(old, next, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, this));
         Vec3 end = hit.getType() == HitResult.Type.MISS ? next : hit.getLocation();
         UUID own = owner;
-        for (Entity e : sl.getEntities(this, new AABB(old, end).inflate(0.8), x -> x.isAlive() && x.isPickable() && !(age < 12 && x.getUUID().equals(own)) && !(x instanceof SamMissileEntity))) {
+        for (Entity e : sl.getEntities(this, new AABB(old, end).inflate(0.8), x -> x.isAlive() && x.isPickable() && !(age < 12 && x.getUUID().equals(own)) && !(x instanceof SamMissileEntity) && !(guide != null && (guide.dud || guide.fooled()) && Dmg.root(x).getId() == target))) {
             detonate(e.position().add(0, e.getBbHeight() / 2, 0), e); return;
         }
         if (hit.getType() != HitResult.Type.MISS) { detonate(Dmg.off(hit, 0.4), null); return; }
-        if (age > 220 || next.y < sl.getMinBuildHeight()) { detonate(next, null); return; }
+        if (!sl.isPositionEntityTicking(BlockPos.containing(next))) { discard(); return; }   // 043 jets: it would hang there
+        if (age > 220 || guide != null && guide.lost() && ++lostFor > 40 || next.y < sl.getMinBuildHeight()) { detonate(next, null); return; }
         setPos(next);
     }
 
     private void detonate(Vec3 at, Entity hit) {
+        struck = hit;
         ServerLevel sl = (ServerLevel) level();
         UUID own = owner;
         net.minecraft.world.entity.player.Player shooter = own == null ? null : sl.getPlayerByUUID(own);
@@ -103,6 +111,6 @@ public class SamMissileEntity extends Entity {
         discard();
     }
 
-    @Override protected void readAdditionalSaveData(CompoundTag t) { age = t.getInt("age"); target = t.getInt("target"); if (t.hasUUID("owner")) owner = t.getUUID("owner"); }
+    @Override protected void readAdditionalSaveData(CompoundTag t) { age = t.getInt("age"); target = -1;   /* 043 jets: entity numbers are new after a restart */ if (t.hasUUID("owner")) owner = t.getUUID("owner"); }
     @Override protected void addAdditionalSaveData(CompoundTag t) { t.putInt("age", age); t.putInt("target", target); if (owner != null) t.putUUID("owner", owner); }
 }

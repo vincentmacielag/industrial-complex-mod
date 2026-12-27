@@ -74,10 +74,10 @@ public final class Firsts {
     }
 
     /** A player has flown to the Moon and touched down. */
-    public static void crewLanded(ServerPlayer p, String owner, BlockPos at) {
-        Payouts.moonJob(p.server, owner, Kinds.CREW_MOON);
+    public static void crewLanded(ServerPlayer p, String owner, BlockPos at, int jobId, boolean argosy) {
+        boolean job = Payouts.moonLanding(p.server, owner, jobId, argosy);
         if (!Moon2.on()) return;
-        first(p.server, owner, p.getUUID(), "moon_crew", "landed its first crew on the Moon", CREW_REWARD);
+        first(p.server, owner, p.getUUID(), "moon_crew", "landed its first crew on the Moon", job ? 0 : CREW_REWARD);     // a landing a government paid for is not paid twice
         footprint(p, owner, at);
     }
 

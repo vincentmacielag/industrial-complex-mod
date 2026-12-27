@@ -46,6 +46,8 @@ public final class Prices {
     }
     public static boolean exists(String id) { return item(id) != Items.AIR; }
     public static String nice(String id) {
+        if (net.indcomplex.shipyard.Warships.is(path(id))) return net.indcomplex.shipyard.ShipTypes.get(path(id)).label();   // 043 yard
+        if (path(id).startsWith("naval_")) { String n = net.minecraft.network.chat.Component.translatable("item.indcomplex." + path(id)).getString(); if (!n.startsWith("item.")) return n; }
         StringBuilder sb = new StringBuilder();
         for (String w : path(id).split("_")) { if (w.isEmpty()) continue; if (w.equals("ai") || w.equals("uhp") || w.equals("gps")) { sb.append(w.toUpperCase(java.util.Locale.ROOT)).append(' '); continue; } sb.append(Character.toUpperCase(w.charAt(0))).append(w.substring(1)).append(' '); }
         return sb.toString().trim();
@@ -112,11 +114,13 @@ public final class Prices {
             for (int i = 0; i < gear.length; i++) ind(m.id + "_" + gear[i], Math.round(m.ingotPrice * n[i] * 1.5), GEAR);
         // its job is declared before the warhead's, so the sum below priced the warhead at nothing (10 instead of 109)
         ind("grenade_40mm", 109, PART);
+        // 043 defense_industry: frozen bases for existing defense items, 15 components, and new twins
+        net.indcomplex.defense.industry.DefenseBase.apply((id, price) -> put(id, price, PART));
         // machined parts from the job table
         for (Job j : Jobs.forPricing()) {   // includes retired jobs: the price of a jet or ship does not move
             Item out = j.output().get();
             String id = idOf(out);
-            if (BASE.containsKey(id) || ProductLine.KEEP_LIST_PRICE.contains(id)) continue;
+            if (BASE.containsKey(id) || ProductLine.KEEP_LIST_PRICE.contains(id) || net.indcomplex.shipyard.NavalParts.listed(id) || net.indcomplex.defense.industry.DefenseBase.listed(id)) continue;
             double mat = 0;
             for (Job.Input in : j.inputs()) {
                 ItemStack[] items = in.ingredient().getItems();
@@ -258,7 +262,7 @@ public final class Prices {
         issuer("helix_propulsion", 1.20, "rocket_engine,solid_rocket_motor");
         issuer("helix_propulsion", 1.15, "nozzle,combustion_chamber,turbine_disk,turbopump_housing,injector_plate,impeller,manifold,motor_casing,gimbal_mount");
         issuer("meridian_motors", 1.12, "shaft,gear,bracket,bushing,motor_casing,body_panel,frame_rail,propeller,pistol_slide,manifold");
-        issuer("orbital_launch_services", 1.12, "orbital_rocket,recon_satellite,comms_satellite,gps_satellite,fuel_tank,payload_fairing,avionics_bay,rocket_engine");
+        issuer("orbital_launch_services", 1.12, "recon_satellite,comms_satellite,gps_satellite,fuel_tank,payload_fairing,avionics_bay,rocket_engine");
         issuer("port_authority", 1.10, "cargo_freighter,patrol_boat");
         issuer("ironvale_defense", 1.12, "car_hatchback,car_sedan,car_pickup,car_van,car_box_truck,car_sports,pickup_truck,armored_truck,apc,fighter_jet,helicopter,forklift,tank,attack_helicopter,transport_helicopter,heavy_lift_helicopter,stealth_jet,stealth_skin_panel,composite_armor_plate,composite_rotor_blade");
         issuer("meridian_motors", 1.02, "display_wind_turbine_set");
@@ -383,6 +387,7 @@ public final class Prices {
     /** All bids for an item, best first. quality: part stack (for grade multiplier) or empty. restrictTo: in-person company or "" for all. */
     public static List<Bid> bids(String id, long day, ItemStack stack, String restrictTo) {
         build();
+        if (!stack.isEmpty() && net.indcomplex.managerbuy.Supplies.isImport(stack)) return List.of();   // 043 defense_industry: imported/parts-desk goods are never bought back
         boolean van = id.startsWith("minecraft:");
         double base = van ? vanillaValue(id) : base(id);
         if (!van && !stack.isEmpty()) base = net.indcomplex.machine.ListPaid.base(stack, Math.round(base));

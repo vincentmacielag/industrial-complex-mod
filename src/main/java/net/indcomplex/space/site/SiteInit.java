@@ -26,9 +26,10 @@ public final class SiteInit {
     private SiteInit() {}
     public static void init(IEventBus modBus) {
         PieceReg.init(modBus);
-        SpaceNet.mountHandler = MountMenu::handle;
+        SpaceNet.mountHandler = (p, pos, act, data) -> { if (act.equals("use")) PieceBlock.useDrawn(p, pos); else MountMenu.handle(p, pos, act, data); };
         SpaceApi.launch = guard(SpaceApi.launch);   // runs after SIM's init: the site rules hold for every caller
         PieceJobs.init();
+        RocketCheck.init();
         net.indcomplex.space.Space.LISTENERS.add(TowerDamage::event);
         net.indcomplex.space.OwnerKey.RENAMES.add((from, to) -> {
             var s = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();

@@ -8,8 +8,10 @@
  */
 package net.indcomplex.client.space.render;
 
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
 import net.indcomplex.client.space.SceneLayers;
 import net.indcomplex.core.Reg;
 import net.minecraft.client.Minecraft;
@@ -38,7 +40,8 @@ final class Draw {
      */
     static double pull(SceneLayers.View v, Vec3 world) {
         if (v.feed()) return 1;
-        double limit = 2 * viewBlocks(), d = world.distanceTo(v.camera());
+        double limit = (net.indcomplex.client.graphics.Packs.active() ? 0.75 : 2) * viewBlocks(),   // a shader pack hides everything beyond the view distance in haze
+                 d = world.distanceTo(v.camera());
         return d > limit ? limit / d : 1;
     }
 
@@ -102,5 +105,25 @@ final class Draw {
             for (int i = 0; i < 4; i++)
                 vc.addVertex(e, xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2]).setColor(argb[i] >> 16 & 255, argb[i] >> 8 & 255, argb[i] & 255, argb[i] >>> 24);
         };
+    }
+
+    /** Entry heat, in the current pose like flames: a coat that covers (add = false) or added light. Neither writes depth, both show from both sides. */
+    static Plume.Quads heat(SceneLayers.View v) {
+        return (xyz, argb, add) -> {
+            VertexConsumer vc = v.buffers().getBuffer(add ? Heat.LIGHT : Heat.COAT);
+            PoseStack.Pose e = v.pose().last();
+            for (int i = 0; i < 4; i++)
+                vc.addVertex(e, xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2]).setColor(argb[i] >> 16 & 255, argb[i] >> 8 & 255, argb[i] & 255, argb[i] >>> 24);
+        };
+    }
+
+    /** The two drawing modes of the entry heat. */
+    private static final class Heat extends RenderType {
+        private Heat() { super("", DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS, 0, false, false, () -> {}, () -> {}); }
+        static final RenderType COAT = mode("indcomplex_heat_coat", TRANSLUCENT_TRANSPARENCY), LIGHT = mode("indcomplex_heat_light", LIGHTNING_TRANSPARENCY);
+        private static RenderType mode(String name, TransparencyStateShard blend) {
+            return create(name, DefaultVertexFormat.POSITION_COLOR, VertexFormat.Mode.QUADS, 65536, false, false, CompositeState.builder()
+                    .setShaderState(POSITION_COLOR_SHADER).setTransparencyState(blend).setWriteMaskState(COLOR_WRITE).setCullState(NO_CULL).createCompositeState(false));
+        }
     }
 }

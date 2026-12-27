@@ -50,7 +50,6 @@ public final class FortLevels {
             if (s.built() == FortGrid.Choice.NONE && why(s, c) == null) out.add(new FortOrders.Pick(c, s.cellX(), s.cellZ(), wall, lv));
         }
         if (lv > 0) {
-            inside(v, out, used, FortGrid.Choice.COMMAND_POST, 1, wall, lv, p);
             inside(v, out, used, FortGrid.Choice.AMMO_DUMP, lv, wall, lv, p);
         }
         return out;

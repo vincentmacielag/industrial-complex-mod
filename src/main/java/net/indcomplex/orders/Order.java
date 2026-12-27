@@ -21,6 +21,8 @@ public final class Order {
 
     /** An order note that starts so: nothing is wrong, the manager's purchase is on its way. Shown calmly, but robots skip it like a blocked one. */
     public static final String WAITING = "Waiting for delivery";
+    /** Comes in the note after what is being made now, before what the rest of the order still lacks. */
+    public static final String THEN = ". To finish the order: ";
     public boolean awaiting() { return state == State.PLANNING && note.startsWith(WAITING); }
 
     public int id;

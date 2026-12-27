@@ -48,8 +48,32 @@ public class AmmoDumpBE extends BlockEntity implements CompoundDevice {
     }
     public int take(Item it, int n) {
         int have = stock.getOrDefault(it, 0), k = Math.max(0, Math.min(n, have));
-        if (k > 0) { if (have == k) stock.remove(it); else stock.put(it, have - k); setChanged(); }
+        if (k > 0) { used.computeIfPresent(it, (i, m) -> m > k ? m - k : null); if (have == k) stock.remove(it); else stock.put(it, have - k); setChanged(); }
         return k;
+    }
+
+    // 043: bought missiles keep their mark here (no order takes them), so the dump cannot wash it off
+    private final Map<Item, Integer> used = new HashMap<>();
+    public int used(Item it) { return Math.min(used.getOrDefault(it, 0), stock.getOrDefault(it, 0)); }
+    public static boolean accepts(ItemStack s) { return isAmmo(s) || net.indcomplex.airdef.AirDef.isUsed(s) && isAmmo(new ItemStack(s.getItem())); }
+    /** Stores what fits of this stack with its mark; returns how many. */
+    public int putStack(ItemStack s) {
+        if (!accepts(s)) return 0;
+        int k = put(s.getItem(), s.getCount());
+        if (k > 0 && !isAmmo(s)) used.merge(s.getItem(), k, Integer::sum);
+        return k;
+    }
+    /** Up to n of one kind, all with or all without the mark; marked ones first (for launchers) or last (into a player's hand). */
+    public ItemStack takeStack(Item it, int n, boolean markedFirst) {
+        int have = stock.getOrDefault(it, 0), m = used(it), plain = have - m;
+        boolean mark = m > 0 && (markedFirst || plain == 0);
+        n = Math.min(n, mark ? m : plain);
+        if (n <= 0) return ItemStack.EMPTY;
+        if (have == n) stock.remove(it); else stock.put(it, have - n);
+        if (mark) { if (m == n) used.remove(it); else used.put(it, m - n); }
+        setChanged();
+        ItemStack s = new ItemStack(it, n);
+        return mark ? net.indcomplex.airdef.AirDef.used(s) : s;
     }
 
     public void setOwner(UUID o) { owner = o; setChanged(); }
@@ -75,12 +99,15 @@ public class AmmoDumpBE extends BlockEntity implements CompoundDevice {
         if (owner != null) t.putUUID("Owner", owner);
         t.putString("Link", link);
         CompoundTag s = new CompoundTag(); stock.forEach((k, v) -> s.putInt(BuiltInRegistries.ITEM.getKey(k).toString(), v)); t.put("Stock", s);
+        CompoundTag u = new CompoundTag(); used.forEach((k, v) -> { if (used(k) > 0) u.putInt(BuiltInRegistries.ITEM.getKey(k).toString(), used(k)); }); if (!u.isEmpty()) t.put("Used", u);
     }
     @Override protected void loadAdditional(CompoundTag t, HolderLookup.Provider reg) {
         super.loadAdditional(t, reg);
         owner = t.hasUUID("Owner") ? t.getUUID("Owner") : null;
         link = t.getString("Link");
-        stock.clear();
+        stock.clear(); used.clear();
+        CompoundTag u = t.getCompound("Used");
+        for (String k : u.getAllKeys()) used.put(BuiltInRegistries.ITEM.get(ResourceLocation.parse(k)), u.getInt(k));
         CompoundTag s = t.getCompound("Stock");
         for (String k : s.getAllKeys()) { Item it = BuiltInRegistries.ITEM.get(ResourceLocation.parse(k)); if (it != Items.AIR) stock.put(it, s.getInt(k)); }
     }

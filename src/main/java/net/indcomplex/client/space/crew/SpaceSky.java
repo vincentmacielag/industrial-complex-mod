@@ -10,6 +10,8 @@ package net.indcomplex.client.space.crew;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
+import net.indcomplex.client.graphics.PackDraw;
+import net.indcomplex.client.graphics.Packs;
 import net.minecraft.client.Camera;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.DimensionSpecialEffects;
@@ -33,6 +35,35 @@ final class SpaceSky extends DimensionSpecialEffects {
 
     @Override public boolean renderSky(ClientLevel level, int ticks, float partial, Matrix4f view, Camera camera, Matrix4f projection,
                                        boolean foggy, Runnable fog) {
+        if (Packs.active()) {
+            later(level, partial, view, projection, 1);
+            return true;
+        }
+        paint(level, partial, view);
+        return true;
+    }
+
+    private void later(ClientLevel level, float partial, Matrix4f view, Matrix4f projection, float alpha) {
+        Matrix4f m = new Matrix4f(view), p = new Matrix4f(projection);
+        PackDraw.skyLater(alpha, () -> {
+            RenderSystem.backupProjectionMatrix();
+            RenderSystem.setProjectionMatrix(p, VertexSorting.DISTANCE_TO_ORIGIN);
+            paint(level, partial, m);
+            RenderSystem.restoreProjectionMatrix();
+        });
+    }
+
+    private static final SpaceSky HIGH = new SpaceSky(true);
+    /** Far above the Earth a shader pack still paints blue haze all around: there the black sky comes in, fully from 2600 blocks up. */
+    static void above(net.neoforged.neoforge.client.event.RenderLevelStageEvent e) {
+        var level = net.minecraft.client.Minecraft.getInstance().level;
+        double y = e.getCamera().getPosition().y;
+        if (y < 1200 || level == null || level.dimension() != net.minecraft.world.level.Level.OVERWORLD || !Packs.active()
+                || e.getStage() != net.neoforged.neoforge.client.event.RenderLevelStageEvent.Stage.AFTER_SKY) return;
+        HIGH.later(level, e.getPartialTick().getGameTimeDeltaPartialTick(false), e.getModelViewMatrix(), e.getProjectionMatrix(), (float) Math.min(1, (y - 1200) / 1400));
+    }
+
+    private void paint(ClientLevel level, float partial, Matrix4f view) {
         RenderSystem.depthMask(false);
         RenderSystem.disableCull();
         RenderSystem.enableBlend();
@@ -54,7 +85,6 @@ final class SpaceSky extends DimensionSpecialEffects {
         RenderSystem.enableCull();
         RenderSystem.disableBlend();
         RenderSystem.depthMask(true);
-        return true;
     }
 
     private static void v(BufferBuilder b, Matrix4f m, Vector3f p, int argb) { b.addVertex(m, p.x, p.y, p.z).setColor(argb); }

@@ -24,7 +24,7 @@ public final class NewNations {
             case "tarnfell" -> new Nation("tarnfell", "Tarnfell Cantons", "Tarnfeller", "Landammann Hollin", ChatFormatting.WHITE, new String[]{}, 0,
                     new String[]{"Hollin", "Gletsch", "Brenner", "Aebi", "Zurbrugg", "Kappeler", "Imhof", "Sterchi", "Walder", "Furrer", "Tschan", "Rubin"},
                     "An armed, neutral league of mountain cantons. Private banks, precision work and the best prices for tight-tolerance parts, instruments and titanium.");
-            case "kaldera" -> new Nation("kaldera", "Kaldera Combine", "Kalderan", "Director Basalt-Voss", ChatFormatting.LIGHT_PURPLE, new String[]{"sunreach", "ironhaven"}, -10,
+            case "kaldera" -> new Nation("kaldera", "Kaldera Combine", "Kalderan", "Director Basalt-Voss", ChatFormatting.LIGHT_PURPLE, new String[]{"sunreach"}, -10,
                     new String[]{"Voss", "Karrow", "Dunmore", "Ashgrove", "Pellam", "Rourke", "Tamsin", "Hollis", "Brakke", "Orlin", "Quenby", "Strake"},
                     "A volcanic island run by its companies. Foundries, robots and armor for export, short of nickel and chromium, quick to threaten.");
             default -> new Nation("sunreach", "Sunreach Federation", "Sunreacher", "Chancellor Amara Tessel", ChatFormatting.YELLOW, new String[]{"kaldera"}, 5,

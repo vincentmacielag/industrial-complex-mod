@@ -92,6 +92,7 @@ public class CabinetBlock extends HorizontalDirectionalBlock {
         for (ItemStack it : PharmaLoot.roll(kind, hq, l.random)) Block.popResourceFromFace(l, p, f, it);
         l.playSound(null, p, kind == Kind.TILL ? net.indcomplex.core.ModSounds.CASH_REGISTER.get() : net.minecraft.sounds.SoundEvents.IRON_TRAPDOOR_OPEN, net.minecraft.sounds.SoundSource.BLOCKS, 1f, 0.7f);
         int stars = hq ? 3 : kind == Kind.TILL ? 1 : 2;
+        net.indcomplex.security.Wanted.because(pl, "you robbed a drug store or lab");
         net.indcomplex.security.Alarms.raise(l, p, pl, hq ? 80 : 40, true, stars);
         net.indcomplex.security.Wanted.raise(pl, stars, 1);
         pl.displayClientMessage(Component.literal(kind == Kind.TILL ? "Till emptied." : "Opened. The alarm is going off.").withStyle(ChatFormatting.RED), true);

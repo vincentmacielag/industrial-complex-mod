@@ -47,6 +47,7 @@ public class ShipItem extends Item {
                 ship.moveTo(p.x, p.y + 1.0, p.z, player.getYRot(), 0);
                 if (!level.noCollision(ship, ship.getBoundingBox().deflate(0.05))) return InteractionResultHolder.fail(stack);
             }
+            ship.setOwner(player.getUUID(), "");
             level.addFreshEntity(ship);
             level.gameEvent(player, GameEvent.ENTITY_PLACE, p);
             if (!player.getAbilities().instabuild) stack.shrink(1);

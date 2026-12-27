@@ -32,7 +32,7 @@ public final class ConsoleServer {
         SpaceNet.consoleReqHandler = (p, r) -> send(p, r.pos(), r.tab(), "", false);
         SpaceNet.consoleActHandler = ConsoleServer::act;
         SpaceNet.replayHandler = ConsoleServer::watch;
-        def("fleet", ConsoleServer::fleet, null);
+        def("fleet", ConsoleServer::fleet, ConsoleServer::fleetAct);
         def("contracts", ConsoleServer::contracts, ConsoleServer::contractAct);
         def("countdown", ConsoleServer::countdown, ConsoleServer::launchAct);
         def("map", ConsoleServer::map, null);
@@ -62,6 +62,9 @@ public final class ConsoleServer {
         if (!OwnerKey.isMember(r.owner(), p.getUUID())) return "This console belongs to " + OwnerKey.name(p.server, r.owner()) + "; only its members can use it.";
         return "";
     }
+
+    /** Opens the console screen for a player, or says why not. */
+    public static void open(ServerPlayer p, BlockPos pos, String tab) { send(p, pos, tab, "", true); }
 
     static void send(ServerPlayer p, BlockPos pos, String tab, String note, boolean open) {
         String no = mayUse(p, pos);
@@ -125,37 +128,83 @@ public final class ConsoleServer {
         return s.isEmpty() ? "Job accepted." : s;
     }
 
+    /** The mounts of this owner, nearest to the console first. */
+    private static List<SiteRec> mounts(SpaceData d, String owner, BlockPos console) {
+        List<SiteRec> l = new ArrayList<>();
+        for (SiteRec r : d.pieces()) if (r.piece().equals("launch_mount") && r.owner().equals(owner)) l.add(r);
+        l.sort(Comparator.comparingDouble(r -> r.pos().distSqr(console)));
+        return l;
+    }
+    /** What this pad can launch, judged by what stands around it. */
+    private static String padKind(SpaceData d, SiteRec m) {
+        if (net.indcomplex.space.site.Tower.find(d, m.pos(), m.owner()) != null) return "Anvil pad";
+        for (String type : new String[] {Kits.HERON, Kits.CRICKET})
+            if (net.indcomplex.space.site.Assembly.needs(d, m.pos(), m.owner(), type).stream().allMatch(net.indcomplex.space.site.Assembly.Need::ok))
+                return type.equals(Kits.HERON) ? "Heron pad" : "Cricket pad";
+        return "Unfinished pad";
+    }
+
     private static CompoundTag countdown(ServerPlayer p, String owner, BlockPos console) {
         SpaceData d = SpaceData.get(p.server);
         ListTag mounts = new ListTag();
-        for (SiteRec r : d.pieces()) {
-            if (mounts.size() >= 4 || !r.piece().equals("launch_mount") || !r.owner().equals(owner)) continue;
+        for (SiteRec r : mounts(d, owner, console)) {
+            if (mounts.size() >= 40) break;
             CompoundTag e = new CompoundTag();
             e.putLong("mount", r.pos().asLong());
+            e.putString("name", padKind(d, r) + " " + (mounts.size() + 1));
+            e.putInt("away", (int) Math.sqrt(r.pos().distSqr(p.blockPosition())));
             Vehicle v = d.vehicleOnMount(r.pos());
             Vehicle ship = Big.ship(d, r.pos(), owner);
-            e.putString("vehicle", v == null ? "" : Big.ANVIL.equals(v.type) && ship != null ? nameOf(v) + " + " + nameOf(ship) : nameOf(v));
+            e.putString("vehicle", v == null ? ship == null ? "" : nameOf(ship) : Big.ANVIL.equals(v.type) && ship != null ? nameOf(v) + " + " + nameOf(ship) : nameOf(v));
             Flight f = d.activeFlightAt(r.pos());
             if (f != null) e.putUUID("flight", f.id);
             CompoundTag st = SpaceApi.launch.status(p.server, r.pos());
             ListTag lines = st.getList("lines", 8).copy();
-            if (lines.isEmpty()) lines.add(StringTag.valueOf(f != null ? "Launch running."
-                    : v == null ? "No rocket on this mount: right-click the mount to build one." : v.state.name().toLowerCase(Locale.ROOT).replace('_', ' ')));
+            if (lines.isEmpty() && f != null) lines.add(StringTag.valueOf("Launch running."));
             e.put("lines", lines);
+            String why = f != null ? "A launch is running here." : SpaceApi.launch.poll(p, r.pos());
+            e.putString("why", why);
+            e.put("step", net.indcomplex.space.site.MountMenu.consoleStep(p, d, r.pos(), owner));
+            if (v != null && f == null) {
+                boolean big = Big.ANVIL.equals(v.type);
+                if (big || net.indcomplex.space.site.Mission.of(p.server, d, r.pos(), owner).equals(net.indcomplex.space.site.Mission.CREW))
+                    e.putString("warn", net.indcomplex.space.crew.MountCrew.unpaid(p, r.pos(), owner, big, SpaceApi.money.accepted(p.server, owner).getString("kind")));
+            }
             mounts.add(e);
         }
         CompoundTag t = new CompoundTag();
         t.put("mounts", mounts);
         return t;
     }
+
+    /** Opens the mount screen from the console; it works as far from the mount as the screen itself does. */
+    private static String openMount(ServerPlayer p, BlockPos mount) {
+        int away = (int) Math.sqrt(mount.distSqr(p.blockPosition()));
+        if (away >= net.indcomplex.space.site.SiteNumbers.USE_REACH || !p.serverLevel().isLoaded(mount))
+            return "That mount is " + away + " blocks away, at " + mount.toShortString() + ": walk up to it and right-click it.";
+        SpaceNet.mountHandler.handle(p, mount, "open", new CompoundTag());
+        return "The mount screen is open.";
+    }
+    /** Fleet, "Build a rocket": the nearest empty mount. */
+    private static String fleetAct(ServerPlayer p, String owner, BlockPos console, String act, CompoundTag data) {
+        if (!act.equals("build")) return "That button does nothing here.";
+        SpaceData d = SpaceData.get(p.server);
+        List<SiteRec> l = mounts(d, owner, console);
+        if (l.isEmpty()) return "You have no Launch Mount: Hartmann Machine Tools sells it (Market tablet). Place it on this land.";
+        for (SiteRec r : l) if (!net.indcomplex.space.site.Assembly.holds(d, r.pos(), owner)) return openMount(p, r.pos());
+        return "Every mount of yours holds a rocket already: open one on the Launch tab.";
+    }
+
     private static String launchAct(ServerPlayer p, String owner, BlockPos console, String act, CompoundTag data) {
         BlockPos mount = BlockPos.of(data.getLong("mount"));
         SiteRec r = SpaceData.get(p.server).piece(mount);
         if (r == null || !r.piece().equals("launch_mount") || !r.owner().equals(owner)) return "That launch mount is not yours anymore.";
+        if (act.equals("open")) return openMount(p, mount);
         if (!Space.enabled() && !act.equals("abort")) return "Rockets are switched off on this server, so nothing can launch.";
         return switch (act) {
             case "poll" -> { String s = SpaceApi.launch.poll(p, mount); yield s.isEmpty() ? "All stations are go." : s; }
             case "go" -> { String s = SpaceApi.launch.go(p, mount); yield s.isEmpty() ? "Countdown started. Press Watch live to see it." : s; }
+            case "load", "test" -> net.indcomplex.space.site.MountMenu.consoleAct(p, SpaceData.get(p.server), mount, owner, act);
             case "abort" -> { String s = SpaceApi.launch.abort(p, mount); yield s.isEmpty() ? "Countdown stopped. Nothing was lost." : s; }
             default -> "That button does nothing here.";
         };
@@ -225,7 +274,7 @@ public final class ConsoleServer {
             if (best == null || (f.active() && !best.active()) || (f.active() == best.active() && f.startTick > best.startTick)) best = f;
         }
         if (best == null) {
-            p.displayClientMessage(Component.literal("No launch to show yet: place a Launch Mount and a Landing Pad on your land, build a Cricket on the mount and press HOP."), false);
+            p.displayClientMessage(Component.literal("No launch to show yet: place a Launch Mount and a Landing Pad on your land, then right-click the mount and choose the Cricket."), false);
             return 0;
         }
         watch(p, best.id);

@@ -88,7 +88,6 @@ public final class Contracts {
             "ironvale_defense 3: exo_helmet 1 3, exo_chestplate 1 2, power_cell 2 6, sentry_turret_housing 2 5, stealth_inlet_duct 1 2, attack_helicopter 1 1, transport_helicopter 1 1",
             "bayside_shipyard 3: patrol_boat 1 1, generator_set_m 1 2",
             "skyfield_robotics 3: shop_robot 1 2, sensor_suite 1 2, automation_module 2 4",
-            "orbital_launch_services 4: orbital_rocket 1 1",
             "ironvale_defense 4: stealth_jet 1 1, heavy_lift_helicopter 1 1"};
     static {
         for (String l : MORE) {
@@ -138,18 +137,24 @@ public final class Contracts {
         p("lockdown_switch", 4, 16, "fdpa", 2, -1);
     }
 
-    public static final String USED = "Orders take new goods only, this one has been used.";
+    public static final String USED = "Orders do not take used goods or imported parts.";
     /** a vehicle item that was placed before: packUp and wreckStack put the hull (stampHealth) on it, a freshly built one has nothing */
     public static boolean used(ItemStack s) { return s.getItem() instanceof net.indcomplex.vehicles.VehicleItem && s.has(net.minecraft.core.component.DataComponents.CUSTOM_DATA)
             || net.indcomplex.airdef.AirDef.isUsed(s); }   // 042 airdef: radars, launchers and rounds that were set up before
-    /** the player is short of this item and carries a used one of it */
+    /** used, or bought as an import: it can be built into something, but handing it in as it is would pay an order's fee for no work */
+    public static boolean refused(ItemStack s) { return used(s) || net.indcomplex.managerbuy.Supplies.isImport(s); }
+    /** For the check: does this board ever ask for it? */
+    public static boolean asks(String item) {
+        return POOL.stream().anyMatch(x -> x.item.equals(item)) || QUICK.stream().anyMatch(x -> Prices.ind(x).equals(item)) || EXPORTS.stream().anyMatch(x -> Prices.ind((String) x[0]).equals(item));
+    }
+    /** the player is short of this item and carries a used or imported one of it */
     public static boolean onlyUsed(ServerPlayer p, String item, int minGrade, int qty) {
         if (count(p, item, minGrade) >= qty) return false;
-        for (int i = 0; i < p.getInventory().getContainerSize(); i++) { ItemStack s = p.getInventory().getItem(i); if (used(s) && Prices.idOf(s.getItem()).equals(item)) return true; }
+        for (int i = 0; i < p.getInventory().getContainerSize(); i++) { ItemStack s = p.getInventory().getItem(i); if (refused(s) && Prices.idOf(s.getItem()).equals(item)) return true; }
         return false;
     }
     public static boolean matches(ItemStack s, String item, int minGrade) {
-        if (s.isEmpty() || used(s) || !Prices.idOf(s.getItem()).equals(item)) return false;
+        if (s.isEmpty() || refused(s) || !Prices.idOf(s.getItem()).equals(item)) return false;
         if (net.indcomplex.pharmalab.PharmaLab.unreleased(s, item)) return false;
         if (minGrade < 0) return true;
         Integer g = s.get(Machines.GRADE.get());
@@ -275,7 +280,7 @@ public final class Contracts {
         return Math.max(oldRaw(pl, kind, qty, mult, now), goods);
     }
     /** For checks: one full board of its own (the live board is not touched). */
-    static ContractBoard scratch(MinecraftServer s, long day, int firstId) { ContractBoard b = new ContractBoard(); b.nextId = firstId; generate(s, b, day); return b; }
+    public static ContractBoard scratch(MinecraftServer s, long day, int firstId) { ContractBoard b = new ContractBoard(); b.nextId = firstId; generate(s, b, day); return b; }
     /** Milliseconds for one full day's orders on an empty scratch board (the live board is not touched). */
     static long timeGenerate(MinecraftServer s, long day) {
         long t = System.nanoTime();
@@ -297,6 +302,18 @@ public final class Contracts {
         if (floor > 0) neu = Math.max(neu, (long) Math.ceil(floor * 1.15 / 100) * 100);
         return new long[]{pl.minQ, old, neu};
     }
+    /** For the check: the smallest budget a board order of exactly this many can have today (lowest roll), 0 = the board never asks for so many. */
+    public static long leastBudget(String item, int qty, long now) {
+        long least = 0;
+        for (Pool p : POOL) {
+            if (!p.item.equals(item) || qty < p.minQ || qty > p.maxQ) continue;
+            long b = rounded(newRaw(p, ContractBoard.BID, qty, 1.35, now));
+            if (net.indcomplex.clients.Clients.on() && ContractSections.of(item).equals("electronics"))
+                b = net.indcomplex.clients.ClientMath.boosted(b, item, qty, p.minGrade >= 0 && FabMade.item(item), now / ContractBoard.DAY);
+            if (least == 0 || b < least) least = b;
+        }
+        return least;
+    }
     private static long rounded(double raw) {
         long step = raw > 5000 ? 100 : raw > 500 ? 10 : 5;
         return Math.max(step, Math.round(raw / step) * step);
@@ -316,7 +333,7 @@ public final class Contracts {
     /** The budget a new bid order of this size would get today, at the middle roll. */
     public static long freshBudget(String item, int qty, int tier, long now) { return samplePay(item, qty, tier, now)[2]; }
     /** False for ships, launches, medicine, aircraft and other orders that have their own places. */
-    public static boolean plainOrder(String item) { return OrderSlots.group(item) == null && OrderPay.ship(item) == null && !OrderPay.special(item) && !satellite(item); }
+    public static boolean plainOrder(String item) { return !net.indcomplex.satellite.Retired.is(item) && OrderSlots.group(item) == null && OrderPay.ship(item) == null && !OrderPay.special(item) && !satellite(item); }
     /** True when a machine job gives this item a quality grade. */
     public static boolean graded(String item) {
         for (var j : net.indcomplex.machine.Jobs.all()) if (j.graded() && net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(j.result().getItem()).toString().equals(item)) return true;
@@ -357,20 +374,23 @@ public final class Contracts {
         }
         // the places of their own (medicine, clean-room equipment, ships, aircraft), first, so an older world has them at once
         for (OrderSlots.Group g : OrderSlots.Group.values()) made = slots(b, r, now, made, max, g);
+        // 043: finished satellites, handed in (one order per customer)
+        for (String[] o : net.indcomplex.satellite.SatOrders.missing(b, r)) if (made < max && Prices.priced(o[1])) { b.contracts.add(make(r, new Pool(o[1], 1, 2, o[0], 3, -1), ContractBoard.BID, now, b)); made++; }
         // bid contracts: keep some open in every tier
         guard = 0;
         int[] have = new int[OPEN_BIDS.length];
-        for (var c : b.contracts) if (c.state == ContractBoard.S_BIDDING && c.mark.isEmpty() && c.kind != ContractBoard.QUICK && c.kind != ContractBoard.EXPORT && OrderSlots.group(c.item) == null && !net.indcomplex.clients.Customers.is(c.issuer)) have[Math.min(c.tier, 4)]++;
+        for (var c : b.contracts) if (c.state == ContractBoard.S_BIDDING && c.mark.isEmpty() && c.kind != ContractBoard.QUICK && c.kind != ContractBoard.EXPORT && !net.indcomplex.satellite.SatOrders.is(c.issuer) && OrderSlots.group(c.item) == null && !net.indcomplex.clients.Customers.is(c.issuer)) have[Math.min(c.tier, 4)]++;
         for (int tier = 0; tier < OPEN_BIDS.length; tier++) {
             List<Pool> pick = new ArrayList<>();
             for (Pool pl : POOL) if (pl.tier == tier && Prices.priced(pl.item) && !net.indcomplex.core.Lanes.hidden(pl.item)
+                    && (!satellite(pl.item) || net.indcomplex.core.Lanes.on(net.indcomplex.satellite.Satellites.LANE))   // 043: nobody can build one while it is off
                     && OrderSlots.group(pl.item) == null && (!OrderPay.special(pl.item) || OrderPay.equipped(s, null, pl.item))) pick.add(pl);
             if (!net.indcomplex.core.Lanes.on("command")) pick.removeIf(pl -> pl.item.endsWith(":command_console") || pl.item.endsWith(":video_wall_panel") || pl.item.endsWith(":lockdown_switch"));   // switched off: no new orders
             Collections.shuffle(pick, r);
             for (int pass = 0; pass < 2; pass++) for (Pool pl : pick) {   // first pass: only what was not on the board in the last two days
                 if (have[tier] >= OPEN_BIDS[tier] || made >= max) break;
                 boolean dup = false;
-                for (var c : b.contracts) if (c.mark.isEmpty() && (pass == 0 || c.state == ContractBoard.S_BIDDING) && c.kind != ContractBoard.QUICK && c.kind != ContractBoard.EXPORT && c.item.equals(pl.item) && !net.indcomplex.clients.Customers.is(c.issuer)) { dup = true; break; }
+                for (var c : b.contracts) if (c.mark.isEmpty() && !net.indcomplex.satellite.SatOrders.is(c.issuer) && (pass == 0 || c.state == ContractBoard.S_BIDDING) && c.kind != ContractBoard.QUICK && c.kind != ContractBoard.EXPORT && c.item.equals(pl.item) && !net.indcomplex.clients.Customers.is(c.issuer)) { dup = true; break; }
                 if (dup) continue;
                 b.contracts.add(make(r, pl, ContractBoard.BID, now, b)); have[tier]++; made++;
             }
@@ -447,6 +467,30 @@ public final class Contracts {
         return "meridian_motors";
     }
 
+    private static void fail(MinecraftServer s, ContractBoard b, EconData d, ContractBoard.Contract c, long now, String how) {
+        end(c, ContractBoard.S_FAILED, now);
+        if (c.winner != null && !c.excused.contains(c.winner)) net.indcomplex.progress.Feed.failed(s, c);
+        if (c.winner != null && !c.excused.contains(c.winner)) {   // excused: taken before the recipe moved
+            int pen = penalty(c);
+            d.rep.put(c.winner, Math.max(0, d.rep(c.winner) - pen));
+            Bank.tell(s, c.winner, "Contract #" + c.id + how + ", -" + pen + " reputation.", false);
+        }
+        b.setDirty();
+        d.setDirty();
+    }
+    /** 043 crew: what giving up a won contract costs, the same as not delivering it in time. */
+    public static int penalty(ContractBoard.Contract c) { return c.winner == null || c.excused.contains(c.winner) ? 0 : 3 + c.tier; }
+    /** The winner gives up a contract. "" = done, else why not. */
+    public static String drop(MinecraftServer s, UUID who, int cid) {
+        ContractBoard b = ContractBoard.get(s);
+        ContractBoard.Contract c = b.find(cid);
+        if (c == null || c.state != ContractBoard.S_AWARDED) return "That contract is not open any more.";
+        if (!who.equals(c.winner)) return "Only the one who won it can drop it.";
+        if (c.delivered > 0 || net.indcomplex.ship.Ship.inTransit(s, c.id) || net.indcomplex.ship.Ship.arrivedFor(s, c.id)) return "Its goods are already on the way.";
+        fail(s, b, EconData.get(s), c, Bank.now(s), " was dropped");
+        return "";
+    }
+
     // ------------------------------------------------------------------ tick
 
     public static void tick(MinecraftServer s) {
@@ -458,14 +502,9 @@ public final class Contracts {
             else if (c.kind != ContractBoard.QUICK && c.state == ContractBoard.S_BIDDING && now >= c.closeAt) { close(s, b, d, c, now); b.setDirty(); }
             else if (c.state == ContractBoard.S_LOADED && now >= c.closeAt) { payExport(s, b, d, c, now, "no ship came, the dock paid out on the fallback timer"); }
             else if (c.state == ContractBoard.S_AWARDED && now > c.deliverBy && !net.indcomplex.ship.Ship.arrivedFor(s, c.id)) {
-                end(c, ContractBoard.S_FAILED, now);
-                if (c.winner != null && !c.excused.contains(c.winner)) net.indcomplex.progress.Feed.failed(s, c);
-                if (c.winner != null && !c.excused.contains(c.winner)) {   // excused: taken before the recipe moved
-                    int pen = 3 + c.tier;
-                    d.rep.put(c.winner, Math.max(0, d.rep(c.winner) - pen));
-                    Bank.tell(s, c.winner, "Contract #" + c.id + " was NOT delivered in time: cancelled, -" + pen + " reputation.", false);
-                }
-                b.setDirty();
+                net.indcomplex.shipyard.YardDeals.failed(s, c);   // 043 yard: a country takes its step payments back
+                net.indcomplex.defense.industry.DefenseContracts.failed(s, c);   // 043 defense_industry: takes signing advance back
+                fail(s, b, d, c, now, " was NOT delivered in time: cancelled");
             }
         }
         boolean removed = b.contracts.removeIf(c -> c.endedAt > 0 && now - c.endedAt > 2 * ContractBoard.DAY);
@@ -473,7 +512,7 @@ public final class Contracts {
         Stocks.tick(s, day);
         DockLabel.refresh(s);
         if (b.lastDay != day || open(b, false) < 66 || (open(b, true) < 22 && quickToday(b, day) < QUICK_PER_DAY) || openExport(b) < 12
-                || slotShort(b)) { b.lastDay = day; b.filling = true; }
+                || slotShort(b) || net.indcomplex.satellite.SatOrders.shortOf(b)) { b.lastDay = day; b.filling = true; }
     }
 
     private static void end(ContractBoard.Contract c, int state, long now) { c.state = state; c.endedAt = now; }
@@ -519,6 +558,7 @@ public final class Contracts {
         if (!ours && rb != null) c.winnerName = net.indcomplex.prog3.Rivals.name(s, rb, c.winnerName);
         net.indcomplex.news.News.contractClosed(s, c, rv, rb);
         net.indcomplex.manage.Crew.bidClosed(s, c.id, c.qty + "x " + item, c.state == ContractBoard.S_AWARDED);
+        if (c.state == ContractBoard.S_AWARDED) net.indcomplex.chain.ChainNet.autoStart(s, c);
     }
 
     /** Pay out an awarded/quick contract after items were taken. */
@@ -585,7 +625,7 @@ public final class Contracts {
         ContractBoard b = ContractBoard.get(p.server);
         String id = Prices.idOf(payload.getItem());
         for (var c : b.contracts) {
-            if (c.kind == ContractBoard.ORBITAL && c.state == ContractBoard.S_AWARDED && p.getUUID().equals(c.winner) && c.item.equals(id)) {
+            if ((c.kind == ContractBoard.ORBITAL || net.indcomplex.satellite.Retired.handIn(p.server, c.id)) && c.state == ContractBoard.S_AWARDED && p.getUUID().equals(c.winner) && c.item.equals(id)) {
                 complete(p, c); b.setDirty();
                 return;
             }

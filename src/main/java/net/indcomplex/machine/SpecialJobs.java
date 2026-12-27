@@ -19,14 +19,14 @@ public final class SpecialJobs {
             // aircraft
             "fighter_jet", "stealth_jet", "helicopter", "attack_helicopter", "transport_helicopter", "heavy_lift_helicopter",
             // engines and space
-            "jet_engine", "rocket_engine", "orbital_rocket", "fuel_tank", "payload_fairing", "recon_satellite", "comms_satellite", "gps_satellite",
+            "jet_engine", "rocket_engine", "fuel_tank", "payload_fairing", "recon_satellite", "comms_satellite", "gps_satellite",
             // ships
             "patrol_boat", "gunboat", "cargo_freighter",
             // medicine
             "street_adrenaline", "combat_stims", "black_tar", "tablet_press", "blister_packer", "centrifuge", "chromatography_column",
             "bioreactor_vessel", "lyophilizer", "cleanroom_air_handler", "sterile_filling_line", "hepa_filter_bank",
             // munitions
-            "tactical_missile", "solid_rocket_motor", "guidance_unit", "warhead", "rpg_rocket", "frag_grenade", "grenade_40mm", "cannon_shell", "anti_ship_missile",
+            "tactical_missile", "solid_rocket_motor", "guidance_unit", "warhead", "rpg_rocket", "frag_grenade", "grenade_40mm", "cannon_shell", "anti_ship_missile", "cruise_missile",
             // road vehicles
             "pickup_truck", "forklift", "apc", "car_hatchback", "car_sedan", "car_pickup", "car_van", "car_box_truck", "car_sports", "car_police",
             // second move: defense equipment
@@ -49,6 +49,7 @@ public final class SpecialJobs {
 
     /** A saved job this machine no longer runs: retired, or now another kind of machine. */
     public static boolean moved(MachineType type, Job j) {
+        if (j != null && Jobs.LEGACY.contains(j.id()) && j.kind() == type.kind && j.minTier() <= type.tier) return false;
         return j != null && (Jobs.retired(j.id()) != null || j.kind() != type.kind || j.minTier() > type.tier);
     }
     /** Where the item is made now: a machine name, or the shipyard for ships. */
@@ -59,6 +60,7 @@ public final class SpecialJobs {
     /** One sentence for a chat message about a job that left a machine. */
     public static String movedText(Job j) {
         Item it = j.output().get();
+        if (net.indcomplex.satellite.Retired.is(new net.minecraft.world.item.ItemStack(it))) return "Orbital Rockets are not made any more. This one is finished, then the cell is free.";
         return new net.minecraft.world.item.ItemStack(it).getHoverName().getString() + " is not made here any more. Now made on: " + madeWhere(it) + ".";
     }
 }

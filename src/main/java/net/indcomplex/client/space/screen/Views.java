@@ -72,9 +72,11 @@ final class Views {
         @Override public String title() { return "Fleet"; }
         @Override public void draw(GuiGraphics g, Font font, CompoundTag s, int x, int y, int w, int h, int mx, int my) {
             ListTag rows = s.getList("rows", Tag.TAG_COMPOUND);
+            Ui.button(g, font, x + 2, y + h - 16, 110, "Build a rocket", false, mx, my);
+            Ui.line(g, font, "on your nearest empty Launch Mount", x + 118, y + h - 13, w - 120, GREY);
+            h -= 20;
             if (rows.isEmpty()) {
                 Ui.line(g, font, "No rockets yet.", x + 2, y + 4, w, WHITE);
-                Ui.line(g, font, "Right-click a Launch Mount on your land to build one.", x + 2, y + 16, w, GREY);
                 return;
             }
             int shown = Math.max(1, h / 24);
@@ -85,6 +87,11 @@ final class Views {
                 Ui.line(g, font, r.getString("name") + "  -  " + words(r.getString("state")), x + 2, ry, w, WHITE);
                 Ui.line(g, font, r.getInt("flights") + " flights, " + r.getInt("landings") + " good landings, stands at " + r.getString("at"), x + 2, ry + 11, w, GREY);
             }
+        }
+        @Override public boolean click(CompoundTag s, double mx, double my, int x, int y, int w, int h, BiConsumer<String, CompoundTag> send) {
+            if (!Ui.over(mx, my, x + 2, y + h - 16, 110)) return false;
+            send.accept("build", new CompoundTag());
+            return true;
         }
     }
 
@@ -131,39 +138,73 @@ final class Views {
         @Override public String title() { return "Launch"; }
         private record Btn(int x, int y, int w, String label, String act, CompoundTag mount) {}
         private final List<Btn> btns = new ArrayList<>();
+        private record Row(int x, int y, int w, long mount) {}
+        private final List<Row> rows = new ArrayList<>();
+        private long picked = Long.MIN_VALUE;
         @Override public void draw(GuiGraphics g, Font font, CompoundTag s, int x, int y, int w, int h, int mx, int my) {
             btns.clear();
+            rows.clear();
             ListTag mounts = s.getList("mounts", Tag.TAG_COMPOUND);
             if (mounts.isEmpty()) {
                 Ui.line(g, font, "No Launch Mount on this land.", x + 2, y + 4, w, WHITE);
                 Ui.line(g, font, "Place one (Hartmann sells it) on the same deed as this console.", x + 2, y + 16, w, GREY);
                 return;
             }
-            // one mount per page; the wheel turns pages
-            int i = from(mounts.size(), 1);
-            CompoundTag m = mounts.getCompound(i);
-            String head = (m.getString("vehicle").isEmpty() ? "Empty mount" : m.getString("vehicle"))
-                    + (mounts.size() > 1 ? "  (mount " + (i + 1) + " of " + mounts.size() + ", scroll for more)" : "");
-            Ui.line(g, font, head, x + 2, y + 2, w, WHITE);
-            ListTag lines = m.getList("lines", Tag.TAG_STRING);
+            int lw = Math.min(150, w * 2 / 5), shown = Math.max(1, (h - 12) / 26), i0 = from(mounts.size(), shown);
+            int at = 0;
+            for (int i = 0; i < mounts.size(); i++) if (mounts.getCompound(i).getLong("mount") == picked) at = i;
+            for (int i = i0; i < mounts.size() && i < i0 + shown; i++) {
+                CompoundTag m = mounts.getCompound(i);
+                int ry = y + (i - i0) * 26;
+                g.fill(x, ry, x + lw, ry + 24, i == at ? 0xFF2A5F8C : mx >= x && mx < x + lw && my >= ry && my < ry + 24 ? 0xE0364C62 : 0xC01B2A3A);
+                Ui.line(g, font, m.getString("name"), x + 4, ry + 3, lw - 8, WHITE);
+                Ui.line(g, font, m.getString("vehicle").isEmpty() ? "empty, " + m.getInt("away") + " blocks away" : m.getString("vehicle"), x + 4, ry + 13, lw - 8, GREY);
+                rows.add(new Row(x, ry, lw, m.getLong("mount")));
+            }
+            if (mounts.size() > shown) Ui.line(g, font, (i0 + 1) + " to " + Math.min(mounts.size(), i0 + shown) + " of " + mounts.size() + " (wheel)", x + 4, y + h - 10, lw - 8, GOLD);
+            CompoundTag m = mounts.getCompound(at);
+            int px = x + lw + 8, pw = w - lw - 10;
+            boolean empty = m.getString("vehicle").isEmpty(), flying = m.hasUUID("flight");
+            String why = m.getString("why");
+            Ui.line(g, font, m.getString("name") + " at " + net.minecraft.core.BlockPos.of(m.getLong("mount")).toShortString(), px, y + 2, pw, WHITE);
+            List<String> say = new ArrayList<>();
+            say.add(empty ? "No rocket here yet." : m.getString("vehicle") + (flying ? ": launch running." : why.isEmpty() ? ": ready to launch." : ": not ready."));
+            CompoundTag step = m.getCompound("step");
+            boolean dry = !step.getString("text").isEmpty();      // then that line says it all, with what you carry
+            if (dry && why.startsWith("Not fuelled")) why = step.getString("text");
+            if (!empty && !flying && !why.isEmpty()) say.add(why);
+            if (dry && !say.contains(step.getString("text"))) say.add(step.getString("text"));
+            String warn = m.getString("warn"), label = flying ? "" : step.getString("label");
+            if (!flying && !warn.isEmpty()) say.add(warn);
+            int room = label.isEmpty() ? 36 : 54;       // the next step has its own row above the other buttons
+            for (Tag t : m.getList("lines", Tag.TAG_STRING)) if (!say.contains(t.getAsString()) && !(dry && t.getAsString().startsWith("Not fuelled"))) say.add(t.getAsString());
             int ly = y + 15;
-            for (int k = 0; k < lines.size() && ly < y + h - 26; k++)
-                for (var part : font.split(net.minecraft.network.chat.Component.literal(lines.getString(k)), w - 4)) {
-                    if (ly >= y + h - 26) break;
-                    g.drawString(font, part, x + 2, ly, BLUE, false);
+            for (int k = 0; k < say.size(); k++)
+                for (var part : font.split(net.minecraft.network.chat.Component.literal(say.get(k)), pw)) {
+                    if (ly >= y + h - room) { if (ly < y + h - room + 10) { Ui.line(g, font, "Open the mount for the rest.", px, ly, pw, GREY); ly = y + h; } break; }
+                    g.drawString(font, part, px, ly, k == 0 ? empty || !why.isEmpty() && !flying ? GOLD : BLUE : !flying && (k == 1 && !why.isEmpty() || say.get(k).equals(warn)) ? GOLD : BLUE, false);
                     ly += 10;
                 }
-            String[][] names = m.hasUUID("flight") ? new String[][] {{"Watch live", "watch"}, {"Abort", "abort"}}
-                    : new String[][] {{"Poll stations", "poll"}, {"Launch", "go"}};
-            int bx = x + 2;
-            for (String[] n : names) {
-                int bw = font.width(n[0]) + 14;
-                btns.add(new Btn(bx, y + h - 16, bw, n[0], n[1], m));
-                Ui.button(g, font, bx, y + h - 16, bw, n[0], false, mx, my);
-                bx += bw + 6;
+            String[][] names = flying ? new String[][] {{"Watch live", "watch"}, {"Abort", "abort"}, {"Open this mount", "open"}}
+                    : new String[][] {{empty ? "Build a rocket" : "Open this mount", "open"}, {"Launch", why.isEmpty() ? "go" : ""}};
+            int bx = px;
+            if (!label.isEmpty()) names = new String[][] {{label, step.getString("act")}, names[0], names[1]};
+            for (int k = 0; k < names.length; k++) {
+                String[] n = names[k];
+                boolean own = !label.isEmpty() && k == 0;
+                int bw = font.width(n[0]) + 14, by = y + h - (own ? 34 : 16);
+                if (n[1].isEmpty()) {
+                    g.fill(bx, by, bx + bw, by + Ui.H, 0xFF20262E);
+                    g.drawString(font, n[0], bx + 7, by + 3, 0xFF6A7480, false);
+                } else {
+                    btns.add(new Btn(bx, by, bw, n[0], n[1], m));
+                    Ui.button(g, font, bx, by, bw, n[0], false, mx, my);
+                }
+                if (!own) bx += bw + 6;
             }
         }
         @Override public boolean click(CompoundTag s, double mx, double my, int x, int y, int w, int h, BiConsumer<String, CompoundTag> send) {
+            for (Row r : rows) if (mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + 24) { picked = r.mount; return true; }
             for (Btn b : btns) {
                 if (!Ui.over(mx, my, b.x, b.y, b.w)) continue;
                 if (b.act.equals("watch")) PacketDistributor.sendToServer(new SpaceNet.ReplayReq(b.mount.getUUID("flight")));

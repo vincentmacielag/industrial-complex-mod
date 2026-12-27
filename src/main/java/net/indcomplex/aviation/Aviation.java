@@ -26,6 +26,7 @@ public final class Aviation {
 
     public static void init(IEventBus modBus) {
         AirCraft.init();
+        AtcService.init();
         PavingCheck.init();
         NeoForge.EVENT_BUS.addListener(Airports::onTick);
         NeoForge.EVENT_BUS.addListener(Aviation::dealer);

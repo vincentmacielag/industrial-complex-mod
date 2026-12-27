@@ -347,17 +347,21 @@ public class CrewMember extends PathfinderMob implements Staff {
         if (land == null) return;
         List<AmmoDumpBE> dumps = new ArrayList<>();
         CompoundDevice low = null;
+        boolean carried = net.indcomplex.garrison.AmmoRunner.working(sl, land) > 0;
         for (CompoundDevice d : Compounds.owned(sl, owner)) {
             if (!land.contains(d.devicePos())) continue;
             if (d instanceof AmmoDumpBE b) dumps.add(b);
+            else if (carried && d instanceof net.indcomplex.airdef.AirSupply.Launcher) continue;   // 043: the loaders bring those
             else if (!d.ammoTypes().isEmpty() && d.ammoFill() < 0.5f && (low == null || d.ammoFill() < low.ammoFill())) low = d;
         }
         if (low == null || dumps.isEmpty()) return;
         for (Item it : low.ammoTypes()) for (AmmoDumpBE b : dumps) {
             int n = Math.min(Math.min(low.ammoSpace(it), it.getDefaultMaxStackSize()), b.stock.getOrDefault(it, 0));
             if (n <= 0) continue;
-            int out = b.take(it, n), in = low.addAmmo(it, out);
-            if (in < out) b.put(it, out - in);
+            net.minecraft.world.item.ItemStack out = b.takeStack(it, n, true);
+            int in = low.addAmmo(it, out.getCount());
+            out.shrink(in);
+            if (!out.isEmpty()) b.putStack(out);
             if (in > 0) return;
         }
         report("empty", "The ammo dump has nothing left for the weapon at " + low.devicePos().toShortString() + ".", 72000);

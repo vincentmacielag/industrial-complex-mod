@@ -45,7 +45,7 @@ public final class BigLaunch {
         l.add((home ? "Ship catch chance: " : "Booster catch chance: ") + Outcome.pct(o.landing()) + " (a perfect one starts at 97%).");
         if (o.grade() == 1) l.add("  -2%: your worst rocket engine is grade B.");
         if (o.grade() >= 2) l.add("  -10%: a rocket engine is grade C.");
-        if (!o.staticFired()) l.add("  -15%: no static fire. Press Static fire on the mount first.");
+        if (!o.staticFired()) l.add("  -15%: no static fire. Press Static fire first.");
         if (!o.serviced()) l.add("  -10%: not serviced since the last flight.");
         if (o.thunder()) l.add("  -8%: thunderstorm. Wait for it to pass.");
         if (o.goodLandings() > 0) l.add("  +" + Outcome.pct(0.005 * Math.min(5, o.goodLandings())) + ": caught " + o.goodLandings() + (o.goodLandings() == 1 ? " time" : " times") + " before.");
@@ -70,7 +70,7 @@ public final class BigLaunch {
         String sb = LaunchControl.busy(s, d, ship, false);
         if (!sb.isEmpty()) return "Argosy: " + sb;
         if (ship.state != Vehicle.State.READY) return "The Argosy is not ready: finish it or service it first.";
-        if (!v.staticFired) return "The stack needs a passed static fire first: press Static fire on the mount.";
+        if (!v.staticFired) return "The stack needs a passed static fire first: press Static fire.";
         String fuel = fuel(v);
         if (!fuel.isEmpty()) return fuel;
         for (Assembly.Need n : Assembly.needs(d, v.mountPos, v.owner, Big.ANVIL))
@@ -124,7 +124,9 @@ public final class BigLaunch {
         l.addAll(oddsLines(ascentOdds(s, v, ship), false));
         CompoundTag offer = SpaceApi.money.accepted(s, v.owner);
         if (offer.isEmpty() || !Big.HEAVY.equals(offer.getString("kind")))
-            l.add("No Heavy job accepted: this flight earns nothing. Accept one at your Flight Console.");
+            l.add(net.indcomplex.moon2.Kinds.crewOrbit(offer.getString("kind")) ? "Crew job accepted: it pays when a player rides the Argosy to orbit."
+                    : net.indcomplex.moon2.Kinds.crewMoon(offer.getString("kind")) ? "Crew job accepted: it pays when a player of yours lands on the Moon."
+                    : "No job for this rocket accepted: this flight earns nothing. Accept one at your Flight Console.");
         else for (var x : SpaceApi.money.quote(s, v.owner).getList("lines", net.minecraft.nbt.Tag.TAG_STRING)) l.add(x.getAsString());
         return l;
     }
@@ -196,7 +198,7 @@ public final class BigLaunch {
         Vehicle ship = inOrbit(d, mount, owner);
         if (ship == null) return l;
         String no = checkHome(s, d, mount, owner);
-        l.add(no.isEmpty() ? "Argosy in orbit: right-click the Launch Mount and press BRING SHIP HOME." : "Argosy in orbit. " + no);
+        l.add(no.isEmpty() ? "Argosy in orbit: right-click the Launch Mount and press Bring ship home." : "Argosy in orbit. " + no);
         l.add("At stake: Argosy " + cash(AssemblyCost.value(Big.ARGOSY)) + " with its assembly (lost if it breaks up or misses).");
         l.addAll(oddsLines(returnOdds(s, ship), true));
         l.add("The flight home takes about " + BigPath.RETURN_DONE / 20 / 60 + " minutes and cannot be stopped.");

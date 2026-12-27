@@ -316,6 +316,7 @@ public class NpcShip extends ShipBase {
         if (DeckPhysics.DBG) LOG.info("NPCSHIP #{} hurt() by {} direct={} attacker={}", getId(), s.getMsgId(), s.getDirectEntity() == null ? "-" : s.getDirectEntity().getType().builtInRegistryHolder().key().location().getPath(), s.getEntity() == null ? "-" : s.getEntity().getName().getString());
         if (s.getEntity() instanceof Player pl && !pl.getAbilities().instabuild && level() instanceof ServerLevel sl) {
             if (pl instanceof ServerPlayer gp) guardReportsStart(gp);
+            if (pl instanceof ServerPlayer gp) net.indcomplex.security.Wanted.because(gp, "you attacked a cargo ship");
             Hooks.alarm.raise(sl, pl.blockPosition(), pl, 48);
             LOG.info("NPCSHIP #{} hit by {} ({} via {}) -> alarm raised (the ship takes no damage)", getId(), pl.getName().getString(), s.getMsgId(), s.getDirectEntity() == null ? "-" : s.getDirectEntity().getType().builtInRegistryHolder().key().location().getPath());
         }
@@ -330,6 +331,7 @@ public class NpcShip extends ShipBase {
         if (forcing.containsKey(sp.getUUID())) return InteractionResult.CONSUME;
         forcing.put(sp.getUUID(), 100);
         guardReportsStart(sp);
+        net.indcomplex.security.Wanted.because(sp, "you broke into a cargo ship");
         Hooks.alarm.raise(sl, sp.blockPosition(), sp, 64);
         LOG.info("NPCSHIP #{} hold being forced by {}: alarm raised, wanted={}", getId(), sp.getName().getString(), Hooks.isWanted.is(sp));
         sp.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.forcing_hold", "Forcing the hold... stay close. Guards are coming!"), true);
@@ -404,6 +406,7 @@ public class NpcShip extends ShipBase {
         sl.playSound(null, blockPosition(), net.minecraft.sounds.SoundEvents.CHEST_OPEN, net.minecraft.sounds.SoundSource.NEUTRAL, 1f, 0.8f);
         p.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.hold_forced", "You cracked the hold and grabbed what you could!"), false);
         net.indcomplex.news.News.robbed(sl, p, "ship", out, blockPosition());
+        net.indcomplex.security.Wanted.because(p, "you robbed a cargo ship");
         Hooks.alarm.raise(sl, p.blockPosition(), p, 64);
         LOG.info("NPCSHIP #{} robbery done: alarm raised again, wanted={}", getId(), Hooks.isWanted.is(p));
     }

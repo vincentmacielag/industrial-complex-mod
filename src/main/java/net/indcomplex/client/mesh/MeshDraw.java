@@ -36,7 +36,7 @@ public final class MeshDraw {
     private static final float EYE_SLACK = 0.15f;
     // render thread only, so that drawing makes no garbage
     private static final Matrix4f BACK = new Matrix4f();
-    private static final Vector3f AT = new Vector3f(), N = new Vector3f();
+    private static final Vector3f N = new Vector3f();
     private static float zoom = 1;
 
     /** True for the normal view, where the camera is the origin. Menus and shader shadows look along parallel lines: nothing is left out there. */
@@ -83,17 +83,27 @@ public final class MeshDraw {
                 bend = (float) Math.sqrt(BACK.m30() * BACK.m30() + BACK.m31() * BACK.m31() + BACK.m32() * BACK.m32()) + part.reach();
             }
         }
+        int last = -1;
+        float nx = 0, ny = 1, nz = 0, ax = m.m00(), ay = m.m01(), az = m.m02(), bx = m.m10(), by = m.m11(), bz = m.m12(), cx = m.m20(), cy = m.m21(), cz = m.m22(), dx = m.m30(), dy = m.m31(), dz = m.m32();
         float ex = BACK.m30(), ey = BACK.m31(), ez = BACK.m32(), step = mesh.step;
+        boolean skins = Skin.on();
+        boolean shaded = MeshDebug.shade && Lanes.on("meshshade");
         for (Mesh.Group g : part.groups()) {
             Mesh.Material mat = g.mat();
             boolean lit = glow || (mat.flags() & Mesh.GLOW) != 0;
+            boolean clear = (mat.flags() & Mesh.CLEAR) != 0;
+            RenderType painted = skins && g.skin() != null && !lit ? g.skin().type() : null;   // null = no own picture, or it is still loading
+            short[] t = painted == null ? null : g.uv();
             r.sprite(mat.sprite());
             // brand paint only on plain white-tinted paint: never on lamps or parts the model colours itself
             int c = colour == WHITE && !lit && mat.tint() == WHITE ? r.tint(WHITE).color() : multiply(mat.tint(), colour);
+            if (t != null) c = colour;   // the picture has the material's own colour in it
             int light = lit ? LightTexture.FULL_BRIGHT : r.light();
             var s = r.current();
-            float u0 = s.getU(0), du = (s.getU(1) - u0) / 65535f, v0 = s.getV(0), dv = (s.getV(1) - v0) / 65535f;   // getU/getV only: look.py stubs the sprite
-            VertexConsumer vc = r.buffers().getBuffer((mat.flags() & Mesh.CLEAR) != 0
+            float u0 = s.getU(0), du = (s.getU(1) - u0) / 65535f, v0 = s.getV(0), dv = (s.getV(1) - v0) / 65535f;
+            int shadeWeight = shaded && painted == null && !lit && !clear ? Mesh.FULL_SHADE : 0;
+            int[] tones = g.tones(c, shadeWeight);
+            VertexConsumer vc = r.buffers().getBuffer(painted != null ? painted : clear
                     ? RenderType.entityTranslucentCull(TextureAtlas.LOCATION_BLOCKS) : RenderType.entityCutout(TextureAtlas.LOCATION_BLOCKS));
             short[] v = g.v();
             float[] p = g.planes();
@@ -101,9 +111,16 @@ public final class MeshDraw {
                 // turned away from the camera: the graphics card would throw it away, but only after all the work was done
                 if (cull && p[f] * ex + p[f + 1] * ey + p[f + 2] * ez - p[f + 3] < -margin - p[f + 4] * bend) continue;
                 for (int i = q; i < q + Mesh.STRIDE * 4; i += Mesh.STRIDE) {
-                    m.transformPosition(v[i] * step, v[i + 1] * step, v[i + 2] * step, AT);
-                    pose.transformNormal(v[i + 3] / 127f, v[i + 4] / 127f, v[i + 5] / 127f, N);
-                    vc.addVertex(AT.x, AT.y, AT.z, c, u0 + du * (v[i + 6] & 0xFFFF), v0 + dv * (v[i + 7] & 0xFFFF), OverlayTexture.NO_OVERLAY, light, N.x, N.y, N.z);
+                    float x = v[i] * step, y = v[i + 1] * step, z = v[i + 2] * step;
+                    int n0 = v[i + 3], normal = (n0 & 255) << 16 | (v[i + 4] & 255) << 8 | v[i + 5] & 255;
+                    if (normal != last) {
+                        if (normal == 0) { nx = 0; ny = 1; nz = 0; }
+                        else { pose.transformNormal((byte) n0 / 127f, v[i + 4] / 127f, v[i + 5] / 127f, N); nx = N.x; ny = N.y; nz = N.z; }
+                        last = normal;   // flat faces: once, not four times
+                    }
+                    float u = t == null ? u0 + du * (v[i + 6] & 0xFFFF) : (t[i / 4] & 0xFFFF) / 65535f;
+                    float w = t == null ? v0 + dv * (v[i + 7] & 0xFFFF) : (t[i / 4 + 1] & 0xFFFF) / 65535f;
+                    vc.addVertex(ax * x + bx * y + cx * z + dx, ay * x + by * y + cy * z + dy, az * x + bz * y + cz * z + dz, tones[n0 >> 8 & 255], u, w, OverlayTexture.NO_OVERLAY, light, nx, ny, nz);
                 }
                 MeshDebug.vertices += 4;
             }

@@ -130,7 +130,8 @@ public class SecurityGuard extends PathfinderMob {
     @Override public boolean hurt(DamageSource src, float amt) {
         if (level() instanceof ServerLevel sl && src.getEntity() instanceof ServerPlayer p && !friendly(p)) {
             if (net.indcomplex.underworld.Gang.is(this)) rouse(sl, p, 36);   // crimeguards: a gang fights its own fights, no police and no stars
-            else {
+            else if (!CrimeVictim.stray(this, p)) {
+                Wanted.because(p, "you hit a guard");
                 net.indcomplex.rules.Rules.guardAttacked(this, p);
                 provoke(p);
                 Alarms.raise(sl, blockPosition(), p, 36, false, 1);
@@ -146,6 +147,7 @@ public class SecurityGuard extends PathfinderMob {
         if (level() instanceof ServerLevel sl && src.getEntity() instanceof ServerPlayer p && !friendly(p)) {
             if (net.indcomplex.underworld.Gang.is(this)) rouse(sl, p, 40);
             else {
+                Wanted.because(p, "you killed a guard");
                 net.indcomplex.rules.Rules.guardAttacked(this, p);
                 Alarms.raise(sl, blockPosition(), p, 40, false, 2);
                 Wanted.raise(p, 2, 1);
@@ -181,7 +183,7 @@ public class SecurityGuard extends PathfinderMob {
         if (cur != null) {
             boolean bad = !cur.isAlive() || distanceToSqr(cur) > 70 * 70;
             if (!bad && cur instanceof Player p) bad = !isHostileTo(p) || p.isSpectator();
-            if (!bad && !(cur instanceof Player) && owner == null && !(cur instanceof SecurityGuard && net.indcomplex.underworld.Gang.is(this))) bad = true;   // crimeguards
+            if (!bad && !(cur instanceof Player) && owner == null && !(cur instanceof net.indcomplex.crime.Insurgent) && !(cur instanceof SecurityGuard && net.indcomplex.underworld.Gang.is(this))) bad = true;   // crimeguards
             if (bad) setTarget(null);
             else if (cur instanceof Player p && hasLineOfSight(p)) hostile.put(p.getUUID(), gt + window());
         }
@@ -205,6 +207,11 @@ public class SecurityGuard extends PathfinderMob {
         }
         if (best == null && owner != null)
             for (net.minecraft.world.entity.Mob m : level().getEntitiesOfClass(net.minecraft.world.entity.Mob.class, getBoundingBox().inflate(48, 12, 48), x -> x.getTags().contains("indc_raider") && x.isAlive())) {
+                double d = distanceToSqr(m);
+                if (d < bd && hasLineOfSight(m)) { bd = d; best = m; }
+            }
+        if (best == null && tickCount % 20 == 0 && !net.indcomplex.underworld.Gang.is(this))   // insurgents are everybody's enemy
+            for (var m : level().getEntitiesOfClass(net.indcomplex.crime.Insurgent.class, getBoundingBox().inflate(32, 10, 32), net.indcomplex.crime.Insurgent::menace)) {
                 double d = distanceToSqr(m);
                 if (d < bd && hasLineOfSight(m)) { bd = d; best = m; }
             }

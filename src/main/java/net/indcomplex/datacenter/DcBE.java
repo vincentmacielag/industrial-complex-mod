@@ -199,7 +199,7 @@ public class DcBE extends BlockEntity implements net.minecraft.world.Container {
     /** A hired technician mended a server in here: save and show it. */
     void mended() { changed(); }
 
-    private void changed() { setChanged(); sync(); }
+    void changed() { setChanged(); sync(); }
 
     private void sync() {
         if (level instanceof ServerLevel sl) DcData.get(sl.getServer()).put(sl, worldPosition, kind(), working("compute_server"), working("storage_server"), working("ai_server"), down(false), down(true),

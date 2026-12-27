@@ -74,9 +74,11 @@ public final class PlotRoads {
     private PlotRoads() {}
 
     private static final int STEP = 4, HALF = 4, REACH = 600, MARGIN = 128;
-    private static final int DRIVE_HALF = 3, FAR = 1200;
+    static final int DRIVE_HALF = 3;
+    private static final int FAR = 1200;
     private static final long BUDGET = 2_000_000L;
-    static final int BUILDING = 1, DONE = 2, NONE = 3;
+    static final int BUILDING = 1, DONE = 2, NONE = 3, LIFT = 4;   // LIFT: a route that was moved (DriveMove), its paving is being taken up
+    private static final String NO_WAY = "there is no way round";
 
     // ------------------------------------------------------------------ what others read (both sides)
     private static volatile Map<String, List<int[]>> shown = Map.of();
@@ -95,6 +97,7 @@ public final class PlotRoads {
         int[] claims = {};
         /** why there is no way (state NONE) */
         String why = "";
+        int sig;
         /** not saved: the ground cover beside a drive */
         net.minecraft.world.level.block.state.BlockState cover;
         /** not saved: a column was left out; cut = one on the middle of the road */
@@ -114,6 +117,7 @@ public final class PlotRoads {
             Data d = new Data();
             CompoundTag meta = t.getCompound("_drives");
             d.seeded = meta.getBoolean("seeded");
+            boolean again = !t.isEmpty() && !meta.getBoolean("again042");   // 042 ground: drives refused before all plots of an owner counted are looked for once more
             for (int id : meta.getIntArray("old")) d.old.add(id);
             for (Tag x : meta.getList("yards", Tag.TAG_INT_ARRAY)) d.yards.add(((net.minecraft.nbt.IntArrayTag) x).getAsIntArray());
             for (String u : meta.getCompound("told").getAllKeys()) d.told.add(java.util.UUID.fromString(u));
@@ -127,6 +131,8 @@ public final class PlotRoads {
                 if (c.contains("half")) r.half = c.getInt("half");
                 r.claims = c.getIntArray("claims");
                 r.why = c.getString("why");
+                r.sig = c.getInt("sig");
+                if (again && key.startsWith("drive:") && r.state == NONE && r.why.startsWith(NO_WAY)) { d.setDirty(); continue; }
                 d.roads.put(key, r);
             }
             return d;
@@ -142,10 +148,12 @@ public final class PlotRoads {
                 c.putInt("half", r.half);
                 c.putIntArray("claims", r.claims.clone());
                 if (!r.why.isEmpty()) c.putString("why", r.why);
+                if (r.sig != 0) c.putInt("sig", r.sig);
                 t.put(key, c);
             });
             CompoundTag meta = new CompoundTag(), who = new CompoundTag();
             meta.putBoolean("seeded", seeded);
+            meta.putBoolean("again042", true);
             meta.putIntArray("old", old.stream().mapToInt(Integer::intValue).toArray());
             told.forEach(u -> who.putBoolean(u.toString(), true));
             meta.put("told", who);
@@ -178,7 +186,7 @@ public final class PlotRoads {
     private static CompoundTag write(Data d) {
         CompoundTag t = new CompoundTag();
         d.roads.forEach((key, r) -> {
-            if (r.state == NONE) return;
+            if (r.state == NONE || r.state == LIFT) return;
             int[] a = new int[r.pts.size() * 2];
             for (int i = 0; i < r.pts.size(); i++) { a[i * 2] = r.pts.get(i)[0]; a[i * 2 + 1] = r.pts.get(i)[1]; }
             t.putIntArray(key, a);
@@ -213,7 +221,7 @@ public final class PlotRoads {
 
     @EventBusSubscriber(modid = IndComplex.MODID)
     static final class Events {
-        @SubscribeEvent static void stopped(ServerStoppedEvent e) { plan = null; curKeep = null; wanted = List.of(); later.clear(); far.clear(); shown = Map.of(); loadedOnce = false; }
+        @SubscribeEvent static void stopped(ServerStoppedEvent e) { plan = null; curKeep = null; wanted = List.of(); later.clear(); far.clear(); shown = Map.of(); loadedOnce = false; DriveMove.forget(); }
 
         @SubscribeEvent static void login(PlayerEvent.PlayerLoggedInEvent e) {
             if (e.getEntity() instanceof ServerPlayer p) PacketDistributor.sendToPlayer(p, new Routes(write(Data.get(p.server))));
@@ -228,6 +236,7 @@ public final class PlotRoads {
             try {
                 if (!loadedOnce) { loadedOnce = true; publish(s); }
                 long deadline = System.nanoTime() + BUDGET;
+                if (DriveMove.tick(deadline)) return;
                 if (plan != null) { if (plan.step(lv, deadline)) { finishPlan(s, plan); plan = null; } return; }
                 if (s.getTickCount() % 100 == 33) { if (plots) start(lv); if (plan == null && drives) startDrive(lv); }
                 else if (s.getTickCount() % 2 == 0) build(lv, deadline);
@@ -242,7 +251,7 @@ public final class PlotRoads {
     }
 
     /** Every plot that should have a road: empty land, and the oil plots. */
-    private static List<Claim> plots(MinecraftServer s) {
+    static List<Claim> plots(MinecraftServer s) {
         List<Claim> out = new ArrayList<>(PlotLand.owned(s));
         ServerLevel ow = s.overworld();
         for (var p : net.indcomplex.oil.site.OilPlots.all()) {
@@ -299,7 +308,9 @@ public final class PlotRoads {
         Road r = new Road();
         r.state = p.failed ? NONE : BUILDING;
         r.pts.addAll(p.route);
-        if (p.failed) r.why = p.why;
+        if (p.failed) { r.why = p.why; r.sig = p.sig; }
+        Road was = d.roads.get(p.key());
+        boolean same = p.failed && was != null && was.state == NONE && was.why.equals(p.why);
         if (p.drive) { r.half = DRIVE_HALF; r.claims = p.siteClaims; }
         d.roads.put(p.key(), r);
         d.setDirty();
@@ -307,7 +318,7 @@ public final class PlotRoads {
         if (!p.drive && !p.failed) for (String key : List.copyOf(d.roads.keySet()))
             if (key.startsWith("drive:") && java.util.Arrays.stream(d.roads.get(key).claims).anyMatch(id -> id == p.claim.id)) aside(d, key);
         if (p.drive) {
-            tell(s, p.claim, p.failed ? "[Land] No drive could be run to your " + (p.yard.isEmpty() ? "building" : "parking yard") + " at " + p.at + ": " + p.why + " Nothing was changed."
+            if (!same) tell(s, p.claim, p.failed ? "[Land] No drive could be run to your " + (p.yard.isEmpty() ? "building" : "parking yard") + " at " + p.at + ": " + p.why + " Nothing was changed. It is looked for again when a building or road here changes. Or clear the way, open Buy land > Your site > Site works and press Try the road again."
                     : "[Land] A drive is being laid to your " + (p.yard.isEmpty() ? "building" : "parking yard") + " at " + p.at + ".");
             IndComplex.LOG.info("plot roads: {} {}", p.key(), p.failed ? "no route: " + p.why : "route of " + p.route.size() + " points");
             if (!p.failed) publish(s);
@@ -331,19 +342,24 @@ public final class PlotRoads {
         String why = "";
         final List<int[]> route = new ArrayList<>();
         private final List<int[]> blocked = new ArrayList<>();   // {x0, z0, x1, z1}
+        private final List<Area> shut = new ArrayList<>();
         private final List<int[]> pads = new ArrayList<>(); // helipads and terminals with a margin: no column of the road may touch one
         private boolean padHit;
         boolean drive;
         private int half = HALF, building;
         int[] siteClaims = {};
         private String at = "";
-        private final List<Area> land = new ArrayList<>(), paved = new ArrayList<>();
+        private final List<Area> land = new ArrayList<>(), paved = new ArrayList<>(), feet = new ArrayList<>();
         private final Map<Long, Boolean> his = new HashMap<>();
+        int sig;
         private String yard = "";   // the key of a parking yard's drive
         String key() { return !yard.isEmpty() ? yard : drive ? "drive:" + building : "claim:" + claim.id; }
         private final Map<Long, int[]> goals = new HashMap<>();   // cell -> {x, z, lev} of a built road
         private int[] entrance, target;
         private int minI, minJ, maxI, maxJ, reach = REACH;
+        // 042 ground: the refused spot nearest to the road, to say what is in the way
+        private int[] stuck;
+        private double stuckAt = Double.MAX_VALUE;
         private record Node(int i, int j, double g, double f) {}
         private final PriorityQueue<Node> open = new PriorityQueue<>((a, b) -> Double.compare(a.f, b.f));
         private final Map<Long, Double> best = new HashMap<>();
@@ -388,8 +404,26 @@ public final class PlotRoads {
             for (int i = 0; i <= n; i++) {
                 int x = ax + Math.floorDiv((bx - ax) * i, n), z = az + Math.floorDiv((bz - az) * i, n);
                 for (int[] q : pads) if (x >= q[0] && x <= q[2] && z >= q[1] && z <= q[3]) { padHit = true; return false; }
+                for (Area a : shut) if (Math.hypot(Math.max(0, Math.max(a.x0() - x, x - a.x1())), Math.max(0, Math.max(a.z0() - z, z - a.z1()))) <= half + 0.4) return false;
             }
             return true;
+        }
+
+        /** What stops a drive at this spot, in words. */
+        private String obstacle(ServerLevel lv, int[] at) {
+            int x = at[0], z = at[1];
+            String where = " at " + x + ", " + z + ".";
+            for (ConstructData.Site b : ConstructData.get(lv).sites.values())
+                if (!b.wall && Estate.footprint(b).grow(half + 1).intersects(new Area(x, z, x, z))) return "one of your buildings leaves no room for a road beside it" + where;
+            if (at[2] > 0) return "the ground rises or drops " + at[2] + " blocks in one place" + where;
+            if (!in(land, x, z)) return "the way would leave your land" + where;
+            for (int[] q : blocked) if (x >= q[0] && x <= q[2] && z >= q[1] && z <= q[3]) return "land that is not yours or is kept free is in the way" + where;
+            for (int dx = -half; dx <= half; dx++) for (int dz = -half; dz <= half; dz++) {
+                if (in(paved, x + dx, z + dz) || !built(lv, x + dx, z + dz)) continue;
+                var s = lv.getBlockState(new BlockPos(x + dx, lv.getHeight(Heightmap.Types.WORLD_SURFACE, x + dx, z + dz) - 1, z + dz));
+                return (PlayerThings.natural(s) || s.isAir() ? "something you placed on your land" : "something built or placed there (" + s.getBlock().getName().getString() + ")") + " is in the way at " + (x + dx) + ", " + (z + dz) + ".";
+            }
+            return "the land and buildings leave no room" + where;
         }
 
         private boolean free(ServerLevel lv, int x, int z) {
@@ -400,6 +434,14 @@ public final class PlotRoads {
             for (int dx = -half; dx <= half; dx += gap)
                 for (int dz = -half; dz <= half; dz += gap) if (!in(paved, x + dx, z + dz) && built(lv, x + dx, z + dz)) return false;
             return true;
+        }
+
+        private double open(int x, int z) {
+            double near = 24;
+            for (Area a : land) if (x >= a.x0() && x <= a.x1() && z >= a.z0() && z <= a.z1())
+                near = Math.min(near, Math.min(Math.min(x - a.x0(), a.x1() - x), Math.min(z - a.z0(), a.z1() - z)) - half - 3);
+            for (Area a : feet) near = Math.min(near, Math.max(Math.max(a.x0() - x, x - a.x1()), Math.max(a.z0() - z, z - a.z1())) - half - 3);
+            return Math.max(0, near) / 30;
         }
 
         /** Works until the deadline. True when there is a route or there can be none. */
@@ -422,10 +464,15 @@ public final class PlotRoads {
                         if (k == Integer.MIN_VALUE || h == Integer.MIN_VALUE) continue;
                         int rise = Math.abs(k - h);
                         double len = STEP * (di != 0 && dj != 0 ? 1.414 : 1);
-                        double g = n.g + len + rise * 6 + (NationMap.active(lv) && k <= lv.getSeaLevel() ? len * 4 : 0);
+                        double g = n.g + len + rise * 6 + (NationMap.active(lv) && k <= lv.getSeaLevel() ? len * 4 : 0) + (drive ? len * open(x, z) : 0);
                         long next = cell(i, j);
                         Double old = best.get(next);
-                        if (old != null && old <= g || rise > 6 || g > reach * 4 || !free(lv, x, z)) continue;
+                        if (old != null && old <= g) continue;
+                        if (rise > 6 || g > reach * 4 || !free(lv, x, z)) {
+                            double far = Math.hypot(x - target[0], z - target[1]);
+                            if (drive && far < stuckAt) { stuckAt = far; stuck = new int[]{x, z, rise > 6 ? rise : 0}; }
+                            continue;
+                        }
                         int[] to = goals.get(next);
                         if (!clear(drive && start ? entrance[0] : n.i * STEP + 2, drive && start ? entrance[1] : n.j * STEP + 2,
                                 to != null ? to[0] : x, to != null ? to[1] : z)) continue;
@@ -435,7 +482,7 @@ public final class PlotRoads {
                     }
             }
             fail(padHit ? "a helipad or flight terminal is in the way and there is no way round it (a pad is taken up with Remove pad)."
-                    : "there is no way round the land and buildings in between.");
+                    : drive && stuck != null ? NO_WAY + ": " + obstacle(lv, stuck) : "there is no way round the land and buildings in between.");
             return true;
         }
 
@@ -488,7 +535,10 @@ public final class PlotRoads {
     }
 
     /** The search set up: the built roads in reach, the entrance, and everything the road goes round. */
-    static Plan plan(ServerLevel lv, Claim c) {
+    static Plan plan(ServerLevel lv, Claim c) { return plan(lv, c, List.of(), List.of(), Set.of(), List.of()); }
+
+    /** avoid: what the entrance keeps off; closed: new outlines the road goes round; skip: roads that are about to go; fresh: new ones that are not laid yet. */
+    static Plan plan(ServerLevel lv, Claim c, List<Area> avoid, List<Area> closed, Set<String> skip, List<Road> fresh) {
         Plan p = new Plan();
         p.claim = c;
         p.reach = far.contains("claim:" + c.id) ? FAR : REACH;
@@ -517,8 +567,13 @@ public final class PlotRoads {
             }
         }
         for (RoadNet.Road r : RoadNet.get(lv).roads) {
-            if (r.kind == RoadNet.TEST || r.maxX < c.x0 - reach || r.minX > c.x1 + reach || r.maxZ < c.z0 - reach || r.minZ > c.z1 + reach) continue;
+            if (r.kind == RoadNet.TEST || skip.contains(r.label) || r.maxX < c.x0 - reach || r.minX > c.x1 + reach || r.maxZ < c.z0 - reach || r.minZ > c.z1 + reach) continue;
             for (int i = 0; i < r.x.length; i++) road.accept(new double[]{r.x[i], r.z[i]}, (int) Math.round(r.y[i] * 2));
+        }
+        for (Road r : fresh) for (int i = 0; i + 1 < r.pts.size(); i++) {
+            int[] a = r.pts.get(i), b = r.pts.get(i + 1);
+            int n = Math.max(1, (int) (Math.hypot(b[0] - a[0], b[1] - a[1]) / STEP));
+            for (int k = 0; k <= n; k++) road.accept(new double[]{a[0] + (b[0] - a[0]) * (double) k / n, a[1] + (b[1] - a[1]) * (double) k / n}, a[2] + (b[2] - a[2]) * k / n);
         }
         if (p.target == null) { p.fail("no built road lies within " + reach + " blocks."); return p; }
         int tx = p.target[0], tz = p.target[1];
@@ -527,7 +582,20 @@ public final class PlotRoads {
         int outX = tx < c.x0 ? c.x0 - tx : tx - c.x1, outZ = tz < c.z0 ? c.z0 - tz : tz - c.z1;
         if (outX >= outZ) ex = tx < mx ? c.x0 : c.x1;
         else ez = tz < mz ? c.z0 : c.z1;
+        if (!avoid.isEmpty() && !clear(avoid, c, ex, ez)) {
+            double best = Double.MAX_VALUE;
+            int fx = ex, fz = ez;
+            for (int k = 6; k <= Math.max(c.x1 - c.x0, c.z1 - c.z0) - 6; k++) for (int side = 0; side < 4; side++) {
+                int x = side == 0 ? c.x0 : side == 1 ? c.x1 : c.x0 + k, z = side == 2 ? c.z0 : side == 3 ? c.z1 : c.z0 + k;
+                if (x > c.x1 || z > c.z1 || side < 2 && z > c.z1 - 6 || side > 1 && x > c.x1 - 6 || !clear(avoid, c, x, z)) continue;
+                double far = Math.hypot(x - fx, z - fz);
+                if (far < best) { best = far; ex = x; ez = z; }
+            }
+            if (best == Double.MAX_VALUE) { p.fail("no side of the plot is left for a way in."); return p; }
+        }
         p.entrance = new int[]{ex, ez};
+        p.shut.addAll(closed);
+        for (Area a : closed) p.blocked.add(new int[]{a.x0() - p.half - 1, a.z0() - p.half - 1, a.x1() + p.half + 1, a.z1() + p.half + 1});
         // round: the plot itself, every other lot and deed, oil plots, mines, airports
         p.blocked.add(new int[]{c.x0, c.z0, c.x1, c.z1});
         PropertyData pd = PropertyData.get(lv.getServer().overworld());
@@ -543,6 +611,12 @@ public final class PlotRoads {
         p.best.put(Plan.cell(i, j), 0.0);
         p.open.add(new Plan.Node(i, j, 0, 0));
         return p;
+    }
+
+    private static boolean clear(List<Area> avoid, Claim c, int x, int z) {
+        int ix = x == c.x0 ? x + 3 : x == c.x1 ? x - 3 : x, iz = z == c.z0 ? z + 3 : z == c.z1 ? z - 3 : z;
+        Area at = new Area(Math.min(x, ix), Math.min(z, iz), Math.max(x, ix), Math.max(z, iz)).grow(HALF + 1);
+        return avoid.stream().noneMatch(at::intersects);
     }
 
     /** Oil plots, mines, planned and reserved ground, and the three places nothing ever touches. */
@@ -563,7 +637,7 @@ public final class PlotRoads {
     }
 
     // ------------------------------------------------------------------ laying
-    private static Set<Long> chunks(Road r) {
+    static Set<Long> chunks(Road r) {
         Set<Long> out = new LinkedHashSet<>();
         int wide = r.half + (r.claims.length > 0 ? SHOULDER : 0);
         for (int i = 0; i + 1 < r.pts.size(); i++) {
@@ -574,7 +648,7 @@ public final class PlotRoads {
         return out;
     }
 
-    private static void build(ServerLevel lv, long deadline) {
+    static void build(ServerLevel lv, long deadline) {
         Data d = Data.get(lv.getServer());
         if (curKeep != null) {
             Road r = d.roads.get(curKey);
@@ -582,12 +656,13 @@ public final class PlotRoads {
             else curKeep = null;
             return;
         }
+        if (DriveMove.liftNext(lv, d)) return;
         for (var e : d.roads.entrySet()) {
             Road r = e.getValue();
             if (r.state != BUILDING || !Lanes.on(e.getKey().startsWith("drive:") ? "siteworks" : "landall")) continue;
             for (long k : chunks(r)) {
                 int cx = ChunkPos.getX(k), cz = ChunkPos.getZ(k);
-                if (r.done.contains(k) || later.contains(e.getKey() + "@" + k) || !ChunkGate.hasChunk(lv, cx, cz)) continue;
+                if (r.done.contains(k) || later.contains(e.getKey() + "@" + k) || !ChunkGate.hasChunk(lv, cx, cz) || DriveMove.lifting(d, k)) continue;
                 curKey = e.getKey(); curChunk = k; curCol = curLeft = 0;
                 curKeep = PlayerThings.find(lv, new BoundingBox(cx << 4, lv.getMinBuildHeight(), cz << 4, (cx << 4) + 15, lv.getMaxBuildHeight() - 1, (cz << 4) + 15));
                 if (curKey.startsWith("claim:")) curKeep.allow(Integer.parseInt(curKey.substring(6)));
@@ -702,7 +777,7 @@ public final class PlotRoads {
     /** The shoulders of this claim's laid drives again, after the ground beside them changed. */
     public static void tidy(ServerLevel lv, int claim) {
         for (Road r : Data.get(lv.getServer()).roads.values()) {
-            if (r.state == NONE || java.util.Arrays.stream(r.claims).noneMatch(id -> id == claim)) continue;
+            if (r.state == NONE || r.state == LIFT || java.util.Arrays.stream(r.claims).noneMatch(id -> id == claim)) continue;
             for (long k : chunks(r)) {
                 if (!ChunkGate.hasChunk(lv, ChunkPos.getX(k), ChunkPos.getZ(k))) continue;
                 for (int i = 0; i < 256; i++) {
@@ -717,7 +792,7 @@ public final class PlotRoads {
     }
 
     /** {distance to the middle line, blocks along it, level in half blocks there}. */
-    private static double[] nearest(Road r, int x, int z) {
+    static double[] nearest(Road r, int x, int z) {
         double near = 1e9, along = 0, run = 0, lev = 0;
         for (int i = 0; i + 1 < r.pts.size(); i++) {
             int[] a = r.pts.get(i), b = r.pts.get(i + 1);
@@ -824,7 +899,7 @@ public final class PlotRoads {
     }
 
     /** What a plot road or drive is made of (living/road/LivingRoads). */
-    private static boolean laidBlock(net.minecraft.world.level.block.state.BlockState s) {
+    public static boolean laidBlock(net.minecraft.world.level.block.state.BlockState s) {
         var b = s.getBlock();
         return b == net.minecraft.world.level.block.Blocks.ANDESITE || b == net.minecraft.world.level.block.Blocks.ANDESITE_SLAB
                 || b == net.minecraft.world.level.block.Blocks.DIORITE || b == net.minecraft.world.level.block.Blocks.DIORITE_SLAB
@@ -833,8 +908,7 @@ public final class PlotRoads {
     }
 
     private static int generated(ServerLevel lv, int x, int z) {
-        var cs = lv.getChunkSource();
-        return cs.getGenerator().getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, lv, cs.randomState()) - 1;
+        return net.indcomplex.construct.GroundWork.gen(lv, x, z);   // 042 ground: the same, remembered
     }
 
     private static boolean owners(ServerLevel lv, int[] claims, int x, int z) {
@@ -846,7 +920,7 @@ public final class PlotRoads {
         return onOther(lv, null, x, z);
     }
 
-    private static boolean covers(Road r, int x, int z, double width) {
+    static boolean covers(Road r, int x, int z, double width) {
         for (int i = 0; i + 1 < r.pts.size(); i++) {
             int[] a = r.pts.get(i), b = r.pts.get(i + 1);
             double vx = b[0] - a[0], vz = b[1] - a[1], len = Math.hypot(vx, vz);
@@ -864,6 +938,34 @@ public final class PlotRoads {
     private static List<Claim> siteClaims(ServerLevel lv, Claim c) {
         EstateData.Site s = Estate.siteOf(lv, c);
         return s == null ? List.of() : Estate.claims(lv, s);
+    }
+
+    /** 042 ground: the site with every plot of the same owner (and company) that touches it, joined to it or not: a drive may use them all. */
+    static List<Claim> group(ServerLevel lv, Claim c, List<Claim> owned) {
+        List<Claim> out = new ArrayList<>(siteClaims(lv, c));
+        if (out.isEmpty()) return out;
+        for (int i = 0; i < out.size(); i++) {
+            Claim a = out.get(i);
+            for (Claim o : owned) if (o.kind == Claim.Kind.DEED && o.id != a.id && out.stream().noneMatch(q -> q.id == o.id) && java.util.Objects.equals(o.owner, a.owner)
+                    && java.util.Objects.equals(o.biz, a.biz) && Area.of(a).grow(1).intersects(Area.of(o))) out.add(o);
+        }
+        return out;
+    }
+
+    static List<ConstructData.Site> finished(ServerLevel lv, List<Claim> land) {
+        Map<Integer, ConstructData.Site> out = new LinkedHashMap<>();
+        for (Claim c : land) for (ConstructData.Site b : finished(lv, c)) out.put(b.id, b);
+        return new ArrayList<>(out.values());
+    }
+
+    /** 042 ground: the ground at this building was cleaned up: a drive that found no way is looked for once more. */
+    public static void again(MinecraftServer s, int building) {
+        Data d = Data.get(s);
+        Road r = d.roads.get("drive:" + building);
+        if (r == null || r.state != NONE) return;
+        d.roads.remove("drive:" + building);
+        forgetLater("drive:" + building);
+        d.setDirty();
     }
 
     private static List<ConstructData.Site> finished(ServerLevel lv, Claim c) {
@@ -948,7 +1050,7 @@ public final class PlotRoads {
     public static List<Area> driveAreas(MinecraftServer s, java.util.Collection<Integer> claims) {
         List<Area> out = new ArrayList<>();
         for (Road r : Data.get(s).roads.values()) {
-            if (r.state == NONE || java.util.Arrays.stream(r.claims).noneMatch(claims::contains)) continue;
+            if (r.state == NONE || r.state == LIFT || java.util.Arrays.stream(r.claims).noneMatch(claims::contains)) continue;
             for (int i = 0; i + 1 < r.pts.size(); i++) {
                 int[] a = r.pts.get(i), b = r.pts.get(i + 1);
                 out.add(new Area(Math.min(a[0], b[0]) - r.half, Math.min(a[1], b[1]) - r.half, Math.max(a[0], b[0]) + r.half, Math.max(a[1], b[1]) + r.half));
@@ -957,7 +1059,24 @@ public final class PlotRoads {
         return out;
     }
 
-    private static void forgetLater(String key) { later.removeIf(k -> k.equals(key) || k.startsWith(key + "@")); }
+    static void changed(MinecraftServer s) {
+        plan = null; curKeep = null;
+        publish(s);
+    }
+
+    /** The finished buildings and the roads of this land: when they change, a drive that found no way is looked for again. */
+    private static int sig(Data d, List<Claim> land, List<ConstructData.Site> all) {
+        int h = 1;
+        for (ConstructData.Site b : all) h += b.id * 7919 + (b.x0b * 31 + b.z0b) * 17;
+        for (var e : d.roads.entrySet()) {
+            Road r = e.getValue();
+            if (r.state == NONE || r.state == LIFT) continue;
+            if (land.stream().anyMatch(c -> e.getKey().equals("claim:" + c.id) || java.util.Arrays.stream(r.claims).anyMatch(id -> id == c.id))) h += e.getKey().hashCode() * 31 + r.pts.size();
+        }
+        return h == 0 ? 1 : h;
+    }
+
+    static void forgetLater(String key) { later.removeIf(k -> k.equals(key) || k.startsWith(key + "@")); }
 
     /** A drive that is to be planned again: its paving stays on the map, and its building is free for a new one. */
     private static void aside(Data d, String key) {
@@ -1011,10 +1130,11 @@ public final class PlotRoads {
         Data d = Data.get(s);
         if (!d.seeded) seed(lv, d);
         Set<Integer> seen = new HashSet<>();
+        List<Claim> owned = plots(s);
         next:
-        for (Claim c : plots(s)) {
+        for (Claim c : owned) {
             if (c.kind != Claim.Kind.DEED || seen.contains(c.id)) continue;
-            List<Claim> land = siteClaims(lv, c);
+            List<Claim> land = group(lv, c, owned);
             if (land.isEmpty()) continue;
             for (Claim x : land) seen.add(x.id);
             // not while the builders are at work on this land; the plot road comes first
@@ -1023,14 +1143,16 @@ public final class PlotRoads {
                 if (Lanes.on("landall") && !d.roads.containsKey("claim:" + x.id) && !later.contains("claim:" + x.id)) continue next;
             }
             for (ConstructData.Site b : ConstructData.get(lv).sites.values())
-                if (!b.done && !b.wall && land.stream().anyMatch(x -> b.x1b >= x.x0 && b.x0b <= x.x1 && b.z1b >= x.z0 && b.z0b <= x.z1)) continue next;
-            List<ConstructData.Site> all = finished(lv, c);
+                if ((!b.done || b.cleaning != 0) && !b.wall && land.stream().anyMatch(x -> b.x1b >= x.x0 && b.x0b <= x.x1 && b.z1b >= x.z0 && b.z0b <= x.z1)) continue next;
+            List<ConstructData.Site> all = finished(lv, land);
+            int sig = sig(d, land, all);
             for (ConstructData.Site b : all) {
                 String key = "drive:" + b.id;
-                if (d.old.contains(b.id) || d.roads.containsKey(key) || later.contains(key)) continue;
+                if (d.old.contains(b.id) || !wanted(d, key, sig) || later.contains(key)) continue;
                 if (walledIn(lv, b.x0b, b.z0b, b.x1b, b.z1b)) continue;
                 if (!ChunkGate.hasChunk(lv, (b.x0b + b.x1b) >> 5, (b.z0b + b.z1b) >> 5)) continue;
                 try { plan = drivePlan(lv, land, all, b); } catch (Exception ex) { later.add(key); throw ex; }
+                plan.sig = sig;
                 if (plan.failed) { finishPlan(s, plan); plan = null; }
                 return;
             }
@@ -1038,16 +1160,22 @@ public final class PlotRoads {
                 if (land.stream().noneMatch(x -> x.id == y[0])) continue;
                 String key = yardKey(y);
                 Area a = new Area(y[1], y[2], y[3], y[4]);
-                if (d.roads.containsKey(key) || later.contains(key) || touches(s, land, all, a) || walledIn(lv, a.x0(), a.z0(), a.x1(), a.z1())) continue;
+                if (!wanted(d, key, sig) || later.contains(key) || touches(s, land, all, a) || walledIn(lv, a.x0(), a.z0(), a.x1(), a.z1())) continue;
                 if (!ChunkGate.hasChunk(lv, (a.x0() + a.x1()) >> 5, (a.z0() + a.z1()) >> 5)) continue;
                 try { plan = yardPlan(lv, land, all, a, key); } catch (Exception ex) { later.add(key); throw ex; }
+                plan.sig = sig;
                 if (plan.failed) { finishPlan(s, plan); plan = null; }
                 return;
             }
         }
     }
 
-    private static String yardKey(int[] y) { return "drive:yard" + y[0] + ":" + y[1] + ":" + y[2]; }
+    private static boolean wanted(Data d, String key, int sig) {
+        Road r = d.roads.get(key);
+        return r == null || r.state == NONE && r.sig != sig;
+    }
+
+    static String yardKey(int[] y) { return "drive:yard" + y[0] + ":" + y[1] + ":" + y[2]; }
 
     private static boolean touches(MinecraftServer s, List<Claim> land, List<ConstructData.Site> all, Area yard) {
         Area a = yard.grow(2);
@@ -1088,17 +1216,18 @@ public final class PlotRoads {
 
     /** From the front of the building to the plot road or a drive already planned, on the site's own land only. */
     static Plan drivePlan(ServerLevel lv, List<Claim> claims, List<ConstructData.Site> buildings, ConstructData.Site b) {
-        return drivePlan(lv, claims, buildings, b, null, "");
+        return drivePlan(lv, claims, buildings, b, null, "", Data.get(lv.getServer()).roads, List.of());
     }
 
     /** The same way for a parking yard: from its side nearest to a drive or road. */
     static Plan yardPlan(ServerLevel lv, List<Claim> claims, List<ConstructData.Site> buildings, Area yard, String key) {
         ConstructData.Site at = new ConstructData.Site();
         at.x0b = yard.x0(); at.z0b = yard.z0(); at.x1b = yard.x1(); at.z1b = yard.z1();
-        return drivePlan(lv, claims, buildings, at, yard, key);
+        return drivePlan(lv, claims, buildings, at, yard, key, Data.get(lv.getServer()).roads, List.of());
     }
 
-    private static Plan drivePlan(ServerLevel lv, List<Claim> claims, List<ConstructData.Site> buildings, ConstructData.Site b, Area yard, String yardName) {
+    /** roads: what is there to join; closed: new outlines it goes round. */
+    static Plan drivePlan(ServerLevel lv, List<Claim> claims, List<ConstructData.Site> buildings, ConstructData.Site b, Area yard, String yardName, Map<String, Road> roads, List<Area> closed) {
         Plan p = new Plan();
         p.drive = true;
         p.half = DRIVE_HALF;
@@ -1114,6 +1243,19 @@ public final class PlotRoads {
             Area door = BuildPlan.apron(Estate.footprint(b), b.rot), f = Estate.footprint(b);
             sx = Math.max(f.x0() - DRIVE_HALF - 1, Math.min(f.x1() + DRIVE_HALF + 1, (door.x0() + door.x1()) / 2));
             sz = Math.max(f.z0() - DRIVE_HALF - 1, Math.min(f.z1() + DRIVE_HALF + 1, (door.z0() + door.z1()) / 2));
+        }
+        // 042 ground: at the truck doors, where the building has them in its front
+        if (yard == null) {
+            int side = b.rot & 3, n = 0;
+            long sum = 0;
+            for (int i = 0; i < b.pos.size(); i++) {
+                BlockPos q = b.pos.get(i);
+                if (q.getY() != b.floorY + 1 || !net.indcomplex.construct.GroundWork.truckDoor(b.state.get(i))) continue;
+                int deep = side == 0 ? b.z1b - q.getZ() : side == 1 ? q.getX() - b.x0b : side == 2 ? q.getZ() - b.z0b : b.x1b - q.getX();
+                if (deep > 18) continue;
+                n++; sum += side == 0 || side == 2 ? q.getX() : q.getZ();
+            }
+            if (n > 0) { if (side == 0 || side == 2) sx = (int) (sum / n); else sz = (int) (sum / n); }
         }
         Claim home = claims.get(0);
         for (Claim c : claims) if (c.contains((b.x0b + b.x1b) / 2, (b.z0b + b.z1b) / 2)) home = c;
@@ -1132,12 +1274,11 @@ public final class PlotRoads {
         }
         if (yard != null) p.paved.add(yard);
         // goals: the plot roads inside the site and the drives already there
-        Data d = Data.get(lv.getServer());
         List<int[]> goals = new ArrayList<>();
-        d.roads.forEach((key, r) -> {
+        roads.forEach((key, r) -> {
             boolean mine = key.startsWith("claim:") ? claims.stream().anyMatch(c -> key.equals("claim:" + c.id))
                     : java.util.Arrays.stream(r.claims).anyMatch(id -> claims.stream().anyMatch(c -> c.id == id));
-            if (!mine || r.state == NONE || key.equals(p.key()) || key.startsWith("was:")) return;
+            if (!mine || r.state == NONE || key.equals(p.key()) || key.startsWith("was:") || key.startsWith("lift:")) return;
             for (int i = 0; i + 1 < r.pts.size(); i++) {
                 int[] a = r.pts.get(i), z = r.pts.get(i + 1);
                 // the road it joins is not a thing to go round
@@ -1174,8 +1315,11 @@ public final class PlotRoads {
         p.entrance = new int[]{sx, sz};
         for (ConstructData.Site o : buildings) {
             Area f = Estate.footprint(o);
+            p.feet.add(f);
             p.blocked.add(new int[]{f.x0() - p.half, f.z0() - p.half, f.x1() + p.half, f.z1() + p.half});
         }
+        p.shut.addAll(closed);
+        for (Area f : closed) { p.feet.add(f); p.blocked.add(new int[]{f.x0() - p.half - 1, f.z0() - p.half - 1, f.x1() + p.half + 1, f.z1() + p.half + 1}); }
         // other people's land that lies inside ours stays theirs
         PropertyData pd = PropertyData.get(lv.getServer().overworld());
         for (var list : List.of(pd.lots.values(), pd.deeds, pd.exts))

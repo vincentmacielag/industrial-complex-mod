@@ -37,6 +37,10 @@ public final class Turnkey {
         public String buy(ServerPlayer p, int id, boolean campusOrder, List<String> spotIds) { return OFF; }
     };
 
+    /** 043: LAUNCH fills this; INSTALL says it once after the last item of an order: a sentence, or "" = nothing to add. */
+    public interface AfterInstall { String of(ServerPlayer p, net.indcomplex.construct.ConstructData.Site site); }
+    public static volatile AfterInstall afterInstall = (p, c) -> "";
+
     /** POWER fills this; INSTALL prints the line on the site page. "" = nothing to say. */
     public interface PowerLine { String of(MinecraftServer s, net.indcomplex.property.Claim site); }
     public static volatile PowerLine powerLine = (s, c) -> "";

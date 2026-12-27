@@ -201,7 +201,7 @@ final class PostsCheck {
         // control center crew
         long m = money();
         for (CrewRole role : CrewRole.values()) { Outcome o = crew("crew.hire", role.id, null); r.check("hired: " + role.label, o.ok(), o.say()); }
-        r.check("crew costs its hire price once", m - money() == 2500 + 3000 + 5000, m - money());
+        r.check("crew costs its hire price once", m - money() == 2500 + 3000 + 5000 + 2000, m - money());
         m = money();
         Outcome o = crew("crew.hire", "crew_officer", null);
         r.check("a second watch officer is refused and costs nothing", !o.ok() && m == money(), o.say());

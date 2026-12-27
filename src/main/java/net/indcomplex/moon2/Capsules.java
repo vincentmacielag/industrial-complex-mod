@@ -27,9 +27,20 @@ public final class Capsules {
         for (var e : TripData.get(s).gantries.entrySet()) {
             TripData.Gantry g = e.getValue();
             if (g.capsule.isEmpty() || !mount.equals(Trip.mountFor(space, e.getKey(), owner)) || !OwnerKey.of(s.overworld(), e.getKey()).equals(owner)) continue;
+            String chosen = net.indcomplex.space.site.Mission.chosen(space, mount, owner);
+            if (chosen.equals(net.indcomplex.space.site.Mission.CREW) || chosen.equals(net.indcomplex.space.site.Mission.FLY)) return true;
             var job = SpaceApi.money.accepted(s, owner);
-            return !g.seats.isEmpty() || job.isEmpty() || Kinds.CREW_ORBIT.equals(job.getString("kind"));
+            String kind = job.getString("kind");
+            return !g.seats.isEmpty() || job.isEmpty() || Kinds.CREW_ORBIT.equals(kind) || Kinds.CREW_MOON.equals(kind);
         }
+        return false;
+    }
+
+    /** A Heron capsule is fitted at a gantry of this mount, whatever the next flight is for. */
+    public static boolean fitted(MinecraftServer s, BlockPos mount, String owner) {
+        SpaceData space = SpaceData.get(s);
+        for (var e : TripData.get(s).gantries.entrySet())
+            if (!e.getValue().capsule.isEmpty() && mount.equals(Trip.mountFor(space, e.getKey(), owner)) && OwnerKey.of(s.overworld(), e.getKey()).equals(owner)) return true;
         return false;
     }
 }

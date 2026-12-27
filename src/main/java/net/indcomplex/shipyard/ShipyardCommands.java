@@ -84,7 +84,7 @@ final class ShipyardCommands {
         ShipTypes.Type t = ShipTypes.get(ship);
         if (t == null || !ShipTypes.fits(t, d)) { say(c, "Unknown ship or too big for " + d.id + ". Ships: " + ShipTypes.ALL.keySet()); return 0; }
         if (!st.ship.isEmpty() || st.phase != DockData.DRY) { say(c, "Dock busy"); return 0; }
-        st.ship = ship; st.shape = ShipModel.SHAPE; st.stage = 0; st.work = 0; st.placed = 0; st.delivered.clear();
+        st.deal = 0; st.ship = ship; st.shape = ShipModel.SHAPE; st.stage = 0; st.work = 0; st.placed = 0; st.delivered.clear();
         try { st.owner = c.getSource().getPlayerOrException().getUUID().toString(); } catch (Exception ignored) {}
         data.setDirty(); say(c, "Project started at " + d.id); return 1;
     }

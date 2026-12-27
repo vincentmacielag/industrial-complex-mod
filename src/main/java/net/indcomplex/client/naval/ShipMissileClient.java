@@ -58,7 +58,7 @@ public final class ShipMissileClient {
     private static void hud(GuiGraphics g, DeltaTracker dt) {
         Minecraft mc = Minecraft.getInstance();
         WarShip s = mine(mc);
-        if (s == null || mc.options.hideGui || mc.screen != null) return;
+        if (s == null || GunView.on() || mc.options.hideGui || mc.screen != null) return;
         Component key = VehicleClient.MISSILE.getTranslatedKeyMessage(), line;
         int n = s.missiles(), max = ShipMissiles.tubes(s.cls()), col = 0xFFE0E6EA;
         if (n == 0) line = Component.translatable("hud.indcomplex.shipmissile.load", max, key);

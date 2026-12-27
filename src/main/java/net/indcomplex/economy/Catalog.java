@@ -47,12 +47,23 @@ public final class Catalog {
 
     /** Aircraft, engines, rockets, satellites and ships: no shop sells them, so their orders can pay for the equipment. */
     private static final Set<String> NEVER_SOLD = Set.of("fighter_jet", "stealth_jet", "helicopter", "attack_helicopter", "transport_helicopter", "heavy_lift_helicopter",
-            "jet_engine", "rocket_engine", "orbital_rocket", "recon_satellite", "comms_satellite", "gps_satellite", "patrol_boat", "gunboat", "cargo_freighter",
+            "jet_engine", "rocket_engine", "orbital_rocket", "launch_pad", "recon_satellite", "comms_satellite", "gps_satellite", "patrol_boat", "gunboat", "cargo_freighter",
             "cold_plate", "rack_rails",
             "silicon_ore", "deepslate_silicon_ore",
             // 042 airdef: below (ready-made only at the air defense spots and the fit-out crew; "launcher" is on a nation shop's word list)
             "radar_dish", "sam_launcher", "missile_battery", "array_radar", "interceptor_missile", "airdef_station", "airdef_wall", "ops_chair", "ops_cabinet",
-            "heavy_truck_chassis", "antenna_panel", "radar_processor", "launch_canister", "launcher_turntable");
+            "heavy_truck_chassis", "antenna_panel", "radar_processor", "launch_canister", "launcher_turntable",
+            "cruise_missile", "lrasm_missile", "jassm_missile", "aegis_console",   // 043 navy & aegis: made in munitions/assembly cell only
+            // 043 defense_industry: 15 defense components + Eastern twins & new defense models (never leaked by nation shops)
+            "heavy_engine_pack", "track_set", "wheel_drive_set", "rotor_gearbox", "armored_hull", "armored_turret",
+            "heavy_gun", "autocannon", "fire_control_set", "seeker_head", "laser_unit", "compact_radar",
+            "mission_computer", "weapon_station_set", "cockpit_set",
+            "tank_e", "ifv_w", "ifv_e", "carrier_e", "mrap_w", "mrap_e", "armored_truck",
+            "shorad_w", "shorad_e", "laser_w", "sam_long_e", "sam_radar_e", "radar_dish_e", "aa_gun_e",
+            "interceptor_e", "short_missile_e", "air_missile_e", "anti_ship_missile_e", "atgm_missile_e", "manpads_e", "heavy_mg_e",
+            "ammo_30mm_belt", "ammo_130mm_shell",
+            "sentry_cram_e", "sentry_light_e", "sentry_heavy_e", "sentry_rifle_e", "sentry_50_e", "sentry_bofors_e", "sentry_5in_e", "sentry_robot_e",
+            "jet_light_w", "jet_light_e", "jet_medium_e", "jet_strike_w", "jet_stealth_e", "heli_attack_e", "heli_transport_e");
 
     /** Markup of a supplier for an item (0 = not sold). */
     public static double markup(String sup, String id, long day) {
@@ -79,7 +90,7 @@ public final class Catalog {
             case "redline_chemical": return p.equals("propellant_charge") || p.equals("explosive_charge") ? 1.0 : 0;
             case "hartmann_machine_tools": return cat.equals(Prices.MACHINE) || p.equals("drill_rig") ? 1.0 : 0;
             case "bayside_shipyard": return p.equals("marine_engine") ? 1.05 : p.equals("hull_plate") || p.equals("propeller") || p.equals("export_dock") ? 1.0 : 0;
-            case "ironvale_defense": return p.equals("vehicle_engine") ? 1.0 : 0;
+            case "ironvale_defense": return p.equals("vehicle_engine") || p.equals("coastal_asm_launcher") || p.equals("coastal_asm_launcher_e") || p.equals("heavy_naval_radar") ? 1.0 : 0;
             case "skyfield_robotics": return p.matches("conveyor_belt|robot_arm|part_bin|agv_robot|shop_robot|cargo_drone|drone_pad|charging_dock|task_tablet|shop_computer|ship_crate|command_console|network_key|display_panel|control_deck|video_wall_panel|lockdown_switch") ? 1.0 : 0;
             case "rustys_salvage": return rustyToday(day).contains(id) ? 0.60 : 0;
             case "bedrock_builders": return cat.equals(Prices.BLOCK) || cat.equals(Prices.MATERIAL) ? (m == null ? 1.15 : 0) : 0;

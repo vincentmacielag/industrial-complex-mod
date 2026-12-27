@@ -42,6 +42,7 @@ public class ShellProjectile extends Entity {
     public UUID fromShip;
     public float damage = 32f;
     public double gravity = 0.03;
+    public boolean flak;          // 043: front gun of a big ship, bursts beside aircraft and missiles
     private int life;
 
     public ShellProjectile(EntityType<? extends ShellProjectile> type, Level level) {
@@ -103,6 +104,17 @@ public class ShellProjectile extends Entity {
                 return true;
             }
         }
+        if (flak) for (Entity e : sl.getEntities(this, new AABB(from, to).inflate(4), x -> (ShipOps.flies(x) || ShipOps.missile(x)) && !x.isRemoved())) {   // 043
+            Vec3 c = e.getBoundingBox().getCenter();
+            double t = Mth.clamp(c.subtract(from).dot(to.subtract(from)) / Math.max(1e-6, to.distanceToSqr(from)), 0, 1);
+            if (from.lerp(to, t).distanceTo(c) > 2.5 + e.getBbWidth() / 2) continue;
+            boolean safe = false;
+            for (Entity q : e.getIndirectPassengers()) if (q instanceof net.minecraft.world.entity.player.Player w) safe |= !NavyRules.fair(sl.getServer(), shooter, w.getUUID()).isEmpty();
+            UUID by = ShipOps.shotBy(e);
+            if (safe || by != null && NavyRules.friend(sl.getServer(), shooter, by)) continue;
+            setPos(c); blast(sl, c, 1f, false); FleetMissile.kill(sl, e, dmg() * 1.4f, shooter); discard();
+            return true;
+        }
         // water
         for (int k = 1; k <= 2; k++) {
             Vec3 p = from.lerp(to, k / 2.0);
@@ -121,14 +133,14 @@ public class ShellProjectile extends Entity {
         }
         // other entities (players, animals ...)
         var eh = net.minecraft.world.entity.projectile.ProjectileUtil.getEntityHitResult(sl, this, from, to, new AABB(from, to).inflate(0.5),
-                e -> e instanceof LivingEntity && !e.isSpectator() && e.isAlive() && !(e.getVehicle() instanceof ShipBase sb && faction.equals(NavalWar.factionOf(sb))));
+                e -> e instanceof LivingEntity && !e.isSpectator() && e.isAlive() && !spared(sl, e) && !(e.getVehicle() instanceof ShipBase sb && faction.equals(NavalWar.factionOf(sb))));
         if (eh != null) { setPos(eh.getLocation()); blast(sl, eh.getLocation(), 1.0f, true); discard(); return true; }
         return false;
     }
 
     private void hitShip(ServerLevel sl, ShipBase s, Vec3 p) {
-        if (s instanceof WarShip w) w.takeShellHit(dmg(), faction, shooter);
-        else s.hurt(sl.damageSources().explosion(null, null), dmg());
+        if (s instanceof FleetShip f) f.takeHitAt(dmg(), p, faction, shooter);
+        else s.takeShellHit(dmg(), faction, shooter);
         blast(sl, p, 1.0f, true);
         discard();
     }
@@ -138,7 +150,14 @@ public class ShellProjectile extends Entity {
         boolean prot = net.indcomplex.core.Hooks.protectedArea.is(sl, bp);
         boolean grief = !prot && sl.getGameRules().getBoolean(net.minecraft.world.level.GameRules.RULE_MOBGRIEFING);
         blast(sl, p, 1.0f, true);
-        if (grief) sl.explode(this, p.x, p.y, p.z, kind() == ROCKET ? 2.2f : 1.8f, Level.ExplosionInteraction.MOB);
+        if (grief) sl.explode(this, source(sl), new net.minecraft.world.level.ExplosionDamageCalculator() {
+            @Override public boolean shouldDamageEntity(net.minecraft.world.level.Explosion x, Entity e) { return !spared(sl, e); }
+        }, p.x, p.y, p.z, kind() == ROCKET ? 2.2f : 1.8f, false, Level.ExplosionInteraction.MOB);
+    }
+    boolean spared(ServerLevel sl, Entity e) { return shooter != null && e instanceof net.minecraft.world.entity.player.Player p && !NavyRules.fair(sl.getServer(), shooter, p.getUUID()).isEmpty(); }
+    private net.minecraft.world.damagesource.DamageSource source(ServerLevel sl) {
+        Entity by = shooter == null ? null : sl.getPlayerByUUID(shooter);
+        return sl.damageSources().explosion(by == null ? null : this, by);
     }
 
     private float dmg() { return net.indcomplex.core.Dmg.gun(damage, shooter != null); }
@@ -155,8 +174,8 @@ public class ShellProjectile extends Entity {
         for (LivingEntity le : sl.getEntitiesOfClass(LivingEntity.class, new AABB(p, p).inflate(r))) {
             if (le.getVehicle() instanceof ShipBase sb && faction.equals(NavalWar.factionOf(sb))) continue;
             double d = le.position().add(0, le.getBbHeight() * 0.5, 0).distanceTo(p);
-            if (d > r) continue;
-            le.hurt(sl.damageSources().explosion(null, null), (float) (dmg() * 0.7 * (1 - d / r)));
+            if (d > r || spared(sl, le)) continue;
+            le.hurt(source(sl), (float) (dmg() * 0.7 * (1 - d / r)));
         }
     }
 

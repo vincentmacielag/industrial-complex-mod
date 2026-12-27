@@ -41,6 +41,8 @@ public final class BaseClient {
     private static int gap;
     /** ticks in which an "open" answer is only read for its prices */
     private static int quiet;
+    private static int refresh;
+    static void refresh(CompoundTag t) { refresh = 60; send("open", t); }
 
     @SubscribeEvent public static void setup(FMLClientSetupEvent e) {
         e.enqueueWork(() -> {
@@ -54,6 +56,7 @@ public final class BaseClient {
 
     private static void tick() {
         if (quiet > 0) quiet--;
+        if (refresh > 0) refresh--;
         if (gap > 0) { gap--; return; }
         if (OUT.isEmpty() || Minecraft.getInstance().getConnection() == null) return;
         PacketDistributor.sendToServer(OUT.poll());
@@ -63,8 +66,15 @@ public final class BaseClient {
     public static void open(String site) {
         CompoundTag t = new CompoundTag();
         t.putString("site", site);
-        quiet = 0;
+        quiet = 0; refresh = 0;
         send("open", t);
+    }
+    /** 043: the page Automation of this site. */
+    public static void openAuto(String site) {
+        CompoundTag t = new CompoundTag();
+        t.putString("site", site);
+        refresh = 0;
+        send("auto.open", t);
     }
     static void send(String action, CompoundTag t) { if (OUT.size() < 6) OUT.add(new BaseNet.Req(action, t)); }
 
@@ -95,9 +105,11 @@ public final class BaseClient {
         learn(t.getList("shop", Tag.TAG_COMPOUND));
         Minecraft mc = Minecraft.getInstance();
         Screen now = mc.screen;
-        if (now instanceof BaseScreen s) { last = t; s.update(t); return; }
-        if (quiet > 0 && t.getBoolean("open")) { quiet = 0; return; }
+        if (now instanceof BaseScreen s) { refresh = 0; last = t; s.update(t); return; }
+        boolean auto = t.getString("page").equals("auto");
+        if (!auto && refresh > 0) { refresh = 0; return; }
+        if (!auto && quiet > 0 && t.getBoolean("open")) { quiet = 0; return; }
         last = t;
-        if (t.getBoolean("open")) mc.setScreen(new BaseScreen(t));
+        if (t.getBoolean("open")) { BaseScreen s = new BaseScreen(t); s.auto = auto; mc.setScreen(s); }
     }
 }

@@ -62,17 +62,27 @@ public final class InstallNet {
 
     /** Rights and the switch are checked in Install; refunds work while switched off. */
     static void handle(ServerPlayer p, String action, CompoundTag d) {
-        String key = d.getString("key"), say = "";
-        Install.Target t = Install.targets(p).stream().filter(x -> x.key().equals(key)).findFirst().orElse(null);
-        switch (action) {
-            case "buy" -> say = t == null ? "That building is not yours." : said(Install.buy(p, List.of(t), List.of(d.getString("spot"))), "Bought. It is installed as soon as the building stands.");
-            case "pack" -> say = t == null ? "That building is not yours." : said(Install.buyPackage(p, t, d.getString("set"), d.getBoolean("gens")), "Bought. The crew installs it item by item.");
-            case "refund" -> say = said(Install.refund(p, d.getInt("line")), "Paid back to the account that paid.");
-            default -> {}
-        }
+        String key = d.getString("key"), say = answer(p, action, d);
         CompoundTag page = page(p, key, !d.contains("gens") || d.getBoolean("gens"));
         page.putString("say", say);
         PacketDistributor.sendToPlayer(p, new Snap("page", page));
+    }
+    private static final String CHANGED = "The price has changed. Nothing was paid. Look at it and press again.";
+    public static String answer(ServerPlayer p, String action, CompoundTag d) {
+        String key = d.getString("key"), say = "";
+        Install.sweepNow(p.server);   // a building that just finished: before the price is compared, not after
+        Install.Target t = Install.targets(p).stream().filter(x -> x.key().equals(key)).findFirst().orElse(null);
+        switch (action) {
+            case "buy" -> say = t == null ? "That building is not yours." : !d.contains("shown") || d.getLong("shown") != spotPrice(p, t, d.getString("spot")) ? CHANGED : said(Install.buy(p, List.of(t), List.of(d.getString("spot"))), "Bought. It is installed as soon as the building stands.");
+            case "pack" -> say = t == null ? "That building is not yours." : !d.contains("shown") || d.getLong("shown") != Install.packageCost(p, t, d.getString("set"), d.getBoolean("gens")) ? CHANGED : said(Install.buyPackage(p, t, d.getString("set"), d.getBoolean("gens")), "Bought. The crew installs it item by item.");
+            case "refund" -> say = said(Install.refund(p, d.getInt("line")), "Paid back to the account that paid.");
+            default -> {}
+        }
+        return say;
+    }
+    private static long spotPrice(ServerPlayer p, Install.Target t, String id) {
+        for (Spot s : Rooms.spots(p.server.overworld(), t.piece(), t.tier(), t.style())) if (s.id().equals(id)) return Install.total(s);
+        return -1;
     }
     private static String said(String why, String ok) { return why.isEmpty() ? ok : why; }
 
@@ -82,13 +92,16 @@ public final class InstallNet {
         ListTag list = new ListTag();
         Install.Target sel = null;
         for (Install.Target t : Install.targets(p)) {
-            if (sel == null || t.key().equals(key)) sel = t;
+            if (t.key().equals(key) || key.isEmpty() && sel == null) sel = t;
             CompoundTag c = new CompoundTag();
             c.putString("key", t.key()); c.putString("label", t.label()); c.putInt("x", t.x()); c.putInt("z", t.z()); c.putBoolean("built", t.built());
             list.add(c);
         }
         out.put("list", list);
-        if (sel == null) return out;
+        if (sel == null) {
+            if (!key.isEmpty()) { out.putString("asked", key); out.putString("why", "The building you opened is not there any more, is not yours, or has no places for equipment." + (list.isEmpty() ? "" : " Pick one of your buildings on the left.")); }
+            return out;
+        }
         out.putString("key", sel.key()); out.putString("label", sel.label());
         MinecraftServer s = p.server;
         ServerLevel lv = s.overworld();
@@ -112,6 +125,7 @@ public final class InstallNet {
             String in = l != null || t.auto() ? "" : Install.blocked(s, sel, t);   // 040 leadfix
             String state = l != null ? "ordered" : Install.filled(s, sel, t) ? "filled" : t.auto() ? "no free place" : in.isEmpty() ? "empty" : "blocked";
             if (state.equals("blocked")) c.putString("why", "Not free: " + in + " stands there. Take it away first.");
+            if (state.equals("no free place")) c.putString("why", "Needs a clear floor of " + t.w() + " x " + t.d() + " blocks, " + t.h() + " high, under a roof. This building has none.");   // 043
             c.putString("state", state);
             if (l != null) { c.putInt("line", l.id); c.putString("why", l.why); }
             rows.add(c);
@@ -199,6 +213,7 @@ public final class InstallNet {
                     CompoundTag m = new CompoundTag();
                     m.putLong("a", at.min().asLong()); m.putLong("b", at.max().asLong());
                     m.putInt("k", ordered ? 2 : t.needed() ? 0 : 1); m.putString("item", t.item());
+                    m.putString("key", "s" + c.id); m.putString("spot", t.id()); m.putString("piece", c.what); m.putBoolean("needed", t.needed()); m.putLong("price", Install.total(t));
                     out.add(m);
                 }
             }

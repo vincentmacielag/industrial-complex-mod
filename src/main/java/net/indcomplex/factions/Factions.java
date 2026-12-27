@@ -58,6 +58,8 @@ public final class Factions {
     public static DeferredHolder<EntityType<?>, EntityType<Soldier>> SOLDIER;
     public static DeferredItem<CrateItem> CRATE;
     public static DeferredBlock<ShoreBattery> BATTERY;
+    public static DeferredBlock<ShoreBatteryPart> BATTERY_PART;
+    public static DeferredHolder<net.minecraft.world.level.block.entity.BlockEntityType<?>, net.minecraft.world.level.block.entity.BlockEntityType<ShoreBatteryBE>> BATTERY_BE;
 
     record Job(String nation, String kind, int cx, int cz, Integer baseY, String name) {}
     private static final Deque<Job> QUEUE = new ArrayDeque<>();
@@ -78,6 +80,9 @@ public final class Factions {
         CRATE = Reg.item("contraband_crate", CrateItem::new, Reg.Tab.ECONOMY);
         BATTERY = Reg.BLOCKS.register("shore_battery", () -> new ShoreBattery(BlockBehaviour.Properties.of().strength(6f, 20f).noOcclusion()
                 .sound(net.minecraft.world.level.block.SoundType.METAL)));
+        BATTERY_PART = Reg.BLOCKS.register("shore_battery_part", () -> new ShoreBatteryPart(BlockBehaviour.Properties.of().strength(6f, 20f).noOcclusion()
+                .sound(net.minecraft.world.level.block.SoundType.METAL)));
+        BATTERY_BE = Reg.BLOCK_ENTITIES.register("shore_battery", () -> net.minecraft.world.level.block.entity.BlockEntityType.Builder.of(ShoreBatteryBE::new, BATTERY.get()).build(null));
         Reg.item("shore_battery", p -> new BlockItem(BATTERY.get(), p), Reg.Tab.DEFENSE);
 
         for (Nation n : Nation.list()) {
@@ -144,6 +149,8 @@ public final class Factions {
     // ------------------------------------------------------------------ shop factors (item ids may or may not carry a namespace)
     private static boolean has(String id, String... k) { String p = id.contains(":") ? id.substring(id.indexOf(':') + 1) : id; for (String s : k) if (p.contains(s)) return true; return false; }
     private static double sellFactor(String nation, String id, long day) {
+        if (!Sides.allowsItem(nation, id) || !FactionDoctrine.allowsWeapon(nation, id)) return 0;   // 043 sides + doctrine: no lasers/top Western rail tech in Eastern shops
+        if (has(id, "coastal_asm_launcher", "heavy_naval_radar")) return 0;   // high-tier coastal defense sold at Ironvale Defense dealer only
         double wob = 1 + 0.06 * Math.sin(day * 1.3 + nation.hashCode());
         return switch (nation) {
             case "ostrand" -> has(id, "steel", "iron", "coal", "brick", "concrete", "rifle", "carbine", "ammo") ? 0.85 * wob : 0;
@@ -159,6 +166,7 @@ public final class Factions {
     public static final double BUY_CAP = 1.15;
     private static double buyFactor(String nation, String id, long day) { return Math.min(BUY_CAP, buyFactorRaw(nation, id, day)); }
     private static double buyFactorRaw(String nation, String id, long day) {
+        if (!FactionDoctrine.allowsWeapon(nation, id)) return 0;
         double wob = 1 + 0.05 * Math.cos(day * 0.9 + nation.hashCode());
         Double nb = Hooks.nationBuys.get(id.contains(":") ? id.substring(id.indexOf(':') + 1) : id);
         if (nb != null) { boolean war = false; for (Nation o : Nation.list()) if (!o.id().equals(nation) && Hooks.atWar.at(nation, o.id())) war = true; return nb * wob * (war ? 1.15 : 1.0); }
@@ -187,6 +195,8 @@ public final class Factions {
         {"metals", "ingot,plate"}, {"seeds", "seed"}, {"farmstand", "wheat,egg,melon,pumpkin,milk"},
         {"arms", "pistol,rifle,shotgun,smg,ammo,shells,grenade,carbine,rpg,launcher,sniper,lmg"}, {"fence", "gold,diamond,emerald,crate,cargo,ingot,netherite"}, {"den", "gold,diamond"}};
     private static double shopFactor(String nation, String shop, String id, long day, boolean sell) {
+        if (sell && !Sides.allowsItem(nation, id)) return 0;   // 043 sides: Eastern shops never sell lasers or Western rail weapons
+        if (sell && has(id, "coastal_asm_launcher", "heavy_naval_radar")) return 0;
         String[][] tbl = sell ? SHOP_SELL : SHOP_BUY;
         for (String[] r : tbl) if (r[0].equals(shop)) {
             if (!has(id, r[1].split(","))) return 0;
@@ -204,6 +214,7 @@ public final class Factions {
         if (d.getStanding(p.getUUID(), nation) < -60) { p.sendSystemMessage(Component.literal("The shopkeeper won't serve you.").withStyle(ChatFormatting.RED)); return; }
         String sanc = Diplo.sanctioned(p, nation);
         if (sanc != null) { p.sendSystemMessage(Component.literal("Sanctions: " + Nation.get(nation).name() + " won't serve friends of " + Nation.get(sanc).name() + ".").withStyle(ChatFormatting.RED)); return; }
+        if (company.endsWith("_arms") && Sides.stage(p, nation) >= Sides.ARMS_SHUT) { p.sendSystemMessage(Component.literal("The arms dealer sells nothing to someone who arms the other side. See Nations, Sides.").withStyle(ChatFormatting.RED)); return; }   // 043 sides
         Hooks.openMarket.open(p, company, true);
     }
 
@@ -222,6 +233,7 @@ public final class Factions {
         return provoked(p, nation) || data(p.server).getStanding(p.getUUID(), nation) <= FactionConfig.HOSTILE_BELOW.get();
     }
 
+    public static boolean enemy(Soldier s, ServerPlayer p) { return net.indcomplex.war.Director.warWith(p, s.nation()) || hostileTo(s, p); }
     static boolean hostileTo(Soldier s, ServerPlayer p) {
         if (!s.armed() || p.isCreative() || p.isSpectator() || !p.isAlive() || net.indcomplex.rules.Rules.isSpared(p)) return false;
         BlockPos town = Hooks.townCenter.get(p.serverLevel());
@@ -252,6 +264,7 @@ public final class Factions {
         if (n == null || delta == 0) return;
         FactionData d = data(p.server);
         int before = d.getStanding(p.getUUID(), nation), after = d.addStanding(p.getUUID(), nation, delta);
+        Sides.felt(p, nation, delta, why);   // 043 sides: also when the standing is at its end already
         if (before == after) return;
         Diplo.reason(p, nation, delta, why);
         p.displayClientMessage(Component.literal(n.name() + " standing " + (delta > 0 ? "+" : "") + delta + " -> " + after + (why == null || why.isEmpty() ? "" : "  (" + why + ")"))
@@ -261,6 +274,7 @@ public final class Factions {
     static boolean provokedPublic(ServerPlayer p, String n) { return provoked(p, n); }
     static void openDiplomacy(ServerPlayer p, String nation) { Diplomacy.open(p, nation); }
     static void openMarket(ServerPlayer p, String nation) {
+        if (Sides.stage(p, nation) >= Sides.SANCTIONS) { p.sendSystemMessage(Component.literal("Sanctions: " + Nation.get(nation).name() + " does not trade with you. See Nations, Sides for the ways back.").withStyle(ChatFormatting.RED)); return; }   // 043 sides
         FactionData d = data(p.server);
         long day = net.indcomplex.core.Days.of(p.serverLevel());
         Set<String> done = d.done.computeIfAbsent(p.getUUID(), k -> new HashSet<>());
@@ -764,6 +778,8 @@ public final class Factions {
         for (Nation n : Nation.list()) for (String r : n.rivals()) {
             Nation o = Nation.get(r);
             if (o == null) continue;
+            int ba = Sides.bloc(n.id()), bb = Sides.bloc(r);
+            if (ba != 0 && ba == bb) continue;   // 043 sides: allies in the same bloc never go to war with each other
             boolean dup = Arrays.asList(o.rivals()).contains(n.id()) && n.id().compareTo(r) > 0;
             if (dup) continue;
             int w = n.coastal() && o.coastal() ? 2 : 1;
@@ -787,6 +803,7 @@ public final class Factions {
                 .append(Component.literal(" has declared war on ").withStyle(ChatFormatting.RED)).append(nb.label())
                 .append(Component.literal(". War contracts pay double at their quartermasters" + (naval ? "; expect fleets at sea" : "; expect fighting near the borders") + " (until day " + d.warEnd + ").").withStyle(ChatFormatting.RED)), false);
         net.indcomplex.news.News.warStarted(s, a, b, naval, d.warEnd);
+        Diplo.onWarStarted(s, a, b);   // 043 sides: record aggressor and trigger alliance call warning
     }
 
     private static void skirmishes(MinecraftServer s) {

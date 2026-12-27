@@ -254,13 +254,13 @@ public final class DeskServer {
         all.removeIf(q -> Places.landing(q.id()) && !mine_.contains(q.landmass()) && data.used(acc, q.id()) == 0
                 && data.vehicles.values().stream().noneMatch(v -> v.account.equals(acc) && v.place.equals(q.id())));
         for (Place q : all) {
-            boolean air = q.type() == Place.Type.AIRPORT, isOpen = !Places.isClosed(q.id()) && (!air || g.env.airOpen(q.id()));
+            boolean air = q.type() == Place.Type.AIRPORT, isOpen = !g.shut(acc, q.id()) && (!air || g.env.airOpen(q.id()));
             boolean store = q.type() != Place.Type.YARD, isBay = q.type() == Place.Type.BAY;
             String key = q.id();
             boolean own = !isBay && g.owns(acc, q.id());
             long price = own || !isOpen || !(q.type() == Place.Type.PORT || air) || !Places.ownerOf(q.id()).isEmpty() ? 0 : air ? CargoPrices.AIR_STAND : CargoPrices.PORT_BERTH;
             places.add(new DeskSnapshot.PlaceRow(q.id(), q.type().name(), q.name(), q.nation(), q.x(), q.z(), q.landmass(), isOpen,
-                    isOpen ? "" : Places.isClosed(q.id()) ? "Closed: nothing new goes there. What lies there can still be taken out." : "This airport is not open on this server yet, so planes cannot use it.", store ? data.used(acc, key) : 0, store ? g.capacity(acc, key) : 0, own, price,
+                    isOpen ? "" : g.shut(acc, q.id()) && !Places.isClosed(q.id()) ? "Closed to you: this nation takes no new cargo from someone who arms the other side. See Nations, Sides." : Places.isClosed(q.id()) ? "Closed: nothing new goes there. What lies there can still be taken out." : "This airport is not open on this server yet, so planes cannot use it.", store ? data.used(acc, key) : 0, store ? g.capacity(acc, key) : 0, own, price,
                     near(p, q.x(), q.z())));
         }
 
@@ -333,7 +333,7 @@ public final class DeskServer {
             String bay = bays.isEmpty() ? null : g.bayFor(acc, f.id());
             for (Place q : all) {
                 boolean hisBay = q.id().equals(bay), hub = q.type() == Place.Type.PORT || (q.type() == Place.Type.AIRPORT && g.env.airOpen(q.id()));
-                if ((!hisBay && !hub) || q.landmass() != f.landmass() || Places.isClosed(q.id())) continue;
+                if ((!hisBay && !hub) || q.landmass() != f.landmass() || g.shut(acc, q.id())) continue;
                 if (!Places.ownerOf(q.id()).isEmpty() && !Places.ownerOf(q.id()).equals(acc)) continue;
                 long[] plan = g.carrierPlan(Carrier.HAULIER, f.id(), q.id(), stacks);
                 carriers.add(new DeskSnapshot.CarrierRow(Carrier.HAULIER.id, f.id(), q.id(), stacks, plan[0], (2 * plan[1] + plan[2]) / 1200.0, "", ""));
@@ -350,7 +350,7 @@ public final class DeskServer {
                 boolean bay = CargoEngine.isBay(f);
                 if (q.id().equals(f) || (type == Place.Type.AIRPORT && !g.env.airOpen(q.id()))) continue;
                 if (Places.landing(q.id()) && data.used(acc, q.id()) == 0) continue;
-                if (Places.isClosed(q.id()) || (!Places.ownerOf(q.id()).isEmpty() && !Places.ownerOf(q.id()).equals(acc))) continue;
+                if (g.shut(acc, q.id()) || (!Places.ownerOf(q.id()).isEmpty() && !Places.ownerOf(q.id()).equals(acc))) continue;
                 int stacks = data.used(acc, f);
                 String problem = "";
                 Place hub = bay ? g.hub(f, c, q.id()) : Places.get(f);

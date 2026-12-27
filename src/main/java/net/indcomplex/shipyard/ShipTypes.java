@@ -27,6 +27,10 @@ public final class ShipTypes {
             GENSET_S = "indcomplex:generator_set_s", GENSET_M = "indcomplex:generator_set_m", PUMP_M = "indcomplex:cooling_pump_m", VALVE_M = "indcomplex:control_valve_m",
             SWITCHGEAR_M = "indcomplex:switchgear_m";
 
+    // 043 yard: warship parts
+    public static final String BLOCK = "indcomplex:naval_hull_block", ARMOR = "indcomplex:naval_armor_panel", TURBINE = "indcomplex:naval_gas_turbine", RADAR = "indcomplex:naval_radar_face",
+            COMPUTER = "indcomplex:combat_computer", VLS = "indcomplex:naval_vls_module", DECK_GUN = "indcomplex:naval_deck_gun", CIWS = "indcomplex:naval_ciws";
+
     public static final String[] STAGE_NAMES = {"Keel laying & frames", "Hull modules", "Engine, shaft & propeller", "Superstructure & bridge", "Outfitting & paint"};
     public static final int STAGES = 5;
 
@@ -46,8 +50,9 @@ public final class ShipTypes {
 
     public static final Map<String, Type> ALL = new LinkedHashMap<>();
     private static Map<String, Integer> m(Object... kv) { Map<String, Integer> r = new LinkedHashMap<>(); for (int i = 0; i < kv.length; i += 2) r.put((String) kv[i], (Integer) kv[i + 1]); return r; }
-    @SafeVarargs private static List<Stage> stages(long[] work, Map<String, Integer>... need) {
-        List<Stage> l = new ArrayList<>(); for (int i = 0; i < STAGES; i++) l.add(new Stage(STAGE_NAMES[i], work[i], need[i])); return l;
+    @SafeVarargs private static List<Stage> stages(long[] work, Map<String, Integer>... need) { return stages(STAGE_NAMES, work, need); }
+    @SafeVarargs private static List<Stage> stages(String[] names, long[] work, Map<String, Integer>... need) {
+        List<Stage> l = new ArrayList<>(); for (int i = 0; i < STAGES; i++) l.add(new Stage(names[i], work[i], need[i])); return l;
     }
     private static void add(Type t) { ALL.put(t.id, t); }
 
@@ -92,6 +97,21 @@ public final class ShipTypes {
                         m(SUPER, 3, BRIDGE, 1, CRANE, 1, HATCH, 6), m(OUTFIT, 3, LIFEBOAT, 2, HVAC, 1, VALVE_M, 8, ANCHOR, 2, CHAIN_SHOT, 8, WINDLASS, 2, NAV, 1))));
         add(new Type("coaster", "Coaster", 40, 11, 7, "small", net.indcomplex.cargo.CargoPrices.COASTER_PAYOUT, false, 1, 2, 8, true, 0, "blue",
                 stages(new long[]{200, 900, 450, 500, 300}, m(KEEL, 2), m(HULL, 8), m(ENGINE, 1, SHAFT, 1, PROP, 1), m(SUPER, 2), m(OUTFIT, 2))));
+
+        // 043 yard: warships ordered by countries (Warships holds buyers and pay)
+        String[] ws = {STAGE_NAMES[0], "Hull blocks & armor", "Turbines, shafts & propellers", "Superstructure, radars & computers", "Weapons, outfitting & paint"};
+        add(new Type("ffg_w", "Warden Frigate", 106, 17, 10, "medium", 9_000_000L, false, 2, 2, 16, false, 1, "gray",
+                stages(ws, new long[]{1200, 7000, 3000, 3800, 3000},
+                        m(KEEL, 6, BLOCK, 4), m(BLOCK, 12, HULL, 20, ARMOR, 24, DOOR, 8), m(TURBINE, 2, SHAFT, 2, CPP, 2, RUDDER, 2, STEERING, 1, GENSET_M, 4),
+                        m(SUPER, 6, RADAR, 3, COMPUTER, 6, BRIDGE, 1, SWITCHGEAR_M, 2), m(VLS, 4, DECK_GUN, 1, CIWS, 1, OUTFIT, 6, HVAC, 2, ANCHOR, 2, CHAIN_SHOT, 6, WINDLASS, 1, NAV, 1))));
+        add(new Type("ddg_w", "Alessandri Destroyer", 138, 20, 11, "large", 14_000_000L, false, 2, 3, 20, false, 1, "gray",
+                stages(ws, new long[]{2000, 11000, 5000, 6500, 4500},
+                        m(KEEL, 8, BLOCK, 5), m(BLOCK, 15, HULL, 30, ARMOR, 40, DOOR, 12), m(TURBINE, 4, SHAFT, 2, CPP, 2, LINE_SHAFT, 2, RUDDER, 2, STEERING, 1, GENSET_M, 6),
+                        m(SUPER, 8, RADAR, 4, COMPUTER, 9, BRIDGE, 2, SWITCHGEAR_M, 4), m(VLS, 8, DECK_GUN, 1, CIWS, 2, OUTFIT, 8, HVAC, 3, ANCHOR, 2, CHAIN_SHOT, 8, WINDLASS, 2, NAV, 1))));
+        add(new Type("fmb_us", "Viper Stealth Patrol Boat", 42, 11, 5, "small", 4_200_000L, false, 2, 1, 12, false, 1, "gray",
+                stages(ws, new long[]{600, 3200, 1600, 2000, 1600},
+                        m(KEEL, 3, BLOCK, 2), m(BLOCK, 6, HULL, 10, ARMOR, 14, DOOR, 4), m(TURBINE, 2, SHAFT, 2, CPP, 2, STEERING, 1, GENSET_S, 2),
+                        m(SUPER, 3, RADAR, 2, COMPUTER, 4, BRIDGE, 1, SWITCHGEAR_M, 1), m(DECK_GUN, 1, CIWS, 1, OUTFIT, 4, HVAC, 1, ANCHOR, 1, CHAIN_SHOT, 2, WINDLASS, 1, NAV, 1))));
 
         FITOUTS.put("patrol_boat", m(NAV, 1, BRIDGE, 1));
         FITOUTS.put("gunboat", m(NAV, 1, BRIDGE, 1));

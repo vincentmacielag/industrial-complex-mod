@@ -37,7 +37,8 @@ public final class Meshes {
 
     private static Optional<Mesh> load(String name) {
         try (var in = Minecraft.getInstance().getResourceManager().getResourceOrThrow(Reg.id("mesh/" + name + ".icm")).open()) {
-            return Optional.of(Mesh.read(in.readAllBytes()));
+            byte[] file = in.readAllBytes();
+            return Optional.of(Mesh.read(file, Skin.map(name, file)));
         } catch (Exception e) {
             IndComplex.LOG.error("mesh {} could not be loaded, drawing the old model", name, e);
             return Optional.empty();
@@ -46,6 +47,6 @@ public final class Meshes {
 
     @SubscribeEvent
     public static void reload(RegisterClientReloadListenersEvent e) {
-        e.registerReloadListener((ResourceManagerReloadListener) rm -> CACHE.clear());
+        e.registerReloadListener((ResourceManagerReloadListener) rm -> { CACHE.clear(); Skin.forget(); });
     }
 }

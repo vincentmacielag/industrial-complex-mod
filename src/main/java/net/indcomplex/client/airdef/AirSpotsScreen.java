@@ -26,14 +26,17 @@ final class AirSpotsScreen extends FitScreen {
     private static final int W = 380, H = 236, MX = 6, MY = 20, MW = 172, MH = 156, PX = 184, PW = 190;
     private static final Map<String, String> DOES = Map.of(
             "radar_dish", "Sees 240 blocks, all round. Needs power.",
-            "array_radar", "Sees 640 blocks, one direction. Has its own power.",
-            "sam_launcher", "4 small missiles, 160 blocks. 230 with a radar near it.",
-            "missile_battery", "8 big missiles, 420 blocks. Needs an Array Radar near it.");
+            "array_radar", "Western. Sees 640 blocks, +-60 deg. Own power.",
+            "sam_launcher", "4 small missiles, 160 blocks. 230 with radar.",
+            "missile_battery", "Western. 8 interceptors, 420 blocks. Needs Array Radar.",
+            "sam_radar_e", "Eastern Stolb. Sees 480 blocks, +-55 deg, weaker stealth/low-alt.",
+            "sam_long_e", "Eastern Stolb. 4 fast vertical missiles, 440 blocks. Needs Stolb Radar.");
     private static final Map<String, Integer> COLOR = Map.of("free", 0xFF4ADE80, "taken", 0xFF38BDF8, "building", 0xFFFBBF24, "blocked", 0xFFF87171, "gone", 0xFF6B7280, "unknown", 0xFF9CA3AF);
     private final Screen back;
     private final BuyUi ui = new BuyUi();
     private CompoundTag st = new CompoundTag();
     private int picked, account, tick;
+    private boolean easternTab;
     private String item = "";
 
     AirSpotsScreen(Screen back) { super(Component.literal("Air defense spots")); this.back = back; }
@@ -137,22 +140,28 @@ final class AirSpotsScreen extends FitScreen {
             }
             return;
         }
+        // Clean West / East filter tabs so all 6 systems fit neatly without overflow
+        ui.button(g, font, x, y + 11, 93, 12, "Western / Standard", true, !easternTab ? BuyUi.ACC : BuyUi.DIM, mx, my, () -> { easternTab = false; ui.forget(); });
+        ui.button(g, font, x + 97, y + 11, 93, 12, "Eastern (Stolb)", true, easternTab ? BuyUi.ACC : BuyUi.DIM, mx, my, () -> { easternTab = true; ui.forget(); });
         long price = 0;
-        int row = y + 12;
+        int row = y + 25;
         for (Tag t : st.getList("prices", Tag.TAG_COMPOUND)) {
             CompoundTag c = (CompoundTag) t;
             String id = c.getString("item");
+            boolean isEast = id.equals("sam_radar_e") || id.equals("sam_long_e");
+            boolean isWestOnly = id.equals("array_radar") || id.equals("missile_battery");
+            if (easternTab ? isWestOnly : isEast) continue;
             long all = c.getLong("list") + c.getLong("fee") + s.getLong("work");
-            boolean mine = id.equals(item), hov = mx >= x && mx < x + PW && my >= row && my < row + 30;
+            boolean mine = id.equals(item), hov = mx >= x && mx < x + PW && my >= row && my < row + 27;
             if (mine) price = all;
-            ui.button(g, font, x, row, PW, 30, "", true, BuyUi.TXT, mx, my, () -> { item = id; ui.forget(); });
-            g.fill(x, row, x + PW, row + 30, mine ? 0xFF23415A : hov ? BuyUi.BTN_HI : BuyUi.PANEL);
-            if (mine) g.renderOutline(x, row, PW, 30, BuyUi.ACC);
+            ui.button(g, font, x, row, PW, 27, "", true, BuyUi.TXT, mx, my, () -> { item = id; ui.forget(); });
+            g.fill(x, row, x + PW, row + 27, mine ? 0xFF23415A : hov ? BuyUi.BTN_HI : BuyUi.PANEL);
+            if (mine) g.renderOutline(x, row, PW, 27, BuyUi.ACC);
             String cost = Money.fmt(all);
-            g.drawString(font, cost, x + PW - 4 - font.width(cost), row + 3, BuyUi.GOOD, false);
-            g.drawString(font, BuyUi.cut(font, BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", id)).getDescription().getString(), PW - 14 - font.width(cost)), x + 4, row + 3, BuyUi.TXT, false);
-            BuyUi.text(g, font, DOES.getOrDefault(id, ""), x + 4, row + 12, PW - 8, 2, BuyUi.DIM);
-            row += 32;
+            g.drawString(font, cost, x + PW - 4 - font.width(cost), row + 2, BuyUi.GOOD, false);
+            g.drawString(font, BuyUi.cut(font, BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", id)).getDescription().getString(), PW - 14 - font.width(cost)), x + 4, row + 2, BuyUi.TXT, false);
+            BuyUi.text(g, font, DOES.getOrDefault(id, ""), x + 4, row + 11, PW - 8, 2, BuyUi.DIM);
+            row += 29;
         }
         long work = s.getLong("work");
         g.drawString(font, BuyUi.cut(font, "Setting up included" + (work > 0 ? ", " + Money.fmt(work) + " for levelling" : ", ground is flat"), PW), x, row + 1, BuyUi.DIM, false);
@@ -162,7 +171,7 @@ final class AirSpotsScreen extends FitScreen {
         ui.button(g, font, x, row + 12, PW, 14, "From: " + from.getString("name") + " (" + Money.fmt(from.getLong("has")) + ")", pay.size() > 1, BuyUi.TXT, mx, my, () -> { account++; ui.forget(); });
         boolean can = !item.isEmpty() && from.getLong("has") >= price;
         long cost = price;
-        ui.buy(g, font, x, row + 29, PW, 16, item.isEmpty() ? "Pick one of the four first" : can ? "Buy for " + Money.fmt(cost) : "Not enough money on this account", "spot" + picked + item + from.getString("id"), cost, can, mx, my, () -> {
+        ui.buy(g, font, x, row + 29, PW, 16, item.isEmpty() ? "Pick a unit above first" : can ? "Buy for " + Money.fmt(cost) : "Not enough money on this account", "spot" + picked + item + from.getString("id"), cost, can, mx, my, () -> {
             CompoundTag t = new CompoundTag();
             t.putInt("n", picked); t.putString("item", item); t.putString("biz", from.getString("id")); t.putLong("price", cost);
             send("spotbuy", t);

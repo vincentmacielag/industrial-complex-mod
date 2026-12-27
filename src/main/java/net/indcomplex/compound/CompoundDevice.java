@@ -22,7 +22,7 @@ public interface CompoundDevice {
     ServerLevel deviceLevel();
     BlockPos devicePos();
     /** Short id: radar, sam, camera, console_radar, console_sam, console_sentry, console_security, sentry_light,
-     *  sentry_heavy, sentry_rifle, sentry_50, sentry_cram, sentry_bofors, mg_30, mg_50, recoilless, tow, spike, ammo_dump. */
+     *  sentry_heavy, sentry_rifle, sentry_50, sentry_cram, sentry_bofors, sentry_5in, mg_30, mg_50, recoilless, tow, spike, ammo_dump. */
     String kind();
     /** Link group set by the Link Tool: devices with the same non-empty id work together. "" = unlinked. */
     String linkId();
@@ -35,7 +35,7 @@ public interface CompoundDevice {
     default int addAmmo(Item it, int count) { return 0; }
     /** 0..1 share of ammo left (1 when it needs none). Runners refill the lowest first. */
     default float ammoFill() { return 1f; }
-    /** Defence points for raid balancing: light sentry 2, heavy 3, rifle 3, .50 4, CRAM 6, Bofors 6, SAM 6, TOW/Spike 5,
+    /** Defence points for raid balancing: light sentry 2, heavy 3, rifle 3, .50 4, CRAM 6, 50 mm turret 6, 5-inch turret 10, SAM 6, TOW/Spike 5,
      *  manned guns 2 (+2 when crewed), radar 1 (+ makes others count x1.25 when linked), camera 0, console 0. */
     default int defenseValue() { return 1; }
     default boolean working() { return true; }

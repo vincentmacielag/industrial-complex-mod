@@ -62,7 +62,7 @@ public final class Outcome {
             l.add("Booster landing chance: " + pct(landing()) + " (a perfect one starts at 97%).");
             if (grade == 1) l.add("  -2%: your worst rocket engine is grade B.");
             if (grade >= 2) l.add("  -10%: a rocket engine is grade C. Swap it for a better one next build.");
-            if (!staticFired) l.add("  -15%: no static fire. Press Static fire on the mount first.");
+            if (!staticFired) l.add("  -15%: no static fire. Press Static fire first.");
             if (!serviced) l.add("  -10%: not serviced since the last flight. Press Service on the mount.");
             if (thunder) l.add("  -8%: thunderstorm. Wait for it to pass.");
             if (goodLandings > 0) l.add("  +" + pct(0.005 * Math.min(5, goodLandings)) + ": this booster has landed " + goodLandings + " times.");

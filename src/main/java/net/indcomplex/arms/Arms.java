@@ -142,12 +142,13 @@ public final class Arms {
             c.putString("wants", w.toString());
             c.putString("grade", co.minGrade() < 0 ? "Any grade" : co.minGrade() == 0 ? "Grade 0 only" : "Grade " + co.minGrade() + " or better");
             c.putBoolean("war", Trade.atWar(co.nation())); c.putInt("standing", st);
+            c.putString("side", net.indcomplex.factions.Sides.stage(p, co.nation()) >= net.indcomplex.factions.Sides.SANCTIONS ? "Sanctions: they buy nothing from you. See Nations, Sides." : "");   // 043 sides
             ListTag os = new ListTag();
-            for (Trade.Order o : Trade.orders(p.server, d, co, day, st)) {
+            for (Trade.Order o : Trade.orders(p, d, co, day, st)) {
                 CompoundTag x = new CompoundTag();
                 Trade.Offer of = Trade.offer(p, co, o);
                 x.putInt("idx", o.idx()); x.putString("name", o.name()); x.putInt("qty", o.qty()); x.putInt("rem", o.remaining()); x.putLong("unit", o.unit()); x.putBoolean("prem", o.premium());
-                x.putInt("have", of.qty()); x.putLong("value", of.value()); x.putString("warn", of.qty() > 0 ? Trade.warning(co, of.value()) : Trade.warning(co, o.unit()));
+                x.putInt("have", of.qty()); x.putLong("value", of.value()); x.putString("warn", Trade.warning(p, co, o.item(), of.qty() > 0 ? of.value() : o.unit()));
                 os.add(x);
             }
             c.put("orders", os);
@@ -247,9 +248,9 @@ public final class Arms {
         for (DefCo.Co co : DefCo.ALL.values()) {
             if (!DefCo.live(co)) continue;
             int st = Trade.standing(p, co.nation());
-            for (Trade.Order o : Trade.orders(p.server, d, co, day, st)) {
+            for (Trade.Order o : Trade.orders(p, d, co, day, st)) {
                 Trade.Offer of = Trade.offer(p, co, o);
-                out.accept(() -> Component.literal(co.id() + " #" + o.idx() + " " + o.remaining() + "/" + o.qty() + " " + o.name() + " @$" + o.unit() + " have " + of.qty() + (Trade.atWar(co.nation()) ? " WAR " + Trade.warning(co, Math.max(of.value(), o.unit())) : "")), false);
+                out.accept(() -> Component.literal(co.id() + " #" + o.idx() + " " + o.remaining() + "/" + o.qty() + " " + o.name() + " @$" + o.unit() + " have " + of.qty() + (Trade.atWar(co.nation()) ? " WAR " + Trade.warning(p, co, o.item(), Math.max(of.value(), o.unit())) : "")), false);
             }
         }
     }

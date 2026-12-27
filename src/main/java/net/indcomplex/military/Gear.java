@@ -200,7 +200,7 @@ public final class Gear {
 
     /** Homing surface-to-air missile; never breaks blocks. */
     public static final class SamMissile extends Entity {
-        private UUID target; private int life; private Vec3 dir = new Vec3(0, 1, 0);
+        private UUID target; private net.indcomplex.aircombat.AirRules.Guide guide; private int lostFor, life; private Vec3 dir = new Vec3(0, 1, 0);
         public SamMissile(EntityType<?> t, Level l) { super(t, l); noPhysics = true; }
         void setup(UUID t, Vec3 d) { target = t; dir = d; setDeltaMovement(d.scale(1.0)); }
         @Override protected void defineSynchedData(SynchedEntityData.Builder b) {}
@@ -213,11 +213,13 @@ public final class Gear {
             Vec3 v = getDeltaMovement();
             if (!level().isClientSide && level() instanceof ServerLevel sl) {
                 Entity tg = target == null ? null : sl.getEntity(target);
-                double sp = Math.min(2.2, 0.9 + life * 0.05);
+                double sp = Math.min(4.6, 0.9 + life * 0.08);
                 if (tg != null && !tg.isRemoved()) {
                     Vec3 want = tg.position().add(0, tg.getBbHeight() * 0.5, 0).subtract(position());
-                    if (want.length() < 3.0) { boom(sl, tg); return; }
-                    dir = dir.scale(0.82).add(want.normalize().scale(0.18)).normalize();
+                    if (guide == null) guide = net.indcomplex.aircombat.AirRules.guide(this, tg, dir);   // 043 jets: the same rules as a jet's missile
+                    if (guide != null ? guide.caught(position(), position().add(dir.scale(sp)), 3) != null : want.length() < 3.0) { boom(sl, tg); return; }
+                    if (guide != null && guide.lost() && ++lostFor > 40) { boom(sl, null); return; }
+                    dir = guide != null ? guide.steer(dir, sp, 7) : dir.scale(0.82).add(want.normalize().scale(0.18)).normalize();
                 } else if (life > 40) { boom(sl, null); return; }
                 v = dir.scale(sp); setDeltaMovement(v);
                 setPos(getX() + v.x, getY() + v.y, getZ() + v.z);
@@ -232,7 +234,7 @@ public final class Gear {
         private void boom(ServerLevel sl, Entity tg) {
             sl.sendParticles(ParticleTypes.EXPLOSION_EMITTER, getX(), getY(), getZ(), 1, 0, 0, 0, 0);
             sl.playSound(null, blockPosition(), ModSounds.EXPLOSION_BIG.get(), net.minecraft.sounds.SoundSource.HOSTILE, 3f, 1f);
-            if (tg != null) tg.hurt(sl.damageSources().explosion(null, null), 45f);
+            if (tg != null) tg.hurt(sl.damageSources().explosion(null, null), net.indcomplex.airdef.AirHits.damage(false, tg));
             discard();
         }
     }

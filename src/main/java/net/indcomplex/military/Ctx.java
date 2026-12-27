@@ -31,6 +31,10 @@ final class Ctx {
     }
     void soldier(int x, int y, int z, String rank) { slot(x, y, z, "soldier", rank, false, (c.hash(x, y, z) % 4) * 90f); }
     void soldiers(int y, String rank, int... xz) { for (int i = 0; i + 1 < xz.length; i += 2) soldier(xz[i], y, xz[i + 1], rank); }
+    void atcController(int x, int y, int z, int facingDeg) {
+        float yaw = (facingDeg + (c.rot.ordinal() * 90)) % 360;
+        slot(x, y, z, "atc", "atc_controller", false, yaw);
+    }
     /** yawLocal: 0 faces local +z (south), 90 = -x(west)... converted by rotation. */
     void vehicle(int x, int y, int z, String type, boolean patrol, int facingDeg) {
         float yaw = (facingDeg + (c.rot.ordinal() * 90)) % 360;

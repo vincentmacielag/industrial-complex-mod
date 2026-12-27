@@ -88,6 +88,7 @@ final class SiteScreen extends FitScreen {
         int x = left(), y = top();
         if (!st.contains("claim")) { button("Close", x + PX + 128, y + 236, 62, this::onClose); return; }
         boolean owner = st.getBoolean("owner");
+        if (net.indcomplex.core.Lanes.on("turnkey")) button("Auto-Equip", x + PX - 44, y + 2, 66, () -> net.indcomplex.client.turnkey.install.EquipScreen.open(""));
         button("Helipad", x + PX + 96, y + 2, 52, () -> net.indcomplex.client.ship.FlightClient.openParcel(st.getInt("claim")));
         net.indcomplex.client.MenuUi.why(button("Air defense", x + PX + 26, y + 2, 68, () -> net.indcomplex.client.airdef.AirDefClient.openSpots(st.getInt("claim"))),   // 042 airdef
                 net.indcomplex.core.Lanes.on(net.indcomplex.airdef.AirDef.LANE), net.indcomplex.airdef.AirDef.OFF_TEXT);
@@ -185,7 +186,11 @@ final class SiteScreen extends FitScreen {
             net.indcomplex.client.MenuUi.why(b, owner && !done && why.isEmpty(), !owner ? "Only the plot's owner can do this." : done ? "This is done already." : why);
             row += 17;
         }
-        button("Also fill water: " + (water ? "yes" : "no"), x + PX, row, PW, () -> { water = !water; rebuildWidgets(); }).active = owner;
+        String noFlat = st.getString("noflat");
+        Button even = button("Make flat: free", x + PX + 96, row, 94, () -> { CompoundTag t = args(); t.putInt("on", st.getInt("on")); SiteClient.send("flat", t); });
+        even.setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal("Once for each plot: the builders level it, take the trees away and fill holes, lava and water. Everything that stands stays. About " + st.getInt("flatmin") + " minutes.")));
+        net.indcomplex.client.MenuUi.why(even, owner && noFlat.isEmpty(), !owner ? "Only the plot's owner can do this." : noFlat);
+        button("Fill water: " + (water ? "yes" : "no"), x + PX, row, 94, () -> { water = !water; rebuildWidgets(); }).active = owner;
         boolean busy = st.getBoolean("busy");
         net.indcomplex.client.MenuUi.why(button(ticked.isEmpty() ? "Survey (tick above)" : "Survey: about " + money(total()), x + PX, row + 19, PW, () -> {
             CompoundTag t = args(); t.putInt("on", st.getInt("on")); t.putBoolean("water", water);

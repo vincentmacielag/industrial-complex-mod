@@ -27,6 +27,7 @@ public final class ShipGeo {
     public F half, top;
     public float[] ladderZ = {};
     public float gangZ = 0f;
+    public net.indcomplex.naval.inside.InsideSolids inside;
     private float[][] allCache;
     private final float[][][] gangCache = new float[3][][];
 
@@ -92,6 +93,25 @@ public final class ShipGeo {
         return gangCache[k];
     }
     public float gangStepRun() { return 0.45f; }
+
+    /** Ladders on the houses: {x, z of the edge at the top, nx, nz (out of the wall), low deck, high deck, how far the foot stands out, 1 = the game draws it}. */
+    public float[][] ladders = {};
+    private float[][] cutOf;
+    private float[][][] cuts;
+    /** The boxes near this place along the ship; all of them for the smaller ships. */
+    public float[][] near(float[][] all, double lz) {
+        if (all.length < 400) return all;
+        if (cutOf != all) {
+            int n = (int) Math.ceil(halfLen / 2) * 2 + 2;
+            List<List<float[]>> l = new ArrayList<>();
+            for (int i = 0; i < n; i++) l.add(new ArrayList<>());
+            for (float[] b : all) for (int i = cutAt(b[2] - 1, n); i <= cutAt(b[5] + 1, n); i++) l.get(i).add(b);
+            cuts = l.stream().map(x -> x.toArray(new float[0][])).toArray(float[][][]::new);
+            cutOf = all;
+        }
+        return cuts[cutAt(lz, cuts.length)];
+    }
+    private int cutAt(double z, int n) { return Math.max(0, Math.min(n - 1, (int) Math.floor((z + halfLen) / 2) + 1)); }
 
     // ---------------------------------------------------------------- Bluewater container ship (NPC)
     private static final float PX = 0.175f, PZ = 0.3125f;
@@ -161,7 +181,7 @@ public final class ShipGeo {
 
     // ---------------------------------------------------------------- warships (all px figures are the WarshipModel ones)
     private static final java.util.Map<WarClass, ShipGeo> WAR = new java.util.EnumMap<>(WarClass.class);
-    public static synchronized ShipGeo war(WarClass c) { return WAR.computeIfAbsent(c, ShipGeo::buildWar); }
+    public static synchronized ShipGeo war(WarClass c) { if (c.fleet != null) return c.fleet.geo(0); return WAR.computeIfAbsent(c, ShipGeo::buildWar); }
     private static ShipGeo buildWar(WarClass c) {
         ShipGeo g = new ShipGeo();
         final float k = c.k, m = k / 16f;

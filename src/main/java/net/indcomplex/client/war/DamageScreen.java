@@ -75,9 +75,12 @@ public class DamageScreen extends net.indcomplex.client.news.FitScreen {
                 tip(btn("Forget", x + W - 56, ry + 3, 46, () -> send("forget", key, 0)), "Take it off the list. Money already paid for it comes back.");
             } else btn("Repair " + money(cost), x + W - 102, ry + 3, 92, () -> send("row", key, cost));
         }
-        long total = data.getLong("total");
-        if (total > 0 || data.getList("rows", Tag.TAG_COMPOUND).stream().anyMatch(t -> !((CompoundTag) t).getBoolean("held")))
-            btn("Repair all " + money(total), x + 8, y + H - 22, 110, () -> send("all", "", total));
+        long everything = data.contains("everythingTotal") ? data.getLong("everythingTotal") : data.getLong("total");
+        boolean hasOpen = data.getList("rows", Tag.TAG_COMPOUND).stream().anyMatch(t -> !((CompoundTag) t).getBoolean("held"));
+        boolean hasBroken = data.getInt("brokenCount") > 0 || !data.getList("machines", Tag.TAG_COMPOUND).isEmpty();
+        if (everything > 0 || hasOpen || hasBroken)
+            tip(btn("Repair all " + money(everything), x + 8, y + H - 22, 110, () -> send("everything", "", everything)),
+                    "One-button repair: rebuilds all broken blocks and restores all damaged machines and buried storage.");
         tip(btn("By itself: " + limit(data.getLong("auto")), x + 122, y + H - 22, 112, () -> send("auto", "", 0)),
                 "After a lost fight the builders start without asking if the bill is at most this.");
         tip(btn("Own blocks: " + (data.getBoolean("own") ? "on" : "off"), x + 238, y + H - 22, 94, () -> send("own", "", 0)),

@@ -39,5 +39,6 @@ public final class WarClient {
     public static void state(CompoundTag t) {
         data = t;
         if (Minecraft.getInstance().screen instanceof WarScreen s) s.refresh();
+        if (Minecraft.getInstance().screen instanceof CampaignScreen s) s.refresh();   // 043 war
     }
 }

@@ -197,6 +197,8 @@ public final class AutoTest {
         try {
             switch (a[0]) {
                 case "wait" -> wait = Integer.parseInt(arg);
+                case "pack" -> IndComplex.LOG.info("autotest: pack {} -> {}", arg, net.indcomplex.client.graphics.Packs.test(arg.trim()));   // pack photon|complementary|makeup|none : shader pack
+                case "graphics" -> net.indcomplex.client.graphics.GraphicsClient.test(arg.trim());   // graphics page|notice
                 case "follow" -> follow = Path.of(arg.trim());
                 case "mine" -> IndComplex.LOG.info("autotest: mine {}", mc.screen instanceof net.indcomplex.client.minemgmt.MineScreen ms ? ms.test(arg.trim()) : "no mine page");
                 case "frames" -> {
@@ -249,16 +251,19 @@ public final class AutoTest {
                     for (net.indcomplex.space.Flight fl : net.indcomplex.client.space.SpaceClient.FLIGHTS.values()) {
                         double now = net.indcomplex.client.space.SpaceClient.time(fl, 0);
                         net.indcomplex.space.Pose at = net.indcomplex.space.Profiles.get(fl.profile).poseAt(fl, Integer.parseInt(c[0]), now);
-                        double dist = Double.parseDouble(c[2]);
+                        double dist = Double.parseDouble(c[2]), up = c[1].equals("sat") ? 12.2 : Double.parseDouble(c[1]);
+                        if (c[1].equals("sat")) for (var ev : net.indcomplex.space.Profiles.get(fl.profile).events(fl)) if (ev.name().equals("deploy")) up += Math.max(0, now - ev.tick()) / 20 * 9 / 16;   // UP = sat: the satellite, also once it is loose
+                        double yb = Math.toRadians(-at.yaw()), pb = c.length > 5 ? Math.toRadians(at.pitch()) : 0, side = Math.sin(pb) * up;   // 043: a sixth word = UP goes along the body, however it lies
                         float yaw = Float.parseFloat(c[3]), pitch = Float.parseFloat(c[4]);
                         double yr = Math.toRadians(yaw), pr = Math.toRadians(pitch), eye = mc.player.getEyeHeight();
-                        mc.player.moveTo(at.x() + Math.sin(yr) * Math.cos(pr) * dist, at.y() + Double.parseDouble(c[1]) + Math.sin(pr) * dist - eye,
-                                at.z() - Math.cos(yr) * Math.cos(pr) * dist, yaw, pitch);
+                        mc.player.moveTo(at.x() + Math.sin(yb) * side + Math.sin(yr) * Math.cos(pr) * dist, at.y() + Math.cos(pb) * up + Math.sin(pr) * dist - eye,
+                                at.z() + Math.cos(yb) * side - Math.cos(yr) * Math.cos(pr) * dist, yaw, pitch);
                         IndComplex.LOG.info("autotest: camfly {} t={} at {},{},{} visible={} lit={} legs={} fins={} flaps={}", c[0], (int) now,
                                 (int) at.x(), (int) at.y(), (int) at.z(), at.visible(), at.lit(), at.legs(), at.gridFins(), at.flaps());
                         break;
                     }
                 }
+                case "guide" -> mc.setScreen(net.indcomplex.client.guide.GuideScreen.make(arg.trim()));   // 043: guide PAGE KEY (topic:...)
                 case "guiscale" -> { mc.options.guiScale().set(Integer.parseInt(arg.trim())); mc.resizeDisplay(); }
                 case "fov" -> mc.options.fov().set(Integer.parseInt(arg.trim()));
                 case "tipdump" -> {
@@ -352,12 +357,15 @@ public final class AutoTest {
                     else if (mc.screen instanceof net.indcomplex.client.shop.ShopScreen ss) IndComplex.LOG.info("autotest: shop {}", shp[0].equals("debug") ? ss.debug() : ss.press(shp.length > 1 ? shp[1] : shp[0]));
                     else IndComplex.LOG.info("autotest: shop screen not open");
                 }
-                case "econ" -> { if (mc.screen instanceof net.indcomplex.client.economy.EconScreen es) IndComplex.LOG.info("autotest: econ {} {}", arg, (arg.startsWith("pick") ? es.pick(arg.equals("pickquick")) + " " : arg.equals("clickbid") ? es.clickBid() + " " : "") + es.debug()); else IndComplex.LOG.warn("autotest: econ {}: no market screen", arg); }
+                case "econ" -> { if (mc.screen instanceof net.indcomplex.client.economy.EconScreen es) IndComplex.LOG.info("autotest: econ {} {}", arg, (arg.startsWith("from ") ? es.pickFrom(arg.substring(5).trim()) + " " : arg.startsWith("pick") ? es.pick(arg.equals("pickquick")) + " " : arg.equals("clickbid") ? es.clickBid() + " " : "") + es.debug()); else IndComplex.LOG.warn("autotest: econ {}: no market screen", arg); }
                 case "mscreen" -> IndComplex.LOG.info("autotest: mscreen {} -> {}", arg, mc.screen instanceof net.indcomplex.client.machine.MachineScreen ms ? ms.test(arg) : "no machine screen");
                 case "screen" -> IndComplex.LOG.info("autotest: screen {} widgets {}", mc.screen == null ? "none" : mc.screen.getClass().getName(), widgets(mc.screen));
                 case "click" -> { // click TEXT : press the widget whose label contains TEXT ('_' = space) in the open screen
                     if (mc.screen instanceof net.indcomplex.client.economy.EconScreen es && es.press(arg.trim())) { IndComplex.LOG.info("autotest: pressed {}", arg.trim()); break; }
                     if (mc.screen instanceof net.indcomplex.client.plants.MenuScreen ms && ms.press(arg.trim().replace('_', ' '))) { IndComplex.LOG.info("autotest: pressed {}", arg.trim()); break; }
+                    if (mc.screen instanceof net.indcomplex.client.space.screen.ConsoleScreen co && co.press(arg.trim().replace('_', ' '))) { IndComplex.LOG.info("autotest: tab {}", arg.trim()); break; }
+                    if (mc.screen instanceof net.indcomplex.client.space.screen.MountScreen mo && mo.press(arg.trim().replace('_', ' '))) { IndComplex.LOG.info("autotest: pressed {}", arg.trim()); break; }
+                    if (mc.screen instanceof net.indcomplex.client.milbase.BaseScreen bs && bs.press(arg.trim().replace('_', ' '))) { IndComplex.LOG.info("autotest: pressed {}", arg.trim()); break; }
                     if (mc.screen instanceof net.indcomplex.client.command.CommandScreen ks && ks.press(arg.trim())) { IndComplex.LOG.info("autotest: pressed {}", arg.trim()); break; }
                     if (mc.screen instanceof net.indcomplex.client.computer.ComputerScreen cs && cs.press(arg.trim())) { IndComplex.LOG.info("autotest: pressed {}", arg.trim()); break; }
                     if (mc.screen instanceof net.indcomplex.client.mill.MillScreen ml && ml.press(arg.trim().replace('_', ' '))) { IndComplex.LOG.info("autotest: pressed {}", arg.trim()); break; }
@@ -365,6 +373,10 @@ public final class AutoTest {
                     if (w == null) IndComplex.LOG.warn("autotest: click: no widget '{}' in {}; widgets {}", arg, mc.screen == null ? "none" : mc.screen.getClass().getSimpleName(), widgets(mc.screen));
                     else { double k = mc.screen instanceof net.indcomplex.client.news.FitScreen fs ? fs.sc : 1, cx = (w.getX() + w.getWidth() / 2.0) * k, cy = (w.getY() + w.getHeight() / 2.0) * k; mc.screen.mouseClicked(cx, cy, 0); mc.screen.mouseReleased(cx, cy, 0); IndComplex.LOG.info("autotest: clicked '{}'", w.getMessage().getString()); }
                 }
+                case "slot" -> { if (mc.player != null && mc.gameMode != null) mc.gameMode.handleInventoryMouseClick(mc.player.containerMenu.containerId, Integer.parseInt(arg.trim()), 0, net.minecraft.world.inventory.ClickType.PICKUP, mc.player); }   // 043: click a slot of the open chest screen
+                case "shopfleet" -> { if (mc.screen instanceof net.indcomplex.client.naval.FleetScreen fs) fs.press(Integer.parseInt(arg.trim())); }   // 043
+                case "station" -> IndComplex.LOG.info("autotest: station {} {}", arg, mc.screen instanceof net.indcomplex.client.naval.StationScreen ss && ss.press(arg.trim()));   // 043: station WORDS : presses that button
+                case "gunview" -> { String[] p = arg.trim().split("\\s+"); net.indcomplex.client.naval.GunView.zoom(Integer.parseInt(p[0])); net.indcomplex.client.naval.GunView.auto = p[1].equals("on"); net.indcomplex.client.naval.GunView.trigger = p[2].equals("on"); }   // 043: gunview ZOOM(0-2) AIM(on|off) FIRE(on|off)
                 case "clickxy" -> { // clickxy X Y : left-click at GUI-scaled coordinates in the open screen
                     String[] p = arg.split("\\s+"); double x = Double.parseDouble(p[0]), y = Double.parseDouble(p[1]);
                     if (mc.screen != null) { mc.screen.mouseClicked(x, y, 0); mc.screen.mouseReleased(x, y, 0); }
@@ -411,7 +423,7 @@ public final class AutoTest {
                             (int) vb.health(), (int) vb.maxHealth(), vb.ammo(), vb.ammo2(), vb.dmg(), vb.burning(), vb.engineOut(), String.format("%.2f", vb.getDeltaMovement().horizontalDistance()), String.format("%.1f", vb.getY()));
                 }
                 case "spaceshow" -> net.indcomplex.client.mesh.SpaceShow.step(arg);   // spaceshow MODEL [X Y Z] | clear
-                case "mesh" -> net.indcomplex.client.mesh.MeshDebug.step(arg);   // mesh old|new|demo|reset|report LABEL
+                case "mesh" -> net.indcomplex.client.mesh.MeshDebug.step(arg);   // mesh old|new|demo|shade on|shade off|reset|report LABEL
                 case "quit" -> mc.stop();
                 default -> IndComplex.LOG.warn("autotest: unknown step {}", step);
             }

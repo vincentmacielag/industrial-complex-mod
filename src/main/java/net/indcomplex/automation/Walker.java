@@ -37,17 +37,27 @@ public final class Walker {
     public static List<BlockPos> footprint(Level level, BlockPos target) {
         if (ChunkGate.has(level, target) && level.getBlockEntity(target) instanceof ProductionMachineBlockEntity pm)
             return Multiblock.cells(target, pm.facing(), pm.machineType());
+        // 043 crew: a rack or shelf is as wide as it is, not just its first cell
+        if (ChunkGate.has(level, target) && level.getBlockState(target).getBlock() instanceof net.indcomplex.storage.StorageBlock b && b.cells() > 1) {
+            var unit = net.indcomplex.storage.StorageBlock.unitAt(level, target, level.getBlockState(target));
+            if (unit != null) {
+                List<BlockPos> out = new ArrayList<>();
+                for (int k = 0; k < b.cells(); k++) out.add(b.cell(unit.getBlockPos(), level.getBlockState(target).getValue(net.indcomplex.storage.StorageBlock.FACING), k));
+                return out;
+            }
+        }
         return List.of(target);
     }
 
     private static boolean free(Level l, BlockPos p) { return ChunkGate.has(l, p) && l.getBlockState(p).getCollisionShape(l, p).isEmpty(); }
 
-    /** Every free cell with a floor beside the footprint, at its floor level or one below. */
+    /** Every free cell with a floor beside the footprint, at its floor level or below: one step for a machine, two for a box on a shelf or on another box. */
     public static List<BlockPos> stands(Level level, BlockPos target) {
         List<BlockPos> cells = footprint(level, target), out = new ArrayList<>();
+        int low = level.getBlockEntity(target) instanceof ProductionMachineBlockEntity ? -1 : -2;
         for (BlockPos c : cells) {
             if (c.getY() != target.getY()) continue;
-            for (Direction d : Direction.Plane.HORIZONTAL) for (int dy = 0; dy >= -1; dy--) {
+            for (Direction d : Direction.Plane.HORIZONTAL) for (int dy = 0; dy >= low; dy--) {
                 BlockPos n = c.relative(d).above(dy);
                 if (cells.contains(n) || out.contains(n)) continue;
                 if (free(level, n) && free(level, n.above()) && !free(level, n.below())) { out.add(n); break; }
@@ -59,7 +69,7 @@ public final class Walker {
     /** Close enough to work: beside any part of a machine, or within reach of a single block. */
     public static boolean arrived(Mob m, BlockPos target) {
         List<BlockPos> cells = footprint(m.level(), target);
-        double reach = cells.size() > 1 ? 1.9 : 2.7;
+        double reach = cells.size() > 1 && m.level().getBlockEntity(target) instanceof ProductionMachineBlockEntity ? 1.9 : 2.7;
         for (BlockPos c : cells) {
             if (c.getY() != target.getY()) continue;
             if (Math.hypot(m.getX() - (c.getX() + .5), m.getZ() - (c.getZ() + .5)) <= reach && Math.abs(m.getY() - c.getY()) <= 2.6) return true;

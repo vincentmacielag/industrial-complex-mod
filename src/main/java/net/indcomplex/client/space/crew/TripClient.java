@@ -65,5 +65,6 @@ public final class TripClient {
     public static void skies(RegisterDimensionSpecialEffectsEvent e) {
         e.register(ResourceLocation.fromNamespaceAndPath("indcomplex", "orbit"), new SpaceSky(true));
         e.register(ResourceLocation.fromNamespaceAndPath("indcomplex", "moon"), new SpaceSky(false));
+        net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener(SpaceSky::above);
     }
 }

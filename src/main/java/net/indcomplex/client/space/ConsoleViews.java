@@ -24,6 +24,8 @@ public final class ConsoleViews {
         void draw(GuiGraphics g, Font font, CompoundTag state, int x, int y, int w, int h, int mouseX, int mouseY);
         /** send.accept(act, data) sends "tab/act" to the server. Return true if the click was used. */
         default boolean click(CompoundTag state, double mx, double my, int x, int y, int w, int h, BiConsumer<String, CompoundTag> send) { return false; }
+        /** The console screen was opened (again): forget what was picked before. */
+        default void opened() {}
         default boolean scroll(double delta) { return false; }
     }
     private static final Map<String, View> ALL = new LinkedHashMap<>();

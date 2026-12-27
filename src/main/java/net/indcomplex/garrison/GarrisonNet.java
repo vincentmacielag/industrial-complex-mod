@@ -310,12 +310,12 @@ public final class GarrisonNet {
         if (!p.level().isLoaded(at) || p.distanceToSqr(at.getX() + .5, at.getY() + .5, at.getZ() + .5) > 100 || !(p.level().getBlockEntity(at) instanceof AmmoDumpBE be) || !be.mayUse(p)) return;
         if (what.equals("deposit")) {
             int moved = 0;
-            for (ItemStack s : p.getInventory().items) if (AmmoDumpBE.isAmmo(s)) { int k = be.put(s.getItem(), s.getCount()); s.shrink(k); moved += k; }
+            for (ItemStack s : p.getInventory().items) if (AmmoDumpBE.accepts(s)) { int k = be.putStack(s); s.shrink(k); moved += k; }
             say(p, moved == 0 ? "[Garrison] No ammo to store (or the dump is full)." : "[Garrison] Stored " + moved + ".");
         } else {
             Item it = BuiltInRegistries.ITEM.get(ResourceLocation.parse(a.getString("item")));
-            int n = be.take(it, Math.min(64, it.getDefaultMaxStackSize()));
-            if (n > 0) { ItemStack s = new ItemStack(it, n); if (!p.getInventory().add(s) || !s.isEmpty()) p.drop(s, false); }
+            ItemStack s = be.takeStack(it, Math.min(64, it.getDefaultMaxStackSize()), false);
+            if (!s.isEmpty()) { if (!p.getInventory().add(s) || !s.isEmpty()) p.drop(s, false); }
         }
         sendDump(p, be, false);
     }

@@ -62,6 +62,7 @@ public class VehicleItem extends Item {
             v.onPlaced(player);
             var data = stack.get(DataComponents.CUSTOM_DATA);
             if (data != null && data.copyTag().getBoolean("Army")) v.addTag(VehicleBase.ARMY_TAG);
+            v.defenseOrigin = net.indcomplex.defense.industry.DefenseOrigin.originOf(stack);
             level.addFreshEntity(v);
             level.gameEvent(player, GameEvent.ENTITY_PLACE, p);
             if (!player.getAbilities().instabuild) stack.shrink(1);

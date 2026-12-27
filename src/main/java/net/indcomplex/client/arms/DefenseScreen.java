@@ -165,6 +165,7 @@ public class DefenseScreen extends Screen {
             if (!warn.isEmpty()) wrap(g, warn, rx + 4, yy, rw - 8, RED);
             y += h;
         }
+        if (!sel.getString("side").isEmpty()) y = wrap(g, sel.getString("side"), rx, y + 2, rw, RED);   // 043 sides
         if (!counter) y = wrap(g, "To sell, talk to a sales officer.", rx, y + 2, rw, DIM);
         return Math.max(y, listEnd);
     }

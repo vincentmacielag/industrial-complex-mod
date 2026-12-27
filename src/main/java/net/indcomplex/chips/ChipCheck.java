@@ -167,7 +167,7 @@ final class ChipCheck {
             cmm.inv.setStackInSlot(ProductionMachineBlockEntity.STOCK[0], wafers.copy());
             cmm.toggleRunning();
         });
-        int chain = lab + 110, end = chain(r, l, at, chain);
+        int chain = lab + 110, end = ungraded(r, l, at, onSite(r, l, at, chain(r, l, at, chain)));
         r.after(lab + 100, () -> {
             ProductionMachineBlockEntity pack = machine(l, at.get(FAB.size() - 1)), cmm = machine(l, at.get(FAB.size()));
             if (pack != null && cmm != null) {
@@ -298,6 +298,75 @@ final class ChipCheck {
             Chips.offForCheck = false;
         });
         return step + 16;
+    }
+
+    /** 0421: finished wafers without a grade, bought as imports before they were taken off sale: the lab passes them and a die tray is made of them, none lost. */
+    private static int ungraded(Checks.Report r, ServerLevel l, List<BlockPos> at, int step) {
+        BlockPos o = at.get(FAB.size());
+        ItemStack[] passed = {ItemStack.EMPTY};
+        r.after(step, () -> {
+            DevCommands.place(l, o, Direction.SOUTH, MachineType.QUALITY_LAB);
+            ProductionMachineBlockEntity be = machine(l, o);
+            if (be == null) return;
+            clear(be);
+            ItemStack four = net.indcomplex.managerbuy.Supplies.importsForCheck(ChipJobs.lookup("logic_wafer"), 4);
+            r.check("bought wafers: a robot or worker brings them to the Quality Lab", be.wantsStock(four));
+            be.inv.setStackInSlot(ProductionMachineBlockEntity.STOCK[0], four);
+            be.toggleRunning();
+        });
+        r.after(step + 4, () -> { ProductionMachineBlockEntity be = machine(l, o); if (be != null && be.inProcess()) be.devFinish(); });
+        r.after(step + 8, () -> {
+            ProductionMachineBlockEntity be = machine(l, o);
+            if (be != null) for (int i = 0; i < be.inv.getSlots(); i++) if (be.inv.getStackInSlot(i).is(ChipJobs.lookup("logic_wafer"))) passed[0] = be.inv.getStackInSlot(i).copy();
+            r.check("bought wafers: the Quality Lab passes all four", passed[0].getCount() == 4 && Boolean.TRUE.equals(passed[0].get(Machines.INSPECTED.get())), be == null ? "no lab" : contents(be));
+            r.check("bought wafers: a die tray takes them then", Jobs.get("logic_die_tray").inputs().get(0).ingredient().test(passed[0]), passed[0]);
+            r.check("bought wafers: they can also be sold", !net.indcomplex.economy.Prices.bids("indcomplex:logic_wafer", net.indcomplex.economy.Bank.day(r.server),
+                    net.indcomplex.managerbuy.Supplies.importsForCheck(ChipJobs.lookup("logic_wafer"), 4), "").isEmpty());
+            if (be != null) { be.remoteStop(); clear(be); }
+        });
+        return step + 12;
+    }
+
+    /** 0421: each on-site job once, from one imported piece of every part beside unmarked ones; what comes out carries no mark. */
+    private static int onSite(Checks.Report r, ServerLevel l, List<BlockPos> at, int step) {
+        for (String id : Jobs.SITE) {
+            Job j = Jobs.get(id);
+            BlockPos o = at.get(FAB.indexOf(FAB.stream().filter(t -> Jobs.forMachine(t).contains(j)).findFirst().orElseThrow()));
+            int[] marked = {0};
+            r.after(step, () -> {
+                DevCommands.place(l, o, Direction.SOUTH, FAB.stream().filter(t -> Jobs.forMachine(t).contains(j)).findFirst().orElseThrow());
+                ProductionMachineBlockEntity be = machine(l, o);
+                if (be == null) return;
+                clear(be);
+                int slot = 0;
+                for (Job.Input in : j.inputs()) {
+                    var item = in.ingredient().getItems()[0].getItem();
+                    ItemStack one = net.indcomplex.managerbuy.Supplies.importsForCheck(item, 1);
+                    if (net.indcomplex.managerbuy.Supplies.isImport(one)) marked[0]++;
+                    be.inv.setStackInSlot(ProductionMachineBlockEntity.STOCK[slot++], one);
+                    for (int n = in.count() - 1; n > 0; n -= 64) be.inv.setStackInSlot(ProductionMachineBlockEntity.STOCK[slot++], new ItemStack(item, Math.min(64, n)));
+                }
+                be.selectJob(be.jobs().indexOf(j));
+                be.toggleRunning();
+            });
+            r.after(step + 4, () -> { ProductionMachineBlockEntity be = machine(l, o); if (be != null && be.inProcess()) be.devFinish(); });
+            r.after(step + 8, () -> {
+                ProductionMachineBlockEntity be = machine(l, o);
+                String all = be == null ? "no machine" : contents(be);
+                int made = 0;
+                boolean clean = be != null;
+                if (be != null) for (int i = 0; i < be.inv.getSlots(); i++) {
+                    ItemStack s = be.inv.getStackInSlot(i);
+                    if (s.isEmpty()) continue;
+                    clean &= s.is(j.output().get()) && !net.indcomplex.managerbuy.Supplies.isImport(s) && s.getComponentsPatch().isEmpty();
+                    made += s.getCount();
+                }
+                r.check("on site: " + id + " takes imported parts (" + marked[0] + " marked) and what it makes has no mark", clean && made == j.outCount(), all);
+                if (be != null) { be.remoteStop(); clear(be); }
+            });
+            step += 12;
+        }
+        return step;
     }
 
     /** A fresh machine with exactly the inputs of so many cycles: wafers from what is held, the rest new. */

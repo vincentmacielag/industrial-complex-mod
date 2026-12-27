@@ -30,11 +30,12 @@ public final class ThreatData extends SavedData {
     public static final class Damage {
         public long price, left;       // left = online ticks until it repairs itself
         public String name = "";
+        public boolean chest;          // 043 milbases: true = buried storage container (contents untouched)
     }
     /** One attack that is coming. warn = online ticks left of the warning; 0 = not warned yet (warn again first). */
     public static final class Coming {
         public String source = "", site = "";
-        public int warn;
+        public int warn, strength;   // strength 0 = the site's own number
         public boolean test;
     }
 
@@ -71,12 +72,12 @@ public final class ThreatData extends SavedData {
             p.online = c.getLong("on"); p.next = c.contains("next") ? c.getLong("next") : -1;
             if (c.contains("coming")) {
                 CompoundTag q = c.getCompound("coming"); Coming x = new Coming();
-                x.source = q.getString("s"); x.site = q.getString("at"); x.warn = q.getInt("w"); x.test = q.getBoolean("t");
+                x.source = q.getString("s"); x.site = q.getString("at"); x.warn = q.getInt("w"); x.test = q.getBoolean("t"); x.strength = q.getInt("str");
                 p.coming = x;
             }
             for (Tag raw : c.getList("dmg", Tag.TAG_COMPOUND)) {
                 CompoundTag q = (CompoundTag) raw; Damage x = new Damage();
-                x.price = q.getLong("m"); x.left = q.getLong("l"); x.name = q.getString("n");
+                x.price = q.getLong("m"); x.left = q.getLong("l"); x.name = q.getString("n"); x.chest = q.getBoolean("ch");
                 p.damaged.put(q.getLong("p"), x);
             }
             for (Tag raw : c.getList("held", Tag.TAG_COMPOUND)) {
@@ -104,11 +105,11 @@ public final class ThreatData extends SavedData {
             c.putLong("on", p.online); c.putLong("next", p.next);
             if (p.coming != null) {
                 CompoundTag q = new CompoundTag();
-                q.putString("s", p.coming.source); q.putString("at", p.coming.site); q.putInt("w", p.coming.warn); q.putBoolean("t", p.coming.test);
+                q.putString("s", p.coming.source); q.putString("at", p.coming.site); q.putInt("w", p.coming.warn); q.putInt("str", p.coming.strength); q.putBoolean("t", p.coming.test);
                 c.put("coming", q);
             }
             ListTag dmg = new ListTag();
-            p.damaged.forEach((pos, x) -> { CompoundTag q = new CompoundTag(); q.putLong("p", pos); q.putLong("m", x.price); q.putLong("l", x.left); q.putString("n", x.name); dmg.add(q); });
+            p.damaged.forEach((pos, x) -> { CompoundTag q = new CompoundTag(); q.putLong("p", pos); q.putLong("m", x.price); q.putLong("l", x.left); q.putString("n", x.name); if (x.chest) q.putBoolean("ch", true); dmg.add(q); });
             c.put("dmg", dmg);
             ListTag held = new ListTag();
             for (Held h : p.held) {

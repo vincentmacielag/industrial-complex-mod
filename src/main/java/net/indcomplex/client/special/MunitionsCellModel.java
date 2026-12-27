@@ -172,6 +172,7 @@ public final class MunitionsCellModel implements MachineModel {
                 fins(r, in(q, 0.85f, 1), 25, 33, 2.6f, 4, "steel_bare", 0xFFA0A8B0);
             }
             case "tactical_missile", "anti_ship_missile", "interceptor_missile" -> missile(r, q);
+            case "cruise_missile" -> cruise(r, q);   // 043 navy
             case "sam_launcher" -> {   // 042: four tubes over a base, one after the other
                 r.sprite("paint_dark").noTint().box(30, 5, 27, 62, 8, 41);
                 for (int i = 0; i < 4; i++) tube(r, in(q, 0.1f + i * 0.2f, 0.28f + i * 0.2f), 24, 68 - i * 5, 2.4f + i * 1.3f, "paint_olive", 0xFFFFFFFF);
@@ -196,6 +197,21 @@ public final class MunitionsCellModel implements MachineModel {
         fins(r, in(q, 0.74f, 0.84f), 19, 29, 5, 6, "paint_dark", 0xFFFFFFFF);
         fins(r, in(q, 0.84f, 0.93f), 56, 61, 5, 3.4f, "paint_dark", 0xFFFFFFFF);
         tube(r, in(q, 0.93f, 1), 45, 47, 5.3f, "paint_yellow", 0xFFFFFFFF);                // live-round band
+    }
+
+    /** Longer and plain grey, with folded wings along the body and a round nose. */
+    private static void cruise(RenderCtx r, float q) {
+        saddle(r, 28, 5); saddle(r, 60, 5);
+        tube(r, 1, 17, 30, 4.4f, "paint_dark", 0xFFB0B4B8);                                // booster
+        taper(r, in(q, 0.02f, 0.1f), 13, 17, 3f, 4f, "carbon", 0xFFFFFFFF);                // nozzle
+        tube(r, in(q, 0.12f, 0.28f), 30.3f, 48, 5, "paint_light", 0xFFC8CED4);             // engine
+        tube(r, in(q, 0.32f, 0.5f), 48.3f, 62, 5, "paint_light", 0xFFD8DCE0);              // warhead
+        tube(r, in(q, 0.54f, 0.66f), 62.3f, 71, 5, "paint_light", 0xFFC8CED4);             // guidance
+        taper(r, in(q, 0.68f, 0.78f), 71.3f, 76, 5, 2.6f, "paint_light", 0xFFE8ECEE);      // nose
+        taper(r, in(q, 0.68f, 0.78f), 76, 77.5f, 2.6f, 0.4f, "paint_dark", 0xFFFFFFFF);
+        fins(r, in(q, 0.8f, 0.88f), 18, 25, 4.4f, 5, "paint_dark", 0xFFFFFFFF);
+        fins(r, in(q, 0.88f, 0.95f), 36, 56, 5, 1.2f, "paint_dark", 0xFFFFFFFF);           // folded wings
+        tube(r, in(q, 0.95f, 1), 50, 51.6f, 5.3f, "paint_red", 0xFFFFFFFF);
     }
 
     // ---------------------------------------------------------------------------------------------- small pieces
@@ -345,6 +361,7 @@ public final class MunitionsCellModel implements MachineModel {
         String name = switch (id) {
             case "tactical_missile" -> "MISSILE";
             case "anti_ship_missile" -> "ANTI-SHIP";
+            case "cruise_missile" -> "CRUISE";
             case "interceptor_missile" -> "INTERCEPT";
             case "sam_launcher" -> "SAM";
             case "solid_rocket_motor" -> "MOTOR";
@@ -353,7 +370,8 @@ public final class MunitionsCellModel implements MachineModel {
             case "rpg_rocket" -> "ROCKET";
             case "frag_grenade" -> "GRENADES";
             case "grenade_40mm" -> "40MM";
-            case "cannon_shell" -> "SHELLS";
+            case "cannon_shell", "ammo_5in_shell" -> "SHELLS";
+            case "sentry_5in" -> "TURRET";
             default -> "SELECT JOB";
         };
         text(r, name, 73, 29.4f, 0xFF66FF99);

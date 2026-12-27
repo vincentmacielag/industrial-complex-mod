@@ -53,6 +53,8 @@ public final class RulesData extends SavedData {
         entries.add(e); byPos.put(pos, e); setDirty();
         return true;
     }
+    /** 043: nothing is put back here */
+    public void forget(net.minecraft.core.BlockPos p) { Entry e = byPos.get(p.asLong()); if (e != null) remove(e); }
     void remove(Entry e) { entries.remove(e); byPos.remove(e.pos); setDirty(); }
 
     @Override public CompoundTag save(CompoundTag t, HolderLookup.Provider reg) {

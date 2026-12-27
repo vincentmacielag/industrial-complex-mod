@@ -64,7 +64,7 @@ public final class WallDisplayBE extends BlockEntity {
             dots[4 * i + 2] = c.side().ordinal() + (tick - c.seen() > 2 * AirDef.SWEEP_TICKS ? 8 : 0); dots[4 * i + 3] = Math.round(c.heading());
         }
         t.putIntArray("dots", dots);
-        t.putInt("r", Math.min(1000, r));
+        t.putInt("r", Math.min(1700, r));
         t.putBoolean("quiet", AirDefData.get(lv.getServer()).quiet.contains(holder));
         return t;
     }

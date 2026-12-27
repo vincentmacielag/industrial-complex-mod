@@ -23,6 +23,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.Clearable;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -87,12 +88,12 @@ public class Forklift extends LandVehicle {
     private boolean allowed(ServerPlayer p, BlockPos pos, BlockState st) {
         if (st.isAir() || st.getDestroySpeed(level(), pos) < 0 || st.getDestroySpeed(level(), pos) > 12) return false;
         if (!st.getFluidState().isEmpty()) return false;
-        if (BuiltInRegistries.BLOCK.getKey(st.getBlock()).getNamespace().equals("indcomplex") && level().getBlockEntity(pos) != null) return false;
+        if (BuiltInRegistries.BLOCK.getKey(st.getBlock()).getNamespace().equals("indcomplex") && !(st.getBlock() instanceof net.indcomplex.satellite.SatelliteBlock) && level().getBlockEntity(pos) != null) return false;
         return Hooks.canBuild.can(p, pos);
     }
 
     private void pickUp(ServerPlayer p) {
-        BlockPos pos = cargoCell();
+        BlockPos pos = net.indcomplex.satellite.SatelliteBlock.base(level(), cargoCell());   // 043: a satellite by either half
         BlockState st = level().getBlockState(pos);
         if (!allowed(p, pos, st)) { p.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.forklift_nothing", "Line the forks up with a crate and press the action key"), true); return; }
         BlockEntity be = level().getBlockEntity(pos);
@@ -109,7 +110,9 @@ public class Forklift extends LandVehicle {
         BlockPos pos = cargoCell();
         BlockState here = level().getBlockState(pos);
         if (!here.canBeReplaced() || !Hooks.canBuild.can(p, pos)) { p.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.forklift_blocked", "No room to set the crate down here"), true); return; }
-        level().setBlock(pos, cargo(), 3);
+        if (cargo().getBlock() instanceof net.indcomplex.satellite.SatelliteBlock) {   // 043: two cells high
+            if (!Hooks.canBuild.can(p, pos.above()) || !net.indcomplex.satellite.SatelliteBlock.setDown(level(), pos, cargo(), cargoTag)) { p.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.forklift_blocked", "No room to set the crate down here"), true); return; }
+        } else level().setBlock(pos, cargo(), 3);
         if (cargoTag != null && level().getBlockEntity(pos) != null) level().getBlockEntity(pos).loadWithComponents(cargoTag, registryAccess());
         cargoTag = null;
         entityData.set(CARGO, Blocks.AIR.defaultBlockState());
@@ -119,6 +122,12 @@ public class Forklift extends LandVehicle {
     @Override protected void dropContents(net.minecraft.server.level.ServerLevel sl) {
         if (!cargo().isAir()) {
             BlockPos pos = blockPosition().above();
+            if (cargo().getBlock() instanceof net.indcomplex.satellite.SatelliteBlock sat) {   // 043: set down whole, or dropped as its item
+                if (!net.indcomplex.satellite.SatelliteBlock.setDown(sl, pos, cargo(), cargoTag)) net.minecraft.world.level.block.Block.popResource(sl, pos, cargoTag == null || !cargoTag.contains("item") ? new ItemStack(sat) : ItemStack.parseOptional(registryAccess(), cargoTag.getCompound("item")));
+                entityData.set(CARGO, Blocks.AIR.defaultBlockState());
+                cargoTag = null;
+                return;
+            }
             if (sl.getBlockState(pos).canBeReplaced()) { sl.setBlock(pos, cargo(), 3); if (cargoTag != null && sl.getBlockEntity(pos) != null) sl.getBlockEntity(pos).loadWithComponents(cargoTag, registryAccess()); }
             entityData.set(CARGO, Blocks.AIR.defaultBlockState());
         }

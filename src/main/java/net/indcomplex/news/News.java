@@ -233,6 +233,7 @@ public final class News {
                 pos, faction, killer != null ? who(killer) : "", false, null, 0);
     }
     private static void stolen(ServerLevel l, Entity vehicle, String faction, String type, ServerPlayer thief) {
+        if (net.indcomplex.underworld.Gang.crew(faction)) return;   // no nation lost anything
         String nn = nationName(faction);
         String t = type == null ? "vehicle" : type.replace('_', ' ');
         post(l, "military", (nn != null ? nn + " " : "") + t + " stolen by " + who(thief),

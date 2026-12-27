@@ -42,13 +42,13 @@ final class ArmsCheck {
             say("=== 1. OPEN SALE IN WAR (Ostrand at war with Valemont), $3000 to " + ost.name() + " ===");
             Trade.testWars = Set.of("ostrand|valemont");
             say("before: " + st(p, "ostrand", "valemont", "ironhaven"));
-            say("preview: " + Trade.warning(ost, 3000));
+            say("preview: " + Trade.warning(p, ost, 3000));
             Trade.applyEffects(p, ost, 3000, "check");
             say("after:  " + st(p, "ostrand", "valemont", "ironhaven") + "  (expect ostrand up, valemont down, ironhaven same)");
             say("=== 2. OPEN SALE IN PEACE, $3000 ===");
             Trade.testWars = Set.of();
             for (Nation n : Nation.list()) fd.setStanding(p.getUUID(), n.id(), 0);
-            say("preview: '" + Trade.warning(ost, 3000) + "' (expect empty)");
+            say("preview: '" + Trade.warning(p, ost, 3000) + "' (expect empty)");
             Trade.applyEffects(p, ost, 3000, "check");
             say("after:  " + st(p, "ostrand", "valemont") + "  (expect valemont 0)");
             Trade.testWars = Set.of("ostrand|valemont");
@@ -142,14 +142,14 @@ final class ArmsCheck {
                 long day = net.indcomplex.core.Days.of(lv);
                 var offers = Runs.offers(lv, day);
                 say("accept run " + offers.get(0).key() + ": " + Runs.accept(a, d, offers.get(0).key(), "crate"));
-                String key = Trade.orders(lv.getServer(), d, ost, day, 0).get(0).key();
+                String key = Trade.orders(a, d, ost, day, 0).get(0).key();
                 d.delivered.merge(key, 7, Integer::sum); d.setDirty();
                 say("persist_start: A active=" + pd.active.size() + " heat=" + Math.round(pd.heat(lv.getGameTime())) + " order " + key + " delivered=" + d.delivered.get(key));
             }
             case "persist_verify" -> {
                 var pd = d.of(a.getUUID());
                 long day = net.indcomplex.core.Days.of(lv);
-                String key = Trade.orders(lv.getServer(), d, ost, day, 0).get(0).key();
+                String key = Trade.orders(a, d, ost, day, 0).get(0).key();
                 say("persist_verify: A active=" + pd.active.size() + (pd.active.isEmpty() ? "" : " key=" + pd.active.get(0).key + " mode=" + pd.active.get(0).mode + " reward=" + pd.active.get(0).reward)
                         + " heat=" + Math.round(pd.heat(lv.getGameTime())) + " order " + key + " delivered=" + d.delivered.getOrDefault(key, 0));
                 pd.active.clear(); d.delivered.remove(key); d.setDirty();

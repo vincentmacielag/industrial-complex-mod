@@ -110,6 +110,16 @@ public enum MachineType {
     GEN_REACTOR("gen_reactor", "Small Modular Reactor", 5, 4, 5, Kind.SPECIAL, 4, 1.0f, 420000, 1),
     GEN_FUSION("gen_fusion", "Fusion Reactor", 7, 7, 4, Kind.SPECIAL, 4, 1.0f, 1800000, 1),
     PLATE_MILL("plate_rolling_mill", "Plate Rolling Mill", 5, 3, 3, Kind.ROLL, 2, 1.0f, 18000, 4),
+    // 043 satellite: the clean cell that builds satellites
+    SATELLITE_STATION("satellite_assembly_station", "Satellite Assembly Station", 5, 4, 4, Kind.SATELLITE, 3, 1.0f, 120000, 1),
+    // 043 yard: what a shipyard needs for warships
+    YARD_GANTRY("yard_gantry_crane", "Heavy Gantry Crane", 9, 7, 5, Kind.GANTRY, 3, 1.0f, 850000, 1),
+    SECTION_LINE("section_welding_line", "Section Welding Line", 7, 3, 4, Kind.WELD, 3, 1.5f, 480000, 1),
+    FITTING_BAY("naval_fitting_bay", "Weapons and Radar Fitting Bay", 7, 5, 5, Kind.NAVAL, 3, 1.0f, 1250000, 1),
+    // 043 defense_industry: armor, gun barrels and optics
+    HEAVY_VEHICLE_LINE("heavy_vehicle_line", "Heavy Vehicle Line", 14, 6, 6, Kind.ARMORLINE, 4, 1.0f, 320000, 1),
+    GUN_BARREL_LINE("gun_barrel_line", "Gun Barrel Line", 9, 3, 3, Kind.BARREL, 3, 1.0f, 110000, 1),
+    OPTICS_CLEAN_ROOM("optics_clean_room", "Optics Clean Room", 6, 5, 4, Kind.OPTICS, 3, 1.0f, 160000, 1),
     ;
 
     public enum Kind { TURNING, MILLING, LASER, ASSEMBLY, LAYUP, CURING, PRINT, SPECIAL,
@@ -124,6 +134,12 @@ public enum MachineType {
         PCLINE, BURNIN,
         SLICE, EUV,
         ROLL,
+        // 043 satellite
+        SATELLITE,
+        // 043 yard
+        GANTRY, NAVAL,
+        // 043 defense_industry
+        ARMORLINE, BARREL, OPTICS,
         ;
         public boolean production() { return this != SPECIAL; }
         public boolean cutsWithInsert() { return this == TURNING || this == MILLING; } }

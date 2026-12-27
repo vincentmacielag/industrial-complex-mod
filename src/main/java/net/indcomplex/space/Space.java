@@ -38,6 +38,7 @@ public final class Space {
 
     public static void init(IEventBus modBus) {
         ModLoadingContext.get().getActiveContainer().registerConfig(ModConfig.Type.COMMON, SpaceConfig.SPEC, "indcomplex-space.toml");
+        modBus.addListener(SpaceConfig::onLoad);
         LIQUID_OXYGEN = Reg.item("liquid_oxygen", Reg.Tab.MATERIALS);
         Shops.price(Kits.OXYGEN, OXYGEN_PRICE, Shops.MATERIAL);   // sold by Bedrock Builders through the MATERIAL rule
         modBus.addListener(SpaceNet::register);
@@ -99,7 +100,7 @@ public final class Space {
             out.add((v.name.isEmpty() ? net.indcomplex.space.site.Assembly.typeName(v.type) : v.name) + ": " + (Big.inOrbit(v) ? "in orbit" : v.state.name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ')) + ", " + v.flights + " flights");
         for (Flight f : d.flightsOf(key)) if (f.active()) out.add("A launch is running now.");
         var q = SpaceApi.money.quote(s, key);
-        if (q.getLong("held") > 0) out.add("$" + q.getLong("held") + " of satellite pay is waiting for the next hour.");
+        if (q.getLong("held") > 0) out.add("$" + q.getLong("held") + " of space pay is waiting for the next hour.");
         out.addAll(net.indcomplex.space.contracts.Payouts.summaryLines(s, key));
         return out;
     }

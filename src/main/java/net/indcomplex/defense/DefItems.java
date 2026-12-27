@@ -55,8 +55,23 @@ public final class DefItems {
     // ---- rocket chain ----
     public static final DeferredItem<Item> ROCKET_ENGINE = plain("rocket_engine"), FUEL_TANK = plain("fuel_tank"), AVIONICS_BAY = plain("avionics_bay"),
             PAYLOAD_FAIRING = plain("payload_fairing");
-    public static final DeferredItem<Item> RECON_SAT = plain("recon_satellite"), COMMS_SAT = plain("comms_satellite"), GPS_SAT = plain("gps_satellite");
-    public static final DeferredItem<Item> ORBITAL_ROCKET = plain("orbital_rocket");
+    // 043: satellites stand in the world
+    public static final Map<String, net.neoforged.neoforge.registries.DeferredBlock<net.indcomplex.satellite.SatelliteBlock>> SATELLITE_BLOCKS = new LinkedHashMap<>();
+    private static DeferredItem<Item> satellite(String id) {
+        var b = Reg.BLOCKS.register(id, () -> new net.indcomplex.satellite.SatelliteBlock(net.minecraft.world.level.block.state.BlockBehaviour.Properties.of()
+                .mapColor(net.minecraft.world.level.material.MapColor.METAL).strength(1.5f, 6f).sound(net.minecraft.world.level.block.SoundType.METAL).noOcclusion().noLootTable()
+                .pushReaction(net.minecraft.world.level.material.PushReaction.BLOCK)));
+        SATELLITE_BLOCKS.put(id, b);
+        DeferredItem<Item> it = Reg.item(id, p -> new net.minecraft.world.item.BlockItem(b.get(), p.stacksTo(1)), Reg.Tab.DEFENSE);
+        ITEMS.put(id, it);
+        return it;
+    }
+    public static final DeferredItem<Item> RECON_SAT = satellite("recon_satellite"), COMMS_SAT = satellite("comms_satellite"), GPS_SAT = satellite("gps_satellite");
+    public static final net.neoforged.neoforge.registries.DeferredHolder<net.minecraft.world.level.block.entity.BlockEntityType<?>, net.minecraft.world.level.block.entity.BlockEntityType<net.indcomplex.satellite.SatelliteBlockEntity>> SATELLITE_BE =
+            Reg.BLOCK_ENTITIES.register("satellite", () -> net.minecraft.world.level.block.entity.BlockEntityType.Builder.of(net.indcomplex.satellite.SatelliteBlockEntity::new,
+                    SATELLITE_BLOCKS.values().stream().map(net.neoforged.neoforge.registries.DeferredBlock::get).toArray(net.minecraft.world.level.block.Block[]::new)).build(null));
+    /** 043: retired, in no tab, made nowhere (satellite.Retired pays for old ones). */
+    public static final DeferredItem<Item> ORBITAL_ROCKET = Reg.item("orbital_rocket", net.indcomplex.satellite.RetiredItem::new, null);
     // ---- gadgets ----
     public static final DeferredItem<TargetDesignatorItem> DESIGNATOR = special("target_designator", TargetDesignatorItem::new);
     public static final DeferredItem<SatelliteUplinkItem> UPLINK = special("satellite_uplink", SatelliteUplinkItem::new);
@@ -115,15 +130,17 @@ public final class DefItems {
         job("tactical_missile", MachineType.Kind.MUNITIONS, () -> TACTICAL_MISSILE.get(), 1, 20, mine("solid_rocket_motor", 1), mine("guidance_unit", 1), mine("warhead", 1), part("fin_set", 1));
         // here and not in Naval: a price only counts the parts whose jobs come before it
         job("anti_ship_missile", MachineType.Kind.MUNITIONS, () -> net.indcomplex.naval.Naval.ANTI_SHIP_MISSILE.get(), 1, 26, mine("solid_rocket_motor", 2), mine("guidance_unit", 1), mine("warhead", 2), part("fin_set", 2));
+        job("cruise_missile", MachineType.Kind.MUNITIONS, () -> net.indcomplex.naval.Naval.CRUISE_MISSILE.get(), 1, 40, mine("solid_rocket_motor", 2), mine("guidance_unit", 2), mine("warhead", 2), part("fin_set", 1), part("circuit_board", 1));   // 043 navy
         // rocket chain
         gradedJob("rocket_engine", MachineType.Kind.ROCKASM, () -> ROCKET_ENGINE.get(), 1, 24, part("combustion_chamber", 1), part("nozzle", 1), part("turbopump_housing", 1), part("injector_plate", 1),
                 part("impeller", 1), part("turbine_disk", 1));
         job("fuel_tank", MachineType.Kind.AEROFAB, () -> FUEL_TANK.get(), 1, 14, part("body_panel", 4), part("frame_rail", 1));
         job("avionics_bay", () -> AVIONICS_BAY.get(), 1, 14, part("circuit_board", 2), part("wiring_harness", 2), part("battery_pack", 1), part("bracket", 2));
         job("payload_fairing", MachineType.Kind.AEROFAB, () -> PAYLOAD_FAIRING.get(), 1, 12, part("body_panel", 2), part("heat_shield_panel", 2));
-        job("recon_satellite", MachineType.Kind.AEROFAB, () -> RECON_SAT.get(), 1, 22, part("solar_panel_frame", 1), part("solar_cell", 2), part("circuit_board", 2), part("battery_pack", 1), part("guidance_housing", 1));
-        job("comms_satellite", MachineType.Kind.AEROFAB, () -> COMMS_SAT.get(), 1, 22, part("solar_panel_frame", 1), part("solar_cell", 2), part("circuit_board", 1), part("battery_pack", 1), part("wiring_harness", 2));
-        job("gps_satellite", MachineType.Kind.AEROFAB, () -> GPS_SAT.get(), 1, 22, part("solar_panel_frame", 1), part("solar_cell", 2), part("circuit_board", 1), part("battery_pack", 1), part("gear", 2));
-        job("orbital_rocket", MachineType.Kind.ROCKASM, () -> ORBITAL_ROCKET.get(), 1, 40, mine("rocket_engine", 2), mine("fuel_tank", 3), mine("avionics_bay", 1), mine("payload_fairing", 1));
+        // 043: only the Satellite Assembly Station builds them
+        job("recon_satellite", MachineType.Kind.SATELLITE, () -> RECON_SAT.get(), 1, net.indcomplex.satellite.Satellites.SECONDS, part("solar_panel_frame", 2), part("solar_cell", 6), part("circuit_board", 6), mine("avionics_bay", 1), part("battery_pack", 2), mine("fuel_tank", 1), plate(Metal.ALUMINUM, 4), part("guidance_housing", 2));
+        job("comms_satellite", MachineType.Kind.SATELLITE, () -> COMMS_SAT.get(), 1, net.indcomplex.satellite.Satellites.SECONDS, part("solar_panel_frame", 2), part("solar_cell", 6), part("circuit_board", 4), mine("avionics_bay", 1), part("battery_pack", 2), mine("fuel_tank", 1), plate(Metal.ALUMINUM, 4), part("wiring_harness", 2));
+        job("gps_satellite", MachineType.Kind.SATELLITE, () -> GPS_SAT.get(), 1, net.indcomplex.satellite.Satellites.SECONDS, part("solar_panel_frame", 2), part("solar_cell", 6), part("circuit_board", 5), mine("avionics_bay", 1), part("battery_pack", 2), mine("fuel_tank", 1), plate(Metal.ALUMINUM, 4), part("gear", 2));
+        Jobs.retire(new Job("orbital_rocket", () -> ORBITAL_ROCKET.get(), 1, MachineType.Kind.ROCKASM, 1, List.of(mine("rocket_engine", 2), mine("fuel_tank", 3), mine("avionics_bay", 1), mine("payload_fairing", 1)), 800, null, false));   // 043: a cell that is on one finishes it; keeps its price
     }
 }

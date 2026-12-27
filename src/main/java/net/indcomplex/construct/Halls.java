@@ -56,6 +56,12 @@ public final class Halls {
             new Info("estate_chip_factory", "Chip Factory", 140_000),
             new Info("estate_rocket_factory", "Rocket Factory", 1_000_000),
             new Info("hospital", "Hospital", 120_000),
+            // 043 radarstation: below
+            new Info(net.indcomplex.airdef.RadarForm.PYRAMID.piece(), net.indcomplex.airdef.RadarForm.PYRAMID.label, 12_000_000),
+            new Info(net.indcomplex.airdef.RadarForm.ONEFACE.piece(), net.indcomplex.airdef.RadarForm.ONEFACE.label, 8_000_000),
+            // 043 defense_industry: below
+            new Info("estate_armor_plant", "Armor Plant", 1_300_000),
+            new Info("estate_weapons_plant", "Weapons Plant", 700_000),
     };
 
     /** the pieces of the launch site (campus presets launch_site*): on the price list as halls, checked by turnkey_launch */
@@ -93,6 +99,7 @@ public final class Halls {
         add(pieces, LAUNCH, "Space");
         for (Info i : ALL) {
             if (i.id().equals("hospital") && !net.indcomplex.core.Lanes.on("plants")) continue;
+            if (RadarBuild.is(i.id()) && !net.indcomplex.airdef.RadarStation.on()) continue;   // 043 radarstation
             JsonObject o = file(i.id());
             if (o == null) continue;
             int[] size = {o.get("w").getAsInt(), o.get("d").getAsInt(), o.get("h").getAsInt()};
@@ -134,15 +141,41 @@ public final class Halls {
         return l;
     }
 
-    /**
-     * May the crew order a hall over this block? Only open space and natural ground: the older builders only refuse
-     * containers, which would let a footprint this big flatten something a player built by hand. Rock, ice, snow blocks
-     * and ore are also what people build with, so they only count as ground where the land above them ends in dirt,
-     * grass or sand.
-     */
     static boolean natural(ServerLevel lv, BlockPos p, BlockState s) {
-        return open(lv, p, s) && (s.canBeReplaced() || !rock(s) || covered(lv, p));
+        return open(lv, p, s) && (s.canBeReplaced() || !rock(s) || covered(lv, p) || bare(lv, p, s));
     }
+
+    static boolean askable(ServerLevel lv, BlockPos p, BlockState s) {
+        if (s.hasBlockEntity()) return false;
+        return rock(s) || (net.indcomplex.land.PlotRoads.laidBlock(s) || s.is(Blocks.DIRT_PATH)) && p.getY() <= GroundWork.gen(lv, p.getX(), p.getZ()) + 1
+                && !net.indcomplex.land.PlotRoads.onRoad(lv, p.getX(), p.getZ()) && !net.indcomplex.living.road.LivingRoads.covers(p.getX(), p.getZ()) && lv.getBlockState(p.above()).canBeReplaced();
+    }
+
+    /** Bare rock of the land itself: a stone hill, the rim of a lava pool. */
+    private static boolean bare(ServerLevel lv, BlockPos p, BlockState s) {
+        if (p.getY() > GroundWork.gen(lv, p.getX(), p.getZ()) || net.indcomplex.land.PlotRoads.onRoad(lv, p.getX(), p.getZ())
+                || net.indcomplex.living.road.LivingRoads.covers(p.getX(), p.getZ())) return false;
+        if (!lv.getBlockState(p.above()).canBeReplaced() || !lv.getBlockState(p.below()).is(BlockTags.DIRT)) return true;
+        // one layer of stone on earth is a path, unless it is the rim of a lava pool
+        for (BlockPos q : BlockPos.betweenClosed(p.offset(-3, -2, -3), p.offset(3, 1, 3))) if (lv.getBlockState(q).is(Blocks.LAVA)) return true;
+        return false;
+    }
+
+    static boolean nest(BlockState s) { return s.is(Blocks.BEE_NEST) || s.is(Blocks.SUSPICIOUS_SAND) || s.is(Blocks.SUSPICIOUS_GRAVEL); }
+    /** One that nobody hung there: a bee nest has to be on a wild tree. */
+    static boolean wild(ServerLevel lv, BlockPos p, BlockState s) {
+        if (!nest(s)) return false;
+        if (!s.is(Blocks.BEE_NEST)) return true;
+        for (var d : net.minecraft.core.Direction.values()) if (lv.getBlockState(p.relative(d)).is(BlockTags.OVERWORLD_NATURAL_LOGS) && treeTrunk(lv, p.relative(d))) return true;
+        return false;
+    }
+    /** While the crew works: a nest that was there when the job was ordered. */
+    static boolean goes(ConstructData.Site s, BlockPos q, BlockState now) {
+        Set<BlockPos> rocks = ROCK.get(s);
+        return nest(now) && (rocks == null || rocks.contains(q));
+    }
+
+    static boolean ground(ServerLevel lv, BlockPos p, BlockState s) { return s.getFluidState().isEmpty() && open(lv, p, s); }
 
     /** By the kind of block alone. */
     private static boolean open(ServerLevel lv, BlockPos p, BlockState s) {
@@ -151,7 +184,7 @@ public final class Halls {
         if (s.getBlock() instanceof LeavesBlock) return !s.getValue(LeavesBlock.PERSISTENT);
         if (s.is(BlockTags.LOGS)) return treeTrunk(lv, p);
         return s.canBeReplaced() || rock(s) || s.is(BlockTags.DIRT) || s.is(BlockTags.SAND) || s.is(BlockTags.FLOWERS)
-                || s.is(Blocks.GRAVEL) || s.is(Blocks.CLAY);
+                || s.is(Blocks.GRAVEL) || s.is(Blocks.CLAY) || s.is(Blocks.KELP) || s.is(Blocks.KELP_PLANT);
     }
 
     private static boolean rock(BlockState s) {
@@ -174,12 +207,14 @@ public final class Halls {
     /** Called when a hall order goes in, before anything is touched. */
     static void remember(ServerLevel lv, ConstructData.Site s) {
         Set<BlockPos> rocks = new HashSet<>();
-        for (BlockPos q : s.pos) if (rock(lv.getBlockState(q))) rocks.add(q);
+        for (BlockPos q : s.pos) { BlockState b = lv.getBlockState(q); if (rock(b) || nest(b)) rocks.add(q); }
         ROCK.put(s, rocks);
     }
 
     static boolean stillClear(ServerLevel lv, ConstructData.Site s, BlockPos q) {
         BlockState now = lv.getBlockState(q);
+        if (s.yes.contains(q.asLong()) && (askable(lv, q, now) || q.getY() <= s.floorY && !now.hasBlockEntity())) return true;
+        if (goes(s, q, now) || Jobs.paving(s, q, now)) return true;
         if (!open(lv, q, now)) return false;
         if (now.canBeReplaced() || !rock(now)) return true;
         Set<BlockPos> rocks = ROCK.get(s);
@@ -200,9 +235,19 @@ public final class Halls {
         return false;
     }
 
-    static String why(BlockState s, BlockPos p) {
-        return "There is " + s.getBlock().getName().getString() + " at " + p.toShortString()
-                + ". The crew only builds this on open, natural ground: pick another spot or clear it yourself.";
+    /** Everything that is in the way, by name and number. */
+    static String why(Map<String, Integer> stop, BlockPos p, boolean hall) {
+        return "In the way: " + list(stop) + ". The first is at " + p.toShortString() + ". " + (hall ? "Take these away by hand and press Order again, or put the outline on another spot (left-click turns it)."
+                : "The crew does not build over containers or machines: move them and press Order again, or pick another spot.");
+    }
+
+    /** "12 x Stone, 3 x Andesite", every kind. */
+    public static String list(Map<String, Integer> stop) {
+        List<Map.Entry<String, Integer>> l = new ArrayList<>(stop.entrySet());
+        l.sort(Map.Entry.<String, Integer>comparingByValue().reversed());
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < l.size(); i++) b.append(i == 0 ? "" : ", ").append(l.get(i).getValue()).append(" x ").append(l.get(i).getKey());
+        return b.toString();
     }
 
     // ------------------------------------------------------------------ /indc check buildings

@@ -64,6 +64,7 @@ public final class Rooms {
     /** Roofed, floor under all of it, one block of room all round, no door within two, two blocks from the other spots. */
     private static Spot find(Spot t, List<Spot> all, Map<BlockPos, BlockState> cells, Map<Long, Integer> top, int x0, int z0, int x1, int z1) {
         BlockPos.MutableBlockPos q = new BlockPos.MutableBlockPos();
+        boolean roofed = t.item().endsWith(":satellite_assembly_station");   // 043: under the roof with all of it, not only its corner; the older machines keep the places they have in built houses
         for (int v = z0 + 2; v <= z1 - t.d() - 1; v++)
             at:
             for (int u = x0 + 2; u <= x1 - t.w() - 1; u++) {
@@ -71,6 +72,7 @@ public final class Rooms {
                 for (Spot s : all)
                     if (!s.auto() && u - 2 <= s.u() + s.w() - 1 && u + t.w() + 1 >= s.u() && v - 2 <= s.v() + s.d() - 1 && v + t.d() + 1 >= s.v()) continue at;
                 for (int x = u; x < u + t.w(); x++) for (int z = v; z < v + t.d(); z++) {
+                    if (roofed && top.getOrDefault(column(x, z), 0) <= t.h()) continue at;
                     if (!cells.containsKey(q.set(x, t.y() - 1, z))) continue at;
                     for (int y = t.y(); y < t.y() + t.h(); y++) if (cells.containsKey(q.set(x, y, z))) continue at;
                 }

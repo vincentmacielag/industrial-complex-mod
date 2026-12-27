@@ -58,7 +58,7 @@ final class SpaceLine implements Line {
 
     private static String job(CompoundTag o) {
         String kind = o.getString("kind");
-        return o.getString("customer") + ": " + (Big.HEAVY.equals(kind) ? "Heavy deploy" : "own".equals(kind) ? "your own satellite" : kind + " satellite");
+        return o.getString("customer") + ": " + (Big.HEAVY.equals(kind) ? "Heavy deploy" : "own".equals(kind) ? "your own satellite" : net.indcomplex.moon2.Kinds.crew(kind) || net.indcomplex.moon2.Kinds.moon(kind) ? net.indcomplex.moon2.Kinds.words(kind) : kind + " satellite");
     }
 
     @Override public List<Row> rows(ServerPlayer p, String account, Page page) {
@@ -96,10 +96,10 @@ final class SpaceLine implements Line {
         } else {
             for (Tag t : SpaceApi.money.offers(p, account)) {
                 CompoundTag o = (CompoundTag) t;
-                if (o.getLong("fee") <= 0) continue;
+                if (o.getLong("fee") <= 0 || o.contains("no")) continue;
                 CompoundTag args = new CompoundTag();
                 args.putInt("id", o.getInt("id"));
-                out.add(row("offer" + o.getInt("id"), job(o), "Pays " + money(o.getLong("pay")) + ". " + o.getString("supply"), "", act("accept", "Accept", args)));
+                out.add(row("offer" + o.getInt("id"), job(o), "Pays " + money(o.getLong("pay")) + ", costs about " + money(o.getLong("cost")) + (o.getLong("staff") > 0 ? " with the crew's share" : "") + ", you keep " + money(o.getLong("keep")) + ". " + o.getString("supply"), "", act("accept", "Accept", args)));
             }
         }
         for (BlockPos mount : SpaceCrew.mounts(d, account)) {
@@ -180,8 +180,7 @@ final class SpaceLine implements Line {
         MinecraftServer s = p.server;
         CompoundTag a = Payouts.acceptedJob(d, account);
         if (a != null && a.getLong("pay") > 0) {
-            long cut = SpaceShares.cut(a.getLong("fee"), a.getBoolean(SpaceShares.CREWED) || SpaceCrew.anyStaff(s, account) && !a.getBoolean("self"),
-                    a.getBoolean(SpaceShares.BY_MANAGER));
+            long cut = SpaceShares.of(s, account, a);
             out.add(row("next", "Next launch pays " + money(a.getLong("pay")), cut > 0 ? "Of that the staff take " + money(cut) + "." : "No staff share.", ""));
         }
         long waiting = Payouts.waiting(d, account);

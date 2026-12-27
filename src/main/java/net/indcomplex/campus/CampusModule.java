@@ -22,6 +22,7 @@ public final class CampusModule {
         NeoForge.EVENT_BUS.addListener((AddReloadListenerEvent e) -> e.addListener(new Presets()));
         NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent e) -> SiteSale.forget());   // 042 milsite
         MilSiteCheck.register();
+        net.indcomplex.core.Checks.add("flat", FlatCheck::run);
         net.indcomplex.landsale.Busy.add(c -> Campus.busy(c.kind, c.id) ? "Builders are working on this land. Cancel the build order first." : null);
     }
 }

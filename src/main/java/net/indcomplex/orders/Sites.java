@@ -56,6 +56,8 @@ public final class Sites {
     /** May this owner's robots and workers use the container: never another person's, on a shared lot only their own. */
     public static boolean mayUse(ServerLevel lv, UUID owner, BlockPos p) {
         if (!net.indcomplex.core.Lanes.on("robots")) return true;
+        var rack = net.indcomplex.storage.StorageBlock.unitAt(lv, p, lv.getBlockState(p));
+        if (rack != null) p = rack.getBlockPos();   // 043 crew: every cell of a rack belongs to who put it down
         UUID by = lv.dimension() == Level.OVERWORLD ? Placed.get(lv).by.get(p.asLong()) : null;
         if (lv.getBlockEntity(p) instanceof net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity r && r.getLootTable() != null) return false;   // treasure nobody opened yet
         Claim c = claim(lv, p);

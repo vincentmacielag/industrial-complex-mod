@@ -336,7 +336,7 @@ public final class OilStaff {
         return p == Product.CRUDE ? p.list : Math.round(0.92 * p.list * event);
     }
 
-    private static double event(MinecraftServer server) {
+    static double event(MinecraftServer server) {
         return FuelPrice.barrelAtDay(FuelPrice.day(server.overworld())) / FuelPrice.BASE_BARREL;
     }
 

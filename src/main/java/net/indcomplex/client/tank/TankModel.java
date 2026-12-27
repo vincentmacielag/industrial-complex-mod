@@ -88,6 +88,32 @@ final class TankModel {
         float rec = Mth.lerp(pt, v.prevGunRec, v.gunRec);
         float time = v.tickCount + pt;
         int fac = v.faction().isEmpty() ? 0 : (Hooks.factionColor.argb(v.faction()) | 0xFF000000);
+        boolean east = net.indcomplex.factions.Sides.bloc(v.faction()) < 0;
+        var mesh = net.indcomplex.client.mesh.MeshDraw.pick(east ? "fleet_tank_e" : "fleet_tank");
+        if (mesh != null) {
+            boolean far = net.indcomplex.client.mesh.MeshDraw.far(r, 48);
+            int tint = dead ? 0xFF484848 : 0xFFFFFFFF;
+            net.indcomplex.client.mesh.MeshDraw.part(r, mesh, far, "body", tint, false);
+            float[] wz = east ? new float[]{34, 20.2f, 6.4f, -7.4f, -21.2f, -35} : new float[]{39, 26.4f, 13.8f, 1.2f, -11.4f, -24, -36.6f};
+            float wx = east ? 22.8f : 23.4f, wy = east ? 7.8f : 7.0f;
+            float iy = east ? 11.6f : 12.0f, iz = east ? 46f : 51.5f, sy = east ? 12.0f : 12.6f, sz = east ? -47.4f : -52f;
+            for (int s = -1; s <= 1; s += 2) {
+                float spin = (s > 0 ? tl : trr) * 18f;
+                for (float z : wz) { r.push().translate(s * wx, wy, z).rotate(0, spin, 0, 0, 0); net.indcomplex.client.mesh.MeshDraw.part(r, mesh, far, "road", tint, false); r.pop(); }
+                r.push().translate(s * wx, iy, iz).rotate(0, spin, 0, 0, 0); net.indcomplex.client.mesh.MeshDraw.part(r, mesh, far, "idler", tint, false); r.pop();
+                r.push().translate(s * wx, sy, sz).rotate(0, spin, 0, 0, 0); net.indcomplex.client.mesh.MeshDraw.part(r, mesh, far, "sprocket", tint, false); r.pop();
+            }
+            r.push().translate(0, east ? 18.8f : 22f, east ? 0f : -3f);
+            if (dead) { r.translate(2, -1.5f, -3); r.rotate(2, 7, 0, 6, 0); }
+            r.rotate(1, -rel, 0, 0, 0);
+            net.indcomplex.client.mesh.MeshDraw.part(r, mesh, far, "turret", tint, false);
+            r.push().translate(0, east ? 6f : 7.6f, 21f).rotate(0, gp, 0, 0, 0).translate(0, 0, -rec * 4f);
+            net.indcomplex.client.mesh.MeshDraw.part(r, mesh, far, "gun", tint, false);
+            r.pop();
+            r.pop();
+            r.noTint();
+            return;
+        }
 
         hull(r, fac);
         track(r, 1, tl);

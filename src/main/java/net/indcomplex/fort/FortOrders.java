@@ -55,14 +55,14 @@ public final class FortOrders {
     private static final String OFF = "The defense builders are not taking orders.";
     private static final FortGrid.Choice[] RING = {FortGrid.Choice.WALL, FortGrid.Choice.VEHICLE_GATE, FortGrid.Choice.CHECKPOINT,
             FortGrid.Choice.CORNER_TOWER, FortGrid.Choice.WATCHTOWER, FortGrid.Choice.GUN, FortGrid.Choice.FLOODLIGHT, FortGrid.Choice.CAMERA, FortGrid.Choice.NONE};
-    private static final FortGrid.Choice[] INSIDE = {FortGrid.Choice.WATCHTOWER, FortGrid.Choice.GUN, FortGrid.Choice.BUNKER,
-            FortGrid.Choice.COMMAND_POST, FortGrid.Choice.AMMO_DUMP, FortGrid.Choice.BARRACKS, FortGrid.Choice.NONE};
+    private static final FortGrid.Choice[] INSIDE = {FortGrid.Choice.GUN, FortGrid.Choice.AMMO_DUMP, FortGrid.Choice.NONE};
+    private static final Set<FortGrid.Choice> BUILDERS = EnumSet.of(FortGrid.Choice.WATCHTOWER, FortGrid.Choice.BUNKER, FortGrid.Choice.COMMAND_POST, FortGrid.Choice.BARRACKS);
 
     public static String label(FortGrid.Choice c) {
         return switch (c) {
             case NONE -> "Nothing"; case WALL -> "Wall"; case VEHICLE_GATE -> "Vehicle gate"; case CHECKPOINT -> "Checkpoint";
-            case CORNER_TOWER -> "Corner tower"; case WATCHTOWER -> "Watchtower"; case GUN -> "Gun position"; case FLOODLIGHT -> "Floodlight";
-            case CAMERA -> "Camera"; case BUNKER -> "Bunker"; case COMMAND_POST -> "Command post"; case AMMO_DUMP -> "Ammo dump"; case BARRACKS -> "Barracks";
+            case CORNER_TOWER -> "Corner tower"; case WATCHTOWER -> "Watchtower"; case GUN -> "Gun Pit"; case FLOODLIGHT -> "Floodlight";
+            case CAMERA -> "Camera"; case BUNKER -> "Bunker"; case COMMAND_POST -> "Security Office"; case AMMO_DUMP -> "Ammo Dump"; case BARRACKS -> "Barracks";
         };
     }
 
@@ -300,7 +300,9 @@ public final class FortOrders {
             if (l.ringCells.contains(c)) continue;
             FortData.Item it = l.inside.get(c);
             List<Option> options = new ArrayList<>();
-            for (FortGrid.Choice ch : INSIDE)
+            List<FortGrid.Choice> can = new ArrayList<>(List.of(INSIDE));
+            if (it != null && BUILDERS.contains(it.choice)) can.add(0, it.choice);
+            for (FortGrid.Choice ch : can)
                 options.add(new Option(ch, refuse(l, new Pick(ch, c.x(), c.z(), wall, tier), null, 0, 0, l.used, Map.of()), price(ch, wall, tier, false)));
             inner.add(new SpotView(0, c.x(), c.z(), null, insideFloor(l, c, FortGrid.Choice.GUN),
                     it == null ? FortGrid.Choice.NONE : it.choice, it == null ? "" : it.wall, it == null ? 0 : it.tier, options));
@@ -339,6 +341,8 @@ public final class FortOrders {
         for (var e : picked.entrySet()) {   // what is replaced frees its cells
             FortGrid.Spot s = spot.get(e.getKey());
             FortData.Item old = (s != null ? l.ring : l.inside).get(e.getKey());
+            FortGrid.Choice want = e.getValue().choice;
+            if (!free && s == null && BUILDERS.contains(want) && (old == null || old.choice != want)) return Result.no("Order the " + label(want) + " in the Builders app: it is a bigger building now.");
             if (old == null) continue;
             if (s == null) { Set<FortGrid.Cell> c = new HashSet<>(); cells(e.getKey(), old.choice, c); used.removeAll(c); }
             else if (needsBehind(old.choice)) used.remove(s.behind());
@@ -738,7 +742,9 @@ public final class FortOrders {
         return out;
     }
 
-    public static boolean hasCommandPost(MinecraftServer s, UUID owner) {
+    public static boolean hasCommandPost(MinecraftServer s, UUID owner) { return CommandPlaces.any(s, owner); }
+    /** A finished Security Office of the Defenses planner. */
+    static boolean plannedPost(MinecraftServer s, UUID owner) {
         for (FortData.Order o : FortData.get(s.overworld()).orders.values()) {
             if (!o.owner.equals(owner)) continue;
             for (FortData.Item it : o.items)

@@ -20,6 +20,7 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.resources.ResourceLocation;
+import org.joml.Vector3f;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -41,9 +42,10 @@ public final class RenderCtx {
     public int brandBody, brandAccent;
     private String spriteName = "";
     private TextureAtlasSprite sprite;
+    private final Vector3f pos = new Vector3f(), nrm = new Vector3f();
 
     public RenderCtx(PoseStack pose, MultiBufferSource buffers, int light) {
-        this.pose = pose; this.buffers = buffers; this.baseLight = light; this.light = light;
+        this.pose = pose; this.buffers = net.indcomplex.client.graphics.PackDraw.glowing(buffers); this.baseLight = light; this.light = light;
         sprite("paint_light");
     }
 
@@ -215,12 +217,11 @@ public final class RenderCtx {
 
     private void quad(VertexConsumer vc, float[][] p, float u0, float v0, float u1, float v1, float nx, float ny, float nz) {
         PoseStack.Pose e = pose.last();
+        e.transformNormal(nx, ny, nz, nrm);
         float[] us = {u0, u1, u1, u0}, vs = {v1, v1, v0, v0};
         for (int i = 0; i < 4; i++) {
-            vc.addVertex(e, p[i][0] / 16f, p[i][1] / 16f, p[i][2] / 16f)
-                    .setColor(color >> 16 & 255, color >> 8 & 255, color & 255, color >>> 24)
-                    .setUv(sprite.getU(us[i]), sprite.getV(vs[i]))
-                    .setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(e, nx, ny, nz);
+            e.pose().transformPosition(p[i][0] / 16f, p[i][1] / 16f, p[i][2] / 16f, pos);
+            vc.addVertex(pos.x, pos.y, pos.z, color, sprite.getU(us[i]), sprite.getV(vs[i]), OverlayTexture.NO_OVERLAY, light, nrm.x, nrm.y, nrm.z);
         }
     }
 
@@ -230,7 +231,7 @@ public final class RenderCtx {
                       float nx, float ny, float nz) {
         if (lu <= 0 || lv <= 0) return;
         PoseStack.Pose e = pose.last();
-        int r = color >> 16 & 255, g = color >> 8 & 255, b = color & 255, a = color >>> 24;
+        e.transformNormal(nx, ny, nz, nrm);
         for (float s = 0; s < lu - 0.001f; s += 16) {
             float s1 = Math.min(lu, s + 16);
             for (float t = 0; t < lv - 0.001f; t += 16) {
@@ -244,8 +245,8 @@ public final class RenderCtx {
                         {ox + ux * s + vx * t1, oy + uy * s + vy * t1, oz + uz * s + vz * t1}};
                 float[] us = {uA, uB, uB, uA}, vs = {vA, vA, vB, vB};
                 for (int i = 0; i < 4; i++) {
-                    vc.addVertex(e, c[i][0] / 16f, c[i][1] / 16f, c[i][2] / 16f).setColor(r, g, b, a).setUv(us[i], vs[i])
-                            .setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(e, nx, ny, nz);
+                    e.pose().transformPosition(c[i][0] / 16f, c[i][1] / 16f, c[i][2] / 16f, pos);
+                    vc.addVertex(pos.x, pos.y, pos.z, color, us[i], vs[i], OverlayTexture.NO_OVERLAY, light, nrm.x, nrm.y, nrm.z);
                 }
             }
         }

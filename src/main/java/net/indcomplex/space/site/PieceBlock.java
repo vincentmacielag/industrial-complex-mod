@@ -127,15 +127,29 @@ public class PieceBlock extends Block implements EntityBlock, net.indcomplex.con
     @Override protected InteractionResult useWithoutItem(BlockState s, Level level, BlockPos pos, Player player, BlockHitResult hit) {
         if (level.isClientSide || !(player instanceof ServerPlayer p)) return InteractionResult.SUCCESS;
         if (net.indcomplex.npclaunch.Company.owned(s)) return InteractionResult.CONSUME;
+        use(p, (ServerLevel) level, pos, piece);
+        return InteractionResult.CONSUME;
+    }
+
+    /** A right click on a drawn part that lies outside the block (client/space/site/HullClient); the console's own click never comes here. */
+    static void useDrawn(ServerPlayer p, BlockPos pos) {
+        ServerLevel lv = p.serverLevel();
+        if (lv != p.server.overworld() || !lv.isLoaded(pos) || p.blockPosition().atY(pos.getY()).distSqr(pos) > 16 * 16 || Math.abs(p.getY() - pos.getY()) > 90) return;
+        BlockState s = lv.getBlockState(pos);
+        if (!(s.getBlock() instanceof PieceBlock b) || net.indcomplex.npclaunch.Company.owned(s)) return;
+        if (b.piece.equals("flight_console")) net.indcomplex.space.console.ConsoleServer.open(p, pos, "fleet");
+        else use(p, lv, pos, b.piece);
+    }
+
+    private static void use(ServerPlayer p, ServerLevel level, BlockPos pos, String piece) {
         switch (piece) {
             case "launch_mount", "flame_deflector" -> MountMenu.handle(p, pos, "open", new net.minecraft.nbt.CompoundTag());
-            case "tower_section", "catch_arm" -> say(p, Tower.placed(SpaceData.get(p.server), pos, OwnerKey.of((ServerLevel) level, pos)));
+            case "tower_section", "catch_arm" -> say(p, Tower.placed(SpaceData.get(p.server), pos, OwnerKey.of(level, pos)));
             case "flight_console" -> { }   // the console screen is opened by the console code
             case "landing_pad" -> say(p, "Landing Pad: it serves your Launch Mounts " + SiteNumbers.PAD_MIN + " to " + SiteNumbers.PAD_MAX + " blocks away.");
             case "tracking_dish" -> say(p, "Tracking Dish: a Heron needs one within " + SiteNumbers.RANGE + " blocks of its Launch Mount.");
             default -> say(p, "Propellant Tank: a Heron needs one within " + SiteNumbers.RANGE + " blocks of its mount; a test site needs one too.");
         }
-        return InteractionResult.CONSUME;
     }
     private static void say(ServerPlayer p, String s) { p.displayClientMessage(Component.literal(s), true); }
 }

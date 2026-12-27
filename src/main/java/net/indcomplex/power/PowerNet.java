@@ -69,7 +69,7 @@ public final class PowerNet {
             why = switch (be.gen) {
                 case SOLAR -> "No sun and the battery is empty";
                 case WIND -> "No open sky above, or a thunderstorm";
-                case STEAM -> be.fuel <= 0 && be.water <= 0 ? "Needs fuel and water" : be.water <= 0 ? "Needs water (bucket)" : "Needs fuel";
+                case STEAM -> be.fuel <= 0 && be.water <= 0 ? "Needs fuel and water" : be.water <= 0 ? "Needs water (bucket or pump)" : "Needs fuel";
                 default -> "Out of fuel";
             };
         }
@@ -79,10 +79,12 @@ public final class PowerNet {
                 ? net.indcomplex.property.PropertyData.get(l).claimAt(be.getBlockPos().getX(), be.getBlockPos().getZ()) : null;
         t.putString("site", net.indcomplex.turnkey.power.SitePower.line(p.server, site));
         t.putBoolean("covered", site != null && net.indcomplex.turnkey.power.SitePower.covered(p.server.overworld(), site));
+        TurbinePump.tag(p, be, t);
         return t;
     }
 
     public static void openGen(ServerPlayer p, GeneratorBE be) {
+        TurbinePump.forget(p);
         net.indcomplex.IndComplex.LOG.info("power: open generator screen for {} at {}", p.getName().getString(), be.getBlockPos().toShortString());
         PacketDistributor.sendToPlayer(p, new Snap("gen_open", genTag(p, be)));
     }
@@ -99,6 +101,17 @@ public final class PowerNet {
                     if (!be.enabled && be.running) { be.running = false; PowerGrid.genChanged(l, be); }
                 }
                 PacketDistributor.sendToPlayer(p, new Snap("gen", genTag(p, be)));
+            }
+            case "pump_one", "pump_all" -> {
+                BlockPos pos = BlockPos.of(a.getLong("pos"));
+                if (pos.distSqr(p.blockPosition()) > 12 * 12 || !net.indcomplex.core.ChunkGate.has(l, pos) || !(l.getBlockEntity(pos) instanceof GeneratorBE be)) return;
+                String why = TurbinePump.install(p, l, pos, action.equals("pump_all"), a.getLong("shown"));
+                TurbinePump.forget(p);
+                if (why.isEmpty()) l.playSound(null, pos, net.minecraft.sounds.SoundEvents.ANVIL_USE, net.minecraft.sounds.SoundSource.BLOCKS, 0.5f, 1.4f);
+                CompoundTag t = genTag(p, be);
+                t.putBoolean("pumpOk", why.isEmpty());
+                t.putString("pumpSay", why.isEmpty() ? "Installed. Paid " + net.indcomplex.economy.Money.fmt(a.getLong("shown")) + "." : why);
+                PacketDistributor.sendToPlayer(p, new Snap("gen", t));
             }
             case "town_refresh" -> PacketDistributor.sendToPlayer(p, new Snap("town", TownPower.snapshot(p)));
             case "town_sub" -> {

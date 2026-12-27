@@ -50,6 +50,15 @@ public final class OrderPay {
         "rad_processor_wafer", "rad_memory_wafer", "signal_wafer", "hightemp_wafer", "inertial_wafer", "crypto_wafer",
         "rad_processor_chip", "rad_memory_chip", "signal_chip", "hightemp_power_chip", "inertial_sensor_chip", "crypto_chip",
         "flight_computer", "engine_control_unit", "inertial_nav_unit", "star_tracker", "satcom_unit", "encrypted_radio",
+        // 043 defense_industry: defense components & new defense units (paid through country defense contracts, not equipment bonus)
+        "heavy_engine_pack", "track_set", "wheel_drive_set", "rotor_gearbox", "armored_hull", "armored_turret",
+        "heavy_gun", "autocannon", "fire_control_set", "seeker_head", "laser_unit", "compact_radar",
+        "mission_computer", "weapon_station_set", "cockpit_set",
+        "tank_e", "ifv_w", "ifv_e", "carrier_e", "mrap_w", "mrap_e", "shorad_w", "shorad_e", "laser_w",
+        "sam_long_e", "sam_radar_e", "radar_dish_e", "aa_gun_e", "interceptor_e", "short_missile_e", "air_missile_e",
+        "anti_ship_missile_e", "atgm_missile_e", "manpads_e", "heavy_mg_e", "ammo_30mm_belt", "ammo_130mm_shell",
+        "sentry_cram_e", "sentry_light_e", "sentry_heavy_e", "sentry_rifle_e", "sentry_50_e", "sentry_bofors_e", "sentry_5in_e", "sentry_robot_e",
+        "jet_light_w", "jet_light_e", "jet_medium_e", "jet_strike_w", "jet_stealth_e", "heli_attack_e", "heli_transport_e",
     }));
 
     static String path(String item) { return item.substring(item.indexOf(':') + 1); }
@@ -89,7 +98,7 @@ public final class OrderPay {
         if (!seen.add(it)) return;
         Job best = null; MachineType bm = null;
         for (Job j : Jobs.all()) {
-            if (j.output().get() != it || Jobs.SIDE.contains(j.id()) || j.kind() == MachineType.Kind.ROLL) continue;
+            if (j.output().get() != it || Jobs.SIDE.contains(j.id()) || Jobs.SITE.contains(j.id()) || j.kind() == MachineType.Kind.ROLL) continue;
             MachineType m = cheapest(j);
             if (m != null && (bm == null || net.indcomplex.machine.ListPaid.old(m) < net.indcomplex.machine.ListPaid.old(bm))) { best = j; bm = m; }
         }
@@ -132,7 +141,7 @@ public final class OrderPay {
     static double cost(Item it, double n, long day, Map<MachineType.Kind, Double> secs, int depth) {
         String id = BuiltInRegistries.ITEM.getKey(it).toString();
         Job job = null;
-        for (Job j : Jobs.all()) if (j.output().get() == it && !Jobs.SIDE.contains(j.id()) && j.kind() != MachineType.Kind.ROLL && cheapest(j) != null) { job = j; break; }
+        for (Job j : Jobs.all()) if (j.output().get() == it && !Jobs.SIDE.contains(j.id()) && !Jobs.SITE.contains(j.id()) && j.kind() != MachineType.Kind.ROLL && cheapest(j) != null) { job = j; break; }
         if (depth > 0 && !soldBy(id).isEmpty() || job == null || depth > 8) {
             long best = Long.MAX_VALUE;
             for (String sup : soldBy(id)) for (long d = day; d < day + 60; d++) if (Catalog.sells(sup, id, d)) { best = Math.min(best, Catalog.unit(sup, id, d, 1)); break; }
@@ -216,7 +225,7 @@ public final class OrderPay {
         if (!seen.add(it) || !first && (!id.startsWith("indcomplex:") || crafted.contains(it) || !soldBy(id).isEmpty())) return;
         Job job = null; Set<MachineType> on = EnumSet.noneOf(MachineType.class);
         for (Job j : Jobs.all()) {
-            if (j.output().get() != it || Jobs.SIDE.contains(j.id())) continue;
+            if (j.output().get() != it || Jobs.SIDE.contains(j.id()) || Jobs.SITE.contains(j.id())) continue;
             if (j.kind() == MachineType.Kind.ROLL) return;   // plate can still be crafted
             for (MachineType m : MachineType.values()) if (m.canRun(j) && net.indcomplex.machine.brand.Sizing.fits(m, j) && net.indcomplex.machine.brand.Sizing.allowed(m, j)) { on.add(m); if (job == null) job = j; }
         }
@@ -272,6 +281,7 @@ public final class OrderPay {
     /** May this order be shown to (and bid on by) this player? Orders they are already part of always are. */
     public static boolean offered(MinecraftServer s, ServerPlayer p, ContractBoard.Contract c) {
         if (net.indcomplex.clients.Customers.is(c.issuer)) return true;   // shown to everyone, locked with the reason
+        if (net.indcomplex.satellite.SatOrders.is(c.issuer)) return true;   // 043
         if (OrderSlots.group(c.item) != null) return true;   // on everyone's board, locked without the equipment (OrderSlots.need)
         if (!special(c.item) || p.getUUID().equals(c.winner) || c.bids.containsKey(p.getUUID())) return true;
         return equipped(s, p, c.item);

@@ -84,11 +84,14 @@ final class AirShots {
         long now = lv.getGameTime();
         boolean byRadar = linked && now - s.by.getOrDefault(radar.pos, -1000L) <= AirContacts.FRESH && AirContacts.reaches(radar, s.t.e),
                 byEye = r.unit == Unit.SAM && now - s.by.getOrDefault(r.pos, -1000L) <= AirContacts.FRESH;
-        if (r.unit == Unit.BATTERY && !linked) return "The battery has no working array radar.";
-        if (!byRadar && !byEye && linked && AirContacts.aside(radar, s.t.e)) return "It is outside the sector " + AirDefServer.label(d, radar) + " looks at. Press Turn at that radar and click toward it.";
+        if (r.unit == Unit.BATTERY && !linked) return "The battery has no working array radar or radar station.";
+        if (r.unit == Unit.STOLB && !linked) return "The Stolb battery has no working Stolb radar.";
+        if (!byRadar && !byEye && linked && AirContacts.aside(radar, s.t.e)) return "It is outside the sector " + AirDefServer.label(d, radar) + " looks at." + (radar.unit.arrayLike() ? " Press Turn at that radar and click toward it." : " A radar station cannot be turned.");
         if (!byRadar && !byEye) return "Its radar does not see that right now.";
-        double hard = AirContacts.hard(s.t.e), max = hard * (r.unit == Unit.BATTERY ? AirDef.BATTERY_RANGE : byRadar ? AirDef.SAM_LINKED_RANGE : AirDef.SAM_RANGE);
-        double min = r.unit == Unit.BATTERY ? AirDef.BATTERY_MIN : AirDef.SAM_MIN, far = s.t.e.position().distanceTo(AirDefServer.live(r).eye(r));
+        double hard = AirContacts.hard(r, s.t.e);
+        double max = hard * (r.unit == Unit.STOLB ? AirDef.STOLB_RANGE : r.unit == Unit.BATTERY ? AirDef.BATTERY_RANGE : byRadar ? AirDef.SAM_LINKED_RANGE : AirDef.SAM_RANGE);
+        double min = r.unit == Unit.STOLB ? AirDef.STOLB_MIN : r.unit == Unit.BATTERY ? AirDef.BATTERY_MIN : AirDef.SAM_MIN;
+        double far = s.t.e.position().distanceTo(AirDefServer.live(r).eye(r));
         return far > max ? "It is out of range: " + Math.round(far) + " of " + Math.round(max) + " blocks." : far < min ? "It is too close to the launcher." : "";
     }
 
@@ -115,7 +118,10 @@ final class AirShots {
             AirDefServer.aim(lv, r, best.t.e, false);
             if (r.state != State.READY || r.mode == Mode.HOLD || inAir(best.t.e)) continue;
             boolean crew = r.mode == Mode.AUTO && AirCrew.onDuty(lv, r);
-            if (crew && !best.missed(now)) { if (now - best.since >= AirCrew.reaction(lv, r, best.t.missile)) {
+            if (r.unit == Unit.STOLB && stolbInAir(r.holder) >= AirDef.STOLB_MAX_TARGETS) continue;
+            int react = AirCrew.reaction(lv, r, best.t.missile);
+            if (r.unit == Unit.STOLB) react = react * 3 / 2;   // Eastern Stolb: 1.5x slower reaction/lock
+            if (crew && !best.missed(now)) { if (now - best.since >= react) {
                 if (best.shots >= 2) { best.shots = 0; best.again = 0; }
                 launch(lv, r, best.t.e, null, false);
             } }
@@ -130,6 +136,7 @@ final class AirShots {
         }
     }
     private static boolean inAir(Entity e) { for (Shot s : SHOTS) if (s.target.equals(e.getUUID())) return true; return false; }
+    private static int stolbInAir(String holder) { int n = 0; for (Shot s : SHOTS) if (s.from.unit == Unit.STOLB && s.holder.equals(holder)) n++; return n; }
 
     // ------------------------------------------------------------------ launch
     static String launch(ServerLevel lv, AirDefData.Rec r, Entity target, ServerPlayer shooter, boolean hand) {
@@ -141,7 +148,7 @@ final class AirShots {
         r.state = State.COOLING;
         Shot s = new Shot();
         s.from = r; s.holder = r.holder; s.entity = target.getId(); s.target = target.getUUID(); s.shooter = shooter == null ? null : shooter.getUUID(); s.hand = hand;
-        s.damage = r.unit == Unit.BATTERY ? AirDef.BATTERY_DAMAGE : AirDef.SAM_DAMAGE;
+        s.damage = AirHits.damage(r.unit.longRange(), target);
         s.pos = live.eye(r);
         s.manned = manned(target);
         SHOTS.add(s);
@@ -174,7 +181,7 @@ final class AirShots {
         s.waits = false;
         r.rounds--;
         live.held = false;
-        live.ready = lv.getGameTime() + (r.unit == Unit.BATTERY ? AirDef.BATTERY_COOLDOWN : AirDef.SAM_COOLDOWN);
+        live.ready = lv.getGameTime() + (r.unit == Unit.STOLB ? AirDef.STOLB_COOLDOWN : r.unit == Unit.BATTERY ? AirDef.BATTERY_COOLDOWN : AirDef.SAM_COOLDOWN);
         r.state = r.rounds <= 0 ? r.queued > 0 ? State.RELOADING : State.EMPTY : State.COOLING;
         d.setDirty();
         if (r.rounds <= 0) AirCrew.officer(lv, r.holder, "last" + r.pos, AirDefServer.label(d, r) + " has fired its last round." + (r.queued > 0 ? " It is being reloaded." : ""));
@@ -192,10 +199,10 @@ final class AirShots {
     }
     private static void away(ServerLevel lv, AirDefData.Rec r, Shot s) {
         BlockPos at = BlockPos.of(r.pos);
-        lv.playSound(null, s.pos.x, s.pos.y, s.pos.z, ModSounds.MISSILE_LAUNCH.get(), SoundSource.HOSTILE, r.unit == Unit.BATTERY ? 5f : 3f, 1f);
+        lv.playSound(null, s.pos.x, s.pos.y, s.pos.z, ModSounds.MISSILE_LAUNCH.get(), SoundSource.HOSTILE, r.unit.longRange() ? 5f : 3f, r.unit == Unit.STOLB ? 0.85f : 1f);
         lv.sendParticles(ParticleTypes.FLASH, s.pos.x, s.pos.y, s.pos.z, 1, 0, 0, 0, 0);
         lv.sendParticles(ParticleTypes.FLAME, s.pos.x, s.pos.y, s.pos.z, 20, 0.3, 0.3, 0.3, 0.08);
-        lv.sendParticles(ParticleTypes.CAMPFIRE_COSY_SMOKE, s.pos.x, at.getY() + 0.4, s.pos.z, r.unit == Unit.BATTERY ? 60 : 24, 2.5, 0.2, 2.5, 0.05);
+        lv.sendParticles(ParticleTypes.CAMPFIRE_COSY_SMOKE, s.pos.x, at.getY() + 0.4, s.pos.z, r.unit.longRange() ? 60 : 24, 2.5, 0.2, 2.5, 0.05);
         lv.sendParticles(ParticleTypes.CLOUD, s.pos.x, at.getY() + 0.3, s.pos.z, 30, 2, 0.1, 2, 0.15);
     }
 
@@ -245,12 +252,12 @@ final class AirShots {
         Track t = AirContacts.TRACKED.get(s.entity);
         boolean live = t != null && t.e.getUUID().equals(s.target) && !t.gone();
         if (++s.age > 260 || !live) { burst(lv, s.pos, false); return false; }
-        double speed = Math.min(2.6, 0.7 + s.age * 0.1);
-        boolean free = s.age > (s.from.unit == Unit.BATTERY ? 8 : 5);   // straight out of the tube first
-        Vec3 aim = t.e.getBoundingBox().getCenter(), want = aim.subtract(s.pos);
+        double speed = s.from.unit == Unit.STOLB ? Math.min(AirDef.STOLB_SPEED, 0.7 + s.age * 0.12) : Math.min(4.6, 0.7 + s.age * 0.1);
+        boolean free = s.age > (s.from.unit == Unit.STOLB ? 12 : s.from.unit == Unit.BATTERY ? 8 : 5);   // vertical cold-launch climb for Stolb
+        Vec3 aim = net.indcomplex.aircombat.AirRules.aim(s, s.pos, speed, t.e, s.from.unit == Unit.STOLB ? AirDef.STOLB_MISS_MUL : 1.0), want = aim.subtract(s.pos);
         if (free) s.dir = want.length() < 14 ? want.normalize() : s.dir.scale(0.8).add(want.normalize().scale(0.2)).normalize();
         Vec3 to = s.pos.add(s.dir.scale(speed));
-        if (free && near(s.pos, to, aim) < 3 + t.e.getBbWidth() / 2) { hit(lv, s, t); return false; }
+        if (free && near(s.pos, to, aim) < 3 + t.e.getBbWidth() / 2) { if (net.indcomplex.aircombat.AirRules.misses(s)) burst(lv, s.pos, false); else hit(lv, s, t); return false; }   // 043 jets: some miss by themselves
         if (free && ChunkGate.hasBlock(lv, (int) Math.floor(s.pos.x), (int) Math.floor(s.pos.z)) && ChunkGate.hasBlock(lv, (int) Math.floor(to.x), (int) Math.floor(to.z))) {
             HitResult h = lv.clip(new ClipContext(s.pos, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, net.minecraft.world.phys.shapes.CollisionContext.empty()));
             if (h.getType() != HitResult.Type.MISS) { burst(lv, h.getLocation(), false); return false; }

@@ -31,7 +31,7 @@ public final class PowerGrid {
     private static final Map<ResourceKey<Level>, Map<Long, GenInfo>> GENS = new HashMap<>();
     private static final Map<ResourceKey<Level>, Integer> CURSOR = new HashMap<>();
 
-    public static void reset() { GENS.clear(); CURSOR.clear(); NIGHT.clear(); SWEEP.clear(); }
+    public static void reset() { GENS.clear(); CURSOR.clear(); NIGHT.clear(); SWEEP.clear(); TurbinePump.reset(); }
 
     private static Map<Long, GenInfo> gens(ServerLevel l) { return GENS.computeIfAbsent(l.dimension(), k -> new HashMap<>()); }
 

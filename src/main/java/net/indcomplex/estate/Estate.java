@@ -155,7 +155,7 @@ public final class Estate {
     }
 
     /** What a building is called on screen. */
-    static String buildingName(ConstructData.Site b) {
+    public static String buildingName(ConstructData.Site b) {
         Facility f = Facility.ofPiece(b.what);
         net.indcomplex.construct.Catalogue.Piece piece = net.indcomplex.construct.Catalogue.piece(b.what);
         return f != null ? f.label : piece != null ? piece.label() : b.what;
@@ -191,6 +191,12 @@ public final class Estate {
         held.addAll(d.exts);
         held.removeIf(c -> !bizId.equals(c.biz));
         staleRunBy(s, held, bizId, true);
+    }
+
+    /** 043: the company whose building stands at pos on a shared site, or "". */
+    public static String companyAt(ServerLevel ow, BlockPos pos) {
+        EstateData.Site s = on() ? siteAt(ow, pos) : null;
+        return s == null ? "" : companyAt(ow, s, pos.getX(), pos.getZ());
     }
 
     /** The company of the building at pos on this claim's site, or "" when it has none. */

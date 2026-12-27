@@ -30,6 +30,10 @@ public final class AeroGate {
         NEED.put(MachineType.ENGINE_TEST_CELL, 5);
         NEED.put(MachineType.STATIC_FIRE_STAND, 5);
         NEED.put(MachineType.AIRCRAFT_FINAL_ASSEMBLY_JIG, 6);
+        // 043 defense_industry: lot rank 4 (Armor Plant, Weapons Plant, Complex, Jet Plant or Rocket Factory)
+        NEED.put(MachineType.HEAVY_VEHICLE_LINE, 4);
+        NEED.put(MachineType.GUN_BARREL_LINE, 4);
+        NEED.put(MachineType.OPTICS_CLEAN_ROOM, 4);
     }
     /** Op test switch: /indc aero lotbypass. */
     public static volatile boolean bypass;

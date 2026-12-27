@@ -267,8 +267,8 @@ public class FortScreen extends FitScreen {
                 if (!found) continue;
             }
             String what = switch (p.getString("c")) {
-                case "CORNER_TOWER" -> "Corner tower"; case "WATCHTOWER" -> "Watchtower"; case "BUNKER" -> "Bunker"; case "COMMAND_POST" -> "Command post";
-                case "GUN" -> "Gun position"; case "VEHICLE_GATE" -> "Gate"; case "CHECKPOINT" -> "Checkpoint gate"; default -> "";
+                case "CORNER_TOWER" -> "Corner tower"; case "WATCHTOWER" -> "Watchtower"; case "BUNKER" -> "Bunker"; case "COMMAND_POST" -> "Security Office";
+                case "GUN" -> "Gun Pit"; case "VEHICLE_GATE" -> "Gate"; case "CHECKPOINT" -> "Checkpoint gate"; default -> "";
             };
             var spots = net.indcomplex.client.milbase.Arms.spots(data.getCompound("mounts").getList(p.getString("c"), Tag.TAG_COMPOUND));
             if (spots.isEmpty()) continue;
@@ -362,7 +362,7 @@ public class FortScreen extends FitScreen {
             for (String s : plain(t.getAsString(), PW - 8)) lines.add(new Line(s, "", RED, null));
         lines.add(new Line("Arms and guards", "", GOLD, null));
         if (!data.getBoolean("command"))
-            for (String s : plain("Sold here once your command post stands.", PW - 8)) lines.add(new Line(s, "", DIM, null));
+            for (String s : plain("Sold here once your Security Office or Command Center Hall stands. Order one in the Builders app.", PW - 8)) lines.add(new Line(s, "", DIM, null));
         else for (Tag t : data.getList("shop", Tag.TAG_COMPOUND)) {
             CompoundTag o = (CompoundTag) t;
             String id = o.getString("id");

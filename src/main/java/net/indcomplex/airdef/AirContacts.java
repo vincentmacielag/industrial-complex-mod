@@ -82,6 +82,15 @@ final class AirContacts {
             return land = out;
         }
         double landDist(ServerLevel lv, double x, double z) {
+            if (holder.startsWith("n:")) {
+                double best = 1e9;
+                for (AirDefData.Rec r : AirDefData.get(lv.getServer()).units.values()) {
+                    if (!holder.equals(r.holder)) continue;
+                    net.minecraft.core.BlockPos bp = net.minecraft.core.BlockPos.of(r.pos);
+                    best = Math.min(best, Math.hypot(bp.getX() - x, bp.getZ() - z));
+                }
+                return best;
+            }
             double best = 1e9;
             for (Claim c : land(lv, false)) {
                 double dx = Math.max(0, Math.max(c.x0 - x, x - c.x1 - 1)), dz = Math.max(0, Math.max(c.z0 - z, z - c.z1 - 1));
@@ -134,21 +143,30 @@ final class AirContacts {
         return r.unit == Unit.SAM || r.unit.radar() && r.state == State.READY;
     }
     static double hard(Entity e) { return e.getTags().contains("indcomplex_stealth") ? AirDef.STEALTH : 1; }
+    static double hard(AirDefData.Rec r, Entity e) {
+        return e.getTags().contains("indcomplex_stealth") ? (r.unit.eastern() ? AirDef.STOLB_STEALTH : AirDef.STEALTH) : 1;
+    }
     static boolean parked(Entity e) { return !missile(e) && e.onGround() && e.getDeltaMovement().lengthSqr() < 0.0004; }
 
-    /** Range and sector only. */
+    static int range(Unit u) { return switch (u) { case DISH -> AirDef.DISH_RANGE; case ARRAY -> AirDef.ARRAY_RANGE; case STATION -> RadarStation.RANGE; case STOLB_RADAR -> AirDef.STOLB_RADAR_RANGE; default -> AirDef.SAM_RANGE; }; }
+    /** Range and sector only. Eastern Stolb radar has shorter range, narrower sector, weaker stealth detection and poor low-altitude range. */
     static boolean reaches(AirDefData.Rec r, Entity e) {
-        double range = (r.unit == Unit.DISH ? AirDef.DISH_RANGE : r.unit == Unit.ARRAY ? AirDef.ARRAY_RANGE : AirDef.SAM_RANGE) * hard(e);
         Vec3 eye = AirDefServer.live(r).eye(r);
+        double range = range(r.unit) * hard(r, e);
+        if (r.unit == Unit.STOLB_RADAR && e.getY() - eye.y < AirDef.STOLB_LOW_ALT) range *= AirDef.STOLB_LOW_MUL;
         if (e.position().distanceToSqr(eye) > range * range) return false;
-        if (r.unit != Unit.ARRAY) return true;
+        float half = AirTypes.half(r.unit, r.half);
+        if (Float.isNaN(half)) return true;
         float to = (float) (Mth.atan2(eye.x - e.getX(), e.getZ() - eye.z) * Mth.RAD_TO_DEG);
-        return Math.abs(Mth.wrapDegrees(to - AirDefServer.live(r).facing(r))) <= AirDef.ARRAY_HALF_SECTOR;
+        return Math.abs(Mth.wrapDegrees(to - AirDefServer.live(r).facing(r))) <= half;
     }
-    /** An array radar whose range covers it but that looks another way. */
+    /** An array-like radar whose range covers it but that looks another way. */
     static boolean aside(AirDefData.Rec r, Entity e) {
-        double range = AirDef.ARRAY_RANGE * hard(e);
-        return r.unit == Unit.ARRAY && e.position().distanceToSqr(AirDefServer.live(r).eye(r)) <= range * range && !reaches(r, e);
+        if (Float.isNaN(AirTypes.half(r.unit, r.half))) return false;
+        Vec3 eye = AirDefServer.live(r).eye(r);
+        double range = range(r.unit) * hard(r, e);
+        if (r.unit == Unit.STOLB_RADAR && e.getY() - eye.y < AirDef.STOLB_LOW_ALT) range *= AirDef.STOLB_LOW_MUL;
+        return e.position().distanceToSqr(eye) <= range * range && !reaches(r, e);
     }
     static boolean sees(ServerLevel lv, AirDefData.Rec r, Entity e) {
         return !parked(e) && reaches(r, e) && clear(lv, AirDefServer.live(r).eye(r), e.getBoundingBox().getCenter());
@@ -192,6 +210,7 @@ final class AirContacts {
     /** First match wins. When in doubt it is something that is never shot by itself. */
     static Side side(ServerLevel lv, Net n, Track t) {
         Entity e = t.e;
+        if (n.holder.startsWith("n:")) return nationSide(lv, n, t, n.holder.substring(2));
         if (t.missile) {
             source(t);
             if (friend(lv, n, t.owner, "")) return Side.FRIEND;
@@ -263,5 +282,34 @@ final class AirContacts {
             if (from <= to) return true;
         }
         return false;
+    }
+
+    /** 043: IFF rules for nation-owned military & naval base air defense networks ("n:<nation>"). */
+    private static Side nationSide(ServerLevel lv, Net n, Track t, String nat) {
+        Entity e = t.e;
+        if (t.missile) {
+            if (e instanceof ShipMissileEntity sm && nat.equals(sm.faction)) return Side.FRIEND;
+            source(t);
+            if (t.owner != null) {
+                ServerPlayer sp = AirDefServer.online(lv.getServer(), t.owner);
+                if (sp != null && !Mil.hostile(sp, nat)) return Side.FRIEND;
+            }
+            return n.landDist(lv, e.getX(), e.getZ()) <= AirDef.ENGAGE_ZONE ? Side.MISSILE : Side.OTHER;
+        }
+        if (e instanceof net.indcomplex.aviation.CivilPlane || e instanceof net.indcomplex.law.PoliceHeli || e.getTags().contains("indc_charter")
+                || e.getTags().contains("indc_ship")) return Side.CIVIL;
+        for (Entity p : e.getIndirectPassengers()) {
+            if (p instanceof ServerPlayer sp) return Mil.hostile(sp, nat) ? Side.ENEMY : Side.FRIEND;
+            if (p instanceof Player) return Side.FRIEND;
+        }
+        if (e.getTags().contains("indc_raider")) return Side.ENEMY;
+        if (e instanceof VehicleBase v && v.npcPatrol) {
+            String f = v.faction();
+            if (f == null || f.isEmpty() || nat.equals(f)) return Side.FRIEND;
+            int myBloc = net.indcomplex.factions.Sides.bloc(nat), theirBloc = net.indcomplex.factions.Sides.bloc(f);
+            if (myBloc != 0 && myBloc == theirBloc) return Side.FRIEND;
+            return Side.ENEMY;
+        }
+        return Side.OTHER;
     }
 }

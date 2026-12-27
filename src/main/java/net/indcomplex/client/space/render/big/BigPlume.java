@@ -52,21 +52,24 @@ public final class BigPlume {
         tube(q, sx, sz, spread * 1.12f, spread * 0.95f, 0.5f, -Math.min(cut, spread * 1.2f), argb(150 * fade, 0xFF9030), argb(0, 0xFF6020), SIDES, true);
         tube(q, sx, sz, spread * 0.92f, spread * 0.5f, 0.2f, -Math.min(cut, len * 0.34f), argb(235 * fade, 0xFFFAEC), argb(0, 0xFFD890), SIDES, false);
         tube(q, sx, sz, spread * 0.7f, spread * 0.3f, 0, -Math.min(cut, len * 0.2f), argb(170 * fade, 0xFFF4DC), argb(0, 0xFFC060), SIDES, true);
-        // shock bands in thick air: soft swellings of light, no edges
-        if (thin < 0.5f) for (int d = 1; d <= 4; d++) {
-            float y = -spread * 1.9f * d, h = spread * 0.8f;
+        // crisp glowing Mach shock diamonds in thick air: white-violet inner shock nodes + golden-orange outer shock rings
+        if (thin < 0.55f) for (int d = 1; d <= 5; d++) {
+            float y = -spread * 1.75f * d, h = spread * 0.85f;
             if (-y + h > cut) break;
-            float w = spread * (0.72f + 0.1f * d), a = (60 - 11 * d) * (1 - 2 * thin) * power;
-            for (float soft : new float[] {1, 0.72f, 0.45f}) {
-                tube(q, sx, sz, w * soft, w * soft, y + h, y, argb(0, 0xFFE0C0), argb(a, 0xFFF0D8), SIDES, true);
-                tube(q, sx, sz, w * soft, w * soft, y, y - h, argb(a, 0xFFF0D8), argb(0, 0xFFB880), SIDES, true);
+            float w = spread * (0.76f + 0.08f * d) * (1 + 0.06f * (float) Math.sin(time * 53 + d * 1.9));
+            float a = (95 - 14 * d) * (1 - thin / 0.55f) * power;
+            for (float soft : new float[] {1, 0.68f, 0.38f}) {
+                int coreCol = soft < 0.5f ? 0xFFFDF0 : 0xFFD898;
+                tube(q, sx, sz, w * soft * 0.28f, w * soft, y + h, y, argb(0, 0xFFE8C8), argb(a, coreCol), SIDES, true);
+                tube(q, sx, sz, w * soft, w * soft * 0.28f, y, y - h, argb(a, coreCol), argb(0, 0xFF9050), SIDES, true);
             }
         }
-        // hitting the mount: a flat skirt of fire
-        if (room < len * 0.8f) {
-            float hit = 1 - room / len, rad = spread * (1.8f + 5 * hit), y = -Math.max(0.02f, room) + 0.15f;
-            disc(q, sx, y, sz, spread * 0.7f, rad * 0.55f, argb(240 * hit * power, 0xFFE8C0), argb(200 * hit * power, 0xFF9030));
-            disc(q, sx, y + 0.05f, sz, rad * 0.55f, rad, argb(200 * hit * power, 0xFF9030), argb(0, 0xC04010));
+        // hitting the mount / flame deflector: a blazing white-gold splash + expanding fiery skirt
+        if (room < len * 0.82f) {
+            float hit = 1 - room / len, rad = spread * (2.1f + 5.8f * hit) * (0.9f + 0.1f * (float) Math.sin(time * 33)), y = -Math.max(0.02f, room) + 0.15f;
+            disc(q, sx, y, sz, 0.1f, rad * 0.38f, argb(255 * hit * power, 0xFFFDF0), argb(220 * hit * power, 0xFFD878));
+            disc(q, sx, y + 0.04f, sz, spread * 0.65f, rad * 0.62f, argb(240 * hit * power, 0xFFE8B0), argb(200 * hit * power, 0xFF8C28));
+            disc(q, sx, y + 0.08f, sz, rad * 0.55f, rad * 1.1f, argb(200 * hit * power, 0xFF8C28), argb(0, 0xC03C0E));
         }
     }
 

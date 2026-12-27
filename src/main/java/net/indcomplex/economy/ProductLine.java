@@ -31,7 +31,7 @@ public final class ProductLine {
 
     /** Items that already had a list price in Shops.EXTRA before they got a job: the job must not replace it (Prices reads this). */
     public static final Set<String> KEEP_LIST_PRICE = Set.of("indcomplex:missile_launcher", "indcomplex:power_plant_kit", "indcomplex:bolt_cutters", "indcomplex:lockpick",
-            "indcomplex:breaching_charge", "indcomplex:wrench", "indcomplex:gps_unit", "indcomplex:trade_atlas", "indcomplex:jerrycan", "indcomplex:fuel_pump", "indcomplex:aviation_fuel_pump");
+            "indcomplex:breaching_charge", "indcomplex:wrench", "indcomplex:gps_unit", "indcomplex:trade_atlas", "indcomplex:jerrycan", "indcomplex:fuel_pump", "indcomplex:aviation_fuel_pump", "indcomplex:cruise_missile");
 
     private static Item item(String id) {
         ResourceLocation rl = ResourceLocation.parse(id.indexOf(':') >= 0 ? id : "indcomplex:" + id);
@@ -138,6 +138,14 @@ public final class ProductLine {
         job("radar_dish", ASSEMBLY, 1, 70f, 1, null, "antenna_panel", 4, "radar_processor", 1, "launcher_turntable", 1, "servo_pack", 2, "datalink_radio", 1, "frame_rail", 6, "wiring_harness", 4);
         job("array_radar", VEHICLE, 2, 360f, 1, null, "heavy_truck_chassis", 1, "gen_diesel", 1, "antenna_panel", 32, "radar_processor", 4, "launcher_turntable", 1, "servo_pack", 4, "datalink_radio", 2, "cooling_fin_stack", 4, "hull_plate", 12);
         job("missile_battery", VEHICLE, 2, 360f, 1, null, "heavy_truck_chassis", 1, "launcher_turntable", 1, "launch_canister", 8, "servo_pack", 6, "hydraulic_ram_rod", 4, "datalink_radio", 2, "radar_processor", 1, "circuit_board", 12, "hull_plate", 12, "wiring_harness", 12);
+        // 043 milbases: Eastern Stolb long-range SAM battery & mast radar + full-size Shore Battery
+        job("sam_radar_e", VEHICLE, 2, 240f, 1, null, "heavy_truck_chassis", 1, "gen_diesel", 1, "antenna_panel", 8, "radar_processor", 2, "launcher_turntable", 1, "servo_pack", 2, "datalink_radio", 1, "hull_plate", 6);
+        job("sam_long_e", VEHICLE, 2, 240f, 1, null, "heavy_truck_chassis", 1, "launcher_turntable", 1, "launch_canister", 4, "servo_pack", 3, "hydraulic_ram_rod", 2, "datalink_radio", 1, "radar_processor", 1, "circuit_board", 6, "hull_plate", 8, "wiring_harness", 6);
+        job("shore_battery", ASSEMBLY, 2, 160f, 1, null, "launcher_turntable", 1, "hull_plate", 10, "steel_plate", 16, "servo_pack", 4, "hydraulic_ram_rod", 2, "datalink_radio", 1, "circuit_board", 6, "wiring_harness", 4);
+        // 043 coastal defense: Western LRASM coastal launcher, Eastern coastal ASM launcher & Heavy Phased-Array Naval Radar
+        job("coastal_asm_launcher", VEHICLE, 3, 420f, 1, null, "heavy_truck_chassis", 1, "launch_canister", 4, "radar_processor", 4, "datalink_radio", 4, "servo_pack", 8, "hydraulic_ram_rod", 4, "hull_plate", 16, "wiring_harness", 12, "sensor_suite", 4);
+        job("coastal_asm_launcher_e", VEHICLE, 3, 340f, 1, null, "heavy_truck_chassis", 1, "launch_canister", 4, "radar_processor", 2, "datalink_radio", 2, "servo_pack", 6, "hydraulic_ram_rod", 4, "hull_plate", 16, "wiring_harness", 10);
+        job("heavy_naval_radar", VEHICLE, 3, 380f, 1, null, "antenna_panel", 48, "radar_processor", 8, "launcher_turntable", 2, "gen_diesel", 1, "datalink_radio", 4, "cooling_fin_stack", 8, "steel_plate", 32, "hull_plate", 16, "sensor_suite", 4);
         job("interceptor_missile", MUNITIONS, 2, 40f, 1, null, "solid_rocket_motor", 2, "guidance_unit", 2, "warhead", 1, "fin_set", 2, "circuit_board", 4);
         job("ops_chair", ASSEMBLY, 1, 10f, 1, null, "plastic_housing", 2, "bracket", 2);
         job("ops_cabinet", ASSEMBLY, 1, 25f, 1, null, "electronics_enclosure", 2, "circuit_board", 6, "wiring_harness", 2);
@@ -216,7 +224,7 @@ public final class ProductLine {
                 "thermal_drill", "bolt_cutters", "lockpick", "guard_radio");
         // 042 airdef: below (never over list price + 10%: AirPartsCheck)
         buyer("ironvale_defense", 0.85, "heavy_truck_chassis", "antenna_panel", "radar_processor", "launch_canister", "launcher_turntable", "array_radar", "missile_battery",
-                "interceptor_missile", "airdef_station", "airdef_wall");
+                "sam_radar_e", "sam_long_e", "shore_battery", "coastal_asm_launcher", "coastal_asm_launcher_e", "heavy_naval_radar", "interceptor_missile", "airdef_station", "airdef_wall");
         buyer("ironvale_defense", 0.75, "ops_chair", "ops_cabinet");
         buyer("northgate_arms", 0.9, "propellant_charge", "explosive_charge", "breaching_charge");
         buyer("helix_propulsion", 0.9, "aluminum_powder", "titanium_powder", "inconel_powder", "carbon_fiber_spool", "epoxy_resin", "carbon_nylon_spool");

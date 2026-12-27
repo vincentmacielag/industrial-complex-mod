@@ -52,6 +52,7 @@ public final class WarshipModel {
         if (mesh != null) {
             mesh(s, r, c, mesh, ShipRenderer.far(s, c.len * 0.5), D, fcol, pt, time);
             ShipMissileModel.racks(s, r, D);
+            VlsModel.render(s, r, D, pt);   // 043 navy
             if (detail) number(r, s.hullNumber(), 0.12f * L, W + 0.32f * Math.min(16f / k, W * 0.28f) + 1.2f, (D - W) * 0.13f, hb);
             r.pop();
             r.noTint().glow(false);

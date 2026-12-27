@@ -40,9 +40,15 @@ public final class Jobs {
     static final String[] SPECIALS = {"ammo_dump", "command_post", "barracks"};
 
     /** Result of an order: error is null when it went through. */
-    public record Result(String error, long price, Site site) {
+    public record Result(String error, long price, Site site, String ask, String note) {
+        Result(String error, long price, Site site) { this(error, price, site, null, ""); }
+        static Result ask(String text) { return new Result(text, 0, null, text, ""); }
         static Result no(String why) { return new Result(why, 0, null); }
     }
+
+    static Runnable later;
+    static boolean sure;
+    static net.minecraft.nbt.CompoundTag request;
 
     public static String money(long v) { return "$" + String.format("%,d", v); }
 
@@ -56,13 +62,43 @@ public final class Jobs {
         if (piece.fort() ? !f.fort() : !f.facilities()) return Result.no(f.name() + " doesn't build that.");
         tier = Math.max(0, Math.min(tier, piece.tiers() - 1));
         ServerLevel lv = p.server.overworld();
-        if (!(free && instant) && !ownsColumn(lv, cx, cz, p.getUUID())) return Result.no("Pick a spot on your own deeded land.");
-        Plans.Plan plan = Plans.piece(lv, piece, tier, style, rot, cx, cz, null);
+        if (!(free && instant) && !owns(lv, piece, cx, cz, p.getUUID())) return Result.no(piece.fort() ? "Pick a spot on your own land." : "Pick a spot on your own deeded land.");
+        style = Plans.styleNow(piece, style);
+        Site room = reserve(lv, p, what, cx, cz);
+        if (room != null) { cx = room.cx; cz = room.cz; rot = room.rot; }
+        Plans.Plan plan = Plans.piece(lv, piece, tier, style, rot, cx, cz, room == null ? null : room.floorY);
         if (plan == null || plan.isEmpty()) return Result.no("That building has no plans yet.");
         Site s = new Site();
         s.what = what; s.style = style; s.rot = rot & 3; s.cx = cx; s.cz = cz;
-        return start(p, f, s, plan, tier, Catalogue.price(f, piece, tier), null, free, instant, piece.label());
+        long price = Catalogue.price(f, piece, tier);
+        if (room == null) return start(p, f, s, plan, tier, price, null, free, instant, piece.label());
+        Result r = start(p, f, s, plan, tier, Math.max(0, price - RESERVE), room, free, instant, piece.label());
+        return r.error() != null ? r : new Result(null, r.price(), r.site(), null, r.note() + " It goes on your reserved ground, " + money(RESERVE) + " is taken off.");
     }
+
+    /** What the reserved ground of a launch site cost: it comes off the pad that goes there. */
+    public static final long RESERVE = 5_000;
+
+    public static Site reserve(ServerLevel lv, ServerPlayer p, String what, int x, int z) {
+        if (!what.equals("launch_heron") && !what.equals("launch_anvil") || !net.indcomplex.turnkey.Turnkey.on()) return null;
+        for (Site g : ConstructData.get(lv).sites.values())
+            if (g.done && g.what.equals("launch_ground") && x >= g.x0b && x <= g.x1b && z >= g.z0b && z <= g.z1b && p.getUUID().equals(g.owner)) return g;
+        return null;
+    }
+
+    /** Is this still the reserve's own paving (or what a stopped order left on it)? */
+    static boolean paving(Site s, BlockPos q, BlockState now) {
+        Site g = s.carry;
+        if (g == null || !g.what.equals("launch_ground") || now.hasBlockEntity()) return false;
+        if (q.getY() == g.floorY && (now.is(Blocks.YELLOW_CONCRETE) || now.is(Blocks.WHITE_CONCRETE) || now.is(Blocks.LIGHT_GRAY_CONCRETE) || now.is(Blocks.BLACK_CONCRETE))) return true;
+        return laid(g, q, now);
+    }
+    /** Is this a block the crew itself laid for this site, still as recorded? */
+    public static boolean laid(Site g, BlockPos q, BlockState now) {
+        Map<BlockPos, Block> m = PAVED.computeIfAbsent(g, k -> { Map<BlockPos, Block> n = new HashMap<>(); for (int i = 0; i < k.pos.size(); i++) n.put(k.pos.get(i), k.state.get(i).getBlock()); return n; });
+        return m.get(q) == now.getBlock();
+    }
+    private static final Map<Site, Map<BlockPos, Block>> PAVED = new WeakHashMap<>();
 
     public static int wallLength(int x1, int z1, int x2, int z2) { return Math.abs(x2 - x1) + Math.abs(z2 - z1) + 1; }
     public static long wallPrice(Catalogue.Firm f, Catalogue.Wall w, int tier, int len) { return Catalogue.wallPerCell(f, w, tier) * len + Catalogue.gatePrice(f, tier); }
@@ -130,35 +166,70 @@ public final class Jobs {
             label = w.label() + " upgrade";
         } else {
             Catalogue.Piece piece = Catalogue.piece(old.what);
-            plan = Plans.piece(lv, piece, to, old.style, old.rot, old.cx, old.cz, old.floorY);
+            plan = Plans.piece(lv, piece, to, Plans.styleNow(piece, old.style), old.rot, old.cx, old.cz, old.floorY);
             label = piece.label() + " upgrade";
         }
         if (plan == null || plan.isEmpty()) return Result.no("No plans for that tier.");
         Site s = new Site();
-        s.what = old.what; s.wall = old.wall; s.style = old.style; s.rot = old.rot; s.cx = old.cx; s.cz = old.cz;
+        s.what = old.what; s.wall = old.wall; s.style = old.wall ? old.style : Plans.styleNow(Catalogue.piece(old.what), old.style); s.rot = old.rot; s.cx = old.cx; s.cz = old.cz;
         s.x1 = old.x1; s.z1 = old.z1; s.x2 = old.x2; s.z2 = old.z2; s.gateAt = old.gateAt;
         return start(p, f, s, plan, to, price, old, free, false, label);
     }
 
     static boolean ownsColumn(ServerLevel lv, int x, int z, UUID u) { return Compounds.ownTerritory(lv, new BlockPos(x, 64, z), u); }
 
+    private static boolean owns(ServerLevel lv, Catalogue.Piece piece, int x, int z, UUID u) {
+        if (piece == null || !piece.fort()) return ownsColumn(lv, x, z, u);
+        var c = net.indcomplex.property.PropertyData.get(lv).claimAt(x, z);
+        return c != null && c.isMember(u);
+    }
+    /** Land with buildings on it that no record of ours knows: town lots, docks, refinery plots. */
+    private static boolean builtLand(ServerLevel lv, int x, int z) {
+        var c = net.indcomplex.property.PropertyData.get(lv).claimAt(x, z);
+        return c != null && (c.kind != net.indcomplex.property.Claim.Kind.DEED || net.indcomplex.oil.site.OilLand.isOilPlot(c));
+    }
+    /** Paving or earth with firm ground under it, not a roof. */
+    private static boolean firm(ServerLevel lv, BlockPos q) {
+        for (int k = 1; k <= 4 && q.getY() - k >= lv.getMinBuildHeight(); k++) if (lv.getBlockState(q.below(k)).canBeReplaced()) return false;
+        return true;
+    }
+    /** A bed, desk or empty barrel the crew put into the building that is upgraded: it may go. Anything with something in it stays. */
+    private static boolean fitting(ServerLevel lv, Site old, BlockPos q, BlockState now) {
+        int i = old == null ? -1 : old.pos.indexOf(q);
+        return i >= 0 && old.state.get(i).getBlock() == now.getBlock() && !old.marks.containsValue(q)
+                && !(lv.getBlockEntity(q) instanceof net.minecraft.world.Container c && !c.isEmpty());
+    }
+
     static Result start(ServerPlayer p, Catalogue.Firm f, Site s, Plans.Plan plan, int tier, long price, Site old, boolean free, boolean instant, String label) {
         ServerLevel lv = p.server.overworld();
         ConstructData d = ConstructData.get(lv);
         if (Halls.is(s.what) && !net.indcomplex.core.Lanes.on("buildings")) return Result.no(Halls.OFF);
+        String radarNo = RadarBuild.refuse(lv, s.what, s.cx, s.cz); if (radarNo != null) return Result.no(radarNo);
         if (net.indcomplex.estate.Buildings.off(s.what)) return Result.no(Halls.OFF);
+        Catalogue.Piece kind = s.wall ? null : Catalogue.piece(s.what);
+        boolean fort = kind != null && kind.fort();
         for (int x = plan.x0; x <= plan.x1; x++) for (int z = plan.z0; z <= plan.z1; z++)
-            if (!(free && instant) && !ownsColumn(lv, x, z, p.getUUID())) return Result.no("The whole footprint (" + (plan.x1 - plan.x0 + 1) + " x " + (plan.z1 - plan.z0 + 1) + ") must be on your own deeded land.");
+            if (!(free && instant) && !owns(lv, s.wall ? null : Catalogue.piece(s.what), x, z, p.getUUID())) return Result.no("The whole footprint (" + (plan.x1 - plan.x0 + 1) + " x " + (plan.z1 - plan.z0 + 1) + ") must be on your own " + (fort ? "" : "deeded ") + "land.");
         if (plan.y1 >= lv.getMaxBuildHeight() - 2 || plan.floorY <= lv.getMinBuildHeight() + 1) return Result.no("No room up or down here.");
+        var flat = net.indcomplex.campus.Flat.on(lv, plan.x0, plan.z0, plan.x1, plan.z1);
+        if (flat != null && request != null && old == null) {
+            net.indcomplex.campus.Flat.wait(p, flat, request);
+            return new Result("This land is still being made flat (" + net.indcomplex.campus.Flat.status(flat) + "). The building goes in by itself when that is done; it is paid then.", 0, null, "wait", "");
+        }
         String campusNo = net.indcomplex.campus.Campus.spotTaken(lv, plan.x0, plan.z0, plan.x1, plan.z1); if (campusNo != null) return Result.no(campusNo);
         Set<BlockPos> others = new HashSet<>();
+        List<Site> yards = new ArrayList<>();
         for (Site o : d.sites.values()) {
             if (o == old || o.x1b < plan.x0 || o.x0b > plan.x1 || o.z1b < plan.z0 || o.z0b > plan.z1) continue;
             if (!o.done) return Result.no("The crew is still working there.");
+            if (fort && !o.wall && o.owner.equals(p.getUUID()) && o.floorY == plan.floorY && flat(o, plan)) { yards.add(o); continue; }
             if (!(s.wall && o.wall)) others.addAll(o.pos);
         }
         others.addAll(net.indcomplex.fort.FortOrders.standing(lv, plan.x0, plan.z0, plan.x1, plan.z1));
         Set<BlockPos> fortNext = net.indcomplex.fort.FortOrders.pending(lv, plan.x0, plan.z0, plan.x1, plan.z1);
+        List<net.indcomplex.landsale.Area> box = s.wall || old != null ? List.of() : List.of(new net.indcomplex.landsale.Area(plan.x0, plan.z0, plan.x1, plan.z1));
+        net.indcomplex.land.DriveMove.Move move = net.indcomplex.land.DriveMove.find(lv, p.getUUID(), box);
+        var things = net.indcomplex.campus.Works.things(lv, p.getUUID(), box);
         LinkedHashMap<BlockPos, BlockState> want = new LinkedHashMap<>(plan.blocks);
         // clear the footprint
         if (!s.wall) {
@@ -172,7 +243,9 @@ public final class Jobs {
         if (!s.wall) for (int x = plan.x0; x <= plan.x1; x++) for (int z = plan.z0; z <= plan.z1; z++) lowest.merge(new BlockPos(x, 0, z), plan.floorY + 1, Math::min);
         lowest.forEach((col, y) -> {
             if (y > plan.floorY + 8 && !s.wall) return;
-            for (int k = y - 1; k >= y - 5; k--) {
+            int deep = 5;
+            for (int k = 6; k <= GroundWork.UNDER; k++) if (!lv.getBlockState(col.atY(y - k)).canBeReplaced()) { deep = k; break; }
+            for (int k = y - 1; k >= y - deep; k--) {
                 BlockPos q = col.atY(k);
                 if (want.containsKey(q)) continue;
                 if (!lv.getBlockState(q).canBeReplaced()) break;
@@ -184,32 +257,99 @@ public final class Jobs {
             BlockPos q = old.pos.get(i);
             if (old.state.get(i).getBlock() == lv.getBlockState(q).getBlock()) want.putIfAbsent(q, Blocks.AIR.defaultBlockState());
         }
+        if (old != null && old.what.equals("launch_ground")) s.carry = old;
         Set<BlockPos> keep = new HashSet<>();
+        Map<BlockPos, Block> mine = new HashMap<>();   // what the crew itself built there before
+        if (old != null) for (int i = 0; i < old.pos.size(); i++) mine.put(old.pos.get(i), old.state.get(i).getBlock());
+        Map<Long, Boolean> land = new HashMap<>();
+        boolean onlyOpen = false, grows = fort && old != null;
+        Map<String, Integer> paved = new LinkedHashMap<>(), inside = new LinkedHashMap<>();
+        BlockPos insideAt = null;
+        Set<BlockPos> yardFloor = new HashSet<>();
+        for (Site o : yards) yardFloor.addAll(o.pos);
         if (old != null) keep.addAll(old.marks.values());
         List<Map.Entry<BlockPos, BlockState>> ops = new ArrayList<>();
+        Map<String, Integer> stop = new LinkedHashMap<>();
+        BlockPos stopAt = null;
+        boolean guard = Halls.is(s.what) || !s.wall && old == null && !(free && instant);
+        s.care = guard;
+        Map<String, Integer> may = new LinkedHashMap<>();
+        BlockPos mayAt = null;
         for (var e : want.entrySet()) {
             BlockPos q = e.getKey();
             BlockState now = lv.getBlockState(q), then = e.getValue();
-            if (now == then) continue;
-            if (now.hasBlockEntity()) {
+            boolean laid = move != null && move.paving(q, now) || !things.isEmpty() && things.stream().anyMatch(t -> t.is(lv, q, now));
+            if (now == then && !laid) continue;   // what is laid there goes first, so its place is filled again
+            if (now.hasBlockEntity() && !Halls.wild(lv, q, now)) {
+                if (fitting(lv, old, q, now)) { ops.add(e); continue; }
                 if (keep.contains(q)) continue;   // the compound's own ammo dump etc. stays with its contents
-                return Result.no("There is a " + now.getBlock().getName().getString() + " at " + q.toShortString() + ". Move it first; the crew won't build over containers or machines.");
+                stop.merge(now.getBlock().getName().getString(), 1, Integer::sum);
+                if (stopAt == null) stopAt = q;
+                continue;
             }
-            if (Halls.is(s.what) && !Halls.natural(lv, q, now)) return Result.no(Halls.why(now, q));
-            if (now.getDestroySpeed(lv, q) < 0) return Result.no("Something unbreakable is in the way at " + q.toShortString() + ".");
+            if (guard && !laid && others.contains(q) && !now.isAir()) return Result.no("That overlaps another of your buildings at " + q.toShortString() + ". Pick another spot.");
+            boolean lot = fort && mine.get(q) != now.getBlock() && land.computeIfAbsent(BlockPos.asLong(q.getX(), 0, q.getZ()), k -> builtLand(lv, q.getX(), q.getZ()));
+            boolean floor = yardFloor.contains(q) || lot && q.getY() <= plan.floorY && firm(lv, q), town = lot && !floor && !within(old, q);
+            onlyOpen |= town;
+            if (guard && floor && !Halls.natural(lv, q, now)) s.yes.add(q.asLong());
+            if (!laid && !floor && !paving(s, q, now) && (guard || town) && !now.hasBlockEntity() && !Halls.natural(lv, q, now)) {
+                if (!town && Halls.askable(lv, q, now)) {
+                    s.yes.add(q.asLong());
+                    may.merge(now.getBlock().getName().getString(), 1, Integer::sum);
+                    if (mayAt == null) mayAt = q;
+                    ops.add(e);
+                    continue;
+                }
+                stop.merge(now.getBlock().getName().getString(), 1, Integer::sum);
+                if (stopAt == null) stopAt = q;
+                continue;
+            }
+            if (grows && !floor && !keep.contains(q) && mine.get(q) != now.getBlock() && !others.contains(q) && !Halls.natural(lv, q, now)) {
+                if (within(old, q)) { inside.merge(now.getBlock().getName().getString(), 1, Integer::sum); if (insideAt == null) insideAt = q; }
+                else if (q.getY() > plan.floorY) {
+                    onlyOpen = true;
+                    stop.merge(now.getBlock().getName().getString(), 1, Integer::sum);
+                    if (stopAt == null) stopAt = q;
+                    continue;
+                }
+                else paved.merge(now.getBlock().getName().getString(), 1, Integer::sum);
+            }
+            if (now.getDestroySpeed(lv, q) < 0 && !fitting(lv, old, q, now)) return Result.no("Something unbreakable is in the way at " + q.toShortString() + ".");
             if (others.contains(q) && !now.isAir()) return Result.no("That overlaps another of your buildings at " + q.toShortString() + ".");
             if (fortNext.contains(q)) return Result.no("The defense builders still have to build at " + q.toShortString() + ". Wait for them, or cancel that order first.");
+            if (!GroundWork.off && q.getY() > plan.floorY && !then.isAir() && !now.isAir() && (Halls.ground(lv, q, now) || !now.getFluidState().isEmpty() && now.canBeReplaced()) && !(old != null && old.pos.contains(q))) ops.add(Map.entry(q, Blocks.AIR.defaultBlockState()));
             ops.add(e);
         }
+        if (stopAt != null) return Result.no(Halls.why(stop, stopAt, guard || onlyOpen));
+        if (move != null && !move.ready) {
+            if (later != null) {
+                move.then = later;
+                return new Result("Working out how the drive goes round it. The order goes in by itself in a moment. Moving the drive is free.", 0, null, "wait", "");
+            }
+            move.step(Long.MAX_VALUE);
+        }
+        if (move != null && !move.no.isEmpty()) return Result.no(move.no);
+        String ask = mayAt == null ? "" : Halls.list(may) + " may be yours. The first is at " + mayAt.toShortString() + ". Press Clear it and build and the crew takes it away.";
+        if (move != null && !move.lost().isEmpty() && !(free && instant)) ask = (ask + " " + move.lost()).trim();
+        if (fort && !free) {
+            if (!inside.isEmpty()) ask = (ask + " You put something into this building: " + Halls.list(inside) + ". The first is at " + insideAt.toShortString() + ". The crew takes it away and you don't get it back.").trim();
+            if (!paved.isEmpty()) ask = (ask + " The bigger building (" + (plan.x1 - plan.x0 + 1) + " x " + (plan.z1 - plan.z0 + 1) + ") also takes ground you paved: " + Halls.list(paved) + ".").trim();
+            if (yards.stream().anyMatch(o -> o.what.equals("launch_ground"))) ask = (ask + " This ground is reserved for a launch pad. The pad can't be built there any more.").trim();
+        }
+        if (!ask.isEmpty() && !sure) return Result.ask(ask + " Nothing is paid yet.");
         ops.sort(Comparator.<Map.Entry<BlockPos, BlockState>>comparingInt(e -> e.getValue().isAir() ? 0 : delicate(e.getValue()) ? 2 : 1)
-                .thenComparingInt(e -> e.getValue().isAir() ? -e.getKey().getY() : e.getKey().getY()));
+                .thenComparingInt(e -> e.getValue().isAir() ? -e.getKey().getY() : RadarBuild.core(e.getValue()) ? Integer.MIN_VALUE : e.getKey().getY()));
         net.indcomplex.prog3.Loans.building();
         String payer = net.indcomplex.business.Business.payerOf(p);   // a refund goes back there
         if (!free && price > 0 && !Hooks.charge.charge(p, price, f.name() + ": " + label)) return Result.no("That costs " + money(price) + ". You can't afford it.");
+        String note = "";
+        if (move != null) { move.apply(); note = " The drive is moved out of the way, free."; }
+        long back = net.indcomplex.campus.Works.giveWay(lv, things, box);
+        if (back > 0) note += " " + money(back) + " came back for the lamps, fence or yard that stood there.";
         if (!s.wall) net.indcomplex.war.ThreatHooks.covered.box(lv, new net.minecraft.world.level.levelgen.structure.BoundingBox(plan.x0, lv.getMinBuildHeight(), plan.z0, plan.x1, lv.getMaxBuildHeight(), plan.z1));
         s.id = d.nextId++; s.owner = p.getUUID(); s.firm = f.id(); s.tier = tier; s.paid = free ? 0 : price; s.payer = payer; s.floorY = plan.floorY;
         for (var e : ops) { s.pos.add(e.getKey()); s.state.add(e.getValue()); }
-        if (Halls.is(s.what)) Halls.remember(lv, s);
+        Halls.remember(lv, s);
         for (BlockPos q : plan.gate) { BlockState g = plan.blocks.get(q); if (g != null && !g.isAir()) { s.gate.add(q); s.gateState.add(g); } }
         s.marks.putAll(plan.marks); s.grounds.putAll(plan.grounds);
         s.x0b = plan.x0; s.z0b = plan.z0; s.x1b = plan.x1; s.z1b = plan.z1;
@@ -220,10 +360,58 @@ public final class Jobs {
         s.record = solid;
         if (old != null) { d.sites.remove(old.id); s.carry = old; }
         d.sites.put(s.id, s);
-        if (instant) { apply(lv, s, s.pos.size()); finish(lv, s); }
-        else prepare(lv, s);
+        if (old != null) { s.tidied = old.tidied; s.evened.putAll(old.evened); }
+        if (instant) {
+            if (!s.wall) GroundWork.now(lv, s, true);
+            apply(lv, s, s.pos.size()); finish(lv, s);
+            if (!s.wall) GroundWork.now(lv, s, false);
+        } else { if (s.wall) scaffold(lv, s); crew(lv, s); }
         d.setDirty();
-        return new Result(null, s.paid, s);
+        return new Result(null, s.paid, s, null, note);
+    }
+
+    private static boolean within(Site o, BlockPos q) { return o != null && q.getX() >= o.x0b && q.getX() <= o.x1b && q.getZ() >= o.z0b && q.getZ() <= o.z1b; }
+
+    /** Has this site nothing above the ground where the plan goes? */
+    private static boolean flat(Site o, Plans.Plan plan) { return flat(o, plan.floorY, plan.x0, plan.z0, plan.x1, plan.z1); }
+    private static boolean flat(Site o, int floorY, int x0, int z0, int x1, int z1) {
+        for (int i = 0; i < o.pos.size(); i++) {
+            BlockPos q = o.pos.get(i);
+            if (q.getY() > floorY && q.getX() >= x0 && q.getX() <= x1 && q.getZ() >= z0 && q.getZ() <= z1) return false;
+        }
+        return true;
+    }
+    private static List<Site> yards(ServerLevel lv, Site s) {
+        Catalogue.Piece k = s.wall ? null : Catalogue.piece(s.what);
+        if (k == null || !k.fort()) return List.of();
+        List<Site> out = new ArrayList<>();
+        for (Site o : ConstructData.get(lv).sites.values())
+            if (o != s && o != s.carry && o.done && !o.wall && o.owner.equals(s.owner) && o.floorY == s.floorY && o.x1b >= s.x0b && o.x0b <= s.x1b && o.z1b >= s.z0b && o.z0b <= s.z1b
+                    && flat(o, s.floorY, s.x0b, s.z0b, s.x1b, s.z1b)) out.add(o);
+        return out;
+    }
+    private static void repave(ServerLevel lv, Site s) {
+        if (s.carry != null) return;
+        List<Site> yards = yards(lv, s);
+        if (yards.isEmpty()) return;
+        Map<BlockPos, BlockState> put = new HashMap<>();
+        for (int i = 0; i < Math.min(s.next, s.pos.size()); i++) put.put(s.pos.get(i), s.state.get(i));
+        for (Site o : yards) for (int i = 0; i < o.pos.size(); i++) {
+            BlockPos q = o.pos.get(i);
+            BlockState mine = put.get(q);
+            if (mine != null && lv.getBlockState(q).getBlock() == mine.getBlock()) lv.setBlock(q, o.state.get(i), FLAGS);
+        }
+    }
+    /** The paving under the finished building belongs to that from now on. */
+    private static void hand(Site o, Site s) {
+        List<BlockPos> pos = new ArrayList<>(); List<BlockState> state = new ArrayList<>();
+        for (int i = 0; i < o.pos.size(); i++) {
+            BlockPos q = o.pos.get(i);
+            if (q.getX() >= s.x0b && q.getX() <= s.x1b && q.getZ() >= s.z0b && q.getZ() <= s.z1b) continue;
+            pos.add(q); state.add(o.state.get(i));
+        }
+        o.pos.clear(); o.state.clear(); o.pos.addAll(pos); o.state.addAll(state); o.next = pos.size();
+        PAVED.remove(o);
     }
 
     public static void reset() { Plans.reset(); }
@@ -239,17 +427,17 @@ public final class Jobs {
         int end = Math.min(s.pos.size(), s.next + n);
         for (; s.next < end; s.next++) {
             BlockPos q = s.pos.get(s.next);
-            if (lv.getBlockState(q).hasBlockEntity()) continue;   // somebody put a chest there meanwhile
-            if (Halls.is(s.what) && !Halls.stillClear(lv, s, q)) continue;
+            if (lv.getBlockState(q).hasBlockEntity() && !Halls.goes(s, q, lv.getBlockState(q)) && !fitting(lv, s.carry, q, lv.getBlockState(q))) continue;   // somebody put a chest there meanwhile
+            if ((Halls.is(s.what) || s.care) && !Halls.stillClear(lv, s, q)) continue;
             lv.setBlock(q, s.state.get(s.next), FLAGS);
         }
     }
 
-    /** Scaffolding round the footprint and a small crew. */
-    private static void prepare(ServerLevel lv, Site s) {
+    /** Scaffolding round the footprint. */
+    private static void scaffold(ServerLevel lv, Site s) {
         for (int x = s.x0b - 1; x <= s.x1b + 1; x++) for (int z = s.z0b - 1; z <= s.z1b + 1; z++) {
             boolean edgeX = x == s.x0b - 1 || x == s.x1b + 1, edgeZ = z == s.z0b - 1 || z == s.z1b + 1;
-            if (!(edgeX || edgeZ) || Math.floorMod(x - s.x0b + z - s.z0b, 6) != 0 || !ownsColumn(lv, x, z, s.owner)) continue;
+            if (!(edgeX || edgeZ) || Math.floorMod(x - s.x0b + z - s.z0b, 6) != 0 || !owns(lv, s.wall ? null : Catalogue.piece(s.what), x, z, s.owner)) continue;
             int y = Plans.ground(lv, x, z) + 1;
             BlockPos under = new BlockPos(x, y - 1, z);
             if (!lv.getBlockState(under).isFaceSturdy(lv, under, Direction.UP)) continue;
@@ -260,6 +448,10 @@ public final class Jobs {
                 s.scaffold.add(q);
             }
         }
+    }
+
+    /** A small crew. */
+    private static void crew(ServerLevel lv, Site s) {
         int crew = 2 + Math.min(2, s.pos.size() / 3000);
         for (int i = 0; i < crew; i++) {
             IndustrialNpc n = World.NPC.get().create(lv);
@@ -281,7 +473,7 @@ public final class Jobs {
         return new BlockPos(x, Plans.ground(lv, x, z) + 1, z);
     }
 
-    private static void cleanup(ServerLevel lv, Site s) {
+    static void cleanup(ServerLevel lv, Site s) {
         for (int i = s.scaffold.size() - 1; i >= 0; i--) if (lv.getBlockState(s.scaffold.get(i)).is(Blocks.SCAFFOLDING)) lv.setBlock(s.scaffold.get(i), Blocks.AIR.defaultBlockState(), FLAGS);
         s.scaffold.clear();
         for (UUID u : s.crew) { Entity e = lv.getEntity(u); if (e != null) e.discard(); }
@@ -295,12 +487,14 @@ public final class Jobs {
 
     static void finish(ServerLevel lv, Site s) {
         cleanup(lv, s);
+        for (Site o : yards(lv, s)) hand(o, s);
         var record = s.record;
         s.record = null; s.carry = null;
         List<BlockPos> pos = new ArrayList<>(); List<BlockState> st = new ArrayList<>();
         if (record != null) for (var e : record) { pos.add(e.getKey()); st.add(e.getValue()); }
         else for (int i = 0; i < s.pos.size(); i++) if (!s.state.get(i).isAir()) { pos.add(s.pos.get(i)); st.add(s.state.get(i)); }
         s.pos.clear(); s.state.clear(); s.pos.addAll(pos); s.state.addAll(st); s.next = s.pos.size(); s.done = true;
+        if (!s.wall && !GroundWork.off) s.cleaning = 1;
         for (BlockPos q : s.pos) {
             BlockState b = lv.getBlockState(q);
             if (!connects(b)) continue;
@@ -308,6 +502,7 @@ public final class Jobs {
             if (!joined.isAir() && joined != b) lv.setBlock(q, joined, FLAGS);
         }
         specials(lv, s);
+        RadarBuild.furnish(lv, s);   // 043 radarstation
         Catalogue.Piece p = Catalogue.piece(s.what); Catalogue.Wall w = Catalogue.wall(s.what);
         String name = s.wall && w != null ? w.label() : p != null ? p.label() : s.what;
         ServerPlayer o = lv.getServer().getPlayerList().getPlayer(s.owner);
@@ -349,16 +544,38 @@ public final class Jobs {
         if (s == null || !s.owner.equals(p.getUUID())) return Result.no("That isn't your job.");
         if (s.done) return Result.no("It is already finished.");
         cleanup(lv, s);
+        repave(lv, s);
         d.sites.remove(s.id);
         Site old = s.carry;
         if (old != null) d.sites.put(old.id, old);
-        long back = Catalogue.refund(s.paid, s.next, s.pos.size(), keptList(s.state, s.next));   // from progress, not from what still stands
+        if (old != null && old.what.equals("launch_ground")) {
+            Map<BlockPos, BlockState> m = new LinkedHashMap<>();
+            for (int i = 0; i < old.pos.size(); i++) m.put(old.pos.get(i), old.state.get(i));
+            for (int i = 0; i < s.next; i++) if (s.state.get(i).isAir()) m.remove(s.pos.get(i)); else m.put(s.pos.get(i), s.state.get(i));
+            old.pos.clear(); old.state.clear(); PAVED.remove(old);
+            m.forEach((q, b) -> { old.pos.add(q); old.state.add(b); });
+        }
+        long back = RadarBuild.is(s.what) ? RadarBuild.stopped(lv, s)   // 043 radarstation: nothing of it stays
+                : Catalogue.refund(s.paid, s.next, s.pos.size(), keptList(s.state, s.next));   // from progress, not from what still stands
         if (back > 0 && s.payer != null) new net.indcomplex.campus.Account(s.owner, s.payer).refund(p.server, back, "Construction cancelled");
         else if (back > 0) Hooks.deposit.deposit(p, back, "Construction cancelled");
         // 042 milbase: below (weapons bought with it; a stopped upgrade keeps the old building and its weapons)
         if (old == null) net.indcomplex.milbase.Mounts.cancelled(p.server, net.indcomplex.milbase.Mounts.key(s));
         d.setDirty();
         return new Result(null, back, s);
+    }
+
+    public static Result clean(ServerPlayer p, int siteId) {
+        ServerLevel lv = p.server.overworld();
+        ConstructData d = ConstructData.get(lv);
+        Site s = d.sites.get(siteId);
+        if (s == null || !s.owner.equals(p.getUUID())) return Result.no("That isn't your building.");
+        String no = GroundWork.cannot(lv, s);
+        if (!no.isEmpty()) return Result.no(no);
+        s.cleaning = 2;
+        if (loaded(lv, s)) crew(lv, s);
+        d.setDirty();
+        return new Result(null, 0, s);
     }
 
     // ------------------------------------------------------------------ tick
@@ -370,18 +587,21 @@ public final class Jobs {
         long t = lv.getGameTime();
         for (Site s : d.sites.values()) {
             if (s.done) {
+                if (s.cleaning != 0 && loaded(lv, s)) GroundWork.tick(lv, d, s);
                 if (!s.gate.isEmpty() && (t + s.id) % 10 == 0 && loaded(lv, s)) gate(lv, d, s);
                 continue;
             }
             if (!loaded(lv, s)) continue;
+            if (!s.wall && s.next == 0) { if (!GroundWork.prepared(lv, s)) continue; if (s.scaffold.isEmpty()) scaffold(lv, s); }
             int left = s.pos.size() - s.next;
             apply(lv, s, Math.min(MAX_PER_TICK, (int) Math.ceil(left / (double) Math.max(1, s.duration - s.elapsed))));
             s.elapsed++;
             if (s.elapsed % 100 == 0) for (int i = 0; i < s.crew.size(); i++)
                 if (lv.getEntity(s.crew.get(i)) instanceof IndustrialNpc n) n.setup("", "builder", "steelworker", n.npcName(), beside(lv, s, i * 7 + s.elapsed / 100));
-            if (s.elapsed >= s.duration && s.next >= s.pos.size()) finish(lv, s);
+            if (s.elapsed >= s.duration && s.next >= s.pos.size() && RadarBuild.ready(lv, s)) finish(lv, s);   // 043: ready
             d.setDirty();
         }
+        RadarBuild.giveUp(lv);   // 043 radarstation
     }
 
     private static boolean loaded(ServerLevel lv, Site s) {
@@ -437,6 +657,6 @@ public final class Jobs {
     public static boolean staleCrew(ServerLevel lv, Entity e) {
         if (!(e instanceof IndustrialNpc) || !e.getPersistentData().contains("icBuilder")) return false;
         Site s = ConstructData.get(lv).sites.get(e.getPersistentData().getInt("icBuilder"));
-        return s == null || s.done;
+        return s == null || s.done && s.cleaning != 2;
     }
 }

@@ -62,6 +62,10 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
         }
         return false;
     }
+    public boolean pickFrom(String issuer) {
+        for (CompoundTag c : contracts()) if (c.getInt("state") == ContractBoard.S_BIDDING && c.toString().contains(issuer)) { selContract = c.getInt("cid"); return true; }
+        return false;
+    }
     /** For AutoTest: a real left click in the bid box, when it is in view. */
     public boolean clickBid() { return bidBox.visible && mouseClicked((bidBox.getX() + 4) * sc, (bidBox.getY() + 4) * sc, 0); }
     private final List<Area> areas = new ArrayList<>();
@@ -556,7 +560,8 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
             int nameW = eachR - 40 - (x + 24);
             txt(g, clip(label, nameW), x + 24, ry + 3, TEXT);
             long unit = e.getLong("unit"), total = cents(e) * e.getInt("count") / 100;
-            String sub = e.getString("buyer") + (e.contains("unit2") ? "  (next best " + Money.fmt(e.getLong("unit2")) + ")" : "");
+            if (e.contains("warn")) txt(g, clip(e.getString("buyer") + ": " + e.getString("warn"), nameW), x + 24, ry + 12, RED);   // 043 sides
+            String sub = e.contains("warn") ? "" : e.getString("buyer") + (e.contains("unit2") ? "  (next best " + Money.fmt(e.getLong("unit2")) + ")" : "");
             txt(g, clip(sub, nameW), x + 24, ry + 12, 0xFF6C8AA8);
             txtR(g, cents(e) % 100 != 0 && cents(e) < 10000 ? String.format("$%d.%02d", cents(e) / 100, cents(e) % 100) : Money.fmt(unit), eachR, ry + 7, TEXT);
             txtR(g, Money.fmt(total), totalR, ry + 7, GREEN);
@@ -799,6 +804,10 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
             for (String part : wrap("Locked: " + lockReason(c), cw, 14)) { txt(g, part, rx, ly, RED); ly += 10; }
             ly += 3;
         }
+        if (c.contains("warn")) {   // 043 sides: who will be angry about this order
+            for (String part : wrap(c.getString("warn") + ".", cw, 5)) { txt(g, part, rx, ly, AMBER); ly += 10; }
+            ly += 3;
+        }
         String[][] lines = {
                 {"Budget", Money.fmt(c.getLong("budget")), "g"},
                 {"Quality", med ? "made in a Pharma Clean Room" : c.getBoolean(ContractView.FAB) ? "made in your own chip fab" : c.getInt("minG") < 0 ? "any" : "grade " + grade(c.getInt("minG")) + " or better (inspected)", ""},
@@ -881,6 +890,14 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
             g.fill(rx, ly, rx + cw, ly + 5, 0xFF0B0E13);
             g.fill(rx, ly, rx + (int) (cw * Math.min(1.0, c.getInt("deliv") / (double) Math.max(1, qty))), ly + 5, BLUE); ly += 10;
             ly += txtW(g, "Buy a dock: Market, Bayside Shipyard. Right-click it.", rx, ly, cw, DIM);
+            if (c.getBoolean("chain")) {
+                ly += 16;
+                button(g, mx, my, rx, ly, 120, 16, "Supply Chain", true, true, () -> {
+                    CompoundTag d = new CompoundTag(); d.putInt("cid", cid);
+                    PacketDistributor.sendToServer(new net.indcomplex.chain.ChainNet.Req("open", d));
+                });
+                pad = 16;
+            }
         } else if (state == ContractBoard.S_AWARDED && c.getBoolean("mine")) {
             ly += txtW(g, "YOU WON at " + Money.fmt(c.getLong("wbid")), rx, ly, cw, GREEN); ly += 11;
             ly += txtW(g, "Deliver within " + dur(c.getLong("delIn")) + " or lose rep", rx, ly, cw, AMBER); ly += 14;
@@ -888,6 +905,13 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
             else {
                 ly += txtW(g, "In your inventory: " + have + " / " + qty, rx, ly, cw, have >= qty ? GREEN : AMBER); ly += 14;
                 button(g, mx, my, rx, ly, 120, 16, "Deliver " + Money.fmt(c.getLong("wbid")), true, have >= qty, () -> act("deliver", t -> t.putInt("cid", cid)));
+                if (c.getBoolean("chain")) {
+                    ly += 19;
+                    button(g, mx, my, rx, ly, 120, 16, "Supply Chain", true, true, () -> {
+                        CompoundTag d = new CompoundTag(); d.putInt("cid", cid);
+                        PacketDistributor.sendToServer(new net.indcomplex.chain.ChainNet.Req("open", d));
+                    });
+                }
                 pad = 16;
             }
         } else if (state == ContractBoard.S_AWARDED) {

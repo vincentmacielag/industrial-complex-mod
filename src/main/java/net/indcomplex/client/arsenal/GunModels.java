@@ -22,6 +22,7 @@ import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.client.resources.model.ModelResourceLocation;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.util.Mth;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.ItemDisplayContext;
@@ -160,8 +161,13 @@ public final class GunModels {
                 case GUI -> { return part("item/gun/" + id + "_icon").applyTransform(ctx, ps, left); }
                 case THIRD_PERSON_RIGHT_HAND, THIRD_PERSON_LEFT_HAND -> {
                     float s = g.scale() * 16f * TP_SCALE;
+                    GunSize.Size sz = GunSize.of(id);
                     ps.translate(TP_OFF[0], TP_OFF[1], TP_OFF[2]);
-                    ps.scale(s, s, s);
+                    if (sz.low()) {   // the arm hangs lower than the shoulder hold: turn the gun back up and straight
+                        ps.mulPose(Axis.XP.rotation(Mth.HALF_PI + GunSize.LOW[0]));
+                        ps.mulPose(Axis.YP.rotation(left ? -GunSize.LOW[1] : GunSize.LOW[1]));
+                    }
+                    ps.scale(s * sz.tpWide(), s * sz.tpWide(), s * sz.tpLen());
                     ps.mulPose(Axis.XP.rotationDegrees(TP_ROT[0])); ps.mulPose(Axis.YP.rotationDegrees(TP_ROT[1])); ps.mulPose(Axis.ZP.rotationDegrees(TP_ROT[2]));
                     ps.translate(-(g.gripR()[0] / 16f - 0.5f), -(g.gripR()[1] / 16f - 0.5f), -(g.gripR()[2] / 16f - 0.5f));
                 }
@@ -177,8 +183,9 @@ public final class GunModels {
                 }
                 case GROUND -> {
                     float s = g.scale() * 16f * 0.42f;
+                    GunSize.Size sz = GunSize.of(id);
                     ps.translate(0, 0.12f, 0);
-                    ps.scale(s, s, s);
+                    ps.scale(s * sz.tpWide(), s * sz.tpWide(), s * sz.tpLen());
                 }
                 default -> {
                     float s = g.scale() * 16f * 0.5f;

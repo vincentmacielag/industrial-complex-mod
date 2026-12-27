@@ -149,6 +149,7 @@ final class AirLayout {
             spec("sign", 128, 5, 91, ap.dv(), "DEPARTURES");
             spec("sign", 196, 5, 91, ap.dv(), "AIRCRAFT SALES", "Skyway Aircraft", "ask the salesman", "or use your Tablet");
             spec("pump", 96, 1, 85, ap.dv()); spec("pump", 224, 1, 85, ap.dv());
+            spec("atc_tower", 221, 0, 95, back(), "full");
             stop = ap.pos(163, 1, 123); counter = ap.pos(150, 1, 100);
         } else {
             // positions come from the template marks (they differ per nation); y = 0 marks stand on the pavement, so one block up
@@ -165,6 +166,7 @@ final class AirLayout {
                     default -> { }
                 }
             }
+            spec("atc_npc", 215, 1, 94, back());
             if (stop == null) stop = ap.pos(160, 1, 121);
             if (counter == null) counter = ap.pos(160, 1, 100);
         }
@@ -316,6 +318,7 @@ final class AirLayout {
             if (stop == null) stop = ap.pos(59, 1, 33);
             if (counter == null) counter = ap.pos(59, 1, 43);
         }
+        spec("atc_tower", 81, 0, 39, back(), "compact");
         yawPlane("civil_plane", 58, 24);
         if (hang != null) {
             for (var m : hang.marks()) if (m.kind().equals("plane")) { specAt("plane", m.pos(), m.facing(), "civil_plane"); break; }

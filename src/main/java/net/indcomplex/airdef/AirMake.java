@@ -33,7 +33,7 @@ public final class AirMake {
     private static DeferredItem<Item> part(String id, int stack) { return Reg.item(id, p -> new Item(p.stacksTo(stack)), Reg.Tab.PARTS); }
 
     /** What one costs ready-made: delivered and set up, a missile loaded. Buyers of the item pay far less. */
-    static final Map<String, Long> ASK = Map.of("radar_dish", 45_000L, "sam_launcher", 75_000L, AirDef.BATTERY, 550_000L, AirDef.ARRAY_RADAR, 750_000L, AirDef.INTERCEPTOR, 20_000L);
+    static final Map<String, Long> ASK = Map.of("radar_dish", 45_000L, "sam_launcher", 75_000L, AirDef.BATTERY, 550_000L, AirDef.ARRAY_RADAR, 750_000L, AirDef.STOLB, 250_000L, AirDef.STOLB_RADAR, 190_000L, AirDef.INTERCEPTOR, 20_000L);
     /** An order offers this share of the ready-made price (low and high roll), never more than MOST, whatever the market does. */
     public static final double LOW = 0.68, HIGH = 0.80, MOST = 0.82;
 

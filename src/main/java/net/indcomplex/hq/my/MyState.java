@@ -134,6 +134,110 @@ public final class MyState {
         return out;
     }
 
+    private static int activeContracts(ServerPlayer p, String account, ListTag chainsOut) {
+        net.indcomplex.manage.ManageData md = net.indcomplex.manage.ManageData.get(p.server);
+        int n = 0;
+        for (var c : net.indcomplex.economy.ContractBoard.get(p.server).contracts) {
+            if (c.state != net.indcomplex.economy.ContractBoard.S_AWARDED || !p.getUUID().equals(c.winner)) continue;
+            String ownerAcc = md.contracts.getOrDefault(c.id, "p:" + c.winner);
+            if (!account.isEmpty() && !ownerAcc.equals(account)) continue;
+            n++;
+            if (chainsOut != null && chainsOut.size() < 6) {
+                CompoundTag sum = net.indcomplex.chain.ChainNet.summary(p, c);
+                if (sum != null) chainsOut.add(sum);
+            }
+        }
+        return n;
+    }
+
+    private static void putTabBadges(ServerPlayer p, String account, CompoundTag out, ListTag places) {
+        CompoundTag ta = new CompoundTag(), tw = new CompoundTag();
+        int totalRed = 0;
+        int facRed = 0, facWait = 0;
+        if (places != null) {
+            for (net.minecraft.nbt.Tag x : places) {
+                int lt = ((CompoundTag) x).getInt("light");
+                if (lt == RED) facRed++; else if (lt == AMBER) facWait++;
+            }
+        }
+        if (facRed > 0) ta.putInt("FACILITIES", facRed);
+        if (facWait > 0) tw.putInt("FACILITIES", facWait);
+        for (Line.Page pg : new Line.Page[]{Line.Page.NEEDS, Line.Page.STAFF, Line.Page.JOBS}) {
+            int r = 0, w = 0;
+            for (Line l : Lines.all()) {
+                if (!runs(l, p, account)) continue;
+                for (Row row : rows(l, p, account, pg)) {
+                    if (!row.alert().isEmpty()) r++;
+                    else if (!row.going() && !row.detail().contains(" quick sale")
+                            && row.actions().stream().anyMatch(a -> a.id().equals("staff") || a.id().equals("robots") || a.id().equals("myself"))) w++;
+                }
+            }
+            if (r > 0) ta.putInt(pg.name(), r);
+            if (w > 0) tw.putInt(pg.name(), w);
+            totalRed += r;
+        }
+        out.put("tabAlerts", ta);
+        out.put("tabWait", tw);
+        out.putInt("alerts", Math.max(totalRed, facRed));
+    }
+
+    /** Reads an account's daily manager auto-buy supplies budget via the public Supplies.rows API. */
+    public static long suppliesBudget(ServerPlayer p, String account) {
+        if (!net.indcomplex.managerbuy.Supplies.on() || Roster.api.count(p.server, account, StaffRole.MANAGER) <= 0) return 0;
+        List<Row> tmp = new ArrayList<>();
+        net.indcomplex.managerbuy.Supplies.rows(p, account, tmp);
+        for (Row r : tmp) {
+            if (!r.key().equals("sup")) continue;
+            String t = r.title();
+            int dollar = t.indexOf('$');
+            if (dollar < 0) return 0;
+            StringBuilder digits = new StringBuilder();
+            for (int i = dollar + 1; i < t.length(); i++) {
+                char ch = t.charAt(i);
+                if (ch >= '0' && ch <= '9') digits.append(ch);
+                else if (ch != ',') break;
+            }
+            if (digits.length() > 0) try { return Long.parseLong(digits.toString()); } catch (NumberFormatException ignored) {}
+        }
+        return 0;
+    }
+
+    private static void putOpsMeta(ServerPlayer p, String account, CompoundTag out,
+            java.util.Map<String, net.indcomplex.chain.ChainNet.FlowInfo> flows, ListTag places) {
+        var s = p.server;
+        var md = net.indcomplex.manage.ManageData.get(s);
+        var acc = md.peek(account);
+        boolean hasMgr = Roster.api.count(s, account, StaffRole.MANAGER) > 0;
+        int staffCount = acc.staff.size();
+        int others = Math.max(0, staffCount - (hasMgr ? 1 : 0));
+        String staffSum = hasMgr ? ("Mgr" + (others > 0 ? " + " + others : "")) : (staffCount > 0 ? "No Mgr (" + staffCount + " staff)" : "No staff");
+        long supBudget = suppliesBudget(p, account);
+        out.putBoolean("hasMgr", hasMgr);
+        out.putBoolean("auto", acc.auto);
+        out.putInt("staffCount", staffCount);
+        out.putString("staffSum", staffSum);
+        out.putLong("supBudget", supBudget);
+        out.putBoolean("canManage", net.indcomplex.manage.Crew.role(s, account, p.getUUID()) >= BizData.PARTNER);
+        var fl = flows == null ? null : flows.get(account);
+        if (fl != null) {
+            if (!fl.work().isEmpty()) out.putString("workSum", fl.work());
+            if (!fl.link().isEmpty()) out.putString("flowLink", fl.link());
+        } else if (!acc.runs.isEmpty()) {
+            out.putString("workSum", acc.runs.get(0).title);
+        }
+        if (places != null) {
+            long todaySum = 0;
+            boolean anyToday = false;
+            for (net.minecraft.nbt.Tag pt : places) {
+                CompoundTag pc = (CompoundTag) pt;
+                String pa = pc.getString("account");
+                boolean match = account.startsWith("p:") ? pa.startsWith("p:") : pa.equals(account);
+                if (match && pc.contains("today")) { todaySum += Math.max(0, pc.getLong("today")); anyToday = true; }
+            }
+            if (anyToday && todaySum > 0) out.putLong("today", todaySum);
+        }
+    }
+
     /** account "" = the list; else that company's page. */
     static CompoundTag state(ServerPlayer p, String account, String pageName, String say, boolean ok) {
         CompoundTag t = new CompoundTag();
@@ -141,7 +245,12 @@ public final class MyState {
         t.putBoolean("ok", ok);
         if (!account.isEmpty() && !mine(p, account)) account = "";
         t.putString("account", account);
+        var flows = net.indcomplex.chain.ChainNet.activeFlow(p.server, p.getUUID());
         if (account.isEmpty()) {
+            BizData bd = BizData.get(p.server);
+            long myBal = Bank.balance(p), totalBal = myBal;
+            int alerts = 0, waiting = 0;
+            ListTag places = Places.cards(p);
             ListTag list = new ListTag();
             for (Entry e : entries(p)) {
                 CompoundTag c = new CompoundTag();
@@ -150,10 +259,27 @@ public final class MyState {
                 c.putInt("light", e.light().light());
                 c.putString("line", e.light().text());
                 c.putString("tag", e.parent() ? "Parent company" : e.under().isEmpty() ? "" : "Part of " + e.under());
+                long eb = e.account().startsWith("b:") && bd.biz.containsKey(e.account().substring(2)) ? bd.biz.get(e.account().substring(2)).balance : myBal;
+                c.putLong("bal", eb);
+                putOpsMeta(p, e.account(), c, flows, places);
+                if (e.account().startsWith("b:")) totalBal += eb;
+                if (e.light().light() == RED) alerts++;
+                else if (e.light().light() == AMBER) waiting++;
                 list.add(c);
             }
+            for (net.minecraft.nbt.Tag pt : places) {
+                int lt = ((CompoundTag) pt).getInt("light");
+                if (lt == RED) alerts++; else if (lt == AMBER) waiting++;
+            }
+            ListTag chains = new ListTag();
+            t.putInt("contracts", activeContracts(p, "", chains));
+            t.put("chains", chains);
+            t.putLong("bal", myBal);
+            t.putLong("totalBal", totalBal);
+            t.putInt("alerts", alerts);
+            t.putInt("waiting", waiting);
             t.put("list", list);
-            t.put("places", Places.cards(p));
+            t.put("places", places);
             return t;
         }
         BizData bd = BizData.get(p.server);
@@ -162,15 +288,25 @@ public final class MyState {
         t.putLong("bal", b == null ? Bank.balance(p) : b.balance);
         t.putBoolean("facilities", Places.on());
         t.putBoolean("owner", b == null || b.role(p.getUUID()) >= BizData.OWNER);
+        Light coLight = lightOf(p, account);
+        t.putInt("light", coLight.light());
+        t.putString("lightText", coLight.text());
+        ListTag chains = new ListTag();
+        t.putInt("contracts", activeContracts(p, account, chains));
+        t.put("chains", chains);
+        ListTag minePlaces = new ListTag();
+        if (Places.on()) {
+            for (net.minecraft.nbt.Tag c : Places.cards(p)) {
+                String a = ((CompoundTag) c).getString("account");
+                if (b == null ? a.startsWith("p:") : a.equals(account)) minePlaces.add(c);
+            }
+        }
+        putOpsMeta(p, account, t, flows, minePlaces);
+        putTabBadges(p, account, t, minePlaces);
         if (Places.on() && (pageName.equals("FACILITIES") || pageName.equals("ADD"))) {
             t.putString("page", pageName);
             if (pageName.equals("FACILITIES")) {
-                ListTag mine = new ListTag();
-                for (net.minecraft.nbt.Tag c : Places.cards(p)) {
-                    String a = ((CompoundTag) c).getString("account");
-                    if (b == null ? a.startsWith("p:") : a.equals(account)) mine.add(c);
-                }
-                t.put("places", mine);
+                t.put("places", minePlaces);
             } else {
                 ListTag rows = new ListTag();
                 for (Row r : Assign.addRows(p, account)) add(rows, "Add what you own to " + t.getString("name"), r);

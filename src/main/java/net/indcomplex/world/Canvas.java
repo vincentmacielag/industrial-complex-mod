@@ -40,6 +40,7 @@ public final class Canvas {
     public record MachineSpawn(BlockPos pos, net.minecraft.core.Direction facing, String type) {}
     public final List<MachineSpawn> machines = new ArrayList<>();
     public final List<NpcSpawn> npcs = new ArrayList<>();
+    public final List<ParkedJets.Parked> parked = new ArrayList<>();   // 043 jets
     private final List<BlockPos> fixups = new ArrayList<>();
     private int lx0, lx1, lz0, lz1;
     private boolean empty;

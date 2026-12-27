@@ -36,10 +36,13 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 
 /** Shared ship physics: arcade water floating, throttle/steer, health, seats, multiplayer lerp. */
 public abstract class ShipBase extends Entity {
     protected static final EntityDataAccessor<Float> HEALTH = SynchedEntityData.defineId(ShipBase.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Optional<UUID>> OWNER = SynchedEntityData.defineId(ShipBase.class, EntityDataSerializers.OPTIONAL_UUID);
 
     private int lerpSteps;
     private double lerpX, lerpY, lerpZ, lerpYRot, lerpXRot;
@@ -99,11 +102,39 @@ public abstract class ShipBase extends Entity {
 
     // ---------------------------------------------------------------- data
     @Override
-    protected void defineSynchedData(SynchedEntityData.Builder b) { b.define(HEALTH, maxHealth()); }
+    protected void defineSynchedData(SynchedEntityData.Builder b) { b.define(HEALTH, maxHealth()).define(OWNER, Optional.empty()); }
     public float health() { return entityData.get(HEALTH); }
     public void setHealth(float h) { entityData.set(HEALTH, Mth.clamp(h, 0, maxHealth())); }
-    @Override protected void readAdditionalSaveData(CompoundTag t) { if (t.contains("Health")) entityData.set(HEALTH, t.getFloat("Health")); }
-    @Override protected void addAdditionalSaveData(CompoundTag t) { t.putFloat("Health", health()); }
+    @Override protected void readAdditionalSaveData(CompoundTag t) {
+        if (t.hasUUID("Owner")) { company = t.getString("OwnerCo"); entityData.set(OWNER, Optional.of(t.getUUID("Owner"))); }
+        if (t.contains("Health")) entityData.set(HEALTH, t.getFloat("Health"));
+    }
+    @Override protected void addAdditionalSaveData(CompoundTag t) {
+        t.putFloat("Health", health());
+        if (owned()) { t.putUUID("Owner", owner()); if (!company.isEmpty()) t.putString("OwnerCo", company); }
+    }
+
+    private String company = "";
+    private UUID wheelOk;   // the driver who was let through last
+    public UUID owner() { return entityData == null ? null : entityData.get(OWNER).orElse(null); }
+    public String company() { return company; }
+    public boolean owned() { return owner() != null; }
+    public void setOwner(UUID who, String company) {
+        this.company = company == null ? "" : company;
+        entityData.set(OWNER, Optional.of(who));
+        wheelOk = null;
+    }
+    protected static boolean isOwnerKey(EntityDataAccessor<?> key) { return OWNER.equals(key); }
+    /** A stranger may ride along behind somebody of the crew, never alone. */
+    private boolean mayBoard(Player p) {
+        return !owned() || level().isClientSide || NavyRules.mayUse(this, p) || getFirstPassenger() instanceof Player d && NavyRules.mayUse(this, d);
+    }
+    /** The wheel falls to whoever sits first: put a stranger off. */
+    private void guardWheel() {
+        if (!owned() || !(getFirstPassenger() instanceof Player d)) { wheelOk = null; return; }
+        if (d.getUUID().equals(wheelOk) && tickCount % 100 != 0) return;
+        if (NavyRules.allowed(this, d)) wheelOk = d.getUUID(); else d.stopRiding();
+    }
 
     // ---------------------------------------------------------------- misc entity plumbing
     @Override public boolean isPickable() { return !isRemoved(); }
@@ -117,9 +148,12 @@ public abstract class ShipBase extends Entity {
     @Override public boolean causeFallDamage(float f, float m, DamageSource s) { return false; }
     @Override protected void checkFallDamage(double y, boolean onGround, BlockState st, BlockPos pos) { fallDistance = 0; }
     @Override public boolean canCollideWith(Entity e) { return (e.canBeCollidedWith() || e.isPushable()) && !isPassengerOfSameVehicle(e); }
+    @Override public boolean hasExactlyOnePlayerPassenger() {
+        return super.hasExactlyOnePlayerPassenger() && (!owned() || getPassengers().stream().anyMatch(p -> p.getUUID().equals(owner())));
+    }
     @Override public void push(Entity e) { if (e instanceof ShipBase) { if (e.getBoundingBox().minY < getBoundingBox().maxY) super.push(e); } }
 
-    @Override protected boolean canAddPassenger(Entity p) { return getPassengers().size() < maxSeats(); }
+    @Override protected boolean canAddPassenger(Entity p) { return getPassengers().size() < maxSeats() && (!(p instanceof Player q) || mayBoard(q)); }
     @Override public LivingEntity getControllingPassenger() {
         return getFirstPassenger() instanceof LivingEntity l ? l : super.getControllingPassenger();
     }
@@ -157,6 +191,7 @@ public abstract class ShipBase extends Entity {
         if (health() <= 0) wreck();
         return true;
     }
+    public void takeShellHit(float dmg, String shooterFaction, UUID shooter) { hurt(level().damageSources().explosion(null, null), dmg); }
     @Override public void handleEntityEvent(byte id) { if (id == 2) hurtFlash = 8; else super.handleEntityEvent(id); }
 
     protected void wreck() {
@@ -190,6 +225,7 @@ public abstract class ShipBase extends Entity {
     }
     protected InteractionResult interactBoard(Player player, InteractionHand hand) {
         if (player.isSecondaryUseActive()) return InteractionResult.PASS;
+        if (!level().isClientSide && !mayBoard(player)) { NavyRules.allowed(this, player); return InteractionResult.CONSUME; }
         if (!level().isClientSide) return player.startRiding(this) ? InteractionResult.CONSUME : InteractionResult.PASS;
         return InteractionResult.SUCCESS;
     }
@@ -260,6 +296,7 @@ public abstract class ShipBase extends Entity {
         if (hornCooldown > 0) hornCooldown--;
         if (hurtFlash > 0) hurtFlash--;
         super.tick();
+        if (!level().isClientSide) guardWheel();
         tickLerp();
         if (isControlledByLocalInstance()) {
             float fwd = 0, steer = 0;
@@ -308,6 +345,7 @@ public abstract class ShipBase extends Entity {
     }
 
     // ---------------------------------------------------------------- client visuals
+    public boolean engineOn() { return getControllingPassenger() != null; }
     protected void clientTick() {
         prevVisSpeed = visSpeed; prevTiltPitch = tiltPitch; prevTiltRoll = tiltRoll; prevPropAngle = propAngle;
         double dx = getX() - xo, dz = getZ() - zo;
@@ -320,14 +358,14 @@ public abstract class ShipBase extends Entity {
         float wantRoll = Mth.clamp(yawRate * frac * 1.4f, -14, 14);
         tiltPitch += (wantPitch - tiltPitch) * 0.15f;
         tiltRoll += (wantRoll - tiltRoll) * 0.12f;
-        propAngle += visSpeed * 140f + (getControllingPassenger() != null ? 40f : 0f);
+        propAngle += visSpeed * 140f + (engineOn() ? 40f : 0f);
         if (!soundStarted || tickCount % 20 == 0) {
-            if (getControllingPassenger() != null && (!soundStarted)) {
+            if (engineOn() && (!soundStarted)) {
                 soundStarted = true;
                 net.indcomplex.client.naval.NavalClient.startEngine(this);
             }
         }
-        if (getControllingPassenger() == null) soundStarted = false;
+        if (!engineOn()) soundStarted = false;
         wake(frac);
     }
     protected void wake(float frac) {

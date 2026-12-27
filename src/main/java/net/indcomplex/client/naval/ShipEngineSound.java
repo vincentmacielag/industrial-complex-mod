@@ -24,7 +24,7 @@ public class ShipEngineSound extends AbstractTickableSoundInstance {
         this.x = ship.getX(); this.y = ship.getY(); this.z = ship.getZ();
     }
     @Override public void tick() {
-        if (ship.isRemoved() || ship.getControllingPassenger() == null) { stop(); return; }
+        if (ship.isRemoved() || !ship.engineOn()) { stop(); return; }
         float f = (float) Mth.clamp(ship.visSpeed / ship.maxSpeed(), 0, 1.1);
         this.x = ship.getX(); this.y = ship.getY(); this.z = ship.getZ();
         this.pitch = 0.6f + f * 0.95f;

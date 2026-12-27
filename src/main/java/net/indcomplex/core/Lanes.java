@@ -100,6 +100,9 @@ public final class Lanes {
         goods("tools", "digital_caliper", "micrometer", "dial_indicator", "magnetic_base", "caliper_beam", "micrometer_frame");
         goods("platemill", "plate_rolling_mill");
         of("platemill", "topic:plate_mill");
+        // 043 satellite
+        goods("satellite", "satellite_assembly_station");
+        of("satellite", "topic:satellite_station");
         goods("shipmissile", "anti_ship_missile");
         of("shipmissile", "topic:ship_missiles");
         // 040 parity
@@ -115,7 +118,23 @@ public final class Lanes {
     static {
         goods("airdef", "heavy_truck_chassis", "array_radar", "missile_battery", "interceptor_missile", "airdef_station", "airdef_wall", "ops_chair", "ops_cabinet");
         of("airdef", "topic:air_defense");
+        of("radarstation", "topic:radar_station");   // 043 radarstation
     }
+
+    // 043 waterpump: below
+    static { of("waterpump", "topic:water_pump"); }
+    // 043 navy: below
+    static { goods("cruise", "cruise_missile"); }
+    // 043 chain: below
+    static { of("supplychain", "topic:supply_chain"); }
+    // 043 yard: below
+    static {
+        goods("navalyard", "naval_hull_block", "naval_armor_panel", "naval_gas_turbine", "naval_radar_face", "combat_computer", "naval_vls_module", "naval_deck_gun", "naval_ciws",
+                "yard_gantry_crane", "section_welding_line", "naval_fitting_bay");
+        of("navalyard", "topic:warship_yard");
+    }
+    // 043 sides: below
+    static { of("sides", "topic:sides", "topic:countrywar"); }
 
     public static boolean hidden(String key) {
         String lane = SHOWN_BY.get(key);

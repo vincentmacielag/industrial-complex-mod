@@ -32,6 +32,7 @@ import java.util.UUID;
 public class RpgRocketEntity extends Entity {
     public static final float SPEED = 2.2f, POWER = 3.6f;
     private UUID owner;
+    public UUID owner() { return owner; }
     private int age;
 
     public RpgRocketEntity(EntityType<?> t, Level l) { super(t, l); noPhysics = true; }

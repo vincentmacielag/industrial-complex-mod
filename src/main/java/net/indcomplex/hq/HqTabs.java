@@ -98,19 +98,31 @@ final class HqTabs {
         String paying = Business.payerOf(p);
         out.add(row("own", "You, " + p.getGameProfile().getName(), "Your own money: " + Money.fmt(Bank.balance(p)) + (paying.isEmpty() ? ". You are paying with it." : "."), "",
                 paying.isEmpty() ? new Action[0] : new Action[]{act("payown", "Pay with my own", new CompoundTag())}));
+        var flows = net.indcomplex.chain.ChainNet.activeFlow(p.server, u);
         for (BizData.Biz b : bd.biz.values()) {
             int role = b.role(u);
             if (role < 0) continue;
+            String acc = "b:" + b.id;
             String who = role >= BizData.OWNER ? "Owner" : role >= BizData.PARTNER ? "Partner" : "Employee";
+            var ma = net.indcomplex.manage.ManageData.get(p.server).peek(acc);
+            boolean hasMgr = net.indcomplex.hq.my.Roster.api.count(p.server, acc, net.indcomplex.hq.my.StaffRole.MANAGER) > 0;
+            long sup = net.indcomplex.hq.my.MyState.suppliesBudget(p, acc);
+            var fl = flows.get(acc);
             List<Action> a = new ArrayList<>();
+            a.add(act("client:my", "My Company", str("account", acc)));
             if (!b.id.equals(paying)) a.add(act("payas", "Pay with this", str("biz", b.id)));
             if (b.id.equals(bd.memberOf.get(u))) {
                 a.add(sure("deposit", "Deposit $1,000", with(str("biz", b.id), "amt", 1000)));
                 if (role >= BizData.PARTNER) a.add(sure("withdraw", "Take $1,000", with(str("biz", b.id), "amt", 1000)));
             }
-            a.add(act("openbiz", "Open", new CompoundTag()));
-            out.add(new Row("", "biz:" + b.id, b.name, who + ". Balance " + Money.fmt(b.balance) + ". " + b.members.size() + (b.members.size() == 1 ? " member." : " members.")
-                    + (b.id.equals(paying) ? " You are paying with it." : ""), "", a));
+            a.add(act("openbiz", "Bank", new CompoundTag()));
+            String ops = (hasMgr ? "Manager + " + Math.max(0, ma.staff.size() - 1) + " staff" : ma.staff.size() + " staff (no Manager)")
+                    + " | Auto: " + (ma.auto ? "ON" : "OFF")
+                    + (hasMgr ? " | Auto-Buy: " + (sup > 0 ? Money.fmt(sup) + "/d" : "OFF") : "")
+                    + (fl != null && !fl.link().isEmpty() ? " | Supply " + fl.link() : "");
+            out.add(new Row("", "biz:" + b.id, b.name + " (" + who + " - " + Money.fmt(b.balance) + ")",
+                    ops + (fl != null && !fl.work().isEmpty() ? ". " + fl.work() + "." : "")
+                    + (b.id.equals(paying) ? " [Active Payer]" : ""), "", a));
         }
         for (String id : bd.invites.getOrDefault(u, List.of())) {
             BizData.Biz b = bd.biz.get(id);
@@ -171,23 +183,40 @@ final class HqTabs {
         for (BizData.Biz b : BizData.get(p.server).biz.values()) if (b.role(p.getUUID()) >= 0) owners.addAll(b.members.keySet());
         List<Row> out = new ArrayList<>();
         OrderManager om = OrderManager.get(p.server);
+        Set<Integer> seenContracts = new LinkedHashSet<>();
         for (UUID owner : owners) {
             if (!Business.canUse(p, owner)) continue;
             for (Order o : om.orders(owner)) {
                 if (o.state.over()) continue;
+                if (o.contractId >= 0) seenContracts.add(o.contractId);
                 CompoundTag id = num("order", o.id);
                 String state = o.paused ? "paused" : o.state.name().toLowerCase();
                 String alert = o.state == Order.State.BLOCKED && !o.paused ? "Order " + o.id + " waits: " + (o.note.isEmpty() ? "open it at a computer to see why." : o.note) : "";
-                out.add(row("o" + o.id, "#" + o.id + "  " + o.qty + " x " + Prices.nice(o.item), state + (o.note.isEmpty() ? "" : ": " + o.note), alert,
-                        o.paused ? act("resume", "Resume", id) : act("pause", "Pause", id),
-                        net.indcomplex.managerbuy.PartsNow.on() ? act("buy", net.indcomplex.managerbuy.PartsNow.label(p, o.id), id) : act(o.buyMissing ? "nobuy" : "buy", o.buyMissing ? "Stop buying parts" : "Buy missing parts", id),
-                        sure("cancel", "Cancel order", id)));
+                List<Action> acts = new ArrayList<>();
+                if (o.contractId >= 0) acts.addAll(net.indcomplex.chain.ChainNet.button(p, net.indcomplex.economy.ContractBoard.get(p.server).find(o.contractId)));
+                acts.add(o.paused ? act("resume", "Resume", id) : act("pause", "Pause", id));
+                acts.add(net.indcomplex.managerbuy.PartsNow.on() ? act("buy", net.indcomplex.managerbuy.PartsNow.label(p, o.id), id) : act(o.buyMissing ? "nobuy" : "buy", o.buyMissing ? "Stop buying parts" : "Buy missing parts", id));
+                acts.add(sure("cancel", "Cancel order", id));
+                out.add(new Row("", "o" + o.id, "#" + o.id + "  " + o.qty + " x " + Prices.nice(o.item), state + (o.note.isEmpty() ? "" : ": " + o.note), alert, acts));
             }
+        }
+        // Also list active awarded contracts (shipyards, defense, etc.) that can run via Supply Chain
+        for (var c : net.indcomplex.economy.ContractBoard.get(p.server).contracts) {
+            if (c.state != net.indcomplex.economy.ContractBoard.S_AWARDED || seenContracts.contains(c.id)) continue;
+            if (!net.indcomplex.chain.ChainNet.canOpen(p, c)) continue;
+            CompoundTag sum = net.indcomplex.chain.ChainNet.summary(p, c);
+            if (sum == null) continue;
+            boolean running = sum.getBoolean("on");
+            int stuck = sum.getInt("stuck");
+            String detail = "Pays " + Money.fmt(c.winBid) + ". Supply chain: " + (stuck > 0 ? stuck + " action needed" : running ? "running across your companies" : "ready to start") + ".";
+            out.add(new Row("", "ch" + c.id, "Contract #" + c.id + ": " + sum.getString("title"), detail, stuck > 0 ? stuck + " supply line(s) need attention." : "",
+                    net.indcomplex.chain.ChainNet.button(p, c)));
         }
         return out;
     }
 
     private static Outcome orderAct(ServerPlayer p, String action, CompoundTag d) {
+        if (action.equals("chain")) return net.indcomplex.chain.ChainNet.open(p, d.getInt("cid"));
         OrderManager om = OrderManager.get(p.server);
         Order o = om.order((int) d.getLong("order"));
         if (o == null || o.state.over()) return Outcome.no("That order is already finished.");
@@ -195,7 +224,7 @@ final class HqTabs {
         switch (action) {
             case "pause" -> { om.setPaused(o.id, true); return Outcome.yes("Order " + o.id + " paused."); }
             case "resume" -> { om.setPaused(o.id, false); return Outcome.yes("Order " + o.id + " running again."); }
-            case "buy" -> { if (net.indcomplex.managerbuy.PartsNow.on()) { var said = net.indcomplex.managerbuy.PartsNow.press(p, o); return said.ok() ? Outcome.yes(said.text()) : Outcome.no(said.text()); } om.setBuyMissing(o.id, true); return Outcome.yes("Missing parts will be bought."); }
+            case "buy" -> { String none = o.contractId < 0 ? "" : OrderManager.get(p.server).cannotMake(o.owner, o.item); if (!none.isEmpty()) return Outcome.no(none + ". Nothing was bought."); if (net.indcomplex.managerbuy.PartsNow.on()) { var said = net.indcomplex.managerbuy.PartsNow.press(p, o); return said.ok() ? Outcome.yes(said.text()) : Outcome.no(said.text()); } om.setBuyMissing(o.id, true); return Outcome.yes("Missing parts will be bought."); }
             case "nobuy" -> { om.setBuyMissing(o.id, false); return Outcome.yes("Missing parts will not be bought."); }
             case "cancel" -> { om.cancel(o.id); return Outcome.yes("Order " + o.id + " cancelled."); }
             default -> { return Outcome.no("That button does nothing any more. Open the tab again."); }

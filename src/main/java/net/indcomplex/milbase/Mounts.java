@@ -190,7 +190,7 @@ public final class Mounts {
     private static void add(int[] n, Weapon w) { if (w.gun != null) n[0]++; else n[1]++; if (w.big()) n[2]++; }
     private static String over(int[] n) {
         return n[0] > MAX_GUNS ? "One site takes " + MAX_GUNS + " mounted weapons." : n[1] > MAX_SENTRIES ? "One site takes " + MAX_SENTRIES + " sentries."
-                : n[2] > MAX_BIG ? "One site takes " + MAX_BIG + " of the two biggest sentries." : "";
+                : n[2] > MAX_BIG ? "One site takes " + MAX_BIG + " of the biggest sentries (rapid fire and gun turrets)." : "";
     }
 
     /** Charges one sum and saves a waiting line per spot; "" or why nothing was bought. expect = what the screen showed, below 0 = not shown. */
@@ -203,6 +203,7 @@ public final class Mounts {
         for (var e : picks.entrySet()) {
             BaseSpot spot = e.getKey();
             Weapon w = e.getValue();
+            if (w == Weapon.SENTRY_5IN && thing(s.overworld(), spot.at(), spot.kind()) == null) { String no = room(s.overworld(), spot, p.getUUID()); if (!no.isEmpty()) return no; }
             if (w.spot != spot.kind()) return w.label + " does not fit on " + spot.label() + ".";
             BaseData.Mount old = d.mounts.get(spot.key());
             if (old != null && holds(s.overworld(), old)) return spot.label() + " already has a weapon.";
@@ -227,6 +228,11 @@ public final class Mounts {
         });
         d.setDirty();
         return "";
+    }
+    private static String room(ServerLevel lv, BaseSpot spot, UUID owner) {
+        if (!loaded(lv, spot.at(), spot.kind())) return "The " + Weapon.SENTRY_5IN.label + " is installed when the building stands and you are there: it needs 5 x 5 free blocks.";
+        String no = net.indcomplex.sentry.GunRoom.five(lv, spot.at(), owner);
+        return no.isEmpty() ? "" : "Too little room for the " + Weapon.SENTRY_5IN.label + ". " + no + ".";
     }
     private static String money(long v) { return "$" + String.format("%,d", v); }
 
@@ -417,6 +423,7 @@ public final class Mounts {
             } else {
                 if (!(item(m.weapon.itemId()) instanceof BlockItem b)) return false;
                 BlockState st = b.getBlock().defaultBlockState();
+                if (m.weapon == Weapon.SENTRY_5IN) { String big = room(lv, spot, m.owner); if (!big.isEmpty()) { why(d, m, big); return false; } }
                 BlockState foot = lv.getBlockState(at.below()).isFaceSturdy(lv, at.below(), Direction.UP) ? null : foot(lv, spot);
                 if (!lv.isUnobstructed(st, at, CollisionContext.empty()) || foot != null && !lv.isUnobstructed(foot, at.below(), CollisionContext.empty())) { why(d, m, "Somebody stands on the spot"); return false; }
                 if (foot != null) lv.setBlock(at.below(), foot, 3);
@@ -475,7 +482,7 @@ public final class Mounts {
     public static ListTag offer(FortGrid.Choice c, String wall, int tier) {
         ListTag out = new ListTag();
         if (!MilBase.on()) return out;
-        if (c == FortGrid.Choice.GUN) out.add(offer("gun", "Gun position", SpotKind.MOUNT));
+        if (c == FortGrid.Choice.GUN) out.add(offer("gun", "Gun Pit", SpotKind.MOUNT));
         else if (c == FortGrid.Choice.VEHICLE_GATE || c == FortGrid.Choice.CHECKPOINT) BaseSpots.gatePosts(c, wall, tier).forEach((id, label) -> out.add(offer(id, label, SpotKind.SENTRY)));
         else return offer(BaseSpots.piece(c), tier);
         return out;

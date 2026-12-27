@@ -375,7 +375,7 @@ public final class Ship {
         int have = crate != null ? 0 : haveFor(p, c);
         if (crate != null) for (int i = 0; i < crate.getContainerSize(); i++) if (Contracts.matches(crate.getItem(i), c.item, c.minGrade)) have += crate.getItem(i).getCount();
         boolean old = Contracts.onlyUsed(p, c.item, c.minGrade, c.qty);
-        if (crate != null) for (int i = 0; i < crate.getContainerSize(); i++) old |= Contracts.used(crate.getItem(i)) && Prices.idOf(crate.getItem(i).getItem()).equals(c.item);
+        if (crate != null) for (int i = 0; i < crate.getContainerSize(); i++) old |= Contracts.refused(crate.getItem(i)) && Prices.idOf(crate.getItem(i).getItem()).equals(c.item);
         if (have < c.qty && old) return Contracts.USED;
         if (have < c.qty) return "you have " + have + " of " + c.qty + " " + Prices.nice(c.item)
                 + (net.indcomplex.economy.PharmaOrders.medicine(c.item) ? " that count. " + net.indcomplex.economy.PharmaOrders.ONLY_NEW : "");

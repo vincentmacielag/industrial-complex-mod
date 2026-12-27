@@ -38,6 +38,7 @@ public class TacticalMissileEntity extends Entity {
     private int total = 100, age;
     private double apex = 40;
     private UUID owner;
+    public UUID owner() { return owner; }
 
     public TacticalMissileEntity(EntityType<?> type, Level level) {
         super(type, level);

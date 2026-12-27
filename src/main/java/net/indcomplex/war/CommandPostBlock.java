@@ -22,7 +22,7 @@ public class CommandPostBlock extends Block {
     @Override protected void onPlace(BlockState st, Level level, BlockPos pos, BlockState old, boolean moving) {
         if (!(level instanceof ServerLevel lv) || lv.dimension() != Level.OVERWORLD || old.is(this)) return;
         Claim c = PropertyData.get(lv).claimAt(pos.getX(), pos.getZ());
-        if (c == null || c.kind != Claim.Kind.DEED || c.owner == null) return;
+        if (c == null || c.owner == null) return;
         WarData data = WarData.get(lv.getServer());
         data.of(c.owner).posts.add(pos.asLong()); data.setDirty();
     }

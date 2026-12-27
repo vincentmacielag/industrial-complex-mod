@@ -67,11 +67,27 @@ public final class MoneyCheck {
         for (String sat : Offers.SATS) r.check("price of " + sat, Prices.base(sat) > 0);
 
         CompoundTag h = new CompoundTag(), hOwed = new CompoundTag();
-        r.check("heavy: not listed without a built Anvil and Argosy", !Offers.heavy(h, owner, 5, nations, false) && Offers.list(h, owner).isEmpty());
-        r.check("heavy: listed once a day with them", Offers.heavy(h, owner, 5, nations, true) && !Offers.heavy(h, owner, 5, nations, true) && Offers.list(h, owner).size() == 1);
+        final String H = net.indcomplex.space.Big.HEAVY;
+        r.check("heavy: a kind that is off is not listed", !Offers.daily(h, owner, 5, nations, H, 2, false) && Offers.list(h, owner).isEmpty());
+        r.check("heavy: two a day, once", Offers.daily(h, owner, 5, nations, H, 2, true) && !Offers.daily(h, owner, 5, nations, H, 2, true) && Offers.list(h, owner).size() == 2);
         CompoundTag heavy = (CompoundTag) Offers.list(h, owner).get(0);
-        r.check("heavy: pays fee + 1.1 x propellant = 1,002,464", heavy.getLong("pay") == 1_002_464, heavy.getLong("pay"));
-        r.check("heavy: a lost Anvil costs more than the job pays", net.indcomplex.space.site.AssemblyCost.value(net.indcomplex.space.Big.ANVIL) > heavy.getLong("pay"), net.indcomplex.space.site.AssemblyCost.value(net.indcomplex.space.Big.ANVIL));
+        long hFee = net.indcomplex.space.SpaceConfig.fee(H), hPay = hFee + Math.round(1.1 * Offers.heavyPropellant());
+        r.check("heavy: pays fee + 1.1 x propellant", heavy.getLong("pay") == hPay && hFee > 0, heavy.getLong("pay"));
+        // an offer from before the raise, still open, follows the fee; an accepted one never does
+        CompoundTag old = h.copy();
+        CompoundTag o1 = (CompoundTag) Offers.list(old, owner).get(0), o2 = (CompoundTag) Offers.list(old, owner).get(1);
+        for (CompoundTag e : List.of(o1, o2)) { e.putLong("fee", 1_000_000); e.putLong("pay", 1_002_464); }
+        o1.putString("state", Offers.ACCEPTED);
+        boolean raised = Offers.daily(old, owner, 5, nations, H, 2, true);
+        r.check("pay: an accepted job keeps its old pay, an open offer gets the new one", raised && o1.getLong("pay") == 1_002_464 && o2.getLong("pay") == hPay, o1.getLong("pay") + " / " + o2.getLong("pay"));
+        for (String k : new String[] {H, "crew_orbit", "crew_moon", "moon_cargo", "argosy_orbit", "argosy_moon"}) {
+            CompoundTag q = new CompoundTag();
+            Offers.daily(q, owner, 5, nations, k, 1, true);
+            CompoundTag e = (CompoundTag) Offers.list(q, owner).get(0);
+            long cost = Offers.cost(e, Offers.moonLoad(180, 50), 50_000);
+            r.check("pay: " + k + " leaves more than it costs", e.getLong("pay") > cost && cost > 0, "pays " + e.getLong("pay") + ", costs " + cost);
+        }
+        r.check("heavy: a lost Anvil costs more than half of what the job pays", net.indcomplex.space.site.AssemblyCost.value(net.indcomplex.space.Big.ANVIL) * 2 > heavy.getLong("pay"), net.indcomplex.space.site.AssemblyCost.value(net.indcomplex.space.Big.ANVIL));
         heavy.putString("state", Offers.ACCEPTED);
         heavy.putUUID("by", new java.util.UUID(0, 2));
         Flight hop = new Flight();
@@ -84,8 +100,23 @@ public final class MoneyCheck {
         stack.offerId = hop.offerId;
         stack.profile = net.indcomplex.space.Big.ASCENT;
         boolean paid = Payouts.settle(h, hOwed, stack) != null, again = Payouts.settle(h, hOwed, stack) != null;
-        r.check("heavy: a stack earns it once", paid && !again && hOwed.getLong(owner) == 1_002_464, hOwed.getLong(owner));
-        r.check("heavy: flown, it does not come back the same day", !Offers.heavy(h, owner, 5, nations, true));
+        r.check("heavy: a stack earns it once", paid && !again && hOwed.getLong(owner) == hPay, hOwed.getLong(owner));
+        r.check("heavy: flown, it does not come back the same day", !Offers.daily(h, owner, 5, nations, H, 2, true) && Offers.list(h, owner).size() == 1);
+
+        // the config file: old default, an admin's number, a new file
+        int[] was = net.indcomplex.space.SpaceConfig.checkFile("[space]\nenabled = true\nhourCap = 3000000\nfeeWeather = 180000\n");
+        r.check("config: a file with the old 3,000,000 an hour is raised to 10,000,000 once", was[0] == 10_000_000 && was[1] == 1, was[0]);
+        int[] admin = net.indcomplex.space.SpaceConfig.checkFile("[space]\nhourCap = 2000000\n");
+        r.check("config: a limit an admin set stays", admin[0] == 2_000_000 && admin[1] == 1, admin[0]);
+        int[] set = net.indcomplex.space.SpaceConfig.checkFile("[space]\nhourCap = 3000000\npayVersion = 1\n");
+        r.check("config: 3,000,000 set again after the raise stays", set[0] == 3_000_000, set[0]);
+        int[] fresh = net.indcomplex.space.SpaceConfig.checkFile("");
+        r.check("config: a new file starts at 10,000,000", fresh[0] == 10_000_000 && fresh[1] == 1, fresh[0]);
+        CompoundTag much = new CompoundTag(), hours = new CompoundTag();
+        Ledger.add(much, owner, 12_000_000);
+        long cap = net.indcomplex.space.SpaceConfig.HOUR_CAP_DEFAULT, one1 = Ledger.take(much, hours, owner, 10_000_000L, cap), one2 = Ledger.take(much, hours, owner, 10_001_000L, cap),
+                one3 = Ledger.take(much, hours, owner, 10_000_001L + Ledger.HOUR_MS, cap);
+        r.check("cap: of 12,000,000 the first hour pays 10,000,000, the next one the rest", one1 == 10_000_000 && one2 == 0 && one3 == 2_000_000, one1 + " / " + one2 + " / " + one3);
 
         // paid exactly once
         CompoundTag owed = new CompoundTag(), window = new CompoundTag();

@@ -171,7 +171,7 @@ public final class CommandStatus {
         for (GeneratorBE be : gens) {
             String tank = be.gen.cap <= 0 && be.gen != net.indcomplex.power.Gen.SOLAR ? ""
                     : be.gen == net.indcomplex.power.Gen.SOLAR ? ", battery " + be.charge / 1200 + " min"
-                    : ", fuel " + be.fuel / 1200 + " min" + (be.gen == net.indcomplex.power.Gen.STEAM ? ", water " + be.water / 1200 + " min" : "");
+                    : ", fuel " + be.fuel / 1200 + " min" + (be.gen == net.indcomplex.power.Gen.STEAM ? be.pump ? ", water by pump" : ", water " + be.water / 1200 + " min" : "");
             boolean low = be.gen.cap > 0 && be.gen != net.indcomplex.power.Gen.SOLAR && be.fuel < 2400;
             p.add(!be.running ? DIM : low ? WARN : GOOD, be.getBlockState().getBlock().getName().getString() + " at " + at(be.getBlockPos()) + ": "
                     + (be.running ? "running" : "off") + tank);
@@ -315,6 +315,9 @@ public final class CommandStatus {
         guards.forEach(g -> p.add(TEXT, g));
         if (guards.isEmpty()) p.add(DIM, "None on this site.");
         List<CompoundDevice> dev = devicesOf(site);
+        p.head("Air defense");
+        p.add(DIM, "Crew, missile loaders, store and restock on one page.");
+        p.buttons(null, "Automation", "automation");
         p.head("Sentries and guns: " + dev.size() + " (status only)");
         for (CompoundDevice d : dev) {
             String ammo = d.ammoTypes().isEmpty() ? "needs no ammunition" : Math.round(d.ammoFill() * 100) + "% ammunition";

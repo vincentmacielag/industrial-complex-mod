@@ -40,6 +40,7 @@ public final class Security {
         SecBlocks.items();
         SecItems.initEgg();
         Restock.init(); HeistUpgrade.init();
+        net.indcomplex.core.Checks.add("wanted", WantedCheck::run);
 
         modBus.addListener((EntityAttributeCreationEvent e) -> e.put(SecEntities.GUARD.get(), SecurityGuard.attributes().build()));
         modBus.addListener((RegisterPayloadHandlersEvent e) -> e.registrar("1").optional().playToClient(Wanted.Sync.TYPE, Wanted.Sync.CODEC,
@@ -83,7 +84,8 @@ public final class Security {
         LivingEntity v = e.getEntity();
         if (!(v.level() instanceof ServerLevel sl)) return;
         var src = e.getSource().getEntity();
-        if (src instanceof ServerPlayer p && isCompanyNpc(v)) {
+        if (src instanceof ServerPlayer p && isCompanyNpc(v) && CrimeVictim.is(v, p)) {
+            Wanted.because(p, "you hit a civilian");
             Alarms.raise(sl, v.blockPosition(), p, 30, false, 1);
             Wanted.raise(p, 1, 0);
         }

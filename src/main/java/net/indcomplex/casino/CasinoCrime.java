@@ -70,7 +70,7 @@ public final class CasinoCrime {
         TILL_EMPTY_UNTIL.put(pos.asLong(), gt + restock());
         l.playSound(null, pos, SoundEvents.CHAIN_BREAK, SoundSource.BLOCKS, 1f, 1.2f);
         p.displayClientMessage(Component.literal("Till robbed: $" + amount + " in chips").withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD), true);
-        try { net.indcomplex.security.Alarms.raise(l, pos, p, 40, false, 2); } catch (Exception ex) { net.indcomplex.security.Wanted.raise(p, 2, 0); }
+        try { net.indcomplex.security.Wanted.because(p, "you robbed the casino"); net.indcomplex.security.Alarms.raise(l, pos, p, 40, false, 2); } catch (Exception ex) { net.indcomplex.security.Wanted.raise(p, 2, 0); }
         IndComplex.LOG.info("casino: till robbed at {} for {}", pos.toShortString(), amount);
         return true;
     }
@@ -94,7 +94,7 @@ public final class CasinoCrime {
         if (!(e.getEntity() instanceof IndustrialNpc n) || !(n.level() instanceof ServerLevel l) || !staff(n)) return;
         int amount = n.role().equals("cashier") ? 80 + l.random.nextInt(121) : 30 + l.random.nextInt(71);   // cashier $80-200, dealer $30-100
         dropChips(l, n.position().add(0, 0.6, 0), amount);
-        if (e.getSource().getEntity() instanceof ServerPlayer p) net.indcomplex.security.Wanted.raise(p, 2, 0);
+        if (e.getSource().getEntity() instanceof ServerPlayer p) net.indcomplex.security.Wanted.raise(p, 2, 0, "you killed a casino worker");
         BlockPos home = n.homePos() == null || n.homePos().equals(BlockPos.ZERO) ? n.blockPosition() : n.homePos();
         Data.get(l).add(home, n.role(), l.getGameTime() + restock());
         IndComplex.LOG.info("casino: {} killed at {}, back in {} s", n.role(), home.toShortString(), restock() / 20);

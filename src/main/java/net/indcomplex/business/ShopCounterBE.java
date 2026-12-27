@@ -142,7 +142,7 @@ public class ShopCounterBE extends BlockEntity {
         Level lvl = sl;
         List<Listing> ok = new ArrayList<>();
         for (Listing l : be.listings) {
-            if (l.stock <= 0 || l.sample.isEmpty()) continue;
+            if (l.stock <= 0 || l.sample.isEmpty() || net.indcomplex.managerbuy.Supplies.isImport(l.sample)) continue;
             long ref = Prices.base(Prices.idOf(l.sample.getItem()));
             if (ref > 0 && l.price <= Math.round(ref * 1.25)) ok.add(l);
         }

@@ -377,6 +377,7 @@ public final class TrainManager {
                 for (ItemStack s : loot) if (!sp.getInventory().add(s)) sp.drop(s, false);
                 sp.displayClientMessage(Component.literal("Door open! You grab " + loot.size() + " stacks of cargo and cash. Get away!"), false);
                 BlockPos at = BlockPos.containing(c.x, c.y, c.z);
+                net.indcomplex.security.Wanted.because(sp, "you robbed a train");
                 Hooks.alarm.raise(lv, at, sp, 60);
                 Hooks.postNews.post(lv, "heist", Component.literal(r.name + " robbed on the " + line.name + " line"), at);
                 if (r.state == RailNet.DWELL) r.timer = Math.min(r.timer, 25);

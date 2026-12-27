@@ -86,6 +86,13 @@ public final class PowerBiz extends SavedData {
         return out;
     }
 
+    /** 043: every steam turbine seen on somebody's land, loaded or not. */
+    List<BlockPos> turbines() {
+        List<BlockPos> out = new ArrayList<>();
+        gens.forEach((k, tier) -> { if (tier == Gen.STEAM.ordinal()) out.add(BlockPos.of(k)); });
+        return out;
+    }
+
     public boolean any() { return !gens.isEmpty(); }
 
     // ------------------------------------------------------------------ by itself

@@ -49,6 +49,14 @@ public final class CleanZone {
         return c[1] != 0;
     }
 
+    public static String scanner(ProductionMachineBlockEntity be) {
+        if (be.machineType() != MachineType.EUV_SCANNER || !blocked(be)) return null;
+        BlockPos c = be.getBlockPos();
+        for (int cx = c.getX() - RANGE >> 4; cx <= c.getX() + RANGE >> 4; cx++) for (int cz = c.getZ() - RANGE >> 4; cz <= c.getZ() + RANGE >> 4; cz++) if (!be.getLevel().hasChunk(cx, cz)) return null;
+        String why = problem(be.getLevel(), c, be.machineType().h);
+        return why == null ? null : "The " + be.machineType().display + " cannot start: " + why;
+    }
+
     /** Forget the kept answer (checks, and after a player changes the room). */
     static void forget() { SEEN.clear(); }
 

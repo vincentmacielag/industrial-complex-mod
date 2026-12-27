@@ -19,6 +19,8 @@ import net.indcomplex.client.space.render.big.BigModel;
 import net.indcomplex.client.space.render.big.PayloadSlot;
 import net.indcomplex.client.space.render.big.BigRig;
 import net.indcomplex.space.*;
+import net.indcomplex.client.graphics.PackDraw;
+import net.indcomplex.client.graphics.Packs;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.core.BlockPos;
@@ -54,7 +56,8 @@ public final class SpaceScene {
     }
 
     private static void level(RenderLevelStageEvent e) {
-        if (e.getStage() != RenderLevelStageEvent.Stage.AFTER_PARTICLES) return;
+        boolean packed = Packs.active();
+        if (!PackDraw.solidStage(e.getStage())) return;
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || mc.level.dimension() != Level.OVERWORLD || !Draw.on()) return;
         if (SpaceClient.PIECES.isEmpty() && SpaceClient.VEHICLES.isEmpty() && SpaceClient.FLIGHTS.isEmpty()) return;
@@ -66,9 +69,9 @@ public final class SpaceScene {
         RenderSystem.setShaderFogEnd(2.0e7f);
         PoseStack pose = e.getPoseStack();
         pose.pushPose();
-        SceneLayers.render(new SceneLayers.View(pose, buffers, e.getCamera().getPosition(), false, null, 0, partial, 0xF000F0));
+        SceneLayers.render(new SceneLayers.View(pose, packed ? PackDraw.SCENE : buffers, e.getCamera().getPosition(), false, null, 0, partial, 0xF000F0));
         pose.popPose();
-        buffers.endBatch();
+        if (packed) PackDraw.SCENE.drawSolid(); else buffers.endBatch();
         RenderSystem.setShaderFogStart(fogStart);
         RenderSystem.setShaderFogEnd(fogEnd);
     }
@@ -139,10 +142,13 @@ public final class SpaceScene {
                 int flights = veh == null ? 0 : veh.flights;
                 float soot = soot(flights);
                 boolean sat = true;
+                String own = f.reveal.getString("sat");
+                VehicleModel.satId = own.isEmpty() ? "comms_satellite" : own;
+                VehicleModel.satLoose = -1;
                 for (MissionProfile.Event e : events) {
                     if (t < e.tick()) continue;
                     if (e.name().equals("entry_burn")) soot = Math.min(1, soot + 0.25f * (float) Math.min(1, (t - e.tick()) / 80));
-                    if (e.name().equals("deploy")) sat = false;
+                    if (e.name().equals("deploy")) { VehicleModel.satLoose = (float) (t - e.tick()) / 20; sat = VehicleModel.satLoose < 40; }   // 043: it drifts off and unfolds
                 }
                 boolean booster = model.startsWith("heron_booster") || model.equals("heron_stack");
                 VehicleModel.Art art = new VehicleModel.Art(at.legs(), at.gridFins(), at.lit(), booster || model.equals("cricket") ? soot : 0,

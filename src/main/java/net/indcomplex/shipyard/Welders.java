@@ -27,11 +27,15 @@ import java.util.List;
 import java.util.UUID;
 
 /** The shipyard welding crew: wages out of the owner's balance, visible NPCs beside the hull with sparks and sound. */
-final class Welders {
+public final class Welders {
     private Welders() {}
 
+    /** Only "/indc check yard" and "/indc check coastal_yard" set this: a test player is in no player list. */
+    static ServerPlayer checkOwner;
+    public static void setCheckOwner(ServerPlayer p) { checkOwner = p; }
     static ServerPlayer owner(ServerLevel lv, DockData.State st) {
         if (st.owner == null || st.owner.isEmpty()) return null;
+        if (checkOwner != null && st.owner.equals(checkOwner.getUUID().toString())) return checkOwner;
         try { return lv.getServer().getPlayerList().getPlayer(UUID.fromString(st.owner)); } catch (Exception e) { return null; }
     }
     static boolean ownerOnline(ServerLevel lv, DockData.State st) { return owner(lv, st) != null; }
@@ -45,23 +49,24 @@ final class Welders {
 
     /** daily wages, charged when the owner is online at the day change */
     static void wages(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
-        if (st.welders <= 0) return;
+        int trades = !Warships.on() ? 0 : st.crew.values().stream().mapToInt(Integer::intValue).sum();   // 043 yard
+        if (st.welders <= 0 && trades == 0) { st.wageDay = -1; return; }
         long day = net.indcomplex.core.Days.of(lv);
         if (st.wageDay < 0) { st.wageDay = day; return; }
         if (day <= st.wageDay) return;
         ServerPlayer o = owner(lv, st); if (o == null) return;
-        long due = DockOps.WAGE * st.welders * (day - st.wageDay);
+        long due = (DockOps.WAGE * st.welders + Warships.TRADE_WAGE * trades) * (day - st.wageDay);
         st.wageDay = day; data.setDirty();
         String biz = DockStaff.bizOf(lv, d.id);
         boolean paid = biz.isEmpty() || !net.indcomplex.manage.Crew.on() ? Hooks.charge.charge(o, due, "Shipyard welders' wages")
                 : net.indcomplex.manage.Crew.as(o, "b:" + biz, () -> Hooks.charge.charge(o, due, "Shipyard welders' wages"));
-        if (paid) o.sendSystemMessage(Component.literal(d.name + ": welders paid, $" + String.format("%,d", due) + "."));
-        else { st.welders = 0; o.sendSystemMessage(Component.literal(d.name + ": you could not pay the welders. They walked off the job.")); }
+        if (paid) o.sendSystemMessage(Component.literal(d.name + ": yard crew paid, $" + String.format("%,d", due) + "."));
+        else { st.welders = 0; st.crew.clear(); o.sendSystemMessage(Component.literal(d.name + ": you could not pay the yard crew. They walked off the job.")); }
     }
 
     /** keeps the visible crew in line with the hired count, and makes them work */
     static void crew(ServerLevel lv, DockDef d, DockData.State st, long tick) {
-        int sea = ChunkGate.sea(lv), floorY = sea + 2 - DockDef.DEPTH;
+        int sea = d.seaY(lv), floorY = sea + 2 - DockDef.DEPTH;
         BlockPos c = d.basinCentre(floorY + 1);
         AABB box = new AABB(c).inflate(d.L / 2.0 + 10, 12, d.hw + 10);
         List<Mob> mine = new ArrayList<>();

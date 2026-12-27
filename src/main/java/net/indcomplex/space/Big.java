@@ -36,9 +36,8 @@ public final class Big {
     public static final String HOT_STAGING = "hot_staging", BOOSTBACK = "boostback", ARMS_OPEN = "arms_open", ARMS_CLOSE = "arms_close",
             CATCH = "catch", IN_ORBIT = "in_orbit", ENTRY = "entry", FLIP = "flip", SHIP_LOST = "ship_lost";
 
-    /** Government "Heavy deploy". Pay = fee + 1.1 x propellant; no part is used up (SPLIT.md has the numbers). */
+    /** Government "Heavy deploy". Pay = fee (SpaceConfig) + 1.1 x propellant; no part is used up. */
     public static final String HEAVY = "heavy";
-    public static final long HEAVY_FEE = 1_000_000;
 
     public static final int STACK_OXYGEN = 36, STACK_METHANE = 10;
     public static final int BUILD_TICKS_ANVIL = 20 * 60 * 10, BUILD_TICKS_ARGOSY = 20 * 60 * 6;

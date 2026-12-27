@@ -35,6 +35,8 @@ public final class DcData extends SavedData {
     public final Map<Long, Integer> charge = new HashMap<>();
     /** Service contracts taken, per owner. */
     public final Map<UUID, java.util.List<Deals.Deal>> deals = new HashMap<>();
+    /** Server capacity rental contracts taken (NPC companies & countries), per owner. */
+    public final Map<UUID, java.util.List<Rentals.Rental>> rentals = new HashMap<>();
     /** For pay owed to a company: its id and who holds the land, "id|uuid", by the same key as the money. */
     public final Map<UUID, String> companies = new HashMap<>();
     /** The own generator each console runs on, so an unloaded one is known after a restart too. */
@@ -70,6 +72,7 @@ public final class DcData extends SavedData {
             if (c.getInt("b") > 0) d.charge.put(c.getLong("p"), c.getInt("b"));
         }
         Deals.load(t.getList("deals", Tag.TAG_COMPOUND), d.deals);
+        Rentals.load(t.getList("rentals", Tag.TAG_COMPOUND), d.rentals);
         for (Tag raw : t.getList("gens", Tag.TAG_COMPOUND)) {
             CompoundTag c = (CompoundTag) raw;
             d.gens.put(c.getLong("p"), c.getLong("g"));
@@ -104,6 +107,7 @@ public final class DcData extends SavedData {
         });
         t.put("due", m);
         t.put("deals", Deals.save(deals));
+        t.put("rentals", Rentals.save(rentals));
         CompoundTag still = new CompoundTag();
         paused.forEach((k, v) -> still.putInt(Long.toString(k), v));
         if (!still.isEmpty()) t.put("paused", still);

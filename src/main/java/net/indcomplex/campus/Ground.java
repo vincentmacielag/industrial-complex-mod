@@ -31,7 +31,7 @@ import net.minecraft.world.phys.AABB;
 
 import java.util.*;
 
-final class Ground {
+public final class Ground {
     private Ground() {}
 
     /** The blocks the crew itself lays: found at floor height they are its own work, not a player's. */
@@ -41,17 +41,17 @@ final class Ground {
     private static final Set<Block> PLANTS = Set.of(Blocks.CACTUS, Blocks.SUGAR_CANE, Blocks.BAMBOO, Blocks.BAMBOO_SAPLING, Blocks.BROWN_MUSHROOM, Blocks.RED_MUSHROOM,
             Blocks.BROWN_MUSHROOM_BLOCK, Blocks.RED_MUSHROOM_BLOCK, Blocks.MUSHROOM_STEM, Blocks.MOSS_CARPET, Blocks.LILY_PAD, Blocks.KELP, Blocks.KELP_PLANT, Blocks.SWEET_BERRY_BUSH);
 
-    static boolean wildLeaves(BlockState s) {
+    public static boolean wildLeaves(BlockState s) {
         return s.is(BlockTags.LEAVES) && (!s.hasProperty(BlockStateProperties.PERSISTENT) || !s.getValue(BlockStateProperties.PERSISTENT));
     }
     /** Air, water, grass, flowers, snow, wild leaves and wild plants: gone without asking, at any height. */
-    static boolean soft(BlockState s) {
+    public static boolean soft(BlockState s) {
         if (s.hasBlockEntity()) return false;
         return s.isAir() || s.canBeReplaced() || wildLeaves(s) || PLANTS.contains(s.getBlock()) || s.is(BlockTags.FLOWERS) || s.is(BlockTags.SAPLINGS) || s.is(BlockTags.SNOW);
     }
     /** Natural ground (stone, dirt, sand...). Logs are never ground: only the wild trees of the survey go.
      *  Bedrock too: on a superflat world it lies 3 blocks under the grass, inside the depth a survey reads. */
-    static boolean earth(BlockState s) {
+    public static boolean earth(BlockState s) {
         return !s.hasBlockEntity() && (PlayerThings.natural(s) || s.is(Blocks.BEDROCK)) && !s.is(BlockTags.LOGS) && !s.is(BlockTags.LEAVES);
     }
 
@@ -59,7 +59,7 @@ final class Ground {
      * The wild tree a log belongs to, or empty when it is somebody's: joined logs that touch wild leaves and stay narrow (no wider than
      * 9 x 9 and 24 columns, which a wall of logs is not).
      */
-    static Set<BlockPos> tree(ServerLevel lv, BlockPos start) {
+    public static Set<BlockPos> tree(ServerLevel lv, BlockPos start) {
         Set<BlockPos> seen = new HashSet<>();
         Set<Long> cols = new HashSet<>();
         ArrayDeque<BlockPos> todo = new ArrayDeque<>();
@@ -80,10 +80,10 @@ final class Ground {
         return leaves ? seen : Set.of();
     }
 
-    static int top(ServerLevel lv, int x, int z) { return lv.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1; }
+    public static int top(ServerLevel lv, int x, int z) { return lv.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1; }
 
     /** The world generator's solid ground at this column (no chunk is read). */
-    static int gen(ServerLevel lv, int x, int z) {
+    public static int gen(ServerLevel lv, int x, int z) {
         return ChunkGate.noise(lv, Heightmap.Types.OCEAN_FLOOR_WG, x, z) - 1;   // 042 airdef: remembered, and stops inside ChunkGate.within
     }
 

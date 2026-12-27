@@ -187,7 +187,8 @@ public final class OfficeNet {
         boolean in = signed(p, pos);
         t.putBoolean("signed", in);
         if (!in) return t;   // nothing about money before signing in
-        t.putString("pick", validPick(bd, p.getUUID(), be.pick(p.getUUID())));
+        String pick = validPick(bd, p.getUUID(), be.pick(p.getUUID()));
+        t.putString("pick", pick);
         ListTag l = new ListTag();
         for (BizData.Biz b : companies(bd, p.getUUID())) {
             CompoundTag c = new CompoundTag();
@@ -196,6 +197,7 @@ public final class OfficeNet {
             l.add(c);
         }
         t.put("list", l);
+        t.put("pipe", net.indcomplex.chips.FabPipeline.snapshot(p.server, p.getUUID(), pick));
         return t;
     }
 }

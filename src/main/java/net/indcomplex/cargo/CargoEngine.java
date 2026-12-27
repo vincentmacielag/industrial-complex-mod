@@ -76,7 +76,7 @@ public final class CargoEngine {
             for (Place a : Places.of(Place.Type.AIRPORT)) if (env.airOpen(a.id())) to.add(a);
             to.removeIf(p -> Places.landing(p.id()));
             for (Place y : Places.of(Place.Type.YARD)) for (Place p : to) {
-                if (y.landmass() != p.landmass() || !usable(account, p.id()) || Places.isClosed(p.id())) continue;
+                if (y.landmass() != p.landmass() || !usable(account, p.id()) || shut(account, p.id())) continue;
                 if (Places.isClosed(y.id()) || ((Places.living(y.id()) || Places.living(p.id())) && (!Places.near4(y, p) || Math.hypot(p.x() - y.x(), p.z() - y.z()) < LIVING_MIN_HAUL))) continue;
                 boolean sea = p.type() == Place.Type.PORT;
                 for (int n = 0; n < (sea ? TRUCK_LOADS_PER_DAY : LEG_LOADS_PER_DAY); n++) {
@@ -89,7 +89,7 @@ public final class CargoEngine {
             if (mode == Mode.AIR) l.removeIf(p -> !env.airOpen(p.id()));
             l.removeIf(p -> Places.landing(p.id()));
             for (Place a : l) for (Place b : l)
-                if (a != b && usable(account, a.id()) && usable(account, b.id()) && !Places.isClosed(a.id()) && !Places.isClosed(b.id()) && !tooNear(a.id(), b.id())
+                if (a != b && usable(account, a.id()) && usable(account, b.id()) && !Places.isClosed(a.id()) && !shut(account, b.id()) && !tooNear(a.id(), b.id())
                         && !((Places.living(a.id()) || Places.living(b.id())) && !nearAir(a, b)))
                     for (int n = 0; n < (mode == Mode.AIR ? AIR_LEG_LOADS_PER_DAY : LEG_LOADS_PER_DAY); n++)
                         out.add(load(mode.name().charAt(0) + "/" + day + "/" + a.id() + "/" + b.id() + "/" + n, mode == Mode.SEA ? JobKind.SEA : JobKind.AIR, a, b));
@@ -105,6 +105,20 @@ public final class CargoEngine {
         for (Place p : Places.of(Place.Type.AIRPORT)) if (p != a && Math.hypot(p.x() - a.x(), p.z() - a.z()) < d) closer++;
         return closer < 4;
     }
+
+    boolean shut(String account, String place) {
+        if (Places.isClosed(place)) return true;
+        Place p = Places.get(place);
+        return p != null && p.type() == Place.Type.PORT && !Places.ownerOf(place).equals(account) && portsShut(account).contains(p.nation());
+    }
+    private String shutAcc = ""; private long shutAt = -1; private Set<String> shutNow = Set.of();
+    Set<String> portsShut(String account) {
+        if (env.server == null) return Set.of();
+        long t = env.server.getTickCount() / 20;
+        if (t != shutAt || !shutAcc.equals(account)) { shutNow = net.indcomplex.factions.Sides.portsShut(env.server, account); shutAt = t; shutAcc = account; }
+        return shutNow;
+    }
+    static final String SHUT = "That port is closed to you: nothing can be sent there.";
 
     private boolean usable(String account, String place) {
         if (OreApi.isKey(place)) return env.mineSites(account).contains(OreApi.siteOf(place));
@@ -666,7 +680,7 @@ public final class CargoEngine {
             if (p == null) return Result.no("Unknown place.");
             if (p.type() == Place.Type.AIRPORT && !env.airOpen(x)) return Result.no("That airport is not open yet.");
         }
-        if (Places.isClosed(to)) return Result.no("That port is closed: nothing can be sent there.");
+        if (shut(account, to)) return Result.no(SHUT);
         int there = data.used(account, from);
         if (there == 0) return Result.no("Nothing is stored at " + Places.name(from) + ".");
         CargoData.Job j = send(v, freeCrew(account, v.type.mode.crewRole()), actor, kind, from, to, plan(v, from, to, false, false), "your goods");
@@ -732,7 +746,7 @@ public final class CargoEngine {
             return "Pick your Loading Bay, a port or an airport.";
         if (b.type() == Place.Type.BAY && !data.bayList(account).contains(Places.bayPos(to))) return "That is not your Loading Bay.";
         if (b.type() == Place.Type.AIRPORT && !env.airOpen(to)) return "That airport is not open yet.";
-        if (Places.isClosed(to)) return "That port is closed: nothing can be sent there.";
+        if (shut(account, to)) return SHUT;
         return a.landmass() == b.landmass() ? null : "A truck cannot drive there: it is on another land mass.";
     }
 
@@ -799,6 +813,7 @@ public final class CargoEngine {
         if (LivingRoutes.on() && (isBay(to) || ((from.equals(CargoData.BAY) || isBay(from)) && (own == null || own.type.mode != Mode.TRUCK))))
             return LivingRoutes.send(this, account, actor, from, to, by);
         Place dest = Places.get(to);
+        if (dest != null && !Places.isClosed(to) && shut(account, to)) return Result.no(SHUT);
         if (dest == null || !fits(by.mode, dest) || !usable(account, to) || Places.isClosed(to))
             return Result.no(by == Carrier.LINE ? "The shipping line only goes to ports." : "The air firm only goes to open airports.");
         if (by == Carrier.AIRFIRM && !env.airOpen(to)) return Result.no("That airport is not open yet.");
@@ -885,7 +900,7 @@ public final class CargoEngine {
         Place p = Places.get(place.equals(CargoData.BAY) && !data.bayList(account).isEmpty() ? bayFor(account, j.turned ? j.from : j.to) : place);
         String here = j.turned ? j.from : j.to;
         Mode mode = v != null ? v.type.mode : by != null ? by.mode : null;
-        if (mode == null || p == null || p.id().equals(here) || !usable(account, p.id()) || Places.isClosed(p.id())
+        if (mode == null || p == null || p.id().equals(here) || !usable(account, p.id()) || shut(account, p.id())
                 || !(mode == Mode.TRUCK ? p.type() != Place.Type.YARD && sameLand(here, p.id()) : fits(mode, p)))
             return Result.no("That cannot take the goods there.");
         if (p.type() == Place.Type.AIRPORT && !env.airOpen(p.id())) return Result.no("That airport is not open yet.");
@@ -932,6 +947,7 @@ public final class CargoEngine {
         if (places.size() < 2 || places.size() > 4) return Result.no("A route has 2 to 4 stops.");
         for (int i = 0; i < places.size(); i++) {
             Place p = Places.get(places.get(i));
+            if (p != null && !Places.isClosed(p.id()) && shut(account, p.id())) return Result.no(p.name() + " is closed to you.");
             if (p == null || !fits(v.type.mode, p) || !usable(account, p.id()) || Places.isClosed(p.id())) return Result.no(v.type.mode == Mode.SEA ? "Every stop must be a port." : "Every stop must be an airport.");
             if (p.type() == Place.Type.AIRPORT && !env.airOpen(p.id())) return Result.no(p.name() + " is not open yet.");
             if (places.get(i).equals(places.get((i + 1) % places.size()))) return Result.no("Two stops in a row are the same.");
@@ -987,7 +1003,7 @@ public final class CargoEngine {
             String from = at < 0 ? v.route.get(0) : v.place;
             next = at < 0 ? v.route.get(0) : v.route.get((at + 1) % v.route.size());
             if (at >= 0) for (Load o : board(v.type.mode, v.account)) if (o.from().equals(from) && o.to().equals(next)) { best = o; break; }
-            if (Places.isClosed(next)) { status(v, "Waiting: " + Places.name(next) + " is closed. Set the route again."); return; }
+            if (shut(v.account, next)) { status(v, "Waiting: " + Places.name(next) + " is closed. Set the route again."); return; }
             if (best == null) {
                 if (at >= 0 && !v.sailEmpty) { status(v, "Waiting: no cargo from " + Places.name(from) + " to " + Places.name(next) + " today; new loads appear " + nextDay() + "."); return; }
                 sailEmpty(v, by, next);

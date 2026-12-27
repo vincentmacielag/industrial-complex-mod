@@ -81,20 +81,26 @@ final class Stepper {
     static void tick(MinecraftServer server) {
         ServerLevel lv = server.overworld();
         CampusData d = CampusData.get(server);
-        if (d.orders.isEmpty() || !Campus.on()) return;
+        if (d.orders.isEmpty() && d.later.isEmpty() || !Campus.on()) return;
         Run run = new Run(lv, false);
         int working = 0;
+        if (run.now % 20 == 0) Flat.tick(server, d);
         if (run.now % 200 == 0 && d.orders.values().removeIf(o -> (o.state == Order.State.SURVEY || o.state == Order.State.REVIEW) && !ownsStill(lv, o))) d.setDirty();
         List<Order> surveys = d.orders.values().stream().filter(o -> o.state == Order.State.SURVEY).toList();
         if (!surveys.isEmpty()) { Survey.step(run, surveys.get((int) (run.now / 40 % surveys.size()))); d.setDirty(); }
         for (Order o : d.orders.values()) {
             if (!o.open()) { if (o.crane.length > 0 && run.now % 40 == 0) { Crew.takeDown(lv, o); d.setDirty(); } continue; }
-            if (o.state != Order.State.ACTIVE) continue;
+            if (o.state != Order.State.ACTIVE || o.flat()) continue;
             Memory m = memory(o);
             if (run.now < m.sleep) continue;
             if (working >= CrewRates.CREWS) { say(server, o, "Waiting: the crew is on another site.", false); continue; }
             if (step(run, o)) working++;
             d.setDirty();
+        }
+        for (Order o : List.copyOf(d.orders.values())) if (o.state == Order.State.ACTIVE && o.flat() && run.now >= memory(o).sleep && !run.spent()) {
+            boolean busy = step(run, o);
+            d.setDirty();
+            if (busy) break;
         }
         Crew.tick(lv, d);
     }
@@ -306,7 +312,7 @@ final class Stepper {
             if (Work.needsTick(lv, o, m.logs, cells, left))
                 return NEEDS_TICK + " where the " + name(s) + " goes, from " + first[0].toShortString() + ". In Sites press Clear the ground (your own stone or dirt up there goes too), or dig it away.";
             if (left > CrewRates.LEFT_LIMIT)
-                return "Waiting: " + left + " blocks that are yours or a ruin's are in the way of the " + name(s) + ", the first at " + first[0].toShortString() + ". Remove them or press Skip.";
+                return "Waiting: " + left + " blocks that are yours or a ruin's are in the way of the " + name(s) + ": " + Work.kinds(lv, o, m.logs, cells) + ". The first is at " + first[0].toShortString() + ". Take them away by hand and the crew goes on, or press Skip to leave the " + name(s) + " out.";
             m.checked.add(s);
         }
         pay(o, s);
@@ -352,6 +358,7 @@ final class Stepper {
         Work.join(lv, at);
         for (BlockPos q : at) { c.pos.add(q); c.state.add(lv.getBlockState(q)); }
         SiteWalls.record(s, plan, c);   // 042 milsite
+        c.cleaning = 1;   // 042 ground: the land round it meets its floor once the whole order is done
         register(lv, s, c);
         SiteWalls.finished(lv, c);
         if (o.over > 0 && ConstructData.get(lv).sites.remove(o.over) != null) ConstructData.get(lv).setDirty();
@@ -362,6 +369,7 @@ final class Stepper {
         s.state = Slot.State.DONE;
         ServerLevel lv = run.lv;
         if (o.works()) Works.finished(run, o, s, cols);
+        if (o.flat()) return;
         else if (o.claimKind == Claim.Kind.DEED && o.preset.isEmpty() && net.indcomplex.core.Lanes.on("siteworks") && (s.kind.equals("road") || s.kind.equals("parking")))
             net.indcomplex.land.PlotRoads.yardEdge(lv, o.claimId, new net.indcomplex.landsale.Area(s.x0, s.z0, s.x1, s.z1), o.floorY);
         if (s.kind.equals("level")) { Crew.putUp(lv, o); return; }
@@ -407,6 +415,7 @@ final class Stepper {
         o.state = Order.State.DONE; o.waiting = "";
         Crew.dismiss(server.overworld(), o);
         String left = o.slots.stream().anyMatch(s -> s.kind.equals("level")) ? leftAlone(o) : "";
+        if (o.flat()) { Flat.finished(server, o, left); o.trim(); o.cleared = true; Flat.tick(server, CampusData.get(server)); return; }
         o.trim();
         tell(server, o, ("The whole order is finished. " + left).trim(), ChatFormatting.GREEN);
         CampusData.get(server).setDirty();

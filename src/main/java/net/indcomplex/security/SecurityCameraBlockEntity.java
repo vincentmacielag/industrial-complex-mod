@@ -79,6 +79,7 @@ public class SecurityCameraBlockEntity extends BlockEntity {
             be.alertTicks = 100;
             sl.sendBlockUpdated(pos, st, st, 3);
             p.displayClientMessage(Component.literal("A camera spotted your gear. ALARM!").withStyle(ChatFormatting.RED), true);
+            Wanted.because(p, "a camera saw your weapon or tools");
             Alarms.raise(sl, pos, p, 40, true, 1);
         }
     }

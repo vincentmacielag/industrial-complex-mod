@@ -33,6 +33,8 @@ public final class Gang {
         String g = e.getPersistentData().getString(KEY);
         return g.isEmpty() && e instanceof SecurityGuard sg ? adopt(sg) : g;
     }
+    /** Is this vehicle faction a crime group (insurgents and the syndicate too)? Taking its vehicles is no crime. */
+    public static boolean crew(String faction) { return Fac.get(faction) != null || faction.equals(Insurgent.SYNDICATE); }
     public static boolean is(Entity e) { return !of(e).isEmpty(); }
 
     public static String name(String id) { Fac f = Fac.get(id); return f != null ? f.name() : id; }
@@ -67,6 +69,16 @@ public final class Gang {
         for (UwData.Site s : UwData.get(l.getServer()).sites) {
             BlockPos c = s.pos(); double dx = c.getX() - p.getX(), dz = c.getZ() - p.getZ(), r = s.radius + 8;
             if (dx * dx + dz * dz <= r * r && Math.abs(c.getY() - p.getY()) < 24 && Fac.get(s.faction) != null) return true;
+        }
+        return hideout(l, p);
+    }
+    /** Inside the walls of a syndicate hideout (Shops.syndicate), also one that is not a registered site yet. What lies there is the crooks' own. */
+    public static boolean hideout(ServerLevel l, BlockPos p) {
+        if (l.dimension() != net.minecraft.world.level.Level.OVERWORLD) return false;
+        for (var s : net.indcomplex.crime.CrimeData.get(l.getServer()).shops) {
+            if (!s.type.equals("syndicate")) continue;
+            BlockPos f = BlockPos.of(s.front); int dx = p.getX() - f.getX(), dz = p.getZ() - f.getZ(), dy = p.getY() - f.getY();
+            if (dx >= -7 && dx <= 7 && dz >= -14 && dz <= -2 && dy >= -1 && dy <= 10) return true;
         }
         return false;
     }

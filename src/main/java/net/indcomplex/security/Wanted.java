@@ -22,6 +22,8 @@ import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.tick.PlayerTickEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 
+import java.util.UUID;
+
 public final class Wanted {
     private Wanted() {}
     static final String TAG = "indc_wanted";
@@ -40,6 +42,13 @@ public final class Wanted {
     }
     public static int level(Player p) { return tag(p).getInt("l"); }
 
+    private static UUID whyWho;
+    private static int whyTick;
+    private static String why = "";
+    public static void because(ServerPlayer p, String what) { whyWho = p.getUUID(); whyTick = p.server.getTickCount(); why = what; }
+    static String reason(ServerPlayer p) { return p.getUUID().equals(whyWho) && whyTick == p.server.getTickCount() ? why : ""; }
+    public static void raise(ServerPlayer p, int min, int add, String what) { because(p, what); raise(p, min, add); }
+
     public static void raise(ServerPlayer p, int min, int add) {
         CompoundTag t = tag(p);
         int l = Math.min(5, Math.max(Math.max(min, 0), t.getInt("l") + add));
@@ -49,6 +58,7 @@ public final class Wanted {
         t.putInt("t", fadeTicks(t.getInt("l")));
         if (up) {
             p.displayClientMessage(Component.literal("WANTED " + "\u2605".repeat(l)).withStyle(net.minecraft.ChatFormatting.RED, net.minecraft.ChatFormatting.BOLD), true);
+            if (!reason(p).isEmpty()) p.sendSystemMessage(Component.literal("Wanted: " + reason(p) + ".").withStyle(net.minecraft.ChatFormatting.RED));
         }
         sync(p);
     }

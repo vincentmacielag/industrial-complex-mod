@@ -200,7 +200,7 @@ public final class LedgerJobs {
         String nat = j.getString("nation");
         p.getPersistentData().remove(K);
         if (p.getRandom().nextInt(100) < Policy.of(nat).smugglingRisk()) {
-            Wanted.raise(p, 2, 1); Hooks.addStanding.add(p, nat, -8, "caught smuggling"); net.indcomplex.IndComplex.LOG.info("crime: ledger job smuggle caught at {}", nat);
+            Wanted.raise(p, 2, 1, "you were caught smuggling"); Hooks.addStanding.add(p, nat, -8, "caught smuggling"); net.indcomplex.IndComplex.LOG.info("crime: ledger job smuggle caught at {}", nat);
             p.sendSystemMessage(Component.literal("Border guards found the crate! You lost the pay and you're wanted.").withStyle(ChatFormatting.RED));
         } else {
             long pay = j.getLong("pay"); Hooks.deposit.deposit(p, pay, "Smuggling run"); net.indcomplex.IndComplex.LOG.info("crime: ledger job smuggle paid ${}", pay);

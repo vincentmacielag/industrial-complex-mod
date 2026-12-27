@@ -21,12 +21,19 @@ import java.util.*;
 /** Known ports and each player's active freight job (world-wide, stored with the overworld). */
 public class NavalData extends SavedData {
     public static final class Port {
-        public BlockPos pos; public final String name; public boolean searched;
+        public BlockPos pos; public String name; public boolean searched;
         /** Set for ports with a known layout (built by PortBuilder): shore origin, seaward direction, deck level, last day a ship was sent. */
         public BlockPos origin; public net.minecraft.core.Direction dir; public int deckY; public long lastShipDay = -1;
+        /** Player-built naval port metadata (Coastal Shipyard & Naval Port). */
+        public boolean playerPort; public UUID owner; public String biz = ""; public String dockId = "";
         Port(BlockPos pos, String name) { this.pos = pos; this.name = name; }
         public boolean hasLayout() { return origin != null && dir != null; }
         public BlockPos dockBlock() { return PortBuilder.worldPos(origin, dir, 5, 6, 1, deckY); }
+        public boolean isOwnerOrMember(UUID u) {
+            if (!playerPort || u == null) return false;
+            if (u.equals(owner)) return true;
+            return !biz.isEmpty() && net.indcomplex.business.Business.isMember(biz, u);
+        }
     }
     public static final class ActiveJob {
         public final String item; public final int count; public final BlockPos origin, dest; public final String destName; public final long reward;
@@ -58,6 +65,21 @@ public class NavalData extends SavedData {
         setDirty();
         return p;
     }
+    /** Register a player-owned Naval Port pier (attached to a Coastal Shipyard). */
+    public Port registerPlayerPort(BlockPos origin, net.minecraft.core.Direction dir, int deckY, String name, UUID owner, String biz, String dockId) {
+        Port p = ports.get(origin.asLong());
+        if (p == null) {
+            p = new Port(origin, name == null || name.isEmpty() ? nameFor(origin) : name);
+            ports.put(origin.asLong(), p);
+        } else if (name != null && !name.isEmpty()) {
+            p.name = name;
+        }
+        p.origin = origin; p.dir = dir; p.deckY = deckY; p.pos = origin;
+        p.playerPort = true; p.owner = owner; p.biz = biz == null ? "" : biz; p.dockId = dockId == null ? "" : dockId;
+        setDirty();
+        return p;
+    }
+
     public void drainPending() {
         long[] a;
         while ((a = PENDING.poll()) != null) registerPort(BlockPos.of(a[0]), net.minecraft.core.Direction.from2DDataValue((int) a[1]), (int) a[2]);
@@ -106,6 +128,12 @@ public class NavalData extends SavedData {
             c.putLong("pos", p.pos.asLong()); c.putString("name", p.name); c.putBoolean("searched", p.searched);
             if (p.hasLayout()) { c.putLong("origin", p.origin.asLong()); c.putInt("dir", p.dir.get2DDataValue()); c.putInt("deckY", p.deckY); }
             c.putLong("lastShipDay", p.lastShipDay);
+            if (p.playerPort) {
+                c.putBoolean("playerPort", true);
+                if (p.owner != null) c.putUUID("owner", p.owner);
+                if (!p.biz.isEmpty()) c.putString("biz", p.biz);
+                if (!p.dockId.isEmpty()) c.putString("dockId", p.dockId);
+            }
             pl.add(c);
         }
         t.put("ports", pl);
@@ -130,6 +158,12 @@ public class NavalData extends SavedData {
             p.searched = c.getBoolean("searched");
             if (c.contains("origin")) { p.origin = BlockPos.of(c.getLong("origin")); p.dir = net.minecraft.core.Direction.from2DDataValue(c.getInt("dir")); p.deckY = c.getInt("deckY"); }
             p.lastShipDay = c.contains("lastShipDay") ? c.getLong("lastShipDay") : -1;
+            if (c.getBoolean("playerPort")) {
+                p.playerPort = true;
+                if (c.hasUUID("owner")) p.owner = c.getUUID("owner");
+                p.biz = c.getString("biz");
+                p.dockId = c.getString("dockId");
+            }
             d.ports.put(p.pos.asLong(), p);
         }
         for (Tag x : t.getList("jobs", Tag.TAG_COMPOUND)) {

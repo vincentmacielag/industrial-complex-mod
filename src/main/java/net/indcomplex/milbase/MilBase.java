@@ -30,12 +30,14 @@ public final class MilBase {
         Crew.init(modBus);
         MilCompany.init();
         MilBaseCheck.register();
+        MilBasesV2Check.register();
         NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.RegisterCommandsEvent e) -> MilBaseCheck.command(e.getDispatcher()));
         // both walk only their own saved lines, never the world or an entity list
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> {
             if (!on()) return;
             int t = e.getServer().getTickCount();
             if (t % 20 == 3) Mounts.tick(e.getServer());
+            if (t % Supply.EVERY == 37) Supply.tick(e.getServer());
             if (t % 20 == 13) Posts.tick(e.getServer());
             if (t % 200 == 57) MilCompany.tick(e.getServer());
         });

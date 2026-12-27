@@ -30,6 +30,11 @@ public final class Shipyard {
 
     public static void init(IEventBus modBus) {
         ShipParts.init();
+        NavalParts.init();
+        for (Warships.Ship w : Warships.ALL.values()) for (String n : w.buyers().keySet())
+            if (net.indcomplex.core.Companies.get(Warships.navy(n)) == null)
+                net.indcomplex.core.Companies.register(Warships.navy(n), net.indcomplex.factions.Nation.shortName(n) + " Navy", net.indcomplex.core.Companies.Kind.SERVICE, "exec", "orders warships from shipyards");
+        net.indcomplex.core.Checks.add("yard", YardCheck::run);
         net.indcomplex.core.Checks.add("dockback", DockBackCheck::run);
         NeoForge.EVENT_BUS.addListener(Shipyard::tick);
         NeoForge.EVENT_BUS.addListener(net.neoforged.bus.api.EventPriority.HIGHEST, (net.neoforged.neoforge.event.server.ServerStartedEvent e) -> DockDef.settle(e.getServer().overworld()));
@@ -38,13 +43,15 @@ public final class Shipyard {
     }
 
     private static void tick(ServerTickEvent.Post e) {
-        if (!NationMap.mapMode) return;
         ServerLevel lv = e.getServer().overworld();
         long t = e.getServer().getTickCount();
+        boolean mapMode = NationMap.mapMode;
+        if (mapMode && t % 1200 == 613) YardDeals.minute(e.getServer());
         if (lv.players().isEmpty() && DockBuilder.JOBS.isEmpty()) return;
         DockData data = DockData.get(lv);
-        DockBuilder.tick(lv, data);
+        if (mapMode) DockBuilder.tick(lv, data);
         for (DockDef d : DockDef.list()) {
+            if (!mapMode && !d.dynamic) continue;
             DockData.State st = data.st(d.id);
             if (!st.built || !near(lv, d)) continue;
             DockOps.phaseTick(lv, d, data, st);
@@ -54,7 +61,8 @@ public final class Shipyard {
             }
             if (t % 10 == 2) Welders.crew(lv, d, st, t);
         }
-        if (t % 200 == 77) for (DockDef d : DockDef.list()) {           // keep the lot registered (older worlds / reload)
+        if (mapMode && t % 200 == 77) for (DockDef d : DockDef.list()) {           // keep the lot registered (older worlds / reload)
+            if (d.dynamic) continue;
             DockData.State st = data.st(d.id);
             if (st.built && DockBuilder.claimOf(lv, d) == null && near(lv, d)) DockBuilder.register(lv, d);
         }

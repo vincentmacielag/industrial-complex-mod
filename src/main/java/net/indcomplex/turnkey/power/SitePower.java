@@ -91,6 +91,9 @@ public final class SitePower {
         return g;
     }
 
+    /** 043: this claim and the same owner's claims that touch it. */
+    public static List<Claim> site(ServerLevel ow, Claim c) { return List.copyOf(group(ow, c).claims); }
+
     // ------------------------------------------------------------------ supply and demand
     /** Running time a fuelled generator has left after standing unwatched for gap ticks. */
     public static int left(int fuel, int water, boolean steam, long gap) {

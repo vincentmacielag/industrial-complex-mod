@@ -272,7 +272,15 @@ final class TurnkeyCheck {
 
         /** Runs the installer until the lines of this site are placed, or only `keep` of them are left. */
         private void place(int site, long keep) {
+            long n = waiting(site);
+            int buys = InstallData.get(server).batches.size();   // the crew also works on the other buildings of the check
+            // 042: an operations room bought as a whole has its own one line and no count
+            boolean room = InstallData.get(server).lines.values().stream().anyMatch(l -> l.site == site && l.room);
+            Install.heard = new ArrayList<>();
             for (long i = 4 * waiting(site) + 8; i > 0 && waiting(site) > keep; i--) Install.placeOne(server);
+            if (keep == 0 && n > 3 && waiting(site) == 0 && room) r.check(n + " items of an operations room: one line in the chat", Install.heard.equals(List.of("The operations room is installed.")), String.join(" | ", Install.heard));
+            else if (keep == 0 && n > 3 && waiting(site) == 0) r.check(n + " items: one line in the chat, with the count", Install.heard.size() == buys - InstallData.get(server).batches.size() && Install.heard.stream().anyMatch(h -> h.contains(" of ")), String.join(" | ", Install.heard));
+            Install.heard = null;
         }
 
         /** What a restart does to the paid list: written out and read back. */

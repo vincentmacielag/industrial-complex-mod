@@ -88,8 +88,8 @@ public class PoliceCar extends Entity {
     @Override public boolean hurt(DamageSource src, float amt) {
         if (level().isClientSide || isRemoved()) return false;
         if (src.is(net.minecraft.tags.DamageTypeTags.IS_FALL)) return false;
-        if (src.getEntity() instanceof ServerPlayer p) {
-            if (Wanted.level(p) < 2) Wanted.raise(p, 2, 0);
+        if (src.getEntity() instanceof ServerPlayer p && (Wanted.level(p) >= 2 || !net.indcomplex.security.CrimeVictim.stray(this, p))) {
+            if (Wanted.level(p) < 2) Wanted.raise(p, 2, 0, "you hit a police car");
             if (target == null && mode() == PARKED) dispatch(p, level().getGameTime());
         }
         float h = hp() - amt;
@@ -99,7 +99,7 @@ public class PoliceCar extends Entity {
             sl.sendParticles(ParticleTypes.EXPLOSION, getX(), getY() + 1, getZ(), 2, 0.8, 0.4, 0.8, 0);
             sl.sendParticles(ParticleTypes.LARGE_SMOKE, getX(), getY() + 1, getZ(), 24, 1, 0.6, 1, 0.05);
             sl.playSound(null, blockPosition(), SoundEvents.GENERIC_EXPLODE.value(), SoundSource.HOSTILE, 1.0f, 1.0f);
-            if (src.getEntity() instanceof ServerPlayer p) Wanted.raise(p, 4, 0);
+            if (src.getEntity() instanceof ServerPlayer p) Wanted.raise(p, 4, 0, "you destroyed a police car");
             discard();
         }
         return true;

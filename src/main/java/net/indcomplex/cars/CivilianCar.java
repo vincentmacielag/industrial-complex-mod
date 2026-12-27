@@ -246,7 +246,7 @@ public class CivilianCar extends LandVehicle {
         boolean ok = random.nextDouble() < breakInChance() || p.getAbilities().instabuild;
         if (ok) {
             setLocked(false); hot = true; addTag(STOLEN_TAG);
-            net.indcomplex.security.Wanted.raise(p, 1, 0);
+            net.indcomplex.security.Wanted.raise(p, 1, 0, "you stole a car");
             String nation = Hooks.nationAt.at(sl, blockPosition());
             if (nation != null) Hooks.addStanding.add(p, nation, -4, "stole a car");
             ParkedCars.release(this);
@@ -255,7 +255,7 @@ public class CivilianCar extends LandVehicle {
             p.startRiding(this);
         } else {
             alarmUntil = sl.getGameTime() + 160;
-            net.indcomplex.security.Wanted.raise(p, 2, 0);
+            net.indcomplex.security.Wanted.raise(p, 2, 0, "you tried to steal a car");
             Hooks.alarm.raise(sl, blockPosition(), p, 48);
             for (int i = 0; i < 8; i++) sl.playSound(null, getX(), getY(), getZ(), SoundEvents.NOTE_BLOCK_PLING.value(), SoundSource.NEUTRAL, 2.5f, i % 2 == 0 ? 1.6f : 2.0f);
             net.indcomplex.IndComplex.LOG.info("cars: break-in FAILED {} wanted={}", kind.id, net.indcomplex.security.Wanted.level(p));
@@ -289,7 +289,7 @@ public class CivilianCar extends LandVehicle {
         if (hot && driver && tickCount % 20 == 0 && getControllingPassenger() instanceof ServerPlayer sp) {
             boolean seen = !level().getEntitiesOfClass(net.indcomplex.law.PoliceOfficer.class, getBoundingBox().inflate(40), o -> o.hasLineOfSight(this)).isEmpty()
                     || !level().getEntitiesOfClass(net.indcomplex.law.PoliceCar.class, getBoundingBox().inflate(40)).isEmpty();
-            if (seen) { if (net.indcomplex.security.Wanted.level(sp) < 3) sp.displayClientMessage(Component.literal("Police: that car was reported stolen!"), true); net.indcomplex.security.Wanted.raise(sp, 3, 0); }
+            if (seen) { if (net.indcomplex.security.Wanted.level(sp) < 3) sp.displayClientMessage(Component.literal("Police: that car was reported stolen!"), true); net.indcomplex.security.Wanted.raise(sp, 3, 0, "police saw you in a stolen car"); }
         }
         if (parked() && !getPassengers().isEmpty()) ParkedCars.release(this);
     }

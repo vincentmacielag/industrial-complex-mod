@@ -52,7 +52,7 @@ public final class ShipMissiles {
     public static final float TILT = 15, PIVOT_Y = 8, PIVOT_Z = -30, TUBE_GAP = 12.5f, TUBE_Y = 14;
 
     public static Rack[] racks(WarClass c) {
-        return switch (c) { case DESTROYER -> DESTROYER; case FRIGATE -> FRIGATE; case CORVETTE -> CORVETTE; case GUNBOAT -> GUNBOAT; default -> NONE; };
+        return switch (c) { case DESTROYER -> DESTROYER; case FRIGATE -> FRIGATE; case CORVETTE -> CORVETTE; case GUNBOAT -> GUNBOAT; default -> c.fleet == null ? NONE : c.fleet.racks; };
     }
     public static int tubes(WarClass c) { int n = 0; for (Rack r : racks(c)) n += r.rows * 2; return n; }
     /** What a nation's ship has on board; it gets no more. */
@@ -71,7 +71,7 @@ public final class ShipMissiles {
         Vec3 m = new Vec3((slot % 2 * 2 - 1) * TUBE_GAP / 2, PIVOT_Y + y * Math.cos(t) + z * Math.sin(t), PIVOT_Z + z * Math.cos(t) - y * Math.sin(t)).scale(r.size / 16.0);
         float ry = -r.yaw * Mth.DEG_TO_RAD, sy = -s.getYRot() * Mth.DEG_TO_RAD;
         double px = c.k / 16.0;
-        Vec3 mid = m.yRot(ry).add(r.x * px, c.deck, r.z * px).yRot(sy).add(s.position());
+        Vec3 mid = m.yRot(ry).add(r.x * px, c.fleet == null ? c.deck : c.fleet.rackY, r.z * px).yRot(sy).add(s.position());
         return new Vec3[]{mid, new Vec3(0, Math.sin(t), Math.cos(t)).yRot(ry).yRot(sy)};
     }
 
@@ -129,12 +129,27 @@ public final class ShipMissiles {
         return m;
     }
 
+    /** Coastal anti-ship battery launch: spawns a truck-launched missile with doctrine stats and optional stealth tag. */
+    public static ShipMissileEntity fireCoastal(ServerLevel l, Vec3 from, Vec3 dir, String faction, java.util.UUID shooter, ShipBase target,
+                                                float dmgMul, double speedMul, float evadeMul, boolean stealth, int maxLife) {
+        ShipMissileEntity m = fire(l, from, dir, faction, shooter, null, target, true);
+        if (m != null) {
+            m.setDoctrine(dmgMul, speedMul, evadeMul);
+            m.setMaxLife(maxLife);
+            if (stealth) m.addTag("indcomplex_stealth");
+        }
+        return m;
+    }
+
     static ShipMissileEntity fire(WarShip s, ShipBase target, java.util.UUID shooter) {
         int n = s.missiles();
         if (n <= 0 || !(s.level() instanceof ServerLevel l)) return null;
         Vec3[] t = tube(s, n - 1);
         ShipMissileEntity m = fire(l, t[0], t[1], s.faction(), shooter, s, target);
-        if (m != null) s.setMissiles(n - 1);
+        if (m != null) {
+            if (s instanceof FleetShip) m.setDoctrine(s.cls().asmDmgMul(), s.cls().asmSpeedMul(), s.cls().asmEvadeMul());
+            s.setMissiles(n - 1);
+        }
         return m;
     }
 
@@ -185,7 +200,8 @@ public final class ShipMissiles {
 
     /** Close-in guns: every 5 ticks in the last 55 blocks a small chance for each machine gun of the ship. */
     static void closeIn(ServerLevel l, WarShip s, ShipMissileEntity m) {
-        if (closeInOff || s.distanceToSqr(m) > 55 * 55 || s.cls().player() && s.getPassengers().isEmpty()) return;
+        if (s instanceof FleetShip) return;
+        if (closeInOff || s.distanceToSqr(m) > 55 * 55 || s.playerShip() && s.getPassengers().isEmpty()) return;
         WarClass c = s.cls();
         int guns = 0, one = -1;
         for (int i = 0; i < c.mounts.length; i++) if (c.mounts[i].type() == WarClass.MG) { guns++; if (one < 0 || s.getRandom().nextBoolean()) one = i; }
@@ -195,7 +211,7 @@ public final class ShipMissiles {
         for (int k = 1; k <= 5; k++) { Vec3 p = from.add(d.scale(k / 6.0)); NavalWar.fx(l, dust, p.x, p.y, p.z, 1, 0.1, 0.1, 0.1, 0); }
         l.broadcastEntityEvent(s, (byte) (100 + one));
         l.playSound(null, from.x, from.y, from.z, ModSounds.GUN_RIFLE.get(), SoundSource.HOSTILE, 1f, 1.35f);
-        if (s.getRandom().nextFloat() < 0.01f + 0.03f * guns) m.shotDown(l);
+        if (s.getRandom().nextFloat() < (0.01f + 0.03f * guns) * m.evadeMul()) m.shotDown(l);
     }
 
     // ---------------------------------------------------------------- the gunboat's crew
@@ -208,11 +224,12 @@ public final class ShipMissiles {
         return s.lockId() >= 0 && s.level().getEntity(s.lockId()) instanceof WarShip t && afloat(t) && legal(t) && t.distanceToSqr(s) < RANGE * RANGE ? t : null;
     }
 
-    public static boolean operator(WarShip s, Entity e) { int i = s.getPassengers().indexOf(e); return s.cls().player() && (i == 0 || i == 1); }
+    public static boolean operator(WarShip s, Entity e) { int i = s.getPassengers().indexOf(e); return s.playerShip() && (i == 0 || i == 1 || i > 0 && s instanceof FleetShip); }
 
     /** The missile key: empty tubes are loaded from the bag, a ship in view is locked, a second press fires. */
     static void key(WarShip s, ServerPlayer p) {
         if (!operator(s, p) || s.sinking()) return;
+        if (s instanceof FleetShip f && f.ops.missileKey(p)) return;   // 043
         if (!on()) { say(p, "off"); return; }
         if (s.missileCd > 0) { if (s.missileCd > 10) say(p, "wait"); return; }
         if (s.missiles() <= 0) { load(s, p); return; }

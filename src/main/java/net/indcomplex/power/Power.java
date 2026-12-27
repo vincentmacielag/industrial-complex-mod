@@ -92,6 +92,7 @@ public final class Power {
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.tick.ServerTickEvent.Post e) -> PowerBiz.tick(e.getServer()));   // 040 parity2
         NeoForge.EVENT_BUS.register(Power.class);
         Substation.register();
+        TurbinePumpCheck.register();
         Companies.register("voltline_power", "Voltline Power & Light", Companies.Kind.SUPPLIER, "electronics_rep", "generators, lights, street lights, switches, battery banks");
         Shops.SELLERS.put("voltline_power", (id, day) -> id.startsWith("indcomplex:") && PRICES.containsKey(id.substring(11)) ? 1.0 : 0);
         for (var e : PRICES.entrySet()) Shops.price("indcomplex:" + e.getKey(), e.getValue(), e.getKey().startsWith("gen_") ? "MACHINE" : Shops.GEAR);

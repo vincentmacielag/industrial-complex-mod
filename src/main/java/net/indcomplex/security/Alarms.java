@@ -101,7 +101,7 @@ public final class Alarms {
             s.spawned += made;
             if (made > 0) {
                 for (ServerPlayer q : l.players()) if (q.blockPosition().distSqr(w.pos) < 120 * 120)
-                    q.displayClientMessage(Component.literal("Ironclad reinforcements inbound! (" + made + ")").withStyle(ChatFormatting.RED), true);
+                    q.displayClientMessage(Component.literal("Ironclad Security, the guard company, sent " + made + (made == 1 ? " guard" : " guards") + " after " + (q == p ? "you" : p.getName().getString()) + "!").withStyle(ChatFormatting.RED), true);
                 if (s.spawned < cap() && alertUntil(p) > l.getGameTime())
                     later.add(new Wave(w.dim, w.pos, w.culprit, l.getGameTime() + 600, w.site));
             }

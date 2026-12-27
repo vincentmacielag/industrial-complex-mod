@@ -39,12 +39,25 @@ public final class SentryNet {
         @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
     }
 
+    /** 043: one shot of a gun, for everybody near: flash, smoke, shell, case. Any gun may send it, on a block or on a ship. */
+    public record Shot(boolean big, net.minecraft.world.phys.Vec3 muzzle, net.minecraft.world.phys.Vec3 dir, float far, float barrel) implements CustomPacketPayload {
+        public static final Type<Shot> TYPE = new Type<>(Reg.id("gun_shot"));
+        public static final StreamCodec<RegistryFriendlyByteBuf, Shot> CODEC = StreamCodec.of((b, s) -> { b.writeBoolean(s.big); b.writeVec3(s.muzzle); b.writeVec3(s.dir); b.writeFloat(s.far); b.writeFloat(s.barrel); },
+                b -> new Shot(b.readBoolean(), b.readVec3(), b.readVec3(), b.readFloat(), b.readFloat()));
+        @Override public Type<? extends CustomPacketPayload> type() { return TYPE; }
+    }
+    public static double speed(boolean big) { return big ? 6 : 9; }
+    public static void shot(net.minecraft.server.level.ServerLevel lv, boolean big, net.minecraft.world.phys.Vec3 muzzle, net.minecraft.world.phys.Vec3 dir, double far, double barrel) {
+        PacketDistributor.sendToPlayersNear(lv, null, muzzle.x, muzzle.y, muzzle.z, 192, new Shot(big, muzzle, dir, (float) far, (float) barrel));
+    }
+
     public static void register(RegisterPayloadHandlersEvent e) {
         PayloadRegistrar r = e.registrar("1").optional();
         r.playToServer(Cmd.TYPE, Cmd.CODEC, (p, c) -> {
             if (c.player() instanceof ServerPlayer sp && sp.containerMenu instanceof SentryMenu m && m.pos.equals(p.pos())
                     && sp.level().getBlockEntity(p.pos()) instanceof SentryBE be) { be.command(sp, p.action(), p.arg(), p.text()); sendFriends(sp, be); }
         });
+        r.playToClient(Shot.TYPE, Shot.CODEC, (s, c) -> net.indcomplex.client.sentry.GunFx.shot(s.big(), s.muzzle(), s.dir(), s.far(), speed(s.big()), s.barrel()));
         r.playToClient(Friends.TYPE, Friends.CODEC, (p, c) -> net.indcomplex.client.sentry.SentryClient.onFriends(p));
     }
 

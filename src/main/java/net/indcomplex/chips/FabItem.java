@@ -28,6 +28,6 @@ public class FabItem extends AeroPartItem {
         boolean finished = ChipJobs.FAMILIES.stream().anyMatch(f -> id.equals(f.id() + "_wafer") || id.equals(f.id() + "_euv_wafer"));
         if (finished && !Boolean.TRUE.equals(stack.get(net.indcomplex.machine.Machines.INSPECTED.get())))
             tip.add(Component.literal("Inspect it in a CMM Quality Lab before dicing.").withStyle(ChatFormatting.GOLD));
-        if (ChipJobs.SUPPLIES.contains("indcomplex:" + id)) tip.add(Component.literal("Volt & Wire sells it.").withStyle(ChatFormatting.DARK_GRAY));
+        if (ChipJobs.SUPPLIES.contains("indcomplex:" + id)) tip.add(Component.literal("Volt & Wire sells it. A chip fab can also make it.").withStyle(ChatFormatting.DARK_GRAY));
     }
 }

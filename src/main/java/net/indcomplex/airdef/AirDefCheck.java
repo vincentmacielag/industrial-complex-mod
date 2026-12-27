@@ -81,6 +81,7 @@ final class AirDefCheck {
         }
 
         void start() {
+            net.indcomplex.aircombat.AirRules.sure = true;   // 043 jets: this check counts every hit
             force(true);
             fill(X, Y, Z, X + 63, Y, Z + 63, Blocks.STONE);
             pd.deeds.add(land);
@@ -383,12 +384,12 @@ final class AirDefCheck {
             until(300, () -> foe.isRemoved() || foe.health() < hp, () -> {
                 r.check("Automatic hits the enemy", foe.isRemoved() || foe.health() < hp);
                 if (!foe.isRemoved()) away(foe);
-                foe = craft(Vehicles.ATTACK_HELI.get(), X + 170, Y + 60, Z + 8); foe.addTag("indc_raider"); foe.setHealth(foe.maxHealth()); hp = foe.health();
+                foe = craft(Vehicles.HEAVY_HELI.get(), X + 170, Y + 60, Z + 8); foe.addTag("indc_raider"); foe.setHealth(foe.maxHealth()); hp = foe.health();
                 rec(battery).rounds = 8;
                 int[] most = {0};
                 until(1600, () -> { most[0] = Math.max(most[0], AirShots.SHOTS.size()); return foe.isRemoved() || foe.health() <= 0; }, () -> {
                     int used = 8 - rec(battery).rounds;
-                    r.check("the battery goes on until an attack helicopter is down, one round at a time", (foe.isRemoved() || foe.health() <= 0) && used >= 3 && used <= 6 && most[0] == 1, used + " rounds, " + most[0] + " at once, " + foe.health() + " left");
+                    r.check("the battery goes on until a heavy-lift helicopter is down, one round at a time", (foe.isRemoved() || foe.health() <= 0) && used >= 2 && used <= 4 && most[0] == 1, used + " rounds, " + most[0] + " at once, " + foe.health() + " left");
                     r.check("the charter and the player's craft were left alone", civil.health() == c0 && other.health() == o0 && !civil.isRemoved() && !other.isRemoved());
                     say(owner, "mode", "p", battery, "m", 0);
                     if (!foe.isRemoved()) away(foe);
@@ -408,7 +409,7 @@ final class AirDefCheck {
                 r.check("Automatic shoots down a missile that comes at the land", m.isRemoved() && m.tickCount < 155, m.tickCount);
                 say(owner, "mode", "p", battery, "m", 0);
                 AirCrew.test = (s, h) -> false;
-                until(280, () -> AirShots.SHOTS.isEmpty(), () -> byHand(other));
+                until(280, () -> AirShots.SHOTS.isEmpty(), () -> next(AirDef.BATTERY_COOLDOWN + 20, () -> byHand(other)));   // 043 jets: missiles arrive sooner, the launcher still gets ready
             });
         }
         void holdStill(Entity m, Vec3 at) { if (!over && !m.isRemoved()) { m.setPos(at); m.setDeltaMovement(-1, 0, 0); r.after(1, () -> holdStill(m, at)); } }
@@ -538,7 +539,7 @@ final class AirDefCheck {
         void finish() {
             if (over) return;
             over = true;
-            AirDef.testOff = false;
+            AirDef.testOff = false; net.indcomplex.aircombat.AirRules.sure = false;
             AirCrew.test = null;
             lights.run();
             Hooks.charge = was;

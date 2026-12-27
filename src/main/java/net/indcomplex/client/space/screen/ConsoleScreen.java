@@ -30,6 +30,7 @@ public class ConsoleScreen extends Screen {
     ConsoleScreen(BlockPos pos) {
         super(Component.literal("Flight Console"));
         this.pos = pos;
+        ConsoleViews.all().values().forEach(ConsoleViews.View::opened);
     }
 
     void apply(CompoundTag t) {
@@ -85,6 +86,11 @@ public class ConsoleScreen extends Screen {
         if (font.width(note) > w - 12 && my >= ny && my < y + h) g.renderTooltip(font, font.split(Component.literal(note), 260), mx, my);
     }
 
+    /** For the test client: opens the tab with this title. */
+    public boolean press(String title) {
+        for (String id : ConsoleViews.all().keySet()) if (ConsoleViews.all().get(id).title().contains(title)) { tab = id; note = ""; ask(); return true; }
+        return false;
+    }
     @Override public boolean mouseClicked(double mx, double my, int button) {
         int x = left(), y = top(), w = pw(), h = ph();
         if (Ui.over(mx, my, x + w - 46, y + 3, 42)) { onClose(); return true; }

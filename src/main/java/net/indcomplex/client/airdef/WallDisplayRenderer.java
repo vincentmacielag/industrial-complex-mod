@@ -79,7 +79,7 @@ public final class WallDisplayRenderer implements BlockEntityRenderer<WallDispla
         Ground g = ground(be, r);
         float cell = 2f * r / CELLS * s;
         for (int[] run : g.runs) rect(buf, m, cx - r * s + run[0] * cell, cy - r * s + run[1] * cell, cx - r * s + run[2] * cell, cy - r * s + (run[1] + 1) * cell, 0.2f, run[3]);
-        for (int i = 1; i <= 2; i++) ring(buf, m, cx, cy, r * s * i / 2, Float.NaN, 0xFF1D5A3E, x0, y0, x1, y1);
+        for (int i = 1; i <= 2; i++) ring(buf, m, cx, cy, r * s * i / 2, 0, Float.NaN, 0xFF1D5A3E, x0, y0, x1, y1);
         ListTag units = v.getList("units", Tag.TAG_COMPOUND);
         for (Tag t : units) {
             CompoundTag u = (CompoundTag) t;
@@ -87,7 +87,10 @@ public final class WallDisplayRenderer implements BlockEntityRenderer<WallDispla
             AirTypes.Unit kind = AirTypes.at(AirTypes.Unit.values(), u.getInt("u"));
             float ux = cx + d[0] * s, uy = cy + d[1] * s;
             boolean on = working(u);
-            if (kind.radar()) ring(buf, m, ux, uy, (kind == AirTypes.Unit.ARRAY ? AirDef.ARRAY_RANGE : AirDef.DISH_RANGE) * s, kind == AirTypes.Unit.ARRAY ? u.getInt("f") : Float.NaN, on ? 0xFF2FA574 : 0xFF3A4440, x0, y0, x1, y1);
+            if (kind.radar()) {
+                int rng = kind == AirTypes.Unit.STATION ? net.indcomplex.airdef.RadarStation.RANGE : kind == AirTypes.Unit.ARRAY ? AirDef.ARRAY_RANGE : kind == AirTypes.Unit.STOLB_RADAR ? AirDef.STOLB_RADAR_RANGE : AirDef.DISH_RANGE;
+                ring(buf, m, ux, uy, rng * s, u.getInt("f"), AirTypes.half(kind, u.getInt("x")), on ? 0xFF2FA574 : 0xFF3A4440, x0, y0, x1, y1);
+            }
             if (inside(ux, uy, 4, x0, y0, x1, y1)) rect(buf, m, ux - 4, uy - 4, ux + 4, uy + 4, 0.7f, !on ? 0xFF6B7280 : kind.radar() ? 0xFF38BDF8 : 0xFFFB923C);
         }
         int[] dots = v.getIntArray("dots");
@@ -119,8 +122,8 @@ public final class WallDisplayRenderer implements BlockEntityRenderer<WallDispla
         for (int i = 0; i < Math.min(units.size(), units.size() > room ? room - 1 : room); i++) {
             CompoundTag u = units.getCompound(i);
             AirTypes.State s = AirTypes.at(AirTypes.State.values(), u.getInt("s"));
-            boolean radar = u.getInt("x") == 0;
-            String state = switch (s) { case READY -> radar ? "OK" : "Ready"; case NO_POWER -> "No power"; case NO_RADAR -> "No radar"; case EMPTY -> "Empty"; case RELOADING -> "Loading"; case COOLING -> "Wait"; case OFF -> "Off"; case ASLEEP -> "Asleep"; };
+            boolean radar = AirTypes.at(AirTypes.Unit.values(), u.getInt("u")).radar();
+            String state = switch (s) { case READY -> radar ? "OK" : "Ready"; case NO_POWER -> "No power"; case NO_RADAR -> "No radar"; case EMPTY -> "Empty"; case RELOADING -> "Loading"; case COOLING -> "Wait"; case OFF -> "Off"; case ASLEEP -> "Asleep"; case NO_CREW -> "No crew"; };
             int c = s == AirTypes.State.READY ? GOOD : s == AirTypes.State.RELOADING || s == AirTypes.State.COOLING ? WARN : s == AirTypes.State.OFF || s == AirTypes.State.ASLEEP ? DIM : BAD;
             if (i % 2 == 0) rect(buf, m, x, y - 3, W - IN, y + 17, 0.2f, BAR);
             float sw = font.width(state) * 1.5f;
@@ -158,9 +161,9 @@ public final class WallDisplayRenderer implements BlockEntityRenderer<WallDispla
         return g;
     }
 
-    private static void ring(MultiBufferSource buf, Matrix4f m, float x, float y, float r, float yaw, int c, int x0, int y0, int x1, int y1) {
-        boolean all = Float.isNaN(yaw);
-        double from = all ? 0 : yaw - AirDef.ARRAY_HALF_SECTOR, span = all ? 360 : 2 * AirDef.ARRAY_HALF_SECTOR;
+    private static void ring(MultiBufferSource buf, Matrix4f m, float x, float y, float r, float yaw, float half, int c, int x0, int y0, int x1, int y1) {
+        boolean all = Float.isNaN(half) || Float.isNaN(yaw);
+        double from = all ? 0 : yaw - half, span = all ? 360 : 2 * half;
         int n = all ? 72 : 30;
         for (int i = 0; i <= n; i++) {
             double a = Math.toRadians(from + span * i / n);

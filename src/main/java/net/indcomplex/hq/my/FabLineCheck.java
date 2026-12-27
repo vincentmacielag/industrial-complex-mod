@@ -59,6 +59,7 @@ final class FabLineCheck {
     private final Claim c, c2;
     private final Map<BlockPos, MachineType> machines = new LinkedHashMap<>();
     private final Map<Item, Integer> raw = new LinkedHashMap<>();
+    private final Map<Item, Integer> batch = new LinkedHashMap<>();
     private long had;
     private int faults;
     private Order order;
@@ -66,8 +67,22 @@ final class FabLineCheck {
 
     private static final int RX = 34, RZ = 20;
 
-    private FabLineCheck(Checks.Report r, ServerLevel ow) {
-        this.r = r; this.ow = ow;
+    /** Nothing in the chest: one press of Buy missing parts has to bring all of it, silicon as quartz and coal for the arc furnace. */
+    private final boolean buys;
+    private int again;
+
+    /** 0421: the crew makes the fab supplies itself, so plain material is bought; false = as in a fab that cannot: the finished supplies are. */
+    private final boolean site;
+    private final String family;
+    private final int qty;
+    private boolean onWay;
+    /** Notes after the one purchase that still ask for a press. */
+    private String asks = "";
+
+    private FabLineCheck(Checks.Report r, ServerLevel ow, boolean buys, String family, int qty, boolean site) {
+        this.site = site;
+        this.r = r; this.ow = ow; this.buys = buys; this.family = family; this.qty = qty;
+        if (buys) faults = 7;
         BlockPos s = ow.getSharedSpawnPos();
         o = new BlockPos(s.getX() + 3000, 200, s.getZ() + 3000);   // away from spawn: town power would keep the line alive through the cut
         supply = o.offset(-3, 0, 0); crate = o.offset(3, 0, 0);
@@ -76,10 +91,14 @@ final class FabLineCheck {
         c2 = new Claim(Claim.Kind.DEED, PropertyData.get(ow).nextDeed++);
     }
 
-    static void start(Checks.Report r) {
+    static void start(Checks.Report r) { start(r, false, "logic", 64, true); }
+    static void start(Checks.Report r, String family, int qty, boolean site) { start(r, true, family, qty, site); }
+    private boolean logic() { return family.equals("logic"); }
+
+    private static void start(Checks.Report r, boolean buys, String family, int qty, boolean site) {
         if (!Floor.on() || !net.indcomplex.core.Lanes.on("robots") || !net.indcomplex.core.Lanes.on("chips")) { r.check("switched off on this server, not run", true); r.done(); return; }
-        FabLineCheck f = new FabLineCheck(r, r.server.overworld());
-        r.limit(44_000);
+        FabLineCheck f = new FabLineCheck(r, r.server.overworld(), buys, family, qty, site);
+        r.limit(site && buys ? 84_000 : 44_000);
         f.chunks(true);
         f.step(100, f::build);
     }
@@ -98,6 +117,7 @@ final class FabLineCheck {
 
     private void build() {
         if (!r.check("line: the air over spawn is empty", BlockPos.betweenClosedStream(o.offset(-RX, -1, -RZ), o.offset(RX, 7, RZ)).allMatch(ow::isEmptyBlock))) { chunks(false); r.done(); return; }
+        net.indcomplex.chips.FabSite.offForCheck = !site;
         power = Chips.powerForCheck(true);
         had = Bank.balance(p);
         for (BlockPos b : BlockPos.betweenClosed(o.offset(-RX, -1, -RZ), o.offset(RX, -1, RZ))) ow.setBlock(b, Blocks.STONE_BRICKS.defaultBlockState(), 2);
@@ -120,7 +140,7 @@ final class FabLineCheck {
         // the raw supplies of 64 logic chips, from the recipes themselves: what no job here makes is bought
         Map<String, Integer> runs = new LinkedHashMap<>();
         for (String id : List.of("quartz_crucible", "silicon_ingot", "sawn_wafer", "silicon_wafer", "logic_mask_set", "logic_patterned_wafer",
-                "logic_device_wafer", "sputter_target", "logic_wafer", "logic_die_tray")) runs.put(id, 1);
+                "logic_device_wafer", buys && site ? "sputter_target_fab" : "sputter_target", "logic_wafer", "logic_die_tray")) runs.put(id, 1);
         runs.put("polysilicon_rod", 2); runs.put("lead_frame", 4); runs.put("logic_chip", 4);
         Set<Item> made = new HashSet<>();
         for (String id : runs.keySet()) made.add(Jobs.get(id).output().get());
@@ -130,12 +150,28 @@ final class FabLineCheck {
         }
         Container chest = (Container) ow.getBlockEntity(supply);
         int slot = 0;
-        for (var e : raw.entrySet())
+        if (buys && site) {   // each supply from its own on-site job, batches rounded up once
+            for (boolean more = true; more; ) {
+                more = false;
+                for (Item i : List.copyOf(raw.keySet())) {
+                    var way = Jobs.SITE.stream().map(Jobs::get).filter(j -> j.output().get().asItem() == i).findFirst().orElse(null);
+                    if (way == null) continue;
+                    int times = (raw.remove(i) + way.outCount() - 1) / way.outCount();
+                    batch.put(i, way.outCount());
+                    for (Job.Input in : way.inputs()) raw.merge(in.ingredient().getItems()[0].getItem(), in.count() * times, Integer::sum);
+                    more = true;
+                }
+            }
+        } else if (buys) {
+            int mg = raw.remove(item("metallurgical_silicon"));
+            raw.merge(net.minecraft.world.item.Items.QUARTZ, 4 * mg, Integer::sum);
+            raw.merge(net.minecraft.world.item.Items.COAL, 2 * mg, Integer::sum);
+        } else for (var e : raw.entrySet())
             for (int left = e.getValue(); left > 0; left -= e.getKey().getDefaultMaxStackSize())
                 chest.setItem(slot++, new ItemStack(e.getKey(), Math.min(left, e.getKey().getDefaultMaxStackSize())));
-        chest.setItem(slot++, new ItemStack(Machines.CARBIDE_INSERT.get(), 4));
+        if (!buys) chest.setItem(slot++, new ItemStack(Machines.CARBIDE_INSERT.get(), 4));
         EconData.get(r.server).rep.put(p.getUUID(), 100000);
-        Bank.deposit(p, 10_000, "check");
+        Bank.deposit(p, buys ? 1_000_000 : 10_000, "check");
         step(20, this::hire);
     }
 
@@ -152,16 +188,168 @@ final class FabLineCheck {
         if (!r.check("line: the crew is hired", Places.press(p, here(), "floor:all", all).ok() && Floor.crew(p, here()).size() == 5)) { end(); return; }
         step(20, () -> {
             CompoundTag make = new CompoundTag();
-            make.putString("item", "indcomplex:logic_chip");
-            make.putInt("qty", 64);
+            make.putString("item", "indcomplex:" + family + "_chip");
+            make.putInt("qty", qty);
             boolean ok = Places.press(p, here(), "floor:make", make).ok();
             order = OrderManager.get(r.server).orders(p.getUUID()).stream().filter(x -> !x.state.over()).findFirst().orElse(null);
-            if (!r.check("line: 64 logic chips are ordered from the page", ok && order != null)) { end(); return; }
-            away();
-            // the line takes some 20 minutes of game time: run the ticks as fast as they go (every tick is still played), end() stops it
-            r.server.tickRateManager().requestGameToSprint(1_500_000);
-            step(5, () -> watch(0));
+            if (!r.check("line: " + qty + " " + family + " chips are ordered from the page", ok && order != null && order.qty == qty)) { end(); return; }
+            if (buys) step(60, () -> {
+                r.check("fabbuy: the order names what is missing and the button to press", order.note.contains("Missing: ") && order.note.contains("Press Buy missing parts") && !order.note.contains("No manager") && !order.note.contains("no machine makes it") && !order.note.matches(".*You need an? .* for order #.*"), order.note);
+                r.check("fabbuy: the note names a machine that beats an import only where there is an import", site || !family.equals("memory") ? !order.note.contains("than the import") || !site : order.note.contains(" would make the Package Substrate cheaper than the import."), order.note);
+                if (logic() && !site) furnace();
+                else if (site) loaded(() -> { if (once()) go(); else end(); });
+                else if (once()) go(); else end();
+            });
+            else { away(); go(); }
         });
+    }
+
+    /** 0421: right after the crew was loaded it has not looked at its machines yet: nothing is bought then, least of all what it makes itself. */
+    private void loaded(Runnable next) {
+        List<CompoundTag> saved = new ArrayList<>();
+        for (IndustrialNpc n : people()) {
+            CompoundTag t = new CompoundTag();
+            n.saveWithoutId(t);
+            saved.add(t);
+            n.remove(Entity.RemovalReason.UNLOADED_TO_CHUNK);
+        }
+        step(10, () -> {
+            for (CompoundTag t : saved) {
+                IndustrialNpc n = net.indcomplex.world.World.NPC.get().create(ow);
+                n.load(t);
+                ow.addFreshEntity(n);
+            }
+            step(4, () -> {
+                long b0 = Bank.balance(p);
+                var a = net.indcomplex.managerbuy.PartsNow.auto(p, order, 1_000_000);
+                var b = net.indcomplex.managerbuy.PartsNow.press(p, order);
+                r.check("fabbuy: just after loading, before the crew has looked at its machines, nothing is bought and it says why", a.paid() == 0 && Bank.balance(p) == b0 && !b.ok() && b.text().contains("just starting work"), a + " | " + b.text());
+                step(60, next);
+            });
+        });
+    }
+
+    private void go() {
+        // the line takes some 20 minutes of game time: run the ticks as fast as they go (every tick is still played), end() stops it
+        r.server.tickRateManager().requestGameToSprint(1_500_000);
+        step(5, () -> watch(0));
+    }
+
+    /** One press for the price, one to pay: everything the order needs is then on the way. */
+    private boolean once() {
+        long b0 = Bank.balance(p);
+        var ask = net.indcomplex.managerbuy.PartsNow.press(p, order);
+        int from = order.note.indexOf("Missing: "), to = from < 0 ? -1 : order.note.indexOf(". ", from);
+        List<String> other = new ArrayList<>();
+        if (to > 0) for (String x : order.note.substring(from + 9, to).split(", ")) if (!ask.text().contains(x.replaceFirst(" ", "x "))) other.add(x);
+        r.check("fabbuy: the order's note names the parts the button buys", to > 0 && other.isEmpty(), other + " | " + order.note);
+        boolean free = Bank.balance(p) == b0;
+        var paid = net.indcomplex.managerbuy.PartsNow.press(p, order);
+        net.indcomplex.IndComplex.LOG.info("fabbuy {} asked: {} | paid {}: {}", family, ask.text(), b0 - Bank.balance(p), paid.text());
+        String said = ask.text();
+        if (site) {
+            List<String> done = new ArrayList<>();
+            for (Item i : Jobs.SITE.stream().map(j -> Jobs.get(j).output().get().asItem()).distinct().toList()) if (said.contains("x " + net.indcomplex.economy.Prices.nice(net.indcomplex.economy.Prices.idOf(i)))) done.add(i.toString());
+            r.check("fabbuy: the crew makes the supplies, so only their plain material is bought and nothing is imported", done.isEmpty() && !said.contains("(import)"), done + " | " + said);
+            if (logic()) {
+                List<String> wrong = new ArrayList<>();
+                for (var e : raw.entrySet()) if (!said.contains(e.getValue() + "x " + net.indcomplex.economy.Prices.nice(net.indcomplex.economy.Prices.idOf(e.getKey())))) wrong.add(e.toString());
+                r.check("fabbuy: exactly the plain material the recipes add up to", wrong.isEmpty() && said.substring(0, said.indexOf(": ")).split(", ").length == raw.size(), wrong + " | " + said);
+            }
+        } else r.check("fabbuy: without the on-site jobs the finished supplies are bought", said.contains("x " + net.indcomplex.economy.Prices.nice("indcomplex:photoresist")) && !said.contains("Slime"), said);
+        paid(b0 - Bank.balance(p));
+        return r.check("fabbuy: one purchase names and buys all of it, nothing left open", ask.ok() && free && paid.ok() && b0 > Bank.balance(p) && !paid.text().contains("Still open"), ask.text() + " | " + paid.text());
+    }
+
+    /** What the parts cost against what the best buyer pays today for the chips. */
+    private void paid(long cost) {
+        long day = Bank.day(r.server), pay = Math.round(net.indcomplex.economy.Prices.topAny("indcomplex:" + family + "_chip", day) * qty);
+        net.indcomplex.IndComplex.LOG.info("CHIPTABLE {} {} | {} | parts {} | buyer pays {} | crew a day {}", qty, family, site ? "made on site" : "bought", cost, pay, FabRole.Plant.CHIP.roles().stream().mapToLong(x -> x.wage).sum());
+        spent = cost; gets = pay;
+        if (site) r.check("fabbuy: the chips sell for more than their parts cost", cost > 0 && pay > cost, cost + " / " + pay);
+    }
+    private long spent, gets;
+
+    /** Parts and the crew's wages for the time this one order took: does it still earn? */
+    private void wages(int ticks) {
+        long wage = Math.round(FabRole.Plant.CHIP.roles().stream().mapToLong(x -> x.wage).sum() * (ticks / 24000.0));
+        net.indcomplex.IndComplex.LOG.info("CHIPTABLE {} {} | {} | wages for {} ticks {} | left over {}", qty, family, "made on site", ticks, wage, gets - spent - wage);
+        // 0421: what an order of this many pays at the least: the customers' and the board's lowest budget, won against the lowest a rival ever bids (72 %)
+        String id = "indcomplex:" + family + "_chip";
+        long now = Bank.now(r.server), board = net.indcomplex.economy.Contracts.leastBudget(id, qty, now);
+        long client = net.indcomplex.clients.Clients.on() ? Math.round(net.indcomplex.clients.ClientMath.stdUnit(id, Bank.day(r.server), true) * qty) : 0;
+        long won = Math.round((board == 0 ? client : client == 0 ? board : Math.min(board, client)) * 0.72);
+        net.indcomplex.IndComplex.LOG.info("CHIPTABLE {} {} | order pay at least: board {}, customer {}, won at {} | parts {} | wages {} | left {}", qty, family, board, client, won, spent, wage, won - spent - wage);
+        r.check("fabbuy: the lowest order of " + qty + " " + family + " chips pays its parts and the whole crew for all its time, with a tenth left", won * 0.9 >= spent + wage, won + " - " + spent + " - " + wage);
+        long day = FabRole.Plant.CHIP.roles().stream().mapToLong(x -> x.wage).sum();
+        // the whole crew paid for this one order alone comes out about even (the log line above); it must carry its parts and a crew day
+        if (family.equals("memory")) r.check("fabbuy: 48 memory chips earn more than their parts and a crew day", gets > spent + day, gets + " - " + spent + " - " + day);
+    }
+
+    /** Without an arc furnace the silicon is an import; with one its quartz and coal are bought. */
+    private void furnace() {
+        var none = net.indcomplex.managerbuy.PartsNow.press(p, order);
+        r.check("fabbuy: without an arc furnace the silicon itself is imported", none.text().contains("Metallurgical Silicon (import)") && !none.text().contains("Quartz to"), none.text());
+        Container chest = (Container) ow.getBlockEntity(supply);
+        chest.setItem(0, new ItemStack(net.minecraft.world.item.Items.QUARTZ, 64)); chest.setItem(1, new ItemStack(net.minecraft.world.item.Items.COAL, 64));
+        var lies = net.indcomplex.managerbuy.PartsNow.auto(p, order, 0);   // no amount: it only names what it would buy
+        chest.clearContent();
+        r.check("fabbuy: the same with its quartz and coal in the chest", lies.paid() == 0 && lies.why().contains("still to buy: ") && lies.why().contains("x Metallurgical Silicon"), lies);
+        var gears = OrderManager.get(r.server).create(p.getUUID(), net.indcomplex.orders.Order.MANUAL, -1, "indcomplex:spur_gear_set", 4);
+        step(60, () -> {
+            var no = net.indcomplex.managerbuy.PartsNow.press(p, gears);
+            r.check("fabbuy: no machine for the ordered part: the note does not name the button, which buys nothing", !no.ok() && no.text().contains("Nothing was bought") && gears.note.contains("You need a") && !gears.note.contains("Press Buy"), gears.note + " | " + no.text());
+            // imported gear sets are no finished gear sets
+            chest.setItem(0, net.indcomplex.managerbuy.Supplies.importsForCheck(item("spur_gear_set"), 4));
+            step(60, () -> {
+                r.check("fabbuy: imported pieces of the ordered part do not count as made", gears.state == net.indcomplex.orders.Order.State.BLOCKED && count(item("spur_gear_set")) == 4 && ((Container) ow.getBlockEntity(crate)).isEmpty(), gears.state + ": " + gears.note);
+                chest.clearContent();
+                OrderManager.get(r.server).cancel(gears.id);
+                arc();
+            });
+        });
+    }
+
+    private void arc() {
+        BlockPos arc = o.offset(-14, 0, 0);
+        var st = net.indcomplex.metals.Metals.ARC.get().defaultBlockState().setValue(net.indcomplex.machine.MultiblockControllerBlock.FACING, Direction.SOUTH);
+        ow.setBlock(arc, st, 3);
+        net.indcomplex.metals.Metals.ARC.get().setPlacedBy(ow, arc, st, null, ItemStack.EMPTY);
+        step(100, () -> { if (buy()) go(); else end(); });
+    }
+
+    private static Item item(String path) { return net.indcomplex.economy.Prices.item("indcomplex:" + path); }
+
+    private boolean buy() {
+        // a second order behind the first, both without a cutting insert: each names it, the manager buys one for both
+        OrderManager om = OrderManager.get(r.server);
+        var second = om.create(p.getUUID(), net.indcomplex.orders.Order.MANUAL, -1, "indcomplex:logic_chip", 16);
+        if (!r.check("fabbuy: a second order is taken", second != null)) return false;
+        String later = net.indcomplex.managerbuy.PartsNow.press(p, second).text();
+        r.check("fabbuy: the later of two orders names the cutting insert too", later.contains("1x Carbide Insert"), later);
+        long before = Bank.balance(p);
+        int tips = net.indcomplex.managerbuy.Supplies.insertsOfARound(p, order);
+        r.check("fabbuy: the hired manager buys one cutting insert for both orders", tips == 1 && Bank.balance(p) < before, tips + " bought");
+        Bank.deposit(p, before - Bank.balance(p), "check");
+        var some = net.indcomplex.managerbuy.PartsNow.auto(p, second, 300);
+        r.check("fabbuy: the daily purchase buys what its amount allows and names the rest", some.paid() > 0 && some.paid() <= 300 && before - Bank.balance(p) == some.paid() && some.why().contains("still to buy: "), some);
+        var next = net.indcomplex.managerbuy.PartsNow.auto(p, second, 0);
+        r.check("fabbuy: the next round, with nothing left of the amount, still names the rest", next.paid() == 0 && next.why().contains("still to buy: ") && next.why().contains("x "), next);
+        net.indcomplex.managerbuy.Supplies.forget(r.server, p.getUUID(), "p:" + p.getUUID());
+        Bank.deposit(p, before - Bank.balance(p), "check");
+        long b0 = Bank.balance(p);
+        var ask = net.indcomplex.managerbuy.PartsNow.press(p, order);
+        net.indcomplex.IndComplex.LOG.info("fabbuy asked: {}", ask.text());
+        boolean all = ask.ok() && ask.text().contains("Carbide Insert");
+        for (var e : raw.entrySet()) all &= ask.text().contains(e.getValue() + "x " + net.indcomplex.economy.Prices.nice(net.indcomplex.economy.Prices.idOf(e.getKey())));
+        r.check("fabbuy: the first press names every part with its number and takes no money, for an owner who met no shop", all && Bank.balance(p) == b0, ask.text());
+        var paid = net.indcomplex.managerbuy.PartsNow.press(p, order);
+        net.indcomplex.IndComplex.LOG.info("fabbuy paid {}: {}", b0 - Bank.balance(p), paid.text());
+        paid(b0 - Bank.balance(p));
+        later = net.indcomplex.managerbuy.PartsNow.press(p, second).text();
+        r.check("fabbuy: with that insert on its way the later order asks for no other", !later.contains("Insert"), later);
+        om.cancel(second.id);
+        return r.check("fabbuy: the second press pays the price that was named", paid.ok() && b0 > Bank.balance(p) && ask.text().contains(net.indcomplex.economy.Money.fmt(b0 - Bank.balance(p)) + "."), paid.text());
     }
 
     private void away() {
@@ -215,14 +403,21 @@ final class FabLineCheck {
         return b.toString();
     }
 
-    private Item chip() { return Jobs.get("logic_chip").output().get(); }
+    private Item chip() { return item(family + "_chip"); }
 
     private void watch(int ticks) {
-        if (order.state.over() && count(chip()) >= 64) { net.indcomplex.IndComplex.LOG.info("fabline: order finished after {} game ticks", ticks); finish(); return; }
-        if (ticks >= 40000) { r.check("line: the crew finishes the order", false, where()); finish(); return; }
+        onWay |= order.note.contains("On the way: ");
+        if (buys && ticks > 0 && asks.isEmpty() && order.note.contains("Press Buy missing parts")) asks = ticks + ": " + order.note;
+        if (order.state.over() && count(chip()) >= qty) { net.indcomplex.IndComplex.LOG.info("fabline: order finished after {} game ticks", ticks); if (site && buys) wages(ticks); finish(); return; }
+        if (ticks >= (site && buys ? 80_000 : 40_000)) { r.check("line: the crew finishes the order", false, where()); finish(); return; }
         if ((faults & 1) == 0 && running(MachineType.CRYSTAL_PULLER) != null) { faults |= 1; restart(ticks); return; }
         if ((faults & 2) == 0 && running(MachineType.LITHOGRAPHY_CELL) != null) { faults |= 2; cut(ticks); return; }
         if ((faults & 4) == 0 && running(MachineType.PROCESS_CLUSTER) != null) { faults |= 4; broke(ticks); return; }
+        if (buys && ticks % 100 == 0) {   // on the way, in the chest, in the furnace: never bought twice
+            var a = net.indcomplex.managerbuy.PartsNow.auto(p, order, 1_000_000);
+            if (a.paid() > 0) { again++; net.indcomplex.IndComplex.LOG.info("fabbuy bought again at {}: {} {}", ticks, a, where()); }
+            if (ticks % 1000 == 0) net.indcomplex.IndComplex.LOG.info("fabbuy button at {}: {}", ticks, a.why());
+        }
         if (ticks % 1000 == 0) net.indcomplex.IndComplex.LOG.info("fabline at {} ticks, {}", ticks, where());
         step(5, () -> watch(ticks + 5));
     }
@@ -237,6 +432,7 @@ final class FabLineCheck {
             saved.add(t);
             n.remove(Entity.RemovalReason.UNLOADED_TO_CHUNK);
         }
+        int owed = saved.stream().mapToInt(t -> t.getInt("Owed")).max().orElse(0);   // the boss is away: a midnight before this left a day open
         step(10, () -> {
             for (CompoundTag t : saved) {
                 IndustrialNpc n = net.indcomplex.world.World.NPC.get().create(ow);
@@ -247,7 +443,7 @@ final class FabLineCheck {
                 List<IndustrialNpc> back = people();
                 r.check("line: the crew is back after a restart", back.size() == 5 && Floor.crew(p, here()).size() == 5, back.size());
                 r.check("line: ten days out of the world cost one day's wage, not ten", back.stream().allMatch(n -> {
-                    CompoundTag t = new CompoundTag(); n.saveWithoutId(t); return t.getInt("Owed") <= 1; }));
+                    CompoundTag t = new CompoundTag(); n.saveWithoutId(t); return t.getInt("Owed") <= owed + 1; }), "owed before: " + owed);
                 watch(ticks + 60);
             });
         });
@@ -284,11 +480,22 @@ final class FabLineCheck {
     }
 
     private void finish() {
-        r.check("line: restart, power cut and broken machine all happened on the way", faults == 7, faults);
+        if (buys) r.check("fabbuy: nothing was bought a second time", again == 0, again);
+        if (buys) r.check("fabbuy: after that purchase the order never asks for another press", asks.isEmpty(), asks);
+        if (buys) r.check("fabbuy: the order said what was on the way", onWay);
+        else r.check("line: restart, power cut and broken machine all happened on the way", faults == 7, faults);
+        if (!logic()) {
+            r.check("line: from an empty chest and one purchase to " + qty + " " + family + " chips by the crew alone", order.state.over() && count(chip()) == qty, where());
+            end();
+            return;
+        }
         StringBuilder left = new StringBuilder();
         boolean none = true;
         for (Item i : raw.keySet()) { int n = count(i); if (n != 0) { none = false; left.append(' ').append(n).append(' ').append(i); } }
         int chips = count(chip()), wafers = count(Jobs.get("silicon_wafer").output().get()), targets = count(Jobs.get("sputter_target").output().get());
+        List<String> over = new ArrayList<>();
+        batch.forEach((i, n) -> { if (count(i) >= n) over.add(count(i) + " " + i); });
+        r.check("line: of no supply made on site is a whole batch left over", over.isEmpty(), over);
         r.check("line: from raw supplies to 64 chips by the crew alone", order.state.over() && chips == 64, where());
         r.check("line: every item counted once (64 chips, 4 spare wafers, 1 spare target, no raw left)", chips == 64 && wafers == 4 && targets == 1 && none,
                 "chips " + chips + ", wafers " + wafers + ", targets " + targets + ", left:" + left);
@@ -296,6 +503,8 @@ final class FabLineCheck {
     }
 
     private void end() {
+        net.indcomplex.chips.FabSite.offForCheck = false;
+        if (buys) net.indcomplex.managerbuy.Supplies.forget(r.server, p.getUUID(), "p:" + p.getUUID());
         r.server.tickRateManager().stopSprinting();
         if (order != null && !order.state.over()) OrderManager.get(r.server).cancel(order.id);
         for (IndustrialNpc n : people()) n.discard();

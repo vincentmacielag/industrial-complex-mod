@@ -95,6 +95,11 @@ public final class RobotPathing {
         } finally { wide = false; mob.getNavigation().stop(); }
     }
 
+    public static boolean opens(ServerLevel lv, BlockPos p, BlockState s, UUID who) {
+        if (s.getBlock() instanceof DoorBlock && s.getValue(DoorBlock.OPEN) || s.getBlock() instanceof FenceGateBlock && s.getValue(FenceGateBlock.OPEN)) return true;
+        return on() && shut(s) && passable(lv, p, s, who);
+    }
+
     /** Never through another player's door. */
     private static boolean passable(ServerLevel lv, BlockPos p, BlockState s, UUID who) {
         if (who == null) return false;

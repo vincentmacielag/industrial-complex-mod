@@ -221,11 +221,19 @@ public final class ChipOrderCheck {
         if (!done && ticks < 3600) { step(5, () -> watch(byHand, ticks + 5)); return; }
         String where = "order " + order.state + ": " + order.note + " | trays " + count(tray) + ", wafers " + count(wafer) + ", water " + count(water)
                 + " | lab " + (m == null ? "gone" : m.running() + "/" + m.partsMade) + ", pack " + (machine(pack) == null ? "gone" : machine(pack).running() + " " + machine(pack).jobId())
-                + " | " + OrderManager.get(r.server).oldText(owner);
+                + " | " + OrderManager.get(r.server).oldText(owner) + crewSay();
         r.check(who(byHand) + "the order is finished, four trays in the crate", done, where);
         r.check(who(byHand) + (mode == 3 ? "the lab was not needed again" : "the lab was caught at work once"), reloaded == (mode != 3), where);
         r.check(who(byHand) + "every item counted: 4 trays, no wafer or water left over", count(tray) == 4 && count(wafer) == 0 && count(water) == 0, where);
         finish(byHand);
+    }
+
+    /** What each worker says, for a failed line. */
+    private String crewSay() {
+        StringBuilder t = new StringBuilder();
+        for (Entity e : crew) if (e instanceof IndustrialNpc n) t.append(" | ").append(n.role()).append(' ').append(n.blockPosition().subtract(mid).toShortString()).append(": ").append(n.order.status())
+                .append(n.getMainHandItem().isEmpty() ? "" : " [holds " + n.getMainHandItem() + "]");
+        return t.toString();
     }
 
     private void breakLab(int ticks) {

@@ -30,10 +30,14 @@ import java.util.Map;
 public final class DockDef {
     public static final int DEPTH = 10;
     /** size -> {basin length L, basin half width hw, hall length, hall width, max welders} */
-    static final Map<String, int[]> SIZES = Map.of("small", new int[]{100, 11, 60, 34, 6}, "medium", new int[]{124, 14, 80, 40, 10}, "large", new int[]{156, 17, 100, 46, 16});
+    public static final Map<String, int[]> SIZES = Map.of("small", new int[]{100, 11, 60, 34, 6}, "medium", new int[]{124, 14, 80, 40, 10}, "large", new int[]{156, 17, 100, 46, 16});
 
     public final String id, site, nation, name, size;
     public final Direction dir; public Direction vdir; public boolean mirror; public final long price;
+    /** true for player-built coastal shipyards (not prebuilt from drydocks.json). */
+    public boolean dynamic;
+    /** Optional explicit deck Y for player-built coastal shipyards (Integer.MIN_VALUE = use ChunkGate.sea(lv) + 2). */
+    public int deckYOverride = Integer.MIN_VALUE;
     /** drydocks.json: mirror, and new_mirror for the moved spot (same = not turned over). */
     private boolean oldMirror, newMirror;
     /** drydocks.json "clear": {x0, y0, z0, x1, y1, z1} natural forest rocks on the land, taken away before the land check. Only rock goes. */
@@ -44,13 +48,19 @@ public final class DockDef {
     /** drydocks.json: x/z, and new_x/new_z for worlds that had not built the dock when it moved (same as x/z = never moved). */
     private int oldX, oldZ, newX, newZ;
 
-    DockDef(String id, String site, String nation, String name, String size, int x, int z, Direction dir, boolean mirror, long price) {
+    public DockDef(String id, String site, String nation, String name, String size, int x, int z, Direction dir, boolean mirror, long price) {
         this.id = id; this.site = site; this.nation = nation; this.name = name; this.size = size; this.x = x; this.z = z; this.dir = dir; this.mirror = mirror; this.price = price;
+        this.oldX = x; this.oldZ = z; this.newX = x; this.newZ = z; this.oldMirror = mirror; this.newMirror = mirror;
         Direction c = dir.getClockWise();
         this.vdir = mirror ? c.getOpposite() : c;
         int[] s = SIZES.get(size);
         L = s[0]; hw = s[1]; HL = s[2]; HW = s[3]; maxWelders = s[4];
     }
+
+    /** Effective deck Y for this dock (prebuilt docks use world sea level + 2; player coastal yards keep their surveyed shoreline deck Y). */
+    public int deckY(ServerLevel lv) { return deckYOverride != Integer.MIN_VALUE ? deckYOverride : net.indcomplex.core.ChunkGate.sea(lv) + 2; }
+    /** Effective water surface Y for this dock (always deckY - 2). */
+    public int seaY(ServerLevel lv) { return deckY(lv) - 2; }
 
     private void mirror(boolean m) { mirror = m; vdir = m ? dir.getClockWise().getOpposite() : dir.getClockWise(); }
 
@@ -96,7 +106,7 @@ public final class DockDef {
     public String sizeLabel() { return size.substring(0, 1).toUpperCase() + size.substring(1); }
 
     // ------------------------------------------------------------------ registry
-    private static Map<String, DockDef> ALL;
+    static Map<String, DockDef> ALL;
     public static synchronized Map<String, DockDef> all() {
         if (ALL != null) return ALL;
         Map<String, DockDef> m = new LinkedHashMap<>();
@@ -126,8 +136,10 @@ public final class DockDef {
     /** At server start, before anything reads a position: a dock that moved keeps the spot saved for this world. No saved spot yet:
      *  the old one where the dock is built or its lot exists, else the new one. Saved, so it never jumps later. */
     static void settle(ServerLevel ow) {
+        all().values().removeIf(d -> d.dynamic);
         DockData data = DockData.get(ow);
         for (DockDef d : all().values()) {
+            if (d.dynamic) continue;
             d.x = d.oldX; d.z = d.oldZ; d.mirror(d.oldMirror);
             if (d.newX == d.oldX && d.newZ == d.oldZ) continue;
             int[] at = data.spots.get(d.id);
@@ -144,6 +156,14 @@ public final class DockDef {
             d.x = at[0]; d.z = at[1];
             d.mirror(at[0] == d.newX && at[1] == d.newZ ? d.newMirror : d.oldMirror);
         }
+    }
+    public static synchronized void registerDynamic(DockDef d) {
+        d.dynamic = true;
+        all().put(d.id, d);
+    }
+    public static synchronized void unregisterDynamic(String id) {
+        DockDef cur = all().get(id);
+        if (cur != null && cur.dynamic) all().remove(id);
     }
     public static DockDef get(String id) { return all().get(id); }
     public static List<DockDef> list() { return new ArrayList<>(all().values()); }

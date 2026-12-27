@@ -59,6 +59,8 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import net.indcomplex.group.GroupData;
 import net.indcomplex.machine.Job;
+import net.indcomplex.metals.SmeltRecipe;
+import net.indcomplex.metals.Smelters;
 import net.indcomplex.ship.ShipCrateBE;
 import net.indcomplex.storage.ExportDockBE;
 import java.util.List;
@@ -70,7 +72,7 @@ public final class Supplies {
     private Supplies() {}
 
     /** Ticks from buying to the goods being in the chest. */
-    static final long LEAD = 2400;
+    public static final long LEAD = 2400;
     private static final long[] STEPS = {0, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000};
 
     public static boolean on() { return Lanes.on("managerbuy") && Crew.on(); }
@@ -79,8 +81,15 @@ public final class Supplies {
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> {
             if (e.getServer().getTickCount() % 40 == 13) arrive(e.getServer(), Bank.now(e.getServer()));
         });
+        // an imported block that was put down and broken again would be a fresh one
+        NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.entity.player.PlayerInteractEvent.RightClickBlock e) -> {
+            if (!(e.getItemStack().getItem() instanceof net.minecraft.world.item.BlockItem) || !isImport(e.getItemStack())) return;
+            e.setUseItem(net.neoforged.neoforge.common.util.TriState.FALSE);
+            if (!e.getLevel().isClientSide) e.getEntity().displayClientMessage(Component.literal("Imported parts are for building things, they can't be placed."), true);
+        });
         net.indcomplex.core.Checks.add("managerbuy", SupplyCheck::run);
         net.indcomplex.core.Checks.add("crateroom", SupplyCheck::crateroom);
+        net.indcomplex.core.Checks.add("partsbuy", PartsCheck::run);
     }
 
     // ------------------------------------------------------------------ shops
@@ -89,13 +98,29 @@ public final class Supplies {
     /** Materials, parts and tooling only: never a machine, a vehicle or a weapon. */
     static boolean allowed(Item item) {
         String id = Prices.idOf(item), cat = Prices.cat(id), path = Prices.path(id);
-        return Prices.priced(id) && !cat.isEmpty() && !cat.equals(Prices.MACHINE) && !cat.equals("ARMS") && !cat.equals("BOUGHT")   // robots and planes
-                && !path.matches("car_.*|.*_truck|.*_robot|.*_drone|.*_plane|.*_sword|manpads.*");
+        return Prices.priced(id) && !cat.isEmpty() && !cat.equals(Prices.MACHINE) && !cat.equals("ARMS") && (!cat.equals(Prices.BOUGHT) || !(item instanceof net.minecraft.world.item.BlockItem) && input(item))   // robots and planes stay out, what a job takes (photoresist, wiring) is material
+                && !path.matches(NEVER) && usable(item);
     }
+
+    private static final Map<Item, Boolean> USABLE = new HashMap<>();
+    /** 0421: does every job that lists it take the piece as it is delivered? A finished wafer comes without a grade and without the Quality Lab's stamp, so it is never sold: the order names the machine that makes it. */
+    public static boolean usable(Item item) {
+        return USABLE.computeIfAbsent(item, i -> {
+            ItemStack bought = goods(i, 1, true);
+            for (Job j : Jobs.all()) for (Job.Input in : j.inputs()) if (items(in.ingredient()).contains(i) && !in.ingredient().test(bought)) return false;
+            return true;
+        });
+    }
+    private static final String NEVER = "car_.*|.*_truck|.*_robot|.*_drone|.*_plane|.*_sword|manpads.*";
 
     /** The day the shops' goods and prices are read for: today, or the day a self-check picked (some goods are only on sale on some days). */
     static long testDay = -1;
     static long marketDay(MinecraftServer s) { return testDay >= 0 ? testDay : Bank.day(s); }
+
+    /** A plain supply shop on the Market: buying here works without having met it. Traders have to be met first. */
+    private static boolean ordinary(String sup) {
+        return !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup) && Companies.get(sup) != null && Companies.get(sup).kind() == Companies.Kind.SUPPLIER;
+    }
 
     static Offer offer(ServerPlayer boss, UUID owner, Item item, int n) {
         if (!allowed(item)) return null;
@@ -105,26 +130,180 @@ public final class Supplies {
         long day = marketDay(s);
         double factor = (Hooks.hasPerk.has(boss, "comms") ? 1.0 : 1.10) + (MarketEvents.has(day, MarketEvents.Type.PORT_CLOSURE) ? 0.15 : 0);
         Offer best = null;
-        for (String sup : Catalog.suppliers()) {
-            if (net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup) || !d.isKnown(owner, sup) && !d.isKnown(boss.getUUID(), sup)) continue;
+        if (!noShops) for (String sup : Catalog.suppliers()) {
+            if (net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup) || !ordinary(sup) && !d.isKnown(owner, sup) && !d.isKnown(boss.getUUID(), sup)) continue;
             if (d.tier(boss.getUUID()) < Catalog.tierReq(sup)) continue;
             long u = Catalog.unit(sup, id, day, n);
             if (u <= 0) continue;
+            if (Prices.cat(id).equals(Prices.BOUGHT)) u = Math.max(u, (long) Math.ceil(Prices.topAny(id, day) * 1.06));   // no trader anywhere pays more for it than it costs here
             long price = Math.round(u * (double) n * factor);
             if (best == null || price < best.price) best = new Offer(sup, Companies.get(sup).name(), price);
         }
         if (best == null) {   // 040 parity2: base metals never run out for the supply buyer, only the price is higher
             double each = wholesale(id, day);
-            if (each > 0) best = new Offer(WHOLESALE, "Metal wholesaler", (long) Math.ceil(each * n * factor));
+            if (each > 0) best = new Offer(WHOLESALE, id.equals(EPOXY) ? "Resin wholesaler" : "Metal wholesaler", (long) Math.ceil(each * n * factor));
+        }
+        if (best == null) {
+            double each = imported(s, item, day);
+            if (each > 0) best = new Offer(IMPORT, "Import", (long) Math.ceil(each * n * factor));
         }
         return best;
     }
 
+    static final String IMPORT = "import";
+    private static final String MARK = "indc_import";
+
+    /** Bought as an import: jobs take it, orders do not (they would pay their fee for no work). */
+    public static boolean isImport(ItemStack x) {
+        var d = x.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA);
+        return d != null && d.contains(MARK);
+    }
+
+    /** n of a bought item, an import with its mark. Vanilla things need none: no order asks for them. */
+    static ItemStack goods(Item item, int n, boolean imported) {
+        ItemStack x = new ItemStack(item, n);
+        if (imported && Prices.idOf(item).startsWith("indcomplex:")) mark(x, true);
+        return x;
+    }
+    /** Puts the import mark on a stack, or takes it off a copy that is only compared. */
+    public static void mark(ItemStack x, boolean imported) {
+        if (!imported) {
+            if (isImport(x)) { x.remove(net.minecraft.core.component.DataComponents.CUSTOM_DATA); x.set(net.minecraft.core.component.DataComponents.LORE, net.minecraft.world.item.component.ItemLore.EMPTY); }   // the item has empty lore by itself: "removed" would keep it from stacking
+            return;
+        }
+        CompoundTag t = new CompoundTag();
+        t.putBoolean(MARK, true);
+        x.set(net.minecraft.core.component.DataComponents.CUSTOM_DATA, net.minecraft.world.item.component.CustomData.of(t));
+        x.set(net.minecraft.core.component.DataComponents.LORE, new net.minecraft.world.item.component.ItemLore(List.of(Component.literal("Imported: for building things, orders do not take it"))));
+    }
+
+    /** 043 chain: n pieces as a shop delivers them, in full stacks. */
+    public static List<ItemStack> parcel(Item item, int n, String shop) {
+        List<ItemStack> out = new ArrayList<>();
+        boolean imp = "Import".equals(shop) || net.indcomplex.defense.industry.PartsDesk.SHOP_NAME.equals(shop);
+        for (int max = new ItemStack(item).getMaxStackSize(); n > 0; n -= max) out.add(goods(item, Math.min(n, max), imp));
+        return out;
+    }
+
+    public static ItemStack importsForCheck(Item item, int n) { return goods(item, n, true); }
+
+    public static boolean sold(MinecraftServer s, UUID owner, Item item) {
+        ServerPlayer p = s.getPlayerList().getPlayer(owner);
+        if (p != null) return offer(p, owner, item, 1) != null;
+        String id = Prices.idOf(item);
+        long day = marketDay(s);
+        return imported(s, item, day) > 0 || allowed(item) && (wholesale(id, day) > 0
+                || Catalog.suppliers().stream().anyMatch(x -> !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(x) && ordinary(x) && Catalog.tierReq(x) <= 0 && Catalog.unit(x, id, day, 1) > 0));
+    }
+    private static Offer cost(MinecraftServer s, UUID owner, Item item, int n) {
+        ServerPlayer p = s.getPlayerList().getPlayer(owner);
+        if (p != null) return offer(p, owner, item, n);
+        String id = Prices.idOf(item);
+        long day = marketDay(s);
+        double best = 0;
+        if (allowed(item)) {
+            if (!noShops) for (String x : Catalog.suppliers()) {
+                if (net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(x) || !ordinary(x) || Catalog.tierReq(x) > 0) continue;
+                double u = Catalog.unit(x, id, day, n);
+                if (u > 0 && (best == 0 || u < best)) best = u;
+            }
+            if (best == 0) best = wholesale(id, day);
+        }
+        String from = best > 0 ? "" : IMPORT;
+        if (best == 0) best = imported(s, item, day);
+        return best <= 0 ? null : new Offer(from, "", (long) Math.ceil(best * n));
+    }
+
+    public static long importCost(MinecraftServer s, UUID owner, Item item, int n) {
+        Offer f = cost(s, owner, item, n);
+        return f != null && f.sup.equals(IMPORT) ? f.price : 0;
+    }
+
+    /** 0421: would the material of this job for n pieces cost less than so much? */
+    public static boolean cheaper(MinecraftServer s, UUID owner, Job j, int n, long than) {
+        long all = 0;
+        for (Job.Input in : j.inputs()) {
+            long low = Long.MAX_VALUE;
+            for (Item i : items(in.ingredient())) {
+                Offer f = cost(s, owner, i, in.count() * ((n + j.outCount() - 1) / j.outCount()));
+                if (f != null && f.price < low) low = f.price;
+            }
+            if (low == Long.MAX_VALUE) return false;
+            all += low;
+        }
+        return all < than;
+    }
+    /** Self-check: as on a day no shop has anything. */
+    static boolean noShops;
+
+    /** One way to use a part up: a job, a furnace or a recipe, with every input and how many of it. */
+    record Use(String name, Item out, int n, List<Map.Entry<List<Item>, Integer>> in) {
+        /** The share of what is made that one x stands for, by the list prices of all inputs. */
+        double share(Item x) {
+            double all = 0;
+            for (var e : in) all += e.getValue() * (e.getKey().contains(x) ? worth(x) : e.getKey().stream().mapToDouble(Supplies::worth).min().orElse(0));
+            return all <= 0 ? 0 : n * worth(x) / all;
+        }
+    }
+    private static Map<Item, List<Use>> uses = Map.of();
+    private static Object usesOf;
+    private static final Map<Item, Double> IMPORTS = new HashMap<>();
+    private static long importDay = Long.MIN_VALUE;
+
+    static Map<Item, List<Use>> uses(MinecraftServer s) {
+        if (usesOf == s.getRecipeManager()) return uses;
+        List<Use> all = new ArrayList<>();
+        for (Job j : Jobs.all()) all.add(new Use(j.id(), j.output().get().asItem(), j.outCount(), j.inputs().stream().map(x -> Map.entry(items(x.ingredient()), x.count())).toList()));
+        for (SmeltRecipe r : Smelters.ALL) all.add(new Use(r.id(), r.output().get(), r.outCount(), r.inputs().stream().map(x -> Map.entry(x.items(), x.count)).toList()));
+        for (var h : s.getRecipeManager().getRecipes()) {
+            ItemStack out = h.value().getResultItem(s.registryAccess());
+            if (!out.isEmpty()) all.add(new Use("craft " + h.id(), out.getItem(), out.getCount(), h.value().getIngredients().stream().filter(x -> !x.isEmpty()).map(x -> Map.entry(items(x), 1)).toList()));
+        }
+        Map<Item, List<Use>> by = new HashMap<>();
+        for (Use u : all) {
+            Set<Item> in = new LinkedHashSet<>();
+            u.in.forEach(e -> in.addAll(e.getKey()));
+            for (Item i : in) by.computeIfAbsent(i, k -> new ArrayList<>()).add(u);
+        }
+        uses = by; usesOf = s.getRecipeManager();
+        USABLE.clear();
+        IMPORTS.clear();
+        return by;
+    }
+
+    private static List<Item> items(net.minecraft.world.item.crafting.Ingredient i) { return java.util.Arrays.stream(i.getItems()).map(ItemStack::getItem).toList(); }
+
+    static double worth(Item i) { String id = Prices.idOf(i); return Math.max(Prices.base(id), Prices.vanillaValue(id)); }
+
+    /** The most anybody pays for one: a buyer, or somebody at a counter at list price. */
+    static double pays(Item i, long day) { return Math.max(worth(i), Prices.topAny(Prices.idOf(i), day)); }
+
+    /** Never a finished weapon, vehicle or robot, a machine, or anything no job takes. */
+    static boolean importable(Item item) {
+        String id = Prices.idOf(item), cat = Prices.cat(id);
+        return (input(item) || item instanceof MachineItems.InsertItem) && worth(item) > 0 && !cat.equals(Prices.MACHINE) && !cat.equals("ARMS")
+                && !(cat.equals(Prices.BOUGHT) && item instanceof net.minecraft.world.item.BlockItem) && !Prices.path(id).matches(NEVER) && !Prices.path(id).matches(ARMED) && usable(item);
+    }
+    private static final String ARMED = ".*(warhead|missile|torpedo|bomb|rifle|carbine|pistol|shotgun|minigun|grenade|ammo|_shells|rail_slug|artillery|mortar|_jet|airliner|helicopter|spacecraft|satellite|orbital_rocket).*";
+
+    /** One imported piece: half above list price, and a fifth above what anybody pays for it or for its share of anything made of it. 0 = not imported. */
+    static double imported(MinecraftServer s, Item item, long day) {
+        if (!on() || !importable(item)) return 0;
+        List<Use> in = uses(s).getOrDefault(item, List.of());
+        if (importDay != day) { IMPORTS.clear(); importDay = day; }
+        return IMPORTS.computeIfAbsent(item, i -> {
+            double top = pays(i, day);
+            for (Use u : in) top = Math.max(top, u.share(i) * pays(u.out, day));
+            return Math.max(worth(i) * 1.5, top * 1.2);
+        });
+    }
+
     // 040 parity2: below
-    private static final String WHOLESALE = "metal_wholesaler";
+    private static final String WHOLESALE = "metal_wholesaler", EPOXY = "indcomplex:epoxy_resin";
     /** Metal -> what it is melted or packed into, "id:how many of the metal one takes": nobody may pay more for that than the metal costs. */
     private static final Map<String, List<String>> METALS = Map.ofEntries(
             Map.entry("minecraft:coal", List.of()),   // every furnace burns it
+            Map.entry(EPOXY, List.of()),   // every chip takes it, and its only shop is in person with 12 a day: at an import's price no chip would pay
             Map.entry("minecraft:iron_ingot", List.of("minecraft:iron_block:9", "indcomplex:steel_ingot:1")), Map.entry("minecraft:copper_ingot", List.of("minecraft:copper_block:9")),
             Map.entry("minecraft:gold_ingot", List.of("minecraft:gold_block:9")), Map.entry("indcomplex:steel_ingot", List.of("indcomplex:steel_block:9")),
             Map.entry("indcomplex:aluminum_ingot", List.of("indcomplex:aluminum_block:9")), Map.entry("indcomplex:titanium_ingot", List.of("indcomplex:titanium_block:9")),
@@ -151,23 +330,173 @@ public final class Supplies {
         Offer f = n <= 0 ? null : offer(boss, owner, item, n);
         return f == null ? null : new Quote(f.price, f.shop);
     }
+    /** 043 defense_industry: quote with contract-scoped Parts Desk fallback for signed country defense contracts. */
+    public static Quote quoteForContract(ServerPlayer boss, UUID owner, int contractId, Item item, int n) {
+        Quote base = quote(boss, owner, item, n);
+        if (contractId >= 0 && boss != null) {
+            ContractBoard.Contract c = ContractBoard.get(boss.server).find(contractId);
+            if (c != null && net.indcomplex.defense.industry.DefenseContracts.ours(c)) {
+                Quote desk = net.indcomplex.defense.industry.PartsDesk.quote(boss.server, c, item, n);
+                if (desk != null && (base == null || desk.price() < base.price())) return desk;
+            }
+        }
+        return base;
+    }
     /** Why quote() has nothing. */
     public static String why(MinecraftServer s, Item item) { return source(s, item); }
 
-    /** Why nothing can be bought of it, and where else it comes from. */
+    static final String SILICON = "indcomplex:metallurgical_silicon";
+
+    record Needs(OrderManager.Shortage sh, Map<Integer, Integer> melts, String lacks) {
+        /** What stays to be done by hand for this order, "" = nothing. */
+        String todo(OrderManager.Lack l) {
+            String out = melts.containsKey(l.order()) && !lacks.isEmpty() ? "To melt the Metallurgical Silicon: " + lacks + "." : "";
+            return l.idle().isEmpty() ? out : (out.isEmpty() ? "" : out + " ") + "Nobody works at the " + l.idle() + ": hire a worker for it or send a robot.";
+        }
+    }
+
+    /** {@link OrderManager#shortage}, with the raw material of what no shop sells and the fab crew melts (silicon) in place of the part. null = nothing can be seen.
+     *  self = bought without asking: silicon whose material is there is then not imported for a mere power cut. */
+    static Needs needs(ServerPlayer boss, UUID owner, Map<Item, Integer> coming, boolean self) {
+        OrderManager.Shortage sh = OrderManager.get(boss.server).shortage(owner, coming, i -> offer(boss, owner, i, 1) != null);
+        if (sh == null) return null;
+        Item mg = item(SILICON);
+        Map<Integer, Integer> melts = new HashMap<>();
+        if (!net.indcomplex.chips.FabCrew.on() || sh.orders().stream().noneMatch(l -> l.missing().containsKey(mg))) return new Needs(sh, melts, "");
+        var melt = net.indcomplex.chips.FabCrew.melt(boss.server, owner);
+        Offer shop = offer(boss, owner, mg, 1);
+        if (shop != null && !shop.sup.equals(IMPORT)) return new Needs(sh, melts, "");
+        boolean cut = self && melt.lacks().startsWith("give ");   // only the power is off
+        boolean can = melt.lacks().isEmpty() || cut;
+        int made = melt.made() + (cut ? melt.cold() : 0);
+        Map<Item, Integer> left = new HashMap<>(sh.left());
+        List<SmeltRecipe> ways = Smelters.ALL.stream().filter(r -> r.output().get() == mg).toList();
+        for (OrderManager.Lack l : sh.orders()) {
+            if (!l.blockers().isEmpty() || !l.missing().containsKey(mg)) continue;
+            int n = l.missing().get(mg);
+            melts.put(l.order(), n);
+            int ready = Math.min(n, made);
+            made -= ready; n -= ready;
+            if (!can) {   // nobody or nothing to melt it, whatever lies there: the silicon itself is imported
+                melts.remove(l.order());
+                if (n > 0) l.missing().put(mg, n); else l.missing().remove(mg);
+                continue;
+            }
+            for (SmeltRecipe r : ways) {   // material that lies there or is on the way
+                int units = (n + r.outCount() - 1) / r.outCount();
+                for (SmeltRecipe.In in : r.inputs()) units = Math.min(units, in.items().stream().mapToInt(i -> left.getOrDefault(i, 0)).max().orElse(0) / in.count);
+                if (units <= 0) continue;
+                for (SmeltRecipe.In in : r.inputs()) {
+                    Item most = in.items().stream().max(Comparator.comparingInt(i -> left.getOrDefault(i, 0))).orElseThrow();
+                    left.merge(most, -in.count * units, Integer::sum);
+                }
+                n -= units * r.outCount();
+            }
+            if (n <= 0) { l.missing().remove(mg); continue; }
+            if (cut) {   // its material is not all there either: the rest is imported
+                if (n == l.missing().put(mg, n)) melts.remove(l.order());
+                continue;
+            }
+            Map<Item, Integer> best = null;
+            long price = Long.MAX_VALUE;
+            for (SmeltRecipe r : ways) {
+                Map<Item, Integer> buy = new LinkedHashMap<>();
+                long cost = 0;
+                for (SmeltRecipe.In in : r.inputs()) {
+                    int want = in.count * ((n + r.outCount() - 1) / r.outCount());
+                    Item kind = null;
+                    long low = Long.MAX_VALUE;
+                    for (Item i : in.items()) {
+                        int lack = Math.max(0, want - left.getOrDefault(i, 0));
+                        Offer f = lack == 0 ? null : offer(boss, owner, i, lack);
+                        long c = lack == 0 ? 0 : f == null ? Long.MAX_VALUE : f.price;
+                        if (c < low) { low = c; kind = i; }
+                    }
+                    if (kind == null) { buy = null; break; }
+                    buy.put(kind, want);
+                    cost += low;
+                }
+                if (buy != null && cost < price) { best = buy; price = cost; }
+            }
+            if (best == null) { melts.remove(l.order()); l.missing().put(mg, n); continue; }   // its material cannot be had: imported
+            l.missing().remove(mg);
+            best.forEach((i, want) -> {
+                int have = Math.min(want, left.getOrDefault(i, 0));
+                left.merge(i, -have, Integer::sum);
+                if (want > have) l.missing().merge(i, want - have, Integer::sum);
+            });
+        }
+        return new Needs(sh, melts, melt.lacks());
+    }
+
+    static Item insert(ServerPlayer boss, UUID owner, int level) {
+        Item best = null;
+        long price = Long.MAX_VALUE;
+        for (Item i : List.of(item("indcomplex:carbide_insert"), item("indcomplex:ceramic_insert"), item("indcomplex:cbn_insert"))) {
+            Offer f = i instanceof MachineItems.InsertItem ins && ins.level >= level ? offer(boss, owner, i, 1) : null;
+            if (f != null && f.price < price) { best = i; price = f.price; }
+        }
+        return best;
+    }
+
+    /** Why nothing can be bought of it, and where else it comes from. Only true reasons. */
     static String source(MinecraftServer s, Item item) {
         String name = Prices.nice(Prices.idOf(item)), id = Prices.idOf(item);
-        for (String sup : Catalog.suppliers())
-            if (allowed(item) && !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup) && Catalog.sells(sup, id, marketDay(s)))
-                return name + ": meet " + Companies.get(sup).name() + " in town first, or bring it yourself.";
+        long day = marketDay(s);
+        String shop = "", meet = "", person = "";
+        for (String sup : Catalog.suppliers()) {
+            if (!Catalog.sells(sup, id, day)) continue;
+            String who = Companies.get(sup).name();
+            if (net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup)) person = who;
+            else if (Catalog.tierReq(sup) > 0) shop = who + " sells it only to a " + EconData.TIER_NAMES[Catalog.tierReq(sup)] + " or better. Do more orders to raise your reputation.";
+            else if (!ordinary(sup)) meet = who;
+            else shop = who + " sells it.";
+        }
+        if (!allowed(item) && !shop.isEmpty()) return name + " is not bought for an order (no machines, robots, vehicles or weapons). Buy it yourself on the Market: " + shop;
+        if (!shop.isEmpty()) return name + ": " + shop;
+        if (!meet.isEmpty()) return name + ": meet " + meet + " in person first, or bring it yourself.";
         Set<String> by = new LinkedHashSet<>();
         for (MachineType t : MachineType.values())
             if (by.size() < 2 && Jobs.forMachine(t).stream().anyMatch(j -> j.output().get() == item)) by.add(t.display);
-        return "No shop on the Market sells " + name + (by.isEmpty() ? ": it comes from your mine, well or an in-person trader." : ": make it on a " + String.join(" or ", by) + ".");
+        String no = "No shop on the Market sells " + name + ": ";
+        Set<String> melt = new LinkedHashSet<>();
+        for (SmeltRecipe r : Smelters.ALL) if (melt.size() < 2 && r.output().get() == item)
+            melt.add("in the " + r.furnace().display + " from " + String.join(" and ", r.inputs().stream().map(in -> Prices.nice(Prices.idOf(in.items().get(0)))).toList()));
+        // 0421: silicon has both, a chip fab's own furnace and the arc furnace
+        if (!by.isEmpty()) return no + "make it on a " + String.join(" or ", by) + (melt.isEmpty() ? "" : ", or melt it " + String.join(", or ", melt)) + ".";
+        if (!melt.isEmpty()) return no + "melt it " + String.join(", or ", melt) + ".";
+        if (!person.isEmpty()) return no + "buy it in person at " + person + ".";
+        if (Prices.path(id).matches("raw_.*|.*_ore|crushed_.*")) return no + "it comes out of a mine.";
+        if (id.equals("indcomplex:crude_oil_barrel")) return no + "it comes out of an oil well.";
+        if (crafted(s, item)) return no + "craft it yourself.";
+        return no + (id.startsWith("minecraft:") ? "gather it yourself." : "you have to bring it yourself.");
+    }
+
+    /** Has it a recipe at a crafting table, a vanilla furnace or a stonecutter? */
+    static boolean crafted(MinecraftServer s, Item item) {
+        return s.getRecipeManager().getRecipes().stream().anyMatch(r -> r.value().getResultItem(s.registryAccess()).is(item));
     }
 
     /** For the self-check: how many lines the manager's shopping list of bought things has. */
     public static int boughtLines(MinecraftServer s, String account) { return SupplyData.get(s).of(account).bought.size(); }
+    public static int insertsOfARound(ServerPlayer p, Order o) {
+        MinecraftServer s = p.server;
+        ManageData m = ManageData.get(s);
+        SupplyData data = SupplyData.get(s);
+        String account = accountOf(m, data, o);
+        ManageData.Hire h = new ManageData.Hire();
+        h.id = m.nextId++; h.role = StaffRole.MANAGER.name(); h.name = "Check";
+        m.of(account).staff.add(h);
+        data.of(account).budget = 1_000_000;
+        try {
+            round(p, account);
+            return data.parcels.stream().filter(x -> x.owner.equals(o.owner) && item(x.item) instanceof MachineItems.InsertItem).mapToInt(x -> x.count).sum();
+        } finally {
+            m.of(account).staff.remove(h);
+            m.setDirty();
+            forget(s, o.owner, account);
+        }
+    }
     /** For the self-check: forgets this made-up owner's buying. */
     public static void forget(MinecraftServer s, UUID owner, String account) {
         SupplyData data = SupplyData.get(s);
@@ -187,19 +516,111 @@ public final class Supplies {
             arrive = Math.max(arrive, p.arrive);
         }
         List<String> here = new ArrayList<>(), later = new ArrayList<>();
+        String melted = "";
         for (var e : missing.entrySet()) {
+            if (Prices.idOf(e.getKey()).equals(SILICON) && coming.getOrDefault(e.getKey(), 0) < e.getValue()
+                    && net.indcomplex.chips.FabCrew.on() && net.indcomplex.chips.FabCrew.melt(s, o.owner).lacks().isEmpty()) {   // its quartz and coal are bought, the crew melts it
+                melted = " Your Crystal Grower melts " + e.getValue() + "x Metallurgical Silicon.";
+                continue;
+            }
             String name = Prices.nice(Prices.idOf(e.getKey()));
             int n = Math.min(e.getValue(), coming.getOrDefault(e.getKey(), 0));
             if (n > 0) here.add(n + "x " + name);
             if (n >= e.getValue()) continue;
-            if (!allowed(e.getKey()) || Catalog.suppliers().stream().noneMatch(sup -> !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup)
-                    && Catalog.unit(sup, Prices.idOf(e.getKey()), marketDay(s), 1) > 0) && wholesale(Prices.idOf(e.getKey()), marketDay(s)) <= 0) return "";
+            if (imported(s, e.getKey(), marketDay(s)) <= 0 && (!allowed(e.getKey()) || Catalog.suppliers().stream().noneMatch(sup -> !net.indcomplex.core.Shops.IN_PERSON_ONLY.contains(sup)
+                    && Catalog.unit(sup, Prices.idOf(e.getKey()), marketDay(s), 1) > 0) && wholesale(Prices.idOf(e.getKey()), marketDay(s)) <= 0)) return "";
             later.add((e.getValue() - n) + "x " + name);
         }
         String out = Order.WAITING + ":";
         if (!here.isEmpty()) out += " " + String.join(", ", here) + (arrive > now ? ", here in about " + ((arrive - now + 1199) / 1200) + " min." : ", arrived, waiting for room in a chest.");
         if (!later.isEmpty()) out += " Your manager still has to order " + String.join(", ", later) + ".";
+        return out + melted;
+    }
+
+    /** What has been paid for and is not in a chest yet, for all this owner's orders together. */
+    public static Map<Item, Integer> coming(MinecraftServer s, UUID owner) {
+        Map<Item, Integer> out = new HashMap<>();
+        for (SupplyData.Parcel p : SupplyData.get(s).parcels) if (p.owner.equals(owner)) out.merge(item(p.item), p.count, Integer::sum);
         return out;
+    }
+
+    /** What the arc furnaces and the material for silicon still give, over all orders of one look. */
+    public static final class Pot {
+        private net.indcomplex.chips.FabCrew.Melt melt;
+        private int made;
+        private final Map<Item, Integer> used = new HashMap<>();
+        private int lies(Map<Item, Integer> stock, Item i) { return Math.max(0, stock.getOrDefault(i, 0) - used.getOrDefault(i, 0)); }
+    }
+
+    /**
+     * "On the way: 8x Mask Blank, about 2 min." Takes what is coming off lacks and off coming, so the next order does not count it again. "" = nothing for this one.
+     * With a pot also the silicon the crew melts, from what is in the furnace, in stock and on the way (as {@link #needs} counts it).
+     */
+    public static String onTheWay(MinecraftServer s, UUID owner, Map<Item, Integer> lacks, java.util.Collection<String> problems, Map<Item, Integer> coming, Map<Item, Integer> stock, Pot pot) {
+        Item mg = item(SILICON);
+        if (coming.isEmpty() && (pot == null || !lacks.containsKey(mg))) return "";
+        List<String> here = new ArrayList<>();
+        Set<Item> kinds = new java.util.HashSet<>();
+        for (var it = lacks.entrySet().iterator(); it.hasNext(); ) {
+            var e = it.next();
+            int n = Math.min(e.getValue(), coming.getOrDefault(e.getKey(), 0));
+            if (n <= 0) continue;
+            here.add(n + "x " + Prices.nice(Prices.idOf(e.getKey())));
+            kinds.add(e.getKey());
+            coming.merge(e.getKey(), -n, Integer::sum);
+            if (n == e.getValue()) it.remove(); else e.setValue(e.getValue() - n);
+        }
+        String melts = "";
+        if (pot != null && lacks.containsKey(mg)) {
+            if (pot.melt == null) {
+                pot.melt = net.indcomplex.chips.FabCrew.on() ? net.indcomplex.chips.FabCrew.melt(s, owner) : new net.indcomplex.chips.FabCrew.Melt(0, "switched off", 0);
+                pot.made = pot.melt.made();
+            }
+            int all = lacks.get(mg), n = Math.max(0, all - pot.made);
+            pot.made -= all - n;
+            int bare = n;   // without the melting
+            for (SmeltRecipe r : Smelters.ALL) {
+                if (r.output().get() != mg || n <= 0) continue;
+                int units = (n + r.outCount() - 1) / r.outCount();
+                for (SmeltRecipe.In in : r.inputs()) units = Math.min(units, in.items().stream().mapToInt(i -> pot.lies(stock, i) + coming.getOrDefault(i, 0)).max().orElse(0) / in.count);
+                if (units <= 0) continue;
+                for (SmeltRecipe.In in : r.inputs()) {
+                    Item i = in.items().stream().max(Comparator.comparingInt(x -> pot.lies(stock, x) + coming.getOrDefault(x, 0))).orElseThrow();
+                    int want = in.count * units, lies = Math.min(want, pot.lies(stock, i));
+                    pot.used.merge(i, lies, Integer::sum);
+                    if (want == lies) continue;
+                    here.add((want - lies) + "x " + Prices.nice(Prices.idOf(i)) + " to melt into silicon");
+                    kinds.add(i);
+                    coming.merge(i, lies - want, Integer::sum);
+                }
+                n -= units * r.outCount();
+            }
+            int rest = pot.melt.lacks().isEmpty() ? Math.max(0, n) : bare;
+            if (rest > 0) lacks.put(mg, rest); else lacks.remove(mg);
+            if (all > rest) melts = "Your Crystal Grower melts the " + (all - rest) + " Metallurgical Silicon.";
+        }
+        int level = coming.entrySet().stream().filter(e -> e.getValue() > 0 && e.getKey() instanceof MachineItems.InsertItem).mapToInt(e -> ((MachineItems.InsertItem) e.getKey()).level).max().orElse(0);
+        for (var it = problems.iterator(); it.hasNext(); ) {   // one insert serves every order
+            int need = OrderManager.insertLevel(it.next());
+            if (need == 0 || need > level) continue;
+            it.remove();
+            here.add("a cutting insert");
+            coming.keySet().stream().filter(i -> i instanceof MachineItems.InsertItem).forEach(kinds::add);
+        }
+        if (here.isEmpty()) return melts;
+        long now = Bank.now(s), arrive = 0;
+        for (SupplyData.Parcel p : SupplyData.get(s).parcels) if (p.owner.equals(owner) && kinds.contains(item(p.item))) arrive = Math.max(arrive, p.arrive);
+        return "On the way: " + String.join(", ", here) + (arrive > now ? ", about " + ((arrive - now + 1199) / 1200) + " min." : ", arrived, waiting for room in a chest.") + (melts.isEmpty() ? "" : " " + melts);
+    }
+
+    static int fits(ServerPlayer boss, UUID owner, Item item, int n, long room) {
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            Offer f = offer(boss, owner, item, mid);
+            if (f != null && f.price <= room) lo = mid; else hi = mid - 1;
+        }
+        return lo;
     }
 
     public static String stopLine(MinecraftServer s, Order o) {
@@ -225,6 +646,8 @@ public final class Supplies {
         String offer = offerOf(m, data, o);
         if (offer != null) return "b:" + offer.substring(0, offer.indexOf('|'));
         var server = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
+        String chain = server == null ? null : net.indcomplex.chain.ChainData.accountOf(server, o.id);   // 043 chain
+        if (chain != null) return chain;
         String here = server == null ? null : net.indcomplex.hq.my.PlantDesk.accountOf(server, o);   // 040 parity: made on a facility page
         if (here != null) return here;
         String a = o.contractId < 0 ? null : m.contracts.get(o.contractId);
@@ -260,7 +683,7 @@ public final class Supplies {
     }
 
     // ------------------------------------------------------------------ the round
-    private record Want(Order order, OrderManager.Lack lack, ServerLevel level, BlockPos chest, long pay) {}
+    private record Want(Order order, OrderManager.Lack lack, ServerLevel level, BlockPos chest, long pay, String todo) {}
 
     /** One look at the account's orders and one lot of buying. boss is online. Returns what was spent. */
     public static long round(ServerPlayer boss, String account) {
@@ -289,12 +712,13 @@ public final class Supplies {
             if (a.budget <= 0) continue;
             Map<Item, Integer> coming = new HashMap<>();
             for (SupplyData.Parcel p : data.parcels) if (p.owner.equals(owner)) coming.merge(item(p.item), p.count, Integer::sum);
-            OrderManager.Shortage sh = om.shortage(owner, coming, i -> offer(boss, owner, i, 1) != null);
-            if (sh == null) continue;
+            Needs needs = needs(boss, owner, coming, true);
+            if (needs == null) continue;
+            OrderManager.Shortage sh = needs.sh;
             for (Order o : om.orders(owner)) looked.add(o.id);
             for (OrderManager.Lack l : sh.orders()) {
                 Order o = om.order(l.order());
-                if (o != null && accountOf(m, data, o).equals(account)) wants.add(new Want(o, l, sh.level(), l.chest(), pay(s, m, data, o)));
+                if (o != null && accountOf(m, data, o).equals(account)) wants.add(new Want(o, l, sh.level(), l.chest(), pay(s, m, data, o), needs.todo(l)));
             }
         }
         // finished and cancelled orders are forgotten
@@ -307,6 +731,7 @@ public final class Supplies {
 
         long total = 0, over = 0;
         Set<Integer> served = new LinkedHashSet<>();
+        Map<UUID, Integer> tips = new HashMap<>();   // the best cutting insert bought in this round: one serves all orders of its owner
         for (Want w : wants) {
             Order o = w.order;
             Map<Item, Integer> list = new LinkedHashMap<>();
@@ -316,16 +741,12 @@ public final class Supplies {
                 if (offer(boss, o.owner, e.getKey(), e.getValue()) == null) cannot.add(source(s, e.getKey()));
                 else list.put(e.getKey(), e.getValue());
             }
-            if (w.lack.insert() > 0) {
-                Item best = null;
-                long price = Long.MAX_VALUE;
-                for (Item i : List.of(item("indcomplex:carbide_insert"), item("indcomplex:ceramic_insert"), item("indcomplex:cbn_insert"))) {
-                    Offer f = i instanceof MachineItems.InsertItem ins && ins.level >= w.lack.insert() ? offer(boss, o.owner, i, 1) : null;
-                    if (f != null && f.price < price) { best = i; price = f.price; }
-                }
+            if (w.lack.insert() > tips.getOrDefault(o.owner, 0)) {
+                Item best = insert(boss, o.owner, w.lack.insert());
                 if (best == null) cannot.add("No shop sells you the cutting insert the order needs.");
                 else list.merge(best, 1, Integer::sum);
             }
+            if (!w.todo.isEmpty()) cannot.add(w.todo);
             if (!w.lack.blockers().isEmpty()) {   // cannot be made: nothing is bought for it
                 String why = w.lack.blockers().get(0);
                 if (why.startsWith("No machine of yours")) why += ". Nothing is bought for this order.";
@@ -333,7 +754,7 @@ public final class Supplies {
                 continue;
             }
             if (list.isEmpty()) {
-                if (cannot.isEmpty()) a.held.remove(o.id); else hold(said, heldNew, a, o, "n|" + cannot.get(0), true);
+                if (cannot.isEmpty()) a.held.remove(o.id); else hold(said, heldNew, a, o, "n|" + String.join(" ", cannot), true);
                 continue;
             }
             if (w.chest == null) { hold(said, heldNew, a, o, "n|Put a chest next to the machines, so the supplies have somewhere to go.", true); continue; }
@@ -345,7 +766,7 @@ public final class Supplies {
                 if (w.pay > 0 && sofar + cost > w.pay) { hold(said, heldNew, a, o, "h|Supplies cost " + Money.fmt(sofar + cost) + " and the order pays " + Money.fmt(w.pay) + ".", true); continue; }
                 if (o.deadline > 0 && now + LEAD > o.deadline) { hold(said, heldNew, a, o, "h|Supplies (" + Money.fmt(cost) + ") would arrive after the deadline.", true); continue; }
             }
-            if (cannot.isEmpty()) a.held.remove(o.id); else hold(said, heldNew, a, o, "n|" + cannot.get(0), true);
+            if (cannot.isEmpty()) a.held.remove(o.id); else hold(said, heldNew, a, o, "n|" + String.join(" ", cannot), true);
             for (var e : list.entrySet()) {
                 int n = e.getValue();
                 long room = Math.max(0, Math.min(a.budget - a.spent, Crew.balance(s, account) - a.reserve));
@@ -369,6 +790,7 @@ public final class Supplies {
                 SupplyData.Parcel p = new SupplyData.Parcel();
                 p.account = account; p.owner = o.owner; p.item = id; p.count = n; p.arrive = now + LEAD;
                 p.pos = w.chest.asLong(); p.dim = w.level.dimension().location().toString();
+                p.imported = f.sup.equals(IMPORT);
                 data.parcels.add(p);
                 SupplyData.Bought b = new SupplyData.Bought();
                 b.item = id; b.shop = f.shop; b.count = n; b.order = o.id; b.price = f.price; b.arrive = p.arrive;
@@ -376,6 +798,7 @@ public final class Supplies {
                 data.setDirty();
                 total += f.price;
                 served.add(o.id);
+                if (e.getKey() instanceof MachineItems.InsertItem ins) tips.merge(o.owner, ins.level, Math::max);
             }
         }
         data.setDirty();
@@ -452,7 +875,7 @@ public final class Supplies {
             int left = p.count;
             for (BlockPos to : into) {
                 if (left <= 0) break;
-                left = put(lv, to, item, left);
+                left = put(lv, to, item, left, p.imported);
             }
             if (left != p.count) toldFull.remove(p.owner);
             if (left != p.count) { p.count = left; data.setDirty(); }
@@ -478,7 +901,7 @@ public final class Supplies {
     }
 
     /** The owner's other storage containers on the site of {@code at}, at most 64. */
-    static List<BlockPos> stores(MinecraftServer s, UUID owner, ServerLevel lv, BlockPos at) {
+    public static List<BlockPos> stores(MinecraftServer s, UUID owner, ServerLevel lv, BlockPos at) {
         List<BlockPos> out = new ArrayList<>();
         for (BlockPos q : OrderManager.get(s).spare(owner, lv, at)) {
             if (q.equals(at) || out.size() >= 64 || !ChunkGate.has(lv, q) || outbox(lv, q)) continue;
@@ -491,11 +914,12 @@ public final class Supplies {
 
     private static Set<Item> inputs;
 
-    /** Raw material or a sub-part: some machine job takes it. */
+    /** Raw material or a sub-part: some machine job or furnace takes it. */
     private static boolean input(Item item) {
         if (inputs == null) {
             Set<Item> all = new java.util.HashSet<>();
             for (MachineType t : MachineType.values()) for (Job j : Jobs.forMachine(t)) for (Job.Input in : j.inputs()) for (ItemStack x : in.ingredient().getItems()) all.add(x.getItem());
+            for (SmeltRecipe r : Smelters.ALL) for (SmeltRecipe.In in : r.inputs()) all.addAll(in.items());
             inputs = all;
         }
         return inputs.contains(item);
@@ -553,7 +977,7 @@ public final class Supplies {
     private static void dropped(SupplyData data, SupplyData.Parcel p, ServerPlayer who) {
         List<ItemStack> out = new ArrayList<>();
         Item item = item(p.item);
-        for (int left = p.count; left > 0; ) { int n = Math.min(left, new ItemStack(item).getMaxStackSize()); out.add(new ItemStack(item, n)); left -= n; }
+        for (int left = p.count; left > 0; ) { int n = Math.min(left, new ItemStack(item).getMaxStackSize()); out.add(goods(item, n, p.imported)); left -= n; }
         p.count = 0;
         data.setDirty();
         Hooks.deliver.deliver(who, out, "your manager");
@@ -575,11 +999,12 @@ public final class Supplies {
     }
 
     /** Puts up to n of the item in the container; returns what did not go in. */
-    static int put(ServerLevel lv, BlockPos at, Item item, int n) {
+    static int put(ServerLevel lv, BlockPos at, Item item, int n) { return put(lv, at, item, n, false); }
+    private static int put(ServerLevel lv, BlockPos at, Item item, int n, boolean imported) {
         IItemHandler h = net.indcomplex.automation.Links.handler(lv, at);
         while (h != null && n > 0) {
             int give = Math.min(n, new ItemStack(item).getMaxStackSize());
-            int left = ItemHandlerHelper.insertItemStacked(h, new ItemStack(item, give), false).getCount();
+            int left = ItemHandlerHelper.insertItemStacked(h, goods(item, give, imported), false).getCount();
             n -= give - left;
             if (left > 0) break;
         }

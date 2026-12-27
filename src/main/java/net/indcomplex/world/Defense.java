@@ -38,7 +38,7 @@ final class Defense {
         c.fill(x - 1, y0 + h - 8, z + ri, x + 1, y0 + h - 7, z + ri, B.LB_GLASS);
     }
 
-    /** Small jet: nose toward -z. */
+    /** The jet of concrete older bases have (ParkedJets swaps it): nose toward -z. */
     static void plane(Canvas c, int x, int y, int z, BlockState body, BlockState glass) {
         c.fill(x, y + 1, z, x, y + 2, z + 11, body);
         c.fill(x - 1, y, z + 2, x + 1, y, z + 10, body);
@@ -253,9 +253,9 @@ final class Defense {
             return (x - hx1) % 5 == 0 ? B.CG : B.CLG;
         });
         for (int x = hx1 + 3; x < hx2; x += 5) c.set(x, r - 1, zc, B.SEA_LANTERN);
-        plane(c, hx1 + 8, 1, zc - 4, B.CLG, B.LB_GLASS);
+        ParkedJets.stand(c, 0);   // 043 jets: real ones
         c.sign(hx1, 8, zc, W, Blocks.OAK_WALL_SIGN, "HANGAR 1", "", "", "");
-        plane(c, 88, 1, 46, B.CG, B.LB_GLASS); plane(c, 96, 1, 56, B.CLG, B.LB_GLASS);
+        ParkedJets.stand(c, 1); ParkedJets.stand(c, 2);
         helipad(c, 86, 76, 0);
         c.npc(84, 1, 40, "fdpa", "soldier");
         // bunkers

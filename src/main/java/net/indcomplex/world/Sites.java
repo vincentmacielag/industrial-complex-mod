@@ -51,6 +51,7 @@ public final class Sites {
         c.skin = s.id().equals("industrial_exchange") ? "spawn" : s.id().matches("steel_mill|aluminum_smelter|titanium_works|superalloy_foundry") ? "industry" : null;
         s.build().accept(c);
         c.finish();
+        ParkedJets.spawn(lv, c);   // 043 jets
         return c;
     }
 
@@ -128,7 +129,7 @@ public final class Sites {
             if (!ok) { done.accept(null); return; }
             c.commit(() -> {
                 for (var it : level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, new net.minecraft.world.phys.AABB(x0 - 4, by - 4, z0 - 4, x0 + ww + 4, by + 70, z0 + wd + 4))) it.discard();
-                spawnNpcs(level, c); placeMachines(level, c); placeGuards(level, c);
+                spawnNpcs(level, c); placeMachines(level, c); placeGuards(level, c); ParkedJets.spawn(level, c);   // 043 jets
                 for (Canvas.Label l : c.labels) label(level, l.x(), l.y(), l.z(), l.facing(), l.scale(), l.text(), l.color());
                 // wild trees (from neighbour chunks decorated later) must not stand on or over the site: sweep now and again after 20 s
                 sweepTrees(level, c, x0, z0, ww, wd, by); doorAprons(level, x0 - 6, z0 - 6, x0 + ww + 6, z0 + wd + 6, by - 1, by + 12);

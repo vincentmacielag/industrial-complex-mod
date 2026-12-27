@@ -158,6 +158,11 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
     private long heldUntil;
     public void hold() { if (level != null) heldUntil = level.getGameTime() + 100; }
     public void unhold() { heldUntil = 0; }
+    /** 043 crew: why the worker at this machine waits, for the machine screen. */
+    private String crewNote = "";
+    public String crewNote() { return crewNote; }
+    private long noteAt;
+    public void crewNote(String s) { if (level != null) noteAt = level.getGameTime(); if (!s.equals(crewNote)) { crewNote = s; sync(); } }
     public boolean held() { return level != null && level.getGameTime() < heldUntil; }
     public String jobId() { return jobId; }
     private int hand;
@@ -218,6 +223,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         Level lvl = level;
         if (lvl == null) return;
         if (dirtySync && lvl.getGameTime() % 5 == 0) { dirtySync = false; sync(); }
+        if (!crewNote.isEmpty() && Math.abs(lvl.getGameTime() - noteAt) > 200) crewNote("");
         if (lvl instanceof net.minecraft.server.level.ServerLevel sl && net.indcomplex.war.ThreatHooks.damaged.at(sl, worldPosition)) {
             savedAt = 0;
             if (status != Status.DAMAGED) { status = Status.DAMAGED; sync(); }
@@ -242,7 +248,15 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
             if (!waiting.isEmpty()) { if (status != Status.OUTPUT_FULL) { status = Status.OUTPUT_FULL; sync(); } return; }
             status = running ? Status.WORKING : Status.IDLE; sync();
         }
-        if (!inProcess && moved()) { if (running || status != Status.MOVED) { running = false; cyclesLeft = -1; status = Status.MOVED; sync(); } return; }
+        if (!inProcess && moved()) {
+            // 043 defense_industry: old-world machine with an open pre-update order switches once to its _old job
+            String legacy = net.indcomplex.defense.industry.DefenseJobs.legacyIdFor(jobId);
+            if (legacy != null && lvl.getServer() != null && net.indcomplex.defense.industry.DefenseJobs.hasOpenLegacyOrder(lvl.getServer(), jobId)) {
+                jobId = legacy; setChanged();
+            } else {
+                if (running || status != Status.MOVED) { running = false; cyclesLeft = -1; status = Status.MOVED; sync(); } return;
+            }
+        }
         if (!running) return;
         if (lvl.getGameTime() < setupUntil) return;
         if (isLab()) { tickInspect(); return; }
@@ -259,6 +273,14 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
             status = Status.WORKING;
             sync();
             return;
+        }
+        if (machineType().kind == MachineType.Kind.SATELLITE) {   // 043: without power it waits where it is
+            if (status != Status.WORKING && lvl.getGameTime() % 20 != 0 && status != Status.OUTPUT_FULL) return;
+            if (lvl.getGameTime() % 20 == 0) {
+                Status sat = net.indcomplex.satellite.Satellites.held(level, worldPosition, machineType());
+                if (sat != null) { if (status != sat) { status = sat; sync(); } return; }
+                if (status == Status.NO_POWER || status == Status.SWITCHED_OFF) { status = Status.WORKING; sync(); }
+            }
         }
         progress += 1;
         if (progress >= total) {
@@ -279,7 +301,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
             Job asked = hand == 0 && jobId.startsWith(Jobs.INSPECT) ? Jobs.get(jobId) : null;
             for (int i : STOCK) {
                 ItemStack s = inv.getStackInSlot(i);
-                if (s.isEmpty() || asked != null && !s.is(asked.output().get()) || s.getItem() instanceof net.indcomplex.pharma.MedItem || net.indcomplex.economy.FabMade.made(s) || s.get(Machines.GRADE.get()) == null || Boolean.TRUE.equals(s.get(Machines.INSPECTED.get()))) continue;
+                if (s.isEmpty() || asked != null && !s.is(asked.output().get()) || !toInspect(s) || net.indcomplex.economy.FabMade.made(s)) continue;
                 ItemStack out = s.copy(); out.set(Machines.INSPECTED.get(), true);
                 if (!fitsOutput(out)) { if (status != Status.OUTPUT_FULL) { status = Status.OUTPUT_FULL; sync(); } return; }
                 inspecting = inv.extractItem(i, s.getCount(), false);
@@ -293,7 +315,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         }
         if (++progress >= total) {
             ItemStack out = inspecting.copy(); out.set(Machines.INSPECTED.get(), true);
-            net.indcomplex.progress.Feed.inspected(this, out);
+            if (out.get(Machines.GRADE.get()) != null) net.indcomplex.progress.Feed.inspected(this, out);   // 0421: a wafer without a grade counts for no certificate
             keep(putOutput(out, false));
             inspecting = ItemStack.EMPTY; inProcess = false; progress = 0;
             partsMade += out.getCount();
@@ -332,11 +354,14 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         if (net.indcomplex.pharmalab.CleanZone.blocked(this)) return Status.NOT_CLEAN;
         Status fab = net.indcomplex.chips.Chips.held(level, worldPosition, machineType()); if (fab != null) return fab;
         if (PlateMill.off(machineType())) return Status.SWITCHED_OFF;
+        Status sat = net.indcomplex.satellite.Satellites.held(level, worldPosition, machineType()); if (sat != null) return sat;
         if (net.indcomplex.chips.FabLane.held(job.id())) return Status.SWITCHED_OFF;
         if (net.indcomplex.clients.avionics.Avionics.held(job.id())) return Status.SWITCHED_OFF;
         Status tech = net.indcomplex.tech.factory.TechFactory.held(machineType(), job.id()); if (tech != null) return tech;
         if (net.indcomplex.datacenter.DataCenter.held(job.id())) return Status.SWITCHED_OFF;
         if (net.indcomplex.goods.Goods.held(job.id())) return Status.SWITCHED_OFF;
+        // 043 defense_industry: legacy _old compatibility jobs only run while a pre-update order is open
+        if (!net.indcomplex.defense.industry.DefenseJobs.legacyAllowed(this, job)) return Status.SWITCHED_OFF;
         if (!fitsCycle(job, 1)) return Status.OUTPUT_FULL;
         return Status.WORKING;
     }
@@ -373,6 +398,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         ItemStack out = job.result().copyWithCount(job.outCount() * n);
         cleanRoomMark(job, out);
         ownChips(job, out);
+        net.indcomplex.defense.industry.DefenseOrigin.stampMade(this, job, out);
         if (!job.graded()) return fitsOutput(out);
         for (int g = 0; g < 3; g++) { ItemStack o = out.copy(); o.set(Machines.GRADE.get(), g); if (!fitsOutput(o)) return false; }
         return true;
@@ -435,6 +461,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         if (job.graded()) out.set(Machines.GRADE.get(), rollGrade());
         cleanRoomMark(job, out);
         if (own) out.set(net.indcomplex.clients.Clients.OWN_CHIPS.get(), true);
+        net.indcomplex.defense.industry.DefenseOrigin.stampMade(this, job, out);
         net.indcomplex.pharmalab.PharmaLab.finished(this, job, out);
         net.indcomplex.progress.Feed.partMade(this, out);
         net.indcomplex.prog3.Skills.better(this, job, out);
@@ -501,8 +528,26 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
                 ItemStack got = h.extractItem(s, 1, true);
                 if (!got.isEmpty() && inv.insertItem(INSERT, got, true).isEmpty()) { inv.insertItem(INSERT, got, false); h.extractItem(s, 1, false); break; }
             }
-            // pull inputs for current job
+            if (job != null && !inv.getStackInSlot(INSERT).isEmpty()) freshInsert(job, h);
             if (job != null) stockFrom(job, h, Math.max(4, machineType().batch * 2));
+        }
+    }
+
+    public boolean cuts(Job job) {
+        return isLab() || job.insertLevel() == 0 || inv.getStackInSlot(INSERT).getItem() instanceof MachineItems.InsertItem i && i.level >= job.insertLevel();
+    }
+
+    public void freshInsert(Job job, IItemHandler h) {
+        ItemStack old = inv.getStackInSlot(INSERT);
+        if (cuts(job) || inProcess && !old.isEmpty()) return;
+        for (int s = 0; s < h.getSlots(); s++) {
+            if (!(h.getStackInSlot(s).getItem() instanceof MachineItems.InsertItem it) || it.level < job.insertLevel()) continue;
+            ItemStack got = h.extractItem(s, 1, false);
+            if (got.isEmpty()) continue;
+            if (!old.isEmpty() && !ItemHandlerHelper.insertItemStacked(h, old.copy(), true).isEmpty()) { ItemHandlerHelper.insertItemStacked(h, got, false); return; }   // no room for the old one: nothing changes
+            inv.setStackInSlot(INSERT, got);
+            if (!old.isEmpty()) ItemHandlerHelper.insertItemStacked(h, old.copy(), false);
+            return;
         }
     }
 
@@ -524,21 +569,52 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         ItemStack rem = got.copy();
         for (int i : STOCK) if (!rem.isEmpty() && !inv.getStackInSlot(i).isEmpty()) rem = inv.insertItem(i, rem, false);
         for (int i : STOCK) if (!rem.isEmpty() && inv.getStackInSlot(i).isEmpty() && mayOpenSlot(isLab() ? null : job, rem)) rem = inv.insertItem(i, rem, false);
+        if (!rem.isEmpty()) rem = mix(rem, false);   // 043 share
         int moved = got.getCount() - rem.getCount();
         if (moved > 0) src.extractItem(s, moved, false);
         return moved;
     }
 
+    /**
+     * 043 share: every slot is taken by (or kept for) other stacks and the job still lacks a full set, so it would wait for ever: the piece
+     * joins a stack of the same item, and that stack counts as the worse grade of the two. Returns what did not go in.
+     */
+    private ItemStack mix(ItemStack st, boolean sim) {
+        Job job = isLab() ? null : job();
+        if (job == null || st.isEmpty()) return st;
+        if (mayOpenSlot(job, st)) for (int i : STOCK) if (inv.getStackInSlot(i).isEmpty()) return st;
+        for (Job.Input in : job.inputs()) {
+            int need = in.count() - count(in);
+            if (need <= 0 || !in.ingredient().test(st)) continue;
+            for (int i : STOCK) {
+                ItemStack x = inv.getStackInSlot(i);
+                int n = Math.min(Math.min(need, st.getCount()), x.getMaxStackSize() - x.getCount());
+                if (n <= 0 || !x.is(st.getItem()) || !ItemStack.isSameItemSameComponents(plain(x), plain(st))) continue;
+                ItemStack worse = (rank(x) >= rank(st) ? x : st).copyWithCount(x.getCount() + n);
+                if (net.indcomplex.managerbuy.Supplies.isImport(x) || net.indcomplex.managerbuy.Supplies.isImport(st)) net.indcomplex.managerbuy.Supplies.mark(worse, true);   // one imported piece in it: no order takes the stack as its own work
+                if (!Boolean.TRUE.equals(x.get(Machines.INSPECTED.get())) || !Boolean.TRUE.equals(st.get(Machines.INSPECTED.get()))) worse.remove(Machines.INSPECTED.get());
+                if (!in.ingredient().test(worse)) continue;
+                if (!sim) inv.setStackInSlot(i, worse);
+                return st.copyWithCount(st.getCount() - n);
+            }
+        }
+        return st;
+    }
+    private static int rank(ItemStack s) { Integer g = s.get(Machines.GRADE.get()); return g == null ? 3 : g; }
+    private static ItemStack plain(ItemStack s) { ItemStack c = s.copyWithCount(1); c.remove(Machines.GRADE.get()); c.remove(Machines.INSPECTED.get()); net.indcomplex.managerbuy.Supplies.mark(c, false); return c; }
+
     /** May this item start a new stack? Yes if the job is still short of it, or if enough empty slots stay free for what it is short of. */
     private boolean mayOpenSlot(Job job, ItemStack st) {
         if (job == null) return true;
         Job.Input mine = null;
-        for (Job.Input in : job.inputs()) if (in.ingredient().test(st)) { if (count(in) < in.count()) return true; mine = in; }
+        for (Job.Input in : job.inputs()) if (in.ingredient().test(st)) { if (count(in) == 0) return true; mine = in; }
         int empty = 0, reserved = 0;
+        // 043 share: short of a full set: a second stack only while every part that is not here at all still finds a slot
+        boolean lacks = mine != null && count(mine) < mine.count();
         for (int i : STOCK) if (inv.getStackInSlot(i).isEmpty()) empty++;
         for (Job.Input in : job.inputs()) {
             int need = in.count() - count(in);
-            if (in == mine || need <= 0) continue;
+            if (in == mine || need <= 0 || lacks && count(in) > 0) continue;
             ItemStack[] items = in.ingredient().getItems();
             int max = items.length > 0 ? items[0].getMaxStackSize() : 64;
             reserved += (need + max - 1) / max;
@@ -553,9 +629,15 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
     /** Is what belongs in the stock known? Not without a chosen part (the Quality Lab needs none). */
     public boolean stockKnown() { return isLab() || job() != null && !moved(); }
 
+    /** A part the Quality Lab still has to look at. 0421: also a finished wafer without a grade (bought as an import before): else nothing could ever use it. */
+    private static boolean toInspect(ItemStack s) {
+        return !s.isEmpty() && !(s.getItem() instanceof net.indcomplex.pharma.MedItem) && !Boolean.TRUE.equals(s.get(Machines.INSPECTED.get()))
+                && (s.get(Machines.GRADE.get()) != null || Jobs.needsLab(s.getItem()));
+    }
+
     /** Is this something the chosen part is made of (Quality Lab: a part still to inspect)? */
     public boolean wantsStock(ItemStack st) {
-        if (isLab()) return !(st.getItem() instanceof net.indcomplex.pharma.MedItem) && st.get(Machines.GRADE.get()) != null && !Boolean.TRUE.equals(st.get(Machines.INSPECTED.get()));
+        if (isLab()) return toInspect(st);
         if (!stockKnown()) return false;
         for (Job.Input in : job().inputs()) if (in.ingredient().test(st)) return true;
         return false;
@@ -598,6 +680,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
             public ItemStack insertItem(int s, ItemStack st, boolean sim) {
                 if (st.isEmpty()) return st;
                 if (st.getItem() instanceof MachineItems.InsertItem) return s == INSERT ? inv.insertItem(s, st, sim) : st;
+                if (s == STOCK[0] && wantsStock(st) && handlerSlot(st) < 0) return mix(st, sim);   // 043 share
                 if (!isStock(s) || !wantsStock(st) || s != handlerSlot(st)) return st;
                 int n = isLab() ? st.getCount() : Math.min(st.getCount(), shortOf(st, FEED_CYCLES, List.of()));
                 if (n <= 0) return st;
@@ -611,7 +694,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
     }
 
     // ---------- anim ----------
-    @Override public boolean animActive() { return net.indcomplex.npclaunch.Company.owned(getBlockState()) || running && inProcess; }
+    @Override public boolean animActive() { return net.indcomplex.npclaunch.Company.owned(getBlockState()) || running && inProcess && status != Status.NO_POWER; }
     @Override public float animProgress(float pt) { return net.indcomplex.npclaunch.Company.owned(getBlockState()) ? (clientTicks + pt) % 400 / 400f : total <= 0 ? 0 : Math.min(1f, (progress + (animActive() ? pt * clientSpeed : 0)) / total); }
     @Override public Metal animMetal() { Job j = job(); return j == null ? null : j.metal(); }
     /** First non-empty input, for showing stock in the machine when idle. */
@@ -635,6 +718,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         tag.putLong("savedAt", level == null ? 0 : level.getGameTime());
         tag.putBoolean("powered", powered);
         tag.putInt("hand", hand);
+        if (!crewNote.isEmpty()) tag.putString("crewNote", crewNote);   // 043 crew
         tag.putBoolean("offOrders", offOrders);
         if (!inspecting.isEmpty()) tag.put("inspecting", inspecting.save(reg));
         if (!waiting.isEmpty()) {
@@ -656,6 +740,7 @@ public class ProductionMachineBlockEntity extends MultiblockBlockEntity implemen
         saved.putInt("Size", SLOTS);
         inv.deserializeNBT(reg, saved);
         jobId = tag.getString("job");
+        crewNote = tag.getString("crewNote");   // 043 crew
         brandId = tag.getString("brand");
         buildSpec = tag.getString("build");
         running = tag.getBoolean("running"); repeat = tag.getBoolean("repeat"); inProcess = tag.getBoolean("inProcess");

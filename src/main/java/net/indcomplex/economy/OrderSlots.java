@@ -96,6 +96,11 @@ public final class OrderSlots {
     /** "" = this player may bid on and deliver it; else why it is locked. An order they are already part of never is. */
     public static String need(MinecraftServer s, ServerPlayer p, ContractBoard.Contract c) {
         if (net.indcomplex.clients.Customers.is(c.issuer)) return p.getUUID().equals(c.winner) || c.bids.containsKey(p.getUUID()) ? "" : needFor(s, p, c.item);
+        if (net.indcomplex.satellite.SatOrders.is(c.issuer)) return net.indcomplex.satellite.SatOrders.need(s, p, c);   // 043
+        if (!p.getUUID().equals(c.winner) && !c.bids.containsKey(p.getUUID())) {
+            String cold = net.indcomplex.factions.Sides.frozen(p, c.issuer);
+            if (!cold.isEmpty()) return cold;
+        }
         Group g = group(c.item);
         if (g == null || g == Group.POWER || p.getUUID().equals(c.winner) || c.bids.containsKey(p.getUUID())) return "";
         if (g == Group.PHARMA_PRODUCT) return net.indcomplex.pharmalab.PharmaLab.need(s, p, OrderPay.chain(c.item));   // every machine of the chain, before equipped()

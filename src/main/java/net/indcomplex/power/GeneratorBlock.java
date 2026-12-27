@@ -76,7 +76,7 @@ public class GeneratorBlock extends MultiblockControllerBlock {
         }
         if (stack.is(Items.WATER_BUCKET)) {
             if (g != Gen.STEAM) { player.displayClientMessage(Component.literal("Only the steam turbine takes water."), true); return ItemInteractionResult.CONSUME; }
-            if (be.addFuel(stack, true) == 0) { player.displayClientMessage(Component.literal("The boiler is full of water."), true); return ItemInteractionResult.CONSUME; }
+            if (be.addFuel(stack, true) == 0) { player.displayClientMessage(Component.literal(be.pump ? "The water pump keeps the boiler full. It needs no buckets." : "The boiler is full of water."), true); return ItemInteractionResult.CONSUME; }
             if (!player.isCreative()) player.setItemInHand(hand, new ItemStack(Items.BUCKET));
             done(level, pos, be, player, "Filled the boiler");
             return ItemInteractionResult.CONSUME;
@@ -108,6 +108,18 @@ public class GeneratorBlock extends MultiblockControllerBlock {
                     : "Service due after " + PowerNet.timeText(Wear.due() - be.serviceTicks) + " of running."));
         }
         return InteractionResult.CONSUME;
+    }
+
+    // 043: the water pump stays with the turbine
+    @Override protected java.util.List<ItemStack> getDrops(BlockState s, net.minecraft.world.level.storage.loot.LootParams.Builder p) {
+        var out = super.getDrops(s, p);
+        if (p.getOptionalParameter(net.minecraft.world.level.storage.loot.parameters.LootContextParams.BLOCK_ENTITY) instanceof GeneratorBE be && be.pump)
+            for (ItemStack i : out) if (i.is(asItem())) TurbinePump.put(i);
+        return out;
+    }
+    @Override public void setPlacedBy(Level level, BlockPos pos, BlockState state, net.minecraft.world.entity.LivingEntity placer, ItemStack stack) {
+        super.setPlacedBy(level, pos, state, placer, stack);
+        if (!level.isClientSide && type == MachineType.GEN_STEAM && TurbinePump.in(stack) && level.getBlockEntity(pos) instanceof GeneratorBE be) { be.pump = true; be.water = be.gen.cap; be.sync(); }
     }
 
     @Override

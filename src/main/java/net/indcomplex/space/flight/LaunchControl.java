@@ -46,7 +46,7 @@ public final class LaunchControl implements SpaceApi.Launch {
         SpaceData d = SpaceData.get(p.server);
         if (d.broken()) return BROKEN;
         Vehicle v = d.vehicleOnMount(mount);
-        if (v == null) return "There is no rocket on this mount: start a Cricket or a Heron on the mount screen and deliver its parts.";
+        if (v == null) return "There is no rocket on this mount: open the mount and choose one.";
         if (!OwnerKey.isMember(v.owner, p.getUUID())) return "This rocket belongs to " + OwnerKey.name(p.server, v.owner) + ".";
         return ready(p.server, d, v);
     }
@@ -62,7 +62,7 @@ public final class LaunchControl implements SpaceApi.Launch {
         if (!busy.isEmpty()) return busy;
         if (Kits.HERON.equals(v.type)) {
             var up = Outcome.missing(Kits.HERON_UPPER, v.upper, v.upperBought);
-            if (!up.isEmpty()) return "The upper stage is missing " + Outcome.names(up) + ": deliver it on the mount screen or order it from Atlas Aerospace there.";
+            if (!up.isEmpty()) return "The upper stage is missing " + Outcome.names(up) + ": put it on or buy it on the mount screen, under Parts.";
         }
         String fuel = fuel(v);
         if (!fuel.isEmpty()) return fuel;
@@ -83,7 +83,7 @@ public final class LaunchControl implements SpaceApi.Launch {
         if (v.state == Vehicle.State.FLYING) return "This rocket is still out flying.";
         long left = (v.readyAt - s.overworld().getGameTime() + 19) / 20;
         if (left > 0) return "The crew is still working on this rocket: ready in " + clock(left) + ".";
-        if (v.state == Vehicle.State.BUILDING && !(test && Assembly.built(v))) return "This rocket is not finished: deliver the missing parts on the mount screen and wait for the crew to stack them.";
+        if (v.state == Vehicle.State.BUILDING && !(test && Assembly.built(v))) return "This rocket is not finished: put the missing parts on (mount screen, Parts) and wait for the crew to stack them.";
         return "";
     }
     private static String fuel(Vehicle v) {
@@ -135,8 +135,10 @@ public final class LaunchControl implements SpaceApi.Launch {
         saveOdds(f, Outcome.odds(p.server, v));
         if (heron) {
             CompoundTag offer = SpaceApi.money.accepted(p.server, v.owner);
-            if (Big.HEAVY.equals(offer.getString("kind"))) offer = new CompoundTag();
+            if (net.indcomplex.moon2.Kinds.stack(offer.getString("kind"))) offer = new CompoundTag();
             if (net.indcomplex.moon2.Kinds.moon(offer.getString("kind"))) offer = new CompoundTag();
+            // a job this mount is not set to fly stays open (space/site/Mission)
+            if (!net.indcomplex.space.site.Mission.flies(net.indcomplex.space.site.Mission.chosen(d, mount, v.owner), offer)) offer = new CompoundTag();
             if (net.indcomplex.moon2.Capsules.on(p.server, v.mountPos, v.owner)) f.reveal.putBoolean("capsule", true);
             if (!offer.isEmpty()) {
                 f.offerId = offer.getInt("id");

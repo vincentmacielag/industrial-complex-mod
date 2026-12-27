@@ -372,7 +372,7 @@ public final class Places {
         }
         // 040 parity2: rows of a whole account that have only this kind of place to be shown on
         if (k.startsWith("staff:")) return r.provider().equals("data") && q.kind.equals("Data center") || r.provider().equals("power") && station(p, q);
-        if (r.provider().equals("shipyard") && q.kind.equals("Dock") && k.matches("(won|offer|bid)\\d+")) return true;
+        if (r.provider().equals("shipyard") && q.kind.equals("Dock") && k.matches("(won|offer|bid|navy)\\d+|navyoffer.*|navydebt")) return true;
         if (r.provider().equals("data") && q.kind.equals("Data center") && r.key().indexOf("dc") != 0) return true;   // hosting deals
         if (r.provider().equals("sites") && q.claim != null) {
             int colon = k.indexOf(':');
@@ -768,8 +768,14 @@ public final class Places {
                         ownRows(p, q, Line.Page.JOBS, cache).stream().filter(x -> x.key().equals(t + ":pause")).flatMap(x -> x.actions().stream()).toList());   // 040 parity2
                 List<Action> hire = r.actions().stream().filter(a -> a.id().equals("welder")).toList();
                 if (st == null || st.ship.isEmpty()) for (Row w : ownRows(p, q, Line.Page.JOBS, cache))   // 040 parity2: an order that is won comes first
-                    if (w.key().startsWith("won") && !w.actions().isEmpty()) return new Row("shipyard", "status", "You won a ship order: start building", w.title() + ". " + w.detail(), "", w.actions());
-                if (st == null || st.ship.isEmpty()) return new Row("shipyard", "status", "No ship is being built", "Bid on a ship order below, or start a ship at the project board of the dock.", "", List.of(showMe(p, q)));
+                    if ((w.key().startsWith("won") || w.key().matches("navy\\d+") && w.actions().stream().anyMatch(a -> a.id().equals("build"))) && !w.actions().isEmpty()) return new Row("shipyard", "status", "You won a ship order: start building", w.title() + ". " + w.detail(), "", w.actions());
+                if (st == null || st.ship.isEmpty()) return new Row("shipyard", "status", "No ship is being built", "Take a ship order below, or start a ship at the project board of the dock.", "", List.of(showMe(p, q)));
+                if (net.indcomplex.shipyard.Warships.is(st.ship)) {
+                    for (Row w : ownRows(p, q, Line.Page.JOBS, cache)) if (w.key().equals(t))
+                        return new Row("shipyard", "status", st.stage >= net.indcomplex.shipyard.ShipTypes.STAGES ? "The ship is finished" : w.alert().isEmpty() ? "The ship is being built" : w.alert(), w.detail(), "",
+                                w.actions().stream().filter(a -> a.id().equals("chain") || a.id().equals("launch") || a.id().equals("welder") || a.id().equals("tradehire")).toList()).asGoing(w.alert().isEmpty());
+                    return null;
+                }
                 if (st.stage >= net.indcomplex.shipyard.ShipTypes.STAGES) return new Row("shipyard", "status", "The ship is finished", "Launch her here and she is sold, or go to the dock to keep her or load her.", "",
                         Lanes.on("parity2") ? List.of(new Action("launch", "Launch and sell", dockTag(t), true), showMe(p, q)) : List.of(showMe(p, q)));
                 if (st.welders == 0) return new Row("shipyard", "status", "No welders work on the ship", r.detail(), "", hire);
@@ -998,6 +1004,29 @@ public final class Places {
         t.putBoolean("make", q.plot.isEmpty() && (PlantDesk.peek(p.server, q) != null || !PlantDesk.plants(p, q).isEmpty() || q.claim != null && q.shop == null && PlantDesk.on() && machinesOnly(p, q)));   // 040 parity: the tab
         BizData.Biz b = q.account.startsWith("b:") ? BizData.get(p.server).biz.get(q.account.substring(2)) : null;
         t.putLong("bal", b != null ? b.balance : Bank.balance(p));
+        Map<String, List<Row>> cache = new HashMap<>();
+        MyState.Light lt = light(p, q, cache);
+        t.putInt("light", lt.light());
+        t.putString("lightText", lt.text());
+        t.putString("kind", q.label.isEmpty() ? q.kind : q.label);
+        CompoundTag ta = new CompoundTag(), tw = new CompoundTag();
+        int totalRed = 0;
+        for (Line.Page pg : new Line.Page[]{Line.Page.JOBS, Line.Page.NEEDS, Line.Page.STAFF}) {
+            int r = 0, w = 0;
+            for (Row row : ownRows(p, q, pg, cache)) {
+                if (!row.alert().isEmpty()) r++;
+                else if (!row.going() && row.actions().stream().anyMatch(a -> a.id().equals("staff") || a.id().equals("robots") || a.id().equals("myself"))) w++;
+            }
+            if (r > 0) ta.putInt(pg.name(), r);
+            if (w > 0) tw.putInt(pg.name(), w);
+            totalRed += r;
+        }
+        int waitInst = 0;
+        for (InstallData.Line l : waiting(p, q)) if (!l.why.isEmpty()) waitInst++;
+        if (waitInst > 0) tw.putInt("DELIVER", waitInst);
+        t.put("tabAlerts", ta);
+        t.put("tabWait", tw);
+        t.putInt("alerts", totalRed > 0 ? totalRed : lt.light() == MyState.RED ? 1 : 0);
         ListTag rows = new ListTag();
         int more = 0;
         for (var group : groups(p, q, page).entrySet())

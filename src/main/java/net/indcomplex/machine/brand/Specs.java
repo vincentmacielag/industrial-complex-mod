@@ -44,7 +44,11 @@ public final class Specs {
             case CRYSTAL_PULLER, WAFER_LINE, LITHOGRAPHY_CELL, PROCESS_CLUSTER, ASSEMBLY_TEST_LINE -> Family.LINE;
             case WAFER_SAW, EUV_SCANNER -> Family.LINE;
             case SMT_LINE -> Family.LINE;
-            case COMPUTER_LINE, BURN_IN_RACK -> Family.LINE;
+            case COMPUTER_LINE, BURN_IN_RACK, SATELLITE_STATION -> Family.LINE;
+            // 043 yard
+            case YARD_GANTRY, SECTION_LINE, FITTING_BAY -> Family.LINE;
+            // 043 defense_industry
+            case HEAVY_VEHICLE_LINE, GUN_BARREL_LINE, OPTICS_CLEAN_ROOM -> Family.LINE;
             default -> Family.OTHER;
         };
     }
@@ -82,15 +86,21 @@ public final class Specs {
             case GEAR -> "gears"; case WELD -> "welded frames"; case HEAT -> "hardened parts"; case ROUTER -> "wood and plastic panels"; case MOLD -> "molded plastic";
             case PRINT -> "printed parts";
             case PHARMA -> "medicine and lab equipment"; case MUNITIONS -> "missiles, warheads and grenades"; case VEHICLE -> "cars, trucks and armored carriers";
-            case PHARMALAB -> "medicines";
+            case PHARMALAB -> "medicines"; case SATELLITE -> "satellites";
             case COIL -> "wound stators, rotors and transformers";
             case MARINE -> "ship equipment";
             case CRYSTAL -> "silicon crystals"; case WAFER -> "silicon wafers"; case LITHO -> "chip patterns"; case THINFILM -> "chip layers"; case PACK -> "packaged chips"; case SLICE -> "sawn wafers"; case EUV -> "scanner wafers";
             case ELECTRONICS -> "boards, computers and server gear";
             case PCLINE -> "laptops and desktop computers"; case BURNIN -> "workstations and loaded server racks";
+            case GANTRY -> "hull blocks for warships"; case NAVAL -> "ship radars, guns and missile cells";   // 043 yard
+            // 043 defense_industry
+            case ARMORLINE -> "tanks, fighting vehicles and heavy air defense";
+            case BARREL -> "heavy guns and autocannons";
+            case OPTICS -> "fire control optics, missile seekers and laser units";
             default -> "assembled products";
         };
-        if (t.kind == MachineType.Kind.PHARMA || t.kind == MachineType.Kind.MUNITIONS || t.kind == MachineType.Kind.VEHICLE) return what;
+        if (t.kind == MachineType.Kind.PHARMA || t.kind == MachineType.Kind.MUNITIONS || t.kind == MachineType.Kind.VEHICLE
+                || t.kind == MachineType.Kind.ARMORLINE || t.kind == MachineType.Kind.BARREL || t.kind == MachineType.Kind.OPTICS) return what;
         return (mat.isEmpty() ? size + " " + what : size + " " + mat + " " + what);
     }
 

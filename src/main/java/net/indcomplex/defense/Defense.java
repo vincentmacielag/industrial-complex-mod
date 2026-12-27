@@ -46,7 +46,7 @@ public final class Defense {
     public static final DeferredBlock<MissileLauncherBlock> LAUNCHER_BLOCK =
             Machines.registerMultiblock(MachineType.MISSILE_LAUNCHER, MissileLauncherBlock::new, Reg.Tab.DEFENSE);
     public static final DeferredBlock<LaunchPadBlock> PAD_BLOCK =
-            Machines.registerMultiblock(MachineType.LAUNCH_PAD, LaunchPadBlock::new, Reg.Tab.DEFENSE);
+            Machines.registerMultiblock(MachineType.LAUNCH_PAD, LaunchPadBlock::new, null)   /* 043: retired, satellite.Retired buys old ones back */;
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<MissileLauncherBlockEntity>> LAUNCHER_BE =
             Reg.BLOCK_ENTITIES.register("missile_launcher", () -> BlockEntityType.Builder.of(MissileLauncherBlockEntity::new, LAUNCHER_BLOCK.get()).build(null));
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<LaunchPadBlockEntity>> PAD_BE =

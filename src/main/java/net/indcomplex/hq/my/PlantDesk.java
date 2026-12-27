@@ -146,6 +146,8 @@ public final class PlantDesk {
 
     /** 040 leadfix: where a manual order of a facility goes: into its own Shipping Crate. null = where the planner found one. */
     public static BlockPos crateOf(MinecraftServer s, Order o, BlockPos found) {
+        BlockPos chain = o.kind == Order.MANUAL ? net.indcomplex.chain.ChainData.crateOf(s, o.id) : null;   // 043 chain
+        if (chain != null) return chain.equals(found) ? null : chain;
         if (o.kind != Order.MANUAL || !on()) return null;
         for (Desk d : DeskData.get(s).desks) {
             if (!d.orders.contains(o.id) || claim(s, d) == null) continue;
@@ -439,17 +441,20 @@ public final class PlantDesk {
         if (boss == null || !PartsNow.on()) return;
         long day = Bank.day(s);
         if (d.spentDay != day) { d.spentDay = day; d.spent = 0; }
+        List<String> why = new ArrayList<>();   // of every order: one that cannot go on does not stop or hide the others
+        boolean looked = false;
         for (int id : d.orders) {
             Order o = om.order(id);
-            if (o == null || o.state.over() || o.paused || o.awaiting() || o.state != Order.State.BLOCKED && !o.note.contains("(then:")) continue;
+            if (o == null || o.state.over() || o.paused || o.awaiting() || o.state != Order.State.BLOCKED && !o.note.contains(Order.THEN)) continue;
             PartsNow.Auto a = PartsNow.auto(boss, o, d.budget - d.spent);
-            d.why = a.why();
+            looked = true;
+            if (!a.why().isEmpty()) why.add((a.why().contains("#" + id) ? "" : "Order #" + id + ": ") + a.why());
             if (a.paid() <= 0) continue;
             d.spent += a.paid();
             d.bought += a.paid();
             DeskData.get(s).setDirty();
-            return;
         }
+        if (looked) d.why = String.join(" ", why);
     }
 
     // ------------------------------------------------------------------ the page
@@ -581,7 +586,7 @@ public final class PlantDesk {
         cancel.putString("ask", "Cancel order #" + o.id + ": " + o.qty + " " + Prices.nice(o.item) + "? It is then no longer made again by itself.");
         for (Plant x : Plant.values()) if (Floor.plantOrder(o, x)) { cancel.putString("plant", x.name()); break; }
         List<Action> a = new ArrayList<>();
-        if (PartsNow.on() && (o.state == Order.State.BLOCKED || o.note.contains("(then:"))) a.add(new Action("desk:parts", PartsNow.label(p, o.id), t, false));
+        if (PartsNow.on() && (o.state == Order.State.BLOCKED || o.note.contains(Order.THEN))) a.add(new Action("desk:parts", PartsNow.label(p, o.id), t, false));
         a.add(new Action("floor:cancel", "Cancel", cancel, true));
         return row("deskorder" + o.id, "Order #" + o.id + ": " + o.qty + " " + Prices.nice(o.item) + (o.paused ? " (paused)" : ""), o.note.isEmpty() ? "Being planned." : brief(o.note), a.toArray(new Action[0]));
     }
@@ -601,7 +606,20 @@ public final class PlantDesk {
             String[] parts = note.substring(from + 9, to < 0 ? note.length() : to).split(", ");
             out.append("Missing: ").append(String.join(", ", java.util.Arrays.copyOf(parts, Math.min(5, parts.length))));
             if (parts.length > 5) out.append(" and ").append(parts.length - 5).append(" more");
-            out.append(".");
+            out.append(". ");
+        }
+        int way = note.indexOf("On the way: "), end = way < 0 ? -1 : note.indexOf(". ", way);   // 042 parts
+        if (way >= 0) out.append(end < 0 ? note.substring(way) : note.substring(way, end + 1)).append(' ');
+        int melt = note.indexOf("Your Crystal Grower melts"), stop = melt < 0 ? -1 : note.indexOf(". ", melt);
+        if (melt >= 0) out.append(stop < 0 ? note.substring(melt) : note.substring(melt, stop + 1)).append(' ');
+        if (from >= 0 && note.contains("Press Buy missing parts")) out.append("Press Buy missing parts. ");
+        // 043 share: where the parts come from, before what is missing
+        List<String> told = net.indcomplex.orders.Share.told(note);
+        if (!told.isEmpty()) {
+            String parts1 = String.join(" ", told.subList(0, Math.min(4, told.size())));
+            if (out.length() > 0) return parts1 + " " + out.toString().trim();
+            int first = note.indexOf(". ");
+            return (first > 0 && first < 120 && !told.contains(note.substring(0, first + 1)) ? note.substring(0, first + 1) + " " : "") + parts1;
         }
         if (out.length() > 0) return out.toString().trim();
         int cut = note.indexOf(". ", 90);

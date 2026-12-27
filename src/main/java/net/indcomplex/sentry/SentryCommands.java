@@ -34,7 +34,7 @@ final class SentryCommands {
     private SentryCommands() {}
     static void register(RegisterCommandsEvent e) {
         var give = Commands.literal("give").then(Commands.argument("kind", StringArgumentType.word())
-                .suggests((c, b) -> SharedSuggestionProvider.suggest(List.of("light", "heavy", "robot", "rifle", "sniper", "cram", "bofors"), b))
+                .suggests((c, b) -> SharedSuggestionProvider.suggest(List.of("light", "heavy", "robot", "rifle", "sniper", "cram", "bofors", "five"), b))
                 .executes(c -> give(c.getSource(), StringArgumentType.getString(c, "kind"), 1))
                 .then(Commands.argument("n", IntegerArgumentType.integer(1, 16)).executes(c -> give(c.getSource(), StringArgumentType.getString(c, "kind"), IntegerArgumentType.getInteger(c, "n")))));
         var mode = Commands.literal("mode").then(Commands.argument("mode", StringArgumentType.word())
@@ -43,7 +43,7 @@ final class SentryCommands {
         var ammo = Commands.literal("ammo").then(Commands.argument("n", IntegerArgumentType.integer(1, 256)).executes(c -> ammo(c.getSource(), IntegerArgumentType.getInteger(c, "n"))));
         var list = Commands.literal("list").executes(c -> list(c.getSource()));
         var test = Commands.literal("test").executes(c -> test(c.getSource()))
-                .then(Commands.argument("kind", StringArgumentType.word()).suggests((c, b) -> SharedSuggestionProvider.suggest(List.of("light", "rifle", "sniper", "cram", "bofors"), b))
+                .then(Commands.argument("kind", StringArgumentType.word()).suggests((c, b) -> SharedSuggestionProvider.suggest(List.of("light", "rifle", "sniper", "cram", "bofors", "five"), b))
                         .executes(c -> testKind(c.getSource(), StringArgumentType.getString(c, "kind"))));
         e.getDispatcher().register(Commands.literal("indc").requires(s -> s.hasPermission(2))
                 .then(Commands.literal("sentry").then(give).then(mode).then(ammo).then(list).then(test)));
@@ -52,7 +52,7 @@ final class SentryCommands {
     static int give(CommandSourceStack s, String kind, int n) {
         ServerPlayer p; try { p = s.getPlayerOrException(); } catch (Exception ex) { return 0; }
         ItemStack st = switch (kind) { case "heavy" -> new ItemStack(Sentry.HEAVY_ITEM.get(), n); case "rifle" -> new ItemStack(Sentry.RIFLE_ITEM.get(), n); case "sniper", "50" -> new ItemStack(Sentry.S50_ITEM.get(), n);
-            case "cram" -> new ItemStack(Sentry.CRAM_ITEM.get(), n); case "bofors" -> new ItemStack(Sentry.BOFORS_ITEM.get(), n); case "robot" -> new ItemStack(net.indcomplex.printing.Printing.SENTRY_ROBOT.get(), n);
+            case "cram" -> new ItemStack(Sentry.CRAM_ITEM.get(), n); case "bofors" -> new ItemStack(Sentry.BOFORS_ITEM.get(), n); case "five" -> new ItemStack(Sentry.FIVE_ITEM.get(), n); case "robot" -> new ItemStack(net.indcomplex.printing.Printing.SENTRY_ROBOT.get(), n);
             default -> new ItemStack(Sentry.LIGHT_ITEM.get(), n); };
         if (!p.getInventory().add(st)) p.drop(st, false);
         s.sendSuccess(() -> Component.literal("Gave " + n + " " + kind + " sentry."), false);
@@ -132,17 +132,17 @@ final class SentryCommands {
         return 1;
     }
 
-    /** One calibre sentry in Hostile mode with a big load, and targets it suits: zombies (rifle, sniper), or an unmanned attack helicopter hovering over the field (CRAM, Bofors) plus a zombie. */
+    /** One calibre sentry in Hostile mode with a big load, and targets it suits: zombies (rifle, sniper), or an unmanned attack helicopter hovering over the field (CRAM, gun turrets) plus a zombie. */
     static int testKind(CommandSourceStack s, String kind) {
         if (kind.equals("light")) return test(s);
         ServerPlayer p; try { p = s.getPlayerOrException(); } catch (Exception ex) { return 0; }
         ServerLevel lv = p.serverLevel();
         Direction d = p.getDirection();
-        BlockPos at = lv.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, p.blockPosition().relative(d, 4));
-        var blk = switch (kind) { case "rifle" -> Sentry.RIFLE.get(); case "sniper" -> Sentry.S50.get(); case "cram" -> Sentry.CRAM.get(); default -> Sentry.BOFORS.get(); };
+        BlockPos at = lv.getHeightmapPos(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, p.blockPosition().relative(d, 5));
+        var blk = switch (kind) { case "rifle" -> Sentry.RIFLE.get(); case "sniper" -> Sentry.S50.get(); case "cram" -> Sentry.CRAM.get(); case "five" -> Sentry.FIVE.get(); default -> Sentry.BOFORS.get(); };
         lv.setBlock(at, blk.defaultBlockState(), 3);
         if (!(lv.getBlockEntity(at) instanceof SentryBE be)) return 0;
-        be.setOwner(p); be.mode = Sentry.HOSTILE;
+        be.setOwner(p); be.mode = Sentry.HOSTILE; be.fitNow();
         be.addAmmo(be.type().can(), 3);
         int n = 0;
         int[][] zs = kind.equals("sniper") ? new int[][]{{30, 3}, {45, -4}} : new int[][]{{9, 2}, {14, -3}};
@@ -155,7 +155,7 @@ final class SentryCommands {
             if (lv.addFreshEntity(m)) n++;
         }
         String extra = "";
-        if (kind.equals("cram") || kind.equals("bofors")) {
+        if (be.type().aa()) {
             var heli = net.indcomplex.vehicles.Vehicles.ATTACK_HELI.get().create(lv);
             if (heli != null) {
                 BlockPos q = at.relative(d, 20).above(14);

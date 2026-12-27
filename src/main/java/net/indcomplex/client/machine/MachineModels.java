@@ -79,6 +79,8 @@ public final class MachineModels {
         register(MachineType.ASSEMBLY_BAY, new AssemblyBay());
         register(MachineType.QUALITY_LAB, new QualityLab());
         MachineModels.register(MachineType.PLATE_MILL, new PlateMillModel());
+        YardModels.init();   // 043 yard
+        DefenseMachineModels.init();   // 043 defense_industry
         BigMachineModels.init();
         FamilyModels.init();
     }

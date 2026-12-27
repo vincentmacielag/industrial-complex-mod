@@ -74,8 +74,15 @@ public final class LandNet {
             case "quote" -> send(p, "quote", quoted(p, size, x, z));
             case "buy" -> {
                 Outcome o = Land.buy(p, size, x, z, d.getLong("price"), false);
+                String say = o.say();
+                if (o.ok() && d.getBoolean("flat")) {
+                    var deeds = net.indcomplex.property.PropertyData.get(p.server.overworld()).deeds;
+                    var c = deeds.get(deeds.size() - 1);
+                    String no = net.indcomplex.campus.Flat.order(p.server.overworld(), c, p.getUUID());
+                    say += no.isEmpty() ? " The builders make it flat and fill it in now, that takes about " + net.indcomplex.campus.Flat.minutes(c) + " minutes. You hear when it is done." : " It is not made flat: " + no;
+                }
                 CompoundTag t = state(p);
-                t.putString("say", o.say()); t.putBoolean("ok", o.ok());
+                t.putString("say", say); t.putBoolean("ok", o.ok());
                 send(p, "said", t);
                 send(p, "quote", quoted(p, size, x, z));
             }

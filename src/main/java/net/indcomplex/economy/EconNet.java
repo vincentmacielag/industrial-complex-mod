@@ -195,6 +195,12 @@ public final class EconNet {
         doSell(p, a);
     }
 
+    private static List<Prices.Bid> bids(ServerPlayer p, String id, long day, ItemStack s, String company) {
+        List<Prices.Bid> l = new ArrayList<>(Prices.bids(id, day, s, company));
+        l.removeIf(b -> net.indcomplex.factions.Sides.refuses(p, b.company()));
+        return l;
+    }
+
     private static Res doSell(ServerPlayer p, CompoundTag a) {
         Ctx c = ctx(p);
         int slot = a.getInt("slot");
@@ -202,7 +208,7 @@ public final class EconNet {
         ItemStack s = p.getInventory().getItem(slot);
         String id = a.getString("item");
         if (s.isEmpty() || !Prices.idOf(s.getItem()).equals(id)) return bad("Item moved: try again.");
-        var bids = Prices.bids(id, Bank.day(p.server), s, c.inPerson() ? c.company() : "");
+        var bids = bids(p, id, Bank.day(p.server), s, c.inPerson() ? c.company() : "");
         if (bids.isEmpty()) return bad(c.inPerson() ? "They aren't buying that." : "Nobody is buying that.");
         int n = a.getInt("count") <= 0 ? s.getCount() : Math.min(a.getInt("count"), s.getCount());
         var best = bids.get(0);
@@ -216,6 +222,8 @@ public final class EconNet {
         String name = Prices.nice(id);
         s.shrink(n);
         Bank.deposit(p, pay, "Sold " + n + "x " + name);
+        String land = net.indcomplex.factions.Sides.nationOf(best.company());   // 043 sides
+        if (land != null) { if (net.indcomplex.factions.Sides.isArms(id)) net.indcomplex.factions.Sides.arms(p, land, pay, "Arms sold to " + Companies.get(best.company()).name()); else net.indcomplex.factions.Sides.civil(p, land, pay); }
         Bank.cash(p);
         return good("Sold " + n + "x " + name + " to " + Companies.get(best.company()).name() + " for " + Money.fmt(pay) + ".");
     }
@@ -247,7 +255,7 @@ public final class EconNet {
         for (int i = 9; i < 36; i++) { ItemStack s = p.getInventory().getItem(i); if (bulkItem(s)) count.merge(Prices.idOf(s.getItem()), s.getCount(), Integer::sum); }
         for (var e : count.entrySet()) {
             String id = e.getKey(); int n = e.getValue();
-            var bids = Prices.bids(id, day, ItemStack.EMPTY, c.inPerson() ? c.company() : "");
+            var bids = bids(p, id, day, ItemStack.EMPTY, c.inPerson() ? c.company() : "");
             if (bids.isEmpty()) continue;
             long pay = payFor(bids.get(0), id, day, n);
             if (pay < 1) continue;
@@ -304,6 +312,7 @@ public final class EconNet {
         var k = b.find(a.getInt("cid"));
         if (k == null) return bad("Contract is gone.");
         boolean quick = k.kind == ContractBoard.QUICK && k.state == ContractBoard.S_BIDDING;
+        if (quick && !net.indcomplex.factions.Sides.frozen(p, k.issuer).isEmpty()) return bad(net.indcomplex.factions.Sides.frozen(p, k.issuer) + ".");   // 043 sides
         boolean mine = (k.state == ContractBoard.S_AWARDED) && p.getUUID().equals(k.winner);
         if (!quick && !mine) return bad("Nothing to deliver for that contract.");
         if (net.indcomplex.ship.Ship.inTransit(p.server, k.id)) return bad("A shipment for this contract is already on its way.");
@@ -311,6 +320,11 @@ public final class EconNet {
         if (k.kind == ContractBoard.ORBITAL) return bad("Orbital contract: launch the satellite on a rocket to complete it.");
         if (quick && d.tier(p.getUUID()) < k.tier) return bad("Needs more reputation.");
         if (k.launchOnly) return bad("Build her at your shipyard and launch her there: that delivers the order.");
+        // 043 defense_industry: country defense contracts require company-built origin mark & strict bloc match
+        if (net.indcomplex.defense.industry.DefenseContracts.ours(k)) {
+            var res = net.indcomplex.defense.industry.DefenseContracts.deliver(p, k);
+            return res.ok() ? good(res.message()) : bad(res.message());
+        }
         if (!k.mark.isEmpty()) {
             int n = net.indcomplex.progress.Certified.count(p, k);
             if (n < k.qty) return bad("You have " + n + " of " + k.qty + " inspected " + Prices.nice(k.item) + " (grade B or better).");
@@ -537,8 +551,9 @@ public final class EconNet {
             e.putBoolean("insp", Boolean.TRUE.equals(s.get(Machines.INSPECTED.get())));
             if (Prices.priced(id)) { long mk = Prices.base(id), say = PriceRules.suggested(id, mk, day); if (net.indcomplex.machine.ListPaid.covers(s)) say = Math.min(say, PriceRules.value(s));
                 if (say < mk) e.putLong("worth", say); }
-            var bids = Prices.bids(id, day, s, c.inPerson() ? c.company() : "");
+            var bids = bids(p, id, day, s, c.inPerson() ? c.company() : "");
             if (!bids.isEmpty()) {
+                if (net.indcomplex.factions.Sides.isArms(id)) { String warn = net.indcomplex.factions.Sides.warning(p, net.indcomplex.factions.Sides.nationOf(bids.get(0).company()), payFor(bids.get(0), id, day, s.getCount())); if (!warn.isEmpty()) e.putString("warn", warn); }   // 043 sides
                 e.putLong("unit", bids.get(0).unit()); e.putLong("uc", Math.round(bids.get(0).exact() * 100)); e.putBoolean("bulk", i >= 9 && bulkItem(s)); e.putString("buyer", Companies.get(bids.get(0).company()).name());
                 if (bids.size() > 1) { e.putLong("unit2", bids.get(1).unit()); e.putString("buyer2", Companies.get(bids.get(1).company()).name()); }
             }
@@ -561,6 +576,8 @@ public final class EconNet {
             e.putString("sec", ContractSections.of(k.item));
             String need = OrderSlots.need(p.server, p, k);
             if (!need.isEmpty()) e.putString("need", need);
+            var maker = net.indcomplex.arms.DefCo.get(k.issuer);   // 043 sides: who will be angry, for the same value the delivery counts
+            if (maker != null && k.state <= ContractBoard.S_AWARDED) { String warn = net.indcomplex.factions.Sides.warning(p, maker.nation(), Math.min(k.state == ContractBoard.S_AWARDED ? k.winBid : k.budget, Math.round(Prices.base(k.item) * k.qty * 1.6))); if (!warn.isEmpty()) e.putString("warn", warn); }
             if (PharmaOrders.medicine(k.item)) e.putBoolean("med", true);
             if (FabMade.item(k.item) && k.minGrade >= 0) e.putBoolean("fab", true);
             e.putBoolean("can", OrderPay.ship(k.item) != null ? need.isEmpty() : can.contains(k.item));
@@ -570,6 +587,7 @@ public final class EconNet {
             if (Contracts.onlyUsed(p, k.item, k.minGrade, k.qty)) e.putBoolean("used", true);
             e.putString("win", k.winnerName); e.putLong("wbid", k.winBid);
             e.putBoolean("mine", me.equals(k.winner));
+            if (net.indcomplex.chain.ChainNet.canOpen(p, k)) e.putBoolean("chain", true);
             e.putInt("rivals", ContractBoard.rivalBids(k).size());
             e.putInt("rep", Contracts.repGain(k));
             e.putInt("deliv", k.delivered); e.putBoolean("rush", k.rush);

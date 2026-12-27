@@ -50,6 +50,7 @@ public class ProjectBoardBlock extends HorizontalDirectionalBlock {
         if (d == null) { sp.sendSystemMessage(Component.literal("This board is not inside a shipyard.")); return InteractionResult.CONSUME; }
         Claim c = DockBuilder.claimOf(sl, d);
         boolean ok = sp.hasPermissions(2) || (c != null && c.isMember(sp.getUUID()));
+        if (!ok && !YardDeals.sold(d.nation).isEmpty() && DockOps.waiting(c, DockData.get(sl).st(d.id), sp) == 0) { NavyShopMenu.open(sp, sl, d); return InteractionResult.CONSUME; }   // 043 yard
         if (!ok) {
             // someone who sold the yard still gets the parts that wait in their name
             var st = DockData.get(sl).st(d.id);

@@ -41,6 +41,7 @@ final class Work {
     }
 
     static int target(Order o, Slot s, int x, int z) {
+        if (o.flat()) return Flat.target(o, x, z);
         if (!o.works()) return o.preset.isEmpty() && net.indcomplex.core.Lanes.on("siteworks") && (s.kind.equals("road") || s.kind.equals("parking")) ? o.floorY : target(o, x, z);
         int d = Math.min(Math.min(x - s.x0, s.x1 - x), Math.min(z - s.z0, s.z1 - z));
         if (s.kind.equals("parking") || d >= CrewRates.SLOPE) return s.floorY;
@@ -60,9 +61,11 @@ final class Work {
             BlockState s = lv.getBlockState(q.set(x, y, z));
             if (o.works() && !o.water() && y >= Math.min(g, t) - 2 && s.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) { o.hard.set(i); return true; }
             if (o.works() && Works.planted(lv, q, s)) { o.hard.set(i); return true; }
+            if (o.flat() && Flat.farmWater(lv, q, s)) { o.hard.set(i); return true; }
             if (Ground.soft(s)) continue;
             if (!s.hasBlockEntity()) {
                 if (s.is(BlockTags.LOGS) && logs.contains(q.asLong())) continue;
+                if (reserved(lv, o, q, s)) continue;
                 if (markOursAtTarget && y == t && Ground.OURS.contains(s.getBlock())) continue;
                 if (Ground.earth(s)) {
                     if (y <= g || o.removeTall) continue;
@@ -103,6 +106,7 @@ final class Work {
 
     /** Cuts and fills one column to its target height. */
     static int level(ServerLevel lv, Order o, LongOpenHashSet logs, Slot slot, int x, int z) {
+        if (o.flat() && Flat.sea(o, x, z)) return 0;
         return cut(lv, o, logs, x, z, target(o, slot, x, z));
     }
 
@@ -117,7 +121,7 @@ final class Work {
             lv.setBlock(q, Blocks.AIR.defaultBlockState(), FLAGS);
             n++;
         }
-        n += fill(lv, x, t, z);
+        n += o.flat() ? Flat.fill(lv, o, x, t, z) : fill(lv, x, t, z);
         BlockState top = lv.getBlockState(q.set(x, t, z)), like = cover(lv, o);
         if (bare(top) && !top.is(like.getBlock())) { lv.setBlock(q, like, FLAGS); n++; }
         return n;
@@ -327,7 +331,12 @@ final class Work {
 
     // ------------------------------------------------------------------ buildings
     /** One cell of a building. footing = dirt under it, placed only where there is nothing. */
-    record Cell(BlockPos pos, BlockState want, boolean footing) {}
+    /** was: 042 ground: what the design had here before green roofs got a deck, or null */
+    record Cell(BlockPos pos, BlockState want, boolean footing, BlockState was) {
+        Cell(BlockPos pos, BlockState want, boolean footing) { this(pos, want, footing, null); }
+        /** The builders' own green from before the update. */
+        boolean old(BlockState now) { return was != null && was.getBlock() == now.getBlock(); }
+    }
 
     private static int phase(BlockState s) {
         Block b = s.getBlock();
@@ -340,7 +349,7 @@ final class Work {
         List<Cell> out = new ArrayList<>();
         for (var e : plan.blocks.entrySet()) {
             boolean low = e.getKey().getY() <= plan.floorY;
-            if (low == foundation && !(foundation && e.getValue().isAir())) out.add(new Cell(e.getKey(), e.getValue(), false));
+            if (low == foundation && !(foundation && e.getValue().isAir())) out.add(new Cell(e.getKey(), e.getValue(), false, plan.was.get(e.getKey())));
         }
         if (foundation && !dock) {
             Map<BlockPos, Integer> lowest = new HashMap<>();
@@ -364,15 +373,24 @@ final class Work {
         int h = 0;
         for (var e : plan.blocks.entrySet()) {
             BlockPos q = e.getKey();
-            h += (q.getX() * 31 * 31 + (q.getY() - plan.floorY) * 31 + q.getZ()) * 1000003 ^ BuiltInRegistries.BLOCK.getKey(e.getValue().getBlock()).toString().hashCode();
+            // 042 ground: the deck under a green roof does not count, so orders from before it go on
+            BlockState st = plan.was.containsKey(q) ? plan.was.get(q) : e.getValue();
+            if (st == null) continue;
+            h += (q.getX() * 31 * 31 + (q.getY() - plan.floorY) * 31 + q.getZ()) * 1000003 ^ BuiltInRegistries.BLOCK.getKey(st.getBlock()).toString().hashCode();
         }
         return h == 0 ? 1 : h;
     }
 
+    private static boolean reserved(ServerLevel lv, Order o, BlockPos q, BlockState now) {
+        if (o.over <= 0) return false;
+        var g = net.indcomplex.construct.ConstructData.get(lv).sites.get(o.over);
+        return g != null && net.indcomplex.construct.Jobs.laid(g, q, now);
+    }
+
     /** May the building put something else where this block stands now? */
-    static boolean removable(Order o, LongOpenHashSet logs, BlockPos q, BlockState now) {
+    static boolean removable(ServerLevel lv, Order o, LongOpenHashSet logs, BlockPos q, BlockState now) {
         if (now.hasBlockEntity()) return false;
-        if (Ground.soft(now)) return true;
+        if (Ground.soft(now) || reserved(lv, o, q, now)) return true;
         if (now.is(BlockTags.LOGS)) return logs.contains(q.asLong());
         int x = q.getX(), z = q.getZ();
         if (!inBox(o, x, z)) return false;
@@ -386,7 +404,7 @@ final class Work {
     static boolean blocked(ServerLevel lv, Order o, LongOpenHashSet logs, Cell c) {
         if (c.footing || !ChunkGate.has(lv, c.pos)) return false;
         BlockState now = lv.getBlockState(c.pos);
-        return now.getBlock() != c.want.getBlock() && !(c.want.isAir() && now.isAir()) && !removable(o, logs, c.pos, now);
+        return now.getBlock() != c.want.getBlock() && !(c.want.isAir() && now.isAir()) && !c.old(now) && !removable(lv, o, logs, c.pos, now);
     }
 
     /** How many cells of a building have something in the way that stays; first[0] = the first of them. */
@@ -394,6 +412,12 @@ final class Work {
         int n = 0;
         for (Cell c : cells) if (blocked(lv, o, logs, c) && n++ == 0) first[0] = c.pos;
         return n;
+    }
+
+    static String kinds(ServerLevel lv, Order o, LongOpenHashSet logs, List<Cell> cells) {
+        Map<String, Integer> n = new LinkedHashMap<>();
+        for (Cell c : cells) if (blocked(lv, o, logs, c)) n.merge(lv.getBlockState(c.pos).getBlock().getName().getString(), 1, Integer::sum);
+        return net.indcomplex.construct.Halls.list(n);
     }
 
     static boolean needsTick(ServerLevel lv, Order o, LongOpenHashSet logs, List<Cell> cells, int left) {
@@ -408,7 +432,7 @@ final class Work {
     static boolean place(ServerLevel lv, Order o, LongOpenHashSet logs, Cell c) {
         BlockState now = lv.getBlockState(c.pos);
         if (now.getBlock() == c.want.getBlock() || now.hasBlockEntity()) return false;
-        if (c.footing ? !(now.isAir() || now.canBeReplaced()) : !removable(o, logs, c.pos, now)) return false;
+        if (c.footing ? !(now.isAir() || now.canBeReplaced()) : !c.old(now) && !removable(lv, o, logs, c.pos, now)) return false;
         if (now.isAir() && c.want.isAir()) return false;
         lv.setBlock(c.pos, c.want, FLAGS);
         return true;

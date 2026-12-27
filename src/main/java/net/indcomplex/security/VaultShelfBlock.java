@@ -57,6 +57,7 @@ public class VaultShelfBlock extends HorizontalDirectionalBlock {
         net.indcomplex.news.News.robbed(sl, sp, "bank", shelfLoot, p);
         sl.playSound(null, p, net.minecraft.sounds.SoundEvents.ARMOR_EQUIP_GOLD.value(), SoundSource.BLOCKS, 1f, 1f);
         Restock.schedule(sl, p, false);
+        Wanted.because(sp, "you robbed the bank");
         Alarms.raise(sl, p, sp, 48, false, 3);
         sp.displayClientMessage(Component.literal("Loot grabbed. Get out of there!").withStyle(ChatFormatting.GOLD), true);
         return InteractionResult.CONSUME;

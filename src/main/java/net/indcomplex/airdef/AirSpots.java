@@ -52,7 +52,7 @@ public final class AirSpots {
     private AirSpots() {}
     public static final String KIND = "air:";
     /** what can be put on a spot, in the order of the page */
-    public static final List<String> ITEMS = List.of("radar_dish", AirDef.ARRAY_RADAR, "sam_launcher", AirDef.BATTERY);
+    public static final List<String> ITEMS = List.of("radar_dish", AirDef.ARRAY_RADAR, "sam_launcher", AirDef.BATTERY, AirDef.STOLB_RADAR, AirDef.STOLB);
     /** land without a control center needs this much ground each way */
     static final int BIG = 64;
     /** how far around the hall (or the middle of the land) spots are looked for, blocks */
@@ -89,9 +89,13 @@ public final class AirSpots {
 
     // ------------------------------------------------------------------ units
     static AirTypes.Unit unit(String item) {
-        return switch (item) { case "radar_dish" -> AirTypes.Unit.DISH; case "sam_launcher" -> AirTypes.Unit.SAM; case AirDef.ARRAY_RADAR -> AirTypes.Unit.ARRAY; default -> AirTypes.Unit.BATTERY; };
+        return switch (item) {
+            case "radar_dish" -> AirTypes.Unit.DISH; case "sam_launcher" -> AirTypes.Unit.SAM;
+            case AirDef.ARRAY_RADAR -> AirTypes.Unit.ARRAY; case AirDef.STOLB_RADAR -> AirTypes.Unit.STOLB_RADAR;
+            case AirDef.STOLB -> AirTypes.Unit.STOLB; default -> AirTypes.Unit.BATTERY;
+        };
     }
-    static String item(AirTypes.Unit u) { return ITEMS.get(u.ordinal()); }
+    static String item(AirTypes.Unit u) { return u == AirTypes.Unit.STATION ? "radar_core" : ITEMS.get(u.ordinal()); }
     private static Block block(String item) { return BuiltInRegistries.BLOCK.get(ResourceLocation.fromNamespaceAndPath("indcomplex", item)); }
     public static String name(String item) { return block(item).getName().getString(); }
     static long list(String item) { return Prices.base("indcomplex:" + item); }
@@ -113,7 +117,10 @@ public final class AirSpots {
     public static String label(List<AirTypes.View> all, AirTypes.View v) {
         int n = 1;
         for (AirTypes.View o : all) { if (o.pos() == v.pos()) break; if (o.unit() == v.unit()) n++; }
-        return switch (v.unit()) { case DISH -> "Dish "; case ARRAY -> "Array radar "; case SAM -> "SAM "; case BATTERY -> "Battery "; } + n;
+        return switch (v.unit()) {
+            case DISH -> "Dish "; case ARRAY -> "Array radar "; case SAM -> "SAM "; case BATTERY -> "Battery ";
+            case STATION -> "Radar station "; case STOLB_RADAR -> "Stolb radar "; case STOLB -> "Stolb ";
+        } + n;
     }
 
     /** The wall display hangs on a wall; the furnishing crew asks. */
@@ -125,6 +132,7 @@ public final class AirSpots {
         ServerLevel ow = sv.overworld();
         for (AirDefData.Rec u : AirDefData.get(sv).units.values()) {
             BlockPos p = BlockPos.of(u.pos);
+            if (u.unit == AirTypes.Unit.STATION) { out.add(RadarForm.ofHalf(u.half).plot(p, Direction.fromYRot(u.facing))); continue; }   // 043: the whole building
             int w = 1, d = 1;
             if (block(item(u.unit)) instanceof AirTypes.ManyCells m) {
                 w = d = Math.max(m.w(), m.d());   // which way it stands is only known where it is loaded
@@ -213,8 +221,9 @@ public final class AirSpots {
         String at = "The " + name(item) + " at " + base.getX() + ", " + base.getZ() + " is ready. ";
         return at + switch (unit(item)) {
             case DISH -> "It needs power: put a generator near it or connect the land to town power.";
-            case ARRAY -> "It runs on its own generator and looks one way. A control station can turn it.";
-            case SAM, BATTERY -> "It is empty and on Hold: use a control station to reload it and to choose when it fires.";
+            case ARRAY, STOLB_RADAR -> "It runs on its own generator and looks one way. A control station can turn it.";
+            case STATION -> "It needs power and a radar operator.";   // comes from the builders, not from here
+            case SAM, BATTERY, STOLB -> "It is empty and on Hold: use a control station to reload it and to choose when it fires.";
         };
     }
 

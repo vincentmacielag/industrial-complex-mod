@@ -73,10 +73,19 @@ final class SpaceCrew {
     static boolean anyStaff(MinecraftServer s, String account) {
         return count(s, account, StaffRole.LAUNCH_DIRECTOR) > 0 || count(s, account, StaffRole.PAD_CREW) > 0 || count(s, account, StaffRole.FLIGHT_CONTROLLER) > 0;
     }
+    /** Enough people for some hands-on step (round): from then on the crew takes its share. */
+    static boolean works(MinecraftServer s, String account) {
+        return count(s, account, StaffRole.PAD_CREW) >= PAD_NEEDED || count(s, account, StaffRole.FLIGHT_CONTROLLER) > 0;
+    }
     static boolean fullCrew(MinecraftServer s, String account) {
         return count(s, account, StaffRole.PAD_CREW) >= PAD_NEEDED && count(s, account, StaffRole.FLIGHT_CONTROLLER) > 0;
     }
 
+    /** A player has to ride along, or it goes with the Moon Base's cargo ship: never a job for the hired crew. */
+    static boolean ownFlight(CompoundTag job) {
+        String k = job == null ? "" : job.getString("kind");
+        return net.indcomplex.moon2.Kinds.moon(k) || net.indcomplex.moon2.Kinds.ARGOSY_ORBIT.equals(k);
+    }
     static boolean heavy(CompoundTag job) { return job != null && Big.HEAVY.equals(job.getString("kind")); }
 
     // ------------------------------------------------------------------ what comes next at one mount
@@ -247,6 +256,9 @@ final class SpaceCrew {
             if (build && stack && unpaid(v, ship) > 0) return Step.stop(type, ownBuild(unpaid(v, ship)));
             return build ? Step.pad(type, "build", "Starting the assembly.") : Step.idle(type, v == null ? "Empty mount: waiting for a job." : "Waiting for a job.");
         }
+        if (ownFlight(job)) return Step.idle(type, net.indcomplex.moon2.Kinds.MOON_CARGO.equals(job.getString("kind")) ? "This job goes with a cargo flight from the Moon Base Console." : "This job pays only with a player aboard: fly it yourself.");
+        String set = net.indcomplex.space.site.Mission.chosen(d, mount, owner);
+        if (!stack && !set.isEmpty() && !net.indcomplex.space.site.Mission.flies(set, job)) return Step.idle(type, "This mount is set to another kind of flight than the accepted job: the crew waits.");
         if (stack != heavy(job)) return Step.idle(type, heavy(job) ? "The Heavy job flies from the big rocket's mount." : "This job flies on a Heron.");
         if (!(stack ? Big.on() : Assembly.on())) return Step.stop(type, stack ? Big.OFF : Assembly.OFF);
         String site = siteProblem(d, mount, owner, type);
@@ -264,7 +276,7 @@ final class SpaceCrew {
         if (!stack) {
             String sat = Assembly.stackedSatellite(v);
             if (!sat.isEmpty() && !sat.equals(job.getString("sat")))
-                return Step.stop(type, "A " + Assembly.itemName(sat) + " no job asks for is on the rocket: press Take satellite back on the mount.");
+                return Step.stop(type, "A " + Assembly.itemName(sat) + " no job asks for is on the rocket: take it back on the mount screen, under Parts.");
         }
         if (v == null) return Step.stop(type, "There is no booster on this mount.");
         if (stack && unpaid(v, ship) > 0) return Step.stop(type, ownBuild(unpaid(v, ship)));
@@ -289,7 +301,7 @@ final class SpaceCrew {
         return (booster == null ? 0 : AssemblyCost.due(booster)) + (ship == null || Big.inOrbit(ship) ? 0 : AssemblyCost.due(ship));
     }
     private static String ownBuild(long due) {
-        return "Assembly costs $" + String.format("%,d", due) + " and the crew does not pay it: press Build on the mount yourself.";
+        return "Assembly costs $" + String.format("%,d", due) + " and the crew does not pay it: build it on the mount screen yourself.";
     }
 
     // ------------------------------------------------------------------ taking a job
@@ -336,7 +348,7 @@ final class SpaceCrew {
     private static String takeJob(ServerPlayer boss, SpaceData d, String account) {
         List<CompoundTag> offers = new ArrayList<>();
         for (Tag t : net.indcomplex.space.SpaceApi.money.offers(boss, account)) offers.add((CompoundTag) t);
-        offers.removeIf(o -> o.getLong("fee") <= 0);
+        offers.removeIf(o -> o.getLong("fee") <= 0 || o.contains("no") || ownFlight(o));
         offers.sort(Comparator.comparingLong((CompoundTag o) -> o.getLong("fee")).reversed());
         String why = "";
         for (CompoundTag o : offers) for (BlockPos mount : mounts(d, account)) {
@@ -411,8 +423,8 @@ final class SpaceCrew {
         if (refused[0] > 0) said = "The crew could not spend $" + String.format("%,d", refused[0])
                 + ": it is over today's spending limit, or the account cannot pay. Raise the limit or buy it yourself.";
         note(d, account, said);
-        // the crew's share is for a job it really worked on: hands-on steps, not ordering and carrying
-        if (said.isEmpty() && job != null && java.util.Set.of("build", "service", "load", "test", "go").contains(step.act())) job.putBoolean(SpaceShares.CREWED, true);
+        // the crew's share is for a job it really worked on: hands-on steps, not ordering and carrying, and never one it cannot fly
+        if (said.isEmpty() && job != null && !ownFlight(job) && java.util.Set.of("build", "service", "load", "test", "go").contains(step.act())) job.putBoolean(SpaceShares.CREWED, true);
         d.changed();
     }
 

@@ -144,7 +144,11 @@ final class GroundModels {
 
     /** the block on the forks */
     private static void carried(Forklift v, RenderCtx r, float h) {
-        if (!v.cargo().isAir()) {
+        if (v.cargo().getBlock() instanceof net.indcomplex.satellite.SatelliteBlock b) {   // 043
+            r.push().translate(0, h + 2.8f, 32).scale(0.92f);
+            net.indcomplex.client.satellite.SatelliteModels.draw(r, net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(b).getPath(), 5, 0, true);
+            r.pop();
+        } else if (!v.cargo().isAir()) {
             r.pose.pushPose();
             r.pose.translate(-0.5f * 0.92f * 1f + 0f, (h + 2.8f) / 16f, (32f - 7.4f) / 16f);
             r.pose.scale(0.92f, 0.92f, 0.92f);
@@ -364,6 +368,31 @@ final class GroundModels {
         float spin = Mth.lerp(pt, v.prevWheelAngle, v.wheelAngle), steer = Mth.lerp(pt, v.prevSteerVis, v.steerVis);
         float tyaw = Mth.lerp(pt, v.prevTurretYaw, v.turretYaw), gp = Mth.lerp(pt, v.prevGunPitch, v.gunPitch);
         float rec = Mth.lerp(pt, v.prevRecoil, v.recoil);
+        boolean east = net.indcomplex.factions.Sides.bloc(v.faction()) < 0;
+        Mesh fm = MeshDraw.pick(east ? "fleet_carrier_e" : "fleet_apc");
+        if (fm != null) {
+            boolean far = VehicleMeshes.far(r);
+            r.push().scale(1f / v.modelScale());
+            MeshDraw.part(r, fm, far, "body");
+            float[] ax = east ? new float[]{41f, 19.6f, -8f, -30f} : new float[]{34f, 14.5f, -11.5f, -31f};
+            float wx = east ? 18.4f : 18f, wy = east ? 9.6f : 9.4f;
+            for (int s = -1; s <= 1; s += 2) for (int i = 0; i < 4; i++) {
+                r.push().translate(s * wx, wy, ax[i]);
+                if (i < 2) r.rotate(1, steer * 0.8f, 0, 0, 0);
+                if (s < 0) r.rotate(1, 180f, 0, 0, 0);
+                r.rotate(0, s < 0 ? -spin : spin, 0, 0, 0);
+                MeshDraw.part(r, fm, far, "wheel");
+                r.pop();
+            }
+            r.push().translate(east ? 0f : -4f, east ? 36f : 38.8f, east ? 11f : -17f).rotate(1, -tyaw, 0, 0, 0);
+            MeshDraw.part(r, fm, far, "turret");
+            r.push().translate(0f, east ? 4.6f : 8.8f, east ? 8f : 0f).rotate(0, gp, 0, 0, 0).translate(0, 0, -rec * 3f);
+            MeshDraw.part(r, fm, far, "gun");
+            r.pop();
+            r.pop();
+            r.pop();
+            return;
+        }
         Mesh m = VehicleMeshes.trucks();
         if (m != null) {
             boolean far = VehicleMeshes.far(r), lit = v.level().isNight() && v.flag(VehicleBase.F_ENGINE);

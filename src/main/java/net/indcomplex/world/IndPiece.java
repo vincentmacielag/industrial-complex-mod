@@ -33,6 +33,12 @@ public class IndPiece extends StructurePiece {
         super(World.PIECE.get(), t);
         site = t.getString("Site"); rot = Rotation.values()[t.getInt("Rot")]; x0 = t.getInt("X0"); baseY = t.getInt("BY"); z0 = t.getInt("Z0"); seed = t.getLong("Seed");
     }
+    // 043 jets: below
+    String site() { return site; }
+    Rotation rot() { return rot; }
+    int x0() { return x0; }
+    int baseY() { return baseY; }
+    int z0() { return z0; }
     static BoundingBox box(Sites.Site s, Rotation rot, int x0, int baseY, int z0) {
         boolean sw = rot == Rotation.CLOCKWISE_90 || rot == Rotation.COUNTERCLOCKWISE_90;
         int w = sw ? s.sz() : s.sx(), d = sw ? s.sx() : s.sz();

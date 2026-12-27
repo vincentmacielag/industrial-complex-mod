@@ -189,6 +189,8 @@ public final class Assembly {
     // ------------------------------------------------------------------ government satellite to supply
     public static String wantedSatellite(MinecraftServer s, Vehicle v) {
         if (!Kits.HERON.equals(v.type)) return "";
+        String chosen = Mission.chosen(SpaceData.get(s), v.mountPos, v.owner);
+        if (chosen.equals(Mission.CREW) || chosen.equals(Mission.FLY)) return "";      // the satellite job waits
         String sat = SpaceApi.money.accepted(s, v.owner).getString("sat");
         return sat.isEmpty() || sat.contains(":") ? sat : "indcomplex:" + sat;
     }
@@ -240,29 +242,30 @@ public final class Assembly {
     public static String launchProblem(MinecraftServer s, SpaceData d, BlockPos mount, String owner) {
         Vehicle v = find(d, mount, owner);
         if (v != null && Big.ANVIL.equals(v.type)) return bigProblem(d, mount, owner, v);
-        if (v == null && shipStands(d, mount, owner)) return "Your Argosy is here without its booster: bring the Anvil's parts and press Deliver.";
+        if (v == null && shipStands(d, mount, owner)) return "Your Argosy is here without its booster: put the Anvil's parts on the Launch Mount.";
         if (!on()) return OFF;
-        if (v == null) return "There is no rocket on this mount: bring its parts and press Deliver.";
+        if (v == null) return "There is no rocket on this mount yet: right-click the Launch Mount to build one.";
         if (v.state == Vehicle.State.FLYING || d.activeFlightAt(mount) != null) return "This rocket is already counting down or flying.";
         if (v.state == Vehicle.State.NEEDS_SERVICE)
             return v.readyAt > 0 ? "Service is still running: wait until it is done."
-                    : "The rocket needs service first: bring " + list(Kits.SERVICE) + " and press Service.";
+                    : "The rocket needs service first: bring " + list(Kits.SERVICE) + " to the Launch Mount.";
         if (v.state == Vehicle.State.BUILDING)
             return v.readyAt > 0 ? "The rocket is still being built: wait until it is done."
-                    : boosterComplete(v) && upperComplete(v) ? "All parts are here: press Build."
-                    : "The rocket is missing parts: carry the ones marked on this screen and press Deliver (make them on your machines"
-                            + (Kits.HERON.equals(v.type) ? ", or order the ones with a price from Atlas Aerospace)." : ").");
-        if (!upperComplete(v)) return "The upper stage and fairing are missing: deliver or order them, then press Build.";
+                    : boosterComplete(v) && upperComplete(v) ? "All parts are here: start the assembly at the Launch Mount."
+                    : "The rocket is missing parts: the Launch Mount lists them under Parts, with where to get each one.";
+        if (!upperComplete(v)) return "The upper stage and fairing are missing: the Launch Mount lists them under Parts.";
         if (mount.getY() > SiteNumbers.MOUNT_MAX_Y) return "This mount is too high: put it at height " + SiteNumbers.MOUNT_MAX_Y + " or lower.";
         for (Need n : needs(d, mount, owner, v.type))
             if (!n.ok()) return "Missing: a " + n.label() + " " + n.text() + " on your land; buy one from Hartmann Machine Tools and place it.";
+        String crew = Kits.HERON.equals(v.type) ? Mission.problem(s, d, mount, owner) : "";
+        if (!crew.isEmpty()) return crew;
         String sat = stackedSatellite(v), want = s == null ? sat : wantedSatellite(s, v);
         if (!want.isEmpty() && have(v.upper, v.upperBought, want) < 1)
-            return "Your government job needs your own " + itemName(want) + ": carry one here and press Deliver, or order it from Atlas Aerospace.";
-        if (!sat.isEmpty() && !sat.equals(want)) return "A " + itemName(sat) + " is stacked on the rocket but no job asks for it: press Take satellite back.";
+            return "Your government job needs your own " + itemName(want) + ": bring one to the Launch Mount or buy it there from Atlas Aerospace.";
+        if (!sat.isEmpty() && !sat.equals(want)) return "A " + itemName(sat) + " is stacked on the rocket but this flight does not carry it: take it back at the Launch Mount, under Parts.";
         Map<String, Integer> prop = Kits.propellant(v.type);
         if (v.oxygen < prop.get(Kits.OXYGEN) || v.kerosene < prop.get(Kits.KEROSENE))
-            return "Load propellant first: " + list(prop) + " (Bedrock Builders sells both), then press Load propellant.";
+            return "Not fuelled: bring " + list(prop) + " to the Launch Mount (Bedrock Builders sells both).";
         return "";
     }
 
@@ -271,18 +274,18 @@ public final class Assembly {
         if (!Big.on()) return Big.OFF;
         if (d.activeFlightAt(mount) != null) return "This rocket is already counting down or flying.";
         Vehicle ship = Big.ship(d, mount, owner);
-        if (ship == null) return "There is no Argosy for this booster: bring the ship's parts and press Deliver.";
+        if (ship == null) return "There is no Argosy for this booster: put the ship's parts on the Launch Mount.";
         if (Big.inOrbit(ship)) return "Your Argosy is still in orbit: bring it home before the next launch.";
         for (Vehicle x : new Vehicle[] {v, ship}) {
             String name = typeName(x.type);
             if (x.state == Vehicle.State.FLYING) return "Your " + name + " is still out flying.";
             if (x.state == Vehicle.State.NEEDS_SERVICE)
                 return x.readyAt > 0 ? "The " + name + " is still being serviced: wait until it is done."
-                        : "The " + name + " needs service first: bring " + list(Kits.SERVICE) + " and press Service.";
+                        : "The " + name + " needs service first: bring " + list(Kits.SERVICE) + " to the Launch Mount.";
             if (x.state == Vehicle.State.BUILDING)
                 return x.readyAt > 0 ? "The " + name + " is still being built: wait until it is done."
-                        : boosterComplete(x) ? "All parts of the " + name + " are here: press Build."
-                        : "The " + name + " is missing parts: carry the ones marked on this screen and press Deliver.";
+                        : boosterComplete(x) ? "All parts of the " + name + " are here: start the assembly at the Launch Mount."
+                        : "The " + name + " is missing parts: the Launch Mount lists them under Parts.";
         }
         if (mount.getY() > SiteNumbers.MOUNT_MAX_Y) return "This mount is too high: put it at height " + SiteNumbers.MOUNT_MAX_Y + " or lower.";
         String tower = Tower.problem(d, mount, owner);
@@ -291,7 +294,7 @@ public final class Assembly {
             if (!n.ok()) return "A stack needs " + n.need() + " " + n.label() + "s " + n.text() + ", and you have " + n.have()
                     + ": buy from Hartmann Machine Tools and place them.";
         if (v.oxygen < Big.STACK_OXYGEN || Big.methane(v) < Big.STACK_METHANE)
-            return "Load propellant first: " + Big.STACK_OXYGEN + " Liquid Oxygen and " + Big.STACK_METHANE + " Liquid Methane (Bedrock Builders sells both), then press Load propellant.";
+            return "Not fuelled: bring " + Big.STACK_OXYGEN + " Liquid Oxygen and " + Big.STACK_METHANE + " Liquid Methane to the Launch Mount (Bedrock Builders sells both).";
         if (!v.staticFired) return "A stack must pass a static fire before it may launch: press Static fire.";
         return "";
     }

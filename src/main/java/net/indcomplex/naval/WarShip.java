@@ -68,10 +68,12 @@ public class WarShip extends ShipBase {
     private final int[] cd = new int[8];
     private float srvAim;
     private int mgBurst;
-    private UUID lastAttacker; private long lastAttackTick;
+    UUID lastAttacker; private long lastAttackTick;
+    UUID hunts;
     private double sinkStartY;
     private int gunReload;
     int missileCd;
+    private int landSaid;
 
     // ---- client state (per mount)
     public final float[] mYaw = new float[8], mYawO = new float[8], mPitch = new float[8], mPitchO = new float[8], recoil = new float[8], recoilO = new float[8];
@@ -100,6 +102,23 @@ public class WarShip extends ShipBase {
     }
     public void setHome(Vec3 h, float yaw) { home = h; laneYaw = yaw; }
 
+    public static WarShip forPlayer(ServerLevel l, WarClass c, UUID owner, String company) {
+        WarShip s = (c.player() ? Naval.GUNBOAT : c.fleet != null ? Naval.FLEET_SHIP : Naval.WARSHIP).get().create(l);
+        if (s == null) return null;
+        if (!c.player()) s.init(c, "player");
+        s.setOwner(owner, company);
+        s.setMissiles(0); s.missileCd = 0;
+        return s;
+    }
+    @Override public void setOwner(UUID who, String company) {
+        if (!owned() && !cls().player()) { entityData.set(FACTION, "player"); entityData.set(ENGAGED, false); targetId = -1; aiFwd = aiSteer = 0; }   // a nation's ship changes hands
+        super.setOwner(who, company);
+    }
+    /** Sailed by players (a gunboat, or any class with an owner): never sails or shoots by itself. */
+    public boolean playerShip() { return cls().player() || owned(); }
+    /** A frigate, destroyer ... that belongs to a player. */
+    public boolean bigOwned() { return !cls().player() && owned(); }
+
     public WarClass cls() { if (entityData == null) return WarClass.CORVETTE; return WarClass.byIndex(entityData.get(CLS)); }
     public String faction() { return entityData.get(FACTION); }
     public boolean sinking() { return entityData.get(SINK) > 0; }
@@ -109,7 +128,8 @@ public class WarShip extends ShipBase {
     public float aimPitch() { return entityData.get(AIM_PITCH); }
     public float healthFrac() { return health() / maxHealth(); }
     public int missiles() { return entityData.get(MISSILES); }
-    void setMissiles(int n) { entityData.set(MISSILES, Mth.clamp(n, 0, ShipMissiles.tubes(cls()))); }
+    public void setMissiles(int n) { entityData.set(MISSILES, Mth.clamp(n, 0, ShipMissiles.tubes(cls()))); }
+    void aim(boolean on, float yaw, float pitch) { entityData.set(ENGAGED, on); entityData.set(AIM_YAW, yaw); entityData.set(AIM_PITCH, pitch); }
     public int lockId() { return entityData.get(LOCK); }
     void setLock(int id) { entityData.set(LOCK, id); }
     public int hullNumber() { return Math.abs(getUUID().hashCode() % 90) + 10; }
@@ -122,6 +142,7 @@ public class WarShip extends ShipBase {
     @Override public void onSyncedDataUpdated(EntityDataAccessor<?> key) {
         super.onSyncedDataUpdated(key);
         if (CLS.equals(key)) refreshDimensions();
+        if (isOwnerKey(key) && battleType() && owned()) { noPhysics = false; blocksBuilding = true; }
     }
     @Override public EntityDimensions getDimensions(Pose pose) {
         WarClass c = cls();
@@ -130,8 +151,10 @@ public class WarShip extends ShipBase {
     }
     /** Battle ships live only while a player is near their battle. Saved ones were forgotten by the fleet list and piled up by the dozen. */
     private boolean leftover;
-    private boolean battleShip() { return getType() != Naval.GUNBOAT.get(); }
-    @Override public boolean shouldBeSaved() { return !battleShip() && super.shouldBeSaved(); }
+    private boolean battleType() { return getType() != Naval.GUNBOAT.get(); }
+    private boolean battleShip() { return battleType() && !owned(); }
+    @Override public boolean hasExactlyOnePlayerPassenger() { return !bigOwned() && super.hasExactlyOnePlayerPassenger(); }
+    @Override public boolean shouldBeSaved() { return !battleShip() && !ShipOps.ours(faction()) && super.shouldBeSaved(); }
     @Override protected void addAdditionalSaveData(CompoundTag t) {
         super.addAdditionalSaveData(t);
         t.putInt("Cls", entityData.get(CLS)); t.putString("Faction", faction()); t.putInt("Sink", entityData.get(SINK));
@@ -158,17 +181,19 @@ public class WarShip extends ShipBase {
 
     // ---------------------------------------------------------------- ShipBase tuning
     @Override public float maxHealth() { return entityData == null ? 100f : cls().hp; }
-    @Override public double maxSpeed() { return cls().speed * (healthFrac() < 0.25f && !cls().player() ? 0.6 : 1.0); }
+    @Override public double maxSpeed() { return cls().speed * (healthFrac() < 0.25f && !playerShip() ? 0.6 : 1.0); }
     @Override public double accel() { return cls().accel; }
     @Override public double turnRate() { return cls().turn; }
     @Override protected double draft() { return cls().draft; }
-    @Override public int maxSeats() { return cls().seats; }
+    @Override public int maxSeats() { return bigOwned() ? 2 : cls().seats; }
     @Override protected double halfLength() { return cls().len * 0.5; }
     @Override public float hornPitch() { return cls() == WarClass.DESTROYER ? 0.55f : cls() == WarClass.FRIGATE ? 0.7f : 0.9f; }
     @Override protected int wreckPlates() { return 10; }
     @Override public Item shipItem() { return cls().player() ? Naval.GUNBOAT_ITEM.get() : Naval.MARINE_ENGINE.get(); }
     @Override protected Vec3 seatOffset(int i) {
         float d = cls().deck, k = cls().k;
+        if (cls() == WarClass.DESTROYER) return new Vec3(i == 0 ? 0 : -1.6, d + 4.7, 16.6);   // bridge: wheel, gunner next to it
+        if (cls() == WarClass.FRIGATE) return new Vec3(i == 0 ? 0 : -1.5, d + 4.5, 14.2);
         return switch (i) {
             case 0 -> new Vec3(0.55 * k, d + 0.15 * k, -1.4 * k);
             case 1 -> new Vec3(0, d + 0.1 * k, 1.5 * k);
@@ -176,24 +201,36 @@ public class WarShip extends ShipBase {
             default -> new Vec3(0, d + 0.1 * k, -4.6 * k);
         };
     }
-    public boolean isGunner(Entity e) { return cls().player() && getPassengers().indexOf(e) == 1; }
-    @Override public LivingEntity getControllingPassenger() { return cls().player() ? super.getControllingPassenger() : null; }
+    /** From the bridge down to the side deck (the middle of these ships is a solid house). */
+    @Override public Vec3 getDismountLocationForPassenger(LivingEntity l) {
+        if (!bigOwned()) return super.getDismountLocationForPassenger(l);
+        ShipGeo g = ShipGeo.war(cls());
+        float z = Math.min(10, g.halfLen * 0.4f);
+        return position().add(new Vec3(g.half.at(z) - 1.3, g.top.at(z) + 0.05, z).yRot(-getYRot() * Mth.DEG_TO_RAD));
+    }
+    public boolean isGunner(Entity e) { return playerShip() && getPassengers().indexOf(e) == 1; }
+    @Override public LivingEntity getControllingPassenger() { return playerShip() ? super.getControllingPassenger() : null; }
     @Override public boolean canBeCollidedWith() { return false; }
+    @Override public boolean canCollideWith(Entity e) { return !bigOwned() && super.canCollideWith(e); }
     @Override protected int partPool() { return 40; }
     @Override public ShipGeo geo() { return sinking() || entityData == null ? null : ShipGeo.war(cls()); }
     @Override public boolean isPushable() { return cls().player(); }
-    @Override protected boolean canAddPassenger(Entity p) { return cls().player() && !sinking() && getPassengers().size() < maxSeats(); }
+    @Override protected boolean canAddPassenger(Entity p) { return playerShip() && !sinking() && super.canAddPassenger(p); }
     @Override public AABB getBoundingBoxForCulling() { return getBoundingBox().inflate(cls().len * 0.5 + 6, cls().deck + 14, cls().len * 0.5 + 6); }
-    @Override protected InteractionResult interactBoard(Player player, InteractionHand hand) { return cls().player() ? super.interactBoard(player, hand) : InteractionResult.PASS; }
+    @Override protected InteractionResult interactBoard(Player player, InteractionHand hand) { return playerShip() ? super.interactBoard(player, hand) : InteractionResult.PASS; }
     @Override public InteractionResult interact(Player player, InteractionHand hand) {
-        if (cls().player() && !sinking() && player.getItemInHand(hand).is(Naval.ANTI_SHIP_MISSILE.get()) && ShipMissiles.on() && missiles() < ShipMissiles.tubes(cls())) {
-            if (!level().isClientSide) ShipMissiles.loadOne(this, player, player.getItemInHand(hand));
+        if (bigOwned() && !sinking()) {
+            InteractionResult used = NavyApi.shipUse(this, player, hand);
+            if (used != InteractionResult.PASS) return used;
+        }
+        if (playerShip() && !sinking() && player.getItemInHand(hand).is(Naval.ANTI_SHIP_MISSILE.get()) && ShipMissiles.on() && missiles() < ShipMissiles.tubes(cls())) {
+            if (!level().isClientSide && NavyRules.allowed(this, player)) ShipMissiles.loadOne(this, player, player.getItemInHand(hand));
             return InteractionResult.sidedSuccess(level().isClientSide);
         }
-        return cls().player() ? super.interact(player, hand) : InteractionResult.PASS;
+        return playerShip() ? super.interact(player, hand) : InteractionResult.PASS;
     }
     @Override public boolean isInvulnerableTo(DamageSource s) {
-        return sinking() || super.isInvulnerableTo(s) || (!cls().player() && s.getEntity() instanceof WarShip w && w.faction().equals(faction()));
+        return sinking() || super.isInvulnerableTo(s) || (!playerShip() && s.getEntity() instanceof WarShip w && w.faction().equals(faction()));
     }
 
     // ---------------------------------------------------------------- damage
@@ -209,11 +246,11 @@ public class WarShip extends ShipBase {
         return d.y > -0.4 && d.y < c.deck + 4.5 * c.k;
     }
 
-    public void takeShellHit(float dmg, String shooterFaction, UUID shooter) {
+    @Override public void takeShellHit(float dmg, String shooterFaction, UUID shooter) {
         if (level().isClientSide || sinking() || isRemoved()) return;
         if (shooter != null) {
             lastAttacker = shooter; lastAttackTick = level().getGameTime();
-            if (!cls().player() && level() instanceof ServerLevel sl && sl.getPlayerByUUID(shooter) instanceof ServerPlayer sp) NavalWar.provoke(sp, faction(), sl.getGameTime());
+            if (!playerShip() && level() instanceof ServerLevel sl && sl.getPlayerByUUID(shooter) instanceof ServerPlayer sp) NavalWar.provoke(sp, faction(), sl.getGameTime());
         }
         applyDamage(dmg);
     }
@@ -230,6 +267,11 @@ public class WarShip extends ShipBase {
         if (cls().player()) return super.hurt(s, amount);
         if (isInvulnerableTo(s)) return false;
         Entity att = s.getEntity();
+        if (owned()) {
+            if (att instanceof Player p) { lastAttacker = p.getUUID(); lastAttackTick = level().getGameTime(); }
+            applyDamage(amount);
+            return true;
+        }
         if (att instanceof Player p) {
             lastAttacker = p.getUUID(); lastAttackTick = level().getGameTime();
             NavalWar.provoke(p, faction(), level().getGameTime());
@@ -246,6 +288,8 @@ public class WarShip extends ShipBase {
         entityData.set(SINK, 1);
         entityData.set(ENGAGED, false);
         sinkStartY = getY();
+        if (owned()) NavyApi.onSink(this);
+        onStartSinking();
         ejectPassengers();
         if (level() instanceof ServerLevel sl) {
             NavalWar.fx(sl, ParticleTypes.EXPLOSION_EMITTER, getX(), getY() + 2, getZ(), 2, cls().len * 0.1, 0.5, cls().len * 0.1, 0);
@@ -254,13 +298,16 @@ public class WarShip extends ShipBase {
         }
     }
 
+    protected void onStartSinking() {}
+
     private void finishSinking() {
         if (!(level() instanceof ServerLevel sl)) return;
         double sy = sinkStartY + cls().draft;
         spawnLoot(sl, "steel_nugget", Items.IRON_NUGGET, 8 + random.nextInt(12) + (int) cls().len / 4, sy);
         spawnLoot(sl, "steel_plate", Items.IRON_INGOT, 1 + random.nextInt(2) + cls().ordinal() / 2, sy);
         spawnLoot(sl, "rifle_ammo", Items.GUNPOWDER, 6 + random.nextInt(10), sy);
-        if (cls().player() && missiles() > 0) spawnLoot(sl, "anti_ship_missile", Items.AIR, missiles(), sy);
+        if (playerShip() && missiles() > 0) spawnLoot(sl, "anti_ship_missile", Items.AIR, missiles(), sy);
+        if (this instanceof FleetShip f) f.ops.lost().forEach((it, n) -> spawnLoot(sl, BuiltInRegistries.ITEM.getKey(it).getPath(), it, n, sy));   // 043
         NavalWar.fx(sl, ParticleTypes.BUBBLE_COLUMN_UP, getX(), sy - 1, getZ(), 30, 1.5, 0.5, 1.5, 0.1);
         ServerPlayer killer = lastAttacker != null && level().getGameTime() - lastAttackTick < 1200 ? sl.getServer().getPlayerList().getPlayer(lastAttacker) : null;
         NavalWar.sunk(sl, faction(), cls(), killer);
@@ -279,13 +326,15 @@ public class WarShip extends ShipBase {
     // ---------------------------------------------------------------- tick
     @Override public void tick() {
         if (leftover && !level().isClientSide) { discard(); return; }
+        if (!level().isClientSide && tickCount > 26000 && !playerShip() && ShipOps.ours(faction())) { discard(); return; }   // 043: a raider sails away in the end
+        if (hunts != null && tickCount % 20 == 0 && !sinking() && level() instanceof ServerLevel hl && !(hl.getEntity(hunts) instanceof WarShip j && !j.sinking())) { discard(); return; }
         WarClass c = cls();
         if (!level().isClientSide) {
             if (sinking()) { serverSinkTick(); return; }
             if (gunReload > 0) gunReload--;
             for (int i = 0; i < cd.length; i++) if (cd[i] > 0) cd[i]--;
             if (missileCd > 0) missileCd--;
-            if (c.player()) { gunboatAim(); ShipMissiles.crewTick(this); } else aiTick();
+            if (playerShip()) { gunboatAim(); ShipMissiles.crewTick(this); } else aiTick();
         }
         super.tick();
     }
@@ -306,8 +355,50 @@ public class WarShip extends ShipBase {
         if (t >= SINK_TICKS) finishSinking();
     }
 
+    int aground(double x, double z, float yaw) {
+        ShipGeo g = ShipGeo.war(cls());
+        double a = yaw * Mth.DEG_TO_RAD, ca = Math.cos(a), sa = Math.sin(a);
+        int n = 0;
+        for (float lz = -g.halfLen; ; lz = Math.min(lz + 2, g.halfLen)) {
+            float h = g.half.at(lz);
+            for (int s = -1; s <= 1; s += 2) if (solidAt(x + s * h * ca - lz * sa, z + s * h * sa + lz * ca)) n++;
+            if (lz >= g.halfLen) break;
+        }
+        float stern = g.half.at(-g.halfLen);
+        for (float lx = -stern + 2; lx < stern; lx += 2) if (solidAt(x + lx * ca + g.halfLen * sa, z + lx * sa - g.halfLen * ca)) n++;
+        return n;
+    }
+    protected boolean solidAt(double x, double z) {
+        int bx = Mth.floor(x), bz = Mth.floor(z);
+        if (level().isClientSide ? !level().hasChunk(bx >> 4, bz >> 4) : ((ServerLevel) level()).getChunkSource().getChunkNow(bx >> 4, bz >> 4) == null) return false;
+        net.minecraft.core.BlockPos.MutableBlockPos p = new net.minecraft.core.BlockPos.MutableBlockPos();
+        for (int y = Mth.floor(getY() + 1), top = Mth.floor(getY() + cls().deck - 0.2); y <= top; y++) if (level().getBlockState(p.set(bx, y, bz)).blocksMotion()) return true;
+        return landAt(x, z);
+    }
+    protected boolean blocked(double x, double z, float yaw, float yawNow) {
+        int n = aground(x, z, yaw);
+        if (n == 0 || n <= aground(getX(), getZ(), yawNow)) return false;
+        if (level().isClientSide && getControllingPassenger() instanceof Player p && tickCount - landSaid > 40) {
+            landSaid = tickCount;
+            p.displayClientMessage(Component.translatable("msg.indcomplex.navy.land"), true);
+        }
+        return true;
+    }
+    @Override protected void drive(float fwd, float steer) {
+        float was = getYRot();
+        super.drive(fwd, steer);
+        if (bigOwned() && getYRot() != was && blocked(getX(), getZ(), getYRot(), was)) { setYRot(was); turnVis = 0; }
+    }
+    @Override public void move(net.minecraft.world.entity.MoverType t, Vec3 d) {
+        if (bigOwned() && !sinking() && d.horizontalDistanceSqr() > 1e-8 && blocked(getX() + d.x, getZ() + d.z, getYRot(), getYRot())) {
+            d = new Vec3(0, d.y, 0);
+            setDeltaMovement(0, getDeltaMovement().y, 0);
+        }
+        super.move(t, d);
+    }
+
     // ---------------------------------------------------------------- gunboat (player)
-    private void gunboatAim() {
+    protected void gunboatAim() {
         Entity g = getPassengers().size() > 1 ? getPassengers().get(1) : null;
         if (g != null) {
             entityData.set(ENGAGED, true);
@@ -318,7 +409,7 @@ public class WarShip extends ShipBase {
 
     /** The gunner pulled the trigger: one shell along the look direction. */
     public void fireDeckGun(ServerPlayer gunner) {
-        if (!cls().player() || !isGunner(gunner) || gunReload > 0 || sinking()) return;
+        if (!playerShip() || !isGunner(gunner) || gunReload > 0 || sinking()) return;
         Item shell = Naval.CANNON_SHELL.get();
         if (!gunner.getAbilities().instabuild) {
             int slot = -1;
@@ -330,7 +421,7 @@ public class WarShip extends ShipBase {
         Vec3 dir = gunner.getLookAngle();
         WarClass.Mount m = cls().mounts[0];
         Vec3 base = position().add(new Vec3(m.x(), m.y() + 0.9 * cls().k, m.z()).yRot(-getYRot() * Mth.DEG_TO_RAD));
-        Vec3 muzzle = base.add(dir.scale(2.2));
+        Vec3 muzzle = base.add(dir.scale(cls().fleet == null ? 2.2 : cls().fleet.barrel(WarClass.GUN)));
         ShellProjectile sp = spawnShell(muzzle, dir.scale(SHELL_SPEED + 0.4), ShellProjectile.SHELL, gunner.getUUID());
         if (sp != null) sp.gravity = SHELL_G;
         level().broadcastEntityEvent(this, (byte) 100);
@@ -338,7 +429,7 @@ public class WarShip extends ShipBase {
         level().playSound(null, muzzle.x, muzzle.y, muzzle.z, ModSounds.GUN_RAIL.get(), SoundSource.NEUTRAL, 2.5f, 0.55f);
     }
 
-    private ShellProjectile spawnShell(Vec3 pos, Vec3 vel, int kind, UUID shooter) {
+    ShellProjectile spawnShell(Vec3 pos, Vec3 vel, int kind, UUID shooter) {
         ShellProjectile sp = Naval.SHELL.get().create(level());
         if (sp == null) return null;
         sp.setKind(kind);
@@ -408,6 +499,14 @@ public class WarShip extends ShipBase {
         if (thr < 0.5f && getDeltaMovement().horizontalDistance() > maxSpeed() * thr) aiFwd = 0;
     }
 
+    /** 043: a raider's job ship, while somebody of hers is at the stations or on deck. */
+    boolean hunted(ShipBase o) {
+        if (hunts == null || !hunts.equals(o.getUUID()) || !(o instanceof WarShip w)) return false;
+        for (Entity e : o.getPassengers()) if (e instanceof ServerPlayer p && !p.isSpectator() && !net.indcomplex.rules.Rules.isSpared(p)) return true;
+        double r = w.cls().len / 2 + 8;
+        for (Player p : level().players()) if (p instanceof ServerPlayer sp && !p.isSpectator() && p.distanceToSqr(o) < r * r && !net.indcomplex.rules.Rules.isSpared(sp) && NavyRules.mayUse(o, p)) return true;
+        return false;
+    }
     private void scan(long now) {
         String f = faction();
         double best = Double.MAX_VALUE; int bid = -1;
@@ -420,6 +519,7 @@ public class WarShip extends ShipBase {
             if ("player".equals(of)) {
                 legal = false;
                 for (Entity pe : o.getPassengers()) if (pe instanceof ServerPlayer sp && NavalWar.hostileTo(sp, f, now)) legal = true;
+                if (!legal) legal = hunted(o);
             } else legal = NavalWar.atWar(f, of);
             if (!legal) continue;
             double d = o.distanceToSqr(this);
@@ -532,7 +632,8 @@ public class WarShip extends ShipBase {
             flash[i] = type == WarClass.MG ? 1 : 3;
             Vec3 mp = muzzleWorld(i);
             Vec3 d = muzzleDir(i);
-            if (type != WarClass.MG) {
+            if (type != WarClass.MG && this instanceof FleetShip && FleetShip.sight) level().addParticle(ParticleTypes.FLAME, mp.x + d.x, mp.y + d.y, mp.z + d.z, d.x * 0.3, d.y * 0.3, d.z * 0.3);   // 043: no smoke before the sight
+            else if (type != WarClass.MG) {
                 for (int k = 0; k < 8; k++)
                     level().addParticle(ParticleTypes.CAMPFIRE_COSY_SMOKE, mp.x + d.x * k * 0.3, mp.y + d.y * k * 0.3, mp.z + d.z * k * 0.3,
                             d.x * 0.06 + (random.nextDouble() - 0.5) * 0.04, 0.02, d.z * 0.06 + (random.nextDouble() - 0.5) * 0.04);
@@ -552,7 +653,7 @@ public class WarShip extends ShipBase {
         double cp = Math.cos(pitch * Mth.DEG_TO_RAD);
         return new Vec3(-Math.sin(yaw * Mth.DEG_TO_RAD) * cp, -Math.sin(pitch * Mth.DEG_TO_RAD), Math.cos(yaw * Mth.DEG_TO_RAD) * cp);
     }
-    public static float barrelLen(WarClass c, int type) { return c.k * (type == WarClass.GUN ? 1.8f + c.ordinal() * 0.35f : type == WarClass.ROCKET ? 1.5f : 0.9f); }
+    public static float barrelLen(WarClass c, int type) { return c.fleet != null ? c.fleet.barrel(type) : c.k * (type == WarClass.GUN ? 1.8f + c.ordinal() * 0.35f : type == WarClass.ROCKET ? 1.5f : 0.9f); }
     public Vec3 muzzleWorld(int i) {
         WarClass c = cls(); WarClass.Mount m = c.mounts[i];
         Vec3 base = position().add(new Vec3(m.x(), m.y() + c.k * (m.type() == WarClass.GUN ? 0.9 : 0.5), m.z()).yRot(-getYRot() * Mth.DEG_TO_RAD));

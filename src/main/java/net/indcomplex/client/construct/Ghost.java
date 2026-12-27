@@ -48,7 +48,16 @@ final class Ghost {
         var p = Minecraft.getInstance().player;
         if (p == null) return null;
         HitResult hit = p.pick(160, 1f, false);
-        return hit.getType() == HitResult.Type.BLOCK ? ((BlockHitResult) hit).getBlockPos() : null;
+        BlockPos at = hit.getType() == HitResult.Type.BLOCK ? ((BlockHitResult) hit).getBlockPos() : null;
+        int[] g = reserve(at);
+        if (g != null) { rot = g[6]; return new BlockPos(g[4], at.getY(), g[5]); }
+        return at;
+    }
+    private static int[] reserve(BlockPos at) {
+        if (at == null || wall || order == null || !order.getString("what").matches("launch_(heron|anvil)")) return null;
+        var l = ConstructClient.last.getList("grounds", net.minecraft.nbt.Tag.TAG_INT_ARRAY);
+        for (int i = 0; i < l.size(); i++) { int[] g = l.getIntArray(i); if (g.length == 7 && at.getX() >= g[0] && at.getX() <= g[2] && at.getZ() >= g[1] && at.getZ() <= g[3]) return g; }
+        return null;
     }
 
     static void input(InputEvent.InteractionKeyMappingTriggered e) {
@@ -133,13 +142,25 @@ final class Ghost {
         }
     }
 
+    private static boolean road(BlockPos at) {
+        int sx = (rot & 1) == 0 ? w : d, sz = (rot & 1) == 0 ? d : w, x0 = at.getX() - sx / 2 - 4, z0 = at.getZ() - sz / 2 - 4, x1 = x0 + sx + 7, z1 = z0 + sz + 7;
+        for (var pts : net.indcomplex.land.PlotRoads.all().values()) for (int i = 0; i + 1 < pts.size(); i++) {
+            int[] p = pts.get(i), q = pts.get(i + 1);
+            if (Math.max(p[0], q[0]) < x0 || Math.min(p[0], q[0]) > x1 || Math.max(p[1], q[1]) < z0 || Math.min(p[1], q[1]) > z1) continue;
+            int n = Math.max(1, Math.max(Math.abs(q[0] - p[0]), Math.abs(q[1] - p[1])));
+            for (int k = 0; k <= n; k++) { int x = p[0] + (q[0] - p[0]) * k / n, z = p[1] + (q[1] - p[1]) * k / n; if (x >= x0 && x <= x1 && z >= z0 && z <= z1) return true; }
+        }
+        return false;
+    }
+
     static void hud(RenderGuiEvent.Post e) {
         if (order == null) return;
         var mc = Minecraft.getInstance();
         if (mc.screen != null) return;
         String first, second;
         if (!wall) {
-            first = label + "  " + ConstructClient.money(price) + "  (" + w + " x " + d + ")";
+            boolean snap = reserve(aim()) != null;
+            first = label + "  " + ConstructClient.money(snap ? Math.max(0, price - net.indcomplex.construct.Jobs.RESERVE) : price) + (snap ? "  on your reserved ground" : "") + "  (" + w + " x " + d + ")";
             second = "Right-click: build here. Left-click: turn. Sneak + right-click: cancel";
         } else {
             BlockPos to = b != null ? b : aim();
@@ -152,5 +173,7 @@ final class Ghost {
         int cx = g.guiWidth() / 2, y = g.guiHeight() - 70;
         g.drawCenteredString(mc.font, first, cx, y, 0xFFFFFFFF);
         g.drawCenteredString(mc.font, second, cx, y + 11, 0xFFB8C4D6);
+        BlockPos at = wall ? null : aim();
+        if (at != null && road(at)) g.drawCenteredString(mc.font, "A drive lies here. Your own is moved round the building, free.", cx, y + 22, 0xFFFDE047);
     }
 }

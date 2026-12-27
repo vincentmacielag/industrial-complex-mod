@@ -119,6 +119,7 @@ public final class Stores {
         String nation = nationHere(p);
         if (Hooks.isWanted.is(p)) { refuse(p, "I don't sell to anyone the police are looking for. Come back when you are clean."); return; }
         if (!nation.isEmpty() && Hooks.standing.get(p, nation) <= HATED) { refuse(p, nice(nation) + " doesn't trust you any more. Not selling you anything."); return; }
+        if (net.indcomplex.factions.Sides.stage(p, nation) >= net.indcomplex.factions.Sides.ARMS_SHUT) { refuse(p, "We sell no weapons to people who arm the other side."); return; }   // 043 sides
         Policy.GunLaw law = lawOf(nation);
         switch (law) {
             case BANNED -> {
@@ -228,7 +229,7 @@ public final class Stores {
         long cash = 60 + lv.random.nextInt(121);
         ItemStack loot = net.indcomplex.security.SecItems.cash(cash);
         if (!sp.getInventory().add(loot)) sp.drop(loot, false);
-        net.indcomplex.security.Wanted.raise(sp, 1, 1);
+        net.indcomplex.security.Wanted.raise(sp, 1, 1, "you robbed a store");
         Hooks.alarm.raise(lv, pos, sp, 24);
         String what = s.kind.equals("shop_bakery") ? "bakery" : s.kind.equals("shop_guns") ? "gun shop" : "grocery";
         Hooks.postNews.post(lv, "crime", Component.literal("Robbery at a " + what + ": the till was emptied"), pos);

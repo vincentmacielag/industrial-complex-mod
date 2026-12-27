@@ -48,6 +48,11 @@ public final class WarData extends SavedData {
         public final List<String> history = new ArrayList<>();
         public final List<Long> forced = new ArrayList<>();          // chunks this raid force-loaded
         public final Set<Long> posts = new HashSet<>();              // placed command posts
+        // 043 war: below (war/Campaign)
+        public Camp camp;                                            // the one conflict with a country
+        public long lastAttack = -1, countryDay = -1;                // online tick of the last attack; day of the last roll
+        public final Map<String, Long> pledge = new HashMap<>(), leave = new HashMap<>();   // promise to a nation -> day it ends
+        public final Set<String> warned = new HashSet<>();           // not saved: told once to leave the country
     }
     public final Map<UUID, P> players = new HashMap<>();
     public P of(UUID id) { return players.computeIfAbsent(id, k -> new P()); }
@@ -75,6 +80,10 @@ public final class WarData extends SavedData {
             for (Tag x : c.getList("hist", Tag.TAG_STRING)) p.history.add(x.getAsString());
             for (long l : c.getLongArray("fc")) p.forced.add(l);
             for (long l : c.getLongArray("posts")) p.posts.add(l);
+            if (c.contains("camp")) p.camp = Camp.load(c.getCompound("camp"), r);
+            p.lastAttack = c.contains("la") ? c.getLong("la") : -1; p.countryDay = c.contains("cday") ? c.getLong("cday") : -1;
+            for (String n : c.getCompound("pg").getAllKeys()) p.pledge.put(n, c.getCompound("pg").getLong(n));
+            for (String n : c.getCompound("pv").getAllKeys()) p.leave.put(n, c.getCompound("pv").getLong(n));
             d.players.put(id, p);
         }
         return d;
@@ -96,6 +105,9 @@ public final class WarData extends SavedData {
             ListTag hi = new ListTag(); for (String h : p.history) hi.add(net.minecraft.nbt.StringTag.valueOf(h)); c.put("hist", hi);
             c.putLongArray("fc", p.forced.stream().mapToLong(Long::longValue).toArray());
             c.putLongArray("posts", p.posts.stream().mapToLong(Long::longValue).toArray());
+            if (p.camp != null) c.put("camp", p.camp.save(r));
+            CompoundTag pg = new CompoundTag(), pv = new CompoundTag(); p.pledge.forEach(pg::putLong); p.leave.forEach(pv::putLong);
+            c.putLong("la", p.lastAttack); c.putLong("cday", p.countryDay); c.put("pg", pg); c.put("pv", pv);
             pl.put(e.getKey().toString(), c);
         }
         t.put("p", pl);

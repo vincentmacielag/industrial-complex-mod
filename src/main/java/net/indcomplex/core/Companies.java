@@ -44,7 +44,7 @@ public final class Companies {
         add("northgate_arms", "Northgate Arms", Kind.ISSUER, "exec", "gun parts, guns, ammo");
         add("helix_propulsion", "Helix Propulsion", Kind.ISSUER, "exec", "nozzles, chambers, turbopumps");
         add("meridian_motors", "Meridian Motors", Kind.ISSUER, "exec", "shafts, gears, brackets, bushings");
-        add("orbital_launch_services", "Orbital Launch Services", Kind.ISSUER, "launch_director", "orbital rockets, satellite launches");
+        add("orbital_launch_services", "Orbital Launch Services", Kind.ISSUER, "launch_director", "satellites and satellite launches");
         add("port_authority", "Saltwater Port Authority", Kind.ISSUER, "shipwright", "bulk freight delivered by ship");
         // rival machine shops (bid against you)
         add("hartwell_machining", "Hartwell Machining", Kind.RIVAL, "machinist", "");

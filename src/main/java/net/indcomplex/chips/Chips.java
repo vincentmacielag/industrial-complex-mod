@@ -29,6 +29,7 @@ public final class Chips {
         ChipJobs.smelting();
         ChipJobs.jobs();
         FabLane.init();
+        FabSite.init();   // 043: the fab's own supplies
         Shops.BUYERS.merge("meridian_motors", (id, d) -> id.equals("indcomplex:silicon_wafer") ? 0.8 : 0, (a, b) -> (i, d) -> Math.max(a.of(i, d), b.of(i, d)));
         ChipCheck.register();
         FabCheck.register();
@@ -51,6 +52,7 @@ public final class Chips {
 
     /** Self-check only: run fab machines without a generator or town power. */
     static volatile boolean powerFree;
+    public static boolean powerFree() { return powerFree; }   // 043: the satellite station asks too
     public static boolean powerForCheck(boolean on) { boolean was = powerFree; powerFree = on; return was; }
     /** Self-check only: the switch turned off while a machine is working. */
     static volatile boolean offForCheck;

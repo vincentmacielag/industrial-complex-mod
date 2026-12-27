@@ -68,6 +68,11 @@ public final class Diplomacy {
 
     private static boolean exists(String id) { return BuiltInRegistries.ITEM.containsKey(ResourceLocation.parse(id)); }
     private static String pick(Random r, String... ids) { List<String> ok = new ArrayList<>(); for (String s : ids) if (exists(s)) ok.add(s); return ok.isEmpty() ? "minecraft:iron_ingot" : ok.get(r.nextInt(ok.size())); }
+    private static String pickAllowed(net.minecraft.server.MinecraftServer sv, String nation, Random r, String... ids) {
+        List<String> ok = new ArrayList<>();
+        for (String s : ids) if (exists(s) && Sides.allowsItem(sv, nation, s)) ok.add(s);
+        return ok.isEmpty() ? "minecraft:iron_ingot" : ok.get(r.nextInt(ok.size()));
+    }
     public static int unit(String id) {
         String p = id.substring(id.indexOf(':') + 1);
         if (p.contains("ammo") || p.contains("shells")) return 9;
@@ -104,21 +109,37 @@ public final class Diplomacy {
             String it = pick(r, supply); int n = 16 + r.nextInt(5) * 8;
             out.add(new Contract("supply", it, n, 900 + (int) (n * unit(it) * 1.3), false, "", 3));
         }
-        String gun = pick(r, GUNS); int gn = gun.contains("grenade") ? 8 : 2 + r.nextInt(3);
+        String gun = pickAllowed(p.server, nation, r, GUNS); int gn = gun.contains("grenade") ? 8 : 2 + r.nextInt(3);
         out.add(new Contract("arms", gun, gn, 2500 + (int) (gn * unit(gun) * 1.35), false, "", 4));
-        String am = pick(r, AMMO); int an = 64 + 32 * r.nextInt(3);
+        String am = pickAllowed(p.server, nation, r, AMMO); int an = 64 + 32 * r.nextInt(3);
         out.add(new Contract("arms", am, an, 2500 + (int) (an * unit(am) * 1.4), false, "", 3));
         if (Embassy.isCitizen(p, nation)) {
             for (int i = 0; i < 2; i++) { String it = pick(r, supply); int n = 24 + r.nextInt(5) * 8; out.add(new Contract("citizen", it, n, 1500 + (int) (n * unit(it) * 1.6), false, "", 3)); }
         }
         if (war) {
-            String wg = pick(r, GUNS); int wn = 4 + r.nextInt(4);
+            String wg = pickAllowed(p.server, nation, r, GUNS); int wn = 4 + r.nextInt(4);
             out.add(new Contract("war", wg, wn, 6000 + (int) (wn * unit(wg) * 2.2), true, enemy, 8));
-            String wa = pick(r, AMMO); int wc = 128 + 64 * r.nextInt(3);
+            String wa = pickAllowed(p.server, nation, r, AMMO); int wc = 128 + 64 * r.nextInt(3);
             out.add(new Contract("war", wa, wc, 6000 + (int) (wc * unit(wa) * 2.2), true, enemy, 6));
+        }
+        if (Sides.friend(p, nation) >= 2 && !nation.equals("sunreach")) {   // 043 sides: one big order a day for a partner of this side, never paying what a shop asks for the goods
+            String ag = pickAllowed(p.server, nation, r, GUNS); int an2 = ag.contains("grenade") ? 24 : 8 + r.nextInt(5);
+            out.add(new Contract("ally", ag, an2, 2500 + (int) (an2 * Math.min(unit(ag) * 1.35, net.indcomplex.economy.PriceRules.cap(ag, day))), false, "", 5));
         }
         return out;
     }
+
+    // 043 sides: below
+    /** The day's mark for a delivered contract. The partner order has its own, because a war may start above it in the list. */
+    private static String mark(String nation, long day, Contract c, int i) { return "c:" + nation + ":" + day + ":" + (c.kind().equals("ally") ? "ally" : i); }
+    /** What this contract pays this player: the screen and the payment both ask here. */
+    static int payOf(ServerPlayer p, String nation, Contract c) {
+        double lead = "valemont".equals(nation) && !c.kind().equals("ally") ? 1.08 : 1.0;   // 043 sides: Western leader pays best
+        double v = c.reward() * lead * (1 + Factions.data(p.server).getStanding(p.getUUID(), nation) / 200.0) * Embassy.payMul(p, nation) * Sides.pay(p, nation);
+        if (c.kind().equals("ally")) v = Math.min(v, 2500 + c.count() * net.indcomplex.economy.PriceRules.cap(c.item(), net.indcomplex.core.Days.of(p.serverLevel())));
+        return (int) v;
+    }
+    private static boolean arms(Contract c) { return c.kind().equals("arms") || c.kind().equals("war") || c.kind().equals("ally"); }
 
     static int count(ServerPlayer p, String id) {
         Item it = BuiltInRegistries.ITEM.get(ResourceLocation.parse(id));
@@ -154,6 +175,8 @@ public final class Diplomacy {
         CompoundTag t = new CompoundTag();
         t.putBoolean("open", open);
         t.putString("nation", nation);
+        t.putInt("sideBloc", Sides.bloc(p.server, nation));
+        t.putString("sideLabel", Sides.allianceLabel(p.server, nation));
         t.putString("msg", msg);
         t.putLong("balance", Hooks.balance.balance(p));
         ListTag st = new ListTag();
@@ -168,8 +191,10 @@ public final class Diplomacy {
         int i = 0;
         for (Contract c : contracts(p, nation)) {
             CompoundTag x = new CompoundTag();
-            x.putString("kind", c.kind()); x.putString("item", c.item()); x.putInt("count", c.count()); x.putInt("reward", c.reward());
-            x.putInt("have", count(p, c.item())); x.putBoolean("done", d.done.getOrDefault(p.getUUID(), Set.of()).contains("c:" + nation + ":" + net.indcomplex.core.Days.of(p.serverLevel()) + ":" + i));
+            x.putString("kind", c.kind()); x.putString("item", c.item()); x.putInt("count", c.count()); x.putInt("reward", payOf(p, nation, c));
+            x.putString("shut", Sides.shut(Sides.stage(p, nation), c.kind(), i)); if (arms(c)) x.putString("warn", Sides.warning(p, nation, payOf(p, nation, c)));   // 043 sides
+           
+            x.putInt("have", count(p, c.item())); x.putBoolean("done", d.done.getOrDefault(p.getUUID(), Set.of()).contains(mark(nation, net.indcomplex.core.Days.of(p.serverLevel()), c, i)));
             Item it = BuiltInRegistries.ITEM.get(ResourceLocation.parse(c.item()));
             x.putString("name", new ItemStack(it).getHoverName().getString());
             if (!c.enemy().isEmpty()) x.putString("enemy", Nation.get(c.enemy()).name());
@@ -180,7 +205,7 @@ public final class Diplomacy {
         Nation nn = Nation.get(nation);
         String enemy = d.enemyOf(nation);
         boolean navalWar = !enemy.isEmpty() && nn.coastal() && Nation.get(enemy).coastal();
-        t.putBoolean("navalOffer", navalWar && !NAVAL.containsKey(p.getUUID()));
+        t.putBoolean("navalOffer", navalWar && Sides.stage(p, nation) < Sides.ARMS_SHUT && !NAVAL.containsKey(p.getUUID()));
         if (navalWar) t.putString("navalEnemy", Nation.get(enemy).name());
         Naval nv = NAVAL.get(p.getUUID());
         if (nv != null) t.putString("navalActive", "Sink " + nv.left() + " " + Nation.get(nv.enemy()).adjective() + " warships for " + Nation.get(nv.client()).name() + " ($" + nv.reward() + ")");
@@ -209,7 +234,8 @@ public final class Diplomacy {
             case "close" -> { CTX.remove(p.getUUID()); return; }
             case "market" -> { Factions.openMarket(p, nation); return; }
             case "gift" -> {
-                if (Embassy.giftsLeft(p, nation) <= 0) msg = "They have accepted enough gifts today.";
+                if (Sides.noGifts(p, nation)) msg = Sides.NO_GIFTS;   // 043 sides
+                else if (Embassy.giftsLeft(p, nation) <= 0) msg = "They have accepted enough gifts today.";
                 else if (Hooks.charge.charge(p, 250, "Gift to " + Nation.get(nation).name())) { Embassy.giftUsed(p, nation); Factions.addStanding(p, nation, 5, "Gift"); msg = "The quartermaster accepts your gift."; }
                 else msg = "You can't afford a $250 gift.";
             }
@@ -217,27 +243,28 @@ public final class Diplomacy {
                 List<Contract> cs = contracts(p, nation);
                 if (arg < 0 || arg >= cs.size()) return;
                 Contract c = cs.get(arg);
-                String key = "c:" + nation + ":" + day + ":" + arg;
+                String key = mark(nation, day, c, arg);
                 Set<String> done = d.done.computeIfAbsent(p.getUUID(), k -> new HashSet<>());
                 if (done.contains(key)) msg = "Already fulfilled today.";
                 else if (Factions.provokedPublic(p, nation)) msg = "They won't deal with you.";
                 else if (d.getStanding(p.getUUID(), nation) < -40) msg = "Standing too low for contracts.";
                 else if (nation.equals("sunreach") && c.kind().equals("war")) msg = "Sunreach does not pay for war.";
                 else if (Diplo.sanctioned(p, nation) != null) msg = "Sanctions: they won't sign with friends of " + Nation.get(Diplo.sanctioned(p, nation)).name() + ".";
+                else if (!Sides.shut(Sides.stage(p, nation), c.kind(), arg).isEmpty()) msg = Sides.shut(Sides.stage(p, nation), c.kind(), arg);   // 043 sides
                 else if (count(p, c.item()) < c.count()) msg = "You need " + c.count() + " of that.";
                 else {
                     take(p, c.item(), c.count());
-                    int reward = (int) (c.reward() * (1 + d.getStanding(p.getUUID(), nation) / 200.0) * Embassy.payMul(p, nation));
+                    int reward = payOf(p, nation, c);
                     Hooks.deposit.deposit(p, reward, "Contract: " + Nation.get(nation).name());
                     done.add(key); d.setDirty();
                     Factions.addStanding(p, nation, c.standing(), "Contract");
-                    if (c.kind().equals("war") && !c.enemy().isEmpty() && !Diplo.sellsToBoth(nation)) Factions.addStanding(p, c.enemy(), -4, "Armed their enemy");
+                    if (arms(c)) Sides.arms(p, nation, reward, "Arms contract for " + Nation.shortName(nation)); else Sides.civil(p, nation, reward);   // 043 sides
                     msg = "Paid $" + reward + ".";
                 }
             }
             case "naval" -> {
                 String enemy = d.enemyOf(nation);
-                if (enemy.isEmpty() || NAVAL.containsKey(p.getUUID())) return;
+                if (enemy.isEmpty() || Sides.stage(p, nation) >= Sides.ARMS_SHUT || NAVAL.containsKey(p.getUUID())) return;
                 int n = 3 + new Random(day + nation.hashCode()).nextInt(3);
                 NAVAL.put(p.getUUID(), new Naval(nation, enemy, n, n * 2500));
                 msg = "Sink " + n + " " + Nation.get(enemy).adjective() + " warships.";
@@ -269,6 +296,11 @@ public final class Diplomacy {
                     Factions.addStanding(p, nation, 10, "Took delivery");
                     for (String en : Nation.get(nation).rivals()) Factions.addStanding(p, en, -8, "Armed their enemy");
                     Factions.addStanding(p, t.getString("from"), 4, "Smuggling");
+                    if (Sides.on()) {
+                        int b = Sides.bloc(p.server, nation);
+                        if (b != 0) Sides.move(p.server, Sides.who(p), b * 0.8, "Smuggled arms for " + Nation.shortName(nation));
+                        net.indcomplex.war.Campaign.sold(p.server, Sides.who(p), nation);
+                    }
                     Embassy.favourDelivered(p, t);
                     msg = "Delivered. Paid $" + t.getInt("reward") + ".";
                 }

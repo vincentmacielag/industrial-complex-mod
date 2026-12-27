@@ -127,7 +127,11 @@ public final class CrewInit {
                     if (MoonTravel.where(p) == MoonTravel.Where.EARTH) p.sendSystemMessage(Component.literal("You are already on the ground."));
                     else Trip.home(p, "Rescue: you are back on the ground.");
                     return 1;
-                }))));
+                })).then(Commands.literal("seat").then(Commands.argument("gantry", net.minecraft.commands.arguments.coordinates.BlockPosArgument.blockPos()).executes(c -> {
+                    ServerPlayer p = c.getSource().getPlayerOrException();
+                    p.sendSystemMessage(Component.literal(MountCrew.takeSeat(p, net.minecraft.commands.arguments.coordinates.BlockPosArgument.getBlockPos(c, "gantry"))));
+                    return 1;
+                })))));
         Checks.add("moontrip", TripCheck::run);
         Checks.add("crewsafe", CrewSafeCheck::run);
     }

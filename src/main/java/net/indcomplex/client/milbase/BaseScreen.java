@@ -38,17 +38,25 @@ import java.util.Set;
  */
 public final class BaseScreen extends FitScreen {
     private static final int W = 430, H = 262, HEAD = 20, MAP = 150, RX = MAP + 14, RW = W - RX - 8, FOOT = 26;
-    private static final int BG = 0xF0151A20, PANEL = 0xFF1E252D, EDGE = 0xFF3A4652, BAR = 0xFF0E1216, GOLD = 0xFFE8A428, TXT = 0xFFF2F6FA, DIM = 0xFFB8C4D0;
+    private static final int BG = 0xF0151A20, PANEL = 0xFF1E252D, EDGE = 0xFF3A4652, BAR = 0xFF0E1216;
+    static final int GOLD = 0xFFE8A428, TXT = 0xFFF2F6FA, DIM = 0xFFB8C4D0;
     static final int GREEN = 0xFF5CD07A, AMBER = 0xFFFBBF24, RED = 0xFFF0705F;
     private static final String[] TABS = {"Overview", "Posts", "Weapons", "Crew", "Contracts"};
 
     private CompoundTag st;
-    private String tab = TABS[0], say = "";
-    private boolean sayOk = true, fill, load = true;
+    private String tab = TABS[0];
+    String say = "";
+    /** 043: the page Automation covers the map and the tabs */
+    boolean auto, sayOk = true;
+    private final AutoPage page = new AutoPage(this);
+    long money() { return st.getLong("money"); }
+    int claim() { return st.getInt("claim"); }
+    int width(String s) { return font.width(s); }
+    private boolean fill, load = true;
     /** the spot whose page is open; "" = the list */
     private String spot = "";
     /** the button pressed once; it acts on the second press */
-    private String armed = "";
+    String armed = "";
     private int ticks;
     private final Scroll list = new Scroll();
     private String hireFor = "";
@@ -66,6 +74,7 @@ public final class BaseScreen extends FitScreen {
     void update(CompoundTag t) {
         if (!t.getString("site").equals(st.getString("site"))) { spot = ""; list.off = 0; fill = false; hireFor = ""; }
         st = t;
+        if (t.getString("page").equals("auto")) auto = true;
         if (!t.getString("say").isEmpty()) { say = t.getString("say"); sayOk = t.getBoolean("ok"); }
         if (!spot.isEmpty() && spotTag(spot) == null) { spot = ""; list.off = 0; }
         if (!hireFor.isEmpty()) for (Tag x : staff()) {
@@ -112,8 +121,8 @@ public final class BaseScreen extends FitScreen {
     private static boolean takesPerson(CompoundTag s) { return kind(s, "GUARD") || kind(s, "MOUNT") && standing(s); }
 
     // ------------------------------------------------------------------ what is sent
-    private CompoundTag data() { CompoundTag t = new CompoundTag(); t.putString("site", st.getString("site")); return t; }
-    private void send(String action, CompoundTag t) { BaseClient.send(action, t); }
+    CompoundTag data() { CompoundTag t = new CompoundTag(); t.putString("site", st.getString("site")); return t; }
+    void send(String action, CompoundTag t) { BaseClient.send(action, t); }
     private void spotDo(String action, String key) { CompoundTag t = data(); t.putString("spot", key); send(action, t); }
     private void assign(String key, CompoundTag person) {
         CompoundTag t = data();
@@ -135,7 +144,7 @@ public final class BaseScreen extends FitScreen {
     @Override public void tick() {
         ticks++;
         if (!hireFor.isEmpty()) { if (--hireWait <= 0) { hireFor = ""; say = "Nobody has reported yet. If hiring worked he comes when the site is loaded; then pick him here."; sayOk = false; } else if (ticks % 40 == 0) send("open", data()); }
-        else if (ticks % 200 == 0) send("open", data());
+        else if (ticks % (auto ? 40 : 200) == 0) BaseClient.refresh(data());
     }
 
     // ------------------------------------------------------------------ drawing
@@ -145,7 +154,7 @@ public final class BaseScreen extends FitScreen {
     private int top() { return (height - H) / 2; }
 
     @Override protected void draw(GuiGraphics g, int mx, int my, float pt) {
-        hits.clear(); lines.clear();
+        hits.clear(); lines.clear(); names.clear();
         renderTransparentBackground(g);
         int x = left(), y = top();
         g.fill(x - 1, y - 1, x + W + 1, y + H + 1, EDGE);
@@ -162,6 +171,7 @@ public final class BaseScreen extends FitScreen {
         button(g, x + 322, y + 3, 72, "Show in world", true, mx, my, () -> { SpotMarks.show(); onClose(); });
         button(g, x + W - 18, y + 3, 14, "x", true, mx, my, this::onClose);
 
+        if (auto) { page.draw(g, font, st.getCompound("auto"), x + 6, y + HEAD + 4, W - 12, y + H - FOOT - 2, mx, my); foot(g, x, y); return; }
         map(g, x + 6, y + HEAD + 4, mx, my);
 
         int rx = x + RX, ry = y + HEAD + 4, bx = rx;
@@ -172,6 +182,7 @@ public final class BaseScreen extends FitScreen {
             if (on) g.fill(bx, ry + 12, bx + w, ry + 13, GOLD);
             g.drawString(font, t, bx + 4, ry + 3, on ? TXT : DIM, false);
             hits.add(new Hit(bx, ry, w, 13, () -> page(t)));
+            names.put(t, () -> page(t));
             bx += w + 2;
         }
         int cy = ry + 18, bottom = y + H - FOOT - 3;
@@ -187,13 +198,16 @@ public final class BaseScreen extends FitScreen {
         }
         if (!lines.isEmpty()) rows(g, rx, cy, bottom - cy, mx, my);
 
+        foot(g, x, y);
+    }
+    private void foot(GuiGraphics g, int x, int y) {
         g.fill(x, y + H - FOOT, x + W, y + H, BAR);
         int i = 0;
         String foot = say.isEmpty() ? "You pay with " + (st.getString("payer").isEmpty() ? "your own money" : st.getString("payer")) + ": " + Money.fmt(st.getLong("money")) : say;
         for (String s : wrap(foot, W - 14)) { if (i == 2) break; g.drawString(font, s, x + 7, y + H - FOOT + 4 + i++ * 10, say.isEmpty() ? DIM : sayOk ? GREEN : RED, false); }
     }
 
-    private void page(String t) { tab = t; spot = ""; armed = ""; fill = false; list.off = 0; say = ""; }
+    void page(String t) { tab = t; spot = ""; armed = ""; fill = false; list.off = 0; say = ""; }
     private void openSpot(String key) { spot = key; armed = ""; fill = false; list.off = 0; say = ""; }
     private void nextSite(ListTag sites) {
         int at = 0;
@@ -229,6 +243,9 @@ public final class BaseScreen extends FitScreen {
             int px = (int) (mxc + (minecraft.player.getX() - cx) * k), py = (int) (myc + (minecraft.player.getZ() - cz) * k);
             g.fill(px - 2, py - 2, px + 2, py + 2, 0xFF000000); g.fill(px - 1, py - 1, px + 1, py + 1, 0xFF60A5FA);
         }
+        String you = "North is up. Blue is you.";
+        g.fill(x + 2, y + MAP - 12, x + 8 + font.width(you), y + MAP - 2, 0xB0151A20);
+        g.drawString(font, you, x + 5, y + MAP - 11, DIM, false);
         g.disableScissor();
         int ly = y + MAP + 4;
         String[][] key = {{"GUARD", "guard post"}, {"MOUNT", "weapon mount"}, {"SENTRY", "sentry spot"}};
@@ -236,7 +253,9 @@ public final class BaseScreen extends FitScreen {
         int cx2 = x + 84; ly = y + MAP + 4;
         Object[][] col = {{GREEN, "filled"}, {AMBER, "free"}, {RED, "problem"}};
         for (Object[] e : col) { g.fill(cx2, ly + 1, cx2 + 6, ly + 7, (int) e[0]); g.drawString(font, cut((String) e[1], 58), cx2 + 9, ly, DIM, false); ly += 11; }
-        g.drawString(font, "North is up. Blue is you.", x, ly, DIM, false);
+        boolean runs = st.getCompound("auto").getBoolean("ok");
+        g.fill(x, ly + 1, x + 4, ly + 13, runs ? GREEN : RED);
+        button(g, x + 5, ly + 1, MAP - 5, runs ? "Automation: runs" : "Automation: not ready", true, mx, my, () -> { auto = true; armed = ""; say = ""; });
     }
     /** Where each mark is drawn: spots of one building lie closer than a mark is wide, so later ones move to the nearest free place. */
     private static int[][] apart(ListTag l, int x, int y, int mxc, int myc, double cx, double cz, double k) {
@@ -280,15 +299,28 @@ public final class BaseScreen extends FitScreen {
         if (held < posts) button(g, x + RW - 76, y - 2, 76, "Fill all...", true, mx, my, () -> { fill = true; armed = ""; list.off = 0; });
         fact(g, x, y + 13, "Weapons", weapons + " on " + places + " spots" + (low > 0 ? ", " + low + " low on ammo" : ""));
         CompoundTag crew = st.getCompound("crew");
-        StringBuilder c = new StringBuilder();
-        for (Tag t : crew.getList("roles", Tag.TAG_COMPOUND)) { CompoundTag r = (CompoundTag) t; c.append(c.isEmpty() ? "" : ", ").append(r.getString("label").replace(" operator", "").replace("Watch officer", "Officer")).append(' ').append(r.getInt("have")).append('/').append(r.getInt("max")); }
-        fact(g, x, y + 26, "Crew", !center() ? "no control center found here" : c.toString());
+        int jobs = 0, men = 0;
+        for (Tag t : crew.getList("roles", Tag.TAG_COMPOUND)) { CompoundTag r = (CompoundTag) t; jobs += r.getInt("max"); men += Math.min(r.getInt("max"), r.getInt("have")); }
+        fact(g, x, y + 26, "Crew", !center() ? "no control center found here" : men + " of " + jobs + " jobs filled");
         button(g, x + RW - 50, y + 37, 50, "Security", true, mx, my, () -> { CompoundTag t = new CompoundTag(); t.putString("site", st.getString("site")); net.indcomplex.client.garrison.GarrisonClient.openFor(t); });
         fact(g, x, y + 39, "People", st.getInt("people") + " of " + st.getInt("cap") + " here, " + st.getInt("mine") + " of " + st.getInt("max") + " total");
         fact(g, x, y + 52, "Wages", Money.fmt(st.getInt("wages")) + " a day for your people here");
         CompoundTag firm = st.getCompound("firm");
         fact(g, x, y + 65, "Company", firm.getString("name").isEmpty() ? "none, see Contracts" : firm.getString("name"));
         y += 80;
+        // 043 milbases: cheap one-button base damage repair right on the Base Overview tab
+        int dmgB = st.getInt("dmgBlocks"), dmgM = st.getInt("dmgMachines"), dmgQ = st.getInt("dmgQueued");
+        long dmgCost = st.getLong("dmgCost");
+        if (dmgB > 0 || dmgM > 0) {
+            String desc = "Base damage: " + (dmgB > 0 ? dmgB + " blocks" : "") + (dmgB > 0 && dmgM > 0 ? ", " : "") + (dmgM > 0 ? dmgM + " machines/chests" : "");
+            pay(desc, "repairall", dmgCost, "", () -> {
+                CompoundTag d = data();
+                d.putLong("price", dmgCost);
+                send("repair.all", d);
+            });
+        } else if (dmgQ > 0) {
+            lines.add(new Line("Repairs in progress: " + dmgQ + " blocks rebuilding", GREEN, "", null));
+        }
         // what is missing, each with its button
         for (int i = 0; i < l.size(); i++) {
             CompoundTag s = l.getCompound(i);
@@ -307,7 +339,7 @@ public final class BaseScreen extends FitScreen {
         if (held < posts) lines.add(new Line((posts - held) + (posts - held == 1 ? " empty post" : " empty posts"), AMBER, "Fill all", () -> { fill = true; armed = ""; list.off = 0; }));
         if (firm.getString("name").isEmpty()) lines.add(new Line("No security company yet", DIM, "Found", () -> page("Contracts")));
         g.drawString(font, lines.isEmpty() ? l.isEmpty() ? "" : "Nothing is missing." : "Missing", x, y, GOLD, false);
-        if (l.isEmpty()) for (String s : wrap("This site has no spots yet. Watchtowers, bunkers, gates, command posts and control centers have them: order one in the Builders or Defenses app.", RW - 12)) lines.add(new Line(s, DIM, "", null));
+        if (l.isEmpty()) for (String s : wrap("This site has no spots yet. Watchtowers, bunkers, gates, Security Offices and Command Centers have them: order one in the Builders or Defenses app.", RW - 12)) lines.add(new Line(s, DIM, "", null));
         return y + 12;
     }
     private void fact(GuiGraphics g, int x, int y, String k, String v) { g.drawString(font, k, x, y, DIM, false); g.drawString(font, cut(v, RW - 52 - (k.equals("Posts") ? 80 : k.equals("People") ? 53 : 0)), x + 52, y, TXT, false); }
@@ -345,7 +377,7 @@ public final class BaseScreen extends FitScreen {
         if (lines.isEmpty()) none();
         return y + 14;
     }
-    private void none() { for (String s : wrap("Order a watchtower, bunker, gate or command post in the Builders or Defenses app. Its numbered spots show here once it stands.", RW - 12)) lines.add(new Line(s, DIM, "", null)); }
+    private void none() { for (String s : wrap("Order a watchtower, bunker, gate or Security Office in the Builders or Defenses app. Its numbered spots show here once it stands.", RW - 12)) lines.add(new Line(s, DIM, "", null)); }
 
     /** One spot: who or what is there, then what can be done. */
     private int spotPage(GuiGraphics g, int x, int y, CompoundTag s, int mx, int my) {
@@ -450,12 +482,12 @@ public final class BaseScreen extends FitScreen {
     private int crew(GuiGraphics g, int x, int y) {
         CompoundTag c = st.getCompound("crew");
         if (!center()) {
-            for (String s : wrap("No control center was found on this site. If yours is far away, go there first. Otherwise order the Command Center Hall in the Builders app and take the Operations room with it; then you can hire people who watch the radar and work the launchers.", RW)) { g.drawString(font, s, x, y, DIM, false); y += 10; }
-            return y;
+            for (String s : wrap("No control center was found on this site. If yours is far away, go there first. Otherwise order the Command Center Hall in the Builders app and take the Operations room with it; then you can hire people who watch the radar and work the launchers. A missile loader can start without one.", RW)) { g.drawString(font, s, x, y, DIM, false); y += 10; }
         }
-        for (String s : wrap("Automatic fire needs a radar operator and a battery operator in their seats. By hand you can always do it yourself.", RW)) { g.drawString(font, s, x, y, DIM, false); y += 10; }
+        else for (String s : wrap("Automatic fire needs a radar operator and a battery operator in their seats. By hand you can always do it yourself.", RW)) { g.drawString(font, s, x, y, DIM, false); y += 10; }
         for (Tag t : c.getList("roles", Tag.TAG_COMPOUND)) {
             CompoundTag r = (CompoundTag) t;
+            if (!center() && !r.getString("id").equals("crew_loader")) continue;
             int have = r.getInt("have"), max = r.getInt("max");
             lines.add(new Line(r.getString("label") + ": " + have + " of " + max + " hired, " + r.getInt("onDuty") + " at work", have == 0 ? AMBER : GREEN, "", null));
             for (String s : wrap(r.getString("does"), RW - 24)) lines.add(new Line("  " + s, DIM, "", null));
@@ -464,12 +496,14 @@ public final class BaseScreen extends FitScreen {
         if (!c.getList("people", Tag.TAG_COMPOUND).isEmpty()) lines.add(new Line("Your crew", GOLD, "", null));
         for (Tag t : c.getList("people", Tag.TAG_COMPOUND)) {
             CompoundTag p = (CompoundTag) t;
-            if (!p.getBoolean("own")) { lines.add(new Line(p.getString("name") + ": " + p.getString("state") + " (a partner's)", DIM, "", null)); continue; }
-            sure(p.getString("name") + ": " + p.getString("state"), "let" + id(p), "Dismiss", "Press again", () -> { CompoundTag d = data(); if (p.get("id") != null) d.put("staff", p.get("id").copy()); send("crew.dismiss", d); });
+            if (!p.getBoolean("own")) { lines.add(new Line(p.getString("name") + ", " + job(c, p.getString("role")) + ": " + p.getString("state") + " (a partner's)", DIM, "", null)); continue; }
+            sure(p.getString("name") + ", " + job(c, p.getString("role")), "let" + id(p), "Dismiss", "Press again", () -> { CompoundTag d = data(); if (p.get("id") != null) d.put("staff", p.get("id").copy()); send("crew.dismiss", d); });
+            for (String s : wrap(p.getString("state"), RW - 24)) lines.add(new Line("  " + s, DIM, "", null));
         }
         return y + 3;
     }
 
+    private static String job(CompoundTag crew, String id) { for (Tag t : crew.getList("roles", Tag.TAG_COMPOUND)) if (((CompoundTag) t).getString("id").equals(id)) return ((CompoundTag) t).getString("label").toLowerCase(java.util.Locale.ROOT); return "crew"; }
     private int contracts(GuiGraphics g, int x, int y, int mx, int my) {
         CompoundTag f = st.getCompound("firm");
         String name = f.getString("name"), firm = f.getString("id");
@@ -529,16 +563,19 @@ public final class BaseScreen extends FitScreen {
     }
     private String full = "";
 
-    private void button(GuiGraphics g, int x, int y, int w, String label, boolean on, int mx, int my, Runnable run) {
+    void button(GuiGraphics g, int x, int y, int w, String label, boolean on, int mx, int my, Runnable run) {
         boolean over = on && mx >= x && mx < x + w && my >= y && my < y + 12;
         g.fill(x, y, x + w, y + 12, over ? 0xFF3B4856 : on ? 0xFF2C3742 : 0xFF20262D);
         g.renderOutline(x, y, w, 12, over ? GOLD : EDGE);
         String s = cut(label, w - 4);
         g.drawString(font, s, x + (w - font.width(s)) / 2, y + 2, on ? TXT : 0xFF8A94A0, false);
-        if (on) hits.add(new Hit(x, y, w, 12, run));
+        if (on) { hits.add(new Hit(x, y, w, 12, run)); names.put(label, run); }
     }
+    /** autotest: presses the first button whose label contains this */
+    public boolean press(String label) { for (var e : new ArrayList<>(names.entrySet())) if (e.getKey().contains(label)) { e.getValue().run(); return true; } return false; }
+    private final java.util.Map<String, Runnable> names = new java.util.LinkedHashMap<>();
     private String cut(String s, int w) { return font.width(s) <= w ? s : font.plainSubstrByWidth(s, w - font.width("..")) + ".."; }
-    private List<String> wrap(String s, int w) {
+    List<String> wrap(String s, int w) {
         List<String> out = new ArrayList<>();
         for (FormattedText t : font.getSplitter().splitLines(s, w, Style.EMPTY)) out.add(t.getString());
         return out;
@@ -548,8 +585,9 @@ public final class BaseScreen extends FitScreen {
         for (int i = hits.size() - 1; i >= 0; i--) if (b == 0 && hits.get(i).in(mx, my)) { hits.get(i).run().run(); return true; }
         return super.click(mx, my, b);
     }
-    @Override protected boolean wheel(double mx, double my, double dx, double dy) { list.wheel(dy, 2); return true; }
+    @Override protected boolean wheel(double mx, double my, double dx, double dy) { if (auto) page.wheel(dy); else list.wheel(dy, 2); return true; }
     @Override public boolean keyPressed(int key, int scan, int mod) {
+        if (key == 256 && auto) { auto = false; armed = ""; return true; }
         if (key == 256 && (fill || !spot.isEmpty())) { fill = false; spot = ""; armed = ""; list.off = 0; return true; }   // Esc: one step back
         return super.keyPressed(key, scan, mod);
     }

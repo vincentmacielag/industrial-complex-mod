@@ -32,6 +32,7 @@ final class LandScreen extends FitScreen {
     private LandSize size = LandSize.S;
     private double vx, vz, span = 1400;          // middle of the view and blocks across it
     private int sx, sz;                          // middle of the square
+    private static boolean flat = true;
     private boolean started, moving, panned, confirm, ask, more;
     private int wait;
     private int again, tries;                       // a search whose ground is still being read is sent once more
@@ -114,13 +115,16 @@ final class LandScreen extends FitScreen {
             button(String.valueOf(n + 1), x + MX + 2 + n * 18, y + MY + 2, 16, () -> { vx = a.cx(); vz = a.cz(); place(a.cx(), a.cz()); });
         }
         boolean can = quote != null && quote.getList("no", Tag.TAG_STRING).isEmpty();
-        Button buy = button(!can ? "Buy" : confirm ? "Press again: pay " + money(quote.getLong("price")) : "Buy for " + money(quote.getLong("price")), LandLayout.BUY, () -> {
+        Button buy = button(!can ? "Buy" : confirm ? "Sure? " + money(quote.getLong("price")) : "Buy for " + money(quote.getLong("price")), LandLayout.BUY, () -> {
             if (!confirm) { confirm = true; rebuildWidgets(); return; }
-            CompoundTag t = args(); t.putLong("price", quote.getLong("price"));
+            CompoundTag t = args(); t.putLong("price", quote.getLong("price")); t.putBoolean("flat", flat);
             confirm = false;
             LandClient.send("buy", t);
         });
         buy.active = can;
+        Button even = button("Make flat: " + (flat ? "yes" : "no"), LandLayout.FLAT, () -> { flat = !flat; rebuildWidgets(); });
+        even.setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal("The builders level the plot, take the trees away and fill holes, lava and water. It is in the price.")));
+        even.visible = !more;
         buy.visible = !more;
         button("Find free land", LandLayout.FIND, () -> { CompoundTag t = args(); t.putInt("x", (int) vx); t.putInt("z", (int) vz); find("find", t); }).visible = !more;
         button("At my dock", LandLayout.DOCK, () -> find("dock", args())).visible = !more;

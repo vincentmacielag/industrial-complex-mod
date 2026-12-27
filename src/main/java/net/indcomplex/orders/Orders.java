@@ -18,6 +18,7 @@ public final class Orders {
         NeoForge.EVENT_BUS.addListener(Triggers::leave);
         NeoForge.EVENT_BUS.addListener(Triggers::tick);
         NeoForge.EVENT_BUS.addListener(Triggers::stopped);
+        FetchCheck.init();   // 043 crew: /indc check crewfetch
         CrewCheck.init();
     }
 }

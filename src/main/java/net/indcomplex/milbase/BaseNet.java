@@ -57,22 +57,34 @@ public final class BaseNet {
         int now = p.server.getTickCount();
         if (last != null && now - last < PACE) return;
         LAST.put(p, now);
+        CompoundTag t = ask(p, action, data);
+        if (t != null) PacketDistributor.sendToPlayer(p, new State(t));
+    }
+    public static CompoundTag ask(ServerPlayer p, String action, CompoundTag data) {
         boolean ending = action.equals("mount.cancel") || action.equals("crew.dismiss") || action.equals("post.clear");
-        if (!MilBase.on() && !ending) { say(p, MilBase.OFF); return; }
+        if (!MilBase.on() && !ending) { say(p, MilBase.OFF); return null; }
         GuardSites.Site site = site(p, data.getString("site"));
-        if (site == null) { say(p, "You own no land here. Buy a site first, then come back."); return; }
-        if (action.equals("open")) { send(p, site, null, true); return; }
+        if (site == null) { say(p, "You own no land here. Buy a site first, then come back."); return null; }
+        if (action.equals("open")) return tag(p, site, null, true);
+        if (action.equals("auto.open")) return automation(tag(p, site, null, true));
         String group = action.substring(0, Math.max(0, action.indexOf('.')));
         Outcome o = switch (group) {
             case "post" -> Posts.act(p, site, action, data);
             case "crew" -> Crew.act(p, site, action, data);
             case "mount" -> Mounts.act(p, site, action, data);
+            case "auto" -> Automation.act(p, site, action, data);
             case "firm" -> MilCompany.act(p, site, action, data);
+            case "repair" -> action.equals("repair.all") ? net.indcomplex.war.Repair.repairEverything(p, data.getLong("price")) : null;
             default -> null;
         };
-        if (o != null) send(p, site, o, false);
+        return o == null ? null : tag(p, site, o, false);
     }
 
+    /** 043: opens the page Automation of this site, also from the command console. */
+    public static void automation(ServerPlayer p, GuardSites.Site site) {
+        PacketDistributor.sendToPlayer(p, new State(automation(tag(p, site, null, true))));
+    }
+    private static CompoundTag automation(CompoundTag t) { t.putString("page", "auto"); return t; }
     private static void say(ServerPlayer p, String s) { p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Base] " + s)); }
 
     private static GuardSites.Site site(ServerPlayer p, String key) {
@@ -81,7 +93,8 @@ public final class BaseNet {
         return key.isEmpty() && !all.isEmpty() ? all.get(0) : null;
     }
 
-    public static void send(ServerPlayer p, GuardSites.Site site, Outcome o, boolean open) {
+    public static void send(ServerPlayer p, GuardSites.Site site, Outcome o, boolean open) { PacketDistributor.sendToPlayer(p, new State(tag(p, site, o, open))); }
+    static CompoundTag tag(ServerPlayer p, GuardSites.Site site, Outcome o, boolean open) {
         CompoundTag t = new CompoundTag();
         t.putBoolean("open", open);
         if (o != null) { t.putString("say", o.say()); t.putBoolean("ok", o.ok()); }
@@ -99,6 +112,12 @@ public final class BaseNet {
         Mounts.view(p, site, spots, t);
         Crew.view(p, site, t);
         MilCompany.view(p, site, t);
-        PacketDistributor.sendToPlayer(p, new State(t));
+        Automation.view(p, site, t);
+        var dmg = net.indcomplex.war.Repair.summary(p);
+        t.putInt("dmgBlocks", dmg.openBlocks());
+        t.putInt("dmgQueued", dmg.queuedBlocks());
+        t.putInt("dmgMachines", dmg.brokenMachines());
+        t.putLong("dmgCost", dmg.totalCost());
+        return t;
     }
 }

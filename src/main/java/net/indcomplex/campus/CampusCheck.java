@@ -29,6 +29,32 @@ public final class CampusCheck {
     private CampusCheck() {}
     private static final int SIDE = 48, FLOOR = 224, FLAGS = 2 | 16;
 
+    // ---- 042 ground: for GroundCheck
+    /** An order that waits for a yes, over this ground. */
+    public static Order waiting(int id, int claim, UUID who, int x0, int z0, int x1, int z1) {
+        Order o = new Order();
+        o.id = id; o.claimId = claim; o.account = new Account(who, ""); o.state = Order.State.REVIEW;
+        o.x0 = x0; o.z0 = z0; o.x1 = x1; o.z1 = z1;
+        return o;
+    }
+    public static void order(net.minecraft.server.MinecraftServer s, Order o, boolean there) {
+        if (there) CampusData.get(s).orders.put(o.id, o); else CampusData.get(s).orders.remove(o.id);
+    }
+    /** A running order may replace its own green from before roofs had a deck, and only that. */
+    public static boolean oldGreen(ServerLevel lv, Order o, BlockPos q) {
+        BlockState now = lv.getBlockState(q), deck = Blocks.LIGHT_GRAY_CONCRETE.defaultBlockState();
+        var logs = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+        return Work.blocked(lv, o, logs, new Work.Cell(q, deck, false)) && !Work.blocked(lv, o, logs, new Work.Cell(q, deck, false, now));
+    }
+
+    public static String reserve(net.minecraft.server.level.ServerPlayer p, int claim, String piece, String firm, int x, int z, long[] price) {
+        CampusData d = CampusData.get(p.server);
+        var had = new HashSet<>(d.orders.keySet());
+        var out = Campus.surveySingle(p, net.indcomplex.property.Claim.Kind.DEED, claim, piece, firm, x, z, 1);
+        for (int id : new ArrayList<>(d.orders.keySet())) if (!had.contains(id)) { price[0] = d.orders.get(id).slots.stream().filter(s -> s.kind.equals("building") || s.kind.equals("foundation")).mapToLong(s -> s.price).sum(); price[1] = d.orders.get(id).over; d.orders.remove(id); }
+        return out.ok() ? "" : out.say();
+    }
+
     public static void run(Checks.Report r) {
         r.check("builders: the headquarters site preset is read", Presets.get("headquarters_site") != null);
         for (String id : new String[]{"industrial_park", "pharma_campus", "port"}) r.check("builders: preset " + id + " is read", Presets.get(id) != null);
@@ -44,7 +70,8 @@ public final class CampusCheck {
                     continue;
                 }
                 inside++;
-                int w = piece.sizes()[0][(part.rot() & 1)], d = piece.sizes()[0][1 - (part.rot() & 1)];
+                int[] size = piece.sizes()[Math.min(part.tier(), piece.sizes().length - 1)];
+                int w = size[(part.rot() & 1)], d = size[1 - (part.rot() & 1)];
                 int ax = part.x() - w / 2, az = part.z() - d / 2;
                 if (ax <= CrewRates.SLOPE || az <= CrewRates.SLOPE || ax + w >= pre.w() - CrewRates.SLOPE || az + d >= pre.d() - CrewRates.SLOPE) out += part.piece() + " ";
             }

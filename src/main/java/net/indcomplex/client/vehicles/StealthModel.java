@@ -30,13 +30,13 @@ final class StealthModel {
         AirMesh.part(r, m, far, "body");
         AirMesh.part(r, m, far, "mark", accent, false);
         AirMesh.strips(r, m, far, v);
-        AirMesh.part(r, m, far, "burn", AirMesh.burn(power), power > 0.05f);
+        AirMesh.part(r, m, far, "burn", AirMesh.burn(power, v.burnerVis(pt)), power > 0.05f);
         for (int s = -1; s <= 1; s += 2) {
             AirMesh.surface(r, m, far, "flap_l", "flap_r", s, -ail * s * 0.5f - elev * 0.4f - gp * 12, 13.3f, 11.5f, -12.7f, 26, 11.3f, -13.9f);
             AirMesh.surface(r, m, far, "ail_l", "ail_r", s, -ail * s * 0.8f, 26.4f, 11.3f, -13.9f, 40.8f, 11.05f, -15.4f);
             AirMesh.turn(r, m, far, s > 0 ? "stab_l" : "stab_r", elev - ail * s * 0.3f, 0, 11.6f, -40, 1, 0, 0);
             AirMesh.turn(r, m, far, s > 0 ? "rud_l" : "rud_r", rud, 8.2f * s, 16.4f, -31, 10.4f * s, 20.1f, -6.1f);
-            AirMesh.flame(r, 4.6f * s, 11.8f, -46.8f, 2.1f, power, v.afterburner(), time);
+            AirMesh.flame(r, 4.6f * s, 11.8f, -46.8f, 2.1f, power, v.burnerVis(pt), time);
             if (gp > 0.02f) {
                 r.push().rotate(2, -s * (1 - gp) * 88, 9 * s, 6, -4);
                 AirMesh.part(r, m, far, s > 0 ? "gear_l" : "gear_r");
@@ -62,6 +62,25 @@ final class StealthModel {
     }
 
     static void render(StealthJet v, RenderCtx r, float pt) {
+        String fid = null;
+        for (String tag : v.getTags()) if (tag.startsWith("indc_air:")) { fid = tag.substring(9); break; }
+        if (fid == null) fid = net.indcomplex.factions.Sides.bloc(v.faction()) < 0 ? "jet_stealth_e" : "stealth_jet";
+        boolean far = AirMesh.far(v, v.cullRadius());
+        float gp0 = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin0 = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle), bay0 = Mth.lerp(pt, v.prevDoorProg, v.doorProg);
+        float power0 = v.power(), time0 = v.tickCount + pt;
+        float elev0 = Mth.clamp((v.xRotO - v.getXRot()) * 0.8f, -14, 14), ail0 = Mth.clamp(v.tailRoll * 0.5f, -14, 14), rud0 = Mth.clamp((v.yRotO - v.getYRot()) * 2f, -16, 16);
+        int accent = mk(v, 0);
+        var pose = new net.indcomplex.client.aircombat.FleetModels.Pose(gp0, bay0, 0f, elev0, ail0, rud0, spin0, (time0 * 28f) % 360f, power0, v.missiles(), v.flag(VehicleBase.F_ENGINE));
+        r.push().scale(1f / v.modelScale());
+        boolean drew = net.indcomplex.client.aircombat.FleetModels.draw(r, fid, far, pose, accent);
+        if (drew) {
+            var craft = net.indcomplex.client.aircombat.FleetPoints.ALL.get(fid);
+            if (craft != null && power0 > 0.05f) for (var p : craft.points()) if ("nozzle".equals(p.kind()))
+                AirMesh.flame(r, p.ax(), p.ay(), p.az(), p.r() * 0.55f, power0, v.burnerVis(pt), time0);
+            r.pop();
+            return;
+        }
+        r.pop();
         Mesh m = AirMesh.get("air_stealth");
         if (m != null) { mesh(v, r, pt, m); return; }
         float gp = Mth.lerp(pt, v.prevGearProg, v.gearProg);
@@ -128,14 +147,8 @@ final class StealthModel {
             float nx = 4.8f * s;
             box(r, STEEL, 0xFF30343A, nx - 3, 9, -44, nx + 3, 15, -40);
             for (int k = 0; k < 4; k++) box(r, STEEL, EDGE, nx - 3 + k * 1.6f, 9, -46, nx - 2 + k * 1.6f, 15, -44);
-            lamp(r, power > 0.05f ? 0xFFFF9A40 : 0xFF2A1A12, nx - 2.4f, 9.6f, -44.2f, nx + 2.4f, 14.4f, -43.6f);
-            if (power > 0.1f) {
-                float L = ab ? 22 + (float) Math.sin(time * 1.9f + s) * 4f : 3 + power * 5;
-                r.glow(true);
-                cone(r, FLAME, ab ? 0xFFFF8828 : 0xFFFFB060, 2, nx, 12, -46 - L / 2, 0.3f, 3.2f, L, 8);
-                cone(r, FLAME, 0xFFFFF0B0, 2, nx, 12, -46 - L * 0.3f, 0.2f, 1.8f, L * 0.6f, 6);
-                r.glow(false).noTint();
-            }
+            lamp(r, AirMesh.burn(power, v.burnerVis(pt)), nx - 2.4f, 9.6f, -44.2f, nx + 2.4f, 14.4f, -43.6f);
+            AirMesh.flame(r, nx, 12, -46f, 3.0f, power, v.burnerVis(pt), time);
             // main gear
             r.push().rotate(2, -s * (1 - gp) * 88, 9 * s, 6, -4);
             box(r, STEEL, 0xFF9AA0A8, 8.2f * s, 3, -5f, 9.2f * s, 7, -3.8f);

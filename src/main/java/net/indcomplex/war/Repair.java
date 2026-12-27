@@ -138,6 +138,11 @@ public final class Repair {
     }
 
     static List<DamageData.Item> add(MinecraftServer s, UUID owner, List<WarData.Entry> ledger, String who, long day, long cap) {
+        return addCheap(s, owner, ledger, who, day, cap, 0);
+    }
+
+    /** 043 milbases: new entries with optional cheap repair rate override (pct > 0, e.g. 15%). Blocks above cap are free. */
+    static List<DamageData.Item> addCheap(MinecraftServer s, UUID owner, List<WarData.Entry> ledger, String who, long day, long cap, int pct) {
         DamageData data = DamageData.get(s);
         DamageData.Owner o = data.of(owner);
         PropertyData land = PropertyData.get(s.overworld());
@@ -150,7 +155,7 @@ public final class Repair {
         long asked = 0;
         for (WarData.Entry e : ledger) {
             DamageData.Item i = new DamageData.Item();
-            i.pos = e.pos(); i.state = e.state(); i.fight = fight;
+            i.pos = e.pos(); i.state = e.state(); i.fight = fight; i.pct = pct;
             BlockPos p = BlockPos.of(i.pos);
             i.onClaim = land.claimAt(p.getX(), p.getZ()) != null;
             long price = price(s, i);
@@ -171,7 +176,8 @@ public final class Repair {
         if (FREE.equals(i.payer) || WarConfig.REPAIR_PER_BLOCK.get() == 0) return 0;
         BlockState st = state(s, i);
         if (st.isAir() || st.hasProperty(BlockStateProperties.DOUBLE_BLOCK_HALF) && st.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.UPPER) return 0;
-        return (FortBlocks.price(st.getBlock()) * WarConfig.repairPercent() + 99) / 100;
+        int rate = i.pct > 0 ? i.pct : WarConfig.repairPercent();
+        return (FortBlocks.price(st.getBlock()) * rate + 99) / 100;
     }
     static long newPrice(MinecraftServer s, DamageData.Item i) { return FortBlocks.price(state(s, i).getBlock()); }
     /** What choosing these would cost now. An entry that is already paid for costs nothing. */
@@ -484,6 +490,76 @@ public final class Repair {
         return Math.abs(dx) > Math.abs(dz) ? dx > 0 ? "east" : "west" : dz > 0 ? "south" : "north";
     }
 
+    // ------------------------------------------------------------------ 043 milbases: cheap one-button repair everything
+    public record Summary(int openBlocks, int queuedBlocks, int brokenMachines, long blockCost, long machineCost, long totalCost) {}
+
+    public static Summary summary(ServerPlayer p) {
+        if (!on()) return new Summary(0, 0, 0, 0, 0, 0);
+        MinecraftServer s = p.server;
+        UUID id = p.getUUID();
+        migrate(s, id);
+        sweep(s, id);
+        DamageData.Owner o = DamageData.get(s).of(id);
+        List<DamageData.Item> open = new ArrayList<>();
+        int queued = 0;
+        for (DamageData.Item i : o.items) {
+            if (i.status == DamageData.Status.OPEN) open.add(i);
+            else if (i.status == DamageData.Status.QUEUED) queued++;
+        }
+        long blockCost = cost(s, open);
+        List<ThreatHooks.Broken> machines = ThreatHooks.machines == null ? List.of() : ThreatHooks.machines.list(p);
+        long machineCost = 0;
+        for (ThreatHooks.Broken b : machines) machineCost += b.price();
+        return new Summary(open.size(), queued, machines.size(), blockCost, machineCost, blockCost + machineCost);
+    }
+
+    /**
+     * One-button repair: server-validated shown price, atomic across all open blocks + knocked-out machines/buried chests.
+     * Refunds everything if any charge fails. Never overwrites player-placed blocks (Repair.placed / Repair.gone still guard every slot).
+     */
+    public static net.indcomplex.hq.Outcome repairEverything(ServerPlayer p, long shown) {
+        if (!on()) return net.indcomplex.hq.Outcome.no("Base repair is switched off on this server.");
+        MinecraftServer s = p.server;
+        UUID id = p.getUUID();
+        Summary sum = summary(p);
+        if (sum.openBlocks() == 0 && sum.brokenMachines() == 0) return net.indcomplex.hq.Outcome.no("Nothing needs repair right now.");
+        if (sum.totalCost() > shown) {
+            return net.indcomplex.hq.Outcome.no("The repair price is now " + Money.fmt(sum.totalCost()) + ". Nothing was paid. Press again.");
+        }
+        DamageData data = DamageData.get(s);
+        DamageData.Owner o = data.of(id);
+        List<DamageData.Item> open = new ArrayList<>();
+        for (DamageData.Item i : o.items) if (i.status == DamageData.Status.OPEN) open.add(i);
+        List<ThreatHooks.Broken> machines = ThreatHooks.machines == null ? List.of() : ThreatHooks.machines.list(p);
+
+        // 1. Charge & queue open blocks (already atomic across company/personal payers)
+        if (!open.isEmpty()) {
+            String no = queue(s, id, id, open, true);
+            if (no != null) return net.indcomplex.hq.Outcome.no(no);
+        }
+        // 2. Charge knocked-out machines & buried chests atomically; if it fails, roll back queued blocks + refund!
+        if (sum.machineCost() > 0 && !net.indcomplex.economy.Bank.charge(p, sum.machineCost(), "Base repair: machines & storage")) {
+            for (DamageData.Item i : open) {
+                if (i.status == DamageData.Status.QUEUED) {
+                    refund(s, id, i.payer, i.paid);
+                    i.paid = 0;
+                    i.payer = "";
+                    i.status = DamageData.Status.OPEN;
+                }
+            }
+            data.setDirty();
+            return net.indcomplex.hq.Outcome.no("You need " + Money.fmt(sum.totalCost()) + " to repair everything. Nothing was paid.");
+        }
+        if (!machines.isEmpty()) {
+            List<BlockPos> pos = new ArrayList<>();
+            for (ThreatHooks.Broken b : machines) pos.add(b.pos());
+            Threat.clearRepaired(s, pos);
+        }
+        return net.indcomplex.hq.Outcome.yes("Paid " + Money.fmt(sum.totalCost()) + ". "
+                + (open.isEmpty() ? "" : open.size() + " blocks queued for rebuild. ")
+                + (machines.isEmpty() ? "" : machines.size() + " machines/storage restored."));
+    }
+
     static void sync(ServerPlayer p, boolean open, String msg) {
         MinecraftServer s = p.server;
         UUID id = p.getUUID();
@@ -519,6 +595,10 @@ public final class Repair {
                 machines.add(c);
             }
             t.put("machines", machines);
+            long mTotal = 0;
+            for (int k = 0; k < machines.size(); k++) mTotal += machines.getCompound(k).getLong("cost");
+            t.putLong("everythingTotal", total + mTotal);
+            t.putInt("brokenCount", machines.size());
             t.putInt("guards", (int) GarrisonData.get(p.serverLevel()).tickets.stream().filter(k -> id.equals(k.owner)).count());
         }
         PacketDistributor.sendToPlayer(p, new State(t));
@@ -547,6 +627,10 @@ public final class Repair {
                 List<DamageData.Item> items = new ArrayList<>();
                 for (DamageData.Item i : o.items) if (i.status == DamageData.Status.OPEN) items.add(i);
                 if (!items.isEmpty()) msg = press(s, id, items, value);
+            }
+            case "everything" -> {
+                var res = repairEverything(p, value);
+                msg = res.say();
             }
             case "auto" -> {
                 int k = 0;

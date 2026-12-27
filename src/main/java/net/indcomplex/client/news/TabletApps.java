@@ -42,11 +42,18 @@ public final class TabletApps {
     }
 
     static void drawIcon(GuiGraphics g, App a, int x, int y, int size) {
-        int c = a.color() | 0xFF000000, d = ((c >> 1) & 0x7F7F7F) | 0xFF000000;
-        g.fillGradient(x + 1, y, x + size - 1, y + size, c, d);
-        g.fillGradient(x, y + 1, x + 1, y + size - 1, c, d);
-        g.fillGradient(x + size - 1, y + 1, x + size, y + size - 1, c, d);
-        float k = size / 26f;
+        int c = a.color() | 0xFF000000;
+        int r = Math.max(0, ((c >> 16) & 0xFF) * 62 / 100);
+        int gr = Math.max(0, ((c >> 8) & 0xFF) * 62 / 100);
+        int b = Math.max(0, (c & 0xFF) * 62 / 100);
+        int d = 0xFF000000 | (r << 16) | (gr << 8) | b;
+        // Rounded modern app tile with subtle glass top sheen and rim
+        g.fillGradient(x + 2, y, x + size - 2, y + size, c, d);
+        g.fillGradient(x + 1, y + 1, x + size - 1, y + size - 1, c, d);
+        g.fillGradient(x, y + 2, x + size, y + size - 2, c, d);
+        g.fillGradient(x + 2, y + 1, x + size - 2, y + size / 2, 0x26FFFFFF, 0x00FFFFFF);
+        g.fill(x + 3, y, x + size - 3, y + 1, 0x33FFFFFF);
+        float k = size / 28f;
         g.pose().pushPose();
         g.pose().translate(x + size / 2f - 8 * k, y + size / 2f - 8 * k, 0);
         g.pose().scale(k, k, 1f);

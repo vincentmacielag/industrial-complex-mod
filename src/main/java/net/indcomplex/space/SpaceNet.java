@@ -118,7 +118,7 @@ public final class SpaceNet {
 
     /** Sends only if this player's client knows the packet. */
     public static void send(ServerPlayer p, CustomPacketPayload m) {
-        if (p.connection.hasChannel(m.type())) PacketDistributor.sendToPlayer(p, m);
+        if (!(p instanceof net.neoforged.neoforge.common.util.FakePlayer) && p.connection.hasChannel(m.type())) PacketDistributor.sendToPlayer(p, m);
     }
 
     static SiteSync sites(SpaceData d) {

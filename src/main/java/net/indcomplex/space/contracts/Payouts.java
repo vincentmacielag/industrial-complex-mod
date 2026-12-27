@@ -58,7 +58,8 @@ public final class Payouts {
             return;
         }
         switch (event) {
-            case "ignition" -> { if (orbit) ignition(d, f); }
+            case "ignition" -> { if (orbit) ignition(s, d, f); }
+            case "liftoff" -> { if (orbit) capsule(s, d, f); }
             case "deploy" -> { if (orbit) deploy(s, d, f); }
             case "ascent_fail" -> { if (orbit) failed(s, d, f); }
             case "booster_down" -> { if (orbit) landed(s, d, f); else first(s, d, f, "hop", "flew its first rocket hop"); }
@@ -75,7 +76,7 @@ public final class Payouts {
     /** A Heavy job is flown by a stack and by nothing else; every other job never by a stack. */
     private static boolean suits(CompoundTag offer, Flight f) {
         String kind = offer.getString("kind");
-        if (net.indcomplex.moon2.Kinds.moon(kind) || net.indcomplex.moon2.Kinds.CREW_ORBIT.equals(kind) && !f.reveal.getBoolean("capsule")) return false;
+        if (net.indcomplex.moon2.Kinds.moon(kind) || net.indcomplex.moon2.Kinds.ARGOSY_ORBIT.equals(kind) || net.indcomplex.moon2.Kinds.CREW_ORBIT.equals(kind) && !f.reveal.getBoolean("capsule")) return false;
         return Offers.isHeavy(offer) == Big.ASCENT.equals(f.profile);
     }
 
@@ -105,7 +106,7 @@ public final class Payouts {
         Offers.remove(d.bag(SpaceData.BAG_OFFERS), owner, job.getInt("id"));
         Ledger.add(d.bag(SpaceData.BAG_OWED), owner, job.getLong("pay"));
         net.indcomplex.space.staff.SpaceShares.book(d, owner, job);
-        boolean orbit = net.indcomplex.moon2.Kinds.CREW_ORBIT.equals(kind);   // an Argosy crew's orbit job
+        boolean orbit = net.indcomplex.moon2.Kinds.crewOrbit(kind);   // an Argosy crew's orbit job
         standing(d, job.getUUID("by"), job.getString("nation"), 2, orbit ? "astronauts flown to orbit" : "Moon job done");
         tell(s, owner, (orbit ? "Astronauts delivered to orbit for the " : "Moon job done for the ") + job.getString("customer") + ": " + Money.fmt(job.getLong("pay")) + " earned.");
         d.changed();
@@ -113,11 +114,46 @@ public final class Payouts {
         return true;
     }
 
+    /** An Argosy reached orbit with people aboard: its own crew job, or a Heron's that was taken before. Called once a flight (Trip.crewFlew). */
+    public static void argosyOrbit(MinecraftServer s, Flight f) {
+        if (f.paid || !moonJob(s, f.owner, net.indcomplex.moon2.Kinds.ARGOSY_ORBIT) && !moonJob(s, f.owner, net.indcomplex.moon2.Kinds.CREW_ORBIT)) return;
+        f.paid = true;
+        f.extra.putBoolean("crewPaid", true);
+    }
+    public static boolean moonLanding(MinecraftServer s, String owner, int jobId, boolean argosy) {
+        SpaceData d = SpaceData.get(s);
+        CompoundTag a = d.broken() || jobId == 0 ? null : Offers.accepted(d.bag(SpaceData.BAG_OFFERS), owner);
+        if (a == null || a.getInt("id") != jobId) return false;
+        String kind = a.getString("kind");
+        return net.indcomplex.moon2.Kinds.crewMoon(kind) && (argosy || !net.indcomplex.moon2.Kinds.ARGOSY_MOON.equals(kind)) && moonJob(s, owner, kind);
+    }
+
+    /** An offer or job as the screens show it: with "cost" (what flying it uses up, and "staff", the hired crew's share, in it), "keep" (pay less cost) and "group" (its rocket). */
+    public static CompoundTag view(MinecraftServer s, String owner, UUID who, CompoundTag offer) {
+        CompoundTag e = offer.copy();
+        long moon = Offers.moonLoad(net.indcomplex.space.crew.Trip.oxygenNeed(s, who), net.indcomplex.space.crew.Trip.methaneNeed(s, who));
+        long staff = net.indcomplex.space.staff.SpaceShares.of(s, owner, offer);
+        long cost = Offers.cost(offer, moon, net.indcomplex.moonbase.Base.fee(s, owner)) + staff;
+        e.putLong("staff", staff);
+        e.putLong("cost", cost);
+        e.putLong("keep", offer.getLong("pay") - cost);
+        e.putString("group", net.indcomplex.moon2.Kinds.group(offer.getString("kind")));
+        return e;
+    }
+
+    /** A capsule taken off the gantry before the rocket has left the ground does not fly, so its crew job is not flown either. */
+    private static void capsule(MinecraftServer s, SpaceData d, Flight f) {
+        if (!f.reveal.getBoolean("capsule") || net.indcomplex.moon2.Capsules.fitted(s, f.mountPos, f.owner)) return;
+        f.reveal.putBoolean("capsule", false);
+        d.changed();
+    }
+
     /** Fired before liftoff, while the upper stage (with its satellite) is still on the rocket's record. */
-    private static void ignition(SpaceData d, Flight f) {
+    private static void ignition(MinecraftServer s, SpaceData d, Flight f) {
+        capsule(s, d, f);
         for (UUID id : f.vehicleIds) {
             Vehicle v = d.vehicles.get(id);
-            if (v != null) f.extra.putString(SAT_KEY, satItem(v));
+            if (v != null) { String sat = satItem(v); f.extra.putString(SAT_KEY, sat); f.reveal.putString("sat", sat.substring(sat.indexOf(':') + 1)); }   // 043: which one is seen flying
         }
         d.changed();
     }
@@ -150,7 +186,7 @@ public final class Payouts {
     private static void deploy(MinecraftServer s, SpaceData d, Flight f) {
         CompoundTag job = settle(d.bag(SpaceData.BAG_OFFERS), d.bag(SpaceData.BAG_OWED), f);
         boolean crewed = job != null && net.indcomplex.moon2.Kinds.CREW_ORBIT.equals(job.getString("kind"));
-        if (!crewed) first(s, d, f, "orbit", "put its first satellite in orbit");
+        if (!crewed && !f.reveal.getBoolean("capsule")) first(s, d, f, "orbit", "put its first satellite in orbit");
         if (job == null) return;
         net.indcomplex.space.staff.SpaceShares.book(d, f.owner, job);
         String kind = job.getString("kind"), sat = f.extra.getString(SAT_KEY);
@@ -226,8 +262,9 @@ public final class Payouts {
     /** Adds the pay line to the flight's report (a list of lines, written by the flight code). */
     private static void report(SpaceData d, Flight f) {
         if (!f.paid) return;
+        boolean crew = f.extra.getBoolean("crewPaid") || net.indcomplex.moon2.Kinds.CREW_ORBIT.equals(f.payload);
         ListTag l = f.reveal.getList("report", Tag.TAG_STRING);
-        l.add(StringTag.valueOf(net.indcomplex.moon2.Kinds.CREW_ORBIT.equals(f.payload)
+        l.add(StringTag.valueOf(crew
                 ? "The astronauts are in orbit and paid for." : "The customer's satellite is deployed and paid for."));
         f.reveal.put("report", l);
         d.changed();
@@ -297,10 +334,13 @@ public final class Payouts {
         pay(s, d);
     }
 
-    private static boolean flown(SpaceData d, String owner, int offerId) {
+    private static boolean flown(MinecraftServer s, SpaceData d, String owner, int offerId) {
         CompoundTag a = Offers.find(d.bag(SpaceData.BAG_OFFERS), owner, offerId);
         for (Flight f : d.flights.values()) if (f.active() && f.owner.equals(owner) && (f.offerId == offerId
-                || a != null && Offers.isHeavy(a) && Big.ASCENT.equals(f.profile))) return true;
+                || a != null && (Offers.isStack(a) || net.indcomplex.moon2.Kinds.crew(a.getString("kind"))) && Big.ASCENT.equals(f.profile))) return true;
+        // a Moon crew that left with this job is still on its way
+        for (var e : net.indcomplex.space.crew.TripData.get(s).away.entrySet())
+            if (offerId > 0 && e.getValue().job == offerId && !e.getValue().leaving && net.indcomplex.space.crew.Trip.who(s, e.getKey()) != null) return true;
         return false;
     }
 
@@ -332,7 +372,7 @@ public final class Payouts {
         CompoundTag bag = d.bag(SpaceData.BAG_OFFERS);
         for (String owner : new ArrayList<>(bag.getCompound("owners").getAllKeys())) {
             CompoundTag a = Offers.accepted(bag, owner);
-            if (a == null || Offers.OWN.equals(a.getString("kind")) || !a.hasUUID("by") || flown(d, owner, a.getInt("id"))) continue;
+            if (a == null || Offers.OWN.equals(a.getString("kind")) || !a.hasUUID("by") || flown(s, d, owner, a.getInt("id"))) continue;
             if (t.change(a.getUUID("by"), a, owner + "#" + a.getInt("id"))) d.changed();
         }
     }
@@ -365,11 +405,11 @@ public final class Payouts {
                 if (a.getLong("acceptedDay") != Bank.day(s)) { a.putLong("acceptedDay", Bank.day(s)); d.changed(); }
                 continue;
             }
-            if (Offers.isHeavy(a) && !Big.on()) {
+            if (Offers.isStack(a) && !Big.on()) {
                 if (a.getLong("acceptedDay") != Bank.day(s)) { a.putLong("acceptedDay", Bank.day(s)); a.remove("awayTicks"); d.changed(); }
                 continue;
             }
-            if (daysTaken(s, a) < Offers.EXPIRE_DAYS || flown(d, owner, a.getInt("id"))) continue;
+            if (daysTaken(s, a) < Offers.EXPIRE_DAYS || flown(s, d, owner, a.getInt("id"))) continue;
             standing(d, a.getUUID("by"), a.getString("nation"), -2, "space job ran out of time");
             Offers.remove(bag, owner, a.getInt("id"));
             d.changed();
@@ -397,7 +437,7 @@ public final class Payouts {
             String owner = e.getString("owner"), item = e.getString("item");
             UUID to = e.hasUUID("launcher") ? e.getUUID("launcher") : OwnerKey.player(owner);
             for (var c : ContractBoard.get(s).contracts)
-                if (c.kind == ContractBoard.ORBITAL && c.state == ContractBoard.S_AWARDED && c.item.equals(item)
+                if ((c.kind == ContractBoard.ORBITAL || net.indcomplex.satellite.Retired.handIn(s, c.id)) && c.state == ContractBoard.S_AWARDED && c.item.equals(item)
                         && c.winner != null && OwnerKey.isMember(owner, c.winner)) { to = c.winner; break; }
             ServerPlayer p = to == null ? null : s.getPlayerList().getPlayer(to);
             if (p == null) continue;
@@ -487,11 +527,11 @@ public final class Payouts {
         CompoundTag a = Offers.accepted(d.bag(SpaceData.BAG_OFFERS), owner);
         if (a != null) out.add(Offers.OWN.equals(a.getString("kind"))
                 ? "Next launch: your own " + Offers.satName(a.getString("sat")) + "."
-                : "Government job: " + a.getString("customer") + ", " + net.indcomplex.moon2.Kinds.words(a.getString("kind")) + (Offers.isHeavy(a) ? " deploy" : net.indcomplex.moon2.Kinds.crew(a.getString("kind")) || net.indcomplex.moon2.Kinds.moon(a.getString("kind")) ? "" : " satellite") + ", pays " + Money.fmt(a.getLong("pay")) + ".");
+                : "Government job: " + a.getString("customer") + ", " + net.indcomplex.moon2.Kinds.words(a.getString("kind")) + (Offers.isHeavy(a) ? "" : net.indcomplex.moon2.Kinds.crew(a.getString("kind")) || net.indcomplex.moon2.Kinds.moon(a.getString("kind")) ? "" : " satellite") + ", pays " + Money.fmt(a.getLong("pay")) + ".");
         int sats = d.bag(SpaceData.BAG_SATELLITES).getList(owner, Tag.TAG_COMPOUND).size();
         if (sats > 0) out.add(sats + (sats == 1 ? " satellite launched." : " satellites launched."));
         long used = Ledger.used(d.bag(SpaceData.BAG_WINDOW), OwnerKey.person(s, owner), System.currentTimeMillis());
-        if (used > 0) out.add("Satellite pay in the last hour: " + Money.fmt(used) + " of " + Money.fmt(SpaceConfig.hourCap()) + ".");
+        if (used > 0) out.add("Space pay in the last hour: " + Money.fmt(used) + " of " + Money.fmt(SpaceConfig.hourCap()) + ".");
         return out;
     }
 }

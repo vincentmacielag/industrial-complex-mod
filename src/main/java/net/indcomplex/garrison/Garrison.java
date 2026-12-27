@@ -70,7 +70,7 @@ public final class Garrison {
         SiteSecCheck.register();   // sitesec
         NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> Respawns.tick(e.getServer()));
         NeoForge.EVENT_BUS.addListener(Garrison::commands);
-        NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent e) -> Compounds.clear());
+        NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStoppedEvent e) -> { Compounds.clear(); AmmoRunner.clear(); AmmoStores.clear(); });
         Set<String> sold = Set.of("indcomplex:barracks", "indcomplex:ammo_dump");
         Companies.register(COMPANY, "Bulwark Security", Companies.Kind.SUPPLIER, "salesperson", "barracks and ammo dumps for your own guard force");
         Shops.price("indcomplex:barracks", 18000, Shops.ARMS);

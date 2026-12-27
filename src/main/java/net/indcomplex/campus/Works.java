@@ -225,7 +225,7 @@ public final class Works {
     private static final Set<Block> GROWN = Set.of(Blocks.SUGAR_CANE, Blocks.BAMBOO, Blocks.BAMBOO_SAPLING, Blocks.PUMPKIN, Blocks.MELON, Blocks.CACTUS, Blocks.SWEET_BERRY_BUSH);
 
     /** A plant somebody may have set: any sapling, cane and the like, or a flower with farmland beside it. */
-    static boolean planted(ServerLevel lv, BlockPos at, BlockState s) {
+    public static boolean planted(ServerLevel lv, BlockPos at, BlockState s) {
         if (s.is(BlockTags.SAPLINGS) || GROWN.contains(s.getBlock())) return true;
         if (!s.is(BlockTags.FLOWERS) || s.is(BlockTags.LEAVES)) return false;
         for (BlockPos p : BlockPos.betweenClosed(at.offset(-3, -2, -3), at.offset(3, -1, 3))) if (lv.getBlockState(p).is(Blocks.FARMLAND)) return true;
@@ -235,6 +235,8 @@ public final class Works {
     /** The highest ground in this column that nature (gen) or work done for the owner put there. */
     public static int made(ServerLevel lv, int[] claims, int x, int z, int gen) {
         int top = gen;
+        // 042 ground: the levelled strip round a building, also where it reaches onto the plot next door
+        for (ConstructData.Site b : ConstructData.get(lv).sites.values()) if (b.tidied) top = Math.max(top, net.indcomplex.construct.GroundWork.filled(b, x, z));
         for (Order o : CampusData.get(lv.getServer()).orders.values()) {
             if (java.util.Arrays.stream(claims).noneMatch(id -> o.on(Claim.Kind.DEED, id))) continue;
             for (Slot s : o.slots) {
@@ -422,6 +424,68 @@ public final class Works {
     /** A wild animal in this box is moved aside; returns whatever still stands there. */
     public static net.minecraft.world.entity.Entity shoo(ServerLevel lv, net.minecraft.world.phys.AABB box) {
         return Ground.clearWay(lv, box, false, box);
+    }
+
+    /** A lamp, fence or yard from Site works whose ground a new outline takes. */
+    public record Thing(Order o, Slot s) {
+        /** Is this block a part of it, as the crew placed it? */
+        public boolean is(ServerLevel lv, BlockPos q, BlockState now) {
+            if (now.isAir() || now.hasBlockEntity() || q.getX() < s.x0 || q.getX() > s.x1 || q.getZ() < s.z0 || q.getZ() > s.z1) return false;
+            if (s.kind.equals("lamps")) {
+                int y = Work.base(lv, q.getX(), q.getZ());
+                boolean[] hit = {false};
+                net.indcomplex.world.Lamps.street((p, b) -> hit[0] |= p.equals(q) && b.getBlock() == now.getBlock(), new BlockPos(s.x0, y + 1, s.z0), net.minecraft.core.Direction.NORTH);
+                return hit[0];
+            }
+            boolean fence = s.kind.equals("fence");
+            if (fence && q.getX() != s.x0 && q.getX() != s.x1 && q.getZ() != s.z0 && q.getZ() != s.z1) return false;
+            int y = fence ? Work.base(lv, q.getX(), q.getZ()) : s.floorY;
+            for (var e : Work.pieces(o, s, q.getX(), q.getZ())) if (y + e.getKey() == q.getY() && e.getValue().getBlock() == now.getBlock()) return true;
+            return false;
+        }
+    }
+
+    public static List<Thing> things(ServerLevel lv, java.util.UUID who, List<Area> boxes) {
+        List<Thing> out = new ArrayList<>();
+        for (Order o : CampusData.get(lv.getServer()).orders.values()) {
+            if (!o.works() || boxes.stream().noneMatch(b -> b.intersects(new Area(o.x0, o.z0, o.x1, o.z1)))) continue;
+            Claim c = Campus.claim(lv.getServer(), o.claimKind, o.claimId);
+            if (c == null || !c.isMember(who)) continue;
+            for (Slot s : o.slots) if (s.state == Slot.State.DONE && (s.kind.equals("lamps") || s.kind.equals("fence") || s.kind.equals("parking"))
+                    && boxes.stream().anyMatch(b -> b.intersects(new Area(s.x0, s.z0, s.x1, s.z1)))) out.add(new Thing(o, s));
+        }
+        return out;
+    }
+
+    /** Takes them out of the outlines and pays back what they cost: a lamp whole, of a yard or fence the share that goes. */
+    public static long giveWay(ServerLevel lv, List<Thing> things, List<Area> boxes) {
+        long sum = 0;
+        for (Thing t : things) {
+            Slot s = t.s;
+            List<int[]> cols = Work.columns(s);
+            int gone = 0;
+            for (int[] c : cols) {
+                if (boxes.stream().noneMatch(b -> b.intersects(new Area(c[0], c[1], c[0], c[1])))) continue;
+                boolean any = false;
+                List<BlockPos> take = new ArrayList<>();
+                int from = s.kind.equals("parking") ? s.floorY : Work.base(lv, c[0], c[1]) + 1;
+                for (int y = from; y < from + (s.kind.equals("parking") ? 1 : 8); y++) { BlockPos q = new BlockPos(c[0], y, c[1]); if (t.is(lv, q, lv.getBlockState(q))) take.add(q); }
+                for (BlockPos q : take) { lv.setBlock(q, (s.kind.equals("parking") ? Blocks.GRASS_BLOCK : Blocks.AIR).defaultBlockState(), 2 | 16); any = true; }
+                if (any) gone++;
+            }
+            if (gone == 0) continue;
+            long back = share(s.price, gone, cols.size());
+            Campus.back(lv.getServer(), t.o, back, "Builders: site works taken out for a new building");
+            sum += back;
+            s.price -= back;
+            if (gone < cols.size() && !s.kind.equals("parking")) continue;
+            EstateData data = EstateData.get(lv.getServer());
+            EstateData.Site site = data.holding(t.o.claimId);
+            if (gone >= cols.size()) s.state = Slot.State.SKIPPED;
+            if (s.kind.equals("parking") && site != null && site.bought.remove(s.piece)) data.setDirty();
+        }
+        if (sum > 0) CampusData.get(lv.getServer()).setDirty();
+        return sum;
     }
 
     /** A works slot is over: the skipped share goes back to who paid, and what was done is not sold twice. */

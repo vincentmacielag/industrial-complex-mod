@@ -70,7 +70,8 @@ public final class TripNet {
             if (act.equals("home")) Trip.returnHome(p, "Heat shield, parachutes, and you are down beside the pad.");
             else if (act.equals("hold")) {
                 TripData.Away a = TripData.get(p.server).away.get(p.getUUID());
-                if (a != null && a.ship != null) Trip.openHold(p, a.gantry);
+                if (a != null && a.guest) show(p, pos, Trip.GUEST);
+                else if (a != null && a.ship != null) Trip.openHold(p, a.gantry);
             }
             else if (act.equals("moon")) show(p, pos, Trip.depart(p));
         }
@@ -124,11 +125,13 @@ public final class TripNet {
             t.putString("title", orbit ? (argosy ? "Argosy cabin panel" : "Capsule panel") : argosy ? "Argosy hatch" : "Moon Lander");
             line(lines, orbit ? "Coming home is free: " + (argosy ? "the crew cabin" : "the capsule") + " brings you down beside the pad." : "Your return propellant is aboard.");
             if (argosy) line(lines, "When the last of the crew goes home, the Argosy comes back to its tower.");
-            if (argosy && !orbit && d.gantries.containsKey(a.gantry)) {
+            boolean guest = a != null && a.guest;
+            if (guest) line(lines, Trip.GUEST);
+            if (argosy && !guest && !orbit && d.gantries.containsKey(a.gantry)) {
                 line(lines, Trip.holdLine(d.gantries.get(a.gantry)));
                 line(acts, "hold"); line(labels, "Cargo hold");
             }
-            if (orbit && a != null && a.phase == TripData.Phase.ORBIT) { line(acts, "moon"); line(labels, "Fly to the Moon"); }
+            if (orbit && a != null && !guest && a.phase == TripData.Phase.ORBIT) { line(acts, "moon"); line(labels, "Fly to the Moon"); }
             line(acts, "home"); line(labels, "Return home");
         }
         t.put("lines", lines); t.put("acts", acts); t.put("labels", labels);
@@ -136,6 +139,6 @@ public final class TripNet {
     }
 
     static void show(ServerPlayer p, BlockPos pos, String msg) {
-        if (p.connection.hasChannel(Show.TYPE)) PacketDistributor.sendToPlayer(p, new Show(pos, state(p, pos, msg)));
+        if (!(p instanceof net.neoforged.neoforge.common.util.FakePlayer) && p.connection.hasChannel(Show.TYPE)) PacketDistributor.sendToPlayer(p, new Show(pos, state(p, pos, msg)));
     }
 }

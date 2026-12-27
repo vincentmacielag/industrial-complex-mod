@@ -39,9 +39,11 @@ import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 public class AirBigBlock extends HorizontalDirectionalBlock implements EntityBlock, AirTypes.ManyCells {
-    public enum What { ARRAY(3, 4, 10), BATTERY(3, 4, 11), STATION(2, 2, 1), WALL(13, 6, 1), CHAIR(1, 1, 1), CABINET(1, 2, 1);
+    public enum What { ARRAY(3, 4, 10), BATTERY(3, 4, 11), STOLB_RADAR(3, 4, 10), STOLB(3, 4, 11), STATION(2, 2, 1), WALL(13, 6, 1), CHAIR(1, 1, 1), CABINET(1, 2, 1);
         final int w, h, d; What(int w, int h, int d) { this.w = w; this.h = h; this.d = d; }
-        public AirTypes.Unit unit() { return this == ARRAY ? AirTypes.Unit.ARRAY : this == BATTERY ? AirTypes.Unit.BATTERY : null; }
+        public AirTypes.Unit unit() {
+            return switch (this) { case ARRAY -> AirTypes.Unit.ARRAY; case BATTERY -> AirTypes.Unit.BATTERY; case STOLB_RADAR -> AirTypes.Unit.STOLB_RADAR; case STOLB -> AirTypes.Unit.STOLB; default -> null; };
+        }
     }
     public final What what;
     public AirBigBlock(What what, Properties p) { super(p); this.what = what; registerDefaultState(stateDefinition.any().setValue(FACING, Direction.NORTH)); }
@@ -51,7 +53,13 @@ public class AirBigBlock extends HorizontalDirectionalBlock implements EntityBlo
     /** A radar or launcher that stood somewhere comes back used, as the dish and the SAM do: orders do not take it. */
     @Override protected java.util.List<ItemStack> getDrops(BlockState s, net.minecraft.world.level.storage.loot.LootParams.Builder b) {
         java.util.List<ItemStack> l = super.getDrops(s, b);
-        if (what.unit() != null) for (ItemStack i : l) if (i.is(asItem())) AirDef.used(i);
+        String origin = "";
+        BlockEntity be = b.getOptionalParameter(net.minecraft.world.level.storage.loot.parameters.LootContextParams.BLOCK_ENTITY);
+        if (be instanceof AirUnitBE u) origin = u.defenseOrigin;
+        if (what.unit() != null) for (ItemStack i : l) if (i.is(asItem())) {
+            AirDef.used(i);
+            if (!origin.isEmpty()) net.indcomplex.defense.industry.DefenseOrigin.stamp(i, origin);
+        }
         return l;
     }
     @Override protected MapCodec<? extends HorizontalDirectionalBlock> codec() { return MapCodec.unit(() -> this); }
@@ -75,8 +83,8 @@ public class AirBigBlock extends HorizontalDirectionalBlock implements EntityBlo
     /** Solid boxes in pixels: x across, y up, z toward the front; 0, 0, 0 = middle of the cells on the ground. The raised box and the array face turn, so only their feet are solid. */
     private static double[][] solids(What w) {
         return switch (w) {
-            case ARRAY -> new double[][]{{-22, 6, -78, 22, 28, 80}, {-21, 28, 46, 21, 57, 78}, {-20, 28, 9, 20, 51, 43}, {-22, 28, -48, 22, 35, -12}, {-13, 35, -43, 13, 64, -17}};
-            case BATTERY -> new double[][]{{-22, 6, -86, 22, 28, 88}, {-21, 28, 54, 21, 57, 86}, {-20, 28, 34, 20, 55, 52}, {-16, 28, -76, 16, 38, -14}, {-23, 38, -78, 23, 62, -48}};
+            case ARRAY, STOLB_RADAR -> new double[][]{{-22, 6, -78, 22, 28, 80}, {-21, 28, 46, 21, 57, 78}, {-20, 28, 9, 20, 51, 43}, {-22, 28, -48, 22, 35, -12}, {-13, 35, -43, 13, 64, -17}};
+            case BATTERY, STOLB -> new double[][]{{-22, 6, -86, 22, 28, 88}, {-21, 28, 54, 21, 57, 86}, {-20, 28, 34, 20, 55, 52}, {-16, 28, -76, 16, 38, -14}, {-23, 38, -78, 23, 62, -48}};
             case STATION -> new double[][]{{-16, 11, -8, 16, 12.5, 8}, {-16, 0, -7.5, -14, 11, 6.5}, {7, 0, -7.5, 16, 11, 6.5}, {-14, 2, -7.5, 7, 11, -6}, {-15.5, 12.5, -7.5, 15.5, 16, -1}, {-16, 16, -8, 16, 27, -2}};
             case CHAIR -> new double[][]{{-5, 6, -5, 5, 9, 5}, {-1.5, 0, -1.5, 1.5, 6, 1.5}, {-5, 9, -7, 5, 16, -3}};
             case CABINET -> new double[][]{{-8, 0, -8, 8, 32, 8}};
@@ -164,7 +172,13 @@ public class AirBigBlock extends HorizontalDirectionalBlock implements EntityBlo
             l.setBlock(c, AirDefBlocks.FILLER.get().defaultBlockState(), 3);
             if (l.getBlockEntity(c) instanceof AirFillerBlock.BE f) f.setController(p);
         }
-        if (what.unit() != null) AirDefServer.added((ServerLevel) l, p, what.unit());
+        if (what.unit() != null) {
+            if (l.getBlockEntity(p) instanceof AirUnitBE u) {
+                u.defenseOrigin = net.indcomplex.defense.industry.DefenseOrigin.originOf(st);
+                u.setChanged();
+            }
+            AirDefServer.added((ServerLevel) l, p, what.unit());
+        }
     }
     @Override protected void onRemove(BlockState s, Level l, BlockPos p, BlockState now, boolean moved) {
         boolean gone = !s.is(now.getBlock());

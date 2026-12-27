@@ -42,6 +42,11 @@ public class DockData extends SavedData {
         public int pause;
         /** Paused now; with the pause buttons switched off nothing stays paused for good. */
         public boolean still() { return pause == 1 && net.indcomplex.core.Lanes.on("parity2"); }
+        // 043 yard: below
+        /** the country's order this ship is built for (contract id), 0 = none */
+        public int deal;
+        /** yard people only warships need: trade id -> count */
+        public final Map<String, Integer> crew = new LinkedHashMap<>();
         public int shape;                     // ShipModel shape the project was started with; 0 = from before the number
         /** player uuid -> item -> parts that player handed into the running project (stages already built included) */
         public final Map<String, Map<String, Integer>> paid = new LinkedHashMap<>();
@@ -74,6 +79,7 @@ public class DockData extends SavedData {
         s.delivered.forEach((k, n) -> add(s.paid, s.owner, k, n));
         s.extras.forEach((k, n) -> add(s.paid, s.owner, k, n));
     }
+    public final Map<String, Long> debts = new LinkedHashMap<>();
     public final Map<String, State> docks = new LinkedHashMap<>();
 
     /** id -> {x, z} of a dock that moved in the jar: the spot this world uses (DockDef.settle). */
@@ -90,13 +96,13 @@ public class DockData extends SavedData {
     public static List<DockDef> offered(ServerLevel any) {
         if (!net.indcomplex.map.NationMap.mapMode) return List.of();
         DockData data = get(any);
-        return DockDef.list().stream().filter(d -> !data.givenUp(d.id)).toList();
+        return DockDef.list().stream().filter(d -> !d.dynamic && !data.givenUp(d.id)).toList();
     }
     /** "Patrol Boat, Gunboat": the ships whose hull this dock takes. */
     public static String fitsText(DockDef d) {
         return ShipTypes.ALL.values().stream().filter(t -> ShipTypes.fits(t, d)).map(ShipTypes.Type::label).collect(java.util.stream.Collectors.joining(", "));
     }
-    public static BlockPos boardSpot(ServerLevel any, DockDef d) { return d.at(-6, -(d.hw + 6), DockBuilder.deckY(any.getServer().overworld()) + 1); }
+    public static BlockPos boardSpot(ServerLevel any, DockDef d) { return d.at(-6, -(d.hw + 6), d.deckY(any.getServer().overworld()) + 1); }
 
     public static DockData get(ServerLevel any) {
         return any.getServer().overworld().getDataStorage().computeIfAbsent(new Factory<>(DockData::new, DockData::load), "indcomplex_drydocks");
@@ -113,9 +119,12 @@ public class DockData extends SavedData {
             CompoundTag d = new CompoundTag(); for (var q : s.delivered.entrySet()) d.putInt(q.getKey(), q.getValue()); c.put("deliv", d);
             CompoundTag x = new CompoundTag(); for (var q : s.extras.entrySet()) x.putInt(q.getKey(), q.getValue()); c.put("extras", x);
             c.put("paid", write(s.paid)); c.put("back", write(s.back));
+            if (s.deal != 0) c.putInt("deal", s.deal);
+            if (!s.crew.isEmpty()) { CompoundTag cr = new CompoundTag(); s.crew.forEach(cr::putInt); c.put("crew", cr); }
             l.add(c);
         }
         t.put("docks", l);
+        if (!debts.isEmpty()) { CompoundTag de = new CompoundTag(); debts.forEach(de::putLong); t.put("debts", de); }
         CompoundTag sp = new CompoundTag(); for (var q : spots.entrySet()) sp.putIntArray(q.getKey(), q.getValue()); t.put("spots", sp);
         return t;
     }
@@ -130,8 +139,11 @@ public class DockData extends SavedData {
             CompoundTag ex = c.getCompound("extras"); for (String k : ex.getAllKeys()) s.extras.put(k, ex.getInt(k));
             if (c.contains("paid")) read(c.getCompound("paid"), s.paid); else rebuildPaid(s);
             read(c.getCompound("back"), s.back);
+            s.deal = c.getInt("deal");
+            CompoundTag cr = c.getCompound("crew"); for (String k : cr.getAllKeys()) s.crew.put(k, cr.getInt(k));
             d.docks.put(c.getString("id"), s);
         }
+        CompoundTag de = t.getCompound("debts"); for (String k : de.getAllKeys()) d.debts.put(k, de.getLong(k));
         CompoundTag sp = t.getCompound("spots");
         for (String k : sp.getAllKeys()) if (sp.getIntArray(k).length == 2) d.spots.put(k, sp.getIntArray(k));
         return d;

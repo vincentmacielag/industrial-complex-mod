@@ -56,6 +56,14 @@ public final class ConstructClient {
     static void state(CompoundTag t) {
         last = t;
         net.indcomplex.client.milbase.BaseClient.learn(t.getList("weapons", net.minecraft.nbt.Tag.TAG_COMPOUND));   // 042 milbase
+        if (t.contains("ask")) {
+            CompoundTag again = t.getCompound("again");
+            var mc = Minecraft.getInstance();
+            mc.setScreen(new net.minecraft.client.gui.screens.ConfirmScreen(yes -> { mc.setScreen(null); if (yes) send(again); },
+                    net.minecraft.network.chat.Component.literal("Before the crew starts"), net.minecraft.network.chat.Component.literal(t.getString("ask")),
+                    net.minecraft.network.chat.Component.literal(t.getString("ask").contains("Clear it and build") ? "Clear it and build" : "Build anyway"), net.minecraft.network.chat.Component.literal("Cancel")));
+            return;
+        }
         if (Minecraft.getInstance().screen instanceof BuildersScreen s) s.refresh();
     }
 

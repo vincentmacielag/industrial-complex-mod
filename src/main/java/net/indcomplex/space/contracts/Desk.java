@@ -40,27 +40,55 @@ final class Desk implements SpaceApi.Money, ConsoleTabs.Source {
         if (d.broken() || !OwnerKey.isMember(owner, p.getUUID())) return out;
         CompoundTag bag = d.bag(SpaceData.BAG_OFFERS);
         if (Payouts.on() && Offers.refresh(bag, owner, Bank.day(p.server), nations(p), SpaceConfig.offersPerDay())) d.setDirty();
-        if (Big.on() && SpaceConfig.offersPerDay() > 0 && Offers.heavy(bag, owner, Bank.day(p.server), nations(p), hasStack(d, owner))) d.setDirty();
+        if (Big.on() && SpaceConfig.offersPerDay() > 0 && Offers.daily(bag, owner, Bank.day(p.server), nations(p), Big.HEAVY, bigCount(), true)) d.setDirty();
         if (net.indcomplex.moon2.Moon2.on() && SpaceConfig.offersPerDay() > 0) crewRows(p, d, bag, owner);
-        for (Tag t : Offers.list(bag, owner)) if (Offers.OPEN.equals(((CompoundTag) t).getString("state"))) out.add(t.copy());
+        for (Tag t : Offers.list(bag, owner)) if (Offers.OPEN.equals(((CompoundTag) t).getString("state"))) {
+            CompoundTag e = Payouts.view(p.server, owner, p.getUUID(), (CompoundTag) t);
+            String no = need(d, owner, e);
+            if (!no.isEmpty()) e.putString("no", no);     // shown grey, with this as the reason
+            out.add(e);
+        }
         return out;
     }
 
+    private static int bigCount() { return Math.min(Offers.BIG_A_DAY, SpaceConfig.offersPerDay()); }
+
+    /** "" or why nobody of this owner can take this offer yet. Only the big rocket's jobs are listed before they can be flown. */
+    private static String need(SpaceData d, String owner, CompoundTag o) {
+        if (!Offers.isStack(o)) return "";
+        if (!Big.on()) return "The big rockets are switched off on this server.";
+        if (net.indcomplex.moon2.Kinds.crew(o.getString("kind")) && !net.indcomplex.space.crew.Trip.on()) return "Crewed flights are switched off on this server.";
+        return hasStack(d, owner) ? "" : "Build an Anvil and an Argosy to take this.";
+    }
+
+    /** The rocket of the pad this console belongs to (the owner's nearest mount): "big" or "heron". The Jobs tab opens on its jobs. */
+    static String padGroup(SpaceData d, String owner, BlockPos console) {
+        SiteRec best = null;
+        for (SiteRec r : d.pieces())
+            if (r.piece().equals("launch_mount") && r.owner().equals(owner) && (best == null || r.pos().distSqr(console) < best.pos().distSqr(console))) best = r;
+        if (best == null) return "heron";
+        Vehicle v = d.vehicleOnMount(best.pos());
+        boolean big = v != null ? Big.isBig(v.type) : Big.ship(d, best.pos(), owner) != null || net.indcomplex.space.site.Tower.find(d, best.pos(), owner) != null;
+        return big ? "big" : "heron";
+    }
+
     private static void crewRows(ServerPlayer p, SpaceData d, CompoundTag bag, String owner) {
-        boolean capsule = false, lander = false, heron = false, cabin = false;
+        boolean capsule = false, lander = false, heron = false;
         for (var e : net.indcomplex.space.crew.TripData.get(p.server).gantries.entrySet()) {
             if (!OwnerKey.of(p.server.overworld(), e.getKey()).equals(owner)) continue;
             capsule |= !e.getValue().capsule.isEmpty();
             lander |= !e.getValue().lander.isEmpty();
-            cabin |= net.indcomplex.space.crew.Trip.fitted(e.getValue());
         }
         for (Vehicle v : d.vehicles.values()) heron |= v.owner.equals(owner) && Kits.HERON.equals(v.type) && net.indcomplex.space.site.Assembly.built(v);
         boolean crewed = net.indcomplex.space.crew.Trip.on();
         long day = Bank.day(p.server);
-        boolean argosy = cabin && Big.on() && hasStack(d, owner);      // lands itself: no Moon Lander
-        boolean changed = Offers.crew(bag, owner, day, nations(p), net.indcomplex.moon2.Kinds.CREW_ORBIT, crewed && (capsule && heron || argosy));
-        changed |= Offers.crew(bag, owner, day, nations(p), net.indcomplex.moon2.Kinds.CREW_MOON, crewed && (capsule && lander && heron || argosy));
-        changed |= Offers.crew(bag, owner, day, nations(p), net.indcomplex.moon2.Kinds.MOON_CARGO,
+        List<String[]> n = nations(p);
+        boolean changed = Offers.daily(bag, owner, day, n, net.indcomplex.moon2.Kinds.CREW_ORBIT, 1, crewed && capsule && heron);
+        changed |= Offers.daily(bag, owner, day, n, net.indcomplex.moon2.Kinds.CREW_MOON, 1, crewed && capsule && lander && heron);
+        // the big rocket's own (the Argosy lands on the Moon itself: no Moon Lander)
+        changed |= Offers.daily(bag, owner, day, n, net.indcomplex.moon2.Kinds.ARGOSY_ORBIT, bigCount(), crewed && Big.on());
+        changed |= Offers.daily(bag, owner, day, n, net.indcomplex.moon2.Kinds.ARGOSY_MOON, bigCount(), crewed && Big.on());
+        changed |= Offers.daily(bag, owner, day, n, net.indcomplex.moon2.Kinds.MOON_CARGO, 1,
                 net.indcomplex.core.Lanes.on("moonbase") && net.indcomplex.moonbase.Base.owners(p.server).contains(owner));
         if (changed) d.setDirty();
     }
@@ -90,7 +118,9 @@ final class Desk implements SpaceApi.Money, ConsoleTabs.Source {
         CompoundTag bag = d.bag(SpaceData.BAG_OFFERS);
         CompoundTag o = Offers.find(bag, owner, offerId);
         if (o == null || !Offers.OPEN.equals(o.getString("state"))) return "That offer is gone; pick one from the list as it is now.";
-        if (Offers.isHeavy(o) ? !Big.on() : !Payouts.on()) return "Those rockets are switched off on this server, so that job cannot be taken.";
+        String need = need(d, owner, o);
+        if (!need.isEmpty()) return need;
+        if (Offers.isStack(o) ? !Big.on() : !Payouts.on()) return "Those rockets are switched off on this server, so that job cannot be taken.";
         if (Offers.accepted(bag, owner) != null) return "You already have a job: fly it, or press Give up first.";
         if (heronOut(d, owner)) return "A rocket is counting down or flying: take the next job when it is done.";
         String nation = o.getString("nation");
@@ -102,9 +132,12 @@ final class Desk implements SpaceApi.Money, ConsoleTabs.Source {
         o.putString("state", Offers.ACCEPTED);
         o.putLong("acceptedDay", Bank.day(p.server));
         o.putUUID("by", p.getUUID());
+        net.indcomplex.space.site.Mission.jobTaken(d, owner);
         d.changed();
         return "";
     }
+
+    private static String cap(String s) { return s.isEmpty() ? s : Character.toUpperCase(s.charAt(0)) + s.substring(1); }
 
     String drop(ServerPlayer p, String owner) {
         SpaceData d = SpaceData.get(p.server);
@@ -144,7 +177,7 @@ final class Desk implements SpaceApi.Money, ConsoleTabs.Source {
         t.putLong("held", held);
         ListTag lines = new ListTag();
         if (a.getLong("pay") > 0 && (net.indcomplex.moon2.Kinds.crew(a.getString("kind")) || net.indcomplex.moon2.Kinds.moon(a.getString("kind"))))
-            lines.add(StringTag.valueOf(net.indcomplex.moon2.Kinds.words(a.getString("kind")) + " job: " + a.getString("customer") + " pays " + Money.fmt(a.getLong("pay")) + "."));
+            lines.add(StringTag.valueOf(cap(net.indcomplex.moon2.Kinds.words(a.getString("kind"))) + " job: " + a.getString("customer") + " pays " + Money.fmt(a.getLong("pay")) + "."));
         else if (a.getLong("pay") > 0)
             lines.add(StringTag.valueOf((Offers.isHeavy(a) ? "Heavy job: " : "Heron job: ") + a.getString("customer") + " pays " + Money.fmt(a.getLong("pay"))
                     + (Offers.isHeavy(a) ? " when the Argosy deploys the load." : " when the satellite deploys.")));
@@ -159,9 +192,11 @@ final class Desk implements SpaceApi.Money, ConsoleTabs.Source {
     @Override public CompoundTag state(ServerPlayer p, String owner, BlockPos console) {
         CompoundTag t = new CompoundTag();
         t.put("offers", offers(p, owner));
-        t.put("accepted", accepted(p.server, owner));
+        CompoundTag a = accepted(p.server, owner);
+        t.put("accepted", a.isEmpty() ? a : Payouts.view(p.server, owner, p.getUUID(), a));
         t.put("quote", quote(p.server, owner));
         SpaceData d = SpaceData.get(p.server);
+        t.putString("group", d.broken() ? "heron" : padGroup(d, owner, console));
         ListTag sats = new ListTag();
         if (!d.broken()) sats = d.bag(SpaceData.BAG_SATELLITES).getList(owner, Tag.TAG_COMPOUND).copy();
         t.put("satellites", sats);

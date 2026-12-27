@@ -87,6 +87,7 @@ final class AirCrewCheck {
         if (!r.check("both lanes are on", MilBase.on() && AirDef.on() && GuardSites.on())) { r.done(); return; }
         had = Hooks.balance.balance(p);
         Hooks.deposit.deposit(p, 90_000_000, "check");
+        net.indcomplex.aircombat.AirRules.sure = true;   // 043 jets: 15 of 100 miss by themselves, two in a row and the crew asks for 40 s; this check counts every hit
         AirDefServer.TEST.put(ID, p);
         deed = new Claim(Claim.Kind.DEED, -9642);
         deed.x0 = BASE; deed.z0 = BASE; deed.x1 = BASE + 127; deed.z1 = BASE + 127; deed.y0 = Y + 1; deed.y1 = Y + 9;
@@ -224,17 +225,17 @@ final class AirCrewCheck {
             });
         });
     }
-    /** A craft that takes more than two hits, a second one behind it, and one the crew keeps missing. */
+    /** A craft that takes two hits, a second one behind it, and one the crew keeps missing. */
     private void strong() {
-        foe = raider(Vehicles.ATTACK_HELI.get(), 70);
-        foe.setHealth(45);
+        foe = raider(Vehicles.HEAVY_HELI.get(), 70);
+        foe.setHealth(foe.maxHealth());
         VehicleBase far = raider(Vehicles.HELI.get(), 100);
         float whole = far.health();
         int[] n = {0};   // hits
-        float[] last = {45};
+        float[] last = {foe.maxHealth()};
         BooleanSupplier hits = () -> { rec().rounds = 4; if (foe.health() < last[0]) { last[0] = foe.health(); n[0]++; } return foe.isRemoved() || foe.health() <= 0; };
         until(1600, hits, () -> {
-            r.check("Automatic goes on until a strong attack helicopter is down", (foe.isRemoved() || foe.health() <= 0) && n[0] > 2, n[0] + " hits, " + state());
+            r.check("Automatic goes on until a heavy-lift helicopter is down", (foe.isRemoved() || foe.health() <= 0) && n[0] >= 2, n[0] + " hits, " + state());
             until(900, () -> { rec().rounds = 4; return far.isRemoved() || far.health() < whole; }, () -> {
                 r.check("then the second enemy is hit", far.isRemoved() || far.health() < whole, far.health());
                 far.discard(); foe.discard();
@@ -413,7 +414,7 @@ final class AirCrewCheck {
     private void clean() {
         if (over) return;
         over = true;
-        Hooks.charge = money;
+        Hooks.charge = money; net.indcomplex.aircombat.AirRules.sure = false;
         AirShots.cancel(rec() == null ? new Rec() : rec());
         for (CrewMember m : crew()) m.dismiss();
         for (UUID id : List.copyOf(g.roster.keySet())) if (ID.equals(g.roster.get(id).getUUID("o"))) g.forget(id);

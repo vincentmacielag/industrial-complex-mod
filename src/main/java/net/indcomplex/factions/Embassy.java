@@ -196,6 +196,7 @@ public final class Embassy {
         Nation n = Nation.get(nation); if (n == null) return null;
         FactionData d = Factions.data(p.server);
         int st = d.getStanding(p.getUUID(), nation);
+        if ((action.equals("env_deal") || action.equals("env_part") || action.equals("agr_start")) && Sides.stage(p, nation) >= Sides.SANCTIONS) return "Sanctions: they sign nothing new with you.";   // 043 sides
         switch (action) {
             case "cit_buy": return buyCitizen(p, nation);
             case "cit_renounce": return renounce(p, nation);
@@ -225,6 +226,7 @@ public final class Embassy {
                 int pts = (int) Math.max(1, Math.min(left, value / 600));
                 h.shrink(cnt);
                 Hooks.deposit.deposit(p, value, "Parts sold to " + n.name());
+                if (Sides.isArms(id)) Sides.arms(p, nation, value, "Arms sold to " + Nation.shortName(nation)); else Sides.civil(p, nation, value);   // 043 sides
                 use(p, nation, "part", pts);
                 int g = gain(p, nation, pts, "Sold parts");
                 return "Sold " + cnt + " x " + itemName(id) + " for $" + value + ", standing +" + g + ".";
@@ -269,6 +271,7 @@ public final class Embassy {
                 Diplomacy.take(p, a.getString("item"), give);
                 int pay = a.getBoolean("capped") ? (int) (give * payEach(a.getString("item"), true, p)) : (int) (0.9 * give * Diplomacy.unit(a.getString("item")));
                 Hooks.deposit.deposit(p, pay, "Supply agreement: " + n.name());
+                Sides.civil(p, nation, pay);   // 043 sides
                 a.putInt("cur", a.getInt("cur") + give);
                 String m = "Delivered " + give + ", paid $" + pay + ". Today " + a.getInt("cur") + "/" + per + ".";
                 if (a.getInt("cur") >= per && !a.getBoolean("cred")) { a.putBoolean("cred", true); int g = gain(p, nation, 2, "Supply agreement"); m += " Day complete, standing +" + g + "."; }
@@ -317,7 +320,7 @@ public final class Embassy {
         }
         t.putBoolean("dealDone", used(p, nation, "deal") > 0); t.putBoolean("favDone", used(p, nation, "fav") > 0);
         ItemStack h = p.getMainHandItem();
-        if (!h.isEmpty()) { String id = Prices.idOf(h.getItem()); if (id.startsWith("indcomplex:") && Prices.priced(id)) { t.putString("partName", itemName(id)); int cnt = Math.min(h.getCount(), 16); t.putInt("partCount", cnt); t.putLong("partPay", (long) (Math.min(net.indcomplex.economy.PriceRules.value(h) * 0.85, net.indcomplex.economy.PriceRules.cap(h, net.indcomplex.economy.Bank.day(p.server))) * cnt)); } }
+        if (!h.isEmpty()) { String id = Prices.idOf(h.getItem()); if (id.startsWith("indcomplex:") && Prices.priced(id)) { t.putString("partName", itemName(id)); int cnt = Math.min(h.getCount(), 16); t.putInt("partCount", cnt); if (Sides.isArms(id)) t.putString("partWarn", Sides.warning(p, nation, (long) (Math.min(net.indcomplex.economy.PriceRules.value(h) * 0.85, net.indcomplex.economy.PriceRules.cap(h, net.indcomplex.economy.Bank.day(p.server))) * cnt))); t.putLong("partPay", (long) (Math.min(net.indcomplex.economy.PriceRules.value(h) * 0.85, net.indcomplex.economy.PriceRules.cap(h, net.indcomplex.economy.Bank.day(p.server))) * cnt)); } }
         t.putInt("partLeft", PART_CAP - used(p, nation, "part"));
         CompoundTag a = agr(p, nation);
         if (a != null) {

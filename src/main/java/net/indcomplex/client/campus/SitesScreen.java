@@ -109,9 +109,11 @@ final class SitesScreen extends FitScreen {
 
     private void drawList(GuiGraphics g, int x, int y) {
         button(x + W - 96, y + 2, 90, "New build", list.getBoolean("on"), () -> { making = true; say = ""; scroll = 0; fitting(); });
-        if (net.indcomplex.core.Lanes.on("turnkey")) button(x + W - 186, y + 2, 86, "Equipment", true, () -> net.indcomplex.client.turnkey.install.EquipScreen.open(""));
-        if (net.indcomplex.core.Lanes.on("turnkey")) button(x + W - 276, y + 2, 86, "Launch Site", true, () -> net.indcomplex.client.turnkey.launch.LaunchClient.open());
-        if (net.indcomplex.core.Lanes.on("menus")) button(x + 36, y + 2, 40, "Home", true, net.indcomplex.client.news.TabletApps::home);
+        if (net.indcomplex.core.Lanes.on("turnkey")) button(x + W - 172, y + 2, 72, "Equipment", true, () -> net.indcomplex.client.turnkey.install.EquipScreen.open(""));
+        if (net.indcomplex.core.Lanes.on("turnkey")) button(x + W - 248, y + 2, 72, "Launch Site", true, () -> net.indcomplex.client.turnkey.launch.LaunchClient.open());
+        // 043 milbases: selectable-layout military base & site defense add-on builder
+        if (net.indcomplex.campus.SiteLand.on()) button(x + W - 322, y + 2, 70, "Mil Base", true, () -> net.indcomplex.client.turnkey.milbase.MilBaseBuildClient.open());
+        if (net.indcomplex.core.Lanes.on("menus")) button(x + 36, y + 2, 36, "Home", true, net.indcomplex.client.news.TabletApps::home);
         ListTag orders = rows(list, "orders");
         if (orders.isEmpty()) {
             text(g, list.contains("on") && !list.getBoolean("on") ? "This is switched off on this server right now."

@@ -33,7 +33,7 @@ public final class DefenseClientEvents {
             DefenseClient.recover -= step;
         }
         boolean gun = mc.player.getMainHandItem().getItem() instanceof GunItem;
-        while (DefenseClient.RELOAD.consumeClick()) if (gun && mc.screen == null) PacketDistributor.sendToServer(new DefNet.Reload());
+        while (DefenseClient.RELOAD.consumeClick()) if (gun && mc.screen == null && !(mc.player.getVehicle() instanceof net.indcomplex.vehicles.Fighter)) PacketDistributor.sendToServer(new DefNet.Reload());
         if (gun && mc.screen == null && mc.options.keyUse.isDown() && ((GunItem) mc.player.getMainHandItem().getItem()).gun.auto)
             PacketDistributor.sendToServer(new DefNet.HoldFire());
     }

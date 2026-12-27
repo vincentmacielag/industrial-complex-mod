@@ -96,6 +96,13 @@ public final class FreightJobs {
         List<CargoFreighter> all = alongside(level, near);
         return all.isEmpty() ? null : all.get(0);
     }
+    private static CargoFreighter nearestFreighter(ServerLevel level, BlockPos near, ServerPlayer p) {
+        for (CargoFreighter f : alongside(level, near)) if (NavyRules.mayUse(f, p)) return f;
+        return null;
+    }
+    private static String noShip(ServerLevel level, BlockPos near, String none) {
+        return nearestFreighter(level, near) == null ? none : "The freighter at this pier belongs to someone else. Bring your own alongside.";
+    }
 
     /** every freighter at this pier, nearest first */
     private static List<CargoFreighter> alongside(ServerLevel level, BlockPos near) {
@@ -104,16 +111,12 @@ public final class FreightJobs {
         return all;
     }
 
-    /**
-     * The freighters a cancel may take cargo from: the one the job was loaded on. A job saved before that was remembered
-     * uses any freighter at this pier that no other job was loaded on, the one the player is aboard first.
-     */
     private static List<CargoFreighter> cargoShips(ServerLevel level, BlockPos kiosk, NavalData.ActiveJob j, ServerPlayer p) {
         List<CargoFreighter> all = alongside(level, kiosk);
         if (j.ship != null) all.removeIf(f -> !f.getUUID().equals(j.ship));
         else {
-            all.removeIf(f -> NavalData.get(level).jobs.values().stream().anyMatch(o -> f.getUUID().equals(o.ship)));
-            if (p != null) all.sort(java.util.Comparator.comparing(f -> !f.hasPassenger(p)));
+            all.removeIf(f -> NavalData.get(level).jobs.values().stream().anyMatch(o -> f.getUUID().equals(o.ship)) || !NavyRules.mayUse(f, p));
+            all.sort(java.util.Comparator.comparing(f -> !f.hasPassenger(p)));
         }
         return all;
     }
@@ -130,8 +133,8 @@ public final class FreightJobs {
 
     public static void accept(ServerPlayer p, ServerLevel level, BlockPos kiosk, NavalData data, NavalData.Port home, Offer o) {
         if (data.jobs.containsKey(p.getUUID())) { msg(p, "You already have a freight job. Deliver it or cancel it first."); return; }
-        CargoFreighter f = nearestFreighter(level, kiosk);
-        if (f == null) { msg(p, "Bring a cargo freighter alongside the pier first, then take the job."); return; }
+        CargoFreighter f = nearestFreighter(level, kiosk, p);
+        if (f == null) { msg(p, noShip(level, kiosk, "Bring a cargo freighter alongside the pier first, then take the job.")); return; }
         if (capacity(f, o.item()) < o.count()) { msg(p, "Not enough room in the freighter's hold for this load."); return; }
         int left = o.count();
         while (left > 0) {
@@ -152,11 +155,10 @@ public final class FreightJobs {
         if (j == null) return;
         double dx = j.dest.getX() - kiosk.getX(), dz = j.dest.getZ() - kiosk.getZ();
         if (Math.sqrt(dx * dx + dz * dz) > 110) { msg(p, "This is not " + j.destName + "."); return; }
-        CargoFreighter f = nearestFreighter(level, kiosk);
+        CargoFreighter f = nearestFreighter(level, kiosk, p);
         Item item = BuiltInRegistries.ITEM.get(ResourceLocation.parse(j.item));
-        // the ship the load was put on comes first, so another ship's cargo is not used while this one has it
         for (CargoFreighter own : alongside(level, kiosk)) if (own.getUUID().equals(j.ship) && own.hold.countItem(item) >= j.count) f = own;
-        if (f == null) { msg(p, "Bring your freighter alongside the pier."); return; }
+        if (f == null) { msg(p, noShip(level, kiosk, "Bring your freighter alongside the pier.")); return; }
         int have = f.hold.countItem(item);
         if (have < j.count) { msg(p, "Your hold only has " + have + " of " + j.count + " cargo items."); return; }
         f.hold.removeItem(item, j.count);
@@ -186,8 +188,8 @@ public final class FreightJobs {
         return (long) Math.ceil(Math.max(list * HaulPay.HARBOR_MISSING, shop) * count);
     }
 
-    public static Cancel cancelQuote(ServerLevel level, BlockPos kiosk, NavalData.ActiveJob j) {
-        List<CargoFreighter> ships = cargoShips(level, kiosk, j, null);
+    public static Cancel cancelQuote(ServerPlayer p, ServerLevel level, BlockPos kiosk, NavalData.ActiveJob j) {
+        List<CargoFreighter> ships = cargoShips(level, kiosk, j, p);
         Item item = BuiltInRegistries.ITEM.get(ResourceLocation.parse(j.item));
         if (item == Items.AIR) return new Cancel(!ships.isEmpty(), 0, 0, 0);   // the item no longer exists: nothing to take or pay
         int back = 0;
@@ -207,7 +209,7 @@ public final class FreightJobs {
     public static boolean cancel(ServerPlayer p, ServerLevel level, BlockPos kiosk, NavalData data) {
         NavalData.ActiveJob j = data.jobs.get(p.getUUID());
         if (j == null) return false;
-        Cancel q = cancelQuote(level, kiosk, j);
+        Cancel q = cancelQuote(p, level, kiosk, j);
         if (q.cost() > 0 && !Bank.charge(p, q.cost(), "Harbor freight: cargo not returned")) {
             msg(p, "The job stays open because " + money(q.cost()) + " is needed for the " + q.missing()
                     + " missing cargo items: put them back on the freighter you loaded and bring it to this pier, or cancel again when the money is there.");

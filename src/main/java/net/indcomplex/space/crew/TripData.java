@@ -31,11 +31,12 @@ public final class TripData extends SavedData {
         public CompoundTag capsule = new CompoundTag(), lander = new CompoundTag();
         public int oxygen, methane;
         public final Set<UUID> seats = new LinkedHashSet<>();
+        public final Set<UUID> guests = new LinkedHashSet<>();
         /** Argosy: the fitted crew cabin (Crew Capsules as ItemStack NBT) and the ship's cargo hold. */
         public ListTag deck = new ListTag();
         public final Hold hold = new Hold();
 
-        boolean empty() { return capsule.isEmpty() && lander.isEmpty() && oxygen == 0 && methane == 0 && seats.isEmpty() && deck.isEmpty() && hold.isEmpty(); }
+        boolean empty() { return capsule.isEmpty() && lander.isEmpty() && oxygen == 0 && methane == 0 && seats.isEmpty() && guests.isEmpty() && deck.isEmpty() && hold.isEmpty(); }
     }
 
     public static final class Away {
@@ -48,6 +49,8 @@ public final class TripData extends SavedData {
         public int oxygen = Trip.MOON_OXYGEN, methane = Trip.MOON_METHANE;
         /** told to go home and waiting for the ground to load */
         public boolean leaving;
+        public boolean guest;
+        public int job;
     }
 
     /** One shared container per gantry. {@link #open} says who may still use an open screen of it. */
@@ -89,6 +92,11 @@ public final class TripData extends SavedData {
             ListTag s = new ListTag();
             for (UUID u : x.seats) { CompoundTag c = new CompoundTag(); c.putUUID("u", u); s.add(c); }
             e.put("seats", s);
+            if (!x.guests.isEmpty()) {
+                ListTag q = new ListTag();
+                for (UUID u : x.guests) { CompoundTag c = new CompoundTag(); c.putUUID("u", u); q.add(c); }
+                e.put("guests", q);
+            }
             e.put("deck", x.deck.copy());
             e.put("hold", ContainerHelper.saveAllItems(new CompoundTag(), x.hold.getItems(), reg));
             g.add(e);
@@ -99,6 +107,7 @@ public final class TripData extends SavedData {
             e.putLong("home", x.home.asLong()); e.putUUID("flight", x.flight); e.putLong("arrive", x.arriveAt); e.putInt("ox", x.oxygen); e.putInt("ch4", x.methane);
             if (x.ship != null) e.putUUID("ship", x.ship);
             if (x.leaving) e.putBoolean("leaving", true);
+            if (x.guest) e.putBoolean("guest", true);
             if (x.shipAt != null) e.putLong("shipAt", x.shipAt.asLong());
             a.add(e);
         });
@@ -116,6 +125,7 @@ public final class TripData extends SavedData {
                 x.capsule = e.getCompound("capsule"); x.lander = e.getCompound("lander");
                 x.oxygen = e.getInt("ox"); x.methane = e.getInt("ch4");
                 for (Tag s : e.getList("seats", Tag.TAG_COMPOUND)) x.seats.add(((CompoundTag) s).getUUID("u"));
+                for (Tag s : e.getList("guests", Tag.TAG_COMPOUND)) x.guests.add(((CompoundTag) s).getUUID("u"));
                 x.deck = e.getList("deck", Tag.TAG_COMPOUND);
                 ContainerHelper.loadAllItems(e.getCompound("hold"), x.hold.getItems(), reg);
             } catch (Exception ex) { IndComplex.LOG.error("moontrip: one gantry entry could not be read; kept", ex); d.bad.add(raw.copy()); }
@@ -129,6 +139,7 @@ public final class TripData extends SavedData {
                 if (e.contains("ox")) { x.oxygen = e.getInt("ox"); x.methane = e.getInt("ch4"); }
                 if (e.hasUUID("ship")) x.ship = e.getUUID("ship");
                 x.leaving = e.getBoolean("leaving");
+                x.guest = e.getBoolean("guest");
                 if (e.contains("shipAt")) x.shipAt = BlockPos.of(e.getLong("shipAt"));
                 d.away.put(e.getUUID("u"), x);
             } catch (Exception ex) { IndComplex.LOG.error("moontrip: one traveller entry could not be read; kept", ex); d.bad.add(raw.copy()); }

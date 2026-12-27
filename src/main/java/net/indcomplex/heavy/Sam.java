@@ -16,8 +16,6 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.level.ClipContext;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.network.PacketDistributor;
 
@@ -53,17 +51,18 @@ public final class Sam {
             Vec3 c = v.getBoundingBox().getCenter();
             Vec3 d = c.subtract(eye);
             double dist = d.length();
-            if (dist < 10 || dist > RANGE) continue;
+            if (dist < 10 || dist > net.indcomplex.aircombat.AirRules.lockRange(RANGE, v)) continue;   // 043 jets: stealth
             double dot = d.scale(1 / dist).dot(look);
             if (dot < bestDot) continue;
-            if (sl.clip(new ClipContext(eye, c, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p)).getType() != HitResult.Type.MISS) continue;
+            if (!net.indcomplex.aircombat.AirRules.clear(sl, eye, c, p)) continue;
             best = v; bestDot = dot;
         }
         Lock old = LOCKS.get(p.getUUID());
         if (best == null) { if (old != null) clear(p); return; }
-        int ticks = old != null && old.target() == best.getId() ? Math.min(LOCK_TICKS, old.ticks() + STEP) : 0;
+        int ticks = old != null && old.target() == best.getId() ? Math.min(LOCK_TICKS, old.ticks() + (p.tickCount / STEP * LOCK_TICKS % net.indcomplex.aircombat.AirRules.lockTicks(LOCK_TICKS, best) < LOCK_TICKS ? STEP : 0)) : 0;
         Lock now = new Lock(best.getId(), ticks);
         LOCKS.put(p.getUUID(), now);
+        net.indcomplex.aircombat.Threats.seen(best, now.locked());
         SHOWN.put(p.getUUID(), true);
         PacketDistributor.sendToPlayer(p, new HeavyNet.SamState(best.getId(), ticks));
         if (now.locked()) { if (p.tickCount % 6 == 0) tone(p, 1.9f); }

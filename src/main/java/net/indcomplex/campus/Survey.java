@@ -33,16 +33,18 @@ final class Survey {
     private static int chunks(Order o) { return ((o.x1 >> 4) - (o.x0 >> 4) + 1) * ((o.z1 >> 4) - (o.z0 >> 4) + 1); }
 
     static void step(Stepper.Run run, Order o) {
+        if (o.flat() && !Flat.prepare(run.lv, o)) return;
         int cols = columns(o), w = o.x1 - o.x0 + 1;
         if (o.cursor < cols) {
             if (o.gen.length != cols) { o.gen = new int[cols]; o.cursor = 0; }
             while (o.cursor < cols && !run.spent()) {
-                o.gen[o.cursor] = Ground.gen(run.lv, o.x0 + o.cursor % w, o.z0 + o.cursor / w);
+                o.gen[o.cursor] = o.flat() ? net.indcomplex.construct.GroundWork.gen(run.lv, o.x0 + o.cursor % w, o.z0 + o.cursor / w) : Ground.gen(run.lv, o.x0 + o.cursor % w, o.z0 + o.cursor / w);
                 o.cursor++;
             }
             if (o.cursor >= cols) floor(run, o);
             return;
         }
+        if (o.flat() && o.look == null) { o.look = new Flat.Look(cols); o.cursor = cols; }   // also after a restart in the middle
         int cx0 = o.x0 >> 4, cz0 = o.z0 >> 4, across = (o.x1 >> 4) - cx0 + 1;
         while (o.cursor - cols < chunks(o) && !run.spent()) {
             int i = o.cursor - cols, cx = cx0 + i % across, cz = cz0 + i / across;
@@ -59,6 +61,7 @@ final class Survey {
 
     /** One floor height for the whole site: the middle of the generator's ground, never under the sea. */
     private static void floor(Stepper.Run run, Order o) {
+        if (o.flat()) { setFloor(run, o, Flat.floor(run.lv, o)); return; }
         int[] sorted = o.gen.clone();
         Arrays.sort(sorted);
         ConstructData.Site g = o.over > 0 ? ConstructData.get(run.lv).sites.get(o.over) : null;
@@ -95,12 +98,12 @@ final class Survey {
         for (int x = Math.max(o.x0, cx << 4); x <= Math.min(o.x1, (cx << 4) + 15); x++)
             for (int z = Math.max(o.z0, cz << 4); z <= Math.min(o.z1, (cz << 4) + 15); z++) {
                 int i = Work.index(o, x, z), g = o.gen[i];
-                boolean hard = false, tall = false;
+                boolean hard = o.flat() && Flat.look(lv, o, x, z), tall = false;
                 for (ConstructData.Site s : built) if (x >= s.x0b && x <= s.x1b && z >= s.z0b && z <= s.z1b) hard = true;
                 if (water && g < ChunkGate.sea(lv) - 2) hard = true;
                 Map<String, Integer> here = new HashMap<>(), high = new HashMap<>();
                 int floor = o.works() ? Works.cutTo(o, x, z) : o.floorY;
-                int bottom = Math.max(lv.getMinBuildHeight(), Math.min(g, floor == Integer.MAX_VALUE ? g : floor) - 4);
+                int bottom = Math.max(lv.getMinBuildHeight(), Math.min(g, floor == Integer.MAX_VALUE ? g : floor) - (o.flat() ? 12 : 4));
                 for (int y = Ground.top(lv, x, z); y >= bottom; y--) {
                     BlockState s = lv.getBlockState(q.set(x, y, z));
                     if (s.isAir() || ours.get(q.asLong()) == s.getBlock()) continue;
@@ -147,6 +150,7 @@ final class Survey {
     }
 
     private static void done(Stepper.Run run, Order o) {
+        if (o.flat()) { Flat.start(run.lv.getServer(), o); return; }
         o.state = Order.State.REVIEW;
         o.cursor = 0;
         o.waiting = "Waiting: look at what gets removed and the price, then press Confirm.";
@@ -154,7 +158,8 @@ final class Survey {
         if (!left.isEmpty()) o.note = (o.note + " " + left).trim();
         String out = wayIn(run.lv, o);
         if (!out.isEmpty()) o.note = (o.note + " " + out).trim();
+        if (net.indcomplex.land.DriveMove.find(run.lv, o.account.player(), Campus.boxes(o)) != null) o.note = (o.note + " A drive lies here: it is moved round the building, free.").trim();
         ServerPlayer p = run.lv.getServer().getPlayerList().getPlayer(o.account.player());
-        if (p != null) p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Builders] The survey is finished. Open Sites on your tablet to see the price and confirm."));
+        if (p != null) p.sendSystemMessage(net.minecraft.network.chat.Component.literal("[Builders] The survey is finished. Open " + (net.indcomplex.turnkey.launch.LaunchOrder.launch(o) ? "Launch Site" : "Sites") + " on your tablet to see the price and confirm."));
     }
 }

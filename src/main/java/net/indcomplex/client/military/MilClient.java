@@ -83,6 +83,8 @@ public final class MilClient {
     }
 
     // ---------------------------------------------------------------- AA gun + SAM launcher
+    /** 043: for the loader's cart. */
+    public static net.minecraft.world.phys.Vec3[] tubeRear(Gear.TurretBE be, int i) { return TurretR.rear(be, i); }
     static final class TurretR implements BlockEntityRenderer<Gear.TurretBE> {
         TurretR(BlockEntityRendererProvider.Context c) {}
         @Override public void render(Gear.TurretBE be, float pt, PoseStack ps, MultiBufferSource buf, int light, int ov) {
@@ -98,29 +100,10 @@ public final class MilClient {
         }
         static float lerpAngle(float a, float b, float k) { float d = ((b - a + 540f) % 360f) - 180f; return a + d * k; }
 
-        /** Twin 35 mm AA gun on a round pedestal: 6 m long barrels, radar disc, ammo drums. */
+        /** Twin 35 mm AA gun on a round pedestal: 6 m long barrels, search & track radar, twin ammo magazines. */
         void aa(RenderCtx c, Gear.TurretBE be) {
-            c.sprite("paint_olive").cylinder(1, 0, 6, 0, 30, 12, 14);               // pedestal
-            c.sprite("cast_iron").cylinder(1, 0, 14, 0, 22, 4, 14);
-            c.push().rotate(1, -be.yaw, 0, 0, 0);                                   // traverse
-            c.sprite("paint_olive").box(-30, 16, -34, 30, 40, 30);                   // turret body
-            c.sprite("paint_dark").box(-26, 40, -26, 26, 46, 24);
-            c.sprite("steel_bare").box(-34, 20, -20, -30, 36, 14).box(30, 20, -20, 34, 36, 14);  // cheek armour
-            c.sprite("paint_dark").cylinder(2, -34, 30, -30, 9, 18, 8).cylinder(2, 34, 30, -30, 9, 18, 8); // ammo drums
-            c.sprite("paint_light").cylinder(1, 0, 54, -12, 22, 3, 14).box(-2, 46, -12, 2, 54, -10); // search radar disc
-            c.push().rotate(0, be.pitch, 0, 30, 4);                                  // elevate
             float rec = be.recoil > 0 ? be.recoil * 1.5f : 0;
-            for (int s : new int[]{-1, 1}) {
-                float bx = s * 14;
-                c.sprite("steel_bare").box(bx - 4, 26, 4 + rec, bx + 4, 34, 60 + rec);
-                c.sprite("cast_iron").box(bx - 3, 27, 60 + rec, bx + 3, 33, 100 + rec);
-                c.sprite("paint_dark").box(bx - 4.5f, 25.5f, 100 + rec, bx + 4.5f, 34.5f, 108 + rec);   // muzzle brake
-                c.sprite("chrome").box(bx - 5, 24, 8, bx + 5, 36, 18);                                     // cradle
-            }
-            c.pop();
-            c.pop();
-            // sandbag-style skirt is in the world build; add a steel base plate
-            c.sprite("steel_bare").box(-40, 0, -40, 40, 3, 40);
+            net.indcomplex.client.sentry.AaGunModel.draw(c, be.yaw, be.pitch, rec, MeshDraw.far(c, 48));
         }
 
         /** SAM launcher truck: 12 x 3 m chassis (8 wheels), cab, turntable and four canisters; erects to ~13 m. Mesh sam_truck (tools/mesh/sam_truck.py), else boxes. */
@@ -157,6 +140,12 @@ public final class MilClient {
             c.pop();
             c.pop();
         }
+        /** 043: rear end of this tube as it is drawn now, and the way it points, in the world. */
+        static net.minecraft.world.phys.Vec3[] rear(Gear.TurretBE be, int i) {
+            PoseStack ps = new PoseStack();
+            new RenderCtx(ps, null, 0).translate(8, 0, 8).translate(-30, 0, 0).rotate(1, -be.yaw, 0, 0, 0).rotate(0, Mth.clamp(be.pitch, -90f, -5f), 0, 56, 0);
+            return net.indcomplex.client.airdef.AirDefModels.ends(ps, be.getBlockPos(), i % 2 == 0 ? -10.5f : 10.5f, i < 2 ? 66 : 87, -8);
+        }
         private static final String[] TUBES = {"tube_1", "tube_2", "tube_3", "tube_4"};
         /** Turning centre x = -30, tilt axis y = 56, as in the box drawing; the rams reach from the turntable (43, 20) to the frame (50.5, 60). */
         static void samMesh(RenderCtx c, Gear.TurretBE be, Mesh mesh, boolean far) {
@@ -178,7 +167,7 @@ public final class MilClient {
             MeshDraw.part(c, mesh, far, "frame");
             c.translate(0, 0, be.recoil > 0 ? be.recoil * 2f : 0);
             MeshDraw.part(c, mesh, far, "pack");
-            for (int i = 0; i < 4; i++) if (be.rounds < 0 || i < be.rounds) MeshDraw.part(c, mesh, far, TUBES[i]);   // a fired tube is gone
+            for (int i = 0; i < 4; i++) if (be.rounds < 0 || i < be.rounds || net.indcomplex.client.garrison.LoaderCart.loads(be, i)) MeshDraw.part(c, mesh, far, TUBES[i]);   // a fired tube is gone
             c.pop();
         }
         @Override public AABB getRenderBoundingBox(Gear.TurretBE be) { return new AABB(be.getBlockPos()).inflate(14, 14, 14); }

@@ -73,6 +73,7 @@ public final class Bank {
         if (msg.startsWith("[Shipping] ")) return msg;   // says its sender already
         String who = msg.startsWith("Contract ") || msg.startsWith("You WON contract") || msg.startsWith("Lost contract") || msg.startsWith("Export #") || msg.startsWith("Shop floor:") ? "Orders"
                 : msg.startsWith("Your uninsured ") ? "Shipping"
+                : msg.startsWith("Equipment ") || msg.startsWith("Equipment: ") ? "Builders"   // turnkey/install
                 : msg.contains(" of the closed company ") ? "Property"
                 : "Market";   // the rest: a market listing that sold
         return "[" + who + "] " + msg;

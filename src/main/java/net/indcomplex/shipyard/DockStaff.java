@@ -74,9 +74,20 @@ public final class DockStaff extends StaffLine {
         return out;
     }
 
-    private static long allParts(DockData.State st) {
+    /** 043 yard: what one part costs bought into this dock, and the buying itself. Parts of a warship stay on record, so a scrapped one gives them back. */
+    private static long price(ServerPlayer p, DockData.State st, String part) { return YardDeals.partPrice(p.server, st.ship, full(part)); }
+    private static void bought(ServerPlayer p, String account, DockData.State st, String part, int n) {
+        st.delivered.merge(part, n, Integer::sum);
+        if (!Warships.is(st.ship)) return;
+        var biz = BizData.get(p.server).biz.get(Crew.bizId(account));
+        java.util.UUID who = p.getUUID();   // bought by a company: they belong to its owner, not to whoever pressed the button
+        if (biz != null) for (var m : biz.members.entrySet()) if (m.getValue() == BizData.OWNER) { who = m.getKey(); break; }
+        DockData.add(st.paid, who.toString(), part, n);
+    }
+
+    private static long allParts(ServerPlayer p, DockData.State st) {
         long sum = 0;
-        for (var e : missing(st).entrySet()) sum += Math.max(0, Prices.base(full(e.getKey()))) * e.getValue();
+        for (var e : missing(st).entrySet()) sum += Math.max(0, price(p, st, e.getKey())) * e.getValue();
         return sum;
     }
 
@@ -108,7 +119,8 @@ public final class DockStaff extends StaffLine {
     /** 040 parity2: a won order nobody builds for yet, and an empty dry dock it fits: the button that starts it. */
     private static List<Action> startButton(ServerPlayer p, String account, ContractBoard.Contract c) {
         List<String> docks = docks(p, account);
-        if (ShipTypes.get(type(c)) == null || docks.stream().anyMatch(x -> type(c).equals(state(p, x).ship))) return List.of();
+        if (ShipTypes.get(type(c)) == null) return List.of();
+        if (Warships.is(type(c)) ? YardDeals.taken(p.server.overworld(), c.id) : docks.stream().anyMatch(x -> type(c).equals(state(p, x).ship))) return List.of();
         for (String x : docks) if (state(p, x).ship.isEmpty() && state(p, x).phase == DockData.DRY && ShipTypes.fits(ShipTypes.get(type(c)), DockDef.get(x))) {
             CompoundTag a = new CompoundTag();
             a.putString("dock", x);
@@ -130,6 +142,7 @@ public final class DockStaff extends StaffLine {
     /** 040 parity2: the won ship order this dock is building for, null = none. */
     private static ContractBoard.Contract order(ServerPlayer p, String account, DockData.State st) {
         if (st.ship.isEmpty()) return null;
+        if (Warships.is(st.ship)) return YardDeals.deal(p.server, st);
         return won(p, account).stream().filter(c -> type(c).equals(st.ship)).min(java.util.Comparator.comparingLong(c -> c.deliverBy)).orElse(null);
     }
 
@@ -163,12 +176,18 @@ public final class DockStaff extends StaffLine {
             ShipTypes.Type t = st.ship.isEmpty() ? null : ShipTypes.get(st.ship);
             String what = t == null ? "Empty slip" : t.label() + (st.stage >= ShipTypes.STAGES ? ", finished: launch her at the dock" : ", stage " + (st.stage + 1) + " of " + ShipTypes.STAGES);
             DockDef d = DockDef.get(id);
+            if (t != null && Warships.is(t.id())) {
+                warshipRow(p, account, d, st, t, out);
+                if (net.indcomplex.core.Lanes.on("parity2")) out.add(pauseRow(p, account, id, st));
+                continue;
+            }
             out.add(row(id, d.name + ": " + what, st.welders + " welders" + (t == null ? ". Take a ship order below, or start a ship at the dock's project board." : ""), "", crewButtons(d, st))
                     .asGoing(t != null && st.welders > 0 && st.stage < ShipTypes.STAGES && !st.still()));
             if (net.indcomplex.core.Lanes.on("parity2")) out.add(pauseRow(p, account, id, st));
         }
+        warshipOrders(p, account, out);
         for (ContractBoard.Contract c : won(p, account))
-            out.add(row("won" + c.id, "Ship order won: " + Prices.nice(c.item), "Pays " + Money.fmt(c.winBid) + ". Deliver by launching her within "
+            if (!YardDeals.ours(c)) out.add(row("won" + c.id, "Ship order won: " + Prices.nice(c.item), "Pays " + Money.fmt(c.winBid) + ". Deliver by launching her within "
                     + Math.max(0, (c.deliverBy - Bank.now(p.server)) / 1200) + " min.", "", startButton(p, account, c)));
         ManageData d = ManageData.get(p.server);
         for (ContractBoard.Contract c : ContractBoard.get(p.server).contracts) {
@@ -182,11 +201,120 @@ public final class DockStaff extends StaffLine {
                     List.of(button("accept", "Bid " + Money.fmt(c.budget * 9 / 10), "cid", c.id))));
     }
 
+    // ------------------------------------------------------------------ 043 yard
+    private static CompoundTag tag(String dock) { CompoundTag a = new CompoundTag(); a.putString("dock", dock); return a; }
+
+    private void warshipRow(ServerPlayer p, String account, DockDef d, DockData.State st, ShipTypes.Type t, List<Row> out) {
+        ServerLevel lv = p.server.overworld();
+        ContractBoard.Contract c = YardDeals.deal(p.server, st);
+        List<Action> b = new ArrayList<>(crewButtons(d, st));
+        String detail, alert = "";
+        if (st.stage >= ShipTypes.STAGES) {
+            detail = "Finished." + (c == null ? "" : " " + Money.fmt(YardDeals.due(c, 1)) + " are paid when she is handed over.");
+            if (c == null) alert = "No order stands behind her. Sign one below.";
+            else if (st.phase != DockData.DRY) detail = "The dock floods and she sails out while you stand at the middle of the dock. Then " + Money.fmt(YardDeals.due(c, 1)) + " are paid.";
+            else if (st.phase == DockData.DRY) b.add(0, new Action("launch", "Launch and hand over", tag(d.id), true));
+        } else {
+            ShipTypes.Stage g = t.stages().get(st.stage);
+            Warships.Trade tr = Warships.trade(st.stage);
+            int pct = g.work() == 0 ? 100 : (int) (100 * st.work / g.work());
+            detail = "Stage " + (st.stage + 1) + " of " + ShipTypes.STAGES + ", " + g.name() + ": " + pct + "% done, " + DockOps.deliveredPct(g, st) + "% of the parts here. "
+                    + st.welders + " welders, " + st.crew.getOrDefault(tr.id, 0) + " x " + tr.title + ".";
+            String stall = YardDeals.stall(lv, d, st);
+            if (Warships.on() && YardDeals.missingGear(lv, d, st.stage) == null && st.crew.getOrDefault(tr.id, 0) == 0) {
+                CompoundTag h = tag(d.id); h.putString("trade", tr.id);
+                b.add(0, new Action("tradehire", "Hire " + tr.title, h, false));
+            }
+            alert = stall != null ? stall : c == null ? "No order stands behind her. Sign one below." : "";
+        }
+        if (c != null) b.addAll(0, net.indcomplex.chain.ChainNet.button(p, c));
+        out.add(row(d.id, d.name + ": " + t.label(), detail, alert, b).asGoing(alert.isEmpty() && st.stage < ShipTypes.STAGES && !st.still() && DockOps.deliveredPct(t.stages().get(Math.min(4, st.stage)), st) > 0));
+    }
+
+    private void warshipOrders(ServerPlayer p, String account, List<Row> out) {
+        long owed = YardDeals.owed(p.server, p.getUUID());
+        if (owed > 0) {
+            out.add(row("navydebt", "Ship order debt: " + Money.fmt(owed), "From a warship order that was given up. Paid down from your personal account automatically, or pay it now before signing another.",
+                    "Blocks new warship contracts until paid.", List.of(new Action("paydebt", "Pay now", new CompoundTag(), true))));
+        }
+        for (ContractBoard.Contract c : YardDeals.open(p.server, account)) {
+            List<Action> b = new ArrayList<>(startButton(p, account, c));
+            CompoundTag a = new CompoundTag(); a.putInt("cid", c.id);
+            b.addAll(net.indcomplex.chain.ChainNet.button(p, c));   // 043 chain
+            b.add(new Action("giveup", "Give up: pay back " + Money.fmt(c.advanced), a, true));
+            boolean taken = YardDeals.taken(p.server.overworld(), c.id);
+            out.add(row("navy" + c.id, YardDeals.name(c) + " for " + net.indcomplex.factions.Nation.shortName(Warships.nation(c.issuer)), "Pays " + Money.fmt(c.winBid) + ", " + Money.fmt(c.advanced)
+                    + " paid so far. " + left(p, c) + ". The time runs only while you are online.", taken ? "" : "Not started yet.", b));
+        }
+        if (docks(p, account).stream().noneMatch(x -> Warships.ALL.keySet().stream().anyMatch(w -> ShipTypes.fits(ShipTypes.get(w), DockDef.get(x))))) return;
+        boolean owner = Crew.role(p.server, account, p.getUUID()) == BizData.OWNER;
+        for (YardDeals.Offer o : YardDeals.offers(p.server, account)) {
+            ShipTypes.Type t = ShipTypes.get(o.ship().id());
+            if (docks(p, account).stream().noneMatch(x -> ShipTypes.fits(t, DockDef.get(x)))) continue;
+            String no = YardDeals.refusal(p, o.nation());
+            CompoundTag a = new CompoundTag(); a.putString("ship", t.id()); a.putString("nation", o.nation());
+            out.add(row("navyoffer" + t.id() + o.nation(), net.indcomplex.factions.Nation.shortName(o.nation()) + " orders: " + t.label(), "Pays " + Money.fmt(o.pay())
+                    + ": " + (no != null ? "but " + no : !owner ? "ask the company owner to sign." : "10% when you sign, more after every stage, the rest when you hand her over."), "",
+                    no == null && owner ? List.of(new Action("sign", "Sign for " + Money.fmt(o.pay()), a, true)) : List.of()));
+        }
+    }
+
+    private void tradeRows(ServerPlayer p, String id, DockData.State st, List<Row> out) {
+        if (!Warships.on() || Warships.ALL.keySet().stream().noneMatch(w -> ShipTypes.fits(ShipTypes.get(w), DockDef.get(id)))) return;
+        for (Warships.Trade t : Warships.Trade.values()) {
+            int n = st.crew.getOrDefault(t.id, 0);
+            CompoundTag a = tag(id); a.putString("trade", t.id);
+            List<Action> b = new ArrayList<>();
+            if (n < Warships.TRADE_MAX) b.add(new Action("tradehire", "Hire", a, false));
+            if (n > 0) b.add(new Action("tradefire", "Let one go", a, true));
+            StringBuilder s = new StringBuilder();
+            for (int i = 0; i < ShipTypes.STAGES; i++) if (Warships.trade(i) == t) s.append(s.length() == 0 ? "" : " and ").append(i + 1);
+            out.add(row("trade" + id + t.id, t.title + " at " + DockDef.get(id).name + ": " + n, Money.fmt(Warships.TRADE_HIRE) + " to hire, then " + Money.fmt(Warships.TRADE_WAGE)
+                    + " a game day each. Warships only: stage " + s + " needs at least one.", "", b));
+        }
+    }
+
+    private void gearRows(ServerPlayer p, String account, String id, DockData.State st, String payer, List<Row> out) {
+        DockDef d = DockDef.get(id);
+        boolean fitsWarship = d != null && Warships.ALL.keySet().stream().anyMatch(w -> ShipTypes.fits(ShipTypes.get(w), d));
+        boolean selfBuild = Warships.ALL.keySet().stream().anyMatch(YardHook::can);
+        if (!Warships.on() || !fitsWarship || st.stage >= ShipTypes.STAGES || !Warships.is(st.ship) && (!st.ship.isEmpty() || !selfBuild && YardDeals.open(p.server, account).stream().allMatch(c -> YardDeals.taken(p.server.overworld(), c.id)))) return;
+        var have = YardDeals.gear(p.server.overworld(), d);
+        for (var m : Warships.GEAR) if (!have.contains(m)) {
+            CompoundTag a = tag(id); a.putString("gear", m.id);
+            out.add(row(id + m.id, m.display + " for " + d.name, Money.fmt(m.price) + ". Set it down at the dock (" + m.sizeText() + " blocks). Hartmann Machine Tools sells it too.",
+                    "No " + m.display + " here. Warships cannot be built without it.", List.of(new Action("gear", "Buy for " + Money.fmt(m.price) + " (paid by " + payer + ")", a, true))));
+        }
+    }
+
+    private Outcome warshipPress(ServerPlayer p, String account, String action, CompoundTag args) {
+        if (action.equals("paydebt")) {
+            long owed = YardDeals.owed(p.server, p.getUUID());
+            if (owed <= 0) return Outcome.yes("You owe nothing.");
+            long paid = YardDeals.payDebt(p.server, p.getUUID(), Long.MAX_VALUE);
+            if (paid <= 0) return Outcome.no("Your personal account has nothing to pay toward the " + Money.fmt(owed) + " debt.");
+            long left = YardDeals.owed(p.server, p.getUUID());
+            return Outcome.yes("Paid " + Money.fmt(paid) + (left > 0 ? ". " + Money.fmt(left) + " still owed." : ". Your ship order debt is clear."));
+        }
+        if (action.equals("sign")) {
+            if (Crew.role(p.server, account, p.getUUID()) != BizData.OWNER) return Outcome.no("Only an owner of the company can sign a warship contract.");
+            String why = YardDeals.sign(p, account, docks(p, account), args.getString("ship"), args.getString("nation"));
+            if (why == null && YardDeals.lastSignedId > 0) net.indcomplex.chain.ChainNet.open(p, YardDeals.lastSignedId);   // 043 chain
+            return why == null ? Outcome.yes("Signed. The first 10% is on the account.") : Outcome.no(why);
+        }
+        ContractBoard.Contract c = YardDeals.open(p.server, account).stream().filter(x -> x.id == args.getInt("cid")).findFirst().orElse(null);
+        if (c == null) return Outcome.no("That order is gone.");
+        if (!p.getUUID().equals(c.winner) && Crew.role(p.server, account, p.getUUID()) != BizData.OWNER) return Outcome.no("Only the owner or " + c.winnerName + ", who signed it, can give it up.");
+        String why = YardDeals.giveUp(p, account, c.id);
+        return why == null ? Outcome.yes("The order is given up. The hull and her parts stay in the dock.") : Outcome.no(why);
+    }
+
     @Override protected void staff(ServerPlayer p, String account, List<Row> out) {
         for (String id : docks(p, account)) {
             DockData.State st = state(p, id);
             DockDef d = DockDef.get(id);
             out.add(row("crew" + id, "Welders at " + d.name + ": " + st.welders, Money.fmt(DockOps.HIRE) + " to hire, then " + Money.fmt(DockOps.WAGE) + " a game day each.", "", crewButtons(d, st)));
+            tradeRows(p, id, st, out);
         }
     }
 
@@ -194,7 +322,8 @@ public final class DockStaff extends StaffLine {
         String payer = Crew.bizId(account).isEmpty() ? "you" : "the company";
         for (String id : docks(p, account)) {
             DockData.State st = state(p, id);
-            long all = allParts(st);   // 040 parity: every part of this stage in one press
+            gearRows(p, account, id, st, payer, out);
+            long all = allParts(p, st);   // 040 parity: every part of this stage in one press
             if (all > 0 && missing(st).size() > 1) {
                 CompoundTag t = new CompoundTag();
                 t.putString("dock", id);
@@ -203,10 +332,11 @@ public final class DockStaff extends StaffLine {
                         List.of(new Action("buyall", "Buy all for " + Money.fmt(all) + " (paid by " + payer + ")", t, true))));
             }
             missing(st).forEach((part, n) -> {
-                long price = Prices.base(full(part)) * n;
+                long price = price(p, st, part) * n;
                 CompoundTag a = new CompoundTag();
                 a.putString("dock", id);
                 a.putString("part", part);
+                a.putLong("shown", price);
                 out.add(row(id + part, n + "x " + Prices.nice(full(part)), price > 0 ? Money.fmt(price) : "Cannot be bought: make it and take it to the dock",
                         "A ship is waiting for parts.", price > 0 ? List.of(new Action("buy", "Buy for " + Money.fmt(price) + " (paid by " + payer + ")", a, true)) : List.of()));
             });
@@ -224,6 +354,8 @@ public final class DockStaff extends StaffLine {
             d.setDirty();
             return Outcome.yes("Bid placed. The result is in the account's log.");
         }
+        if (action.equals("chain")) return net.indcomplex.chain.ChainNet.open(p, args.getInt("cid"));   // 043 chain
+        if (action.equals("sign") || action.equals("giveup") || action.equals("paydebt")) return warshipPress(p, account, action, args);
         String id = args.getString("dock");
         if (!docks(p, account).contains(id)) return Outcome.no("That is not your dock.");
         ServerLevel lv = p.server.overworld();
@@ -239,37 +371,55 @@ public final class DockStaff extends StaffLine {
             return Outcome.yes(to == 0 ? "Running again." : to == 1 ? "Paused. Nothing is built until you start again." : "Paused. Only ships for won orders are built.");
         }
         if (action.equals("build")) {
-            ContractBoard.Contract c = won(p, account).stream().filter(x -> x.id == args.getInt("cid")).findFirst().orElse(null);
+            int cid = args.getInt("cid");
+            ContractBoard.Contract c = won(p, account).stream().filter(x -> x.id == cid).findFirst()
+                    .orElseGet(() -> YardDeals.open(p.server, account).stream().filter(x -> x.id == cid).findFirst().orElse(null));
             if (c == null) return Outcome.no("That ship order is gone.");
-            if (docks(p, account).stream().anyMatch(x -> type(c).equals(state(p, x).ship))) return Outcome.no("She is being built already.");
+            if (Warships.is(type(c)) ? YardDeals.taken(lv, c.id) : docks(p, account).stream().anyMatch(x -> type(c).equals(state(p, x).ship))) return Outcome.no("She is being built already.");
             String why = DockOps.start(lv, DockDef.get(id), st, type(c), p);
             return why == null ? Outcome.yes("The keel is laid. Next: hire welders and buy the parts.") : Outcome.no(why);
         }
         if (action.equals("launch")) {
             String why = DockOps.launch(lv, DockDef.get(id), st, "sell");
-            return why == null ? Outcome.yes("The dock is flooding. She is sold when she leaves.") : Outcome.no(why);
+            return why == null ? Outcome.yes(Warships.is(st.ship) ? "The dock is flooding. Stand at the middle of the dock until she has left, then you are paid." : "The dock is flooding. She is sold when she leaves.") : Outcome.no(why);
         }
         if (action.equals("welder")) {
             String why = Crew.as(p, account, () -> Welders.hire(lv, DockDef.get(id), st, p));
             return why == null ? Outcome.yes("Welder hired.") : Outcome.no(why);
         }
+        if (action.equals("tradehire") || action.equals("tradefire")) {
+            Warships.Trade t = Warships.Trade.of(args.getString("trade"));
+            if (t == null) return Outcome.no("That button does nothing here.");
+            if (action.equals("tradefire")) { YardDeals.fire(lv, st, t); return Outcome.yes(t.title + " let go."); }
+            String why = Crew.as(p, account, () -> YardDeals.hire(lv, DockDef.get(id), st, p, t));
+            return why == null ? Outcome.yes(t.title + " hired.") : Outcome.no(why);
+        }
+        if (action.equals("gear")) {
+            var m = Warships.GEAR.stream().filter(x -> x.id.equals(args.getString("gear"))).findFirst().orElse(null);
+            if (m == null || !Warships.on()) return Outcome.no("That button does nothing here.");
+            if (!Crew.debit(p.server, account, m.price, m.display)) return Outcome.no((Crew.bizId(account).isEmpty() ? "You need " : "The company needs ") + Money.fmt(m.price) + ".");
+            var stack = net.indcomplex.machine.ListPaid.stamp(new net.minecraft.world.item.ItemStack(ShipParts.item("indcomplex:" + m.id)), m.price);
+            if (!p.getInventory().add(stack) && !stack.isEmpty()) { var drop = p.drop(stack, false); if (drop != null) drop.setUnlimitedLifetime(); }
+            return Outcome.yes("Bought. Set it down at the dock.");
+        }
         if (action.equals("fire")) { Welders.fire(lv, st); return Outcome.yes("Welder let go."); }
         if (action.equals("buyall")) {
-            long all = allParts(st);
+            long all = allParts(p, st);
             if (all <= 0) return Outcome.no("Nothing to buy.");
             if (all > args.getLong("shown")) return Outcome.no("The price is now " + Money.fmt(all) + ". Press again.");
             if (!Crew.debit(p.server, account, all, "Ship parts for one stage")) return Outcome.no("You need " + Money.fmt(all) + ".");
-            missing(st).forEach((part, n) -> { if (Prices.base(full(part)) > 0) st.delivered.merge(part, n, Integer::sum); });
+            missing(st).forEach((part, n) -> { if (price(p, st, part) > 0) bought(p, account, st, part, n); });
             DockData.get(lv).setDirty();
             return Outcome.yes("Bought into the dock for " + Money.fmt(all) + ".");
         }
         if (action.equals("buy")) {
             String part = args.getString("part");
             int n = missing(st).getOrDefault(part, 0);
-            long price = Prices.base(full(part)) * n;
+            long price = price(p, st, part) * n;
             if (price <= 0) return Outcome.no("Nothing to buy.");
+            if (args.contains("shown") && price > args.getLong("shown")) return Outcome.no("The price is now " + Money.fmt(price) + ". Press again.");
             if (!Crew.debit(p.server, account, price, "Ship parts: " + n + "x " + Prices.nice(full(part)))) return Outcome.no("You need " + Money.fmt(price) + ".");
-            st.delivered.merge(part, n, Integer::sum);
+            bought(p, account, st, part, n);
             DockData.get(lv).setDirty();
             return Outcome.yes("Bought into the dock for " + Money.fmt(price) + ".");
         }
@@ -291,7 +441,7 @@ public final class DockStaff extends StaffLine {
             if (st.ship.isEmpty()) {
                 if (st.phase != DockData.DRY) continue;
                 for (var c : orders) {   // an empty slip: start the ship an order waits for
-                    if (docks(boss, account).stream().anyMatch(x -> type(c).equals(state(boss, x).ship))) continue;
+                    if (Warships.is(type(c)) ? YardDeals.taken(lv, c.id) : docks(boss, account).stream().anyMatch(x -> type(c).equals(state(boss, x).ship))) continue;
                     if (DockOps.start(lv, def, st, type(c), boss) != null) continue;
                     ManageData.get(boss.server).contracts.put(c.id, account);
                     ManageData.get(boss.server).log(account, "Manager started a ship for order #" + c.id);
@@ -310,7 +460,7 @@ public final class DockStaff extends StaffLine {
                 continue;
             }
             // welders, parts and the launch only for a ship an order waits for: otherwise it is the player's choice
-            if (orders.stream().noneMatch(c -> type(c).equals(st.ship))) continue;
+            if (Warships.is(st.ship) ? YardDeals.deal(boss.server, st) == null : orders.stream().noneMatch(c -> type(c).equals(st.ship))) continue;
             if (st.stage >= ShipTypes.STAGES) {
                 if (DockOps.launch(lv, def, st, "sell") == null) return true;
                 continue;
@@ -319,11 +469,18 @@ public final class DockStaff extends StaffLine {
                 Crew.used(boss.server, account, DockOps.HIRE, "welder hiring fee");
                 return true;
             }
+            if (Warships.is(st.ship)) {   // 043 yard: the trade this stage needs
+                Warships.Trade t = Warships.trade(st.stage);
+                if (st.crew.getOrDefault(t.id, 0) == 0 && Crew.room(boss.server, account) >= Warships.TRADE_HIRE && Crew.as(boss, account, () -> YardDeals.hire(lv, def, st, boss, t)) == null) {
+                    Crew.used(boss.server, account, Warships.TRADE_HIRE, t.title + " hiring fee");
+                    return true;
+                }
+            }
             for (var e : missing(st).entrySet()) {
-                long each = Prices.base(full(e.getKey()));
+                long each = price(boss, st, e.getKey());
                 int n = each <= 0 ? 0 : (int) Math.min(e.getValue(), Crew.room(boss.server, account) / each);
                 if (n <= 0 || !Roster.api.spend(boss.server, account, each * n, n + "x " + Prices.nice(full(e.getKey())))) continue;
-                st.delivered.merge(e.getKey(), n, Integer::sum);
+                bought(boss, account, st, e.getKey(), n);
                 DockData.get(lv).setDirty();
                 ManageData.get(boss.server).log(account, "Manager bought ship parts into the dock");
                 return true;

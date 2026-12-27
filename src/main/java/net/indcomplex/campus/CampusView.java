@@ -42,7 +42,7 @@ final class CampusView {
         if (p != null) return (s.kind.equals("foundation") ? "Foundation: " : "") + p.label();
         return switch (s.kind) { case "clear" -> "Clearing"; case "level" -> "Levelling"; case "road" -> "Road"; case "parking" -> "Parking"; case "pad" -> "Helipad";
             case "fill" -> "Filling lava and holes"; case "smooth" -> "Softening steep ground"; case "lamps" -> "Street lamp";
-            case "power" -> "Power yard"; case "fence" -> "Fence and gate"; default -> Campus.blockName(s.piece); };
+            case "power" -> "Power Yard"; case "fence" -> "Fence and gate"; default -> Campus.blockName(s.piece); };
     }
 
     static String status(Order o) {
@@ -81,6 +81,7 @@ final class CampusView {
     private static String title(Order o) {
         Preset p = o.preset.isEmpty() ? null : Presets.get(o.preset);
         if (p != null) return p.label();
+        if (o.flat()) return "Making the land flat (free)";
         if (o.works()) return "Site works";
         for (Slot s : o.slots) if (s.kind.equals("building")) return slotName(s);
         return "Build order";

@@ -112,6 +112,7 @@ public final class ManageModule {
             List<Line> lines = Lines.all();
             for (Line l : lines) if (l instanceof StaffLine x) x.timers(boss, account, ROUND);
             if (a.auto) net.indcomplex.managerbuy.Supplies.round(boss, account);
+            if (a.auto) net.indcomplex.chain.ChainNet.autoStartPending(boss, account);
             if (a.auto) for (Line l : lines) if (l instanceof StaffLine x && x.work(boss, account)) break;
         } catch (Exception e) { net.indcomplex.IndComplex.LOG.warn("manage: round failed for {}", account, e); }
     }

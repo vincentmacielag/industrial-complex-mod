@@ -137,7 +137,7 @@ public final class Breach {
             }
         }
         if (by != null) {
-            try { Alarms.raise(l, a.pos, by, 50, true, 3); } catch (Exception ex) { Wanted.raise(by, 3, 0); }
+            try { Wanted.because(by, "you set off a breaching charge"); Alarms.raise(l, a.pos, by, 50, true, 3); } catch (Exception ex) { Wanted.raise(by, 3, 0); }
         }
         IndComplex.LOG.info("breach: blast at {} broke {} blocks{}", a.pos.toShortString(), broke, special ? " + opened a vault/cell" : "");
     }

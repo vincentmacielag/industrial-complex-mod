@@ -37,7 +37,7 @@ public class LaunchPadBlock extends MultiblockControllerBlock {
     @Override
     protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos, Player player, BlockHitResult hit) {
         if (!level.isClientSide && player instanceof ServerPlayer sp && level.getBlockEntity(pos) instanceof LaunchPadBlockEntity be) {
-            if (be.phase == LaunchPadBlockEntity.IDLE) sp.openMenu(be, buf -> buf.writeBlockPos(pos));
+            if (be.phase == LaunchPadBlockEntity.IDLE) net.indcomplex.satellite.Retired.click(sp, be);   // 043: bought back
             else if (be.phase == LaunchPadBlockEntity.COUNTDOWN) sp.displayClientMessage(net.minecraft.network.chat.Component.literal("Countdown in progress: T-" + (be.countdown / 20 + 1)), true);
         }
         return InteractionResult.sidedSuccess(level.isClientSide);

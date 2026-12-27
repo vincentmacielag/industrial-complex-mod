@@ -91,7 +91,7 @@ public class CargoFreighter extends ShipBase {
                 if (!level().isClientSide) player.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.hold_underway", "Slow down to open the hold"), true);
                 return InteractionResult.sidedSuccess(level().isClientSide);
             }
-            if (!level().isClientSide) {
+            if (!level().isClientSide && NavyRules.allowed(this, player)) {
                 player.openMenu(new SimpleMenuProvider((id, inv, p) -> new ChestMenu(MenuType.GENERIC_9x6, id, inv, hold, 6),
                         Component.translatableWithFallback("entity.indcomplex.cargo_freighter.hold", "Freighter Hold")));
                 level().playSound(null, getX(), getY(), getZ(), SoundEvents.BARREL_OPEN, SoundSource.NEUTRAL, 0.8f, 0.7f);

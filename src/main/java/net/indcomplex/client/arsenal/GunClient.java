@@ -152,7 +152,7 @@ public final class GunClient {
         if (mc.player == null) return;
         ItemStack st = mc.player.getMainHandItem();
         GunGeo.Geo g = geoOf(st);
-        if (g == null) return;
+        if (g == null || mc.player.getVehicle() instanceof net.indcomplex.vehicles.Fighter) return;   // 043 jets: a pilot fires the jet
         if (e.isAttack()) {
             e.setCanceled(true); e.setSwingHand(false);
             GunType t = typeOf(st);
@@ -183,7 +183,7 @@ public final class GunClient {
         if (p == null) { ads = 0; return; }
         ItemStack st = p.getMainHandItem();
         GunGeo.Geo g = geoOf(st);
-        if (g == null) { ads = Math.max(0, ads - 0.25f); forceAdsReset(); kick = 0; flashTicks = 0; return; }
+        if (g == null || p.getVehicle() instanceof net.indcomplex.vehicles.Fighter) { ads = Math.max(0, ads - 0.25f); forceAdsReset(); kick = 0; flashTicks = 0; return; }
         boolean reloading = reloadTotal > 0 && reloadAge < reloadTotal;
         boolean want = mc.screen == null && !reloading && (forceAds || physicalDown(mc.options.keyUse));
         ads = Mth.clamp(ads + (want ? 0.2f : -0.2f), 0, 1);
@@ -387,12 +387,15 @@ public final class GunClient {
         RL rl = rr >= 0 ? reloadPose(g, at, rr, gripL) : null;
 
         float k = g.scale() * 16f * FP_MUL;
+        GunSize.Size sz = GunSize.of(g.id());
+        float kw = k * sz.fpWide(), kl = k * sz.fpLen();
         float kk = Mth.lerp(pt, kickO, kick);
         float t = (pl.tickCount + pt);
         float swayAmp = 1f - adsT * 0.85f;
         float swx = (float) Math.sin(t * 0.07) * 0.0025f * swayAmp, swy = (float) Math.cos(t * 0.09) * 0.002f * swayAmp;
         float rocketLower = rl != null ? rl.lower : 0;
-        float adsX = rocket ? 0.30f : 0f, adsY = rocket ? -0.24f : 0f, adsDist = rocket ? 0.55f : EYE_RELIEF;
+        float adsX = rocket ? 0.30f : 0f, adsY = rocket ? -0.24f : 0f, adsDist = rocket ? 0.55f : EYE_RELIEF * sz.fpLen();   // a longer gun moves away from the eye by as much, so the stock stays out of the camera
+        if (sz.low()) sight = g.gripR();
         float[] pv = lerp3(g.gripR(), sight, adsT);
         float kickBack = kk * 0.045f * g.flash() * (1 - 0.45f * adsT);
         float kickPitch = kk * (g.scale() > 0.045f ? 9f : 5.5f) * (1 - 0.4f * adsT);
@@ -400,11 +403,14 @@ public final class GunClient {
         ps.pushPose();
         boolean shortGun = g.scale() >= 0.049f;
         float hx = shortGun ? 0.15f : g.rocket() ? 0.20f : 0.12f, hy = shortGun ? -0.27f : -0.25f, hz = shortGun ? -0.55f : -0.52f, hyaw = shortGun ? 15f : g.rocket() ? 6f : 11f;
+        float ayaw = rocket ? 7f : 0f;
+        if (sz.hip() != null) { hx = sz.hip()[0]; hy = sz.hip()[1]; hz = sz.hip()[2]; hyaw = sz.hip()[3]; }
+        if (sz.low()) { adsX = sz.aim()[0]; adsY = sz.aim()[1]; adsDist = -sz.aim()[2]; ayaw = sz.aim()[3]; }
         ps.translate(Mth.lerp(adsT, hx, adsX) + swx, Mth.lerp(adsT, hy, adsY) + swy - equip * 0.75f - rocketLower, Mth.lerp(adsT, hz, -adsDist) + kickBack + equip * 0.15f);
-        ps.mulPose(Axis.YP.rotationDegrees(Mth.lerp(adsT, hyaw, rocket ? 7f : 0) + (rl != null ? rl.yaw : 0)));
+        ps.mulPose(Axis.YP.rotationDegrees(Mth.lerp(adsT, hyaw, ayaw) + (rl != null ? rl.yaw : 0)));
         ps.mulPose(Axis.XP.rotationDegrees(kickPitch - equip * 35f + (rl != null ? rl.pitch : 0)));
         ps.mulPose(Axis.ZP.rotationDegrees((rl != null ? rl.roll : 0) + equip * 10f));
-        ps.scale(k, k, k);
+        ps.scale(kw, kw, kl);
         ps.translate(-pv[0] / 16f, -pv[1] / 16f, -pv[2] / 16f);
 
         // hand targets (camera space) – computed under the gun transform
@@ -447,7 +453,7 @@ public final class GunClient {
         if (flashTicks > 0 && !lastSupp) {
             float[] mz = g.muzzle();
             float add = at.muzzle().equals("compensator") ? -3.5f : 0f;
-            float fs = g.flash() * 0.34f * (flashTicks / 3f * 0.5f + 0.5f);
+            float fs = g.flash() * 0.34f * (flashTicks / 3f * 0.5f + 0.5f) / sz.fpWide();   // the flash itself does not grow: it would hide the crosshair
             ps.pushPose();
             ps.translate(mz[0] / 16f, mz[1] / 16f, (mz[2] - 1.2f + add) / 16f);
             ps.mulPose(Axis.ZP.rotationDegrees(flashRoll));
@@ -479,7 +485,8 @@ public final class GunClient {
         if (ejectPending) {
             Vector3f p = tf(ps, g.eject());
             rot.transform(p);
-            Vector3f v = new Vector3f(0.09f + mc.level.random.nextFloat() * 0.04f, 0.10f + mc.level.random.nextFloat() * 0.05f, 0.04f);
+            boolean heavy = GunSize.of(g.id()).low();   // fast fire held low: casings drop away instead of flying up across the ammo counter
+            Vector3f v = new Vector3f(0.09f + mc.level.random.nextFloat() * 0.04f, heavy ? -0.12f : 0.10f + mc.level.random.nextFloat() * 0.05f, 0.04f);
             rot.transform(v);
             mc.level.addParticle(new ItemParticleOption(ParticleTypes.ITEM, new ItemStack(Items.GOLD_NUGGET)), cp.x + p.x, cp.y + p.y, cp.z + p.z, v.x, v.y, v.z);
             ejectPending = false;
@@ -488,7 +495,9 @@ public final class GunClient {
             float[] m = g.muzzle();
             Vector3f p = tf(ps, new float[]{m[0], m[1], m[2] - 2f});
             rot.transform(p);
-            if (!lastSupp) for (int i = 0; i < 2; i++) mc.level.addParticle(ParticleTypes.SMOKE, cp.x + p.x, cp.y + p.y, cp.z + p.z, 0, 0.004, 0);
+            boolean low = GunSize.of(g.id()).low();   // held low, the muzzle is right under the crosshair and fires fast: thinner smoke that drifts off to the right
+            Vector3f v = low ? rot.transform(new Vector3f(0.10f, -0.02f, -0.03f)) : new Vector3f(0, 0.004f, 0);
+            if (!lastSupp) for (int i = 0; i < (low ? 1 : 2); i++) mc.level.addParticle(ParticleTypes.SMOKE, cp.x + p.x, cp.y + p.y, cp.z + p.z, v.x, v.y, v.z);
             smokePending = false;
         }
     }

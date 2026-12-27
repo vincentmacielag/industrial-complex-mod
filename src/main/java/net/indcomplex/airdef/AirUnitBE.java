@@ -27,7 +27,11 @@ public final class AirUnitBE extends BlockEntity {
     public int fired;
     /** client only: ticks since the last launch */
     public int since = 1000;
+    /** 043: optional owning nation id for military/naval base air defense on unclaimed land */
+    public String nation = "";
     private boolean seen;
+    /** 043 defense_industry: preserved across place -> save -> load -> break */
+    public String defenseOrigin = "";
 
     public AirUnitBE(BlockPos p, BlockState s) { super(AirDefBlocks.UNIT_BE.get(), p, s); }
 
@@ -52,9 +56,20 @@ public final class AirUnitBE extends BlockEntity {
     /** Server: changed fields go to everybody who sees the block. Call only when something changed. */
     void sync() { setChanged(); if (level != null) level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 2); }
 
+    @Override protected void saveAdditional(CompoundTag t, HolderLookup.Provider r) {
+        super.saveAdditional(t, r);
+        if (!defenseOrigin.isEmpty()) t.putString(net.indcomplex.defense.industry.DefenseOrigin.NBT_ORIGIN, defenseOrigin);
+        if (nation != null && !nation.isEmpty()) t.putString("nation", nation);
+    }
+    @Override protected void loadAdditional(CompoundTag t, HolderLookup.Provider r) {
+        super.loadAdditional(t, r);
+        defenseOrigin = t.getString(net.indcomplex.defense.industry.DefenseOrigin.NBT_ORIGIN);
+        nation = t.getString("nation");
+    }
     @Override public CompoundTag getUpdateTag(HolderLookup.Provider r) {
         CompoundTag t = new CompoundTag();
         t.putInt("c", canisters); t.putFloat("y", aimYaw); t.putFloat("p", aimPitch); t.putInt("s", state.ordinal()); t.putInt("f", fired);
+        if (nation != null && !nation.isEmpty()) t.putString("n", nation);
         return t;
     }
     @Override public void handleUpdateTag(CompoundTag t, HolderLookup.Provider r) {
@@ -62,6 +77,7 @@ public final class AirUnitBE extends BlockEntity {
         if (seen && t.getInt("f") != fired) since = 0;
         seen = true;
         fired = t.getInt("f");
+        nation = t.getString("n");
     }
     @Override public Packet<ClientGamePacketListener> getUpdatePacket() { return ClientboundBlockEntityDataPacket.create(this); }
     @Override public void onDataPacket(net.minecraft.network.Connection c, ClientboundBlockEntityDataPacket pkt, HolderLookup.Provider r) { handleUpdateTag(pkt.getTag(), r); }

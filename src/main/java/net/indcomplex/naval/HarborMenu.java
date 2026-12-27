@@ -76,6 +76,15 @@ public class HarborMenu extends ChestMenu {
         if (offers.isEmpty())
             board.setItem(4, named(new ItemStack(Items.BARRIER), "No other ports known yet", ChatFormatting.RED,
                     List.of(line("Explore the coast to find another port,", ChatFormatting.GRAY), line("then come back for jobs.", ChatFormatting.GRAY))));
+        if (net.indcomplex.core.Lanes.on(FleetSale.LANE)) board.setItem(22, named(new ItemStack(Naval.GUNBOAT_ITEM.get()), "Ships for sale", ChatFormatting.AQUA, List.of(
+                line("Frigates and destroyers, delivered to this harbor.", ChatFormatting.GRAY), line("Also shows where your own big ships are.", ChatFormatting.GRAY))));
+        if (home != null && home.playerPort && viewer != null && (home.isOwnerOrMember(viewer.getUUID()) || viewer.hasPermissions(2))) {
+            board.setItem(20, named(new ItemStack(Items.ANVIL), "Service Docked Fleet", ChatFormatting.GREEN, List.of(
+                    line("Owner Naval Port Berth Service:", ChatFormatting.AQUA),
+                    line("- Repairs hull & damage control at 50% owner cost", ChatFormatting.GRAY),
+                    line("- Refuels helicopters & RHIBs", ChatFormatting.GRAY),
+                    line("- Rearms missiles & shells from pier munitions storage", ChatFormatting.GRAY))));
+        }
         // active job
         ServerPlayer sp = viewer();
         NavalData.ActiveJob j = sp == null ? null : data.jobs.get(sp.getUUID());
@@ -88,7 +97,7 @@ public class HarborMenu extends ChestMenu {
             if (Math.sqrt(dx * dx + dz * dz) <= 110)
                 board.setItem(11, named(new ItemStack(Items.EMERALD), "Deliver cargo", ChatFormatting.GREEN,
                         List.of(line("Unload the freighter here and get paid", ChatFormatting.GRAY))));
-            FreightJobs.Cancel q = FreightJobs.cancelQuote(level, kiosk, j);
+            FreightJobs.Cancel q = FreightJobs.cancelQuote(sp, level, kiosk, j);
             List<Component> why = new ArrayList<>();
             for (String part : wrap(FreightJobs.cancelText(q), 44)) why.add(line(part, q.cost() > 0 ? ChatFormatting.YELLOW : ChatFormatting.GRAY));
             why.add(line(q.equals(asked) ? "Click again to confirm" : "Click, then click again to confirm", ChatFormatting.DARK_GRAY));
@@ -124,10 +133,23 @@ public class HarborMenu extends ChestMenu {
             NavalData.Port home = data.nearest(portPos, 120);
             for (int i = 0; i < OFFER_SLOTS.length; i++)
                 if (slot == OFFER_SLOTS[i] && i < offers.size() && home != null) FreightJobs.accept(sp, level, kiosk, data, home, offers.get(i));
+            if (slot == 22 && net.indcomplex.core.Lanes.on(FleetSale.LANE)) { FleetSale.open(sp, kiosk, ""); return; }
+            if (slot == 20 && home != null && home.playerPort && (home.isOwnerOrMember(sp.getUUID()) || sp.hasPermissions(2))) {
+                var ships = level.getEntitiesOfClass(FleetShip.class, new net.minecraft.world.phys.AABB(kiosk).inflate(ShipOps.DOCK),
+                        fs -> fs.isAlive() && !fs.sinking() && fs.owned() && (home.isOwnerOrMember(fs.owner()) || NavyRules.friend(level.getServer(), sp.getUUID(), fs.owner())));
+                if (ships.isEmpty()) {
+                    sp.sendSystemMessage(Component.literal("[Naval Port] No friendly warships moored within " + ShipOps.DOCK + " blocks of the pier.").withStyle(ChatFormatting.YELLOW));
+                } else {
+                    for (FleetShip fs : ships) {
+                        String msg = fs.ops.serviceAtPlayerPort(sp, true);
+                        sp.sendSystemMessage(Component.literal("[Naval Port] " + msg).withStyle(ChatFormatting.GREEN));
+                    }
+                }
+            }
             if (slot == 11 && board.getItem(11).is(Items.EMERALD)) FreightJobs.deliver(sp, level, kiosk, data);
             NavalData.ActiveJob job = data.jobs.get(sp.getUUID());
             if (slot == 15 && board.getItem(15).is(Items.RED_DYE) && job != null) {
-                FreightJobs.Cancel q = FreightJobs.cancelQuote(level, kiosk, job);
+                FreightJobs.Cancel q = FreightJobs.cancelQuote(sp, level, kiosk, job);
                 if (q.equals(asked)) { FreightJobs.cancel(sp, level, kiosk, data); asked = null; }
                 else { asked = q; FreightJobs.msg(sp, FreightJobs.cancelText(q) + " Click Confirm cancel to do it."); }
             } else asked = null;

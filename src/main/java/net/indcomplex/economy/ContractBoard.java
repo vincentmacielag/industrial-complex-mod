@@ -28,6 +28,7 @@ public final class ContractBoard extends SavedData {
         public String issuer, item;
         public long budget, closeAt, deliverBy, endedAt, dock;
         public boolean rush;
+        public long advanced;   // 043 yard: paid so far on a warship order (YardDeals)
         public boolean launchOnly;
         public int delivered;
         public int own;   // units handed over that carry the own-chips mark
@@ -43,7 +44,7 @@ public final class ContractBoard extends SavedData {
             CompoundTag c = new CompoundTag();
             c.putInt("id", id); c.putInt("kind", kind); c.putInt("qty", qty); c.putInt("minG", minGrade); c.putInt("tier", tier); c.putInt("state", state);
             c.putString("issuer", issuer); c.putString("item", item);
-            c.putLong("budget", budget); c.putLong("closeAt", closeAt); c.putLong("deliverBy", deliverBy); c.putLong("endedAt", endedAt); c.putLong("dock", dock); c.putBoolean("rush", rush); c.putBoolean("launchOnly", launchOnly); c.putInt("deliv", delivered);
+            c.putLong("budget", budget); c.putLong("closeAt", closeAt); c.putLong("deliverBy", deliverBy); c.putLong("endedAt", endedAt); if (advanced != 0) c.putLong("advanced", advanced); c.putLong("dock", dock); c.putBoolean("rush", rush); c.putBoolean("launchOnly", launchOnly); c.putInt("deliv", delivered);
             ListTag b = new ListTag();
             for (var e : bids.entrySet()) {
                 CompoundTag x = new CompoundTag(); x.putUUID("u", e.getKey()); x.putLong("v", e.getValue());
@@ -71,7 +72,7 @@ public final class ContractBoard extends SavedData {
             }
             if (c.hasUUID("winner")) k.winner = c.getUUID("winner");
             k.winnerName = c.getString("wname"); k.winBid = c.getLong("winBid");
-            k.launchOnly = c.getBoolean("launchOnly");
+            k.launchOnly = c.getBoolean("launchOnly"); k.advanced = c.getLong("advanced");
             k.own = c.getInt("own");
             k.mark = c.getString("mark");
             for (Tag t : c.getList("excused", Tag.TAG_COMPOUND)) k.excused.add(((CompoundTag) t).getUUID("u"));

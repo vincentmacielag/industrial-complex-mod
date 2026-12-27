@@ -25,7 +25,7 @@ public class DiplomacyScreen extends Screen {
     private int px, py;
     private static final int W = 330, H = 262;
     private int cOff = 0;
-    private static final int ROWS = 4;
+    private static final int ROWS = 3, RH = 32;   // 043 sides: a third line says who will be angry
 
     public DiplomacyScreen() { super(Component.literal("Diplomacy")); }
 
@@ -48,12 +48,15 @@ public class DiplomacyScreen extends Screen {
                 CompoundTag c = cs.getCompound(i);
                 final int idx = i;
                 boolean ok = !c.getBoolean("done") && c.getInt("have") >= c.getInt("count");
-                Button b = Button.builder(Component.literal(c.getBoolean("done") ? "Done" : ok ? "Deliver" : "Need " + c.getInt("count")), x -> send("deliver", idx)).bounds(px + W - 82, y + (i - cOff) * 24 - 3, 70, 16).build();
-                net.indcomplex.client.MenuUi.why(b, ok, c.getBoolean("done") ? "Already delivered." : "You have " + c.getInt("have") + " of " + c.getInt("count") + " in your inventory."); addRenderableWidget(b);
+                ok &= c.getString("shut").isEmpty();
+                Button b = Button.builder(Component.literal(c.getBoolean("done") ? "Done" : !c.getString("shut").isEmpty() ? "Closed" : ok ? "Deliver" : "Need " + c.getInt("count")), x -> send("deliver", idx)).bounds(px + W - 82, y + (i - cOff) * RH - 3, 70, 16).build();
+                net.indcomplex.client.MenuUi.why(b, ok, c.getBoolean("done") ? "Already delivered." : !c.getString("shut").isEmpty() ? c.getString("shut") + " See the Nations app, Sides." : "You have " + c.getInt("have") + " of " + c.getInt("count") + " in your inventory." + (c.getString("warn").isEmpty() ? "" : " " + c.getString("warn") + "."));
+                if (ok && !c.getString("warn").isEmpty()) b.setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal(c.getString("warn") + ".")));   // 043 sides: the whole line
+                addRenderableWidget(b);
             }
         } else if (tab.equals("naval")) {
             Button b = Button.builder(Component.literal("Take contract"), x -> send("naval", 0)).bounds(px + 12, y + 36, 100, 16).build();
-            net.indcomplex.client.MenuUi.why(b, st.getBoolean("navalOffer"), "No naval contract is on offer right now."); addRenderableWidget(b);
+            net.indcomplex.client.MenuUi.why(b, st.getBoolean("navalOffer"), "No naval contract is on offer to you right now."); addRenderableWidget(b);
         } else if (tab.equals("envoy")) {
             boolean hasPart = st.contains("partName"), hasAgr = st.contains("agr");
             Button b0 = Button.builder(Component.literal(st.getBoolean("dealDone") ? "Done" : "Sell"), x -> send("env_deal", 0)).bounds(px + W - 82, y - 3, 70, 16).build();
@@ -105,21 +108,31 @@ public class DiplomacyScreen extends Screen {
         for (int i = 0; i < sl.size(); i++) if (sl.getCompound(i).getString("id").equals(nation)) name = sl.getCompound(i).getString("name");
         g.drawString(font, name + " - Quartermaster", px + 12, py + 10, 0xFFFFFFFF, false);
         g.drawString(font, "$" + st.getLong("balance"), px + W - 12 - font.width("$" + st.getLong("balance")), py + 10, 0xFF7CE08A, false);
-        if (st.contains("war")) g.drawString(font, "AT WAR: " + st.getString("war"), px + 12, py + 22, 0xFFFF6A5A, false);
+        String slb = st.getString("sideLabel");
+        int sb = st.getInt("sideBloc"), sx = px + 12;
+        if (!slb.isEmpty()) {
+            int sc = sb > 0 ? 0xFF3B82F6 : sb < 0 ? 0xFFDC2626 : slb.equals("Middle") ? 0xFFFBBF24 : 0xFF9AA4B0;
+            g.fill(sx, py + 22, sx + 3, py + 30, sc);
+            g.drawString(font, slb, sx + 6, py + 22, sc, false);
+            sx += font.width(slb) + 16;
+        }
+        if (st.contains("war")) g.drawString(font, "AT WAR: " + st.getString("war"), sx, py + 22, 0xFFFF6A5A, false);
         int y = py + 72;
         if (tab.equals("contracts")) {
             ListTag cs = st.getList("contracts", Tag.TAG_COMPOUND);
             for (int i = cOff; i < cs.size() && i < cOff + ROWS; i++) {
-                CompoundTag c = cs.getCompound(i); int ry = y + (i - cOff) * 24;
+                CompoundTag c = cs.getCompound(i); int ry = y + (i - cOff) * RH;
                 String k = c.getString("kind");
                 int col = k.equals("war") ? 0xFFFF9A7A : k.equals("citizen") ? 0xFF7CE0D0 : 0xFFE0E0E0;
-                g.drawString(font, font.plainSubstrByWidth((k.equals("war") ? "WAR: " : k.equals("citizen") ? "CITIZEN: " : "") + c.getInt("count") + " x " + c.getString("name") + (c.contains("enemy") ? "  (vs " + c.getString("enemy") + ")" : ""), W - 100), px + 12, ry, col, false);
+                g.drawString(font, font.plainSubstrByWidth((k.equals("war") ? "WAR: " : k.equals("citizen") ? "CITIZEN: " : k.equals("ally") ? "PARTNER: " : "") + c.getInt("count") + " x " + c.getString("name") + (c.contains("enemy") ? "  (vs " + c.getString("enemy") + ")" : ""), W - 100), px + 12, ry, col, false);
                 g.drawString(font, "pays $" + c.getInt("reward") + "   you have " + c.getInt("have"), px + 12, ry + 10, 0xFF9AA4B0, false);
+                String no = c.getString("shut"), warn = no.isEmpty() ? c.getString("warn") : no;
+                if (!warn.isEmpty() && !c.getBoolean("done")) g.drawString(font, font.plainSubstrByWidth(warn, W - 106), px + 12, ry + 20, 0xFFFFA07A, false);
             }
             if (cs.size() > ROWS) {   // scroll bar
-                int th = ROWS * 24, bh = Math.max(8, th * ROWS / cs.size()), bo = (th - bh) * cOff / Math.max(1, cs.size() - ROWS);
+                int th = ROWS * RH, bh = Math.max(8, th * ROWS / cs.size()), bo = (th - bh) * cOff / Math.max(1, cs.size() - ROWS);
                 g.fill(px + W - 90, y - 3, px + W - 87, y - 3 + th, 0xFF303640); g.fill(px + W - 90, y - 3 + bo, px + W - 87, y - 3 + bo + bh, 0xFF8090A0);
-                g.drawString(font, (cOff + 1) + "-" + Math.min(cs.size(), cOff + ROWS) + " of " + cs.size() + "  (scroll)", px + 12, y + ROWS * 24 - 2, 0xFF6A7A90, false);
+                g.drawString(font, (cOff + 1) + "-" + Math.min(cs.size(), cOff + ROWS) + " of " + cs.size() + "  (scroll)", px + 12, y + ROWS * RH - 2, 0xFF6A7A90, false);
             }
         } else if (tab.equals("envoy")) {
             int dim = 0xFF9AA4B0, txt = 0xFFE0E0E0;
@@ -128,7 +141,8 @@ public class DiplomacyScreen extends Screen {
                 g.drawString(font, "Special deal: " + st.getInt("dealCount") + " x " + st.getString("dealName"), px + 12, y, txt, false);
                 g.drawString(font, "below market $" + st.getInt("dealPay") + ", +3 standing (you have " + st.getInt("dealHave") + ")", px + 12, y + 10, dim, false);
             } else g.drawString(font, "Special deal: they need nothing today.", px + 12, y, dim, false);
-            g.drawString(font, "Parts: sell the part in your hand", px + 12, y + 24, txt, false);
+            String pw = st.getString("partWarn");   // 043 sides
+            g.drawString(font, pw.isEmpty() ? "Parts: sell the part in your hand" : font.plainSubstrByWidth(pw, W - 106), px + 12, y + 24, pw.isEmpty() ? txt : 0xFFFFA07A, false);
             g.drawString(font, st.contains("partName") ? st.getInt("partCount") + " x " + st.getString("partName") + " = $" + st.getLong("partPay") + " (+1..4)" : "hold a machined part first (up to 4 pts/day)", px + 12, y + 34, dim, false);
             g.drawString(font, "Favour: carry sealed papers abroad", px + 12, y + 48, txt, false);
             g.drawString(font, "pays $500-1000, +10 standing, once a day", px + 12, y + 58, dim, false);
@@ -158,18 +172,18 @@ public class DiplomacyScreen extends Screen {
             if (st.contains("crateDest")) g.drawString(font, "Carrying a crate for " + st.getString("crateDestName") + " - " + st.getLong("crateLeft") + " s left", px + 12, y + 14, 0xFFFFD27A, false);
             else if (!st.getBoolean("smuggleOffer")) g.drawString(font, "They don't run cargo. Try Red Mesa, Brinehold or Saltmarsh.", px + 12, y, 0xFF9AA4B0, false);
         }
-        // standing bars
-        int by = py + H - 82; int bw = 90;
+        // standing bars (compact 18 px rows so row 3 sits cleanly above the Gift button)
+        int by = py + H - 94;
         for (int i = 0; i < sl.size(); i++) {
             CompoundTag c = sl.getCompound(i);
             int col = i % 4, row = i / 4;
-            int x = px + 12 + col * 78, yy = by + row * 24;
+            int x = px + 12 + col * 78, yy = by + row * 18;
             g.drawString(font, c.getString("name").split(" ")[0], x, yy, c.getInt("color") | 0xFF000000, false);
             int v = c.getInt("v");
-            g.fill(x, yy + 10, x + 70, yy + 14, 0xFF303640);
-            g.fill(x + 35, yy + 9, x + 36, yy + 15, 0xFF8090A0);
+            g.fill(x, yy + 9, x + 70, yy + 13, 0xFF303640);
+            g.fill(x + 35, yy + 8, x + 36, yy + 14, 0xFF8090A0);
             int len = (int) (35 * Math.abs(v) / 100.0);
-            if (v >= 0) g.fill(x + 35, yy + 10, x + 35 + len, yy + 14, 0xFF5CD070); else g.fill(x + 35 - len, yy + 10, x + 35, yy + 14, 0xFFE05050);
+            if (v >= 0) g.fill(x + 35, yy + 9, x + 35 + len, yy + 13, 0xFF5CD070); else g.fill(x + 35 - len, yy + 9, x + 35, yy + 13, 0xFFE05050);
             g.drawString(font, "" + v, x + 52, yy, 0xFFB0B8C4, false);
         }
         String msg = st.getString("msg");

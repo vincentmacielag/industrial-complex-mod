@@ -132,8 +132,9 @@ public class AttackHeli extends Helicopter {
         Vec3 end = p.add(dir.scale(120));
         var eh = net.minecraft.world.entity.projectile.ProjectileUtil.getEntityHitResult(this, p, end, new net.minecraft.world.phys.AABB(p, end).inflate(4),
                 e -> e.isPickable() && !e.isSpectator() && e != this && !(e instanceof VehiclePart vp1 && vp1.getParent() == this) && e.getRootVehicle() != getRootVehicle(), 14400);
-        if (eh != null) m.setHoming(eh.getEntity());
+        m.setCarrier(this);
         m.shoot(dir, 1.5);
+        if (eh != null && !net.indcomplex.aircombat.AirRules.friend(owner, eh.getEntity())) m.setHoming(net.indcomplex.core.Dmg.root(eh.getEntity()));
         sl.addFreshEntity(m);
         sl.playSound(null, p.x, p.y, p.z, ModSounds.MISSILE_LAUNCH.get(), SoundSource.NEUTRAL, 1.4f, 1.1f);
     }

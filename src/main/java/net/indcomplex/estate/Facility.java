@@ -29,7 +29,10 @@ public enum Facility {
     LAUNCH_PAD("Launch pad", "space_orbit_site", 35, 23),
     ENGINE_TEST_SITE("Engine test site", "test_site", 48, 48),
     JET_PLANT("Jet engine plant", "estate_jet_a", 65, 49),
-    AIRCRAFT_PLANT("Aircraft plant", "estate_aircraft_a", 97, 65);
+    AIRCRAFT_PLANT("Aircraft plant", "estate_aircraft_a", 97, 65),
+    // 043 defense_industry: below (add at the end only)
+    ARMOR_PLANT("Armor plant", "estate_armor_plant", 65, 49),
+    WEAPONS_PLANT("Weapons plant", "estate_weapons_plant", 51, 39);
 
     /** Size classes: what "Fits N facilities" counts. A class holds any building up to its box, turned either way. */
     public enum Size {

@@ -43,7 +43,13 @@ public final class NavalClient {
             e.registerEntityRenderer(Naval.CRANE_RIG.get(), CraneRigRenderer::new);
             e.registerEntityRenderer(Naval.WARSHIP.get(), ShipRenderer::warship);
             e.registerEntityRenderer(Naval.GUNBOAT.get(), ShipRenderer::warship);
+            e.registerEntityRenderer(Naval.FLEET_SHIP.get(), FleetModel::renderer);   // 043
             e.registerEntityRenderer(Naval.SHELL.get(), ShellRenderer::new);
+            e.registerEntityRenderer(Naval.FLEET_MISSILE.get(), FleetMissileRenderer::new);   // 043
+            e.registerEntityRenderer(Naval.TARGET_DRONE.get(), FleetMissileRenderer::new);
+            e.registerEntityRenderer(Naval.NAVAL_HELI.get(), NavalHeliRenderer::new);   // 043 fleet ops
+            e.registerEntityRenderer(Naval.RHIB.get(), SmallBoatModels::rhibRenderer);
+            e.registerEntityRenderer(Naval.LIFE_RAFT.get(), SmallBoatModels::raftRenderer);
         }
         @SubscribeEvent public static void keys(RegisterKeyMappingsEvent e) { e.register(HORN); }
     }
@@ -57,15 +63,29 @@ public final class NavalClient {
             Minecraft mc = Minecraft.getInstance();
             if (mc.player != null && mc.player.getVehicle() instanceof ShipBase sb) {
                 double len = sb.getBoundingBoxForCulling().getXsize() * 0.5;
-                e.setDistance((float) Math.max(e.getDistance(), Math.min(60.0, 4.0 + len * 0.35)));
+                e.setDistance((float) Math.max(e.getDistance(), Math.min(len > 100 ? 75.0 : 60.0, 4.0 + len * (len > 100 ? 0.65 : 0.35))));
             }
         }
 
         @SubscribeEvent public static void tick(ClientTickEvent.Post e) {
             Minecraft mc = Minecraft.getInstance();
-            if (mc.player == null || !(mc.player.getVehicle() instanceof ShipBase ship)) { fireTimer = 0; return; }
+            if (mc.player == null) { fireTimer = 0; return; }
+            if (mc.player.getVehicle() instanceof net.indcomplex.naval.NavalHeli) {
+                float up = 0f;
+                if (mc.screen == null) {
+                    if (mc.options.keyJump.isDown()) up += 1f;
+                    if (mc.options.keySprint.isDown()) up -= 1f;
+                }
+                boolean fire = mc.screen == null && (mc.options.keyAttack.isDown() || net.indcomplex.client.vehicles.VehicleClient.MISSILE.isDown());
+                PacketDistributor.sendToServer(new NavalNet.HeliInput(up, fire));
+                fireTimer = 0;
+                return;
+            }
+            if (!(mc.player.getVehicle() instanceof ShipBase ship)) { fireTimer = 0; return; }
             while (HORN.consumeClick()) PacketDistributor.sendToServer(new NavalNet.ShipAction(NavalNet.HORN));
-            if (((ship instanceof PatrolBoat pb && pb.isGunner(mc.player)) || (ship instanceof net.indcomplex.naval.WarShip ws && ws.isGunner(mc.player))) && mc.screen == null && mc.options.keyUse.isDown()) {
+            if (((ship instanceof PatrolBoat pb && pb.isGunner(mc.player))
+                    || (ship instanceof net.indcomplex.naval.RhibEntity rh && rh.isGunner(mc.player))
+                    || (ship instanceof net.indcomplex.naval.WarShip ws && ws.isGunner(mc.player))) && mc.screen == null && mc.options.keyUse.isDown()) {
                 if (fireTimer-- <= 0) { fireTimer = 2; PacketDistributor.sendToServer(new NavalNet.ShipAction(NavalNet.FIRE)); }
             } else fireTimer = 0;
         }
@@ -73,7 +93,15 @@ public final class NavalClient {
         /** The gunner's right click is the trigger, not "use item". */
         @SubscribeEvent public static void interact(InputEvent.InteractionKeyMappingTriggered e) {
             Minecraft mc = Minecraft.getInstance();
-            if (e.isUseItem() && mc.player != null && ((mc.player.getVehicle() instanceof PatrolBoat pb && pb.isGunner(mc.player)) || (mc.player.getVehicle() instanceof net.indcomplex.naval.WarShip ws && ws.isGunner(mc.player)))) {
+            // 043: doors of the big ships, see FleetShip.partAt
+            if (e.isUseItem() && mc.player != null && mc.gameMode != null && !mc.player.isPassenger() && !mc.player.isSpectator() && (mc.hitResult == null || mc.hitResult.getType() == net.minecraft.world.phys.HitResult.Type.MISS))
+                for (var f : mc.level.getEntitiesOfClass(net.indcomplex.naval.FleetShip.class, mc.player.getBoundingBox().inflate(70))) {
+                    var part = f.looksAt(mc.player) == -1 || f.looksAt(mc.player) == net.indcomplex.naval.inside.Inside.NOTHING ? null : f.partAt(mc.player);
+                    if (part != null && e.getHand() == net.minecraft.world.InteractionHand.MAIN_HAND && mc.gameMode.interact(mc.player, part, e.getHand()).consumesAction()) { e.setCanceled(true); return; }
+                }
+            if (e.isUseItem() && mc.player != null && ((mc.player.getVehicle() instanceof PatrolBoat pb && pb.isGunner(mc.player))
+                    || (mc.player.getVehicle() instanceof net.indcomplex.naval.RhibEntity rh && rh.isGunner(mc.player))
+                    || (mc.player.getVehicle() instanceof net.indcomplex.naval.WarShip ws && ws.isGunner(mc.player)))) {
                 e.setCanceled(true); e.setSwingHand(false);
             }
         }

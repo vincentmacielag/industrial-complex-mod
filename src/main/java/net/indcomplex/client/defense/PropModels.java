@@ -184,26 +184,64 @@ public final class PropModels {
 
     // ---------------------------------------------------------------- range console
     static void console(RangeConsoleBlockEntity be, RenderCtx r, float pt) {
-        r.sprite("concrete").box(0, 0, 1, 16, 1.5f, 15);
-        r.sprite("paint_dark").box(2, 1.5f, 3, 14, 12, 13);
-        r.sprite("paint_olive").box(1.5f, 12, 2.5f, 14.5f, 13.4f, 13.5f);
-        // sloped monitor panel
-        r.push().rotate(0, -55, 8, 13.4f, 9);
-        r.sprite("paint_dark").box(2.5f, 13.4f, 8.5f, 13.5f, 14.3f, 17.5f);
+        // concrete pad + bolted anchor plates
+        r.sprite("concrete").box(0, 0, 1, 16, 1.4f, 15);
+        r.sprite("cast_iron").box(1.0f, 1.4f, 2.0f, 3.2f, 1.9f, 4.2f).box(12.8f, 1.4f, 2.0f, 15.0f, 1.9f, 4.2f)
+                .box(1.0f, 1.4f, 11.8f, 3.2f, 1.9f, 14.0f).box(12.8f, 1.4f, 11.8f, 15.0f, 1.9f, 14.0f);
+        // welded tubular steel frame: four corner posts + cross rails
+        r.sprite("steel_bare").tint(0xFF6B7278)
+                .box(1.5f, 1.9f, 2.5f, 2.6f, 12.2f, 3.6f).box(13.4f, 1.9f, 2.5f, 14.5f, 12.2f, 3.6f)
+                .box(1.5f, 1.9f, 12.4f, 2.6f, 12.2f, 13.5f).box(13.4f, 1.9f, 12.4f, 14.5f, 12.2f, 13.5f)
+                .box(2.6f, 2.4f, 2.6f, 13.4f, 3.2f, 3.5f).box(2.6f, 2.4f, 12.5f, 13.4f, 3.2f, 13.4f)
+                .box(1.6f, 2.4f, 3.6f, 2.5f, 3.2f, 12.4f).box(13.5f, 2.4f, 3.6f, 14.4f, 3.2f, 12.4f);
+        // recessed electronics cabinet inside the welded frame + vent louvers + cable conduit
+        r.noTint().sprite("paint_olive").box(2.4f, 3.2f, 3.4f, 13.6f, 11.8f, 12.6f);
+        r.sprite("paint_dark").box(3.2f, 4.0f, 12.4f, 12.8f, 10.6f, 12.85f);
+        r.sprite("vent_grille").box(3.6f, 4.4f, 12.8f, 12.4f, 7.6f, 13.0f, 8)
+                .box(2.2f, 4.6f, 5.0f, 2.5f, 10.0f, 11.0f, 16)
+                .box(13.5f, 4.6f, 5.0f, 13.8f, 10.0f, 11.0f, 32);
+        r.sprite("chrome").box(11.4f, 8.4f, 12.85f, 12.2f, 9.8f, 13.2f);   // cabinet latch handle
+        r.sprite("rubber_black").cylinder(1, 14.2f, 6.0f, 6.2f, 0.45f, 9.2f, 6);
+        // sloped console desk top + lip
+        r.sprite("paint_olive").box(1.2f, 11.8f, 2.2f, 14.8f, 13.2f, 14.2f);
+        r.sprite("paint_dark").box(1.2f, 13.2f, 13.6f, 14.8f, 13.7f, 14.3f);   // wrist rest / front bumper
+        // hooded angled dual-monitor shroud (main status + telemetry screen)
+        r.push().rotate(0, -55, 8, 13.2f, 8.8f);
+        r.sprite("paint_dark").box(2.0f, 13.2f, 8.2f, 14.0f, 14.2f, 17.8f);
+        // sun hood rim around the screens
+        r.sprite("paint_olive").box(1.8f, 14.2f, 8.2f, 14.2f, 15.2f, 8.7f)
+                .box(1.8f, 14.2f, 8.2f, 2.3f, 15.0f, 17.8f).box(13.7f, 14.2f, 8.2f, 14.2f, 15.0f, 17.8f)
+                .box(1.8f, 14.2f, 17.3f, 14.2f, 15.4f, 17.8f);
         int col = switch (be.status) { case 1 -> 0xFFFFB030; case 2 -> 0xFF50FF80; case 3 -> 0xFFFF4848; default -> 0xFF50B0FF; };
-        r.sprite("control_screen").tint(col).glow(true).box(3.5f, 14.3f, 9.5f, 12.5f, 14.45f, 16.5f);
-        r.noTint().glow(false).pop();
-        // key rows + red button + status lamps
-        r.sprite("control_panel").box(3, 11, 11, 13, 11.6f, 14);
-        r.sprite("red_button").glow(be.status == 1).box(11, 12, 10.5f, 13, 12.8f, 12.5f).glow(false);
+        r.sprite("control_screen").tint(col).glow(true).box(2.8f, 14.2f, 9.2f, 9.8f, 14.38f, 16.6f);
+        r.sprite("control_screen").tint(be.status == 3 ? 0xFFFF7050 : 0xFF68E8C8).glow(true).box(10.3f, 14.2f, 9.2f, 13.2f, 14.38f, 13.4f);
+        r.noTint().glow(false);
+        // miniature rotary dials below secondary screen
+        r.sprite("steel_bare").cylinder(1, 11.0f, 14.45f, 15.2f, 0.55f, 0.5f, 8).cylinder(1, 12.6f, 14.45f, 15.2f, 0.55f, 0.5f, 8);
+        r.pop();
+        // tactile key cluster, mini joystick, guarded red button, and tier status lamps
+        r.sprite("paint_dark").box(2.2f, 13.2f, 9.8f, 13.8f, 13.6f, 13.5f);
+        r.sprite("control_panel").box(2.6f, 13.55f, 10.2f, 8.6f, 13.85f, 13.1f);
+        r.sprite("paint_light");
+        for (int row = 0; row < 2; row++) for (int k = 0; k < 4; k++) {
+            r.box(3.0f + k * 1.35f, 13.85f, 10.6f + row * 1.2f, 4.0f + k * 1.35f, 14.12f, 11.4f + row * 1.2f);
+        }
+        // mini target-slew joystick
+        r.sprite("rubber_black").cylinder(1, 9.6f, 13.8f, 12.0f, 0.55f, 0.5f, 8);
+        r.sprite("steel_bare").cylinder(1, 9.6f, 14.5f, 12.0f, 0.22f, 1.3f, 6);
+        r.sprite("paint_dark").cylinder(1, 9.6f, 15.2f, 12.0f, 0.42f, 0.6f, 8);
+        // guarded red arm/fire switch
+        r.sprite("paint_yellow").box(10.9f, 13.6f, 10.6f, 13.2f, 14.0f, 13.0f);
+        r.sprite("red_button").glow(be.status == 1).box(11.3f, 14.0f, 11.0f, 12.8f, 14.6f, 12.6f).glow(false);
         for (int i = 0; i < 3; i++) {
             boolean on = be.tier > i;
-            r.sprite(on ? "paint_green" : "paint_dark").glow(on).box(4 + i * 2.2f, 12, 10.5f, 5.4f + i * 2.2f, 12.6f, 11.9f).glow(false);
+            r.sprite(on ? "paint_green" : "paint_dark").glow(on).box(3.0f + i * 2.0f, 13.25f, 8.8f, 4.4f + i * 2.0f, 13.7f, 9.6f).glow(false);
         }
-        // radio mast + dish
-        r.sprite("steel_bare").box(2.5f, 13.4f, 3.5f, 3.5f, 26, 4.5f);
-        r.sprite("chrome").push().rotate(1, (be.clientTicks + pt) * 2.2f, 3, 0, 4).cone(2, 3, 25, 4, 0.5f, 3.2f, 2.2f, 10).pop();
-        r.sprite("paint_red").glow(be.clientTicks % 40 < 12).box(2.6f, 26, 3.6f, 3.4f, 27, 4.4f).glow(false);
+        // braced radio mast + dish + blinking beacon
+        r.sprite("steel_bare").cylinder(1, 3.0f, 19.6f, 4.0f, 0.48f, 12.8f, 8);
+        r.sprite("paint_dark").box(2.2f, 13.2f, 3.2f, 3.8f, 14.8f, 4.8f);
+        r.sprite("chrome").push().rotate(1, (be.clientTicks + pt) * 2.2f, 3, 0, 4).cone(2, 3, 24.8f, 4, 0.5f, 3.2f, 2.2f, 10).pop();
+        r.sprite("paint_red").glow(be.clientTicks % 40 < 12).cylinder(1, 3.0f, 26.5f, 4.0f, 0.45f, 1.0f, 8).glow(false);
         r.noTint();
     }
 

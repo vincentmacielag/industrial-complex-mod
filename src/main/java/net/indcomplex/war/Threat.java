@@ -57,6 +57,9 @@ public final class Threat {
     static final long CAP = 50_000;
     static final int GRACE = 2 * MINUTE;   // least warning left after logging in again
     private static final Map<UUID, List<Facilities.Facility>> SHARED = new HashMap<>();
+    /** 043 navy: under the first hours of play a player is left alone. */
+    public static boolean isNew(ServerPlayer p) { return p.getStats().getValue(Stats.CUSTOM.get(Stats.PLAY_TIME)) < MIN_PLAY; }
+    public static int minPlayHours() { return MIN_PLAY / HOUR; }
     static final int NEAR = 96, MIN_PLAY = 5 * HOUR, AFTER_LOGIN = 15 * MINUTE, PLAYER_WAR_GAP_DAYS = 5;
 
     /** Online tick at which this player's session was first seen. */
@@ -110,9 +113,14 @@ public final class Threat {
     private static void keepDamaged(net.neoforged.neoforge.event.level.BlockEvent.BreakEvent e) {
         if (e.isCanceled() || !lane() || e.getPlayer().isCreative() || !(e.getLevel() instanceof ServerLevel lv) || lv != lv.getServer().overworld()) return;
         BlockPos at = net.indcomplex.machine.MachinePartBlock.controllerOf(lv, e.getPos());
-        if (ThreatData.get(lv.getServer()).damagedAt((at == null ? e.getPos() : at).asLong()) == null) return;
+        BlockPos check = at == null ? BaseDamage.canonicalContainer(lv, e.getPos()) : at;
+        ThreatData.P owner = ThreatData.get(lv.getServer()).damagedAt(check.asLong());
+        if (owner == null) return;
+        ThreatData.Damage d = owner.damaged.get(check.asLong());
         e.setCanceled(true);
-        e.getPlayer().displayClientMessage(Component.literal("Repair this machine first (War Room), then you can take it down.").withStyle(ChatFormatting.RED), true);
+        e.getPlayer().displayClientMessage(Component.literal(d != null && d.chest
+                ? "Buried storage — repair it first (Base or War Room) so nothing is lost."
+                : "Repair this machine first (Base or War Room), then you can take it down.").withStyle(ChatFormatting.RED), true);
     }
 
     // ------------------------------------------------------------------ the clock
@@ -141,6 +149,7 @@ public final class Threat {
         }
         selfRepair(p, t);
         returnGoods(p, t, false);
+        Campaign.step(p, t, SESSION.get(id));   // 043 war
 
         Raid r = Director.raid(id);
         if (!attacksOn()) {
@@ -229,6 +238,7 @@ public final class Threat {
         String enemy = f.nation() == null ? "" : world.enemyOf(f.nation());
         List<String> out = new ArrayList<>();
         for (String src : Director.sources()) {
+            if (Campaign.on() && Campaign.country(src)) continue;   // 043 war: countries come through war/Campaign
             if (d.truce.getOrDefault(src, 0L) > now || d.cooldown.getOrDefault(src, 0L) > now) continue;
             int st = Director.standing(p, src);
             if (Fac.get(src) != null) { if (st <= -20 || f.worth() >= 1_000_000) out.add(src); }
@@ -248,7 +258,9 @@ public final class Threat {
 
     /** Whether the country the site stands in sends soldiers against this attacker: 0, 3 or 4 of them. */
     static int hostHelp(ServerPlayer p, Facilities.Facility f, String source) {
-        if (f.nation() == null || f.nation().equals(source) || Nation.get(f.nation()) == null) return 0;
+        Camp k = Campaign.camp(p);   // 043 war: a friendly country sends five, an ally of the enemy none
+        if (k != null && k.enemy.equals(source) && !k.helper.isEmpty()) return 5;
+        if (f.nation() == null || f.nation().equals(source) || Nation.get(f.nation()) == null || k != null && k.against(f.nation())) return 0;
         int st = Director.standing(p, f.nation());
         return st <= -40 ? 0 : st >= 40 ? 4 : 3;
     }
@@ -303,12 +315,16 @@ public final class Threat {
         c.source = source; c.site = f.key(); c.warn = seconds * 20; c.test = test;
         t.coming = c; data.setDirty();
         String name = Director.nameOf(source);
-        int def = defence(p, t, f, source), str = strength(f);
+        // 043 war: below
+        c.strength = Campaign.on() && Campaign.country(source) ? Campaign.strength(p, t, f, source) : strength(f);
+        if (!test) { WarData.get(p.server).of(p.getUUID()).lastAttack = t.online; WarData.get(p.server).setDirty(); }
+        int def = defence(p, t, f, source), str = c.strength;
         String odds = switch (outcome(def, str)) {
             case 0 -> "your defences should hold even if you are away.";
             case 1 -> "you will lose a little unless you go there or pay them off.";
             default -> "you will lose unless you go there or pay them off.";
         };
+        if (Director.peaceCost(p, source) <= 0) odds = odds.replace(" or pay them off", "");   // 043 war
         BlockPos at = new BlockPos(f.centreX(), p.getBlockY(), f.centreZ());
         String text = name + " is coming for your " + f.type().words + " at " + f.centreX() + ", " + f.centreZ() + " (" + Director.compass(p.blockPosition(), at)
                 + " of you) in " + (seconds >= 60 ? seconds / 60 + " min" : seconds + " s") + ". Your defence " + def + " against their " + str + ": " + odds;
@@ -337,6 +353,7 @@ public final class Threat {
         return out;
     }
     private static void offer(ServerPlayer p, String source) {
+        if (Director.peaceCost(p, source) <= 0) return;   // 043 war: a full war ends by treaty
         p.sendSystemMessage(button("[Pay them off: " + Money.fmt(Director.peaceCost(p, source)) + "]", "/indcthreat pay")
                 .append(Component.literal(" or go there and fight.").withStyle(ChatFormatting.GRAY)));
     }
@@ -355,18 +372,26 @@ public final class Threat {
     private static void attack(ServerPlayer p, ThreatData.P t, ThreatData.Coming c, Facilities.Facility f) {
         for (Raid r : Director.raids()) if (r.site != null) { c.warn = 30 * 20; return; }   // one attack on a site at a time on the server
         if (WarData.get(p.server).of(p.getUUID()).war != null) { c.warn = 0; return; }
+        String off = Campaign.on() ? Campaign.callOff(p, t, c, f) : "";   // 043 war: both conditions again, now
+        if (!off.isEmpty()) {
+            Camp k = Campaign.camp(p);
+            if (k != null) k.next = t.online + 30L * MINUTE;
+            say(p, "The attack is called off. " + off, ChatFormatting.GREEN);
+            done(p, t); Director.sync(p, false);
+            return;
+        }
         List<ServerPlayer> all = new ArrayList<>(team(p, f));
         all.add(p);
         boolean there = all.stream().anyMatch(m -> m.serverLevel() == m.server.overworld() && m.isAlive() && !m.isSpectator() && away(f, m.getX(), m.getZ()) <= NEAR);
         c.warn = 0;
-        if (there && f.claim() != null && Director.startSite(p, c.source, f, strength(f), objective(p, f), c.test)) return;
+        if (there && f.claim() != null && Director.startSite(p, c.source, f, c.strength > 0 ? c.strength : strength(f), objective(p, f), c.test)) return;
         byNumbers(p, t, c, f);
     }
 
     static void byNumbers(ServerPlayer p, ThreatData.P t, ThreatData.Coming c, Facilities.Facility f) {
         WarData war = WarData.get(p.server); WarData.P d = war.of(p.getUUID());
         String name = Director.nameOf(c.source);
-        int def = defence(p, t, f, c.source), str = strength(f), out = outcome(def, str);
+        int def = defence(p, t, f, c.source), str = c.strength > 0 ? c.strength : strength(f), out = outcome(def, str);
         long now = p.server.overworld().getGameTime();
         d.lastRaid.put(c.source, now);
         if (!c.test) d.cooldown.put(c.source, now + (long) WarConfig.COOLDOWN_DAYS.get() * Director.DAY);
@@ -391,6 +416,7 @@ public final class Threat {
     /** The attack is over and was beaten off: what the same group still holds comes back now. */
     static void beaten(ServerPlayer p, String source) {
         ThreatData data = ThreatData.get(p.server); ThreatData.P t = data.of(p.getUUID());
+        Campaign.siteResult(p, source, true, t.coming == null ? null : site(p, t.coming.site));   // 043 war
         for (ThreatData.Held h : t.held) if (h.source.equals(source)) h.left = 0;
         returnGoods(p, t, true);
         done(p, t);
@@ -420,6 +446,8 @@ public final class Threat {
     static void loggedOut(ServerPlayer p, boolean fighting) {
         SESSION.remove(p.getUUID()); SITES.remove(p.getUUID()); SHARED.remove(p.getUUID());
         ThreatData data = ThreatData.get(p.server); ThreatData.P t = data.players.get(p.getUUID());
+        Camp k = WarData.get(p.server).of(p.getUUID()).camp;
+        if (fighting && t != null && t.coming != null && k != null && k.enemy.equals(t.coming.source) && Campaign.on() && ++k.paused < 3) { t.coming.warn = GRACE; WarData.get(p.server).setDirty(); data.setDirty(); return; }
         if (fighting && t != null && t.coming != null) { t.coming.warn = -1; data.setDirty(); }
     }
 
@@ -429,6 +457,8 @@ public final class Threat {
             BlockPos q = BlockPos.of(l);
             if (f.contains(q.getX(), q.getZ())) return q;
         }
+        BlockPos center = net.indcomplex.fort.CommandPlaces.target(p.server, p.getUUID(), q -> f.contains(q.getX(), q.getZ()));
+        if (center != null) return center;
         for (BlockPos q : machines(p.server, f)) return q;
         int x = f.centreX(), z = f.centreZ();
         if (!f.contains(x, z)) { x = (f.claim().x0 + f.claim().x1) / 2; z = (f.claim().z0 + f.claim().z1) / 2; }
@@ -453,6 +483,9 @@ public final class Threat {
     static String lost(ServerPlayer p, Facilities.Facility f, String source, boolean full) {
         MinecraftServer s = p.server;
         ThreatData data = ThreatData.get(s); ThreatData.P t = data.of(p.getUUID());
+        boolean country = Campaign.on() && Campaign.country(source);   // 043 war: a country breaks machines, it never takes goods or money
+        if (country) Campaign.siteResult(p, source, false, f);
+        if (country && !WarConfig.countryDamage()) return "Nothing is broken: damage by countries is switched off here.";
         long left = budget(f.worth());
         List<BlockPos> all = machines(s, f);
         Collections.shuffle(all, RNG);
@@ -471,6 +504,7 @@ public final class Threat {
             t.damaged.put(q.asLong(), x);
             hurt++;
         }
+        if (country) { data.setDirty(); return hurt == 0 ? "No machine was hit." : hurt + (hurt == 1 ? " machine is" : " machines are") + " out of order (repair it, or it mends itself after 60 minutes of play). No goods and no money are lost."; }
         // containers in the chunks that hold the machines (and the middle of the site): at most nine chunks are touched
         Set<Long> chunks = new LinkedHashSet<>();
         chunks.add(ChunkPos.asLong(f.centreX() >> 4, f.centreZ() >> 4));
@@ -603,6 +637,7 @@ public final class Threat {
         ThreatData.Damage x = t.damaged.get(pos);
         if (!Bank.charge(p, x.price, "Repair: " + x.name)) return "The repair costs " + Money.fmt(x.price) + ". You can't afford it.";
         t.damaged.remove(pos); data.setDirty();
+        Campaign.repaired(p, x.price);   // 043 war
         return "";
     }
     static String repairAll(ServerPlayer p) {
@@ -616,13 +651,29 @@ public final class Threat {
         return "Repaired " + n + (n == 1 ? " machine" : " machines") + " for " + Money.fmt(paid) + "." + why;
     }
 
+    /** Package helper for atomic one-button repair in Repair.repairEverything (payment already taken). */
+    static int clearRepaired(MinecraftServer s, List<BlockPos> positions) {
+        ThreatData data = ThreatData.get(s);
+        int cleared = 0;
+        for (BlockPos p : positions) {
+            ThreatData.P owner = data.damagedAt(p.asLong());
+            if (owner != null && owner.damaged.remove(p.asLong()) != null) cleared++;
+        }
+        if (cleared > 0) data.setDirty();
+        return cleared;
+    }
+
     private static void selfRepair(ServerPlayer p, ThreatData.P t) {
         if (t.damaged.isEmpty()) return;
         ServerLevel ow = p.server.overworld();
         for (Iterator<Map.Entry<Long, ThreatData.Damage>> it = t.damaged.entrySet().iterator(); it.hasNext(); ) {
             var e = it.next();
             BlockPos q = BlockPos.of(e.getKey());
-            if (net.indcomplex.core.ChunkGate.has(ow, q) && !(ow.getBlockEntity(q) instanceof ProductionMachineBlockEntity)) { it.remove(); continue; }
+            if (net.indcomplex.core.ChunkGate.has(ow, q)) {
+                BlockEntity be = ow.getBlockEntity(q);
+                boolean ok = e.getValue().chest ? be instanceof Container : be instanceof ProductionMachineBlockEntity;
+                if (!ok) { it.remove(); continue; }
+            }
             e.getValue().left -= STEP;
             if (e.getValue().left <= 0) { say(p, "Your " + e.getValue().name + " is mended and running again.", ChatFormatting.GREEN); it.remove(); }
         }

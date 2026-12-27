@@ -33,7 +33,7 @@ public final class AirMap {
                 int reach = reach(v);
                 out.accept(MapLayers.Mark.at("u" + v.pos(), AirSpots.label(units, v), at.getX(), at.getZ()).color(v.unit().radar() ? 0x38BDF8 : 0xFB923C)
                         .text(word(v.state()) + (v.unit().radar() ? "" : ", " + v.rounds() + " of " + v.max() + " rounds, " + mode(v.mode())) + ".\n" + (v.unit().radar() ? "Sees " : "Fires up to ") + reach + " blocks. Work it from a control station.")
-                        .route(ring(at.getX(), at.getZ(), reach, v.unit() == AirTypes.Unit.ARRAY ? v.facing() : Float.NaN)));
+                        .route(ring(at.getX(), at.getZ(), reach, v.facing(), v.half())));
             }
             long now = p.server.overworld().getGameTime();
             for (AirTypes.Contact c : AirDefServer.contacts(p.server, holder)) {
@@ -46,23 +46,28 @@ public final class AirMap {
     }
 
     public static int reach(AirTypes.View v) {
-        return switch (v.unit()) { case DISH -> AirDef.DISH_RANGE; case ARRAY -> AirDef.ARRAY_RANGE; case BATTERY -> AirDef.BATTERY_RANGE; case SAM -> v.radar() != 0 ? AirDef.SAM_LINKED_RANGE : AirDef.SAM_RANGE; };
+        return switch (v.unit()) {
+            case DISH -> AirDef.DISH_RANGE; case ARRAY -> AirDef.ARRAY_RANGE; case STATION -> RadarStation.RANGE;
+            case BATTERY -> AirDef.BATTERY_RANGE; case STOLB_RADAR -> AirDef.STOLB_RADAR_RANGE; case STOLB -> AirDef.STOLB_RANGE;
+            case SAM -> v.radar() != 0 ? AirDef.SAM_LINKED_RANGE : AirDef.SAM_RANGE;
+        };
     }
     /** A circle, or for a radar that looks one way its slice. yaw as the game counts it: 0 = south, 90 = west. */
-    public static int[] ring(int x, int z, int r, float yaw) {
-        boolean all = Float.isNaN(yaw);
+    public static int[] ring(int x, int z, int r, float yaw) { return ring(x, z, r, yaw, Float.isNaN(yaw) ? Float.NaN : AirDef.ARRAY_HALF_SECTOR); }
+    public static int[] ring(int x, int z, int r, float yaw, float half) {
+        boolean all = Float.isNaN(half) || Float.isNaN(yaw);
         int n = 32, k = 0;
         int[] out = new int[all ? (n + 1) * 2 : (n + 3) * 2];
         if (!all) { out[k++] = x; out[k++] = z; }
         for (int i = 0; i <= n; i++) {
-            double a = Math.toRadians(all ? i * 360.0 / n : yaw - AirDef.ARRAY_HALF_SECTOR + i * 2.0 * AirDef.ARRAY_HALF_SECTOR / n);
+            double a = Math.toRadians(all ? i * 360.0 / n : yaw - half + i * 2.0 * half / n);
             out[k++] = x + (int) Math.round(-Math.sin(a) * r); out[k++] = z + (int) Math.round(Math.cos(a) * r);
         }
         if (!all) { out[k++] = x; out[k] = z; }
         return out;
     }
     public static String word(AirTypes.State s) {
-        return switch (s) { case READY -> "Ready"; case NO_POWER -> "No power"; case NO_RADAR -> "No radar"; case EMPTY -> "Empty"; case RELOADING -> "Reloading"; case COOLING -> "Next round in a moment"; case OFF -> "Switched off"; case ASLEEP -> "Asleep (nobody near it)"; };
+        return switch (s) { case READY -> "Ready"; case NO_POWER -> "No power"; case NO_RADAR -> "No radar"; case EMPTY -> "Empty"; case RELOADING -> "Reloading"; case COOLING -> "Next round in a moment"; case OFF -> "Switched off"; case ASLEEP -> "Asleep (nobody near it)"; case NO_CREW -> "No radar operator"; };
     }
     public static String mode(AirTypes.Mode m) { return switch (m) { case HOLD -> "on Hold"; case ASK -> "asks first"; case AUTO -> "Automatic"; }; }
     public static String side(AirTypes.Side s) { return switch (s) { case FRIEND -> "Friend"; case CIVIL -> "Civil"; case OTHER -> "Not known"; case ENEMY -> "Enemy"; case MISSILE -> "Missile coming in"; }; }

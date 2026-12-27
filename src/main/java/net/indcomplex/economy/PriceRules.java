@@ -23,11 +23,22 @@ public final class PriceRules {
     private PriceRules() {}
 
     /** What a shop or dealer asks. The asking price only: Prices.base, the value that orders and counters work from, stays. */
-    public static final Map<String, Long> ASKS = Map.of(
-            "indcomplex:passenger_airliner", 5_500_000L, "indcomplex:private_jet", 900_000L, "indcomplex:civil_plane", 85_000L,
-            "indcomplex:drill_rig", 16_500L, "indcomplex:jackhammer", 2_600L, "indcomplex:ore_scanner", 1_500L,
-            "indcomplex:tank", 90_000L,
-            "indcomplex:sam_launcher", 90_000L);   // 042 airdef: above the 75,000 of a numbered spot, even with every discount
+    public static final Map<String, Long> ASKS = buildAsks();
+    private static Map<String, Long> buildAsks() {
+        Map<String, Long> m = new java.util.LinkedHashMap<>();
+        net.indcomplex.defense.industry.DefenseBase.ASK_P.forEach((k, v) -> m.put("indcomplex:" + k, v));
+        m.put("indcomplex:passenger_airliner", 5_500_000L);
+        m.put("indcomplex:private_jet", 900_000L);
+        m.put("indcomplex:civil_plane", 85_000L);
+        m.put("indcomplex:drill_rig", 16_500L);
+        m.put("indcomplex:jackhammer", 2_600L);
+        m.put("indcomplex:ore_scanner", 1_500L);
+        m.put("indcomplex:sam_launcher", 90_000L);   // 042 airdef: above the 75,000 of a numbered spot, even with every discount
+        m.put("indcomplex:coastal_asm_launcher", 680_000L);
+        m.put("indcomplex:coastal_asm_launcher_e", 490_000L);
+        m.put("indcomplex:heavy_naval_radar", 540_000L);
+        return java.util.Collections.unmodifiableMap(m);
+    }
 
     /** The most anyone pays for something a shop sells, in percent: of list at a counter, and of today's cheapest shop price everywhere. */
     public static final int COUNTER_PERCENT = 85;
@@ -126,6 +137,7 @@ public final class PriceRules {
 
     /** What a passing customer really pays at a counter for this stack listed at this price. */
     public static long counterPays(ItemStack stack, long listed) {
+        if (net.indcomplex.managerbuy.Supplies.isImport(stack)) return 0;   // 043 defense_industry: imported/parts-desk parts never sell over a counter
         var server = ServerLifecycleHooks.getCurrentServer();
         long pays = shopSells(Prices.idOf(stack.getItem())) || net.indcomplex.machine.ListPaid.covers(stack) || Prices.usedMilitary(stack) ? Math.min(listed, value(stack) * COUNTER_PERCENT / 100) : listed;
         if (server != null) pays = (long) Math.min(pays, Math.floor(cap(stack, Bank.day(server)) + 1e-6));

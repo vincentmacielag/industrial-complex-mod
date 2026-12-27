@@ -27,7 +27,7 @@ import java.util.List;
 import java.util.UUID;
 
 /** The running side of a drydock: parts and work, the growing hull, flooding, the launch and draining again. */
-final class DockOps {
+public final class DockOps {
     private DockOps() {}
     static final int F = 2 | 16;
     static final long WAGE = 900, HIRE = 1200;
@@ -43,17 +43,28 @@ final class DockOps {
         for (var e : stg.need().entrySet()) { any = true; f = Math.min(f, Math.min(1.0, st.delivered.getOrDefault(e.getKey(), 0) / (double) e.getValue())); }
         return any ? f : 1;
     }
-    static double rate(DockDef d, DockData.State st) { return 1.0 + 3.0 * Math.min(st.welders, d.maxWelders); }
+    static double rate(DockDef d, DockData.State st) {
+        if (Warships.is(st.ship)) return 1.0 + 3.0 * Math.min(st.welders, d.maxWelders) + Warships.TRADE_RATE * st.crew.getOrDefault(Warships.trade(st.stage).id, 0);
+        return 1.0 + 3.0 * Math.min(st.welders, d.maxWelders);
+    }
 
-    static String start(ServerLevel lv, DockDef d, DockData.State st, String typeId, ServerPlayer p) {
+    public static String start(ServerLevel lv, DockDef d, DockData.State st, String typeId, ServerPlayer p) {
         ShipTypes.Type t = ShipTypes.get(typeId);
         if (t == null || !ShipTypes.fits(t, d)) return "That ship does not fit this dock.";
         if (ShipTypes.isNew(typeId) && !net.indcomplex.core.Lanes.on("ships")) return ShipTypes.OFF;
         if (active(st)) return "A ship is already on the slip.";
         if (st.phase != DockData.DRY) return "The basin must be dry (pump out first).";
+        net.indcomplex.economy.ContractBoard.Contract deal = null;
+        if (Warships.is(typeId)) {
+            if (!Warships.on()) return ShipTypes.OFF;
+            deal = YardDeals.waiting(lv, d, p, typeId);
+            if (deal == null && !YardHook.can(typeId)) return "No country has ordered one from you. Sign an order first on the Tablet: My Company, your shipyard.";
+            String no = YardDeals.missingGear(lv, d, 0);
+            if (no != null) return no;
+        }
         if (st.pause == 1) st.pause = 0;   // 040 parity2: a ship started by hand is meant to be built
         st.ship = typeId; st.shape = ShipModel.SHAPE; st.stage = 0; st.work = 0; st.placed = 0; st.delivered.clear(); st.extras.clear(); st.pending = "";
-        st.owner = p.getUUID().toString();
+        st.owner = p.getUUID().toString(); st.deal = deal == null ? 0 : deal.id;
         DockData.get(lv).setDirty();
         return null;
     }
@@ -118,7 +129,7 @@ final class DockOps {
             String who = h.getKey().isEmpty() ? p.getUUID().toString() : h.getKey();
             for (var e : h.getValue().entrySet()) { DockData.add(st.back, who, e.getKey(), e.getValue()); all += e.getValue(); }
         }
-        st.paid.clear();
+        st.paid.clear(); st.deal = 0;
         st.ship = ""; st.stage = 0; st.work = 0; st.placed = 0; st.delivered.clear(); st.extras.clear(); st.pending = "";
         DockData.get(lv).setDirty();
         if (all == 0) return "Project scrapped. No parts had been handed in.";
@@ -194,9 +205,9 @@ final class DockOps {
     }
 
     /** remove every placed ship block of the current progress (upto stage) */
-    static void clearShip(ServerLevel lv, DockDef d, DockData.State st, boolean water) {
+    public static void clearShip(ServerLevel lv, DockDef d, DockData.State st, boolean water) {
         ShipTypes.Type t = ShipTypes.get(st.ship); if (t == null) return;
-        int floorY = ChunkGate.sea(lv) + 2 - DockDef.DEPTH, top = ChunkGate.sea(lv) - 1;
+        int sea = d.seaY(lv), floorY = sea + 2 - DockDef.DEPTH, top = sea - 1;
         for (int s = 0; s <= Math.min(st.stage, ShipTypes.STAGES - 1); s++) {
             List<int[]> cells = ShipModel.cells(t, s, st.shape);
             int n = s < st.stage ? cells.size() : st.placed;
@@ -209,20 +220,21 @@ final class DockOps {
     }
 
     // ------------------------------------------------------------------ per-second progress
-    static void progress(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
+    public static void progress(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
         ShipTypes.Type t = ShipTypes.get(st.ship);
         if (t == null || st.phase != DockData.DRY || st.stage >= ShipTypes.STAGES || st.still()) return;   // 040 parity2: paused
         if (ShipTypes.isNew(t.id()) && !net.indcomplex.core.Lanes.on("ships")) return;   // switched off: a half-built one waits
         ShipTypes.Stage stg = t.stages().get(st.stage);
+        if (Warships.is(t.id()) && YardDeals.stall(lv, d, st) != null) return;
         double f = frac(stg, st);
         double cap = stg.work() * f;
         boolean welding = st.welders > 0 && Welders.ownerOnline(lv, st);
-        st.work = Math.min(cap, st.work + (welding ? rate(d, st) : 1.0));
+        st.work = Math.min(cap, st.work + (Warships.is(t.id()) ? Welders.ownerOnline(lv, st) ? rate(d, st) : 0 : welding ? rate(d, st) : 1.0));
         double done = stg.work() == 0 ? 1 : st.work / stg.work();
         List<int[]> cells = ShipModel.cells(t, st.stage, st.shape);
         int target = (int) Math.floor(cells.size() * Math.min(1.0, done));
         if (st.work >= stg.work() - 1e-9 && f >= 1) target = cells.size();
-        int floorY = ChunkGate.sea(lv) + 2 - DockDef.DEPTH;
+        int floorY = d.seaY(lv) + 2 - DockDef.DEPTH;
         int budget = 500;
         while (st.placed < target && budget-- > 0) {
             int[] c = cells.get(st.placed);
@@ -235,19 +247,26 @@ final class DockOps {
         data.setDirty();
         if (st.placed >= cells.size() && st.work >= stg.work() - 1e-9 && f >= 1) {
             st.stage++; st.work = 0; st.placed = 0; st.delivered.clear();
+            if (Warships.is(t.id())) YardDeals.stageDone(lv, d, st);
             ServerPlayer o = Welders.owner(lv, st);
             if (o != null) o.sendSystemMessage(Component.literal(st.stage >= ShipTypes.STAGES
                     ? d.name + ": the " + t.label() + " is finished. Open the project board to launch her."
-                    : d.name + ": stage done. Next: " + ShipTypes.STAGE_NAMES[st.stage] + "."));
+                    : d.name + ": stage done. Next: " + t.stages().get(st.stage).name() + "."));
         }
     }
 
     // ------------------------------------------------------------------ launch / drain
-    static String launch(ServerLevel lv, DockDef d, DockData.State st, String mode) {
+    public static String launch(ServerLevel lv, DockDef d, DockData.State st, String mode) {
         ShipTypes.Type t = ShipTypes.get(st.ship);
         if (t == null || st.stage < ShipTypes.STAGES) return "The ship is not finished.";
         if (st.phase != DockData.DRY) return "The dock is not dry.";
-        if (mode.equals("keep") && !t.keep()) return t.id().equals("corvette") ? "The navy takes this one. Sell it." : "This ship is built for sale. Sell it.";
+        if (Warships.is(t.id())) {
+            var c = YardDeals.deal(lv.getServer(), st);
+            if (mode.equals("keep") && c != null) return "She is built for an order. Give that order up first if you want to keep her.";
+            if (mode.equals("keep") && !YardHook.can(t.id())) return "This ship can only be handed over to a country.";
+            if (!mode.equals("keep") && c == null) return "No order stands behind her. Sign one for this ship and she can be handed over.";
+            if (c != null) { c.deliverBy = Math.max(c.deliverBy, net.indcomplex.economy.Bank.now(lv.getServer()) + net.indcomplex.economy.ContractBoard.DAY); net.indcomplex.economy.ContractBoard.get(lv.getServer()).setDirty(); }
+        } else if (mode.equals("keep") && !t.keep()) return t.id().equals("corvette") ? "The navy takes this one. Sell it." : "This ship is built for sale. Sell it.";
         st.pending = mode; st.phase = DockData.FLOODING; st.phaseTick = 0;
         DockData.get(lv).setDirty();
         return null;
@@ -264,10 +283,10 @@ final class DockOps {
 
     static boolean sellsFor(String biz) { return net.indcomplex.business.Business.nameOf(biz) != null && net.indcomplex.manage.Crew.on(); }
 
-    static void phaseTick(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
+    public static void phaseTick(ServerLevel lv, DockDef d, DockData data, DockData.State st) {
         if (st.phase == DockData.DRY || (st.phase == DockData.AFLOAT && !active(st))) return;
         if (!basinReady(lv, d)) return;
-        int sea = ChunkGate.sea(lv), deck = sea + 2, floorY = deck - DockDef.DEPTH, top = sea - 1, L = d.L, hw = d.hw;
+        int sea = d.seaY(lv), deck = sea + 2, floorY = deck - DockDef.DEPTH, top = sea - 1, L = d.L, hw = d.hw;
         st.phaseTick++;
         switch (st.phase) {
             case DockData.FLOODING -> {
@@ -294,7 +313,19 @@ final class DockOps {
                 clearShip(lv, d, st, true);
                 ShipTypes.Type t = ShipTypes.get(st.ship);
                 String mode = st.pending;
-                if (t != null && mode.startsWith("cargo:")) net.indcomplex.cargo.Cargo.dockLaunched(lv, d, t.id(), mode.substring(6));
+                if (t != null && Warships.is(t.id())) {
+                    boolean gone = false;
+                    if (mode.equals("keep")) try { gone = YardHook.can(t.id()) && YardHook.fleet.deliver(lv, d.at(-8 - t.len() / 2, 0, sea), YardDeals.yaw(d), t.id(), UUID.fromString(st.owner)); }
+                        catch (Exception e) { net.indcomplex.IndComplex.LOG.error("yard: warship not launched", e); }
+                    else gone = YardDeals.handOver(lv, d, st);
+                    if (!gone) {
+                        st.paid.forEach((who, items) -> items.forEach((k, n) -> DockData.add(st.back, who, k, n)));
+                        ServerPlayer o = Welders.owner(lv, st);
+                        if (o != null) o.sendSystemMessage(Component.literal(d.name + ": the " + t.label() + " could not be " + (mode.equals("keep") ? "launched into the water" : "handed over") + ". All of her parts wait for you at the project board."));
+                    }
+                    st.deal = 0;
+                }
+                else if (t != null && mode.startsWith("cargo:")) net.indcomplex.cargo.Cargo.dockLaunched(lv, d, t.id(), mode.substring(6));
                 else if (t != null && mode.equals("keep") && t.keep()) {
                     if (!st.extras.isEmpty()) {
                         ServerPlayer o = Welders.owner(lv, st);
@@ -351,9 +382,9 @@ final class DockOps {
             default -> Naval.CARGO_FREIGHTER.get();
         };
         var ship = et.create(lv); if (ship == null) return;
-        BlockPos c = d.at(-8 - t.len() / 2, 0, ChunkGate.sea(lv));
+        BlockPos c = d.at(-8 - t.len() / 2, 0, d.seaY(lv));
         float yaw = switch (d.dir) { case SOUTH -> 0f; case WEST -> 90f; case NORTH -> 180f; default -> 270f; };
-        ship.moveTo(c.getX() + 0.5, ChunkGate.sea(lv) - 0.3, c.getZ() + 0.5, yaw, 0);
+        ship.moveTo(c.getX() + 0.5, d.seaY(lv) - 0.3, c.getZ() + 0.5, yaw, 0);
         lv.addFreshEntity(ship);
     }
 }

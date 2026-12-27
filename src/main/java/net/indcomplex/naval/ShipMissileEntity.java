@@ -53,6 +53,15 @@ public class ShipMissileEntity extends Entity {
     private UUID target;
     private Vec3 aim = Vec3.ZERO;        // the last known place of the target
     private int life;
+    private int maxLife = LIFE;
+    private float dmgMul = 1.0f, evadeMul = 1.0f;
+    private double speedMul = 1.0;
+
+    public void setDoctrine(float dmgMul, double speedMul, float evadeMul) {
+        this.dmgMul = dmgMul; this.speedMul = speedMul; this.evadeMul = evadeMul;
+    }
+    public void setMaxLife(int ticks) { this.maxLife = Math.max(LIFE, ticks); }
+    public float evadeMul() { return evadeMul; }
 
     public ShipMissileEntity(EntityType<? extends ShipMissileEntity> type, Level level) { super(type, level); noPhysics = true; }
 
@@ -77,7 +86,7 @@ public class ShipMissileEntity extends Entity {
     @Override public boolean isPickable() { return false; }
     @Override public boolean isAttackable() { return false; }
     @Override public boolean fireImmune() { return true; }
-    @Override public boolean shouldRenderAtSqrDistance(double d) { return d < 380 * 380; }
+    @Override public boolean shouldRenderAtSqrDistance(double d) { return d < 560 * 560; }
     @Override public AABB getBoundingBoxForCulling() { return getBoundingBox().inflate(fromTruck() ? 7 : 4); }
 
     private void face(Vec3 v) {
@@ -90,7 +99,7 @@ public class ShipMissileEntity extends Entity {
         super.tick();
         if (level().isClientSide) { trail(); return; }
         ServerLevel sl = (ServerLevel) level();
-        if (++life > LIFE) { splash(sl); return; }
+        if (++life > maxLife) { splash(sl); return; }
         ShipBase t = target != null && sl.getEntity(target) instanceof ShipBase s && ShipMissiles.afloat(s) ? s : null;
         if (t != null) aim = centre(t);
         else {
@@ -117,14 +126,14 @@ public class ShipMissileEntity extends Entity {
     /** Next movement: straight out of the tube, then low over the water, at the end straight at the ship. */
     private Vec3 steer(ServerLevel sl, Vec3 pos, boolean locked) {
         Vec3 v = getDeltaMovement();
-        double speed = Math.min(CRUISE, v.length() + 0.06);
+        double speed = Math.min(CRUISE * speedMul, v.length() + 0.06 * speedMul);
         Vec3 dir = v.normalize();
         if (life <= 10) return dir.scale(speed);
         Vec3 d = aim.subtract(pos);
         double hd = d.horizontalDistance();
-        if (!locked && hd < 4) life = Math.max(life, LIFE - 8);   // nothing there: it falls into the sea
+        if (!locked && hd < 4) life = Math.max(life, maxLife - 8);   // nothing there: it falls into the sea
         Vec3 want;
-        if (hd < 24 || !locked && life > LIFE - 9) want = !locked && hd < 6 ? new Vec3(dir.x, -0.7, dir.z).normalize() : d.normalize();
+        if (hd < 24 || !locked && life > maxLife - 9) want = !locked && hd < 6 ? new Vec3(dir.x, -0.7, dir.z).normalize() : d.normalize();
         else {
             int ax = Mth.floor(pos.x + dir.x * 9), az = Mth.floor(pos.z + dir.z * 9);
             double floor = ChunkGate.hasBlock(sl, ax, az) ? sl.getHeight(Heightmap.Types.MOTION_BLOCKING, ax, az) : pos.y - LOW;
@@ -157,9 +166,9 @@ public class ShipMissileEntity extends Entity {
                 if (s instanceof WarShip w ? !w.shellHit(p) : s.geo() != null ? DeckPhysics.distToHull(s, p) > 0.4 : !s.getBoundingBox().inflate(0.6).contains(p)) continue;
                 setPos(p);
                 blast(sl, p);
-                float dmg = Math.min(Dmg.gun(DAMAGE, shooter != null), s.maxHealth() * 0.6f);   // no ship goes down from one hit
-                if (s instanceof WarShip w) w.takeShellHit(dmg, faction, shooter);
-                else s.hurt(sl.damageSources().explosion(null, null), dmg);
+                float dmg = Math.min(Dmg.gun(DAMAGE * dmgMul, shooter != null), s.maxHealth() * 0.6f);   // no ship goes down from one hit
+                if (s instanceof FleetShip f) f.takeHitAt(dmg, p, faction, shooter);
+                else s.takeShellHit(dmg, faction, shooter);
                 discard();
                 return true;
             }

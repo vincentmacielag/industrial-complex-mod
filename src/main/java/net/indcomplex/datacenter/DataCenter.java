@@ -145,6 +145,7 @@ public final class DataCenter {
 
         buyers();
         Shops.price("indcomplex:smt_line", MachineType.SMT_LINE.price, Prices.MACHINE);
+        modBus.addListener(DcNet::register);
         NeoForge.EVENT_BUS.addListener(Hosting::tick);
         NeoForge.EVENT_BUS.addListener(Deals::register);
         NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.server.ServerStartingEvent e) -> orders());
@@ -155,6 +156,7 @@ public final class DataCenter {
                 e.getToolTip().add(Component.translatable("dc.indcomplex.server_tip", Hosting.MAX_SERVERS));
         });
         Checks.add("data", DcCheck::run);
+        Checks.add("datacenter_chips", DcChipsCheck::run);
     }
 
     private static void buyer(String company, double f, String... ids) {

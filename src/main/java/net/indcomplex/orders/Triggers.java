@@ -89,7 +89,7 @@ public final class Triggers {
         return out;
     }
 
-    static void tick(ServerTickEvent.Post e) { net.indcomplex.automation.Delivery.flush(e.getServer()); RobotList.tick(e.getServer()); if (e.getServer().getTickCount() % 40 == 13) OrderManager.get(e.getServer()).poll(); }
+    static void tick(ServerTickEvent.Post e) { net.indcomplex.automation.Delivery.flush(e.getServer()); Route.tick(); RobotList.tick(e.getServer()); if (e.getServer().getTickCount() % 40 == 13) OrderManager.get(e.getServer()).poll(); }
 
     /** Tending robots switched to orders that work for this owner: their own first, then business mates'. */
     static List<AutomatonEntity> robotsOf(MinecraftServer s, UUID owner) {
@@ -226,6 +226,8 @@ public final class Triggers {
         if (!need.isEmpty()) return fail(src, need + ".");
         int kind = c.kind == ContractBoard.QUICK ? Order.QUICK : c.kind == ContractBoard.EXPORT ? Order.EXPORT : Order.BID;
         Order o = OrderManager.get(p.server).create(p.getUUID(), kind, cid, c.item, c.qty);
+        String none = o != null ? "" : OrderManager.get(p.server).cannotMake(p.getUUID(), c);   // 043 crew
+        if (!none.isEmpty()) return fail(src, none + ".");
         if (o == null) return fail(src, "Robots can't take that one (not yours, already ordered, or not a part they make).");
         say(src, "Order #" + o.id + ": " + OrderManager.what(o) + ".");
         return 1;

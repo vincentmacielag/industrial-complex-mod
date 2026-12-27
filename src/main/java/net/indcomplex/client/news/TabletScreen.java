@@ -288,32 +288,40 @@ public class TabletScreen extends Screen {
     private int pressScroll;
     private Area swipeArea;   // null = the home page
     private static int lastScroll;
+    /** Active home category tab: 0 = All, 1..4 = Business / Build & Sites / Defense & World / Market & Tools. */
+    private int homeCat = 0;
+    private static final String[] CAT_TABS = {"All", "Business", "Build & Sites", "Defense & World", "Market & Tools"};
     /** Coming back from an app: show the same rows as before. */
     TabletScreen keepScroll() { homeScroll = lastScroll; return this; }
 
+    // Clean 4-category organization: every registered app has an intentional home (0 apps dumped into MORE).
     private static final String[][] GROUPS = {
-            {"COMPANY AND MONEY", "mybusinesses", "companies", "business", "bank", "market", "contracts"},
-            {"LAND AND BUILDING", "property", "land", "sites", "builders", "power", "power_plants"},
-            {"PRODUCTION", "shop", "machines", "mill", "refinery", "launch_site", "services"},
-            {"SHIPPING", "shipping", "cargo", "hauling", "trains"},
-            {"SECURITY", "security", "defense", "defenses", "war", "licenses", "underworld", "wanted"},
-            {"WORLD", "news", "nations", "guide", "progress"}};
+            {"BUSINESS", "mybusinesses", "companies", "business", "cargo", "shipping", "hauling", "trains", "power_plants", "power", "refinery", "mill", "services"},
+            {"BUILD & SITES", "sites", "coastal_yard", "milbase_build", "launch_site", "property", "land", "builders", "machines"},
+            {"DEFENSE & WORLD", "nations", "war", "base", "defenses", "defense", "security", "flights", "moonjobs"},
+            {"MARKET & TOOLS", "market", "contracts", "bank", "shop", "licenses", "news", "wanted", "underworld", "progress", "guide", "graphics"}};
     private record Tile(String id, TabletApps.App app) {}
     private record Tiles(List<Tile> all, List<String> heads, int[] sizes) {}
 
-    private static Tiles tiles() {
+    private static Tiles tiles() { return tilesForCategory(0); }
+
+    private static Tiles tilesForCategory(int cat) {
         Map<String, Tile> left = new java.util.LinkedHashMap<>();
         for (String id : IDS) left.put(id, new Tile(id, null));
         for (TabletApps.App a : TabletApps.all()) left.put(a.id(), new Tile(a.id(), a));
         List<Tile> all = new ArrayList<>();
         List<String> heads = new ArrayList<>();
         List<Integer> sizes = new ArrayList<>();
-        for (String[] g : GROUPS) {
+        for (int gi = 0; gi < GROUPS.length; gi++) {
+            String[] g = GROUPS[gi];
             int before = all.size();
-            for (int i = 1; i < g.length; i++) { Tile t = left.remove(g[i]); if (t != null) all.add(t); }
+            for (int i = 1; i < g.length; i++) {
+                Tile t = left.remove(g[i]);
+                if (t != null && (cat == 0 || cat == gi + 1)) all.add(t);
+            }
             if (all.size() > before) { heads.add(g[0]); sizes.add(all.size() - before); }
         }
-        if (!left.isEmpty()) { heads.add("MORE"); sizes.add(left.size()); all.addAll(left.values()); }
+        if (cat == 0 && !left.isEmpty()) { heads.add("MORE"); sizes.add(left.size()); all.addAll(left.values()); }
         return new Tiles(all, heads, sizes.stream().mapToInt(Integer::intValue).toArray());
     }
 
@@ -324,42 +332,72 @@ public class TabletScreen extends Screen {
         return HomeLayout.of(width, height, tiles.sizes(), widest);
     }
 
-    /** The scrolling page (news card + apps) is cut off at its own edges, so nothing can lie under the buttons or the ticker. */
+    /** The scrolling page (category pills + split hero/news header + apps) is cut off at its own edges. */
     private void drawHome(GuiGraphics g, int mx, int my) {
-        g.fillGradient(px, py, px + pw, py + ph, 0xFF16263F, 0xFF0B1220);
-        Tiles tiles = tiles();
+        g.fillGradient(px, py, px + pw, py + ph, 0xFF142138, 0xFF0A101C);
+        Tiles tiles = tilesForCategory(homeCat);
         final HomeLayout l = home = layoutHome(tiles);
         homeScroll = lastScroll = l.clamp(homeScroll);
         boolean over = in(mx, my, l.vx(), l.vy(), l.vw(), l.vh());
         g.enableScissor(px, l.vy(), px + pw, l.vy() + l.vh());
-        for (int i = 0; i < l.contentH() / 38 + 1; i++) g.fill(px, l.vy() + 27 + i * 38 - homeScroll, px + pw, l.vy() + 28 + i * 38 - homeScroll, 0x10FFFFFF);
         int cx = l.vx(), cy = l.vy() + HomeLayout.CARD_Y - homeScroll, cw = l.vw();
+
+        // Top 14px Category Pill Bar (All | Business | Build & Sites | Defense & World | Market & Tools)
+        int pillX = cx;
+        for (int ci = 0; ci < CAT_TABS.length; ci++) {
+            String lbl = CAT_TABS[ci];
+            int pwPill = font.width(lbl) + 10;
+            if (pillX + pwPill > cx + cw) break;
+            boolean on = homeCat == ci;
+            boolean hov = over && in(mx, my, pillX, cy, pwPill, 13);
+            roundRect(g, pillX, cy, pwPill, 13, 3, on ? 0xFF1E5B9A : hov ? 0xFF24354D : 0xFF162235);
+            if (on) g.renderOutline(pillX, cy, pwPill, 13, 0xFF60A5FA);
+            txtC(g, lbl, pillX + pwPill / 2, cy + 3, on ? 0xFFFFFFFF : hov ? TEXT : DIM);
+            final int pickCat = ci;
+            pageZone(l, pillX, cy, pwPill, 13, () -> { homeCat = pickCat; homeScroll = 0; });
+            pillX += pwPill + 3;
+        }
+
+        // Split Header Card (46px): Left = Industrial Times News Card, Right = My Company Hero Card
+        int cardY = cy + 16, cardH = HomeLayout.CARD_H - 16;
+        TabletApps.App myCo = TabletApps.get("mybusinesses");
+        int heroW = myCo != null && cw >= 260 ? Math.min(134, cw / 3) : 0;
+        int newsW = heroW > 0 ? cw - heroW - 4 : cw;
+
         List<CompoundTag> list = stories();
         CompoundTag top = null;
         long now = now();
         for (CompoundTag c : list) if (c.getBoolean("big") && now - c.getLong("t") < 24000) { top = c; break; }
         if (top == null && !list.isEmpty()) top = list.get(0);
-        int cardH = HomeLayout.CARD_H;
-        roundRect(g, cx, cy, cw, cardH, 4, 0xFFEDE6D3);
-        g.fill(cx + 4, cy + 3, cx + 6, cy + cardH - 3, top == null ? 0xFF8794A8 : (top.getInt("col") | 0xFF000000));
+        roundRect(g, cx, cardY, newsW, cardH, 4, 0xFFEDE6D3);
+        g.fill(cx + 4, cardY + 3, cx + 6, cardY + cardH - 3, top == null ? 0xFF8794A8 : (top.getInt("col") | 0xFF000000));
         if (top != null) {
             final CompoundTag tp = top;
             String k = top.getString("kind");
-            txt(g, "THE INDUSTRIAL TIMES", cx + 12, cy + 4, INK2);
-            txtR(g, ago(now - top.getLong("t")), cx + cw - 8, cy + 4, INK2);
-            chip(g, cx + 12, cy + 15, kindLabel(k), kindColor(k));
-            if (top.getBoolean("big")) chip(g, cx + 12 + chipW(kindLabel(k)) + 3, cy + 15, "BREAKING", 0xFFE5484D);
-            List<FormattedCharSequence> ls = font.split(Component.literal(top.getString("h")), (int) ((cw - 24) / 1.25f));
+            txt(g, "THE INDUSTRIAL TIMES", cx + 10, cardY + 3, INK2);
+            txtR(g, ago(now - top.getLong("t")), cx + newsW - 6, cardY + 3, INK2);
+            chip(g, cx + 10, cardY + 13, kindLabel(k), kindColor(k));
+            if (top.getBoolean("big")) chip(g, cx + 10 + chipW(kindLabel(k)) + 3, cardY + 13, "BREAKING", 0xFFE5484D);
+            List<FormattedCharSequence> ls = font.split(Component.literal(top.getString("h")), newsW - 18);
             for (int i = 0; i < Math.min(2, ls.size()); i++) {
-                g.pose().pushPose();
-                g.pose().translate(cx + 12, cy + 29 + i * 12, 0);
-                g.pose().scale(1.25f, 1.25f, 1f);
-                g.drawString(font, ls.get(i), 0, 0, INK, false);
-                g.pose().popPose();
+                g.drawString(font, ls.get(i), cx + 10, cardY + 25 + i * 9, INK, false);
             }
-            pageZone(l, cx, cy, cw, cardH, () -> { openNews(); selId = tp.getInt("id"); mode = Mode.DETAIL; });
+            pageZone(l, cx, cardY, newsW, cardH, () -> { openNews(); selId = tp.getInt("id"); mode = Mode.DETAIL; });
         } else {
-            txtC(g, "No news yet. Make some.", cx + cw / 2, cy + 26, INK2);
+            txtC(g, "No news yet. Make some.", cx + newsW / 2, cardY + 19, INK2);
+        }
+
+        if (heroW > 0 && myCo != null) {
+            int hx = cx + newsW + 4;
+            boolean hHov = over && in(mx, my, hx, cardY, heroW, cardH);
+            roundRect(g, hx, cardY, heroW, cardH, 4, hHov ? 0xFF284366 : 0xFF1A2D46);
+            g.fill(hx, cardY + 3, hx + 3, cardY + cardH - 3, 0xFFF59E0B);
+            g.renderOutline(hx, cardY, heroW, cardH, hHov ? 0xFFFBBF24 : 0xFF334E73);
+            txt(g, "MY COMPANY", hx + 8, cardY + 5, AMBER);
+            txt(g, "HQ, Staff & Fleet", hx + 8, cardY + 17, TEXT);
+            txt(g, clip("Balance: " + Money.fmt(st.getLong("bal")), heroW - 14), hx + 8, cardY + 28, GREEN);
+            txt(g, "Open Dashboard >", hx + 8, cardY + 36, hHov ? 0xFFFFFFFF : 0xFF93C5FD);
+            pageZone(l, hx, cardY, heroW, cardH, myCo.open());
         }
         // app tiles by group: the built-in five and every app another module registered in TabletApps
         int unread = st.getInt("unread");
@@ -367,8 +405,8 @@ public class TabletScreen extends Screen {
         int tile = HomeLayout.TILE;
         for (int i = 0; i < tiles.heads().size(); i++) {
             int hy = l.vy() + l.headY()[i] - homeScroll;
-            txt(g, tiles.heads().get(i), l.vx() + 2, hy + 1, DIM);
-            g.fill(l.vx() + font.width(tiles.heads().get(i)) + 8, hy + 5, l.vx() + l.vw(), hy + 6, 0x33FFFFFF);
+            txt(g, tiles.heads().get(i), l.vx() + 2, hy + 1, 0xFF93C5FD);
+            g.fill(l.vx() + font.width(tiles.heads().get(i)) + 8, hy + 5, l.vx() + l.vw(), hy + 6, 0x3360A5FA);
         }
         for (int i = 0; i < tiles.all().size(); i++) {
             TabletApps.App app = tiles.all().get(i).app();
@@ -376,12 +414,16 @@ public class TabletScreen extends Screen {
             int x = l.tileX(i), y = l.tileY(i, homeScroll);
             if (!l.inView(y - 5, tile + 5 + HomeLayout.LABEL)) continue;
             boolean hov = over && in(mx, my, x, y, tile, tile + 12);
-            if (hov) roundRect(g, x - 4, y - 4, tile + 8, tile + 18, 6, 0x22FFFFFF);
+            if (hov) {
+                roundRect(g, x - 4, y - 4, tile + 8, tile + 18, 6, 0x26FFFFFF);
+                g.renderOutline(x - 4, y - 4, tile + 8, tile + 18, 0x5593C5FD);
+            }
             if (app == null) {   // these icons are drawn for 46 px: scale them
                 g.pose().pushPose(); g.pose().translate(x, y, 0); g.pose().scale(tile / 46f, tile / 46f, 1f);
                 drawIcon(g, key, 0, 0, 46); g.pose().popPose();
             } else TabletApps.drawIcon(g, app, x, y, tile);
-            txtC(g, app == null ? LABELS[java.util.Arrays.asList(IDS).indexOf(key)] : app.label(), x + tile / 2, y + tile + 3, hov ? 0xFFFFFFFF : TEXT);
+            String label = app == null ? LABELS[java.util.Arrays.asList(IDS).indexOf(key)] : app.label();
+            txtC(g, clip(label, l.cell() - 2), x + tile / 2, y + tile + 3, hov ? 0xFFFFFFFF : TEXT);
             int badge = app != null ? app.badge().getAsInt() : key.equals("news") ? unread : key.equals("wanted") ? wantedN : 0;
             if (badge > 0) {
                 String b = badge > 99 ? "99+" : String.valueOf(badge);

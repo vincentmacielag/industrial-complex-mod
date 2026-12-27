@@ -111,6 +111,7 @@ public final class EstateNet {
             case "up", "buyup" -> offer = LandGrow.upgrade(p, site.id, LandGrow.next(Estate.areas(ow, site)));
             case "drive", "retryroad" -> o = roads(p, site, owner, action);
             case "works" -> o = works(p, site, d);
+            case "flat" -> o = flat(p, site, d.getInt("on"));
             default -> { }
         }
         if (offer != null && action.startsWith("buy")) {
@@ -173,6 +174,16 @@ public final class EstateNet {
         return Outcome.yes("Looking again, further out. Stay on the land for a moment.");
     }
 
+    private static Outcome flat(ServerPlayer p, EstateData.Site site, int on) {
+        ServerLevel ow = p.server.overworld();
+        for (Claim c : Estate.claims(ow, site)) if (c.id == on) {
+            if (!p.getUUID().equals(c.owner)) return Outcome.no("Only the plot's owner can do this.");
+            String no = net.indcomplex.campus.Flat.order(ow, c, p.getUUID());
+            return no.isEmpty() ? Outcome.yes("The builders make this plot flat now, free. It takes about " + net.indcomplex.campus.Flat.minutes(c) + " minutes; Sites shows how far they are.") : Outcome.no(no);
+        }
+        return Outcome.no("That ground is not part of this site.");
+    }
+
     private static Outcome works(ServerPlayer p, EstateData.Site site, CompoundTag d) {
         ServerLevel ow = p.server.overworld();
         int on = d.getInt("on");
@@ -193,6 +204,8 @@ public final class EstateNet {
         t.putInt("on", on.id);
         t.putString("on_name", (on.x1 - on.x0 + 1) + " x " + (on.z1 - on.z0 + 1) + " at " + (on.x0 + on.x1) / 2 + ", " + (on.z0 + on.z1) / 2);
         t.putBoolean("busy", net.indcomplex.campus.Campus.busy(on.id));
+        t.putString("noflat", net.indcomplex.campus.Flat.why(ow, on));
+        t.putInt("flatmin", net.indcomplex.campus.Flat.minutes(on));
         ListTag items = new ListTag();
         for (Works.Item i : Works.quote(ow, site, on)) {
             CompoundTag o = new CompoundTag();

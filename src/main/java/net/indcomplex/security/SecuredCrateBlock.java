@@ -70,8 +70,15 @@ public class SecuredCrateBlock extends HorizontalDirectionalBlock {
         l.sendParticles(ParticleTypes.CRIT, p.getX() + .5, p.getY() + .8, p.getZ() + .5, 14, .3, .2, .3, .3);
         var loot = s.getValue(KIND) == Loot.CrateKind.CASH ? Loot.cash(l.random) : Loot.cargo(l.random);
         for (ItemStack it : loot) Block.popResource(l, p.above(), it);
-        net.indcomplex.news.News.robbed(l, pl, s.getValue(KIND) == Loot.CrateKind.CASH ? "cashcrate" : "crate", loot, p);
+        boolean crooks = net.indcomplex.underworld.Gang.hideout(l, p);   // the crooks' own cash: no crime, no news
+        if (!crooks) net.indcomplex.news.News.robbed(l, pl, s.getValue(KIND) == Loot.CrateKind.CASH ? "cashcrate" : "crate", loot, p);
         Restock.schedule(l, p, true);
+        if (crooks) {
+            Alarms.raise(l, p, pl, 44, true, 2);   // inside a hideout this wakes only the gang
+            pl.displayClientMessage(Component.literal("You cut open the crooks' crate. That is no crime.").withStyle(ChatFormatting.YELLOW), true);
+            return;
+        }
+        Wanted.because(pl, "you cut open a locked crate");
         Alarms.raise(l, p, pl, 44, true, 2);
         Wanted.raise(pl, 2, 1);
         pl.displayClientMessage(Component.literal("ALARM! Guards are coming.").withStyle(ChatFormatting.RED, ChatFormatting.BOLD), true);

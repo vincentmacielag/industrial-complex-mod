@@ -49,6 +49,8 @@ public class LaunchPadBlockEntity extends MultiblockBlockEntity implements MenuP
     };
     public int phase, countdown = -1, sinceLaunch;
     private UUID starter;
+    /** Who last started a launch here, or null. */
+    public UUID starter() { return starter; }
 
     public LaunchPadBlockEntity(BlockPos pos, BlockState state) { super(Defense.PAD_BE.get(), pos, state); }
 
@@ -87,11 +89,6 @@ public class LaunchPadBlockEntity extends MultiblockBlockEntity implements MenuP
         broadcast(Component.literal("Launch aborted"), Component.empty());
         sync();
     }
-    /** Dev: start from a command. */
-    public void startAnon(int ticks) {
-        if (phase != IDLE || inv.getStackInSlot(0).isEmpty()) return;
-        phase = COUNTDOWN; countdown = ticks; starter = null; sync();
-    }
 
     private void broadcast(Component title, Component sub) {
         if (!(level instanceof ServerLevel sl)) return;
@@ -113,6 +110,8 @@ public class LaunchPadBlockEntity extends MultiblockBlockEntity implements MenuP
                 sl.playSound(null, b.x, b.y, b.z, ModSounds.ROCKET_LAUNCH.get(), SoundSource.AMBIENT, 40f, 0.8f);
             }
             if (be.countdown-- <= 0) be.liftoff(sl);
+        } else if (be.phase == IDLE && level.getGameTime() % 100 == 0) {
+            net.indcomplex.satellite.Retired.pad(sl, be);   // 043: bought back
         } else if (be.phase == LAUNCHED) {
             if (++be.sinceLaunch > RESET_TICKS) { be.phase = IDLE; be.countdown = -1; be.sync(); }
         }

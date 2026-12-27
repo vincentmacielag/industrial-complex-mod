@@ -56,7 +56,7 @@ public final class Reg {
 
     public static <I extends Item> DeferredItem<I> item(String name, Function<Item.Properties, I> factory, Item.Properties props, Tab tab) {
         DeferredItem<I> it = ITEMS.registerItem(name, factory, props);
-        TAB_ITEMS.computeIfAbsent(tab, t -> new ArrayList<>()).add(it);
+        if (tab != null) TAB_ITEMS.computeIfAbsent(tab, t -> new ArrayList<>()).add(it);   // null: retired, only old worlds have it
         return it;
     }
     public static DeferredItem<Item> item(String name, Tab tab) { return item(name, Item::new, new Item.Properties(), tab); }

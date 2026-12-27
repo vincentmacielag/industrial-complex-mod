@@ -23,7 +23,7 @@ public record Nation(String id, String name, String adjective, String leader, Ch
                 "A disciplined industrial state of concrete, brick and iron. Wants steel, guns and ammunition."));
         add(new Nation("valemont", "Valemont Republic", "Valemonter", "Doge Alessandri", ChatFormatting.AQUA, new String[]{"ostrand", "ironhaven"}, 0,
                 new String[]{"Corvi", "Bellandi", "Moretti", "Sarto", "Vanzetti", "Lorenzo", "Falcone", "Dario", "Renzi", "Orsini", "Marchetti", "Rossi", "Ferrante", "Greco", "Lombardi", "Conti", "Bruno", "Galli", "Costa", "Moreau", "Giraud", "Fabre", "Ricci", "Serra", "Amato", "Bianchi"},
-                "A rich naval trading republic. Pays well for aluminum, ship parts and clean contracts."));
+                "The rich free republic everybody wants to move to. Top-tier tech, highest pay for clean contracts, and strong naval and air power."));
         add(new Nation("red_mesa", "Red Mesa Syndicate", "Mesan", "President Mensah", ChatFormatting.GOLD, new String[]{"verdant"}, -50,
                 new String[]{"Mensah", "Okonkwo", "Adeyemi", "Balogun", "Nkosi", "Kamau", "Tembo", "Diallo", "Osei", "Kante", "Traore", "Keita", "Mwangi", "Okafor", "Abara", "Sesay", "Konate", "Bamba", "Coulibaly", "Ndiaye", "Owusu", "Boateng", "Nwosu", "Kone", "Camara", "Addo", "Obi"},
                 "A proud mining republic of copper, gold and gems, with a hard border and an open arms trade."));
@@ -32,7 +32,7 @@ public record Nation(String id, String name, String adjective, String leader, Ch
                 "A rebel coalition of fortified river towns. Short on weapons, rich in rare materials."));
         add(new Nation("ironhaven", "Ironhaven Admiralty", "Ironhaveni", "Grand Admiral Kroll", ChatFormatting.DARK_AQUA, new String[]{"valemont", "brinehold"}, 0,
                 new String[]{"Kroll", "Haldane", "Brask", "Thorne", "Varga", "Sorensen", "Eklund", "Rask", "Tarn", "Lindqvist", "Dahl", "Strand", "MacLeod", "Fraser", "Campbell", "Gunn", "Bruce", "Ross", "Hansen", "Nilsen", "Olsen", "Berg", "Moen", "Sinclair", "Murray", "Lund"},
-                "A cold militaristic naval power with the strongest fleet. Buys steel plate, shells and ship parts."));
+                "A cold militaristic naval power leading the Eastern alliance's fleet. Buys steel plate, shells and ship parts."));
         add(new Nation("brinehold", "Brinehold Isles", "Briner", "Captain-General Marrow", ChatFormatting.DARK_PURPLE, new String[]{"ironhaven", "saltmarsh"}, -20,
                 new String[]{"Marrow", "Blackwell", "Teague", "Rackham", "Kidd", "Vane", "Bonny", "Flint", "Silver", "Hornigold", "Lowe", "Quill", "Baptiste", "Lacroix", "Pierre", "Morgan", "Fortune", "Alexis", "Joseph", "Sanchez", "Rivera", "Duval", "Ferrer", "Williams", "Charles", "Noel"},
                 "A confederacy of corsairs that raids shipping. The best place to fence stolen cargo."));

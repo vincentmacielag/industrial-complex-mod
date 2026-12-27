@@ -64,18 +64,34 @@ public class HeliRenderer extends EntityRenderer<PoliceHeli> {
         float rot = Mth.lerp(pt, e.rotorO, e.rotor);
         r.push().translate(0, -18, 0);
         AirMesh.part(r, m, far, "body");
-        AirMesh.part(r, m, far, "skin", 0xFF2A3860, false);
-        AirMesh.part(r, m, far, "trim", 0xFFF0F2F6, false);
+        AirMesh.part(r, m, far, "skin", 0xFF1E2B4E, false);
+        AirMesh.part(r, m, far, "trim", 0xFFF2F5FA, false);
         AirMesh.crew(r, 6.6f, 9.1f, 17); AirMesh.crew(r, -6.6f, 9.1f, 17);
         AirMesh.badge(r, 11.9f, 6.4f, -7, 0.9f, 0xFF2050C0);
         AirMesh.tail(r, m, far, rot * 0.65f, 2.3f, 31, -62, 8);
         AirMesh.rotor(r, m, far, -rot, 1, 45.6f, -4, 4, 58, 4.4f, false);
+        // framed under-belly red/blue police strobe pod
         boolean f = (e.tickCount / 5) % 2 == 0;
-        CarRenderer.lamp(r, f ? 0xFFFF2020 : 0xFF501010, -5, 2.9f, 10, -2.4f, 3.9f, 13);
-        CarRenderer.lamp(r, f ? 0xFF101850 : 0xFF2050FF, 2.4f, 2.9f, 10, 5, 3.9f, 13);
-        CarRenderer.lamp(r, 0xFFE02020, -0.5f, 41, -70, 0.5f, 42, -68);
-        CarRenderer.box(r, "steel_bare", 0xFF50565E, -2, 2.4f, 19, 2, 4.4f, 24);      // searchlight under the nose
-        CarRenderer.lamp(r, e.beamOn() ? 0xFFFFFFE0 : 0xFF707060, -1.7f, 1.9f, 19.6f, 1.7f, 2.5f, 23.4f);
+        CarRenderer.box(r, "paint_dark", 0xFF1A1E24, -5.6f, 3.6f, 9.6f, 5.6f, 4.3f, 13.4f);
+        CarRenderer.box(r, "paint_dark", 0xFF1A1E24, -0.5f, 2.7f, 9.8f, 0.5f, 3.8f, 13.2f);
+        CarRenderer.lamp(r, f ? 0xFFFF2020 : 0xFF501010, -5.2f, 2.8f, 10.0f, -0.6f, 3.8f, 13.0f);
+        CarRenderer.lamp(r, f ? 0xFF101850 : 0xFF2050FF, 0.6f, 2.8f, 10.0f, 5.2f, 3.8f, 13.0f);
+        // tail fin anti-collision beacon housing + strobe
+        CarRenderer.box(r, "paint_dark", 0xFF242830, -0.8f, 40.3f, -70.4f, 0.8f, 41.1f, -67.6f);
+        CarRenderer.lamp(r, 0xFFE82020, -0.55f, 41.1f, -70.0f, 0.55f, 42.1f, -68.0f);
+        // chin Nightsun searchlight pod with gimbal bracket, cooling bezel, and lens
+        CarRenderer.box(r, "paint_dark", 0xFF22262E, -2.5f, 3.8f, 18.8f, 2.5f, 5.0f, 22.8f);
+        r.sprite("steel_bare").tint(0xFF424852).cylinder(2, 0, 2.7f, 21.0f, 2.0f, 4.8f, 10);
+        r.sprite("paint_dark").tint(0xFF1C2026).cylinder(2, 0, 2.7f, 23.5f, 2.2f, 0.8f, 10);
+        r.sprite("paint_white").tint(e.beamOn() ? 0xFFFFFFE8 : 0xFF686E74).glow(e.beamOn()).cylinder(2, 0, 2.7f, 23.85f, 1.7f, 0.3f, 10).glow(false);
+        // nose-mounted FLIR / EO gimbal camera turret under the chin
+        CarRenderer.box(r, "paint_dark", 0xFF1D2128, -2.0f, 4.4f, 25.0f, 2.0f, 5.6f, 27.4f);
+        CarRenderer.box(r, "steel_bare", 0xFF3A4048, -2.1f, 2.4f, 25.6f, -1.4f, 4.6f, 26.8f);
+        CarRenderer.box(r, "steel_bare", 0xFF3A4048, 1.4f, 2.4f, 25.6f, 2.1f, 4.6f, 26.8f);
+        r.sprite("paint_dark").tint(0xFF232830).cylinder(0, 0, 2.6f, 26.2f, 1.65f, 2.8f, 10);
+        r.sprite("glass").tint(0xE0182430).box(-1.0f, 1.9f, 27.6f, 1.0f, 3.3f, 27.95f);
+        r.sprite("control_screen").tint(0xFF4A7898).box(-0.7f, 2.2f, 27.85f, 0.2f, 3.0f, 28.05f);
+        r.noTint();
         AirMesh.part(r, m, far, "glass");
         r.pop();
     }

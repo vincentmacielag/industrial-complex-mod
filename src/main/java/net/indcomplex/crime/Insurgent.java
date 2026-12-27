@@ -123,6 +123,10 @@ public class Insurgent extends PathfinderMob {
     public void provoke(Player p) { provoked.put(p.getUUID(), level().getGameTime() + 2400); }
     boolean angryAt(Player p) { return provoked.getOrDefault(p.getUUID(), 0L) > level().getGameTime(); }
 
+    /** In a fight right now, with anyone or with this player. */
+    public boolean fighting(Player p) { return getTarget() != null || angryAt(p); }
+    public boolean menace() { return isAlive() && !role().equals("toll") && !getTags().contains("dsrt_f"); }
+
     boolean shouldAttack(LivingEntity e) {
         if (level().isClientSide || !e.isAlive()) return false;
         if (e instanceof Soldier) return isDust() && !role().equals("toll");          // the insurgents fight nation troops
@@ -151,7 +155,7 @@ public class Insurgent extends PathfinderMob {
             provoke(p);
             if (getTarget() == null) setTarget(p);
             for (Insurgent o : level().getEntitiesOfClass(Insurgent.class, getBoundingBox().inflate(22), o -> o != this && o.faction().equals(faction()))) { o.provoke(p); if (o.getTarget() == null) o.setTarget(p); }
-        }
+        } else if (r && !level().isClientSide && src.getEntity() instanceof LivingEntity le && getTarget() == null) setTarget(le);
         return r;
     }
 

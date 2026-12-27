@@ -197,12 +197,15 @@ public final class VehicleModel {
         r.pop();
     }
 
-    private static void satellite(RenderCtx r) {
-        r.sprite("copper_coil").tint(0xFFFFD878).box(-9, 170, -9, 9, 192, 9);        // bus in gold foil
-        r.noTint();
-        r.sprite("solar_blue").box(-11, 170, -7, -9.4f, 214, 7).box(9.4f, 170, -7, 11, 214, 7);   // folded panels
-        r.sprite("paint_light").cone(1, 0, 196, 0, 3, 8, 6, 14);                     // dish antenna
-        r.sprite("steel_bare").cylinder(1, 0, 203, 0, 0.5f, 10, 6);
+    /** 043: the satellite of the rocket being drawn, and the seconds since it was let go (-1 = still on the stage). Set by SpaceScene. */
+    static String satId = "comms_satellite";
+    static float satLoose = -1;
+    static void satellite(RenderCtx r) {
+        float away = Math.max(0, satLoose);
+        r.push().translate(0, 170 - net.indcomplex.client.satellite.SatelliteModels.STAND * 1.6f + away * 9, 0).scale(1.6f);
+        if (away > 0) r.rotate(1, away * 4, 0, 0, 0);
+        net.indcomplex.client.satellite.SatelliteModels.draw(r, satId, 5, Math.max(0, Math.min(1, (away - 2) / 6)), false);
+        r.pop();
     }
 
     /** Crew capsule on its trunk, origin at the fairing base: solar trunk, heat shield rim, white cone, windows, docking nose. */

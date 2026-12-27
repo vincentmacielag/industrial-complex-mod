@@ -43,7 +43,7 @@ public final class SitePowerCheck {
         for (int i = 0; i < 8; i++) anvil.add("tower_section");
         for (int i = 0; i < 4; i++) anvil.add("propellant_tank");
         total(r, "Anvil add-on", 98, kw(anvil.toArray(new String[0])));
-        total(r, "chip fab", 120, kw("crystal_puller", "wafer_line", "lithography_cell", "process_cluster", "assembly_test_line", "wafer_saw"));
+        total(r, "chip fab", 125, kw("quality_lab", "crystal_puller", "wafer_line", "lithography_cell", "process_cluster", "assembly_test_line", "wafer_saw"));
         total(r, "computer factory", 60, kw("computer_line", "burn_in_rack", "burn_in_rack", "smt_line"));
         total(r, "medicine works", 90, kw("pharma_reactor", "pharma_tablet_line", "pharma_blister_line", "pharma_qc_lab", "pharma_clean_room"));
         total(r, "machine shop", 30, kw("cnc_lathe", "cnc_mill", "quality_lab", "assembly_bay"));

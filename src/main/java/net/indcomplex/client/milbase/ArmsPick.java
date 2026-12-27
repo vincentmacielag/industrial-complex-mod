@@ -46,7 +46,7 @@ public final class ArmsPick extends FitScreen {
         Arms.Spot at = spots.get(Math.min(sel, spots.size() - 1));
         int y = py + 34;
         for (Weapon w : Weapon.values()) {
-            if (w != Weapon.NONE && w.spot != at.kind()) continue;
+            if (w != Weapon.NONE && w.spot != at.kind() || w == Weapon.SENTRY_5IN) continue;   // needs a standing roof or ground of its size
             boolean on = arms.get(building, at.id()) == w;
             button((on ? "[x] " : "[ ] ") + w.label + (w == Weapon.NONE ? "" : "  " + cost(BaseClient.price(w, false))), px + 144, y, W - 152, () -> { arms.set(building, at.id(), w); rebuildWidgets(); }).active = w == Weapon.NONE || known();
             y += 18;

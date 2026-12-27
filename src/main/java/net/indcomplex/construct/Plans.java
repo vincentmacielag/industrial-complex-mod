@@ -43,6 +43,7 @@ public final class Plans {
         public final Map<String, BlockPos> marks = new LinkedHashMap<>();
         public int x0 = Integer.MAX_VALUE, y0 = Integer.MAX_VALUE, z0 = Integer.MAX_VALUE, x1 = Integer.MIN_VALUE, y1 = Integer.MIN_VALUE, z1 = Integer.MIN_VALUE;
         public int floorY;
+        public final Map<BlockPos, BlockState> was = new HashMap<>();
         /** wall runs: ground height under each column of the centre line, kept so an upgrade does not measure its own wall */
         public final Map<Long, Integer> grounds = new HashMap<>();
         void put(BlockPos p, BlockState s) {
@@ -58,6 +59,7 @@ public final class Plans {
         final LinkedHashMap<BlockPos, BlockState> b = new LinkedHashMap<>();
         final List<BlockPos> gate = new ArrayList<>();
         final Map<String, BlockPos> marks = new LinkedHashMap<>();
+        final Map<BlockPos, BlockState> was = new HashMap<>();
         int w, d;
         void set(int x, int y, int z, BlockState s) { b.put(new BlockPos(x, y, z), s); }
         void set(int x, int y, int z, String fort) { set(x, y, z, FortBlocks.of(fort).defaultBlockState()); }
@@ -72,6 +74,48 @@ public final class Plans {
     public static int ground(ServerLevel lv, int x, int z) {
         lv.getChunk(x >> 4, z >> 4);
         return lv.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
+    }
+
+    /**
+     * Saved as the style of an order or a standing building: its blocks come from construct/fort2_*.json (tools/fort/gen_fort2.py).
+     * A fort piece saved with any other style is from before and keeps the first plans for good. A later generation gets a new number.
+     */
+    public static final int FORT2 = 4202;
+    /** The style a NEW order of this piece is saved with. */
+    public static int styleNow(Catalogue.Piece p, int style) { return p != null && p.fort() ? FORT2 : style; }
+    /** A second generation plan: its places for guards and weapons are {id, label, kind, x, y, z, raised, outside}. */
+    private record Fort2(Local plan, List<net.indcomplex.milbase.SpotTable.Local> spots) {}
+    private static final Map<String, Optional<Fort2>> FORT2S = new java.util.concurrent.ConcurrentHashMap<>();
+    private static Fort2 fort2(String id, int tier) {
+        return FORT2S.computeIfAbsent(id + "_t" + (tier + 1), n -> {
+            try (InputStream in = Plans.class.getClassLoader().getResourceAsStream("data/indcomplex/construct/fort2_" + n + ".json")) {
+                if (in == null) return Optional.empty();   // this piece has no second generation
+                JsonObject o = JsonParser.parseReader(new InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8)).getAsJsonObject();
+                List<BlockState> states = new ArrayList<>();
+                for (JsonElement e : o.getAsJsonArray("palette"))
+                    states.add(FortBlocks.map(net.minecraft.commands.arguments.blocks.BlockStateParser.parseForBlock(BuiltInRegistries.BLOCK.asLookup(), e.getAsString(), false).blockState()));
+                Local l = new Local();
+                l.w = o.get("w").getAsInt(); l.d = o.get("d").getAsInt();
+                JsonArray b = o.getAsJsonArray("blocks");
+                for (int i = 0; i < b.size(); i += 4) l.set(b.get(i).getAsInt(), b.get(i + 1).getAsInt(), b.get(i + 2).getAsInt(), states.get(b.get(i + 3).getAsInt()));
+                for (var e : o.getAsJsonObject("marks").entrySet()) l.marks.put(e.getKey(), pos(e.getValue().getAsJsonArray(), 0));
+                List<net.indcomplex.milbase.SpotTable.Local> spots = new ArrayList<>();
+                for (JsonElement e : o.getAsJsonArray("spots")) {
+                    JsonArray a = e.getAsJsonArray();
+                    spots.add(new net.indcomplex.milbase.SpotTable.Local(a.get(0).getAsString(), a.get(1).getAsString(), net.indcomplex.milbase.SpotKind.valueOf(a.get(2).getAsString()),
+                            new BlockPos(a.get(3).getAsInt(), a.get(4).getAsInt(), a.get(5).getAsInt()), Direction.SOUTH, a.get(6).getAsBoolean(), a.get(7).getAsBoolean()));
+                }
+                return Optional.of(new Fort2(l, List.copyOf(spots)));
+            } catch (Exception ex) {
+                IndComplex.LOG.error("[construct] bad fort plan {}", n, ex);
+                return Optional.empty();
+            }
+        }).orElse(null);
+    }
+    /** The places of a piece saved with this style, or null when they are the ones of the first plans. */
+    public static List<net.indcomplex.milbase.SpotTable.Local> spots(String id, int tier, int style) {
+        Fort2 f = style == FORT2 ? fort2(id, Math.max(0, Math.min(2, tier))) : null;
+        return f == null ? null : f.spots;
     }
 
     // ------------------------------------------------------------------ pieces
@@ -94,6 +138,7 @@ public final class Plans {
         BlockPos off = new BlockPos(dx, out.floorY, dz);
         for (var e : l.b.entrySet()) out.put(e.getKey().rotate(r).offset(off), e.getValue().rotate(r));
         for (BlockPos q : l.gate) out.gate.add(q.rotate(r).offset(off));
+        l.was.forEach((q, b) -> out.was.put(q.rotate(r).offset(off), b == null ? null : b.rotate(r)));
         l.marks.forEach((k, q) -> out.marks.put(k, q.rotate(r).offset(off)));
         return out;
     }
@@ -118,11 +163,52 @@ public final class Plans {
     private static final java.util.Map<String, int[]> SHIFT = new java.util.concurrent.ConcurrentHashMap<>();
 
     static Local local(Catalogue.Piece p, int tier, int style) {
+        Local l = drawn(p, tier, style);
+        if (l != null) decked(l);
+        return l;
+    }
+
+    static boolean green(BlockState s) {
+        return s.is(Blocks.GRASS_BLOCK) || s.is(Blocks.MOSS_BLOCK) || s.is(Blocks.DIRT) || s.is(Blocks.COARSE_DIRT) || s.is(Blocks.ROOTED_DIRT) || s.is(Blocks.PODZOL) || s.is(Blocks.MUD);
+    }
+    /** Can this cell be looked through from below? */
+    static boolean seen(BlockState under) {
+        return under == null || under.isAir() || !(under.getBlock() instanceof SlabBlock || under.getBlock() instanceof StairBlock) && !under.isSolidRender(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+    }
+
+    private static void decked(Local l) {
+        List<BlockPos> bare = new ArrayList<>();
+        l.b.forEach((q, s) -> { if (q.getY() > 0 && green(s) && seen(l.b.get(q.below()))) bare.add(q); });
+        if (bare.isEmpty()) return;
+        Map<Integer, Map<BlockState, Integer>> rows = new HashMap<>();
+        for (BlockPos q : bare) rows.putIfAbsent(q.getY(), new HashMap<>());
+        l.b.forEach((q, s) -> {
+            var row = rows.get(q.getY());
+            if (row != null && !green(s) && s.isSolidRender(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) row.merge(s, 1, Integer::sum);
+        });
+        for (BlockPos q : bare) {
+            BlockState deck = rows.get(q.getY()).entrySet().stream().max(Map.Entry.<BlockState, Integer>comparingByValue().thenComparing(e -> e.getKey().toString())).map(Map.Entry::getKey).orElse(Blocks.LIGHT_GRAY_CONCRETE.defaultBlockState());
+            BlockState old = l.b.put(q, deck);
+            l.was.put(q, old);
+            BlockState over = l.b.get(q.above());
+            if (over != null && !over.isAir() && !(over.getBlock() instanceof BushBlock)) continue;
+            l.was.put(q.above(), over);
+            l.b.put(q.above(), Blocks.MOSS_CARPET.defaultBlockState());
+        }
+    }
+
+    private static Local drawn(Catalogue.Piece p, int tier, int style) {
         tier = Math.max(0, Math.min(tier, p.tiers() - 1));
         Local look = Looks.local(p.id(), style);
         if (look != null) return look;
         if (Halls.is(p.id())) return Halls.local(p.id());
         if (p.fort()) {
+            Fort2 now = style == FORT2 ? fort2(p.id(), tier) : null;
+            if (now != null) {   // callers may change their copy
+                Local l = new Local();
+                l.b.putAll(now.plan.b); l.marks.putAll(now.plan.marks); l.w = now.plan.w; l.d = now.plan.d;
+                return l;
+            }
             String id = p.id().equals("gate") ? new String[]{"fence_gate", "twall_gate", "hesco_gate"}[tier] : p.id();
             Local t = template(id, tier);
             if (t == null) t = p.id().equals("gate") ? gateFallback(new String[]{"fence", "twall", "hesco"}[tier], tier) : fallback(p.id(), tier);
@@ -257,7 +343,7 @@ public final class Plans {
     // ------------------------------------------------------------------ templates
     private static final Map<String, Optional<Local>> CACHE = new HashMap<>();
     private static JsonObject sizes;
-    public static void reset() { CACHE.clear(); sizes = null; }
+    public static void reset() { CACHE.clear(); FORT2S.clear(); SHIFT.clear(); sizes = null; }
 
     static Local template(String id, int tier) {
         if (id.equals("barracks")) return barracks(tier);

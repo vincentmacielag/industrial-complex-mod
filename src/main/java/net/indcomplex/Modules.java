@@ -107,6 +107,7 @@ public final class Modules {
         net.indcomplex.factions.GroundMend.init();
         net.neoforged.neoforge.common.NeoForge.EVENT_BUS.addListener((net.neoforged.neoforge.event.tick.ServerTickEvent.Post e) -> net.indcomplex.fort.FortOrders.tick(e.getServer()));
         net.indcomplex.group.GroupModule.init(modBus);
+        net.indcomplex.chain.ChainModule.init(modBus);
         net.indcomplex.chips.Chips.init(modBus);
         net.indcomplex.marine.Marine.init(modBus);
         net.indcomplex.command.Command.init(modBus);
@@ -132,6 +133,8 @@ public final class Modules {
         net.indcomplex.turnkey.power.SitePowerModule.init(modBus);
         net.indcomplex.turnkey.install.InstallModule.init(modBus);
         net.indcomplex.turnkey.launch.LaunchModule.init(modBus);
+        net.indcomplex.turnkey.milbase.MilBaseBuildModule.init(modBus);   // 043 milbases: selectable-layout military base & defense add-on builder
+        net.indcomplex.turnkey.yard.CoastalYardModule.init(modBus);   // 043 coastal yard: buildable player shipyard & naval port on any owned coastline
         // 042 milbase: below
         net.indcomplex.milbase.MilBase.init(modBus);
         net.indcomplex.hq.my.MyModule.init(modBus);
@@ -146,6 +149,7 @@ public final class Modules {
         net.indcomplex.space.science.Science.init(modBus);
         net.indcomplex.rides.Rides.init(modBus);
         net.indcomplex.goods.Goods.init(modBus);   // workholding, drill, shop and home goods, medical gear
+        net.indcomplex.satellite.Satellites.init();   // 043
         net.indcomplex.machine.PlateMill.init();
         net.indcomplex.plants.Plants.init(modBus);
         net.indcomplex.venue.Venues.init();
@@ -168,6 +172,12 @@ public final class Modules {
         net.indcomplex.minemgmt.MineMgmt.init(modBus);
         net.indcomplex.world.TerrainMend.init(); // repair of named places in open country
         net.indcomplex.airdef.AirDef.init(modBus);   // 042: radars, missile battery, control center
+        // 043 jets: below
+        net.indcomplex.aircombat.AirCombat.init(modBus);   // 043 jets: lock, flares, stealth, parked jets
+        net.indcomplex.defense.industry.DefenseIndustry.init(modBus);   // 043 defense_industry: components, machines, plants, crews, bloc twins, contracts
+        net.indcomplex.aegis.AegisModule.init(modBus);   // 043 aegis: CEC datalink, BVR radar & missiles, LRASM/JASSM
+        net.indcomplex.turnkey.aegis.AegisAshoreModule.init(modBus);   // 043 aegis ashore: buildable coastal defense station
+        net.indcomplex.groundpatrol.GroundPatrolModule.init(modBus);   // 043 ground patrol: stationed & patrolling facility vehicles
         net.indcomplex.Links.init(); // stays last
     }
 }

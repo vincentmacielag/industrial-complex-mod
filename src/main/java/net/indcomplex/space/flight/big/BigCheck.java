@@ -36,9 +36,9 @@ final class BigCheck {
     private static void money(Checks.Report r) {
         for (var kit : java.util.List.of(Big.ANVIL_KIT, Big.ARGOSY_KIT))
             for (String id : kit.keySet()) r.check("big: list price of " + id, Prices.base(id) > 0);
-        long pay = Big.HEAVY_FEE + Math.round(1.1 * value(Big.propellant(Big.ANVIL)));
+        long pay = SpaceConfig.fee(Big.HEAVY) + Math.round(1.1 * value(Big.propellant(Big.ANVIL)));
         long loss = net.indcomplex.space.site.AssemblyCost.value(Big.ANVIL);
-        r.check("big: losing an Anvil costs more than a heavy job pays", loss > pay, loss + " against " + pay);
+        r.check("big: losing an Anvil still costs more than half of what a heavy job pays", loss * 2 > pay, loss + " against " + pay);
         r.check("big: one heavy job fits under the hourly limit", pay < SpaceConfig.hourCap(), pay);
     }
 

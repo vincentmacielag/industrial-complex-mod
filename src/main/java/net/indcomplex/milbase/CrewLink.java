@@ -63,6 +63,11 @@ public final class CrewLink {
         for (CrewMember m : CrewMember.LOADED) if (m.role() == role && serves(m, lv, center)) n++;
         return n;
     }
+    public static boolean radarCrew(ServerLevel lv, String holder) {
+        if (MilBase.on() && !holder.isEmpty()) for (CrewMember m : CrewMember.LOADED)
+            if (m.role() == CrewRole.RADAR && m.level() == lv && m.onDuty() && m.center() != null && holder.equals(net.indcomplex.airdef.AirDefServer.holder(lv, m.center()))) return true;
+        return false;
+    }
     private static boolean serves(CrewMember m, ServerLevel lv, BlockPos center) {
         if (m.level() != lv || !m.onDuty() || m.center() == null) return false;
         return m.center().equals(center) || m.center().distSqr(center) <= NEAR * NEAR && GuardSites.owns(lv, center, m.ownerId());
@@ -108,14 +113,14 @@ public final class CrewLink {
         }
         return best;
     }
-    /** 0 = in or at the control center hall, 1 = a command post, 2 = elsewhere. */
+    /** 0 = in or at the control center hall, 1 = a Security Office, 2 = elsewhere. */
     public static int rank(ServerLevel lv, BlockPos p) {
         int out = 2;
         for (ConstructData.Site s : ConstructData.get(lv).sites.values()) {
             if (s.wall || !s.done) continue;
             int far = Math.max(Math.abs(s.cx - p.getX()), Math.abs(s.cz - p.getZ()));
             if (s.what.equals("command_center_hall") && far <= 24) return 0;
-            if (s.what.equals("command_post") && far <= 8) out = 1;
+            if (s.what.equals("command_post") && (far <= 8 || p.getX() >= s.x0b && p.getX() <= s.x1b && p.getZ() >= s.z0b && p.getZ() <= s.z1b)) out = 1;
         }
         return out;
     }

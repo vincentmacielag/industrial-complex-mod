@@ -59,6 +59,12 @@ public final class Diplo {
         final Map<String, Integer> fin = new HashMap<>();         // nation -> times financed during the current war
         final Map<UUID, Mission> missions = new HashMap<>();
         String lastWar = "";
+        // 043 sides: saved alliance blocs, drift tracking, war alliance call, and one-time old-world migration
+        boolean blocMigrated;
+        final Map<String, Integer> alliance = new HashMap<>();    // nation -> +1 West, -1 East, 0 middle/outside
+        final Map<String, Integer> driftDays = new HashMap<>();   // consecutive days below 0 (leave) or above 40 (join)
+        String warAggressor = "";
+        long warStartDay = -1, warCallDay = -1, allianceDay = -1;
         static Rel get(ServerLevel ow) { return ow.getDataStorage().computeIfAbsent(new SavedData.Factory<>(Rel::new, Rel::load, null), "indcomplex_relations"); }
         static Rel load(CompoundTag t, HolderLookup.Provider r) {
             Rel x = new Rel();
@@ -66,6 +72,13 @@ public final class Diplo {
             CompoundTag b = t.getCompound("truce"); for (String k : b.getAllKeys()) x.truce.put(k, b.getLong(k));
             CompoundTag f = t.getCompound("fin"); for (String k : f.getAllKeys()) x.fin.put(k, f.getInt(k));
             x.lastWar = t.getString("lastWar");
+            x.blocMigrated = t.getBoolean("blocMig");
+            CompoundTag al = t.getCompound("alliance"); for (String k : al.getAllKeys()) x.alliance.put(k, al.getInt(k));
+            CompoundTag dr = t.getCompound("drift"); for (String k : dr.getAllKeys()) x.driftDays.put(k, dr.getInt(k));
+            x.warAggressor = t.getString("warAgg");
+            x.warStartDay = t.contains("warStart") ? t.getLong("warStart") : -1;
+            x.warCallDay = t.contains("warCall") ? t.getLong("warCall") : -1;
+            x.allianceDay = t.contains("allDay") ? t.getLong("allDay") : -1;
             CompoundTag ms = t.getCompound("missions");
             for (String u : ms.getAllKeys()) { CompoundTag m = ms.getCompound(u); try { x.missions.put(UUID.fromString(u), new Mission(m.getString("from"), m.getString("to"), m.getBoolean("peace"), m.getLong("dl"), m.contains("paused") ? m.getLong("paused") : -1)); } catch (Exception ignored) {} }
             CompoundTag rs = t.getCompound("reasons");
@@ -81,6 +94,11 @@ public final class Diplo {
             CompoundTag b = new CompoundTag(); for (var e : truce.entrySet()) b.putLong(e.getKey(), e.getValue()); t.put("truce", b);
             CompoundTag f = new CompoundTag(); for (var e : fin.entrySet()) f.putInt(e.getKey(), e.getValue()); t.put("fin", f);
             t.putString("lastWar", lastWar);
+            t.putBoolean("blocMig", blocMigrated);
+            CompoundTag al = new CompoundTag(); for (var e : alliance.entrySet()) al.putInt(e.getKey(), e.getValue()); t.put("alliance", al);
+            CompoundTag dr = new CompoundTag(); for (var e : driftDays.entrySet()) dr.putInt(e.getKey(), e.getValue()); t.put("drift", dr);
+            t.putString("warAgg", warAggressor);
+            t.putLong("warStart", warStartDay); t.putLong("warCall", warCallDay); t.putLong("allDay", allianceDay);
             CompoundTag ms = new CompoundTag();
             for (var e : missions.entrySet()) { CompoundTag m = new CompoundTag(); m.putString("from", e.getValue().from()); m.putString("to", e.getValue().to()); m.putBoolean("peace", e.getValue().peace()); m.putLong("dl", e.getValue().deadline()); if (e.getValue().paused() >= 0) m.putLong("paused", e.getValue().paused()); ms.put(e.getKey().toString(), m); }
             t.put("missions", ms);
@@ -92,29 +110,152 @@ public final class Diplo {
     }
 
     static String key(String a, String b) { return a.compareTo(b) < 0 ? a + "|" + b : b + "|" + a; }
-    /** Where a pair settles when nobody interferes: rivals tense, a few friendships, the rest neutral. */
-    static int baseline(String a, String b) {
-        if (DUST.equals(a) || DUST.equals(b)) {
-            String o = DUST.equals(a) ? b : a;
-            return switch (o) { case "red_mesa" -> -100; case "ostrand" -> -60; case "valemont" -> -35; case "verdant" -> -30; case "brinehold" -> -20; case "saltmarsh" -> 25; case "kaldera" -> -30; case "sunreach" -> -10; default -> 0; };
-        }
-        Nation na = Nation.get(a), nb = Nation.get(b);
-        if (na == null || nb == null) return 0;
-        if (Arrays.asList(na.rivals()).contains(b) || Arrays.asList(nb.rivals()).contains(a)) return -40;
+    /** Saved alliance (+1 West, -1 East, 0 middle/outside); leaders never change. */
+    static int allianceOf(Rel r, String id) {
+        if (id == null || DUST.equals(id)) return 0;
+        if (Sides.leads(id)) return Sides.defaultBloc(id);
+        return r == null ? Sides.defaultBloc(id) : r.alliance.getOrDefault(id, Sides.defaultBloc(id));
+    }
+    static int allianceOf(MinecraftServer s, String id) {
+        if (id == null || DUST.equals(id)) return 0;
+        if (Sides.leads(id) || s == null || s.overworld() == null) return Sides.defaultBloc(id);
+        return allianceOf(Rel.get(s.overworld()), id);
+    }
+    /** Pre-043 baseline, used once to shift standing worlds smoothly onto the alliance baselines. */
+    static int oldBaseline(String a, String b) {
+        if (DUST.equals(a) || DUST.equals(b)) return baseline(null, a, b);
         String k = key(a, b);
         return switch (k) {
             case "red_mesa|saltmarsh" -> 65;
             case "ironhaven|ostrand" -> 62;
             case "valemont|verdant" -> 30;
             case "brinehold|red_mesa" -> 20;
-            case "kaldera|sunreach", "ironhaven|kaldera" -> -40;
+            case "kaldera|sunreach", "ironhaven|kaldera", "ostrand|valemont", "ironhaven|valemont", "brinehold|ironhaven", "brinehold|saltmarsh", "red_mesa|verdant" -> -40;
             case "ironhaven|tarnfell", "sunreach|verdant" -> 25;
             default -> 0;
         };
     }
-    public static int relation(Rel r, String a, String b) { return r.rel.getOrDefault(key(a, b), baseline(a, b)); }
-    static void setRel(Rel r, String a, String b, int v) { r.rel.put(key(a, b), Math.max(-100, Math.min(100, v))); r.setDirty(); }
+    /** Where a pair settles when nobody interferes: allies +75, West/East leaders -50, other cross-bloc -35, middle -15 to either bloc. */
+    static int baseline(String a, String b) { return baseline(null, a, b); }
+    static int baseline(Rel r, String a, String b) {
+        if (DUST.equals(a) || DUST.equals(b)) {
+            String o = DUST.equals(a) ? b : a;
+            return switch (o) { case "red_mesa" -> -100; case "ostrand" -> -60; case "valemont" -> -35; case "verdant" -> -30; case "brinehold" -> -20; case "saltmarsh" -> 25; case "kaldera" -> -30; case "sunreach" -> -10; default -> 0; };
+        }
+        Nation na = Nation.get(a), nb = Nation.get(b);
+        if (na == null || nb == null) return 0;
+        int ba = allianceOf(r, a), bb = allianceOf(r, b);
+        if (ba != 0 && ba == bb) return 75;                                     // same alliance
+        if (ba != 0 && bb != 0 && ba == -bb) return Sides.leads(a) && Sides.leads(b) ? -50 : -35;
+        String k = key(a, b);
+        if (k.equals("red_mesa|saltmarsh")) return 65;
+        if (k.equals("brinehold|red_mesa")) return 20;
+        if (a.equals("tarnfell") || b.equals("tarnfell")) return 5;
+        if (Arrays.asList(na.rivals()).contains(b) || Arrays.asList(nb.rivals()).contains(a)) return -40;
+        if (a.equals("brinehold") && nb.coastal() || b.equals("brinehold") && na.coastal()) return -20;
+        boolean midA = a.equals("red_mesa") || a.equals("saltmarsh"), midB = b.equals("red_mesa") || b.equals("saltmarsh");
+        if (midA && bb != 0 || midB && ba != 0) return -15;                     // middle nations can fight either side
+        return 0;
+    }
+    /** One-time migration for existing worlds: shifts saved non-war pairs by (newBaseline - oldBaseline), clamped -90..90. */
+    static void migrateBlocs(MinecraftServer s, Rel r) {
+        if (r.blocMigrated) return;
+        r.blocMigrated = true;
+        if (!r.rel.isEmpty()) {
+            FactionData d = s == null ? null : Factions.data(s);
+            List<Nation> ns = Nation.list();
+            for (int i = 0; i < ns.size(); i++) for (int j = i + 1; j < ns.size(); j++) {
+                String a = ns.get(i).id(), b = ns.get(j).id(), k = key(a, b);
+                if (!r.rel.containsKey(k)) continue;
+                if (d != null && d.warBetween(a, b)) continue;
+                int cur = r.rel.get(k);
+                int shifted = Math.max(-90, Math.min(90, cur + baseline(r, a, b) - oldBaseline(a, b)));
+                int ba = allianceOf(r, a), bb = allianceOf(r, b);
+                if (ba != 0 && ba == bb) shifted = Math.max(-20, shifted);
+                r.rel.put(k, shifted);
+            }
+        }
+        r.setDirty();
+    }
+    public static int relation(Rel r, String a, String b) { return r.rel.getOrDefault(key(a, b), baseline(r, a, b)); }
+    static void setRel(Rel r, String a, String b, int v) {
+        int ba = allianceOf(r, a), bb = allianceOf(r, b);
+        int floor = ba != 0 && ba == bb ? -20 : -100;   // a bloc never fights itself
+        r.rel.put(key(a, b), Math.max(floor, Math.min(100, v)));
+        r.setDirty();
+    }
     static void addRel(Rel r, String a, String b, int d) { setRel(r, a, b, relation(r, a, b) + d); }
+    /** Called by Factions.startWar so alliance calls know who attacked whom. */
+    static void onWarStarted(MinecraftServer s, String aggressor, String defender) {
+        if (s == null || s.overworld() == null) return;
+        Rel r = Rel.get(s.overworld());
+        long day = net.indcomplex.core.Days.of(s.overworld());
+        r.warAggressor = aggressor == null ? "" : aggressor;
+        r.warStartDay = day;
+        r.warCallDay = day;
+        r.setDirty();
+        if (!Sides.on() || aggressor == null || defender == null) return;
+        int bd = allianceOf(r, defender), ba = allianceOf(r, aggressor);
+        if (bd == 0 || bd == ba) return;
+        List<String> allies = new ArrayList<>();
+        for (Nation n : Nation.list()) if (!n.id().equals(defender) && !n.id().equals(aggressor) && allianceOf(r, n.id()) == bd) allies.add(n.name());
+        if (!allies.isEmpty()) {
+            Hooks.postNews.post(s.overworld(), "war", Component.literal(String.join(" and ", allies) + " warned " + Nation.get(aggressor).name() + " over its attack on " + Nation.get(defender).name() + " (1 day to stand down)."), null);
+        }
+    }
+    /** Daily alliance call (allies of an attacked member escalate -20/day after 1 day) and dynamic alliance shifts (5 days <0 to leave, 10 days >40 to join). */
+    static void allianceStep(MinecraftServer s, FactionData d, Rel r, long day) {
+        if (!Sides.on()) return;
+        if (d.atWar() && !r.warAggressor.isEmpty() && day > r.warStartDay && day != r.warCallDay) {
+            String agg = r.warAggressor;
+            String def = d.warA.equals(agg) ? d.warB : d.warB.equals(agg) ? d.warA : "";
+            int bd = allianceOf(r, def), ba = allianceOf(r, agg);
+            if (!def.isEmpty() && bd != 0 && bd != ba) {
+                for (Nation n : Nation.list()) {
+                    String id = n.id();
+                    if (id.equals(def) || id.equals(agg) || id.equals("tarnfell")) continue;
+                    if (allianceOf(r, id) == bd) addRel(r, id, agg, -20);
+                }
+            }
+            r.warCallDay = day;
+            r.setDirty();
+        }
+        if (day == r.allianceDay) return;
+        r.allianceDay = day;
+        for (Nation n : Nation.list()) {
+            String id = n.id();
+            if (Sides.leads(id) || id.equals("tarnfell") || id.equals("brinehold")) continue;
+            int b = allianceOf(r, id);
+            if (b != 0) {
+                String leader = b > 0 ? "valemont" : "ostrand";
+                if (relation(r, id, leader) < 0) {
+                    int days = r.driftDays.merge("leave:" + id, 1, Integer::sum);
+                    if (days >= 5) {
+                        r.alliance.put(id, 0);
+                        r.driftDays.remove("leave:" + id);
+                        Hooks.postNews.post(s.overworld(), "town", Component.literal(n.name() + " has left the " + (b > 0 ? "Western" : "Eastern") + " alliance after days of strained ties with " + Nation.get(leader).name() + "."), null);
+                    }
+                } else r.driftDays.remove("leave:" + id);
+            } else {
+                int rw = relation(r, id, "valemont"), re = relation(r, id, "ostrand");
+                int target = rw > 40 && rw >= re ? 1 : re > 40 && re > rw ? -1 : 0;
+                if (target != 0) {
+                    String k = "join:" + id + ":" + target;
+                    r.driftDays.remove("join:" + id + ":" + (-target));
+                    int days = r.driftDays.merge(k, 1, Integer::sum);
+                    if (days >= 10) {
+                        r.alliance.put(id, target);
+                        r.driftDays.remove(k);
+                        Hooks.postNews.post(s.overworld(), "town", Component.literal(n.name() + " has joined the " + (target > 0 ? "Western" : "Eastern") + " alliance."), null);
+                    }
+                } else {
+                    r.driftDays.remove("join:" + id + ":1");
+                    r.driftDays.remove("join:" + id + ":-1");
+                }
+            }
+        }
+        r.setDirty();
+    }
     /** An attack on a player's site in b by a: war now, or (one war at a time) relations 30 worse. False = nothing changed. */
     public static boolean playerWar(MinecraftServer s, String a, String b) {
         if (!FactionConfig.WARS_ENABLED.get() || a.equals(b) || Nation.get(a) == null || Nation.get(b) == null) return false;
@@ -162,11 +303,12 @@ public final class Diplo {
     }
 
     /** Called from Factions.addStanding: remembers why standing changed (last 5 per player and nation). */
-    static void reason(ServerPlayer p, String nation, int delta, String why) {
+    static void reason(ServerPlayer p, String nation, int delta, String why) { reason(p.server, p.getUUID(), nation, delta, why); }
+    static void reason(MinecraftServer s, UUID who, String nation, int delta, String why) {
         try {
-            Rel r = Rel.get(p.server.overworld());
-            long day = net.indcomplex.core.Days.of(p.serverLevel());
-            List<String> l = r.reasons.computeIfAbsent(p.getUUID(), k -> new HashMap<>()).computeIfAbsent(nation, k -> new ArrayList<>());
+            Rel r = Rel.get(s.overworld());
+            long day = net.indcomplex.core.Days.of(s.overworld());
+            List<String> l = r.reasons.computeIfAbsent(who, k -> new HashMap<>()).computeIfAbsent(nation, k -> new ArrayList<>());
             l.add(0, (delta > 0 ? "+" : "") + delta + "  " + (why == null || why.isEmpty() ? "Changed" : why) + "  (day " + day + ")");
             while (l.size() > 5) l.remove(l.size() - 1);
             r.setDirty();
@@ -188,7 +330,9 @@ public final class Diplo {
         if (Factions.lastData == null || s.overworld() == null) return;
         FactionData d = Factions.data(s);
         Rel r = Rel.get(s.overworld());
+        migrateBlocs(s, r);
         long day = net.indcomplex.core.Days.of(s.overworld());
+        allianceStep(s, d, r, day);
         // war sync: a war that started or ended anywhere (random, command, truce) moves the numbers
         String now = d.atWar() ? key(d.warA, d.warB) : "";
         if (!now.equals(r.lastWar)) {
@@ -203,7 +347,7 @@ public final class Diplo {
         for (int i = 0; i < ids.size(); i++) for (int j = i + 1; j < ids.size(); j++) {
             String a = ids.get(i), b = ids.get(j);
             if (!now.isEmpty() && now.equals(key(a, b))) continue;
-            int v = relation(r, a, b), base = baseline(a, b);
+            int v = relation(r, a, b), base = baseline(r, a, b);
             if (isExtra(a) || isExtra(b)) { if (v != base && RNG.nextInt(3) == 0) setRel(r, a, b, v + (v < base ? 1 : -1)); continue; }
             if (v != base && RNG.nextInt(100) < 45 - (pol(a).aggression() + pol(b).aggression()) / 4) setRel(r, a, b, v + (v < base ? 1 : -1));
         }
@@ -239,6 +383,8 @@ public final class Diplo {
             for (int i = 0; i < ns.size(); i++) for (int j = i + 1; j < ns.size(); j++) {
                 String a = ns.get(i).id(), b = ns.get(j).id();
                 if (a.equals("tarnfell") || b.equals("tarnfell")) continue;   // armed neutral
+                int ba = allianceOf(r, a), bb = allianceOf(r, b);
+                if (ba != 0 && ba == bb) continue;   // a bloc never fights itself
                 if (relation(r, a, b) <= warLimit(a, b) && !truce(r, a, b, day)) { Factions.startWar(s, a, b); return; }
             }
         }
@@ -391,6 +537,7 @@ public final class Diplo {
     public static String sanctionedBy(ServerPlayer p, String nation) { return sanctioned(p, nation); }
     static String sanctioned(ServerPlayer p, String nation) {
         if (Nation.get(nation) == null || sellsToBoth(nation)) return null;
+        if (Sides.stage(p, nation) >= Sides.SANCTIONS) return Sides.bloc(p.server, nation) > 0 ? "ostrand" : "valemont";   // 043 sides
         try {
             if (nation.equals("tarnfell")) {   // the private banks freeze the accounts of anyone a nation has put on its sanction list (standing -60 or worse)
                 FactionData d0 = Factions.data(p.server);
@@ -425,7 +572,7 @@ public final class Diplo {
         if (po.aggression() >= 60) l.add("Warlike: border patrols meet unfriendly visitors; goes to war sooner.");
         if (po.aggression() <= 25) l.add("Peaceful: offers truces in wars; trade deals cost half.");
         if (id.equals("tarnfell") || id.equals("sunreach")) { /* no sanctions line */ }
-        else if (sellsToBoth(id)) l.add("Arms exporter: sells to both sides of a war, no standing lost with the enemy, never sanctions you.");
+        else if (sellsToBoth(id)) l.add("Arms exporter: sells to both sides of a war and never sanctions you, even when you arm the West.");
         else l.add("Sanctions: refuses shops and contracts to friends (40+) of nations it is at -50 with.");
         if (po.foreign().equals("Naval power") || po.foreign().equals("Opportunist")) l.add("Money talks: a gift also calls off angry guards, standing +9.");
         if (po.foreign().equals("Opportunist")) l.add("Changes sides: two war payments topple them.");
@@ -525,6 +672,7 @@ public final class Diplo {
 
     static void request(ServerPlayer p, String action, String a, String b) {
         if (action.equals("open")) { send(p, ""); return; }
+        if (action.startsWith("side_")) { send(p, Sides.act(p, action, a)); return; }   // 043 sides
         Act ac = act(action);
         if (ac == null) return;
         if (isExtra(a) || isExtra(b)) {
@@ -557,6 +705,7 @@ public final class Diplo {
         String msg;
         switch (action) {
             case "gift" -> {
+                if (Sides.noGifts(p, a)) { send(p, Sides.NO_GIFTS); return; }   // 043 sides
                 if (!Hooks.charge.charge(p, ac.cost(), "Gift to " + na.name())) { send(p, "You can't afford $" + ac.cost() + "."); return; }
                 boolean bribe = pol(a).foreign().equals("Naval power") || pol(a).foreign().equals("Opportunist");
                 Factions.addStanding(p, a, bribe ? 9 : 6, "Gift");
@@ -669,10 +818,15 @@ public final class Diplo {
             ListTag rs = new ListTag();
             for (String x : r.reasons.getOrDefault(p.getUUID(), Map.of()).getOrDefault(id, List.of())) rs.add(StringTag.valueOf(x));
             c.put("why", rs);
-            if (!extra) Embassy.tablet(p, id, c);
+            if (!extra) {
+                c.putInt("sideBloc", Sides.bloc(s, id));
+                c.putString("sideLabel", Sides.allianceLabel(s, id));
+                Embassy.tablet(p, id, c);
+            }
             nl.add(c);
         }
         t.put("nations", nl);
+        t.put("sides", Sides.page(p));   // 043 sides
         ListTag pl = new ListTag();
         for (ServerPlayer q : p.server.getPlayerList().getPlayers()) if (q != p && q.level() == p.level()) { CompoundTag c = new CompoundTag(); c.putString("n", q.getGameProfile().getName()); c.putInt("x", q.getBlockX()); c.putInt("z", q.getBlockZ()); pl.add(c); }
         t.put("pl", pl);

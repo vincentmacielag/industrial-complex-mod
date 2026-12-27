@@ -45,8 +45,17 @@ public final class MountMenu {
 
     private static void mount(ServerPlayer p, SpaceData d, BlockPos pos, String owner, String act, CompoundTag data) {
         Vehicle v = Assembly.claim(d, pos, owner);
+        // the rocket picked for an empty mount is kept with the mount, not only in the open screen
+        if (v == null && !Mission.type(d, pos, owner).isEmpty()) data.putString("type", Mission.type(d, pos, owner));
         if (act.equals("unload") || act.equals("dismantle") || act.equals("satback")) Hands.stopped.accept(p.server, pos);
-        if (big(d, pos, owner, v, data.getString("type")) && !act.equals("go") && !act.equals("abort")) {
+        boolean stack = big(d, pos, owner, v, data.getString("type"));
+        if (MountPlan.handles(act, data)) {
+            String said = MountPlan.act(p, d, pos, owner, v, stack, act, data);
+            String t = act.equals("pick") && !Mission.type(d, pos, owner).isEmpty() ? Mission.type(d, pos, owner) : stack ? Big.ANVIL : data.getString("type");
+            SpaceNet.send(p, new SpaceNet.MountState(pos, state(p, d, pos, owner, t, said, false)));
+            return;
+        }
+        if (stack && !act.equals("go") && !act.equals("abort")) {
             String said = bigAct(p, d, pos, owner, v, act, data);
             SpaceNet.send(p, new SpaceNet.MountState(pos, state(p, d, pos, owner, Big.ANVIL, said, act.equals("refresh"))));
             return;
@@ -67,15 +76,48 @@ public final class MountMenu {
             default -> "";
         };
         if (msg.isEmpty() && act.equals("test")) msg = "Static fire started: stand back and watch.";
-        if (msg.isEmpty() && act.equals("go")) msg = "Countdown started. Step at least 24 blocks away from the mount.";
+        if (msg.isEmpty() && act.equals("go")) msg = "Countdown started.";   // the next line on the screen says where to stand
         if (msg.isEmpty() && act.equals("abort")) msg = "Countdown stopped. Nothing was lost.";
         SpaceNet.send(p, new SpaceNet.MountState(pos, state(p, d, pos, owner, data.getString("type"), msg, act.equals("refresh"))));
     }
 
     private static boolean busy(SpaceData d, BlockPos pos, Vehicle v) { return v != null && (v.state == Vehicle.State.FLYING || d.activeFlightAt(pos) != null); }
 
+    public static CompoundTag consoleStep(ServerPlayer p, SpaceData d, BlockPos pos, String owner) {
+        CompoundTag t = new CompoundTag();
+        Vehicle v = Assembly.find(d, pos, owner);
+        if (v == null || v.state != Vehicle.State.READY || d.activeFlightAt(pos) != null) return t;
+        boolean big = Big.ANVIL.equals(v.type), some = false;
+        StringBuilder dry = new StringBuilder();
+        for (var e : (big ? Map.of(Kits.OXYGEN, Big.STACK_OXYGEN, Big.METHANE, Big.STACK_METHANE) : Kits.propellant(v.type)).entrySet()) {
+            int n = e.getValue() - (e.getKey().equals(Kits.OXYGEN) ? v.oxygen : e.getKey().equals(Big.METHANE) ? Big.methane(v) : v.kerosene), carry = p.getInventory().countItem(Assembly.item(e.getKey()));
+            if (n <= 0) continue;
+            dry.append(dry.isEmpty() ? "Still to load: " : ", ").append(n).append(' ').append(Assembly.itemName(e.getKey())).append(" (you carry ").append(carry).append(')');
+            some |= carry > 0;
+        }
+        boolean near = p.blockPosition().distSqr(pos) <= (double) SiteNumbers.USE_REACH * SiteNumbers.USE_REACH;
+        if (!dry.isEmpty()) {
+            t.putString("label", "Load propellant"); t.putString("act", some && near ? "load" : "");
+            t.putString("text", dry + (near ? some ? "." : ". Bedrock Builders sells it (Market tablet)." : ". Come within " + SiteNumbers.USE_REACH + " blocks of the mount to load it."));
+        } else if (!v.staticFired) { t.putString("label", "Static fire"); t.putString("act", "test"); t.putString("text", ""); }
+        return t;
+    }
+    /** The same load and static fire as on the mount screen, pressed at the console. The caller has checked the owner. */
+    public static String consoleAct(ServerPlayer p, SpaceData d, BlockPos pos, String owner, String act) {
+        Vehicle v = Assembly.find(d, pos, owner);
+        if (v == null) return "There is no rocket on this mount yet.";
+        if (d.activeFlightAt(pos) != null) return "Not during a countdown or flight.";
+        boolean big = Big.ANVIL.equals(v.type);
+        if (act.equals("load")) {
+            if (p.blockPosition().distSqr(pos) > (double) SiteNumbers.USE_REACH * SiteNumbers.USE_REACH || !p.serverLevel().isLoaded(pos)) return "Come within " + SiteNumbers.USE_REACH + " blocks of the mount to load it.";
+            return big ? bigLoad(Hands.of(p), d, v) : load(Hands.of(p), d, pos, v);
+        }
+        String no = big ? bigTest(p, d, pos, v) : !Assembly.on() ? Assembly.OFF : SpaceApi.launch.testFire(p, v.id, pos);
+        return no.isEmpty() ? "Static fire started. This page says how it went." : no;
+    }
+
     /** The rocket to put parts on: the one standing there, or a new record of the chosen type (not yet saved). */
-    private static Vehicle orNew(Vehicle v, BlockPos pos, String owner, String type) {
+    static Vehicle orNew(Vehicle v, BlockPos pos, String owner, String type) {
         if (v != null) return v;
         Vehicle n = new Vehicle();
         n.type = Kits.HERON.equals(type) ? Kits.HERON : Kits.CRICKET;
@@ -83,16 +125,16 @@ public final class MountMenu {
         n.mountPos = pos.immutable();
         return n;
     }
-    private static void keep(SpaceData d, Vehicle v) { d.vehicles.put(v.id, v); d.changed(); }
+    static void keep(SpaceData d, Vehicle v) { d.vehicles.put(v.id, v); d.changed(); }
 
     private static boolean big(SpaceData d, BlockPos pos, String owner, Vehicle v, String chosen) {
         if (v != null) return Big.ANVIL.equals(v.type);
         return Assembly.shipStands(d, pos, owner) || Big.ANVIL.equals(chosen) || chosen.isEmpty() && BigLaunch.inOrbit(d, pos, owner) != null;
     }
     /** The mount's Anvil, or a new record that is not yet saved. */
-    private static Vehicle anvil(Vehicle v, BlockPos pos, String owner) { return v != null ? v : fresh(Big.ANVIL, pos, owner); }
+    static Vehicle anvil(Vehicle v, BlockPos pos, String owner) { return v != null ? v : fresh(Big.ANVIL, pos, owner); }
     /** The Argosy that belongs here, or a new record that is not yet saved. */
-    private static Vehicle argosy(SpaceData d, BlockPos pos, String owner) {
+    static Vehicle argosy(SpaceData d, BlockPos pos, String owner) {
         Vehicle s = Assembly.shipFor(d, pos, owner);
         return s != null ? s : fresh(Big.ARGOSY, pos, owner);
     }
@@ -134,7 +176,7 @@ public final class MountMenu {
     }
 
     /** Saves both records as far as something is in them. The Anvil holds the mount, so a ship never stands without one. */
-    private static void keepStack(SpaceData d, BlockPos pos, Vehicle booster, Vehicle ship, boolean shipToo) {
+    static void keepStack(SpaceData d, BlockPos pos, Vehicle booster, Vehicle ship, boolean shipToo) {
         if (shipToo) { ship.mountPos = pos.immutable(); ship.restPos = null; keep(d, ship); }
         keep(d, booster);
     }
@@ -161,7 +203,7 @@ public final class MountMenu {
         int n = missing(p, into, id, "kit");
         if (unit <= 0 || n <= 0) return "Atlas Aerospace has nothing like that to send for this rocket.";
         long total = unit * n;
-        if (shown != total) return "The price changed to $" + String.format("%,d", total) + "; press Order again if that is fine.";
+        if (shown != total) return "The price changed to $" + String.format("%,d", total) + "; press the button again if that is fine.";
         if (!p.charge(total, "Atlas Aerospace: " + n + " " + Assembly.itemName(id))) return "That costs $" + String.format("%,d", total) + " and you can't afford it.";
         into.bought.putInt(id, into.bought.getInt(id) + n);
         Assembly.recountGrades(into, p.server.registryAccess());
@@ -348,7 +390,7 @@ public final class MountMenu {
         int n = missing(p, v, id, stage);
         if (unit <= 0 || n <= 0) return "Atlas Aerospace has nothing like that to send for this rocket.";
         long total = unit * n;
-        if (shown != total) return "The price changed to $" + String.format("%,d", total) + "; press Order again if that is fine.";
+        if (shown != total) return "The price changed to $" + String.format("%,d", total) + "; press the button again if that is fine.";
         if (!p.charge(total, "Atlas Aerospace: " + n + " " + Assembly.itemName(id))) return "That costs $" + String.format("%,d", total) + " and you can't afford it.";
         CompoundTag into = stage.equals("kit") ? v.bought : v.upperBought;
         into.putInt(id, into.getInt(id) + n);
@@ -501,7 +543,8 @@ public final class MountMenu {
         for (Assembly.Need n : Assembly.needs(d, pos, owner, shown.type)) {
             CompoundTag c = new CompoundTag();
             c.putBoolean("ok", n.ok());
-            c.putString("text", n.label() + " " + Math.min(n.have(), n.need()) + "/" + n.need() + (n.ok() || bigShown ? "" : " (" + n.text() + ", Hartmann)"));
+            c.putString("piece", n.piece());
+            c.putString("text", n.label() + " " + Math.min(n.have(), n.need()) + "/" + n.need() + (n.ok() || bigShown ? "" : " (" + n.text() + "; about $" + String.format("%,d", net.indcomplex.economy.Prices.base("indcomplex:" + n.piece())) + ")"));
             if (bigShown && !n.ok()) t.putString("siteHelp", "Hartmann sells the pieces: a tower of " + Tower.SECTIONS + " sections in one column " + Tower.MIN + " to " + Tower.MAX
                     + " blocks from the mount, " + Tower.ARMS + " arms on its 8th section; consoles, dishes and tanks within " + SiteNumbers.RANGE + " blocks.");
             pieces.add(c);
@@ -538,9 +581,14 @@ public final class MountMenu {
         for (Tag x : SpaceApi.launch.status(p.server, pos).getList("lines", Tag.TAG_STRING)) lines.add(x.copy());
         if (roof) lines.add(0, StringTag.valueOf("Warning: there is a roof over the mount."));
         t.put("lines", lines);
+        MountPlan.fill(p, d, pos, owner, v, shown, bigShown ? shipOf(d, pos, owner) : null, bigShown, t);
         return t;
     }
 
+    private static Vehicle shipOf(SpaceData d, BlockPos pos, String owner) {
+        Vehicle up = BigLaunch.inOrbit(d, pos, owner);
+        return up != null ? up : argosy(d, pos, owner);
+    }
     private static void bigState(ServerPlayer p, SpaceData d, BlockPos pos, String owner, Vehicle booster, CompoundTag t, ListTag kit) {
         Vehicle up = BigLaunch.inOrbit(d, pos, owner);
         Vehicle ship = up != null ? up : argosy(d, pos, owner);

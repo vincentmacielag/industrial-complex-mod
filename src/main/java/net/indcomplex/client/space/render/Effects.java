@@ -33,12 +33,17 @@ final class Effects {
             if (new Vec3(f.mountPos.getX(), f.mountPos.getY(), f.mountPos.getZ()).distanceTo(v.camera()) > 2 * Draw.GIVE_UP) continue;
             float day = Draw.daylight(v.partial());
             boolean big = net.indcomplex.space.Big.isProfile(f.profile);
+            // the ship first: the shared buffers keep block-textured models back until the very end, and a hull drawn over the
+            // entry heat wipes it off the tiles (and was itself missing wherever the heat had written depth)
+            if (big && BigFx.plasmaPower(f, p, t) > 0.01 && v.buffers() instanceof net.minecraft.client.renderer.MultiBufferSource.BufferSource all)
+                all.endBatch(net.minecraft.client.renderer.RenderType.entityCutout(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS));
             if (big) BigFx.draw((where, size, argb) -> Draw.puff(v, where, size, argb), f, p, t, day);
             for (int i = 0; big && i < p.bodies(f); i++) {
                 Pose on = p.poseAt(f, i, t);
                 if (!on.visible()) continue;
                 SpaceScene.toBody(v, on);
                 BigFx.onBody(Draw.flames(v), f, p, i, t);
+                BigFx.plasma(Draw.heat(v), f, p, i, t, new org.joml.Matrix4f(v.pose().last().pose()).invertAffine().getTranslation(new org.joml.Vector3f()));
                 v.pose().popPose();
             }
             if (t < 0) { venting(v, f, t, day); continue; }
@@ -206,17 +211,20 @@ final class Effects {
         double since = t - oldest;
         float fade = (float) Math.min(1, 1 - (t - newest) / 300);
         boolean small = f.profile.equals(Profiles.HOP);
-        int count = small ? 50 : 130;
+        boolean active = t - newest < 14;
+        int count = small ? 60 : 160;                    // rich overlapping water-deluge steam & smoke billows off the flame deflector
         for (int k = 0; k < count; k++) {
-            double a = hash(k) * Math.PI * 2, speed = 0.5 + hash(k + 100);
-            double wave = (since * 0.02 + hash(k + 200)) % 1.0;
+            double a = hash(k) * Math.PI * 2, speed = 0.55 + hash(k + 100) * 1.1;
+            double wave = (since * 0.022 + hash(k + 200)) % 1.0;
             if (since < 40 && wave > since / 40) continue;
-            double out = 2 + Math.sqrt(wave) * speed * (small ? 9 : 16);
-            // the mount sends it mostly out of the front and back of the flame trench
-            double sx = Math.cos(a), sz = Math.sin(a) * (pad ? 1 : 1.7);
-            Vec3 where = new Vec3(gx + sx * out, gy + 0.4 + wave * wave * (small ? 3 : 7) * hash(k + 300), gz + sz * out);
-            int colour = pad ? grey(0xBDB3A2, day) : grey(0xE4E2DE, day);       // dust on landing, steam at the mount
-            Draw.puff(v, where, (small ? 1.3 : 2.6) + wave * (small ? 3 : 5.5), argb(85 * fade * (1 - wave) + 10 * fade, colour));
+            double out = 2.0 + Math.sqrt(wave) * speed * (small ? 10 : 19);
+            // the mount sends it blasting out of the front and back of the flame trench
+            double sx = Math.cos(a), sz = Math.sin(a) * (pad ? 1 : 1.9);
+            Vec3 where = new Vec3(gx + sx * out, gy + 0.4 + wave * wave * (small ? 3.5 : 8.5) * hash(k + 300), gz + sz * out);
+            int baseCol = pad ? grey(0xBDB3A2, day) : grey(0xEFECE8, day);       // dust on landing, bright deluge steam at the mount
+            // warm golden-orange under-lit fire glow inside the trench mouth while the engines are actively firing
+            int colour = (!pad && active && wave < 0.28) ? VehicleModel.mix(0xFFAA44, baseCol, (float) (wave / 0.28)) : baseCol;
+            Draw.puff(v, where, (small ? 1.4 : 2.8) + wave * (small ? 3.4 : 6.4), argb(100 * fade * (1 - wave) + 12 * fade, colour));
         }
     }
 

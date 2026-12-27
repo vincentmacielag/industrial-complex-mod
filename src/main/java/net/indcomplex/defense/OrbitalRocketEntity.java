@@ -33,6 +33,7 @@ public class OrbitalRocketEntity extends Entity {
     private static final EntityDataAccessor<Integer> AGE = SynchedEntityData.defineId(OrbitalRocketEntity.class, EntityDataSerializers.INT);
     private ItemStack payload = ItemStack.EMPTY;
     private UUID owner;
+    public UUID owner() { return owner; }
     private double startY, ceiling;
 
     public OrbitalRocketEntity(EntityType<?> type, Level level) {

@@ -29,18 +29,23 @@ import java.util.*;
  */
 public final class Gate {
     private Gate() {}
-    public static final String FIREARMS = "firearms", AMMO = "ammo";
+    public static final String FIREARMS = "firearms", AMMO = "ammo",
+            DEFENSE_WEST = "defense_west", DEFENSE_EAST = "defense_east";
+    public static final long DEFENSE_LICENSE_PRICE = 50_000L;
+    public static final int DEFENSE_LICENSE_STANDING = 10;
 
     /** Output item paths that need the Firearms Manufacturing License (guns and the controlled parts of a gun). */
     public static final Set<String> FIREARM_ITEMS = new HashSet<>(List.of(
             "pistol_barrel", "rifle_barrel", "receiver", "pistol_slide", "trigger_group", "hardened_barrel", "rpg_launcher",
             "rifled_barrel", "bolt_carrier", "firing_pin_set", "magazine_body",
-            "manpads", "heavy_mg_50cal"));
+            "manpads", "heavy_mg_50cal",
+            "manpads_e", "heavy_mg_e"));
     /** Output item paths that need the Ammunition License. */
     public static final Set<String> AMMO_ITEMS = new HashSet<>(List.of(
             "cartridge_case", "pistol_ammo", "rifle_ammo", "shotgun_shells", "rail_slug", "magnum_ammo", "sniper_ammo",
             "primer_cup", "bullet_projectile", "primed_case", "military_ammo_crate",
-            "bmg_ammo", "grenade_40mm", "ammo_belt", "ammo_can_50", "manpads_missile"));
+            "bmg_ammo", "grenade_40mm", "ammo_belt", "ammo_can_50", "manpads_missile",
+            "short_missile_e"));
     static {
         for (net.indcomplex.defense.GunType g : net.indcomplex.defense.GunType.values()) FIREARM_ITEMS.add(g.id);
     }
@@ -60,7 +65,24 @@ public final class Gate {
         return v.isEmpty() ? null : v;
     }
     public static String itemKind(String path) { return FIREARM_ITEMS.contains(path) ? FIREARMS : AMMO_ITEMS.contains(path) ? AMMO : null; }
-    public static String licenseName(String kind) { return kind.equals(FIREARMS) ? "Firearms Manufacturing License" : "Ammunition License"; }
+    public static String licenseName(String kind) {
+        return switch (kind) {
+            case FIREARMS -> "Firearms Manufacturing License";
+            case AMMO -> "Ammunition License";
+            case DEFENSE_WEST -> "Western Defense License";
+            case DEFENSE_EAST -> "Eastern Defense License";
+            default -> kind;
+        };
+    }
+    /** 043 defense_industry: issuing nation of a bloc defense license. */
+    public static String defenseNation(String kind) {
+        return DEFENSE_WEST.equals(kind) ? "valemont" : DEFENSE_EAST.equals(kind) ? "ostrand" : null;
+    }
+    public static boolean hasDefenseLicense(net.minecraft.server.MinecraftServer s, UUID who, int bloc) {
+        if (bloc == 0) return true;
+        String kind = bloc > 0 ? DEFENSE_WEST : DEFENSE_EAST;
+        return LicData.get(s).has(who, kind, defenseNation(kind));
+    }
 
     private static String key(ServerLevel lv, BlockPos p) { return lv.dimension().location() + "|" + p.getX() + "," + p.getY() + "," + p.getZ(); }
     public static String nationAt(ServerLevel lv, BlockPos p) { try { return Hooks.nationAt.at(lv, p); } catch (Throwable t) { return null; } }
@@ -105,6 +127,7 @@ public final class Gate {
     private static final Map<String, Long> PRICE = Map.of("red_mesa", 12000L, "saltmarsh", 15000L, "brinehold", 16000L, "verdant", 20000L, "kaldera", 22000L,
             "tarnfell", 25000L, "ostrand", 28000L, "ironhaven", 30000L, "sunreach", 38000L, "valemont", 45000L);
     public static long price(String kind, String nation) {
+        if (DEFENSE_WEST.equals(kind) || DEFENSE_EAST.equals(kind)) return DEFENSE_LICENSE_PRICE;
         long base = PRICE.getOrDefault(nation, 30000L);
         return kind.equals(AMMO) ? Math.round(base * 0.4) : base;
     }

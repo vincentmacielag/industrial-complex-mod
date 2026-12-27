@@ -11,6 +11,7 @@ package net.indcomplex.client.turnkey.install;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.indcomplex.IndComplex;
+import net.indcomplex.economy.Money;
 import net.indcomplex.turnkey.install.InstallNet;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -23,8 +24,15 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -32,6 +40,7 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.InputEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.common.NeoForge;
 
@@ -46,9 +55,11 @@ public final class InstallClient {
         InstallNet.clientHandler = (kind, data) -> Minecraft.getInstance().execute(() -> {
             if (kind.equals("marks")) marks = data.getList("marks", Tag.TAG_COMPOUND);
             else if (Minecraft.getInstance().screen instanceof EquipScreen s) s.got(data);
+            else if (Minecraft.getInstance().screen instanceof SpotScreen s) s.got(data);
         });
         NeoForge.EVENT_BUS.addListener(InstallClient::draw);
         NeoForge.EVENT_BUS.addListener(InstallClient::name);
+        NeoForge.EVENT_BUS.addListener(InstallClient::use);
         NeoForge.EVENT_BUS.addListener((ClientPlayerNetworkEvent.LoggingOut ev) -> marks = new ListTag());
     }
 
@@ -84,19 +95,51 @@ public final class InstallClient {
         buffers.endBatch(RenderType.lines());
     }
 
-    private static void name(ClientTickEvent.Post e) {
+    private static CompoundTag aimed() {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null || mc.screen != null || marks.isEmpty() || !overworld() || mc.player.tickCount % 10 != 0) return;
+        if (mc.player == null || mc.level == null || marks.isEmpty() || !overworld()) return null;
         Vec3 from = mc.player.getEyePosition(), to = from.add(mc.player.getViewVector(1f).scale(8));
+        var hit = mc.level.clip(new ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, mc.player));
+        double most = hit.getType() == HitResult.Type.MISS ? 64 : hit.getLocation().distanceToSqr(from) + 0.2;
+        CompoundTag best = null;
         for (Tag t : marks) {
             CompoundTag m = (CompoundTag) t;
-            // the lowest layer only, or a tall spot would name itself from half the hall
             AABB b = box(m);
-            if (new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + 1, b.maxZ).clip(from, to).isEmpty()) continue;
-            String item = BuiltInRegistries.BLOCK.get(ResourceLocation.parse(m.getString("item"))).getName().getString();
-            mc.player.displayClientMessage(Component.literal(m.getInt("k") == 2 ? "Spot for the " + item + ": paid for, the crew installs it"
-                    : "Spot for " + item + ": place it by hand or buy it on the Equipment page (Sites)"), true);
-            return;
+            b = new AABB(b.minX, b.minY, b.minZ, b.maxX, b.minY + 1, b.maxZ);
+            double d = b.contains(from) ? 0 : b.clip(from, to).map(from::distanceToSqr).orElse(1e9);
+            if (d < most) { most = d; best = m; }
         }
+        return best;
+    }
+    static String item(CompoundTag m) { return BuiltInRegistries.BLOCK.get(ResourceLocation.parse(m.getString("item"))).getName().getString(); }
+
+    private static void name(ClientTickEvent.Post e) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.screen != null || mc.player.tickCount % 10 != 0) return;
+        CompoundTag m = aimed();
+        if (m == null) return;
+        mc.player.displayClientMessage(Component.literal(m.getInt("k") == 2 ? item(m) + " goes here. It is paid, the crew installs it."
+                : (m.getBoolean("needed") ? "" : "Optional: ") + item(m) + " goes here. Right-click to buy it, " + Money.fmt(m.getLong("price"))), true);
+    }
+
+    /** Right-click on an empty spot: the small window. The item itself in hand is placed, and doors, chests and machines behind the spot still open. */
+    private static void use(InputEvent.InteractionKeyMappingTriggered e) {
+        Minecraft mc = Minecraft.getInstance();
+        if (!e.isUseItem() || mc.player == null || mc.screen != null || mc.player.isSecondaryUseActive() || mc.hitResult instanceof EntityHitResult) return;
+        CompoundTag m = aimed();
+        if (m == null) return;
+        String want = m.getString("item");
+        for (InteractionHand h : InteractionHand.values())
+            if (mc.player.getItemInHand(h).getItem() instanceof BlockItem b) {
+                String has = BuiltInRegistries.BLOCK.getKey(b.getBlock()).toString();
+                if (has.equals(want) || has.startsWith("indcomplex:gen_") && want.startsWith("indcomplex:gen_")) return;
+            }
+        if (mc.hitResult instanceof BlockHitResult hit && hit.getType() == HitResult.Type.BLOCK) {
+            var st = mc.level.getBlockState(hit.getBlockPos());
+            if (st.hasBlockEntity() || st.getMenuProvider(mc.level, hit.getBlockPos()) != null || st.hasProperty(BlockStateProperties.OPEN) || st.hasProperty(BlockStateProperties.POWERED)) return;
+        }
+        e.setSwingHand(false);
+        e.setCanceled(true);
+        if (e.getHand() == InteractionHand.MAIN_HAND) mc.setScreen(new SpotScreen(m));
     }
 }

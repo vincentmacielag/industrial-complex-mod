@@ -33,7 +33,14 @@ public final class EquipScreen extends FitScreen {
     /** the card whose button was pressed last: a refusal is shown on it */
     private String last = "";
 
+    private String focus = "", framed = "";
+
     private EquipScreen(String key) { super(Component.literal("Equipment")); first = key; }
+    public static void open(String key, String spot) {
+        EquipScreen s = new EquipScreen(key);
+        s.focus = spot;
+        Minecraft.getInstance().setScreen(s);
+    }
 
     public static void open(String key) {
         Minecraft.getInstance().setScreen(new EquipScreen(key));
@@ -45,14 +52,14 @@ public final class EquipScreen extends FitScreen {
     @Override public void tick() { if (++ticks % 40 == 0) ask("refresh", new CompoundTag()); }
 
     private void ask(String action, CompoundTag d) {
-        if (!d.contains("key")) d.putString("key", page.contains("key") ? page.getString("key") : first);
+        if (!d.contains("key")) d.putString("key", page.contains("key") ? page.getString("key") : page.contains("asked") ? page.getString("asked") : first);
         d.putBoolean("gens", gens);
         PacketDistributor.sendToServer(new InstallNet.Req(action, d));
     }
     void got(CompoundTag t) {
         if (!t.getString("key").equals(page.getString("key"))) {
             scroll = 0;
-            if (page.contains("key")) { say = ""; last = ""; ui.forget(); }
+            if (page.contains("key")) { say = ""; last = ""; framed = ""; ui.forget(); }
         }
         if (!t.getString("say").isEmpty()) { say = t.getString("say"); ui.answered(); }
         page = t;
@@ -90,15 +97,17 @@ public final class EquipScreen extends FitScreen {
         ui.button(g, font, x + w - 114, y + 18, 114, 15, (gens ? "[x]" : "[ ]") + " Own generators", true, TXT, mx, my,
                 () -> { gens = !gens; ui.forget(); ask("refresh", new CompoundTag()); });
         String power = page.getString("power");
-        text(g, font, power.isEmpty() ? "Without own generators the site runs on the town grid." : "Power: " + power, x, y + 36, w, 2, DIM);
+        int told = text(g, font, power.isEmpty() ? "Without own generators the site runs on the town grid." : "Power: " + power, x, y + 36, w, 4, DIM);
 
-        int top = y + TOP, end = y + BOTTOM, shown = end - top;
+        int top = Math.max(y + TOP, y + 38 + told), end = y + BOTTOM, shown = end - top;
         scroll = Math.max(0, Math.min(scroll, content - shown));
         int row = top - scroll;
         clip(g, x, top, x + w, end);
         ui.clip(top, end);
         boolean inside = my >= top && my < end;
+        int want = -1;
         boolean on = page.getBoolean("on");
+        if (page.contains("why")) for (var l : font.split(Component.literal(page.getString("why")), w)) { g.drawString(font, l, x, row, WARN, false); row += 10; }
         String off = on ? "" : "The equipment service is switched off.";
         for (Tag t : page.getList("packs", Tag.TAG_COMPOUND)) {
             CompoundTag p = (CompoundTag) t;
@@ -109,14 +118,16 @@ public final class EquipScreen extends FitScreen {
             String sub = left > 0 ? n + " fit, " + left + " have no free spot and are not charged." : n == 0 ? "Nothing left to buy." : "Everything this building needs: " + n + " items.";
             row = card(g, x, row, w, p.getString("label") + " package", sub, "pack:" + set, n == 0 && left == 0 ? "Complete" : "Buy all", n == 0 ? 0 : total,
                     n == 0 ? "" : off, on && n > 0, p.getLong("list"), p.getLong("fee"), inside, mx, my,
-                    () -> { CompoundTag d = new CompoundTag(); d.putString("set", set); ask("pack", d); });
+                    () -> { CompoundTag d = new CompoundTag(); d.putString("set", set); d.putLong("shown", total); ask("pack", d); });
         }
         for (Tag t : page.getList("spots", Tag.TAG_COMPOUND)) {
             CompoundTag s = (CompoundTag) t;
             String state = s.getString("state"), id = s.getString("id"), why = s.getString("why");
-            String name = s.getString("name") + (!s.getBoolean("needed") ? " (optional)" : s.getBoolean("inset") ? " (" + s.getString("set") + ")" : "");
+            String name = s.getString("name") + (s.getBoolean("needed") && s.getBoolean("inset") ? " (" + s.getString("set") + ")" : "");
             long price = s.getLong("price"), fee = s.getLong("fee");
-            Runnable buy = () -> { CompoundTag d = new CompoundTag(); d.putString("spot", id); ask("buy", d); };
+            int from = row;
+            if (id.equals(focus)) want = row + scroll - top;
+            Runnable buy = () -> { CompoundTag d = new CompoundTag(); d.putString("spot", id); d.putLong("shown", price + fee); ask("buy", d); };
             switch (state) {
                 case "filled" -> row = card(g, x, row, w, name, "Installed.", "spot:" + id, "Installed", 0, "", false, 0, 0, inside, mx, my, buy);
                 case "ordered" -> {
@@ -129,13 +140,15 @@ public final class EquipScreen extends FitScreen {
                     row += 30;
                 }
                 case "blocked" -> row = card(g, x, row, w, name, why, "spot:" + id, "Buy", price + fee, "Something stands in its spot.", false, price, fee, inside, mx, my, buy);
-                case "no free place" -> row = card(g, x, row, w, name, "", "spot:" + id, "Buy", price + fee, "No free place in this building.", false, price, fee, inside, mx, my, buy);
-                default -> row = card(g, x, row, w, name, "One, set up by a crew.", "spot:" + id, "Buy", price + fee, off, on, price, fee, inside, mx, my, buy);
+                case "no free place" -> row = card(g, x, row, w, name, "", "spot:" + id, "Buy", price + fee, why.isEmpty() ? "No free place in this building." : why, false, price, fee, inside, mx, my, buy);
+                default -> row = card(g, x, row, w, name, (s.getBoolean("needed") ? "" : "Optional. ") + "One, set up by a crew.", "spot:" + id, "Buy", price + fee, off, on, price, fee, inside, mx, my, buy);
             }
+            if (id.equals(framed)) g.renderOutline(x, from, w, 28, ACC);
         }
         ui.unclip();
         g.disableScissor();
         content = row - (top - scroll);
+        if (want >= 0) { scroll = want; framed = focus; focus = ""; }
         if (content > shown) {
             int th = Math.max(10, shown * shown / content);
             int ty = top + (shown - th) * Math.min(scroll, content - shown) / (content - shown);

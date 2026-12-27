@@ -81,7 +81,9 @@ public final class Gunplay {
         for (int i = 0; i < g.pellets; i++) shootRay(p, level, eye, muzzle, look, g, spread, dmgMul, i == 0, supp, marks, any);
 
         if (!supp) {
-            level.sendParticles(ParticleTypes.SMOKE, muzzle.x, muzzle.y, muzzle.z, 2, 0.04, 0.04, 0.04, 0.006);
+            // the shooter's own client draws smoke at the real muzzle; this cloud would sit on the crosshair while aiming
+            for (net.minecraft.server.level.ServerPlayer o : level.players())
+                if (o != p) level.sendParticles(o, ParticleTypes.SMOKE, false, muzzle.x, muzzle.y, muzzle.z, 2, 0.04, 0.04, 0.04, 0.006);
             if (g == GunType.RAIL) level.sendParticles(ParticleTypes.ELECTRIC_SPARK, muzzle.x + look.x * 0.3, muzzle.y + look.y * 0.3, muzzle.z + look.z * 0.3, 4, 0.06, 0.06, 0.06, 0.12);
         }
         float vol = supp ? 0.22f : 1.0f;

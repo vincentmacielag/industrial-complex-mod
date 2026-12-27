@@ -135,7 +135,7 @@ final class AirSpotsCheck {
             boolean apart = true;
             for (int i = 0; i < 8; i++) for (int k = 0; k < i; k++) { BlockPos q = BlockPos.of(first[i]), o = BlockPos.of(first[k]); if (Math.max(Math.abs(q.getX() - o.getX()), Math.abs(q.getZ() - o.getZ())) < 17) apart = false; }
             r.check("no two numbers share ground", apart);
-            r.check("the page has the four things, prices and an account", page.getList("prices", Tag.TAG_COMPOUND).size() == 4 && !page.getList("pay", Tag.TAG_COMPOUND).isEmpty() && page.getList("list", Tag.TAG_COMPOUND).size() == 8);
+            r.check("the page has all air defense things, prices and an account", page.getList("prices", Tag.TAG_COMPOUND).size() == AirSpots.ITEMS.size() && !page.getList("pay", Tag.TAG_COMPOUND).isEmpty() && page.getList("list", Tag.TAG_COMPOUND).size() == 8);
 
             // money
             long price = AirSpots.price("radar_dish");

@@ -111,16 +111,19 @@ public final class AirDefModels {
             Level lv = be.getLevel();
             BlockState s = be.getBlockState();
             if (lv == null || !(s.getBlock() instanceof AirBigBlock b)) return;
-            boolean battery = b.what == AirBigBlock.What.BATTERY;
+            boolean battery = b.what == AirBigBlock.What.BATTERY || b.what == AirBigBlock.What.STOLB;
+            boolean eastern = b.what == AirBigBlock.What.STOLB || b.what == AirBigBlock.What.STOLB_RADAR;
             float front = s.getValue(AirBigBlock.FACING).toYRot();
             Pose p = POSES.computeIfAbsent(be, k -> new Pose());
-            ease(be, p, battery, front, lv.getGameTime() + pt);
+            ease(be, p, battery, eastern, front, lv.getGameTime() + pt);
             RenderCtx c = new RenderCtx(ps, buf, light);
             ps.pushPose();
             toFront(c, s);
             c.rotate(1, -90, 0, 0, 0);            // the truck meshes drive toward +x
             float local = 90 + front - p.yaw;     // the turning tops look along +z
-            if (battery) battery(c, local, p.tilt, be.canisters, be.state, lv.getGameTime(), be.since < 5 ? p.tube : -1, be.since + pt);
+            if (b.what == AirBigBlock.What.STOLB) stolb(c, p.tilt, be.canisters, be.state, lv.getGameTime(), be.since < 5 ? p.tube : -1, be.since + pt);
+            else if (b.what == AirBigBlock.What.STOLB_RADAR) stolbRadar(c, local, p.tilt, be.state, lv.getGameTime());
+            else if (battery) battery(c, local, p.tilt, be.canisters, be.state, lv.getGameTime(), be.since < 5 ? p.tube : -1, be.since + pt);
             else radar(c, local, p.tilt, be.state, lv.getGameTime());
             ps.popPose();
             if (battery && be.since != p.ticked) {
@@ -133,16 +136,18 @@ public final class AirDefModels {
         @Override public int getViewDistance() { return 160; }
     }
 
-    static void ease(AirUnitBE be, Pose p, boolean battery, float front, double now) {
+    static void ease(AirUnitBE be, Pose p, boolean battery, boolean eastern, float front, double now) {
         // stowed along the truck while it is switched off or takes new canisters
         boolean stow = be.state == AirTypes.State.OFF || battery && be.state == AirTypes.State.RELOADING;
-        float yaw = stow ? front : be.aimYaw, up = battery ? be.aimPitch == 0 ? -50 : Mth.clamp(be.aimPitch, -65, -20) : R_UP;
-        if (p.before >= 0 && be.canisters != p.before) for (int i = 0; i < 8; i++) if ((p.before & ~be.canisters & 1 << i) != 0) p.tube = i;
+        float yaw = stow || (battery && eastern) ? front : be.aimYaw;
+        float up = battery ? (eastern ? -90f : be.aimPitch == 0 ? -50 : Mth.clamp(be.aimPitch, -65, -20)) : R_UP;
+        int tubes = eastern ? 4 : 8;
+        if (p.before >= 0 && be.canisters != p.before) for (int i = 0; i < tubes; i++) if ((p.before & ~be.canisters & 1 << i) != 0) p.tube = i;
         p.before = be.canisters;
         if (p.time < 0 || now - p.time > 200 || now < p.time) { p.yaw = yaw; p.tilt = stow ? battery ? B_STOW : R_FOLD : up; p.time = now; return; }
         float dt = (float) (now - p.time);
         p.time = now;
-        float d = Mth.wrapDegrees(yaw - p.yaw), step = dt * (battery ? 3f : 1.2f);
+        float d = Mth.wrapDegrees(yaw - p.yaw), step = dt * (battery ? 3f : eastern ? 0.75f : 1.2f);
         // lies down only when it points along the truck, turns only when it is up
         float tilt = stow && Math.abs(d) < 3 ? battery ? B_STOW : R_FOLD : up;
         if (p.tilt < (battery ? B_STOW - 15 : -90) || !battery && p.tilt > R_UP - 6 || Math.abs(d) < 3) p.yaw += Mth.clamp(d * Math.min(1, dt * 0.25f), -step, step);
@@ -154,7 +159,7 @@ public final class AirDefModels {
         Mesh m = MeshDraw.pick("airdef_battery");
         boolean far = m != null && MeshDraw.far(c, 40);
         boolean slow = time % 20 < 10;
-        int lamp = switch (st) { case READY, COOLING -> 0xFF40FF60; case RELOADING -> slow ? 0xFFFFB030 : 0xFF5A4420; case EMPTY, NO_RADAR, NO_POWER -> 0xFFFF3020; default -> 0xFF6A6A60; };
+        int lamp = switch (st) { case READY, COOLING -> 0xFF40FF60; case RELOADING -> slow ? 0xFFFFB030 : 0xFF5A4420; case EMPTY, NO_RADAR, NO_POWER, NO_CREW -> 0xFFFF3020; default -> 0xFF6A6A60; };
         boolean lit = st != AirTypes.State.OFF && st != AirTypes.State.ASLEEP && (st != AirTypes.State.RELOADING || slow);
         if (m == null) truckBoxes(c, 88, 34, 54);
         else { MeshDraw.part(c, m, far, "base"); MeshDraw.part(c, m, far, "lamp", lamp, lit); }
@@ -209,6 +214,83 @@ public final class AirDefModels {
         c.sprite("glass").box(half - 26, 38, -21.3f, half - 8, 51, 21.3f).box(half - 1, 38, -19, half + 0.4f, 53, 19);
         c.sprite("rubber_black");
         for (float x : new float[]{half - 18, half - 46, -half + 21, -half + 46}) c.cylinder(2, x, 11.6f, -17, 11.6f, 8, 10).cylinder(2, x, 11.6f, 17, 11.6f, 8, 10);
+    }
+
+    /** 043 milbases: Eastern 8x8 olive-drab Stolb TEL truck with 4 upright cylindrical cold-launch tubes. */
+    private static void easternTruck(RenderCtx c, float half, float cabin, float top) {
+        int olive = 0xFF556347, darkOlive = 0xFF3C4733, steel = 0xFF4A4E52;
+        // Heavy 8x8 chassis & split eastern armored twin-window cab
+        c.sprite("paint_white").tint(olive)
+                .box(-half + 2, 22, -22, half - 30, 28, 22)
+                .box(half - 30, 12, -22, half + 2, 54, 22)
+                .box(cabin, 28, -20, half - 32, top, 20);
+        // Outrigger hydraulic stabilizer legs at rear & mid
+        c.sprite("paint_white").tint(darkOlive)
+                .box(-half + 4, 2, -27, -half + 14, 24, -21).box(-half + 4, 2, 21, -half + 14, 24, 27)
+                .box(half - 42, 2, -26, half - 34, 24, -21).box(half - 42, 2, 21, half - 34, 24, 26);
+        c.sprite("paint_white").tint(steel)
+                .box(-half + 2, 0, -29, -half + 16, 3, -20).box(-half + 2, 0, 20, -half + 16, 3, 29);
+        // Split flat windshield & side cab windows
+        c.sprite("glass").noTint()
+                .box(half + 1.5f, 36, -18, half + 2.5f, 49, -2)
+                .box(half + 1.5f, 36, 2, half + 2.5f, 49, 18)
+                .box(half - 24, 36, -22.4f, half - 8, 49, 22.4f);
+        // Heavy 8x8 tires (4 axles)
+        c.sprite("rubber_black").noTint();
+        for (float x : new float[]{half - 16, half - 46, -half + 48, -half + 18}) {
+            c.cylinder(2, x, 11.5f, -18, 12.2f, 8.5f, 12).cylinder(2, x, 11.5f, 18, 12.2f, 8.5f, 12);
+        }
+    }
+
+    static void stolb(RenderCtx c, float pitch, int canisters, AirTypes.State st, long time, int tube, float since) {
+        int olive = 0xFF556347, tubeCol = 0xFF49573D, bandCol = 0xFF2D3428;
+        boolean slow = time % 20 < 10;
+        int lamp = switch (st) { case READY, COOLING -> 0xFF40FF60; case RELOADING -> slow ? 0xFFFFB030 : 0xFF5A4420; case EMPTY, NO_RADAR, NO_POWER -> 0xFFFF3020; default -> 0xFF6A6A60; };
+        boolean lit = st != AirTypes.State.OFF && st != AirTypes.State.ASLEEP && (st != AirTypes.State.RELOADING || slow);
+        easternTruck(c, 88, 36, 52);
+        c.sprite("paint_white").tint(lamp).glow(lit).box(58, 54, -4, 62, 57, 4).glow(false).noTint();
+        // Rear erector cradle pivoting from flat (-4 deg) up to full vertical (-90 deg)
+        c.push().translate(-68, 28, 0).rotate(2, -(pitch + 90), 0, 0, 0);
+        c.sprite("paint_white").tint(bandCol).box(-12, 0, -22, 12, 14, 22);
+        float[] tz = {-15.5f, -5.2f, 5.2f, 15.5f};
+        for (int i = 0; i < 4; i++) {
+            float z = tz[i];
+            // Tall ribbed cylindrical launch tube (S-300/S-400 silhouette)
+            c.sprite("paint_white").tint(tubeCol).cylinder(1, 0, 58, z, 4.8f, 106, 12);
+            c.sprite("paint_white").tint(bandCol)
+                    .cylinder(1, 0, 18, z, 5.4f, 4, 12)
+                    .cylinder(1, 0, 58, z, 5.4f, 4, 12)
+                    .cylinder(1, 0, 96, z, 5.4f, 4, 12);
+            if ((canisters >> i & 1) != 0) {
+                c.sprite("paint_white").tint(0xFFB5B9A8).cylinder(1, 0, 111.5f, z, 4.4f, 2, 12);
+            }
+            if (i == tube) {
+                float f = Math.max(0.1f, 1 - since / 5f);
+                c.glow(true).sprite("flame").noTint()
+                        .box(-5 * f, 108, z - 5 * f, 5 * f, 112 + 44 * f, z + 5 * f)
+                        .box(-4 * f, -16 * f, z - 4 * f, 4 * f, 4, z + 4 * f);
+                c.glow(false);
+            }
+        }
+        c.noTint().pop();
+    }
+
+    static void stolbRadar(RenderCtx c, float local, float lean, AirTypes.State st, long time) {
+        int olive = 0xFF556347, darkOlive = 0xFF3C4733, dishCol = 0xFF637056;
+        boolean on = st == AirTypes.State.READY && time % 40 < 10;
+        easternTruck(c, 80, 8, 50);
+        c.sprite("paint_white").tint(on ? 0xFFFF4030 : 0xFF5A2020).glow(on).box(46, 54, -4, 50, 57, 4).glow(false).noTint();
+        // Elevated mast + rotating eastern clamshell/tombstone engagement radar
+        c.push().translate(R_AXIS, 0, 0).rotate(1, local, 0, 0, 0);
+        c.sprite("paint_white").tint(darkOlive)
+                .box(-14, 28, -14, 14, 42, 14)
+                .box(-8, 42, -8, 8, 72, 8);   // elevated radar mast
+        c.rotate(0, lean, 0, 72, 0);
+        c.sprite("paint_white").tint(dishCol).box(-26, 60, -6, 26, 106, 4);
+        c.sprite("vent_grille").tint(0xFF8EA07E).box(-22, 66, 4, 22, 102, 5.2f);
+        // Feed horn boom sticking out in front of the reflector
+        c.sprite("paint_white").tint(darkOlive).box(-3, 76, 4, 3, 82, 22).box(-6, 74, 20, 6, 84, 26);
+        c.noTint().pop();
     }
 
     /** Back-blast behind the box, rolling along the ground, and smoke from the mouth. Once a tick, on the client only. */
@@ -319,6 +401,29 @@ public final class AirDefModels {
                 lv.addAlwaysVisibleParticle(i == 0 ? ParticleTypes.FLAME : i == 2 ? ParticleTypes.CAMPFIRE_COSY_SMOKE : ParticleTypes.CLOUD, true, e.getX() - v.x * q, e.getY() + 0.25 - v.y * q, e.getZ() - v.z * q, 0, 0.005, 0);
             }
         }
+    }
+    /** 043: rear end of this canister as it is drawn now, and the way it points; null = not drawn yet. In the world. */
+    public static Vec3[] rear(AirUnitBE be, int i) {
+        Pose p = POSES.get(be);
+        if (p == null || !(be.getBlockState().getBlock() instanceof AirBigBlock)) return null;
+        PoseStack ps = new PoseStack();
+        RenderCtx c = new RenderCtx(ps, null, 0);
+        float front = be.getBlockState().getValue(AirBigBlock.FACING).toYRot();
+        toFront(c, be.getBlockState());
+        c.rotate(1, -90, 0, 0, 0).translate(B_AXIS, 0, 0).rotate(1, 90 + front - p.yaw, 0, 0, 0).rotate(0, p.tilt, 0, 40, -34);
+        return ends(ps, be.getBlockPos(), CX[i & 3], CY[i >> 2 & 1], -44);
+    }
+    public static Vec3[] ends(PoseStack ps, BlockPos o, float x, float y, float z) {
+        var m = ps.last().pose();
+        var a = m.transformPosition(x / 16f, y / 16f, z / 16f, new org.joml.Vector3f());
+        var d = m.transformDirection(0, 0, 1, new org.joml.Vector3f()).normalize();
+        return new Vec3[]{new Vec3(o.getX() + a.x, o.getY() + a.y, o.getZ() + a.z), new Vec3(d.x, d.y, d.z)};
+    }
+    /** 043: a missile lying still, on the loader's cart; nose to +z, 80 long. */
+    public static void cargo(RenderCtx c) {
+        Mesh m = MeshDraw.pick("airdef_round");
+        if (m != null) MeshDraw.part(c, m, MeshDraw.far(c, 40), "body");
+        else c.sprite("paint_white").cylinder(2, 0, 0, 0, 3.5f, 80, 10);
     }
     static void round(RenderCtx c, float age) {
         Mesh m = MeshDraw.pick("airdef_round");

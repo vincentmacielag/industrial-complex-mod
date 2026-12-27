@@ -781,6 +781,19 @@ public final class Airports {
                 d.done.add(key);
                 AirCraft.spawn(s.a()[0], lv, p, s.f().toYRot());
             }
+            case "atc_tower" -> {
+                String key = "atc:" + a.id + ":" + idx;
+                if (d.done.contains(key)) return;
+                d.done.add(key);
+                boolean compact = s.a().length > 0 && "compact".equals(s.a()[0]);
+                AtcTower.build(lv, p, s.f(), a.nation, a.name, compact);
+            }
+            case "atc_npc" -> {
+                String key = "atc_npc:" + a.id + ":" + idx;
+                if (d.done.contains(key)) return;
+                d.done.add(key);
+                AtcTower.furnishExistingTower(lv, p, s.f(), a.nation, a.name);
+            }
             default -> { }
         }
     }

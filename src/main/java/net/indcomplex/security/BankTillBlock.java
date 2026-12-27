@@ -80,7 +80,7 @@ public class BankTillBlock extends HorizontalDirectionalBlock {
         try { net.indcomplex.news.News.robbed(sl, sp, "bank", loot, p); } catch (Throwable ignored) { }
         sl.playSound(null, p, SoundEvents.CHAIN_BREAK, SoundSource.BLOCKS, 1f, 1.2f);
         sp.displayClientMessage(Component.literal("Till robbed: $" + String.format("%,d", total)).withStyle(ChatFormatting.GOLD, ChatFormatting.BOLD), true);
-        try { Alarms.raise(sl, p, sp, 40, false, 2); } catch (Exception ex) { Wanted.raise(sp, 2, 0); }
+        try { Wanted.because(sp, "you robbed the bank"); Alarms.raise(sl, p, sp, 40, false, 2); } catch (Exception ex) { Wanted.raise(sp, 2, 0); }
         return true;
     }
 }

@@ -14,6 +14,8 @@ import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.moon2.Moon2Net;
 import net.indcomplex.moon2.Visuals;
 import net.indcomplex.space.moon.MoonTravel;
+import net.indcomplex.client.graphics.PackDraw;
+import net.indcomplex.client.graphics.Packs;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -40,7 +42,7 @@ public final class Moon2Client {
     private static CompoundTag scene = new CompoundTag();
     private static Object sceneLevel;
     private static long heard;
-    private static MultiBufferSource.BufferSource buffers;
+    private static MultiBufferSource.BufferSource own;
     private static final int[] COLORS = {0xFFD8443A, 0xFF2F6FD0, 0xFF2E9E57, 0xFFE0A020, 0xFF8A4FC0, 0xFF1FA0A8, 0xFFE06A20, 0xFF40485A};
 
     @SubscribeEvent
@@ -55,12 +57,14 @@ public final class Moon2Client {
     }
 
     private static void level(RenderLevelStageEvent e) {
-        if (e.getStage() != RenderLevelStageEvent.Stage.AFTER_PARTICLES) return;
+        boolean packed = Packs.active();
+        if (!PackDraw.solidStage(e.getStage())) return;
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || mc.level != sceneLevel || System.currentTimeMillis() - heard > 4000) return;
         ListTag ships = scene.getList("ships", Tag.TAG_COMPOUND), flags = scene.getList("flags", Tag.TAG_COMPOUND);
         if (ships.isEmpty() && flags.isEmpty()) return;
-        if (buffers == null) buffers = MultiBufferSource.immediate(new ByteBufferBuilder(1 << 18));
+        if (own == null) own = MultiBufferSource.immediate(new ByteBufferBuilder(1 << 18));
+        MultiBufferSource buffers = packed ? PackDraw.SCENE : own;
         float partial = e.getPartialTick().getGameTimeDeltaPartialTick(false);
         Vec3 cam = e.getCamera().getPosition();
         PoseStack pose = e.getPoseStack();
@@ -101,7 +105,7 @@ public final class Moon2Client {
                     Font.DisplayMode.NORMAL, 0x60000000, LightTexture.FULL_BRIGHT);
             pose.popPose();
         }
-        buffers.endBatch();
+        if (packed) PackDraw.SCENE.drawSolid(); else own.endBatch();
     }
 
     private static int light(Minecraft mc, BlockPos p) {

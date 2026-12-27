@@ -84,8 +84,10 @@ public final class NavalWar {
     /** A player is a legal target of a faction's ships only if they hurt that faction's ships or their standing is -40 or worse. */
     public static boolean hostileTo(ServerPlayer p, String faction, long now) {
         if (p.isSpectator() || net.indcomplex.rules.Rules.isSpared(p)) return false;
+        if (ShipOps.TARGET.equals(faction)) return false;   // 043
         Map<String, Long> m = PROVOKED.get(p.getUUID());
         if (m != null) { Long t = m.get(faction); if (t != null && t > now) return true; }
+        if (ShipOps.ours(faction)) return false;
         try { return Hooks.standing.get(p, faction) <= -40; } catch (Exception ex) { return false; }
     }
     public static void provoke(net.minecraft.world.entity.player.Player p, String faction, long now) {

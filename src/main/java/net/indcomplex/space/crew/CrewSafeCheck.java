@@ -108,6 +108,15 @@ final class CrewSafeCheck {
         up.leaving = true;
         r.check("crew going home are not announced in orbit", !Trip.ascending(up, up.flight));
 
+        TripData.Away guest = record(g, ship, TripData.Phase.ORBIT);
+        boolean crew = Trip.mayHold(guest, g);
+        guest.guest = true;
+        r.check("a guest cannot open the Argosy's hold on the Moon, its crew can", crew && !Trip.mayHold(guest, g));
+        d.away.clear();
+        d.away.put(new UUID(1, 2), guest);
+        TripData again = TripData.load(d.save(new net.minecraft.nbt.CompoundTag(), r.server.registryAccess()), r.server.registryAccess());
+        r.check("he is still a guest after a restart", again.away.get(new UUID(1, 2)) != null && again.away.get(new UUID(1, 2)).guest);
+
         UUID who = UUID.randomUUID();
         d.away.clear();
         d.away.put(who, record(g, ship, TripData.Phase.ASCENT));
@@ -118,6 +127,10 @@ final class CrewSafeCheck {
         Trip.aboard(f, who);
         Trip.stepOff(f, who);
         r.check("a crew that left the ship on the way up is not paid for", !Trip.crewFlew(f));
+        Trip.aboard(f, who);
+        Trip.restarted(d);
+        Trip.lost(f);
+        r.check("a crew that was logged off when the rocket broke up is not paid for", !Trip.crewFlew(f));
     }
 
     /** The safe-spot rule on a made-up column: no world is read or written. */

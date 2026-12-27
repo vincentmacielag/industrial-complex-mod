@@ -30,9 +30,7 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.MoverType;
 import net.minecraft.world.entity.Pose;
-import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.item.ItemEntity;
-import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
@@ -248,15 +246,20 @@ public class DroneEntity extends Entity {
         }
         Drones.log("FPV DETONATE at " + blockPosition().toShortString());
         Player o = ownerPlayer();
-        boolean npcNear = !sl.getEntitiesOfClass(LivingEntity.class, getBoundingBox().inflate(3.5),
-                e -> !(e instanceof Monster) && !(e instanceof Player) && !(e instanceof ArmorStand) && !(e instanceof net.minecraft.world.entity.animal.Animal)).isEmpty();
+        java.util.List<LivingEntity> victims = !(o instanceof ServerPlayer by) ? java.util.List.of()
+                : sl.getEntitiesOfClass(LivingEntity.class, getBoundingBox().inflate(3.5), e -> net.indcomplex.security.CrimeVictim.is(e, by));
+        if (o instanceof ServerPlayer by)
+            for (var i : sl.getEntitiesOfClass(net.indcomplex.crime.Insurgent.class, getBoundingBox().inflate(3.5))) i.provoke(by);
         releasePilot(4);
         Vec3 p = position();
         sl.explode(this, sl.damageSources().explosion(this, o), net.indcomplex.core.Dmg.calc(this, o), p.x, p.y + 0.1, p.z, 1.5f, false, Level.ExplosionInteraction.NONE);
         sl.sendParticles(net.minecraft.core.particles.ParticleTypes.EXPLOSION, p.x, p.y + 0.3, p.z, 6, 0.8, 0.5, 0.8, 0.0);
         sl.sendParticles(net.minecraft.core.particles.ParticleTypes.FLAME, p.x, p.y + 0.3, p.z, 40, 0.5, 0.4, 0.5, 0.08);
         sl.sendParticles(net.minecraft.core.particles.ParticleTypes.LARGE_SMOKE, p.x, p.y + 0.5, p.z, 25, 0.6, 0.5, 0.6, 0.04);
-        if (npcNear && o != null) Hooks.alarm.raise(sl, blockPosition(), o, 24);
+        if (o instanceof ServerPlayer by && victims.stream().anyMatch(v -> !((v instanceof net.indcomplex.security.SecurityGuard || v instanceof net.indcomplex.law.PoliceOfficer) && v.isAlive() && net.indcomplex.security.CrimeVictim.stray(v, by)))) {
+            net.indcomplex.security.Wanted.because(by, "your drone blew up beside people");
+            Hooks.alarm.raise(sl, blockPosition(), o, 24);
+        }
         for (LivingEntity v : sl.getEntitiesOfClass(LivingEntity.class, new net.minecraft.world.phys.AABB(p, p).inflate(6)))
             if (!(v instanceof Player)) Drones.log("FPV blast victim " + v.getType().getDescriptionId() + " dist=" + Math.round(v.position().distanceTo(p) * 10) / 10.0 + " m health=" + v.getHealth() + (v.isAlive() ? "" : " DEAD"));
         discard();

@@ -105,6 +105,15 @@ public class NpcRenderer extends MobRenderer<IndustrialNpc, PlayerModel<Industri
             font.drawInBatch(c, x, 0, 0xFFB0B0B0, false, m, buf, Font.DisplayMode.NORMAL, 0, light);
             ps.popPose();
         }
+        String waits = npc.getEntityData().get(IndustrialNpc.WAITS);
+        if (!waits.isEmpty() && see && entityRenderDispatcher.distanceToSqr(npc) < 24 * 24) {
+            var rows = font.split(Component.literal(waits), 190);
+            ps.pushPose();
+            ps.translate(0, -20f - 7.5f * (rows.size() - 1), 0);
+            ps.scale(0.7f, 0.7f, 0.7f);
+            for (int i = 0; i < rows.size(); i++) font.drawInBatch(rows.get(i), -font.width(rows.get(i)) / 2f, i * 10.5f, 0xFFFFB040, false, ps.last().pose(), buf, Font.DisplayMode.NORMAL, bg, light);
+            ps.popPose();
+        }
         Matrix4f m = ps.last().pose();
         Component n = Component.literal(shown);
         float x = -font.width(n) / 2f;

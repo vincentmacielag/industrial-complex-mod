@@ -26,7 +26,9 @@ public enum Weapon {
     SENTRY_RIFLE(SpotKind.SENTRY, null, "sentry_rifle", "ammo_762_box", 4, "Rifle sentry"),
     SENTRY_50(SpotKind.SENTRY, null, "sentry_50", "ammo_50bmg_can", 4, "Long range sentry"),
     SENTRY_CRAM(SpotKind.SENTRY, null, "sentry_cram", "ammo_20mm_belt", 3, "Rapid fire sentry"),
-    SENTRY_BOFORS(SpotKind.SENTRY, null, "sentry_bofors", "ammo_50mm_flak_can", 3, "Heavy flak sentry");
+    SENTRY_BOFORS(SpotKind.SENTRY, null, "sentry_bofors", "ammo_50mm_flak_can", 3, "50 mm Gun Turret"),
+    /** needs 5 x 5 free blocks: never sold with a building that does not stand yet */
+    SENTRY_5IN(SpotKind.SENTRY, null, "sentry_5in", "ammo_5in_shell", 4, "5-inch Gun Turret");
 
     /** the kind of spot it fits on; null for NONE */
     public final SpotKind spot;
@@ -53,8 +55,8 @@ public enum Weapon {
         long bid = (long) Math.ceil(Prices.topBid(id, day) * 1.06);
         return best > 0 ? Math.max(best, bid) : Math.max(Math.round(Prices.base(id) * 1.5), bid);
     }
-    /** The two biggest sentries have their own smaller limit. */
-    public boolean big() { return this == SENTRY_CRAM || this == SENTRY_BOFORS; }
+    /** The biggest sentries have their own smaller limit. */
+    public boolean big() { return this == SENTRY_CRAM || this == SENTRY_BOFORS || this == SENTRY_5IN; }
 
     public static Weapon of(String name) { for (Weapon w : values()) if (w.name().equals(name)) return w; return null; }
 }

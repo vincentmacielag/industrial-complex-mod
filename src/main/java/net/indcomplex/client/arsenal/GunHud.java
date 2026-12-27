@@ -141,7 +141,7 @@ public final class GunHud {
         }
 
         // ---- crosshair
-        if (hidden) { /* F1: no crosshair */ } else if (ads < 0.5f || geo.rocket()) {
+        if (hidden) { /* F1: no crosshair */ } else if (ads < 0.5f || geo.rocket() || GunSize.of(geo.id()).low()) {
             float spread = geo.rocket() ? 8 : 3 + GunClient.spreadFx * 9 + GunClient.kick * 3;
             if (at.under().equals("laser_module")) spread *= 0.7f;
             int gp = Math.round(spread), len = 5;

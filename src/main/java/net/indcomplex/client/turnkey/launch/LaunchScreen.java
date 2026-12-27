@@ -8,150 +8,430 @@
  */
 package net.indcomplex.client.turnkey.launch;
 
+import net.indcomplex.client.diplo.DiploClient;
+import net.indcomplex.client.news.BuyUi;
 import net.indcomplex.client.news.FitScreen;
+import net.indcomplex.client.news.TabletApps;
+import net.indcomplex.client.turnkey.install.EquipScreen;
+import net.indcomplex.core.Lanes;
 import net.indcomplex.core.Reg;
+import net.indcomplex.economy.Money;
 import net.indcomplex.turnkey.launch.LaunchNet;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.neoforged.neoforge.network.PacketDistributor;
 
+import static net.indcomplex.client.news.BuyUi.*;
+
 final class LaunchScreen extends FitScreen {
-    private static final int W = 420, H = 232, ROWS = 14;
-    private static final String[] FRONTS = {"south", "west", "north", "east"};
+    private static final int W = 420, H = 234, TOP = 54, BOTTOM = H - 26;
+    private static final String[] STEPS = {"1 Land", "2 Style", "3 What to build", "4 Check"}, FRONTS = {"South", "West", "North", "East"};
 
-    private CompoundTag state = new CompoundTag();
+    private final BuyUi ui = new BuyUi();
+    private CompoundTag st = new CompoundTag();
     private final CompoundTag pick = new CompoundTag();
-    private int firm, ground, scroll;
-    private boolean list;          // the equipment list instead of the order page
-    private String message = "";   // the server's answer, over everything until closed
+    private String tab = "", sel = "", say = "";
+    private int step, scroll, content, ticks;
+    private boolean tall, asked;
 
-    LaunchScreen() {
-        super(Component.translatable("turnkey.launch.title"));
-        pick.putBoolean("equip", true);
-        pick.putBoolean("gens", true);
-        ask("open");
-    }
+    LaunchScreen() { super(Component.translatable("turnkey.launch.title")); }
 
     @Override public boolean isPauseScreen() { return false; }
-
-    void show(CompoundTag t) {
-        state = t;
-        if (t.contains("firm")) pick.putString("firm", t.getString("firm"));
-        if (t.getBoolean("on") && !t.getString("say").isEmpty()) message = t.getString("say");
-        scroll = Math.min(scroll, Math.max(0, t.getList("items", Tag.TAG_COMPOUND).size() - ROWS));
-        rebuildWidgets();
-    }
-
-    private void ask(String action) {
-        CompoundTag d = pick.copy();
-        d.putLong("shown", state.getLong("landPrice"));
-        PacketDistributor.sendToServer(new LaunchNet.Req(action, d));
-    }
-
-    private void step(String key) { pick.putInt(key, pick.getInt(key) + 1); ask("open"); }
-    private void flip(String key) { pick.putBoolean(key, !pick.getBoolean(key)); ask("open"); }
-
-    private void button(int x, int y, int w, String label, Runnable run) {
-        addRenderableWidget(Button.builder(Component.literal(label), b -> run.run()).bounds(x, y, w, 16).build());
-    }
-
+    @Override public void renderBackground(GuiGraphics g, int mx, int my, float pt) { g.fill(0, 0, width, height, 0xAA000000); }
     @Override protected void init() {
         fit(W, H);
-        if (net.indcomplex.core.Lanes.on("menus")) button((width + W) / 2 - 48, (height - H) / 2, 46, "Home", net.indcomplex.client.news.TabletApps::home);
-        if (!state.getBoolean("on")) return;
-        int left = (width - W) / 2, x = left + 8, y = (height - H) / 2;
-        if (!message.isEmpty()) {
-            button(left + W / 2 - 40, y + H - 30, 80, "OK", () -> { message = ""; rebuildWidgets(); });
-            return;
+        if (asked) return;
+        asked = true;
+        pick.putBoolean("first", true);
+        ask("open");
+    }
+    @Override public void tick() { if (++ticks % 40 == 0 && st.getBoolean("on")) ask("refresh"); }
+
+    void show(CompoundTag t) {
+        String was = tab + st.getCompound("site").getString("key"), state = st.getCompound("site").getString("state");
+        st = t;
+        if (!t.getBoolean("on")) return;
+        tab = t.getString("tab");
+        if (tab.equals("new")) {
+            if (!t.getBoolean("wait") || !t.getString("land").isEmpty()) pick.remove("first");
+            pick.putString("land", t.getString("land"));
         }
-        if (list) {
-            button(left + W / 2 - 40, y + H - 22, 80, "Back", () -> { list = false; rebuildWidgets(); });
-            return;
-        }
-        button(x, y + 20, 196, "Look: " + state.getString("lookName") + " (" + (state.getInt("lookAt") + 1) + " of " + state.getInt("looks") + ")", () -> step("look"));
-        button(x, y + 38, 196, state.getString("firmName") + " " + (state.getInt("firmPct") >= 0 ? "+" : "") + state.getInt("firmPct") + "% ("
-                + (state.getInt("firmAt") + 1) + "/" + state.getList("firms", Tag.TAG_STRING).size() + ")", () -> {
-            ListTag firms = state.getList("firms", Tag.TAG_STRING);
-            if (!firms.isEmpty()) pick.putString("firm", firms.getString(++firm % firms.size()));
-            ask("open");
-        });
-        button(x, y + 56, 196, "Gate faces " + FRONTS[pick.getInt("front") & 3], () -> step("front"));
-        button(x, y + 74, 196, state.getInt("parcels") > 0 ? "Change land" : "Land: where you stand", () -> step("parcel"));
-        button(x, y + 92, 196, "Equipment installed: " + (pick.getBoolean("equip") ? "yes" : "no"), () -> flip("equip"));
-        button(x, y + 110, 196, "Turbine generators: " + (pick.getBoolean("equip") && pick.getBoolean("gens") ? "yes" : "no"), () -> flip("gens"));
-        button(x, y + 128, 196, "Anvil pad now: " + (pick.getBoolean("anvil") ? "yes" : "no, keep the ground"), () -> flip("anvil"));
-        button(x + 204, y + 124, 200, "Equipment list and prices", () -> { list = true; scroll = 0; rebuildWidgets(); });
-        button(left + W - 108, y + 168, 100, "Order the site", () -> ask("order"));
-        ListTag grounds = state.getList("grounds", Tag.TAG_COMPOUND);
-        if (!grounds.isEmpty()) {
-            CompoundTag g = grounds.getCompound(ground % grounds.size());
-            if (grounds.size() > 1) button(x + 204, y + 193, 50, "Next", () -> { ground++; rebuildWidgets(); });
-            button(left + W - 148, y + 193, 140, "Add the Anvil pad here", () -> { pick.putInt("site", g.getInt("site")); ask("anvil"); });
-        }
+        if (tab.equals("mine")) sel = t.getCompound("site").getString("key");
+        if (!was.equals(tab + sel)) scroll = 0;
+        else if (!state.equals(t.getCompound("site").getString("state"))) say = "";   // the last answer was about the step before
+        if (!t.getString("say").isEmpty()) { say = t.getString("say"); ui.answered(); }
     }
 
-    private static String money(long v) { return "$" + String.format("%,d", v); }
-
-    private void text(GuiGraphics g, String s, int x, int y, int w, int lines, int color) {
-        var split = font.split(Component.literal(s), w);
-        for (int i = 0; i < Math.min(lines, split.size()); i++) g.drawString(font, split.get(i), x, y + i * 9, color, false);
+    private void ask(String action) { ask(action, 0, d -> {}); }
+    private void ask(String action, long shown, java.util.function.Consumer<CompoundTag> more) {
+        CompoundTag d = pick.copy();
+        d.putString("tab", tab); d.putString("sel", sel); d.putLong("shown", shown);
+        more.accept(d);
+        PacketDistributor.sendToServer(new LaunchNet.Req(action, d));
     }
-
-    @Override protected boolean wheel(double mx, double my, double dx, double dy) {
-        if (!list) return super.wheel(mx, my, dx, dy);
-        scroll = Math.max(0, Math.min(scroll - (int) Math.signum(dy), state.getList("items", Tag.TAG_COMPOUND).size() - ROWS));
-        return true;
+    private void go(String to) { tab = to; scroll = 0; say = ""; ui.forget(); ask("refresh"); }
+    private void step(int to) { step = to; scroll = 0; say = ""; ui.forget(); ask("refresh"); }
+    private void flip(String key) {
+        ListTag f = pick.getList("flips", Tag.TAG_STRING);
+        StringTag k = StringTag.valueOf(key);
+        if (!f.remove(k)) f.add(k);
+        pick.put("flips", f);
+        ask("refresh");
     }
+    private void land(String key, CompoundTag here) {
+        pick.remove("first");
+        pick.putString("land", key);
+        if (here != null) { pick.putInt("lx", here.getInt("x")); pick.putInt("lz", here.getInt("z")); }
+        ask("refresh");
+    }
+    private static String money(long v) { return Money.fmt(v); }
 
+    // ------------------------------------------------------------------ frame
     @Override protected void draw(GuiGraphics g, int mx, int my, float pt) {
         renderBackground(g, mx, my, pt);
         int x = (width - W) / 2, y = (height - H) / 2;
-        g.fill(x, y, x + W, y + H, 0xF0161B22);
-        g.fill(x, y, x + W, y + 16, 0xFF26313F);
-        g.drawString(font, title, x + 6, y + 4, 0xFFFFFF, false);
-        if (!state.contains("on")) g.drawString(font, "Asking the builders...", x + 8, y + 26, 0xC0C8D0, false);
-        else if (!state.getBoolean("on")) text(g, state.getString("say"), x + 8, y + 26, W - 16, 8, 0xFFD27F);
-        else if (!message.isEmpty()) text(g, message, x + 20, y + 30, W - 40, 18, 0xFFD27F);
-        else if (list) items(g, x, y);
-        else page(g, x, y);
-        for (var r : renderables) r.render(g, mx, my, pt);
-    }
-
-    private void items(GuiGraphics g, int x, int y) {
-        ListTag rows = state.getList("items", Tag.TAG_COMPOUND);
-        g.drawString(font, "Item", x + 8, y + 22, 0x9FB3C8, false);
-        g.drawString(font, "List price", x + 240, y + 22, 0x9FB3C8, false);
-        g.drawString(font, "10% fee", x + 340, y + 22, 0x9FB3C8, false);
-        if (rows.isEmpty()) g.drawString(font, "No equipment with this order: buildings only.", x + 8, y + 36, 0xC0C8D0, false);
-        for (int i = scroll; i < rows.size() && i < scroll + ROWS; i++) {
-            CompoundTag r = rows.getCompound(i);
-            int row = y + 34 + (i - scroll) * 11;
-            g.drawString(font, r.getInt("n") + " x " + r.getString("name"), x + 8, row, 0xFFFFFF, false);
-            g.drawString(font, money(r.getLong("list")), x + 240, row, 0xFFFFFF, false);
-            g.drawString(font, money(r.getLong("fee")), x + 340, row, 0xC0C8D0, false);
+        ui.frame();
+        g.fill(x - 1, y - 1, x + W + 1, y + H + 1, EDGE);
+        g.fill(x, y, x + W, y + H, BG);
+        g.drawString(font, title, x + 8, y + 6, TXT, false);
+        if (Lanes.on("menus")) ui.button(g, font, x + W - 52, y + 3, 46, 14, "Home", true, TXT, mx, my, TabletApps::home);
+        if (!st.contains("on")) { g.drawString(font, "Asking the builders...", x + 8, y + 26, DIM, false); return; }
+        if (!st.getBoolean("on")) { text(g, font, st.getString("say"), x + 8, y + 26, W - 16, 6, WARN); return; }
+        String cash = st.getString("payer") + ": " + money(st.getLong("balance"));
+        g.drawString(font, cut(font, cash, 200), x + W - 58 - Math.min(200, font.width(cash)), y + 6, DIM, false);
+        int n = st.getList("mine", Tag.TAG_COMPOUND).size();
+        tab(g, x + 6, y + 19, 134, "My sites" + (n > 0 ? " (" + n + ")" : ""), "mine", mx, my);
+        tab(g, x + 143, y + 19, 134, "New launch site", "new", mx, my);
+        tab(g, x + 280, y + 19, 134, "Add an Anvil Pad", "add", mx, my);
+        switch (tab) {
+            case "mine" -> mine(g, x, y, mx, my);
+            case "add" -> add(g, x, y, mx, my);
+            default -> fresh(g, x, y, mx, my);
         }
-        String foot = "Equipment with fee: " + money(state.getLong("equipment"))
-                + (rows.size() > ROWS ? "   (mouse wheel: " + (scroll + 1) + " to " + Math.min(rows.size(), scroll + ROWS) + " of " + rows.size() + ")" : "");
-        g.drawString(font, foot, x + 8, y + H - 36, 0x86EFAC, false);
+    }
+    private void tab(GuiGraphics g, int x, int y, int w, String label, String id, int mx, int my) {
+        ui.button(g, font, x, y, w, 15, label, true, tab.equals(id) ? 0xFFFFFFFF : DIM, mx, my, () -> go(id));
+        if (tab.equals(id)) g.fill(x, y + 14, x + w, y + 15, ACC);
+    }
+    private void bar(GuiGraphics g, int x, int top, int shown) {
+        if (content <= shown) return;
+        int th = Math.max(10, shown * shown / content), ty = top + (shown - th) * scroll / (content - shown);
+        g.fill(x, top, x + 2, top + shown, OFF); g.fill(x, ty, x + 2, ty + th, 0xFF5A6A80);
+    }
+    /** starts a scrolled list; returns the y of its first row */
+    private int list(GuiGraphics g, int x, int top, int w, int end) {
+        scroll = Math.max(0, Math.min(scroll, content - (end - top)));
+        clip(g, x, top, x + w, end); ui.clip(top, end);
+        return top - scroll;
+    }
+    private void listEnd(GuiGraphics g, int row, int x, int top, int end) {
+        ui.unclip(); g.disableScissor();
+        content = row - (top - scroll);
+        bar(g, x, top, end - top);
+    }
+    private void said(GuiGraphics g, int x, int y, int w) { text(g, font, say, x, y, w, 2, say.startsWith("Paid") || say.contains("measure the ground now") ? GOOD : WARN); }
+
+    // ------------------------------------------------------------------ a new site
+    private void fresh(GuiGraphics g, int x, int y, int mx, int my) {
+        for (int i = 0; i < 4; i++) {
+            int at = i;
+            ui.button(g, font, x + 6 + i * 102, y + 37, 100, 13, STEPS[i], true, step == i ? ACC : i < step ? GOOD : DIM, mx, my, () -> step(at));
+        }
+        boolean landed = !pick.getString("land").isEmpty() && st.contains("landName");
+        switch (step) {
+            case 0 -> land(g, x, y, mx, my);
+            case 1 -> style(g, x, y, mx, my);
+            case 2 -> what(g, x, y, mx, my);
+            default -> check(g, x, y, mx, my);
+        }
+        if (step > 0) ui.button(g, font, x + 6, y + H - 21, 60, 16, "Back", true, TXT, mx, my, () -> step(step - 1));
+        if (step == 3) return;
+        String foot = step == 0 ? landed ? st.getString("landName") : "Pick your land" : step == 1 ? "Style only changes the looks, not the price."
+                : !st.getString("bad").isEmpty() ? st.getString("bad") : "About " + money(st.getLong("buildings") + st.getLong("equipment")) + " with ground works";
+        int fx = x + (step > 0 ? 74 : 8);
+        text(g, font, foot, fx, y + H - 20, x + W - 84 - fx, 2, step == 2 && !st.getString("bad").isEmpty() ? WARN : step == 0 && !landed ? DIM : TXT);
+        ui.button(g, font, x + W - 76, y + H - 21, 70, 16, "Next", step != 0 || landed, TXT, mx, my, () -> step(step + 1));
     }
 
-    private void page(GuiGraphics g, int x, int y) {
-        g.blit(Reg.id(state.getString("site")), x + 212, y + 20, 0, 0, 200, 100, 200, 100);
-        long land = state.getLong("landPrice"), built = state.getLong("buildings"), gear = state.getLong("equipment");
-        text(g, state.contains("landNo") ? state.getString("landNo") : state.getString("land") + ". Land and equipment are paid now, buildings on Sites.",
-                x + 8, y + 148, W - 16, 2, state.contains("landNo") ? 0xFF8A80 : 0x9FB3C8);
-        g.drawString(font, "Land: " + (land > 0 ? money(land) : "yours already") + ", buildings about " + money(built), x + 8, y + 168, 0xFFFFFF, false);
-        g.drawString(font, "Equipment " + money(gear) + ", total about " + money(land + built + gear), x + 8, y + 178, 0x86EFAC, false);
-        ListTag grounds = state.getList("grounds", Tag.TAG_COMPOUND);
-        if (grounds.isEmpty()) return;
-        g.fill(x + 8, y + 189, x + W - 8, y + 190, 0xFF33475E);
-        CompoundTag c = grounds.getCompound(ground % grounds.size());
-        g.drawString(font, c.getString("name"), x + 8, y + 197, 0xFFFFFF, false);
-        text(g, "Building " + money(state.getLong("anvilPrice")) + " plus site works, equipment " + money(c.getLong("equipment"))
-                + (c.getBoolean("noYard") ? ". No turbines: the power yard is not standing." : ""), x + 8, y + 212, W - 16, 2, 0x9FB3C8);
+    private void land(GuiGraphics g, int x, int y, int mx, int my) {
+        int top = y + TOP, end = y + BOTTOM - 22, w = 244;
+        int row = list(g, x + 6, top, w, end);
+        String now = pick.getString("land");
+        ListTag lands = st.getList("lands", Tag.TAG_COMPOUND);
+        for (Tag t : lands) {
+            CompoundTag c = (CompoundTag) t;
+            row = landRow(g, x + 6, row, w, c.getString("name"), c.getString("note"), now.equals(c.getString("key")), c.getBoolean("ok"), "Yours", GOOD, mx, my, () -> land(c.getString("key"), null));
+        }
+        CompoundTag h = st.getCompound("here");
+        String no = h.getString("no");
+        if (!no.equals("The land here is already yours."))
+            row = landRow(g, x + 6, row, w, now.equals("here") ? "New land at " + mid(h, 0) + ", " + mid(h, 1) : "Buy land where you stand", no.isEmpty() ? "192 x 192 blocks" : no,
+                    now.equals("here"), no.isEmpty(), no.isEmpty() ? money(h.getLong("price")) : "", WARN, mx, my, () -> land("here", h));
+        if (lands.isEmpty()) row += text(g, font, "None of your own land fits. A site needs 192 x 192 free blocks. Walk to free land and buy it here, or use Buy land on the tablet.", x + 8, row + 3, w - 8, 4, DIM) + 4;
+        listEnd(g, row, x + 6 + w + 1, top, end);
+        if (!st.getString("hidden").isEmpty()) text(g, font, "Not shown: " + st.getString("hidden") + ".", x + 8, end + 3, w, 2, DIM);
+        map(g, x + 258, top, 156, BOTTOM - TOP - 4, h);
     }
+    private int landRow(GuiGraphics g, int x, int y, int w, String name, String note, boolean on, boolean ok, String right, int color, int mx, int my, Runnable run) {
+        // a reason is never cut off: the row grows with it
+        int lines = ok ? 1 : Math.max(1, Math.min(4, wrap(font, note, w - 12).size())), h = 17 + 9 * lines;
+        ui.button(g, font, x, y, w, h - 2, "", ok, TXT, mx, my, run);
+        if (on) { g.fill(x, y, x + 2, y + h - 2, ACC); g.renderOutline(x, y, w, h - 2, ACC); }
+        int rw = font.width(right);
+        g.drawString(font, cut(font, name, w - 16 - rw), x + 6, y + 3, ok ? TXT : DIM, false);
+        g.drawString(font, right, x + w - 5 - rw, y + 3, color, false);
+        text(g, font, note, x + 6, y + 13, w - 12, lines, ok ? DIM : WARN);
+        return y + h;
+    }
+    private static int mid(CompoundTag here, int axis) { int[] b = here.getIntArray("box"); return b.length < 4 ? 0 : (b[axis] + b[axis + 2]) / 2; }
+    private void map(GuiGraphics g, int x, int y, int w, int h, CompoundTag here) {
+        g.fill(x, y, x + w, y + h, 0xFF1B2A1F);
+        var me = minecraft.player;
+        if (me == null) return;
+        double reach = 260;
+        int[] chosen = null;
+        String now = pick.getString("land");
+        ListTag boxes = st.getList("boxes", Tag.TAG_INT_ARRAY);
+        for (int i = 0; i < boxes.size(); i++) { int[] b = boxes.getIntArray(i); if (now.equals("own:" + b[5])) chosen = b; }
+        if (now.equals("here")) chosen = here.getIntArray("box");
+        if (chosen != null && chosen.length >= 4) reach = Math.max(reach, 1.15 * Math.max(Math.max(Math.abs(chosen[0] - me.getX()), Math.abs(chosen[2] - me.getX())), Math.max(Math.abs(chosen[1] - me.getZ()), Math.abs(chosen[3] - me.getZ()))));
+        double k = Math.min(w, h) / 2.0 / reach;
+        int cx = x + w / 2, cy = y + h / 2;
+        clip(g, x, y, x + w, y + h);
+        for (int i = 0; i < boxes.size(); i++) { int[] b = boxes.getIntArray(i); box(g, b, me.getX(), me.getZ(), cx, cy, k, b == chosen ? 0x9938BDF8 : b[4] == 1 ? 0x667BE07B : 0x66808080, b == chosen ? ACC : b[4] == 1 ? GOOD : 0xFF808080); }
+        if (now.equals("here") && chosen != null && chosen.length >= 4) box(g, chosen, me.getX(), me.getZ(), cx, cy, k, 0x9938BDF8, ACC);
+        g.fill(cx - 3, cy, cx + 4, cy + 1, 0xFFFFFFFF); g.fill(cx, cy - 3, cx + 1, cy + 4, 0xFFFFFFFF);
+        g.disableScissor();
+        g.renderOutline(x, y, w, h, EDGE);
+        g.drawString(font, "N", cx - 2, y + 3, DIM, false);
+        g.drawString(font, "+ you", x + 4, y + h - 11, TXT, false);
+        String s = "blue: chosen";
+        g.drawString(font, s, x + w - 4 - font.width(s), y + h - 11, ACC, false);
+    }
+    private void box(GuiGraphics g, int[] b, double px, double pz, int cx, int cy, double k, int fill, int edge) {
+        int x0 = cx + (int) ((b[0] - px) * k), y0 = cy + (int) ((b[1] - pz) * k), x1 = Math.max(x0 + 3, cx + (int) ((b[2] + 1 - px) * k)), y1 = Math.max(y0 + 3, cy + (int) ((b[3] + 1 - pz) * k));
+        g.fill(x0, y0, x1, y1, fill);
+        g.renderOutline(x0, y0, x1 - x0, y1 - y0, edge);
+    }
+
+    private void style(GuiGraphics g, int x, int y, int mx, int my) {
+        ListTag looks = st.getList("looks", Tag.TAG_COMPOUND);
+        for (int i = 0; i < looks.size() && i < 4; i++) {
+            CompoundTag l = looks.getCompound(i);
+            int at = i, bx = x + 6 + (i % 2) * 142, by = y + TOP + (i / 2) * 78;
+            boolean on = i == st.getInt("look");
+            ui.button(g, font, bx, by, 138, 76, "", true, TXT, mx, my, () -> { pick.putInt("look", at); ask("refresh"); });
+            g.blit(Reg.id(l.getString("pic")), bx + 4, by + 2, 130, 62, 0, 0, 200, 100, 200, 100);
+            g.drawString(font, cut(font, l.getString("name"), 120), bx + 6, by + 66, on ? ACC : TXT, false);
+            if (on) g.renderOutline(bx, by, 138, 76, ACC);
+        }
+        int rx = x + 296;
+        g.drawString(font, "The gate faces", rx, y + TOP + 4, TXT, false);
+        for (int i = 0; i < 4; i++) {
+            int at = i;
+            ui.button(g, font, rx, y + TOP + 18 + i * 19, 116, 16, FRONTS[i], true, st.getInt("front") == i ? ACC : DIM, mx, my, () -> { pick.putInt("front", at); ask("refresh"); });
+        }
+    }
+
+    private void what(GuiGraphics g, int x, int y, int mx, int my) {
+        int top = y + TOP, end = y + BOTTOM, w = W - 16;
+        int row = list(g, x + 6, top, w, end);
+        for (Tag t : st.getList("rows", Tag.TAG_COMPOUND)) {
+            CompoundTag r = (CompoundTag) t;
+            boolean sub = r.getBoolean("sub"), on = r.getBoolean("on");
+            int ix = x + 6 + (sub ? 16 : 0), h = sub ? 13 : 17;
+            if (!sub) row += 2;
+            ui.button(g, font, ix, row, w - (sub ? 16 : 0), h - 1, "", true, TXT, mx, my, () -> flip(r.getString("key")));
+            int by = row + (h - 9) / 2;
+            g.renderOutline(ix + 4, by, 8, 8, on ? GOOD : DIM);
+            if (on) g.fill(ix + 6, by + 2, ix + 10, by + 6, GOOD);
+            String cost = money(r.getLong("price"));
+            int cw = font.width(cost), nx = ix + 18;
+            String name = r.getString("name");
+            g.drawString(font, name, nx, by, on ? sub ? 0xFFC8D0DA : 0xFFFFFFFF : DIM, false);
+            String note = r.getString("note");
+            if (!note.isEmpty()) g.drawString(font, cut(font, note, x + w - 8 - cw - nx - font.width(name) - 10), nx + font.width(name) + 8, by, DIM, false);
+            g.drawString(font, cost, x + 6 + w - 5 - cw, by, on ? GOOD : DIM, false);
+            row += h;
+        }
+        listEnd(g, row, x + W - 6, top, end);
+    }
+
+    private int line(GuiGraphics g, int x, int y, int w, String name, String value, int color) {
+        int vw = font.width(value);
+        g.drawString(font, cut(font, name, w - vw - 8), x, y, color == TXT ? DIM : color, false);
+        g.drawString(font, value, x + w - vw, y, color, false);
+        return y + 12;
+    }
+    private void check(GuiGraphics g, int x, int y, int mx, int my) {
+        boolean landed = st.contains("landName"), buy = st.getLong("landPrice") > 0;
+        int lx = x + 8, w = W - 16, row = y + TOP + 2;
+        if (!landed || !st.getString("bad").isEmpty()) {
+            text(g, font, landed ? st.getString("bad") : st.contains("landNo") ? "The land you picked does not work. " + st.getString("landNo") : "Pick your land first (step 1).", lx, row, w, 4, WARN);
+            return;
+        }
+        long land = st.getLong("landPrice"), later = st.getLong("buildings") + st.getLong("equipment");
+        ListTag names = st.getList("names", Tag.TAG_STRING);
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < names.size(); i++) all.append(i == 0 ? "" : ", ").append(names.getString(i));
+        String look = st.getList("looks", Tag.TAG_COMPOUND).getCompound(st.getInt("look")).getString("name");
+        row = line(g, lx, row, w, st.getString("landName") + (buy ? "" : " (yours)"), buy ? money(land) : "$0", TXT);
+        row = line(g, lx, row, w, "Buildings and ground works, " + look + " style", "about " + money(st.getLong("buildings")), TXT);
+        g.drawString(font, cut(font, all.toString(), w - 10), lx + 8, row - 1, 0xFF7A8492, false);
+        row += 11;
+        row = line(g, lx, row, w, "Equipment, " + st.getInt("pieces") + " pieces, installed", money(st.getLong("equipment")), TXT);
+        g.drawString(font, cut(font, "Built by " + st.getString("builder") + ". The gate faces " + FRONTS[st.getInt("front") & 3].toLowerCase(java.util.Locale.ROOT) + ".", w - 10), lx + 8, row - 1, 0xFF7A8492, false);
+        row += 12;
+        g.fill(lx, row - 2, lx + w, row - 1, EDGE);
+        row = line(g, lx, row + 2, w, "You pay now", buy ? money(land) + " for the land" : "$0", 0xFFFFFFFF);
+        row = line(g, lx, row, w, "After the free survey, in one payment", "about " + money(later), 0xFFFFFFFF);
+        row = line(g, lx, row, w, "Total", "about " + money(land + later), GOOD);
+        if (st.contains("near") && say.isEmpty()) text(g, font, st.getString("near"), lx, row + 1, w, 2, WARN);
+        else if (say.isEmpty()) text(g, font, "The builders measure the ground first. Then you see the exact price and what they clear away, and pay once.", lx, row + 1, w, 2, DIM);
+        else said(g, lx, row + 1, w);
+        if (buy) ui.buy(g, font, x + W - 206, y + H - 21, 200, 16, "Buy the land and start the survey", "land", land, true, mx, my, () -> { say = ""; ask("survey", land, d -> {}); });
+        else ui.button(g, font, x + W - 206, y + H - 21, 200, 16, "Start the free survey", true, PAY, mx, my, () -> { say = ""; ask("survey", 0, d -> {}); });
+    }
+
+    private void mine(GuiGraphics g, int x, int y, int mx, int my) {
+        ListTag mine = st.getList("mine", Tag.TAG_COMPOUND);
+        if (mine.isEmpty()) {
+            text(g, font, "You have no launch site yet. A launch site is one order: land, buildings and equipment.", x + 8, y + TOP, W - 16, 3, DIM);
+            ui.button(g, font, x + 8, y + TOP + 26, 140, 17, "Plan a launch site", true, TXT, mx, my, () -> go("new"));
+            return;
+        }
+        for (int i = 0; i < mine.size() && i < 6; i++) {
+            CompoundTag c = mine.getCompound(i);
+            int ry = y + 38 + i * 28;
+            boolean on = c.getString("key").equals(sel);
+            ui.button(g, font, x + 6, ry, 100, 26, "", true, TXT, mx, my, () -> { sel = c.getString("key"); scroll = 0; say = ""; ui.forget(); ask("refresh"); });
+            g.drawString(font, cut(font, c.getString("at"), 90), x + 12, ry + 4, on ? 0xFFFFFFFF : DIM, false);
+            g.drawString(font, cut(font, c.getString("note"), 90), x + 12, ry + 14, c.getString("note").equals("Waits for you") ? WARN : DIM, false);
+            if (on) g.fill(x + 6, ry, x + 8, ry + 26, ACC);
+        }
+        if (mine.size() > 6) g.drawString(font, "and " + (mine.size() - 6) + " more", x + 8, y + 208, DIM, false);
+        CompoundTag s = st.getCompound("site");
+        int rx = x + 114, w = W - 122;
+        if (s.contains("ready")) ready(g, rx, y, w, s, mx, my);
+        else if (s.contains("order")) order(g, rx, y, w, s, mx, my);
+    }
+
+    private void order(GuiGraphics g, int x, int y, int w, CompoundTag s, int mx, int my) {
+        int id = s.getInt("order"), row = y + 40;
+        String state = s.getString("state");
+        long gear = s.getLong("equipment"), cost = s.getLong("total") + gear;
+        g.drawString(font, cut(font, Character.toUpperCase(s.getString("title").charAt(0)) + s.getString("title").substring(1), w), x, row, 0xFFFFD27F, false);
+        row += 13;
+        boolean review = state.equals("REVIEW");
+        if (review) {
+            row = line(g, x, row, w, s.getInt("buildings") + (s.getInt("buildings") == 1 ? " building" : " buildings") + " and ground works", money(s.getLong("total")), TXT);
+            row = line(g, x, row, w, "Equipment, installed", money(gear), TXT);
+            row = line(g, x, row, w, "You pay now, once", money(cost), GOOD);
+            if (!s.getString("note").isEmpty()) row += text(g, font, s.getString("note"), x, row, w, 4, WARN) + 2;
+            ListTag gone = s.getList("gone", Tag.TAG_STRING);
+            g.drawString(font, gone.isEmpty() ? "Nothing has to be cleared away." : "The builders clear this away:", x, row + 2, DIM, false);
+            row += 13;
+            int end = y + BOTTOM - (s.getBoolean("tall") ? 34 : 18), at = list(g, x, row, w, end);
+            for (int i = 0; i < gone.size(); i += 2) {
+                g.drawString(font, cut(font, gone.getString(i), w / 2 - 6), x + 4, at, TXT, false);
+                if (i + 1 < gone.size()) g.drawString(font, cut(font, gone.getString(i + 1), w / 2 - 6), x + w / 2, at, TXT, false);
+                at += 10;
+            }
+            listEnd(g, at, x + w + 1, row, end);
+            if (s.getBoolean("tall")) ui.button(g, font, x, end + 2, w, 14, (tall ? "[x]" : "[ ]") + " Also clear natural ground in the way", true, tall ? GOOD : TXT, mx, my, () -> tall = !tall);
+        } else {
+            row += text(g, font, s.getString("status"), x, row, w, 4, TXT) + 5;
+            if (state.equals("ACTIVE")) {
+                g.fill(x, row, x + w, row + 8, OFF); g.fill(x, row, x + w * s.getInt("pct") / 100, row + 8, 0xFF2F6B3A);
+                g.drawCenteredString(font, s.getInt("pct") + "%", x + w / 2, row, TXT);
+                row += 13;
+                if (s.getInt("waiting") > 0) row += text(g, font, s.getInt("waiting") + " pieces of equipment are paid and go in when their building stands.", x, row, w, 2, DIM) + 4;
+                long need = s.getLong("need");
+                if (need > 0) {
+                    row += text(g, font, "The buildings are not paid in full.", x, row, w - 160, 2, WARN) + 4;
+                    ui.buy(g, font, x + w - 150, row - 13, 150, 16, "Pay the rest: " + money(need), "rest" + id, need, true, mx, my, () -> ask("rest", need, d -> d.putInt("order", id)));
+                    row += 6;
+                }
+            }
+            if (gear > 0 && !state.equals("SURVEY")) {
+                text(g, font, "Your equipment is not paid yet.", x, row + 4, w - 160, 2, WARN);
+                ui.buy(g, font, x + w - 150, row, 150, 16, "Pay: " + money(gear), "gear" + id, gear, true, mx, my, () -> ask("gear", gear, d -> d.putInt("order", id)));
+            }
+        }
+        said(g, x, y + BOTTOM - 14, w);
+        if (!state.equals("ACTIVE")) ui.button(g, font, x, y + H - 21, 90, 16, "Drop this order", true, DIM, mx, my, () -> { say = ""; ask("drop", 0, d -> d.putInt("order", id)); });
+        else ui.button(g, font, x, y + H - 21, 140, 16, "Details and cancel (Sites)", true, DIM, mx, my, net.indcomplex.client.campus.CampusClient::openSites);
+        if (review) ui.buy(g, font, x + w - 190, y + H - 21, 190, 16, "Build it for " + money(cost), "pay" + id, cost, true, mx, my,
+                () -> { say = ""; ask("pay", cost, d -> { d.putInt("order", id); d.putBoolean("tall", tall); }); });
+    }
+
+    private void ready(GuiGraphics g, int x, int y, int w, CompoundTag s, int mx, int my) {
+        ListTag rows = s.getList("ready", Tag.TAG_COMPOUND);
+        int missing = 0;
+        for (Tag t : rows) { CompoundTag r = (CompoundTag) t; if (!r.getBoolean("head") && !r.getBoolean("ok") && !r.getBoolean("opt")) missing++; }
+        g.drawString(font, "Ready to launch?", x, y + 40, 0xFFFFD27F, false);
+        String sum = missing == 0 ? "Yes, everything is there" : missing + (missing == 1 ? " thing is missing" : " things are missing");
+        g.drawString(font, sum, x + w - font.width(sum), y + 40, missing == 0 ? GOOD : WARN, false);
+        int top = y + 53, end = y + H - (say.isEmpty() ? 6 : 26), row = list(g, x, top, w, end);
+        for (Tag t : rows) {
+            CompoundTag r = (CompoundTag) t;
+            if (r.getBoolean("head")) { g.drawString(font, cut(font, r.getString("text"), w), x, row + 4, DIM, false); row += 15; continue; }
+            boolean ok = r.getBoolean("ok"), opt = r.getBoolean("opt");
+            String act = r.getString("act"), note = r.getString("note"), name = r.getString("text");
+            int bw = act.isEmpty() ? 0 : 84, tw = w - bw - 24;
+            var lines = wrap(font, note, tw);
+            int h = note.isEmpty() ? 17 : 14 + 9 * Math.min(3, lines.size());
+            g.fill(x, row, x + w, row + h, PANEL);
+            int c = ok ? GOOD : opt ? DIM : WARN;
+            g.renderOutline(x + 5, row + 4, 8, 8, c);
+            if (ok) g.fill(x + 7, row + 6, x + 11, row + 10, c);
+            g.drawString(font, cut(font, name + (opt && !ok ? ", optional" : ""), tw), x + 18, row + 4, ok ? TXT : c, false);
+            if (!note.isEmpty()) text(g, font, note, x + 18, row + 14, tw, 3, DIM);
+            int bx = x + w - bw, by = row + (h - 14) / 2;
+            switch (act) {
+                case "fix" -> {
+                    long price = r.getLong("price");
+                    ui.buy(g, font, bx, by, 80, 14, "Buy " + money(price), "fix" + r.getInt("site") + r.getString("item") + opt, price, true, mx, my, () -> { say = ""; ask("fix", price,
+                            d -> { d.putInt("site", r.getInt("site")); d.putString("item", r.getString("item")); d.putBoolean("opt", r.getBoolean("optional")); }); });
+                }
+                case "show" -> ui.button(g, font, bx, by, 80, 14, r.getString("label"), true, TXT, mx, my, () -> EquipScreen.open(r.getString("key")));
+                case "add" -> ui.button(g, font, bx, by, 80, 14, r.getString("label"), true, TXT, mx, my, () -> go("add"));
+                case "way" -> ui.button(g, font, bx, by, 80, 14, r.getString("label"), true, TXT, mx, my, () -> { DiploClient.setTarget("Launch Mount", r.getInt("x"), r.getInt("z")); onClose(); });
+                default -> { }
+            }
+            row += h + 2;
+        }
+        listEnd(g, row, x + w + 1, top, end);
+        if (!say.isEmpty()) said(g, x, y + H - 21, w);
+    }
+
+    // ------------------------------------------------------------------ the Anvil pad
+    private void add(GuiGraphics g, int x, int y, int mx, int my) {
+        int top = y + TOP + 14, end = y + BOTTOM, w = W - 16;
+        text(g, font, "The pad with tower for the big Anvil, on a launch site that kept ground free for it.", x + 8, y + 40, w, 2, DIM);
+        ListTag rows = st.getList("grounds", Tag.TAG_COMPOUND);
+        if (rows.isEmpty()) {
+            text(g, font, "None of your launch sites has free ground for an Anvil Pad now. In a new launch site you can tick the Anvil Pad, or keep the ground for it.", x + 8, top + 4, w, 3, WARN);
+            return;
+        }
+        int row = list(g, x + 6, top, w, end);
+        for (Tag t : rows) {
+            CompoundTag r = (CompoundTag) t;
+            g.fill(x + 6, row, x + 6 + w, row + 40, PANEL);
+            g.drawString(font, cut(font, r.getString("name") + " (" + r.getString("note") + ")", w - 148), x + 12, row + 5, TXT, false);
+            g.drawString(font, cut(font, "Pad about " + money(r.getLong("price")) + " and ground works, equipment " + money(r.getLong("equipment")), w - 12), x + 12, row + 28, GOOD, false);
+            g.drawString(font, cut(font, r.getBoolean("yard") ? "With two more turbines." : "No turbines: there is no power yard.", w - 148), x + 12, row + 16, DIM, false);
+            ui.button(g, font, x + w - 134, row + 6, 134, 16, "Start the free survey", true, PAY, mx, my, () -> { say = ""; ask("anvil", 0, d -> d.putInt("site", r.getInt("site"))); });
+            row += 43;
+        }
+        listEnd(g, row, x + W - 6, top, end);
+        said(g, x + 8, y + H - 22, w);
+    }
+
+    @Override protected boolean click(double mx, double my, int b) { return b == 0 && ui.click(mx, my) || super.click(mx, my, b); }
+    @Override protected boolean wheel(double mx, double my, double dx, double dy) { scroll = Math.max(0, scroll - (int) Math.signum(dy) * 16); return true; }
 }

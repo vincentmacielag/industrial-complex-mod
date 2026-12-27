@@ -25,7 +25,7 @@ public class CrewRenderer extends MobRenderer<CrewMember, PlayerModel<CrewMember
     public CrewRenderer(EntityRendererProvider.Context c) { super(c, new Desk(c.bakeLayer(ModelLayers.PLAYER)), 0.5f); }
 
     @Override public ResourceLocation getTextureLocation(CrewMember m) {
-        String job = switch (m.role()) { case RADAR -> "worker"; case BATTERY -> "trooper"; case OFFICER -> "officer"; };
+        String job = switch (m.role()) { case RADAR -> "worker"; case BATTERY -> "trooper"; case OFFICER -> "officer"; case LOADER -> "worker"; };
         String[] k = People.pick(m.getUUID(), "spawn", job);
         return PeopleClient.get(k[0], k[1], k[2]);
     }

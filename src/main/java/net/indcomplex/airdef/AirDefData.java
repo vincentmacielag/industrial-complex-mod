@@ -33,6 +33,7 @@ public final class AirDefData extends SavedData {
         public int rounds;
         public float facing;
         public boolean off;
+        public int half;
         /** Paid but not loaded yet, with the account that paid (campus Account save): queue is emptied one round per RELOAD_TICKS, the rest is refunded. */
         public int queued;
         /** How many of the waiting rounds were used before (own ones only): they go in first and come back out marked. */
@@ -60,7 +61,7 @@ public final class AirDefData extends SavedData {
             CompoundTag c = new CompoundTag();
             c.putLong("p", u.pos); c.putLong("l", u.radar); c.putLong("c", u.checked); c.putString("u", u.unit.name()); c.putString("h", u.holder);
             c.putString("m", u.mode.name()); c.putString("s", u.state.name()); c.putInt("r", u.rounds); c.putFloat("f", u.facing); c.putBoolean("off", u.off);
-            c.putInt("q", u.queued); if (u.worn > 0) c.putInt("w", u.worn); c.put("payer", u.payer); c.putLong("each", u.paidEach); if (u.center != 0) c.putLong("ctr", u.center);
+            c.putInt("q", u.queued); if (u.worn > 0) c.putInt("w", u.worn); c.put("payer", u.payer); c.putLong("each", u.paidEach); if (u.center != 0) c.putLong("ctr", u.center); if (u.half > 0) c.putInt("hs", u.half);
             us.add(c);
         }
         t.put("units", us);
@@ -85,7 +86,7 @@ public final class AirDefData extends SavedData {
             u.pos = c.getLong("p"); u.radar = c.getLong("l"); u.checked = c.getLong("c"); u.holder = c.getString("h");
             u.unit = named(AirTypes.Unit.values(), c.getString("u")); u.mode = named(AirTypes.Mode.values(), c.getString("m"));
             u.state = named(AirTypes.State.values(), c.getString("s")); u.rounds = c.getInt("r"); u.facing = c.getFloat("f"); u.off = c.getBoolean("off");
-            u.queued = c.getInt("q"); u.worn = c.getInt("w"); u.payer = c.getCompound("payer"); u.paidEach = c.getLong("each"); u.center = c.getLong("ctr");
+            u.queued = c.getInt("q"); u.worn = c.getInt("w"); u.payer = c.getCompound("payer"); u.paidEach = c.getLong("each"); u.center = c.getLong("ctr"); u.half = c.getInt("hs");
             d.units.put(u.pos, u);
         }
         for (Tag x : t.getList("friends", Tag.TAG_COMPOUND)) {

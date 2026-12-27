@@ -33,7 +33,7 @@ import java.util.List;
  * nearest Launch Mount, with an access arm across to it. Only a picture: it places no blocks and has no collision, so a
  * gantry that already stands needs nothing done to it. It stops short under any block that is above the gantry.
  */
-final class GantryTower {
+public final class GantryTower {
     private GantryTower() {}
 
     /** As Trip.mountFor: a mount further off than this is not this gantry's. */
@@ -44,6 +44,8 @@ final class GantryTower {
     private static final double HERON_HATCH = 36, ARGOSY_HATCH = 18;
 
     private static final List<BlockPos> FOUND = new ArrayList<>();
+    /** How many blocks tall each gantry is drawn, for clicks on its mast and for walking into it. */
+    public static final java.util.Map<BlockPos, Integer> TALL = new java.util.HashMap<>();
     private static net.minecraft.client.multiplayer.ClientPacketListener foundIn;   // one join: forgotten after it
     private static int wait;
 
@@ -51,8 +53,8 @@ final class GantryTower {
     static void tick() {
         Minecraft mc = Minecraft.getInstance();
         ClientLevel lv = mc.level;
-        if (lv == null || mc.player == null) { FOUND.clear(); foundIn = null; return; }
-        if (mc.getConnection() != foundIn) { FOUND.clear(); foundIn = mc.getConnection(); wait = 0; }
+        if (lv == null || mc.player == null) { FOUND.clear(); TALL.clear(); foundIn = null; return; }
+        if (mc.getConnection() != foundIn) { FOUND.clear(); TALL.clear(); foundIn = mc.getConnection(); wait = 0; }
         if (lv.dimension() != Level.OVERWORLD || --wait > 0) return;
         wait = 40;
         FOUND.removeIf(p -> lv.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4) != null);
@@ -102,7 +104,8 @@ final class GantryTower {
             BlockPos.MutableBlockPos up = new BlockPos.MutableBlockPos();
             for (int y = 2; y <= height + 3; y++)
                 if (!lv.getBlockState(up.setWithOffset(pos, 0, y, 0)).isAir()) { height = y - 4; break; }
-            if (height < 3) continue;
+            if (height < 3) { TALL.remove(pos); continue; }
+            TALL.put(pos, height);
 
             double dx = mount.getX() - pos.getX(), dz = mount.getZ() - pos.getZ();
             double reach = Math.hypot(dx, dz) - (ship != null ? 2.6 : 1.1);

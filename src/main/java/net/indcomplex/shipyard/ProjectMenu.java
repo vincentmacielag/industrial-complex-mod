@@ -35,7 +35,11 @@ public class ProjectMenu extends ChestMenu {
     /** eight places for ships or stage parts (the first four are the old ones), and the fit-out row */
     static final int[] SLOTS = {19, 21, 23, 25, 28, 30, 32, 34, 40}, FIT_SLOTS = {28, 30, 32, 34, 37};
     private ServerPlayer viewer;
+    /** 043 yard: warships, one slot each */
+    static final int[] WAR_SLOTS = {37, 38, 39, 41, 42, 43};
     private String note = "";
+    private int chainCid;
+    private String contractShip = "";
 
     public ProjectMenu(int id, Inventory inv, ServerLevel level, DockDef dock) {
         super(MenuType.GENERIC_9x6, id, inv, new SimpleContainer(54), 6);
@@ -53,6 +57,7 @@ public class ProjectMenu extends ChestMenu {
     private void refresh() {
         DockData data = DockData.get(level); DockData.State st = data.st(dock.id);
         board.clearContent(); partSlots.clear(); fitSlots.clear();
+        chainCid = 0; contractShip = "";
         for (int i = 0; i < 54; i++) board.setItem(i, named(new ItemStack(Items.GRAY_STAINED_GLASS_PANE), " ", ChatFormatting.GRAY, List.of()));
         board.setItem(0, named(new ItemStack(Items.ANVIL), dock.name, ChatFormatting.GOLD, List.of(
                 line(dock.sizeLabel() + " shipyard, basin " + dock.L + " long", ChatFormatting.GRAY),
@@ -62,6 +67,29 @@ public class ProjectMenu extends ChestMenu {
         if (t == null) { pickShip(st); }
         else if (st.stage < ShipTypes.STAGES) building(st, t);
         else finished(st, t);
+        // 043 ux: 1-click Supply Chain & signed contract hull start right on the shipyard board
+        if (viewer != null) {
+            var deal = t != null ? YardDeals.deal(level.getServer(), st) : null;
+            if (deal == null && t == null) {
+                String acc = YardDeals.account(level, dock, viewer);
+                for (var c : YardDeals.open(level.getServer(), acc)) {
+                    ShipTypes.Type ct = ShipTypes.get(YardDeals.type(c));
+                    if (ct != null && ShipTypes.fits(ct, dock) && !YardDeals.taken(level, c.id)) { deal = c; contractShip = ct.id(); break; }
+                }
+            }
+            if (deal != null && !contractShip.isEmpty() && t == null && st.phase == DockData.DRY) {
+                board.setItem(5, named(new ItemStack(Items.EMERALD_BLOCK), "Start Contract: " + YardDeals.name(deal), ChatFormatting.GREEN, List.of(
+                        line("Click to lay the keel for your signed contract #" + deal.id + ".", ChatFormatting.GRAY),
+                        line("Pays " + money(deal.winBid) + " total.", ChatFormatting.YELLOW))));
+            }
+            if (deal != null && net.indcomplex.chain.ChainNet.canOpen(viewer, deal)) {
+                chainCid = deal.id;
+                board.setItem(7, named(new ItemStack(Items.COMPASS), "Open Supply Chain", ChatFormatting.AQUA, List.of(
+                        line("Run ground-up manufacturing, shipping & buying", ChatFormatting.GRAY),
+                        line("across all your companies for " + YardDeals.name(deal) + ".", ChatFormatting.GRAY),
+                        line("Click to open the Supply Chain screen.", ChatFormatting.GREEN))));
+            }
+        }
         // welders
         board.setItem(46, named(new ItemStack(Items.IRON_HELMET), "Hire a welder", ChatFormatting.GREEN, List.of(
                 line("Fee " + money(DockOps.HIRE) + ", wage " + money(DockOps.WAGE) + "/day", ChatFormatting.GRAY),
@@ -106,7 +134,22 @@ public class ProjectMenu extends ChestMenu {
         board.setItem(4, named(new ItemStack(Items.WRITABLE_BOOK), "Pick a ship to build", ChatFormatting.WHITE, List.of(
                 line("Parts are delivered stage by stage; the hull grows in the basin.", ChatFormatting.GRAY))));
         int i0 = 0;
+        int w0 = 0;
+        for (Warships.Ship w : Warships.on() ? Warships.ALL.values() : List.<Warships.Ship>of()) {
+            if (w0 >= WAR_SLOTS.length) break;
+            ShipTypes.Type t = ShipTypes.get(w.id());
+            boolean fits = ShipTypes.fits(t, dock);
+            List<Component> lore = new ArrayList<>();
+            lore.add(line(t.len() + " x " + t.beam() + " x " + t.hgt() + " blocks, needs a " + t.minSize() + "+ dock", fits ? ChatFormatting.GRAY : ChatFormatting.RED));
+            lore.add(line("Built for a country's order: sign one on the Tablet: My Company, this shipyard.", ChatFormatting.GREEN));
+            lore.add(line("Needs at the dock: " + String.join(", ", Warships.GEAR.stream().map(m -> m.display).toList()) + ".", ChatFormatting.YELLOW));
+            for (int i = 0; i < ShipTypes.STAGES; i++) { lore.add(line(t.stages().get(i).name() + " (" + Warships.trade(i).title + "):", ChatFormatting.GRAY)); parts(lore, t.stages().get(i).need()); }
+            board.setItem(WAR_SLOTS[w0++], named(new ItemStack(Items.NETHERITE_SWORD), (fits ? "" : "(too big) ") + t.label(), fits ? ChatFormatting.GOLD : ChatFormatting.RED, lore));
+        }
+        if (!YardDeals.sold(dock.nation).isEmpty()) board.setItem(45, named(new ItemStack(Items.EMERALD), "Buy a finished warship", ChatFormatting.GREEN, List.of(
+                line("From the " + net.indcomplex.factions.Nation.get(dock.nation).adjective() + " yard.", ChatFormatting.GRAY))));
         for (ShipTypes.Type t : ShipTypes.ALL.values()) {
+            if (Warships.is(t.id())) continue;
             if (i0 >= SLOTS.length) break;
             boolean fits = ShipTypes.fits(t, dock);
             List<Component> lore = new ArrayList<>();
@@ -140,6 +183,7 @@ public class ProjectMenu extends ChestMenu {
         board.setItem(4, named(new ItemStack(Items.IRON_BLOCK), t.label() + " - stage " + (st.stage + 1) + "/" + ShipTypes.STAGES, ChatFormatting.GOLD, List.of(
                 line(stg.name(), ChatFormatting.WHITE),
                 line("Work " + (int) (done * 100) + "%  (parts delivered " + (int) (f * 100) + "%)", ChatFormatting.YELLOW),
+                line(YardDeals.stall(level, dock, st) == null ? "Nothing is missing at the yard" : YardDeals.stall(level, dock, st), YardDeals.stall(level, dock, st) == null ? ChatFormatting.GRAY : ChatFormatting.RED),
                 line("Rate " + String.format("%.0f", DockOps.rate(dock, st)) + "/s" + (st.welders > 0 && !Welders.ownerOnline(level, st) ? " (welders idle while you're away)" : ""), ChatFormatting.GRAY))));
         for (var e : stg.need().entrySet()) {
             if (partSlots.size() >= SLOTS.length) break;
@@ -156,6 +200,15 @@ public class ProjectMenu extends ChestMenu {
     private void finished(DockData.State st, ShipTypes.Type t) {
         board.setItem(4, named(new ItemStack(Items.NETHER_STAR), t.label() + " is finished", ChatFormatting.GREEN, List.of(line("Ready to launch.", ChatFormatting.GRAY))));
         if (st.phase == DockData.DRY) {
+            if (Warships.is(t.id())) {
+                var deal = YardDeals.deal(level.getServer(), st);
+                if (deal != null) board.setItem(23, named(new ItemStack(Items.EMERALD), "Launch and hand over: " + money(YardDeals.due(deal, 1)) + " more", ChatFormatting.GREEN, List.of(
+                        line("For " + net.indcomplex.factions.Nation.shortName(Warships.nation(deal.issuer)) + ", " + money(deal.winBid) + " in total.", ChatFormatting.GRAY))));
+                else board.setItem(23, named(new ItemStack(Items.PAPER), "No order stands behind her", ChatFormatting.YELLOW, List.of(
+                        line("Sign an order for this ship on the Tablet: it takes her as she is.", ChatFormatting.GRAY))));
+                if (deal == null && YardHook.can(t.id())) board.setItem(21, named(new ItemStack(Items.OAK_BOAT), "Launch and keep her", ChatFormatting.AQUA, List.of()));
+                return;
+            }
             long extra = DockOps.bonus(st);
             fitouts(st, t);
             if (t.keep()) board.setItem(21, named(new ItemStack(Items.OAK_BOAT), "Launch and keep her", ChatFormatting.AQUA, List.of(
@@ -201,19 +254,33 @@ public class ProjectMenu extends ChestMenu {
             String err = null;
             ShipTypes.Type t = ShipTypes.get(st.ship);
             int idx = index(slot);
-            if (t == null && idx >= 0 && idx < ShipTypes.ALL.size()) {
-                var types = new ArrayList<>(ShipTypes.ALL.values());
+            int war = -1;
+            for (int i = 0; i < WAR_SLOTS.length; i++) if (WAR_SLOTS[i] == slot) war = i;
+            if (slot == 7 && chainCid > 0) {
+                int cid = chainCid;
+                sp.closeContainer();
+                net.indcomplex.chain.ChainNet.open(sp, cid);
+                return;
+            }
+            if (slot == 5 && t == null && !contractShip.isEmpty()) err = DockOps.start(level, dock, st, contractShip, sp);
+            else if (t == null && war >= 0 && war < Warships.ALL.size() && Warships.on()) err = DockOps.start(level, dock, st, new ArrayList<>(Warships.ALL.keySet()).get(war), sp);
+            else if (t == null && slot == 45 && !YardDeals.sold(dock.nation).isEmpty()) { NavyShopMenu.open(sp, level, dock); return; }
+            else if (t == null && idx >= 0 && idx < ShipTypes.ALL.size() - Warships.ALL.size()) {
+                var types = new ArrayList<>(ShipTypes.ALL.values()); types.removeIf(x -> Warships.is(x.id()));
                 err = DockOps.start(level, dock, st, types.get(idx).id(), sp);
             } else if (t != null && st.stage < ShipTypes.STAGES && idx >= 0 && idx < partSlots.size()) {
-                int n = DockOps.deliver(level, dock, st, sp, partSlots.get(idx));
-                err = n > 0 ? null : "You carry none of that.";
+                String pid = partSlots.get(idx);
+                int need = t.stages().get(st.stage).need().getOrDefault(pid, 0);
+                if (st.delivered.getOrDefault(pid, 0) >= need) err = "This part is already complete for this stage.";
+                else { int n = DockOps.deliver(level, dock, st, sp, pid); err = n > 0 ? null : "You carry none of that."; }
             } else if (t != null && st.stage >= ShipTypes.STAGES && fitSlots.containsKey(slot)) {
                 err = !net.indcomplex.core.Lanes.on("ships") ? ShipTypes.OFF
                         : DockOps.fit(level, dock, st, sp, fitSlots.get(slot)) > 0 ? null : "You carry none of that.";
-            } else if (slot == 21 && t != null && st.stage >= ShipTypes.STAGES) err = DockOps.launch(level, dock, st, "keep");
+            } else if (slot == 21 && t != null && st.stage >= ShipTypes.STAGES && st.phase == DockData.DRY
+                    && (!Warships.is(t.id()) && t.keep() || Warships.is(t.id()) && YardDeals.deal(level.getServer(), st) == null && YardHook.can(t.id()))) err = DockOps.launch(level, dock, st, "keep");
             else if (slot == 23 && t != null && st.stage >= ShipTypes.STAGES) err = DockOps.launch(level, dock, st, "sell");
             else if (slot == 46) err = Welders.hire(level, dock, st, sp);
-            else if (slot == 47) Welders.fire(level, st);
+            else if (slot == 47) { if (st.welders > 0) Welders.fire(level, st); else err = "There are no welders hired here."; }
             else if (slot == 49 && t != null && st.stage < ShipTypes.STAGES) err = DockOps.cancel(level, dock, st, sp);
             else if (slot == 48 && DockOps.waiting(DockOps.claim(level, dock), st, sp) > 0) {
                 int n = DockOps.collect(level, dock, st, sp);

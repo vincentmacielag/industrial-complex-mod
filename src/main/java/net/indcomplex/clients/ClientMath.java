@@ -183,6 +183,7 @@ public final class ClientMath {
         List<String> bad = new ArrayList<>();
         List<Item> outs = new ArrayList<>();
         List<Job> jobs = new ArrayList<>(Jobs.all());
+        jobs.removeIf(j -> Jobs.SITE.contains(j.id()));   // 043: a fab's own supplies are nobody's usual job
         for (Job j : jobs) outs.add(j.output().get());
         for (Item item : BuiltInRegistries.ITEM) {
             int i = 0;

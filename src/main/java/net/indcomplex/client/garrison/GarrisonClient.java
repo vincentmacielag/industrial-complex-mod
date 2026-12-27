@@ -77,11 +77,26 @@ public final class GarrisonClient {
     static final class RunnerR extends MobRenderer<AmmoRunner, PlayerModel<AmmoRunner>> {
         private static final ResourceLocation SKIN = Reg.id("textures/entity/security_guard.png");
         RunnerR(EntityRendererProvider.Context c) {
-            super(c, new PlayerModel<>(c.bakeLayer(ModelLayers.PLAYER), false), 0.5f);
+            super(c, new PlayerModel<>(c.bakeLayer(ModelLayers.PLAYER), false) {
+                @Override public void setupAnim(AmmoRunner r, float a, float b, float t, float y, float p) {
+                    super.setupAnim(r, a, b, t, y, p);
+                    if (!r.cart()) return;
+                    // both hands on the push bar; while the hoist runs they turn its two cranks
+                    float turn = LoaderCart.crank(r, r.hoist(net.minecraft.client.Minecraft.getInstance().getTimer().getGameTimeDeltaPartialTick(false)));
+                    rightArm.xRot = -0.95f + 0.22f * net.minecraft.util.Mth.sin(turn); leftArm.xRot = -0.95f - 0.22f * net.minecraft.util.Mth.sin(turn);
+                    rightArm.yRot = leftArm.yRot = 0; rightArm.zRot = leftArm.zRot = 0;
+                    rightSleeve.copyFrom(rightArm); leftSleeve.copyFrom(leftArm);
+                }
+            }, 0.5f);
             addLayer(new ItemInHandLayer<>(this, c.getItemInHandRenderer()));
             addLayer(new HumanoidArmorLayer<>(this, new HumanoidArmorModel<>(c.bakeLayer(ModelLayers.PLAYER_INNER_ARMOR)),
                     new HumanoidArmorModel<>(c.bakeLayer(ModelLayers.PLAYER_OUTER_ARMOR)), c.getModelManager()));
         }
         @Override public ResourceLocation getTextureLocation(AmmoRunner r) { return SKIN; }
+        @Override public void render(AmmoRunner r, float yaw, float pt, com.mojang.blaze3d.vertex.PoseStack ps, net.minecraft.client.renderer.MultiBufferSource buf, int light) {
+            super.render(r, yaw, pt, ps, buf, light);
+            if (!r.cart() || !r.isAlive()) return;
+            LoaderCart.draw(r, pt, ps, buf, light);
+        }
     }
 }

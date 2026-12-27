@@ -22,7 +22,7 @@ public class StealthJet extends Fighter {
     private LivingEntity queuedPilot;
 
     public StealthJet(EntityType<?> type, Level level) { super(type, level); addTag(STEALTH_TAG); }
-    @Override public int maxMissiles() { return 4; }
+    @Override public net.indcomplex.aircombat.JetSpec spec() { return net.indcomplex.aircombat.JetSpec.STEALTH; }
     @Override public float maxHealth() { return 90; }
     @Override public float armor() { return 0.7f; }
     @Override public float modelScale() { return 2.6f; }

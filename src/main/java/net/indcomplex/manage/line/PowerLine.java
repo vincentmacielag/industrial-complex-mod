@@ -111,7 +111,8 @@ public final class PowerLine extends StaffLine {
         if (ow.isLoaded(pos) && ow.getBlockEntity(pos) instanceof GeneratorBE be) {
             name = net.minecraft.network.chat.Component.translatable("block.indcomplex." + be.gen.type.id).getString() + " at " + pos.getX() + ", " + pos.getZ();
             words = !be.enabled ? "Switched off." : be.running ? "Running" + (be.gen.free ? "." : ", fuel for " + time(be.gen == Gen.STEAM ? Math.min(be.fuel, be.water) : be.fuel) + ".")
-                    : be.gen.free ? "Waiting for sun or wind." : "Stopped: it needs fuel" + (be.gen == Gen.STEAM ? " and water." : ".");
+                    : be.gen.free ? "Waiting for sun or wind." : "Stopped: it needs fuel" + (be.gen == Gen.STEAM && !be.pump ? " and water." : ".");
+            if (be.pump) words += " Water: pump installed.";
             if (!be.gen.free && be.fuel < be.gen.cap * 3L / 4) {
                 PowerBiz.Fill f = PowerBiz.fill(p, c, be);
                 if (f != null) {
@@ -124,6 +125,12 @@ public final class PowerLine extends StaffLine {
                     t.putString("why", "No shop you know sells its fuel today. It burns: " + be.gen.fuelText + ". Right-click it with the fuel, or put it in a chest within 5 blocks for the operator.");
                     a.add(new Action("client:why", "Refuel", t, false));
                 }
+            }
+            if (be.gen == Gen.STEAM && !be.pump && net.indcomplex.power.TurbinePump.on()) {   // 043
+                CompoundTag t = at.copy();
+                t.putLong("shown", net.indcomplex.power.TurbinePump.PRICE);
+                t.putString("ask", "Install a water pump for " + Money.fmt(net.indcomplex.power.TurbinePump.PRICE) + "? It keeps the boiler full for good, no buckets.");
+                a.add(new Action("pump", "Water pump: " + Money.fmt(net.indcomplex.power.TurbinePump.PRICE), t, true));
             }
             a.add(new Action(be.enabled ? "genoff" : "genon", be.enabled ? "Switch off" : "Switch on", at.copy(), false));
         } else {
@@ -201,7 +208,7 @@ public final class PowerLine extends StaffLine {
 
     @Override protected Outcome press(ServerPlayer p, String account, String action, CompoundTag args) {
         // 040 parity2: below
-        if (List.of("sellon", "selloff", "fuelmax", "fuel", "genon", "genoff").contains(action)) {
+        if (List.of("sellon", "selloff", "fuelmax", "fuel", "pump", "genon", "genoff").contains(action)) {
             Claim c = stations(p, account).stream().filter(x -> TownPower.key(x).equals(args.getString("key"))).findFirst().orElse(null);
             if (c == null) return Outcome.no("That property is not yours.");
             PowerBiz d = PowerBiz.get(p.server);
@@ -214,6 +221,11 @@ public final class PowerLine extends StaffLine {
                 case "fuelmax" -> {
                     for (long b : PowerBiz.BUDGETS) if (String.valueOf(b).equals(args.getString("to"))) { k.budget = b; k.fuel = ""; return Outcome.yes(b == 0 ? "No fuel is bought by itself." : "Fuel is bought for up to " + Money.fmt(b) + " a game day."); }
                     return Outcome.no("No such amount.");
+                }
+                case "pump" -> {
+                    p.server.overworld().getChunk(pos);
+                    String why = net.indcomplex.power.TurbinePump.install(p, p.server.overworld(), pos, false, args.getLong("shown"));
+                    return why.isEmpty() ? Outcome.yes("Water pump installed. The boiler stays full.") : Outcome.no(why);
                 }
                 case "fuel" -> { String why = PowerBiz.refill(p, c, pos, args.getLong("shown")); return why == null ? Outcome.yes("Refuelled.") : Outcome.no(why); }
                 default -> { String why = PowerBiz.turn(p, c, pos, action.equals("genon")); return why == null ? Outcome.yes(action.equals("genon") ? "Switched on." : "Switched off. It burns no fuel now.") : Outcome.no(why); }

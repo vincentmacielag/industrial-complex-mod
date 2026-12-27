@@ -43,9 +43,9 @@ public class AmmoDumpBlock extends BaseEntityBlock {
     }
     @Override protected void onRemove(BlockState st, Level l, BlockPos p, BlockState now, boolean moved) {
         if (!l.isClientSide && !st.is(now.getBlock()) && l.getBlockEntity(p) instanceof AmmoDumpBE be) {
-            for (var e : be.stock.entrySet()) {
-                int left = e.getValue(), stacks = 0;
-                while (left > 0 && stacks++ < 64) { int n = Math.min(left, e.getKey().getDefaultMaxStackSize()); Containers.dropItemStack(l, p.getX(), p.getY(), p.getZ(), new ItemStack(e.getKey(), n)); left -= n; }
+            for (net.minecraft.world.item.Item it : java.util.List.copyOf(be.stock.keySet())) {
+                int stacks = 0;
+                for (ItemStack s; stacks++ < 64 && !(s = be.takeStack(it, it.getDefaultMaxStackSize(), false)).isEmpty(); ) Containers.dropItemStack(l, p.getX(), p.getY(), p.getZ(), s);
             }
             be.stock.clear();
         }

@@ -119,7 +119,7 @@ public final class Loans {
     }
 
     /** Percent of an income that goes to the loan, by its reason. */
-    static int share(String reason) {
+    public static int share(String reason) {
         if (reason == null) return 0;
         if (reason.startsWith("Dividends") || reason.startsWith("Property sale") || reason.startsWith("Construction cancelled")) return 100;
         for (String r : new String[] {"Contract #", "Contract bonus", "Export #", "Sales by ", "Shop sale", "Exchange sale", "Sold ", "Space: satellite pay", "Hosting", "Ship sale", "Project income", "Rival income"})

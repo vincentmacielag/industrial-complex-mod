@@ -94,7 +94,9 @@ public class CashTruck extends LandVehicle {
     @Override protected void onAttackedBy(Player p) { provoke(p); }
     private void provoke(Player p) {
         provoked = true;
-        if (level() instanceof ServerLevel sl) Hooks.alarm.raise(sl, blockPosition(), p, 48);
+        if (!(level() instanceof ServerLevel sl)) return;
+        if (p instanceof net.minecraft.server.level.ServerPlayer sp) net.indcomplex.security.Wanted.because(sp, "you attacked a cash truck");
+        Hooks.alarm.raise(sl, blockPosition(), p, 48);
     }
 
     @Override protected InteractionResult useVehicle(Player player, InteractionHand hand, Vec3 local) {

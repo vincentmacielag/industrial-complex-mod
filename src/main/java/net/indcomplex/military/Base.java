@@ -22,7 +22,8 @@ final class Base {
 
     static void build(Ctx x) {
         Canvas c = x.c; Sty s = x.s; String n = x.nation;
-        boolean stealth = n.equals("ironhaven") || n.equals("ostrand");
+        String[] frames = net.indcomplex.factions.FactionDoctrine.airframes(n);
+        boolean stealth = frames.length > 0 && net.indcomplex.factions.FactionDoctrine.isStealthAirframe(frames[0]);
         // ---- ground prep in strips (spreads the work over ticks)
         for (int x0 = 0; x0 < W; x0 += 25) { int xa = x0, xb = Math.min(W - 1, x0 + 24); x.step(() -> { c.foundation(xa, 0, xb, D - 1, s.stilts ? B.MUD_BR : B.DIRT, 40); c.fillPick(xa, 0, 0, xb, 0, D - 1, s.ground); }); }
         x.step(() -> skirt(x));
@@ -63,7 +64,40 @@ final class Base {
             c.set(150, 1, 90, crate); c.set(152, 1, 90, crate);
         });
         x.step(() -> fuelFarm(x, 170, 3, 52, 12));
-        x.step(() -> { gunPit(x, 100, 10, false); gunPit(x, 220, 10, false); gunPit(x, 278, 40, true); gunPit(x, 14, 40, true); });
+        x.step(() -> { gunPit(x, 100, 10, false); gunPit(x, 228, 10, false); gunPit(x, 278, 40, true); gunPit(x, 14, 40, true); });
+        // 043: bloc-appropriate modern air defense pads (Western Patriot+CRAM+Valemont Laser; Eastern Stolb+AA/Bofors ZERO lasers; Middle regional mix)
+        x.step(() -> {
+            // Paved SAM & radar pads north of runway (x = 50..88, z = 4..16)
+            c.fillPick(48, 0, 4, 88, 0, 16, B.CG, B.CG, B.CLG);
+            c.walls(48, 0, 4, 88, 0, 16, B.CY);
+            c.finish();
+            boolean west = net.indcomplex.factions.FactionDoctrine.isWestern(n);
+            boolean east = net.indcomplex.factions.FactionDoctrine.isEastern(n);
+            boolean laser = net.indcomplex.factions.FactionDoctrine.usesLaserSentry(n);
+            Direction face = c.rot.rotate(Direction.NORTH);
+            net.minecraft.core.BlockPos radarOrigin = padOrigin(x, 54, 5, 56, 14, 1);
+            net.minecraft.core.BlockPos samOrigin = padOrigin(x, 68, 5, 70, 15, 1);
+            if (west) {
+                net.indcomplex.airdef.AirDefServer.placeNationUnit(x.lv, radarOrigin, face, net.indcomplex.airdef.AirDefBlocks.ARRAY.get(), n);
+                net.indcomplex.airdef.AirDefServer.placeNationUnit(x.lv, samOrigin, face, net.indcomplex.airdef.AirDefBlocks.BATTERY.get(), n);
+                placeBaseSentry(x, 100, 1, 10, net.indcomplex.sentry.Sentry.CRAM.get(), face, n, false);
+                placeBaseSentry(x, 228, 1, 10, net.indcomplex.sentry.Sentry.CRAM.get(), face, n, false);
+                if (laser) {
+                    placeBaseSentry(x, 145, 1, 55, net.indcomplex.sentry.Sentry.CRAM.get(), face, n, true);
+                    placeBaseSentry(x, 272, 1, 80, net.indcomplex.sentry.Sentry.CRAM.get(), face, n, true);
+                }
+            } else if (east) {
+                // Strictly ZERO lasers on Eastern bases: Stolb SAM + Stolb Radar + Bofors AA
+                net.indcomplex.airdef.AirDefServer.placeNationUnit(x.lv, radarOrigin, face, net.indcomplex.airdef.AirDefBlocks.STOLB_RADAR.get(), n);
+                net.indcomplex.airdef.AirDefServer.placeNationUnit(x.lv, samOrigin, face, net.indcomplex.airdef.AirDefBlocks.STOLB.get(), n);
+                placeBaseSentry(x, 100, 1, 10, net.indcomplex.sentry.Sentry.BOFORS.get(), face, n, false);
+                placeBaseSentry(x, 228, 1, 10, net.indcomplex.sentry.Sentry.BOFORS.get(), face, n, false);
+            } else {
+                // Middle / regional mix: Bofors AA + conventional SAM/AA pits, ZERO lasers
+                placeBaseSentry(x, 100, 1, 10, net.indcomplex.sentry.Sentry.BOFORS.get(), face, n, false);
+                placeBaseSentry(x, 228, 1, 10, net.indcomplex.sentry.Sentry.BOFORS.get(), face, n, false);
+            }
+        });
         x.step(() -> { for (int xx : new int[]{40, 90, 135, 185, 235, 280}) floodPole(x, xx, 75, 10); for (int xx : new int[]{40, 120, 200, 270}) floodPole(x, xx, 14, 9);
             for (int xx = 40; xx < 280; xx += 30) lamp(c, s, xx, 56, 3); });
         // ---- compound (south): sub-canvas so the 180-wide layout keeps its own coordinates
@@ -76,15 +110,39 @@ final class Base {
             x.soldier(145, 1, 186, "sergeant");
             for (int[] t : new int[][]{{0, 0}, {294, 0}, {0, 194}, {294, 194}, {150, 0}, {0, 100}, {294, 100}}) x.soldier(t[0] + 1, 10, t[1] + 1, "private");
         });
-        // ---- parked aircraft (each at the centre of its stand) + patrols
         x.step(() -> {
-            x.vehicle(40, 1, 92, "fighter_jet", false, 180); x.vehicle(77, 1, 92, "fighter_jet", false, 180);
+            String primaryFighter = frames.length > 2 ? frames[frames.length - 2] : frames[0];
+            String lightFighter = frames[frames.length - 1];
+            x.vehicle(40, 1, 92, aircraftSlot(primaryFighter), false, 180);
+            x.vehicle(77, 1, 92, aircraftSlot(lightFighter), false, 180);
             x.vehicle(182, 1, 95, "attack_helicopter", false, 90); x.vehicle(206, 1, 95, "transport_helicopter", false, 90);
             x.vehicle(250, 1, 95, "heavy_lift_helicopter", false, 90);
-            if (stealth) x.vehicle(113, 1, 128, "stealth_jet", false, 180);
+            if (stealth) {
+                x.vehicle(113, 1, 128, aircraftSlot(frames[0]), false, 180);
+                if (frames.length >= 4) x.vehicle(40, 1, 128, aircraftSlot(frames[1]), false, 180);   // Valemont: F-22 + F-35 + F-15 + F-16
+            }
             x.soldier(48, 1, 90, "pilot"); x.soldier(84, 1, 90, "pilot"); x.soldier(195, 1, 108, "pilot");
             x.site.groundSpawn = x.at(145, 1, 170); x.site.airSpawn = x.at(225, 1, 123);
         });
+    }
+
+    private static String aircraftSlot(String airframeId) {
+        String baseType = net.indcomplex.factions.FactionDoctrine.isStealthAirframe(airframeId) ? "stealth_jet" : "fighter_jet";
+        return baseType + ":" + airframeId;
+    }
+
+    private static net.minecraft.core.BlockPos padOrigin(Ctx x, int lx0, int lz0, int lx1, int lz1, int ly) {
+        net.minecraft.core.BlockPos a = x.at(lx0, ly, lz0), b = x.at(lx1, ly, lz1);
+        return new net.minecraft.core.BlockPos(Math.min(a.getX(), b.getX()), a.getY(), Math.min(a.getZ(), b.getZ()));
+    }
+
+    private static void placeBaseSentry(Ctx x, int lx, int ly, int lz, net.minecraft.world.level.block.Block blk, Direction facing, String nation, boolean laser) {
+        net.minecraft.core.BlockPos p = x.at(lx, ly, lz);
+        if (net.indcomplex.command.Site.claimAt(x.lv, p.getX(), p.getZ()) != null) return;
+        x.lv.setBlock(p, blk.defaultBlockState(), 3);
+        if (x.lv.getBlockEntity(p) instanceof net.indcomplex.sentry.SentryBE be) {
+            be.installNation(nation, facing, laser);
+        }
     }
 
     static void compound(Ctx x, boolean stealth) {

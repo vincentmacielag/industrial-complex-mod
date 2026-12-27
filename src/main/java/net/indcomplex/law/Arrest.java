@@ -114,10 +114,10 @@ public final class Arrest {
         LawData.Station st = Stations.byId(d, j.station);
         free(p, d, j);
         ServerLevel ow = p.server.overworld();
-        Wanted.raise(p, 3, 0);
+        Wanted.raise(p, 3, 0, "you broke out of jail");
         p.sendSystemMessage(Component.literal("BREAKOUT via " + how + "! You are wanted again. Run.").withStyle(ChatFormatting.RED, ChatFormatting.BOLD));
         Hooks.postNews.post(ow, "police", Component.literal("BREAKOUT: " + p.getGameProfile().getName() + " escaped" + (st == null ? "" : " from " + st.name) + " (" + how + ")"), p.blockPosition());
-        if (opener instanceof ServerPlayer o && o != p) Wanted.raise(o, 2, 0);
+        if (opener instanceof ServerPlayer o && o != p) Wanted.raise(o, 2, 0, "you helped a prisoner escape");
     }
 
     // ------------------------------------------------------------------ door actions

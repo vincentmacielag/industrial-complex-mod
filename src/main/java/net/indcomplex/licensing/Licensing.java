@@ -156,20 +156,24 @@ public final class Licensing {
         push(p, action.equals("open"), m);
     }
 
-    static String buy(ServerPlayer p, String arg) {
+    public static String buy(ServerPlayer p, String arg) {
         String[] a = arg.split(":");
-        if (a.length != 2 || !(a[0].equals(Gate.FIREARMS) || a[0].equals(Gate.AMMO)) || Nation.get(a[1]) == null) return "";
+        if (a.length != 2 || Nation.get(a[1]) == null) return "";
+        boolean defense = a[0].equals(Gate.DEFENSE_WEST) || a[0].equals(Gate.DEFENSE_EAST);
+        if (!defense && !(a[0].equals(Gate.FIREARMS) || a[0].equals(Gate.AMMO))) return "";
         String kind = a[0], nation = Nation.get(a[1]).id(); String nm = Gate.nationName(nation);
+        if (defense && !nation.equals(Gate.defenseNation(kind))) return msg(p, Gate.licenseName(kind) + " is only issued by " + Gate.nationName(Gate.defenseNation(kind)) + ".");
         LicData d = LicData.get(p.server);
         if (d.has(p.getUUID(), kind, nation)) { return msg(p, "You already hold the " + Gate.licenseName(kind) + " for " + nm + "."); }
-        if (!nation.equals(Gate.nationAt(p.serverLevel(), p.blockPosition())) && !net.indcomplex.factions.Embassy.isCitizen(p, nation)) { return msg(p, "Apply for a " + nm + " license while you are inside " + nm + " (any town or capital)."); }
+        if (!defense && !nation.equals(Gate.nationAt(p.serverLevel(), p.blockPosition())) && !net.indcomplex.factions.Embassy.isCitizen(p, nation)) { return msg(p, "Apply for a " + nm + " license while you are inside " + nm + " (any town or capital)."); }
         if (Hooks.isWanted.is(p)) { return msg(p, "The Ministry of Trade will not see you while you are wanted."); }
-        int st = Hooks.standing.get(p, nation);
-        if (st < 0) { return msg(p, nm + " does not trust you yet (standing " + st + "). Raise your standing to 0 or better."); }
-        long price = net.indcomplex.factions.Embassy.licencePrice(p, nation, Gate.price(kind, nation));
+        int st = Hooks.standing.get(p, nation), needSt = defense ? Gate.DEFENSE_LICENSE_STANDING : 0;
+        if (st < needSt) { return msg(p, nm + " does not trust you yet (standing " + st + "). Raise your standing to " + needSt + " or better."); }
+        long price = defense ? Gate.DEFENSE_LICENSE_PRICE : net.indcomplex.factions.Embassy.licencePrice(p, nation, Gate.price(kind, nation));
         if (!Hooks.charge.charge(p, price, Gate.licenseName(kind) + " - " + nm)) { return msg(p, "You need $" + price + " for the " + Gate.licenseName(kind) + "."); }
         d.give(p.getUUID(), kind, nation);
-        return msg(p, "Issued: " + Gate.licenseName(kind) + " - " + nm + " ($" + price + "). Gun machines standing in " + nm + " may now run for you.");
+        return msg(p, defense ? "Issued: " + Gate.licenseName(kind) + " ($" + price + "). You may now build " + (kind.equals(Gate.DEFENSE_WEST) ? "Western" : "Eastern") + " defense systems for country contracts."
+                : "Issued: " + Gate.licenseName(kind) + " - " + nm + " ($" + price + "). Gun machines standing in " + nm + " may now run for you.");
     }
     static String msg(ServerPlayer p, String m) { p.sendSystemMessage(Component.literal("[Ministry of Trade] " + m).withStyle(ChatFormatting.GOLD)); return m; }
 
@@ -215,7 +219,7 @@ public final class Licensing {
         if (n == null) { s.sendFailure(Component.literal("unknown nation " + nation + " (" + String.join(", ", Nation.ALL.keySet()) + ")")); return 0; }
         var d = LicData.get(p.server);
         for (String k : kind.equals("both") ? new String[]{Gate.FIREARMS, Gate.AMMO} : new String[]{kind}) {
-            if (!k.equals(Gate.FIREARMS) && !k.equals(Gate.AMMO)) { s.sendFailure(Component.literal("kind = firearms | ammo | both")); return 0; }
+            if (!k.equals(Gate.FIREARMS) && !k.equals(Gate.AMMO) && !k.equals(Gate.DEFENSE_WEST) && !k.equals(Gate.DEFENSE_EAST)) { s.sendFailure(Component.literal("kind = firearms | ammo | both | defense_west | defense_east")); return 0; }
             if (give) d.give(p.getUUID(), k, n.id()); else d.revoke(p.getUUID(), k, n.id());
         }
         s.sendSuccess(() -> Component.literal((give ? "Gave " : "Revoked ") + kind + " license(s) for " + n.name()), false);

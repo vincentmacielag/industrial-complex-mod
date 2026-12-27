@@ -181,6 +181,16 @@ final class CrewLineCheck {
             }
             i++;
         }
+        if (plant == FabRole.Plant.JET) for (var e : machines.entrySet()) if (ow.getBlockEntity(e.getKey()) instanceof ProductionMachineBlockEntity pm) {
+            pm.inv.setStackInSlot(ProductionMachineBlockEntity.INSERT, new ItemStack(Machines.CARBIDE_INSERT.get()));
+            Job hard = Jobs.get("blade_machined");
+            if (e.getValue() != MachineType.FIVE_AXIS_SMALL || hard == null) continue;
+            var box = new net.neoforged.neoforge.items.ItemStackHandler(1);
+            box.setStackInSlot(0, new ItemStack(Machines.CBN_INSERT.get()));
+            pm.freshInsert(hard, box);
+            r.check(tag + ": a weak insert is exchanged for a strong one, none is lost", pm.cuts(hard) && box.getStackInSlot(0).is(Machines.CARBIDE_INSERT.get()));
+            pm.inv.setStackInSlot(ProductionMachineBlockEntity.INSERT, new ItemStack(Machines.CARBIDE_INSERT.get()));
+        }
         ow.setBlock(crate, Ship.CRATE.get().defaultBlockState(), 3);
         if (ow.getBlockEntity(crate) instanceof ShipCrateBE sc) sc.owner = p.getUUID();
         for (int k = 0; k < 14; k++) {
@@ -354,7 +364,7 @@ final class CrewLineCheck {
             if (n < 0 || n > (i == product() ? 0 : run)) off.append(' ').append(i).append(' ').append(count(i));
         }
         r.check(tag + ": every item counted once", off.length() == 0, off);
-        if (plant == FabRole.Plant.CHIP) r.check(tag + ": the Crystal Grower's arc furnace made the silicon", count(Items.QUARTZ) < 64, count(Items.QUARTZ));
+        if (plant == FabRole.Plant.CHIP) r.check(tag + ": the Crystal Grower made the silicon from quartz", count(Items.QUARTZ) < 64, count(Items.QUARTZ));
         if (plant == FabRole.Plant.MILL && PlantDesk.on()) { again(); return; }   // 040 parity
         leave();
     }

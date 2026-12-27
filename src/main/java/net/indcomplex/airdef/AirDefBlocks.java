@@ -33,6 +33,8 @@ public final class AirDefBlocks {
     }
     public static final DeferredBlock<AirBigBlock> ARRAY = big(AirDef.ARRAY_RADAR, AirBigBlock.What.ARRAY, 4f, 0),
             BATTERY = big(AirDef.BATTERY, AirBigBlock.What.BATTERY, 4f, 0),
+            STOLB_RADAR = big(AirDef.STOLB_RADAR, AirBigBlock.What.STOLB_RADAR, 4f, 0),
+            STOLB = big(AirDef.STOLB, AirBigBlock.What.STOLB, 4f, 0),
             STATION = big(AirDef.STATION, AirBigBlock.What.STATION, 2f, 7),
             WALL = big(AirDef.WALL, AirBigBlock.What.WALL, 2f, 7),
             CHAIR = big(AirDef.CHAIR, AirBigBlock.What.CHAIR, 1f, 0),
@@ -43,6 +45,8 @@ public final class AirDefBlocks {
     static {
         Reg.item(AirDef.ARRAY_RADAR, p -> new BlockItem(ARRAY.get(), p.stacksTo(1)), Reg.Tab.DEFENSE);
         Reg.item(AirDef.BATTERY, p -> new BlockItem(BATTERY.get(), p.stacksTo(1)), Reg.Tab.DEFENSE);
+        Reg.item(AirDef.STOLB_RADAR, p -> new BlockItem(STOLB_RADAR.get(), p.stacksTo(1)), Reg.Tab.DEFENSE);
+        Reg.item(AirDef.STOLB, p -> new BlockItem(STOLB.get(), p.stacksTo(1)), Reg.Tab.DEFENSE);
         Reg.item(AirDef.STATION, p -> new BlockItem(STATION.get(), p), Reg.Tab.DEFENSE);
         Reg.item(AirDef.WALL, p -> new BlockItem(WALL.get(), p), Reg.Tab.DEFENSE);
         Reg.item(AirDef.CHAIR, p -> new BlockItem(CHAIR.get(), p), Reg.Tab.DEFENSE);
@@ -51,7 +55,7 @@ public final class AirDefBlocks {
     public static final DeferredItem<Item> INTERCEPTOR = Reg.item(AirDef.INTERCEPTOR, p -> new Item(p.stacksTo(8)), Reg.Tab.DEFENSE);
 
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<AirUnitBE>> UNIT_BE = Reg.BLOCK_ENTITIES.register("airdef_unit",
-            () -> BlockEntityType.Builder.of(AirUnitBE::new, ARRAY.get(), BATTERY.get()).build(null));
+            () -> BlockEntityType.Builder.of(AirUnitBE::new, ARRAY.get(), BATTERY.get(), STOLB_RADAR.get(), STOLB.get()).build(null));
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<AirPropBE>> PROP_BE = Reg.BLOCK_ENTITIES.register("airdef_prop",
             () -> BlockEntityType.Builder.of(AirPropBE::new, STATION.get(), CHAIR.get(), CABINET.get()).build(null));
     public static final DeferredHolder<BlockEntityType<?>, BlockEntityType<WallDisplayBE>> WALL_BE = Reg.BLOCK_ENTITIES.register("airdef_wall",

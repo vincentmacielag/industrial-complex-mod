@@ -24,6 +24,11 @@ public final class SpaceShares {
         return fee * ((crewed ? CREW_PERCENT : 0) + (manager ? MANAGER_PERCENT : 0)) / 100;
     }
 
+    public static long of(MinecraftServer s, String account, CompoundTag job) {
+        return !Lanes.on("manage") ? 0 : cut(job.getLong("fee"), job.getBoolean(CREWED)
+                || !job.getBoolean("self") && !SpaceCrew.ownFlight(job) && SpaceCrew.works(s, account), job.getBoolean(BY_MANAGER));
+    }
+
     /** job = the settled offer. */
     public static void book(SpaceData d, String owner, CompoundTag job) {
         long n = cut(job.getLong("fee"), job.getBoolean(CREWED), job.getBoolean(BY_MANAGER));

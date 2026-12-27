@@ -21,8 +21,8 @@ final class SpaceStaffCheck {
     private SpaceStaffCheck() {}
 
     static void run(Checks.Report r) {
-        r.check("full crew and manager take 30 percent of a Heavy fee", SpaceShares.cut(Big.HEAVY_FEE, true, true) == 300_000);
-        r.check("a job flown yourself pays no staff share", SpaceShares.cut(Big.HEAVY_FEE, false, false) == 0);
+        r.check("full crew and manager take 30 percent of a Heavy fee", SpaceShares.cut(1_000_000, true, true) == 300_000);
+        r.check("a job flown yourself pays no staff share", SpaceShares.cut(1_000_000, false, false) == 0);
         long due = 36_000, waiting = 200_000, taken = 0;
         while (waiting > 0) {
             long amount = Math.min(70_000, waiting);

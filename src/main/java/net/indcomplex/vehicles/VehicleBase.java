@@ -178,6 +178,7 @@ public abstract class VehicleBase extends Entity {
     /** an NPC army vehicle nobody has stolen yet: NPC-driven, hotwire to take it */
     public boolean isLocked() { return !faction().isEmpty() && !isStolen() && !owned; }
     public boolean owned;
+    public String defenseOrigin = "";   // 043 defense_industry: preserved across place -> drive -> save -> load -> packUp
     public void setFaction(String f, int num) { entityData.set(FACTION, f == null ? "" : f); entityData.set(NUM, num); }
     /** faction paint colour (ARGB) or 0 */
     public int markColor() { return isLocked() ? Hooks.factionColor.argb(faction()) | 0xFF000000 : 0; }
@@ -223,6 +224,7 @@ public abstract class VehicleBase extends Entity {
             for (int i = 0; i < 8; i++) { double a = i * Math.PI / 4; wps.add(c.add(Math.cos(a) * r, 0, Math.sin(a) * r)); }
         }
     }
+    public java.util.UUID lastAttacker() { return attackerId; }   // 043 war
     public void markHostile(Player p) { attackerId = p.getUUID(); attackerTime = level().getGameTime(); }
 
     protected Entity findTarget() {
@@ -296,6 +298,7 @@ public abstract class VehicleBase extends Entity {
         if (t.contains("Health")) entityData.set(HEALTH, t.getFloat("Health"));
         if (t.contains("Flags")) entityData.set(FLAGS, t.getInt("Flags") & (F_DOORS));
         owned = t.getBoolean("Owned");
+        defenseOrigin = t.getString(net.indcomplex.defense.industry.DefenseOrigin.NBT_ORIGIN);
         if (t.contains("Fuel")) entityData.set(FUEL, t.getFloat("Fuel"));
         if (t.contains("Dmg")) entityData.set(DMG, t.getInt("Dmg"));
         if (t.contains("Ammo")) { entityData.set(AMMO, t.getInt("Ammo")); entityData.set(AMMO2, t.getInt("Ammo2")); }
@@ -305,6 +308,7 @@ public abstract class VehicleBase extends Entity {
         t.putFloat("Health", health());
         t.putInt("Flags", flags());
         t.putBoolean("Owned", owned);
+        if (!defenseOrigin.isEmpty()) t.putString(net.indcomplex.defense.industry.DefenseOrigin.NBT_ORIGIN, defenseOrigin);
         t.putFloat("Fuel", fuel()); t.putInt("Dmg", dmg()); t.putInt("Ammo", ammo()); t.putInt("Ammo2", ammo2());
         t.putString("Faction", faction()); t.putInt("Num", markNumber()); t.putBoolean("Patrol", npcPatrol);
     }
@@ -375,10 +379,11 @@ public abstract class VehicleBase extends Entity {
     public void devFire() {}
     private boolean devHot;
     public void devHotwire(ServerPlayer p) { devHot = true; startHotwire(p); }
+    private boolean crook() { return net.indcomplex.underworld.Gang.is(this) || net.indcomplex.underworld.Gang.crew(faction()); }
     private void startHotwire(ServerPlayer p) {
         if (hotwirer != null) return;
         hotwirer = p.getUUID(); hotwireTicks = 0; hotwireFrom = p.position(); hotwireHp = p.getHealth();
-        Hooks.alarm.raise((ServerLevel) level(), blockPosition(), p, 64);
+        if (!crook()) { net.indcomplex.security.Wanted.because(p, faction().equals("ironclad") ? "you broke into an Ironclad Security vehicle" : "you broke into an army vehicle"); Hooks.alarm.raise((ServerLevel) level(), blockPosition(), p, 64); }
         p.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.hotwire_start", "Hotwiring the %s... stay close", factionName()), true);
     }
     private void cancelHotwire(String why) {
@@ -406,7 +411,7 @@ public abstract class VehicleBase extends Entity {
                 String type = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(getType()).getPath();
                 for (Hooks.VehicleStolen l : Hooks.vehicleStolen) l.on(sl, this, faction(), type, p);
                 p.startRiding(this);
-                p.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.hotwire_done", "Hotwired! The %s Army will come for it.", factionName()), true);
+                p.displayClientMessage(crook() ? Component.literal("Hotwired! No crime: it belonged to criminals.") : Component.translatableWithFallback("msg.indcomplex.hotwire_done", "Hotwired! The %s Army will come for it.", factionName()), true);
             }
         }
         if (isStolen() && tickCount % 20 == 0) {
@@ -545,6 +550,7 @@ public abstract class VehicleBase extends Entity {
         t.putFloat("Health", hp);
         if (!faction().isEmpty() || getTags().contains(ARMY_TAG)) t.putBoolean("Army", true);
         st.set(DataComponents.CUSTOM_DATA, CustomData.of(t));
+        if (!defenseOrigin.isEmpty()) net.indcomplex.defense.industry.DefenseOrigin.stamp(st, defenseOrigin);
     }
     protected void dropContents(ServerLevel sl) {
         Container c = storage();

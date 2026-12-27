@@ -28,7 +28,7 @@ public final class BaseData extends SavedData {
     }
     @Override public CompoundTag save(CompoundTag t, HolderLookup.Provider reg) { t.put("root", root.copy()); return t; }
 
-    CompoundTag bases() { return child("bases"); }
+    public CompoundTag bases() { return child("bases"); }
     /** station modules set down anywhere */
     CompoundTag rooms() { return child("rooms"); }
     private CompoundTag child(String k) {
@@ -36,7 +36,7 @@ public final class BaseData extends SavedData {
         return root.getCompound(k);
     }
     /** the owner's record, made on first use */
-    CompoundTag base(String owner) {
+    public CompoundTag base(String owner) {
         CompoundTag all = bases();
         if (!all.contains(owner)) all.put(owner, new CompoundTag());
         return all.getCompound(owner);

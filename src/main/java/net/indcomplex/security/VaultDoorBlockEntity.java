@@ -35,6 +35,7 @@ import net.minecraft.world.phys.Vec3;
 public class VaultDoorBlockEntity extends BlockEntity {
     public int progress;            // drill ticks done
     public boolean drilling;
+    private java.util.UUID driller;
     public long openedAt;
     // client animation
     public float anim, prevAnim;    // 0 closed .. 1 open
@@ -71,10 +72,11 @@ public class VaultDoorBlockEntity extends BlockEntity {
         if (isOpen()) { p.displayClientMessage(Component.literal("It's already open."), true); return; }
         if (drilling) { p.displayClientMessage(Component.literal("A drill is already burning."), true); return; }
         if (insideSide(p)) { p.displayClientMessage(Component.literal("Use the inner release instead."), true); return; }
-        drilling = true;
+        drilling = true; driller = p.getUUID();
         if (!p.isCreative()) stack.shrink(1);
         syncedAt = l.getGameTime();
         l.playSound(null, worldPosition, SoundEvents.ANVIL_PLACE, SoundSource.BLOCKS, 1f, 0.6f);
+        Wanted.because(p, "you drilled a vault");
         Alarms.raise(l, worldPosition, p, 60, true, 3);
         net.indcomplex.news.News.vaultDrilled(l, worldPosition, p);
         Wanted.raise(p, 3, 0);
@@ -88,7 +90,7 @@ public class VaultDoorBlockEntity extends BlockEntity {
         if (isOpen()) { p.displayClientMessage(Component.literal("The vault stands open. It re-locks after " + SecConfig.VAULT_RESTOCK_DAYS.get() + " in-game days."), true); return; }
         if (drilling) {
             if (p.isShiftKeyDown()) {
-                drilling = false;
+                drilling = false; driller = null;
                 ItemStack back = new ItemStack(SecItems.THERMAL_DRILL.get());
                 if (!p.getInventory().add(back)) p.drop(back, false);
                 p.displayClientMessage(Component.literal("Drill pulled off. Progress is kept."), true);
@@ -154,7 +156,9 @@ public class VaultDoorBlockEntity extends BlockEntity {
             if (tamper > 0 && gt % 100 == 0) for (Player q : sl.players()) if (q.distanceToSqr(rig) < 24 * 24)
                 q.displayClientMessage(Component.literal("Guards are tampering with the drill! Clear them out.").withStyle(ChatFormatting.RED), true);
             if (gt % 600 == 0 && be.progress > 0) {
-                Player near = l.getNearestPlayer(rig.x, rig.y, rig.z, 30, false);
+                Player near = be.driller == null ? null : l.getPlayerByUUID(be.driller);
+                if (near instanceof ServerPlayer np && !np.isSpectator() && np.distanceToSqr(rig) < 30 * 30) Wanted.because(np, "you are drilling a vault");
+                else near = l.getNearestPlayer(rig.x, rig.y, rig.z, 30, false);
                 if (near != null) Alarms.raise(sl, pos, near, 60, true, 3);
             }
             if (gt % 10 == 0) be.changed();
@@ -190,10 +194,12 @@ public class VaultDoorBlockEntity extends BlockEntity {
     @Override protected void saveAdditional(CompoundTag t, HolderLookup.Provider r) {
         super.saveAdditional(t, r);
         t.putInt("Progress", progress); t.putBoolean("Drilling", drilling); t.putLong("OpenedAt", openedAt);
+        if (driller != null) t.putUUID("Driller", driller);
     }
     @Override protected void loadAdditional(CompoundTag t, HolderLookup.Provider r) {
         super.loadAdditional(t, r);
         progress = t.getInt("Progress"); drilling = t.getBoolean("Drilling"); openedAt = t.getLong("OpenedAt");
+        driller = t.hasUUID("Driller") ? t.getUUID("Driller") : null;
         if (level != null) syncedAt = level.getGameTime();
         if (level == null || level.isClientSide) { /* keep anim */ }
     }

@@ -170,7 +170,10 @@ public final class MountsCheck {
 
             // every kind once
             List<String> bad = new ArrayList<>();
-            for (Weapon k : Weapon.values()) if (k != Weapon.NONE) {
+            long m5 = cash();
+            o = act(p, s, "mount.buy", roof.key(), Weapon.SENTRY_5IN, true, price(Weapon.SENTRY_5IN, true));
+            r.check("the 5-inch turret on a tower roof with too little room: refused, nothing paid", !o.ok() && o.say().contains("room") && cash() == m5 && lv.getBlockState(roof.at()).isAir(), o.say());
+            for (Weapon k : Weapon.values()) if (k != Weapon.NONE && k != Weapon.SENTRY_5IN) {
                 p.getInventory().clearContent();
                 BaseSpot x = k.spot == SpotKind.MOUNT ? g : roof;
                 long before = cash(), cost = price(k, true);
@@ -184,7 +187,7 @@ public final class MountsCheck {
                 right &= off.ok() && have(item(k.item)) == 1 && cash() == before - cost && (k.gun != null || have(item(k.ammo)) == k.load);
                 if (!o.ok() || !right) bad.add(k + " " + o.say() + " " + off.say() + " " + c);
             }
-            r.check("all " + (Weapon.values().length - 1) + " weapons install with their full first load and come back whole", bad.isEmpty(), bad);
+            r.check("all " + (Weapon.values().length - 2) + " weapons install with their full first load and come back whole", bad.isEmpty(), bad);
             p.getInventory().clearContent();
 
             // sight from every mount over its own building
@@ -265,6 +268,11 @@ public final class MountsCheck {
             r.check("building cancelled: the price goes back to the company, not to him", firm.balance == RICH - firmPaid && cash() == m0 && !d.mounts.containsKey(sk + "/gun"), firm.balance + " " + cash());
 
             // the Defenses screen
+            for (FortGrid.Choice big : List.of(FortGrid.Choice.BUNKER, FortGrid.Choice.COMMAND_POST, FortGrid.Choice.BARRACKS, FortGrid.Choice.WATCHTOWER)) {
+                long had = cash();
+                var no2 = FortOrders.order(p, home.id, 0, List.of(new FortOrders.Pick(big, (home.x0 >> 3) + 8, (home.z0 >> 3) + 8, "fence", 0)), false);
+                r.check("the Defenses screen sends him to the Builders app for a new " + FortOrders.label(big) + ", nothing paid", no2.error() != null && no2.error().contains("Builders app") && cash() == had, no2.error());
+            }
             fort = fortTower(new int[]{8, 9, 7, 6, 10}, 8);
             if (r.check("the defense builders take a tower", fort != null)) {
                 CompoundTag t = packet(fort + "/gun", Weapon.SPIKE, true);

@@ -269,7 +269,7 @@ public final class Runs {
             if (!hurt.contains(r.side) && Trade.warring(r.side, cn)) { Hooks.addStanding.add(p, r.side, hit, "Armed both sides"); hurt.add(r.side); }
         }
         pd.addHeat(now, 25);
-        try { net.indcomplex.security.Wanted.raise(p, 2, 1); } catch (Throwable ignored) {}
+        try { net.indcomplex.security.Wanted.raise(p, 2, 1, "you were caught running guns"); } catch (Throwable ignored) {}
         d.setDirty();
         String cname = Nation.get(cn).name();
         Component head = Component.literal(both ? "Arms dealer caught supplying BOTH sides of the war: " + p.getGameProfile().getName() : "Gun runner caught by " + cname + " patrol: " + p.getGameProfile().getName());

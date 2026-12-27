@@ -119,6 +119,7 @@ public class CaseBlock extends Block {
         CrimeData.Regen r = new CrimeData.Regen(); r.pos = p.asLong(); r.kind = k.id; r.due = l.getGameTime() + CrimeConfig.restockTicks();
         d.regens.add(r); d.setDirty();
         if (culprit != null) {
+            net.indcomplex.security.Wanted.because(culprit, "you smashed a jewelry case");
             Hooks.alarm.raise(l, p, culprit, 40);
             culprit.displayClientMessage(Component.literal("Case smashed! Get out before the police come.").withStyle(ChatFormatting.RED), true);
             Hooks.postNews.post(l, "heist", Component.literal("Jewelry store smash-and-grab: " + culprit.getName().getString() + " is wanted"), p);

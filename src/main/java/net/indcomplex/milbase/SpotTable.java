@@ -26,7 +26,12 @@ public final class SpotTable {
     /** The template a piece uses, for the check. */
     static String template(String what, int tier) { return what.equals("gate") ? new String[]{"fence_gate", "twall_gate", "hesco_gate"}[tier] : what; }
 
-    /** tier 0..2; empty for a piece without fixed spots. */
+    /** The spots of a building as it was ordered: its saved style says which plans it was built from. */
+    public static List<Local> of(String what, int tier, int style) {
+        List<Local> now = net.indcomplex.construct.Plans.spots(what, tier, style);
+        return now != null ? now : of(what, tier);
+    }
+    /** The first plans, tier 0..2 (older buildings and the Defenses planner); empty for a piece without fixed spots. */
     public static List<Local> of(String what, int tier) {
         tier = Math.max(0, Math.min(2, tier));
         switch (what) {
@@ -40,9 +45,9 @@ public final class SpotTable {
                         l("roof", "Bunker roof", SpotKind.SENTRY, 4, 6, 3, true));
             }
             case "command_post" -> {
-                Local in = l("guard", "Command post", SpotKind.GUARD, 3, 1, 6, false), door = out("door", "Command post door", 4, 9);
+                Local in = l("guard", "Security Office", SpotKind.GUARD, 3, 1, 6, false), door = out("door", "Security Office door", 4, 9);
                 return tier == 0 ? List.of(in, door) : List.of(in, door,
-                        l("roof1", "Command post roof, left", SpotKind.SENTRY, 1, 6, 7, true), l("roof2", "Command post roof, right", SpotKind.SENTRY, 9, 6, 7, true));
+                        l("roof1", "Security Office roof, left", SpotKind.SENTRY, 1, 6, 7, true), l("roof2", "Security Office roof, right", SpotKind.SENTRY, 9, 6, 7, true));
             }
             case "pit_sandbag", "pit_concrete" -> { return List.of(l("gun", "Gun pit", SpotKind.MOUNT, 2, 1, 2, false)); }
             case "ammo_dump" -> { return List.of(out("guard", "Ammo dump", 3, 9)); }

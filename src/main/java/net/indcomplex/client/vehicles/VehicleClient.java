@@ -47,6 +47,16 @@ public final class VehicleClient {
 
     private static boolean isPilotSeat(VehicleBase v, net.minecraft.world.entity.Entity p) { return v.getPassengers().indexOf(p) == 0; }
 
+    // 043 jets: a short tap between two ticks counts too
+    private static int fireTap, missileTap;
+    /** The real button: a gun in the hand switches the attack key itself off. */
+    private static boolean held(KeyMapping k) {
+        long win = Minecraft.getInstance().getWindow().getWindow();
+        InputConstants.Key c = k.getKey();
+        return k.isDown() || (c.getType() == InputConstants.Type.MOUSE ? org.lwjgl.glfw.GLFW.glfwGetMouseButton(win, c.getValue()) == org.lwjgl.glfw.GLFW.GLFW_PRESS
+                : c.getValue() > 0 && InputConstants.isKeyDown(win, c.getValue()));
+    }
+
     /** held keys as input bits */
     private static int flagsFor(VehicleBase v, Minecraft mc) {
         if (mc.screen != null) return 0;
@@ -56,11 +66,11 @@ public final class VehicleClient {
         if (UP.isDown()) f |= VehicleBase.IN_UP;
         if (DOWN.isDown()) f |= VehicleBase.IN_DOWN;
         if (ACTION.isDown()) f |= VehicleBase.IN_ACTION;
-        if (MISSILE.isDown()) f |= VehicleBase.IN_MISSILE;
+        if (MISSILE.isDown() || missileTap > 0) f |= VehicleBase.IN_MISSILE;
         if (mc.options.keySprint.isDown()) f |= VehicleBase.IN_BOOST;
         if (mc.options.keyJump.isDown()) { f |= VehicleBase.IN_BRAKE; if (v instanceof Helicopter) f |= VehicleBase.IN_UP; }
         boolean gunner = v.gunnerSeat(v.getPassengers().indexOf(mc.player));
-        if (gunner && mc.options.keyUse.isDown()) f |= VehicleBase.IN_FIRE;
+        if (gunner && (mc.options.keyUse.isDown() || v instanceof Fighter && (held(mc.options.keyAttack) || fireTap > 0))) f |= VehicleBase.IN_FIRE;   // 043 jets: either mouse button
         return f;
     }
 
@@ -107,6 +117,9 @@ public final class VehicleClient {
         }
         @SubscribeEvent public static void tick(ClientTickEvent.Post e) {
             Minecraft mc = Minecraft.getInstance();
+            if (fireTap > 0) fireTap--;
+            if (missileTap > 0) missileTap--;
+            while (MISSILE.consumeClick()) missileTap = 3;
             if (mc.player == null || !(mc.player.getVehicle() instanceof VehicleBase v)) { lastFlags = -1; return; }
             int f = flagsFor(v, mc);
             float thr = v.inThrottle;
@@ -120,9 +133,10 @@ public final class VehicleClient {
         /** right click is the trigger for jet pilots and APC gunners, not "use item" */
         @SubscribeEvent public static void interact(InputEvent.InteractionKeyMappingTriggered e) {
             Minecraft mc = Minecraft.getInstance();
-            if (!e.isUseItem() || mc.player == null || !(mc.player.getVehicle() instanceof VehicleBase v)) return;
+            if (!(e.isUseItem() || e.isAttack()) || mc.player == null || !(mc.player.getVehicle() instanceof VehicleBase v)) return;
+            if (e.isAttack() && !(v instanceof Fighter)) return;
             int seat = v.getPassengers().indexOf(mc.player);
-            if (v.gunnerSeat(seat)) { e.setCanceled(true); e.setSwingHand(false); }
+            if (v.gunnerSeat(seat)) { fireTap = 3; e.setCanceled(true); e.setSwingHand(false); }
         }
     }
 }

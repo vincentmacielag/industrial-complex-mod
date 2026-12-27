@@ -19,10 +19,37 @@ public final class Jobs {
         Job live = SpecialJobs.place(job);
         if (BY_ID.put(job.id(), live) != null) throw new IllegalStateException("Duplicate job " + job.id());
         PRICING.add(job);
+        CACHE.clear();
         maker = null;
         return live;
     }
+    /** 043 defense_industry: replaces an existing live job's recipe while keeping pricing order untouched. */
+    public static Job replace(Job job) {
+        Job live = SpecialJobs.place(job);
+        BY_ID.put(job.id(), live);
+        CACHE.clear();
+        maker = null;
+        return live;
+    }
+    /** 043 defense_industry: pre-update compatibility jobs (tank_old, missile_battery_old, etc.): hidden from pickers, planner and pricing. */
+    public static final java.util.Set<String> LEGACY = new java.util.LinkedHashSet<>();
+    public static Job legacy(Job job) {
+        if (BY_ID.put(job.id(), job) != null) throw new IllegalStateException("Duplicate legacy job " + job.id());
+        LEGACY.add(job.id());
+        CACHE.clear();
+        maker = null;
+        return job;
+    }
     public static final java.util.Set<String> SIDE = java.util.Set.of("circuit_board_smt");
+
+    /** 043: what a chip fab makes for itself on its own machines (chips.FabSite). Orders use them where such a machine is worked; prices, order pay and {@link #producing} leave them out. */
+    public static final java.util.Set<String> SITE = new java.util.LinkedHashSet<>();
+    public static Job site(Job job) {
+        if (BY_ID.put(job.id(), job) != null) throw new IllegalStateException("Duplicate job " + job.id());
+        SITE.add(job.id());
+        maker = null;
+        return job;
+    }
 
     public static Job get(String id) { Job j = BY_ID.get(id); return j == null && id.startsWith(INSPECT) ? inspection(id) : j; }
 
@@ -37,6 +64,19 @@ public final class Jobs {
         });
     }
     public static Collection<Job> all() { return BY_ID.values(); }
+
+    private static volatile java.util.Set<net.minecraft.world.item.Item> passed;
+    /** 0421: finished wafers: some job takes them only after a CMM Quality Lab passed them. */
+    public static boolean needsLab(net.minecraft.world.item.Item item) {
+        var m = passed;
+        if (m == null) {
+            m = new java.util.HashSet<>();
+            for (Job j : BY_ID.values()) for (Job.Input in : j.inputs()) for (var s : in.ingredient().getItems())
+                if (Boolean.TRUE.equals(s.get(Machines.INSPECTED.get()))) m.add(s.getItem());
+            passed = m;
+        }
+        return m.contains(item);
+    }
 
     private static final Map<String, Job> RETIRED = new LinkedHashMap<>();
     private static final List<Job> PRICING = new ArrayList<>();
@@ -54,7 +94,7 @@ public final class Jobs {
     public static List<Job> forMachine(MachineType type) {
         return CACHE.computeIfAbsent(type, t -> {
             List<Job> out = new ArrayList<>();
-            for (Job j : BY_ID.values()) if (t.canRun(j)) out.add(j);
+            for (Job j : BY_ID.values()) if (!LEGACY.contains(j.id()) && t.canRun(j)) out.add(j);
             return Collections.unmodifiableList(out);
         });
     }
@@ -63,7 +103,7 @@ public final class Jobs {
         var m = maker;
         if (m == null) {   // built once: a scan per call froze the server for half a minute
             m = new java.util.HashMap<>();
-            for (Job j : BY_ID.values()) m.putIfAbsent(j.output().get(), j);   // the first registered job wins, as the scan did
+            for (Job j : BY_ID.values()) if (!SITE.contains(j.id()) && !LEGACY.contains(j.id())) m.putIfAbsent(j.output().get(), j);   // the first registered job wins, as the scan did
             maker = m;
         }
         return Optional.ofNullable(m.get(item));

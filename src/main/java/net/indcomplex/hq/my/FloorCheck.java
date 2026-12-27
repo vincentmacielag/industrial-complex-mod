@@ -144,11 +144,20 @@ public final class FloorCheck {
 
     static void register() {
         Checks.add("fabline", FabLineCheck::start);
+        // the same line from an empty chest and one press of Buy missing parts: plain material, the crew makes the supplies ...
+        Map<String, Integer> chips = new LinkedHashMap<>();
+        chips.put("logic", 64); chips.put("power", 32); chips.put("memory", 48); chips.put("processor", 16); chips.put("ai", 8);
+        chips.forEach((chip, n) -> {
+            Checks.add("fabbuy" + (chip.equals("logic") ? "" : "_" + chip), r -> FabLineCheck.start(r, chip, n, true));
+            Checks.add("fabbought_" + chip, r -> FabLineCheck.start(r, chip, n, false));   // ... or the finished supplies, where no crew can make them
+        });
+        Checks.add("share_line", TwinCheck::start);   // 043 share
         Checks.add("crew_chip", r -> CrewLineCheck.start(r, net.indcomplex.chips.FabRole.Plant.CHIP, "memory_chip"));
         Checks.add("crew_computer", r -> CrewLineCheck.start(r, net.indcomplex.chips.FabRole.Plant.COMPUTER, "laptop"));
         Checks.add("crew_pharma", r -> CrewLineCheck.start(r, net.indcomplex.chips.FabRole.Plant.PHARMA, "vaccine_vials"));
         Checks.add("crew_jet", r -> CrewLineCheck.start(r, net.indcomplex.chips.FabRole.Plant.JET, "turbofan_ti_engine"));
         Checks.add("crew_rocket", r -> CrewLineCheck.start(r, net.indcomplex.chips.FabRole.Plant.ROCKET, "heavy_rocket_engine"));
+        Checks.add("crew_sat", r -> CrewLineCheck.start(r, net.indcomplex.chips.FabRole.Plant.SATELLITE, "comms_satellite"));   // 043
         Checks.add("fabstaff", r -> {
             if (!Floor.on()) { r.check("switched off on this server, not run", true); r.done(); return; }
             ServerLevel ow = r.server.overworld();

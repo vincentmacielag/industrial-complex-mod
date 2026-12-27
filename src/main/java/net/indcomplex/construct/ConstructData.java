@@ -25,6 +25,9 @@ public class ConstructData extends SavedData {
         public UUID owner;
         public String firm = "", what = "";
         public boolean wall, done;
+        public int cleaning;
+        public final java.util.Map<Long, Integer> evened = new java.util.HashMap<>();   // columns (y 0) it filled higher than the plain slope, and how high
+        public boolean tidied;                  // the ground round it was levelled to its floor
         public int tier, style, rot, cx, cz, floorY;
         public int x1, z1, x2, z2;              // wall ends
         public BlockPos gateAt;
@@ -37,6 +40,8 @@ public class ConstructData extends SavedData {
         public final List<BlockState> state = new ArrayList<>();
         public int next, elapsed, duration;
         public final List<BlockPos> scaffold = new ArrayList<>();
+        public boolean care;
+        public final it.unimi.dsi.fastutil.longs.LongOpenHashSet yes = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
         public final List<UUID> crew = new ArrayList<>();
         public final List<BlockPos> gate = new ArrayList<>();
         public final List<BlockState> gateState = new ArrayList<>();
@@ -71,6 +76,11 @@ public class ConstructData extends SavedData {
             c.putIntArray("n", new int[]{s.tier, s.style, s.rot, s.cx, s.cz, s.floorY, s.x1, s.z1, s.x2, s.z2, s.next, s.elapsed, s.duration, s.x0b, s.z0b, s.x1b, s.z1b});
             if (s.gateAt != null) c.putLong("gateAt", s.gateAt.asLong());
             c.putLong("paid", s.paid);
+            if (s.cleaning != 0) c.putInt("cleaning", s.cleaning);
+            if (s.tidied) c.putBoolean("tidied", true);
+            if (s.care && !s.done) c.putBoolean("care", true);
+            if (!s.yes.isEmpty() && !s.done) c.putLongArray("yes", s.yes.toLongArray());
+            if (!s.evened.isEmpty()) c.putLongArray("evened", s.evened.entrySet().stream().mapToLong(e -> BlockPos.asLong(BlockPos.getX(e.getKey()), e.getValue(), BlockPos.getZ(e.getKey()))).toArray());
             if (s.payer != null) c.putString("payer", s.payer);
             if (s.carry != null) c.put("carry", saveSite(s.carry));
             Map<BlockState, Integer> pal = new LinkedHashMap<>();
@@ -113,6 +123,10 @@ public class ConstructData extends SavedData {
             s.next = n[10]; s.elapsed = n[11]; s.duration = n[12]; s.x0b = n[13]; s.z0b = n[14]; s.x1b = n[15]; s.z1b = n[16];
             if (c.contains("gateAt")) s.gateAt = BlockPos.of(c.getLong("gateAt"));
             s.paid = c.getLong("paid");
+            s.cleaning = c.getInt("cleaning"); s.tidied = c.getBoolean("tidied");
+            s.care = c.getBoolean("care");
+            for (long q : c.getLongArray("yes")) s.yes.add(q);
+            for (long q : c.getLongArray("evened")) s.evened.put(BlockPos.asLong(BlockPos.getX(q), 0, BlockPos.getZ(q)), BlockPos.getY(q));
             if (c.contains("payer")) s.payer = c.getString("payer");
             if (c.contains("carry")) s.carry = loadSite(c.getCompound("carry"));
             List<BlockState> pal = new ArrayList<>();

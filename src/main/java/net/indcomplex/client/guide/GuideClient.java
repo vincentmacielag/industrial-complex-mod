@@ -91,7 +91,7 @@ public final class GuideClient {
         }
         return steps;
     }
-    static synchronized Map<String, String> tips() {
+    public static synchronized Map<String, String> tips() {
         if (tips == null) {
             tips = new HashMap<>();
             JsonObject o = read("tips.json");

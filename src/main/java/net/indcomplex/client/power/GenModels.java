@@ -256,6 +256,7 @@ public final class GenModels {
                 MeshDraw.part(r, mm, far, "st_cpl");
                 r.pop();
                 led(r, g.running, 62.4f, 14, 25, 32);
+                if (g.pump) pump(r, g.running, ang(g, pt, 14));
                 return;
             }
             GeneratorBE be = (GeneratorBE) be0;
@@ -292,6 +293,26 @@ public final class GenModels {
             r.sprite("vent_grille").box(52, 15, 7.7f, 62, 24.5f, 7.9f, 16 | 4).box(52, 15, 24.1f, 62, 24.5f, 24.3f, 8);
             r.sprite("paint_red").box(52, 25.2f, 13, 61, 28, 20);                                  // terminal box
             led(r, be.running, 62.4f, 14, 25, 32);
+            if (be.pump) pump(r, be.running, ang(be, pt, 14));
+        }
+
+        /** 043: the feed-water pump on the front edge of the slab: well pipe, pump, motor, and the pipe up into the boiler. Inside the turbine's own footprint. */
+        static void pump(RenderCtx r, boolean on, float ang) {
+            r.glow(false).sprite("cast_iron").box(27, 2, 26.6f, 40, 5.2f, 31.4f);                                    // plinth
+            // pump: volute with flange, foot
+            r.sprite("paint_blue").cylinder(0, 31, 7.9f, 29, 2.5f, 2.2f, 14).box(30, 5.2f, 27.6f, 32, 6.4f, 30.4f);
+            r.sprite("steel_bare").cylinder(0, 29.7f, 7.9f, 29, 1.5f, 0.6f, 10);
+            // coupling, motor with fan cover, terminal box and lamp
+            r.push().rotate(0, ang, 32.7f, 7.9f, 29).sprite("chrome").cylinder(0, 32.7f, 7.9f, 29, 0.7f, 1.4f, 8).sprite("paint_dark").box(32.4f, 6.9f, 28.8f, 33, 8.9f, 29.2f).pop();
+            r.sprite("paint_green").cylinder(0, 36, 7.9f, 29, 2.1f, 5.2f, 14).box(34.2f, 5.2f, 27.6f, 37.8f, 6.2f, 30.4f);
+            r.sprite("paint_dark").cylinder(0, 34.4f, 7.9f, 29, 2.3f, 0.5f, 14).cylinder(0, 37.4f, 7.9f, 29, 2.3f, 0.5f, 14).cylinder(0, 39, 7.9f, 29, 2.2f, 0.9f, 14);
+            r.sprite("paint_dark").box(35, 9.8f, 28, 37, 11.2f, 30);
+            r.sprite(on ? "paint_green" : "paint_red").glow(on).box(35.6f, 10.1f, 30, 36.4f, 10.9f, 30.2f).glow(false);
+            // suction from the ground, delivery with a valve up and into the boiler
+            r.sprite("pipe_steel").cylinder(0, 28.7f, 7.9f, 29, 0.8f, 1.8f, 8).cylinder(1, 28, 5.2f, 29, 0.8f, 6.6f, 8);
+            r.sprite("pipe_steel").cylinder(1, 31, 11.7f, 29, 0.8f, 3.4f, 8).cylinder(0, 26.6f, 13.2f, 29, 0.8f, 10.2f, 8).cylinder(2, 22.3f, 13.2f, 26.6f, 0.8f, 6.2f, 8);
+            r.sprite("chrome").cylinder(1, 28, 5.4f, 29, 1.3f, 0.5f, 10).cylinder(1, 31, 10.6f, 29, 1.3f, 0.5f, 10).cylinder(0, 25.2f, 13.2f, 29, 1.2f, 1.6f, 10).cylinder(2, 22.3f, 13.2f, 24.4f, 1.4f, 0.5f, 10);
+            r.sprite("chrome").cylinder(1, 25.2f, 14.9f, 29, 0.25f, 1.8f, 6).sprite("paint_red").cylinder(1, 25.2f, 15.8f, 29, 1.2f, 0.3f, 10);
         }
     }
 

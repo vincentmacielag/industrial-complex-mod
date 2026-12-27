@@ -18,11 +18,16 @@ import java.util.List;
 public final class AirTypes {
     private AirTypes() {}
 
-    public enum Unit { DISH, ARRAY, SAM, BATTERY; public boolean radar() { return this == DISH || this == ARRAY; } }
+    public enum Unit { DISH, ARRAY, SAM, BATTERY, STATION, STOLB_RADAR, STOLB;
+        public boolean radar() { return this == DISH || this == ARRAY || this == STATION || this == STOLB_RADAR; }
+        public boolean arrayLike() { return this == ARRAY || this == STOLB_RADAR; }
+        public boolean longRange() { return this == BATTERY || this == STOLB; }
+        public boolean eastern() { return this == STOLB_RADAR || this == STOLB; }
+    }
     public enum Mode { HOLD, ASK, AUTO }
     public enum Side { FRIEND, CIVIL, OTHER, ENEMY, MISSILE }
     /** ASLEEP = its chunk is not running: everything else about it is the last known state. */
-    public enum State { READY, NO_POWER, NO_RADAR, EMPTY, RELOADING, COOLING, OFF, ASLEEP }
+    public enum State { READY, NO_POWER, NO_RADAR, EMPTY, RELOADING, COOLING, OFF, ASLEEP, NO_CREW }
 
     /** One thing on the scope. seen = game time it was last really seen; older than LOST_TICKS it is dropped. */
     public record Contact(int entity, String name, Side side, double x, double y, double z, float heading, float speed, long seen) {
@@ -40,6 +45,7 @@ public final class AirTypes {
 
     /** A radar or launcher as the screens see it. radar = pos of the radar it is linked to (0 = none). facing = where an array looks, degrees. */
     public record View(long pos, Unit unit, State state, Mode mode, int rounds, int max, int queued, long radar, float facing, long checked) {
+        public float half() { return AirTypes.half(unit, max); }
         public CompoundTag save() {
             CompoundTag t = new CompoundTag();
             t.putLong("p", pos); t.putInt("u", unit.ordinal()); t.putInt("s", state.ordinal()); t.putInt("m", mode.ordinal());
@@ -51,6 +57,8 @@ public final class AirTypes {
                     t.getInt("r"), t.getInt("x"), t.getInt("q"), t.getLong("l"), t.getFloat("f"), t.getLong("c"));
         }
     }
+
+    public static float half(Unit u, int max) { return u == Unit.ARRAY ? AirDef.ARRAY_HALF_SECTOR : u == Unit.STOLB_RADAR ? AirDef.STOLB_HALF_SECTOR : u == Unit.STATION ? max : Float.NaN; }
 
     /** A block bigger than one cell. The origin is always the lowest x/y/z corner, whichever way it faces. */
     public interface ManyCells {

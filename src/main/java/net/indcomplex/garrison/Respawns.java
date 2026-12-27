@@ -38,6 +38,7 @@ public final class Respawns {
         if (dead != null && !dead.isAlive()) dead.discard();
         t.profile.putUUID("uid", t.id);
         net.indcomplex.milbase.CrewRole role = net.indcomplex.milbase.CrewRole.of(t.kind);
+        if (role == net.indcomplex.milbase.CrewRole.LOADER) return AmmoRunner.create(ow, at, t.owner, t.profile, t.kind);
         if (role != null) return net.indcomplex.milbase.CrewMember.create(ow, at, t.owner, role, t.profile);
         if (t.kind.equals("runner")) return AmmoRunner.create(ow, at, t.owner, t.profile);
         return HiredGuard.create(ow, at, t.owner, t.profile.getInt("tier"), t.profile);

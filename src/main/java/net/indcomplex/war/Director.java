@@ -75,7 +75,7 @@ public final class Director {
         return null;
     }
     static UUID ownerOf(Entity e) { for (Raid r : RAIDS.values()) if (r.units.contains(e.getUUID())) return r.owner; return null; }
-    static boolean knowsRaider(Entity e) { return ownerOf(e) != null; }
+    static boolean knowsRaider(Entity e) { return ownerOf(e) != null || Battles.knows(e); }   // 043 war: or of a fight at sea or in the air
     static boolean defender(UUID owner, LivingEntity e) {
         if (e.getTags().contains(ALLY)) return true;
         if (e instanceof ServerPlayer m && !m.isCreative() && !m.isSpectator()) {
@@ -99,6 +99,7 @@ public final class Director {
         if (!d.offline.contains(p.asLong())) { d.offline.add(p.asLong()); data.setDirty(); }
     }
     static void left(Entity e) {
+        Battles.left(e);   // 043 war
         if (e.getRemovalReason() == null || !e.getRemovalReason().shouldDestroy()) return;
         for (Raid r : RAIDS.values()) if (r.units.contains(e.getUUID()) && r.down.add(e.getUUID())) r.kills++;
     }
@@ -144,6 +145,8 @@ public final class Director {
                 if (BuiltInRegistries.BLOCK.getKey(lv.getBlockState(p).getBlock()).getPath().equals("command_post")) return p;
             }
         }
+        BlockPos center = net.indcomplex.fort.CommandPlaces.target(s, owner, q -> Compounds.ownTerritory(lv, q, owner));
+        if (center != null) { lv.getChunk(center.getX() >> 4, center.getZ() >> 4); return center; }
         for (CompoundDevice d : Compounds.owned(lv, owner)) if ("ammo_dump".equals(d.kind()) && Compounds.ownTerritory(lv, d.devicePos(), owner)) return d.devicePos();
         int scanned = 0;
         for (Claim c : land) {
@@ -178,7 +181,7 @@ public final class Director {
         else Hooks.addStanding.add(p, source, -cur, why);
     }
     /** Aggressive nation at war with a nation this player has sold arms to. */
-    private static boolean armedTheirEnemy(ServerPlayer p, String nation) {
+    static boolean armedTheirEnemy(ServerPlayer p, String nation) {
         String f = Policy.of(nation).foreign();
         if (!(f.equals("Aggressive") || f.equals("Expansionist") || f.equals("Company power"))) return false;
         ArmsData.P a = ArmsData.get(p.server).of(p.getUUID());
@@ -189,15 +192,20 @@ public final class Director {
         return false;
     }
     static boolean raidSource(ServerPlayer p, String source) {
+        if (Campaign.on() && Campaign.country(source)) return Campaign.attacks() && Campaign.anger(p, source) != null;   // 043 war
         return Fac.get(source) != null ? standing(p, source) <= -50 : armedTheirEnemy(p, source);
     }
     static boolean canDeclare(ServerPlayer p, WarData.P d, String source) {
         long now = p.server.overworld().getGameTime();
+        if (Campaign.on() && Campaign.country(source)) return false;   // 043 war: on the Country war page
         if (d.war != null || d.truce.getOrDefault(source, 0L) > now || kindOf(source) == null) return false;
         Long raided = d.lastRaid.get(source);
         return standing(p, source) <= (Fac.get(source) != null ? -50 : -40) || (raided != null && now - raided < 7L * DAY);
     }
-    static long peaceCost(ServerPlayer p, String source) { return 5000 + 100L * Math.max(0, -standing(p, source)); }
+    static long peaceCost(ServerPlayer p, String source) {
+        if (Campaign.on() && Campaign.country(source)) { Camp k = Campaign.camp(p); return k == null || k.war() || !k.enemy.equals(source) ? 0 : Campaign.price(p, k); }   // 043 war
+        return 5000 + 100L * Math.max(0, -standing(p, source));
+    }
 
     // ------------------------------------------------------------------ messages
     static void say(ServerPlayer p, String msg, ChatFormatting c) { p.sendSystemMessage(Component.literal("[War] " + msg).withStyle(c)); com.mojang.logging.LogUtils.getLogger().info("[war] {}", msg); }
@@ -274,7 +282,7 @@ public final class Director {
         return null;
     }
 
-    private static void siteWave(Raid r, ServerPlayer p, long now) {
+    static void siteWave(Raid r, ServerPlayer p, long now) {
         Random rnd = new Random();
         BlockPos from = siteSpot(r.level, r.site, rnd);
         WarData data = WarData.get(r.level.getServer()); WarData.P d = data.of(r.owner);
@@ -295,7 +303,10 @@ public final class Director {
         String nation = crime ? Fac.get(r.source).home()[0] : r.source;
         if (Nation.get(nation) == null) nation = "red_mesa";
         int s = r.strength;
+        int room = Math.max(4, WarConfig.maxUnits() - Battles.active() - 5);   // 043 war: cap for the whole server
         int inf = (s <= 6 ? 4 : s <= 10 ? 5 : s <= 18 ? 8 : s <= 34 ? 12 : 16) + (WarConfig.difficulty() >= 3 ? 2 : 0);
+        int cars = s >= 64 ? 3 : s >= 32 ? 2 : s >= 6 ? 1 : 0;
+        inf = Math.max(3, Math.min(inf, room - cars));
         for (int i = 0; i < inf; i++) soldier(r, nation, from, rnd);
         for (int i = 0, n = s >= 64 ? 3 : s >= 32 ? 2 : s >= 6 ? 1 : 0; i < n; i++)
             vehicle(r, crime ? Vehicles.PICKUP.get() : Vehicles.APC.get(), nation, from, 0, rnd);
@@ -310,17 +321,19 @@ public final class Director {
         r.allied = true;
         int n = Threat.hostHelp(p, r.site, r.source);
         if (n == 0) return;
+        Camp k = Campaign.camp(p);   // 043 war
+        String host = k != null && k.enemy.equals(r.source) && !k.helper.isEmpty() ? k.helper : r.site.nation();
         Random rnd = new Random();
         for (int i = 0; i < n; i++) {
             Soldier so = Factions.SOLDIER.get().create(r.level);
             if (so == null) return;
             BlockPos at = near(r.level, r.objective, rnd, 9);
             so.moveTo(at.getX() + 0.5, at.getY(), at.getZ() + 0.5, rnd.nextFloat() * 360, 0);
-            so.setup(r.site.nation(), "patrol", r.objective, List.of(r.objective), 6000);
+            so.setup(host, "patrol", r.objective, List.of(r.objective), 6000);
             so.addTag(ALLY);
             if (r.level.addFreshEntity(so)) r.allies.add(so.getUUID());
         }
-        say(p, Nation.get(r.site.nation()).name() + " sent " + r.allies.size() + " soldiers to help you.", ChatFormatting.GREEN);
+        say(p, Nation.get(host).name() + " sent " + r.allies.size() + " soldiers to help you.", ChatFormatting.GREEN);
     }
 
     // ------------------------------------------------------------------ ticking
@@ -328,6 +341,7 @@ public final class Director {
         long now = s.overworld().getGameTime();
         if (now % 10 != 0) return;
         WarData data = WarData.get(s);
+        Battles.tick(s);   // 043 war
         for (Raid r : new ArrayList<>(RAIDS.values())) {
             ServerPlayer p = s.getPlayerList().getPlayer(r.owner);
             if (p != null && r.phase != Raid.ENDED) tickRaid(r, p, now);
@@ -359,6 +373,7 @@ public final class Director {
         List<String> all = sources();
         Collections.shuffle(all, rnd);
         for (String src : all) {
+            if (Campaign.on() && Campaign.country(src)) continue;   // 043 war
             if (d.truce.getOrDefault(src, 0L) > now || d.cooldown.getOrDefault(src, 0L) > now) continue;
             int st = standing(p, src);
             if (WarConfig.wars() && d.proposals.isEmpty() && (st <= -60 || raidSource(p, src)) && rnd.nextInt(100) < 10) {
@@ -423,6 +438,7 @@ public final class Director {
     }
 
     private static void breach(Raid r, Soldier so) {
+        if (Campaign.on() && Campaign.country(r.source) && !WarConfig.countryDamage()) return;   // 043 war: damage switched off
         Vec3 last = r.lastPos.put(so.getUUID(), so.position());
         if (last == null || last.distanceToSqr(so.position()) > 4) { r.stalled.remove(so.getUUID()); return; }
         int most = r.site == null || r.strength <= 16 ? 3 : r.strength <= 32 ? 5 : 6;
@@ -626,10 +642,12 @@ public final class Director {
     }
     static void lose(Raid r, ServerPlayer p, String why) {
         WarData data = WarData.get(p.server); WarData.P d = data.of(r.owner);
-        long take = r.site != null ? 0 : Math.min(25000, Math.max(0, Bank.balance(p)) / 10);
+        boolean country = Campaign.on() && Campaign.country(r.source);
+        long take = r.site != null || country ? 0 : Math.min(25000, Math.max(0, Bank.balance(p)) / 10);
         if (take > 0 && !Bank.charge(p, take, "Raided by " + r.name)) take = 0;
         String cost = r.site == null ? "" : Threat.lost(p, r.site, r.source, true);
-        int goods = r.site != null ? 0 : Threat.holdFromObjective(r);
+        int goods = r.site != null || country ? 0 : Threat.holdFromObjective(r);
+        if (Campaign.on() && Campaign.country(r.source) && !WarConfig.countryDamage()) restore(p.server, d, d.mark < 0 ? d.ledger.size() : d.mark);   // 043 war
         Repair.takeOver(p.server, r.owner, r);
         int broken = d.mark < 0 ? 0 : Math.max(0, d.ledger.size() - d.mark);
         d.repairBill += (long) broken * WarConfig.REPAIR_PER_BLOCK.get();
@@ -657,13 +675,14 @@ public final class Director {
         d.mark = -1;
         finish(r, d); data.setDirty();
     }
-    static void loggedOut(ServerPlayer p) { Raid r = RAIDS.get(p.getUUID()); if (r != null) abort(r, p.server); Threat.loggedOut(p, r != null && r.site != null); }
+    static void abortAll(ServerPlayer p) { Raid r = RAIDS.get(p.getUUID()); if (r != null) abort(r, p.server); }   // 043 war
+    static void loggedOut(ServerPlayer p) { Raid r = RAIDS.get(p.getUUID()); if (r != null) abort(r, p.server); Battles.stop(p.getUUID()); Threat.loggedOut(p, r != null && r.site != null); }
     static void ownerDied(ServerPlayer p) {
         Raid r = RAIDS.get(p.getUUID());
         if (r == null || r.site != null) return;
         if (r.phase == Raid.WAVE) lose(r, p, "You fell.");
     }
-    static void stopping(MinecraftServer s) { for (Raid r : new ArrayList<>(RAIDS.values())) abort(r, s); }
+    static void stopping(MinecraftServer s) { for (Raid r : new ArrayList<>(RAIDS.values())) abort(r, s); Battles.clear(); }
 
     // ------------------------------------------------------------------ loot
     static List<ItemStack> loot(Soldier s) {
@@ -696,6 +715,7 @@ public final class Director {
                 else begin(p, d, arg);
             }
             case "accept" -> {
+                if (Campaign.on() && Campaign.country(arg)) { d.proposals.removeIf(q -> q.source().equals(arg)); say(p, "Countries now fight by new rules. See Country war.", ChatFormatting.GOLD); break; }
                 if (WarConfig.wars() && d.war == null && !RAIDS.containsKey(p.getUUID()) && Compounds.hasTerritory(p.server, p.getUUID()) && d.proposals.removeIf(q -> q.source().equals(arg))) begin(p, d, arg);
             }
             case "decline" -> {
@@ -705,6 +725,7 @@ public final class Director {
                 }
             }
             case "peace" -> {
+                if (Campaign.on() && Campaign.country(arg)) { String no = Campaign.pay(p, arg); if (!no.isEmpty()) say(p, no, ChatFormatting.GOLD); break; }   // 043 war
                 Raid r = RAIDS.get(p.getUUID());
                 boolean atWar = d.war != null && d.war.source.equals(arg);
                 boolean threat = atWar || Threat.coming(p, arg) || d.proposals.stream().anyMatch(q -> q.source().equals(arg)) || (kindOf(arg) != null && standing(p, arg) < 0);
@@ -748,7 +769,7 @@ public final class Director {
                 if (why == null) try { why = Threat.repair(p, Long.parseLong(arg)); } catch (NumberFormatException e) { why = "Nothing to repair there."; }
                 if (!why.isEmpty()) say(p, why, ChatFormatting.GOLD);
             }
-            default -> {}
+            default -> { if (action.startsWith("c_")) Campaign.act(p, action, arg); }   // 043 war
         }
         data.setDirty();
         sync(p, false);
@@ -776,7 +797,7 @@ public final class Director {
     /** This player is in a war with this nation right now. */
     public static boolean warWith(ServerPlayer p, String nation) {
         WarData.P d = WarData.get(p.server).of(p.getUUID());
-        return d.war != null && d.war.source.equals(nation);
+        return d.war != null && d.war.source.equals(nation) || d.camp != null && d.camp.against(nation);   // 043 war
     }
 
     // ------------------------------------------------------------------ sync
@@ -816,6 +837,8 @@ public final class Director {
         ListTag h = new ListTag();
         for (String x : d.history) h.add(net.minecraft.nbt.StringTag.valueOf(x));
         t.put("hist", h);
+        Campaign.sync(p, t);   // 043 war
+        if (d.camp != null && r == null && t.getString("incoming").isEmpty()) t.putString("status", (d.camp.war() ? "At war with " : "Trouble with ") + nameOf(d.camp.enemy) + ": see Country war");
         t.putBoolean("open", open);
         PacketDistributor.sendToPlayer(p, new War.State(t));
     }

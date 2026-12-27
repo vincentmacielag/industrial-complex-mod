@@ -23,7 +23,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import java.util.HashMap;
 import java.util.Map;
 
-final class DockBuilder {
+public final class DockBuilder {
     private DockBuilder() {}
     static final int F = 2 | 16;
     static final int RANGE = 230;
@@ -41,6 +41,7 @@ final class DockBuilder {
         if (!mapWorld(ow)) return;
         if (ow.getGameTime() % 20 == 3 && !ow.players().isEmpty()) {
             for (DockDef d : DockDef.list()) {
+                if (d.dynamic) continue;
                 DockData.State st = data.st(d.id);
                 if (st.built || st.skipped || JOBS.containsKey(d.id) || JOBS.size() >= 1) continue;
                 BlockPos c = d.center(64);
@@ -207,7 +208,7 @@ final class DockBuilder {
         if (!st.registered) { st.registered = true; data.setDirty(); }
     }
 
-    static Claim claimOf(ServerLevel ow, DockDef d) {
+    public static Claim claimOf(ServerLevel ow, DockDef d) {
         PropertyData pd = PropertyData.get(ow.getServer().overworld());
         for (Claim c : pd.exts) if (c.key.equals(d.id)) return c;
         return null;

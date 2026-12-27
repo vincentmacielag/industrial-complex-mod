@@ -62,7 +62,10 @@ public class DcBlock extends BaseEntityBlock {
     @Override protected InteractionResult useWithoutItem(BlockState state, Level level, BlockPos pos, Player player, BlockHitResult hit) {
         if (player instanceof ServerPlayer sp && level.getBlockEntity(pos) instanceof DcBE be) {
             if (sp.isShiftKeyDown()) be.takeOut(sp);
-            else if (!off(sp)) Hosting.report(sp, (ServerLevel) level, pos);   // taking your own parts back always works
+            else if (!off(sp)) {
+                if (be.kind() == DcBlock.Kind.CONSOLE) DcNet.open(sp, pos);
+                else Hosting.report(sp, (ServerLevel) level, pos);   // taking your own parts back always works
+            }
         }
         return InteractionResult.sidedSuccess(level.isClientSide);
     }

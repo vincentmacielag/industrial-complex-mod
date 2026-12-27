@@ -79,11 +79,15 @@ final class PumpCheck {
             net.indcomplex.manage.AwayCap.forceLimit = 0L;
             long[][] on = new long[3][], away = new long[3][];
             int[] counts = {8, 24, 48};
+            double fuel = OilStaff.event(server);
             for (int i = 0; i < 3; i++) {
                 on[i] = hour(server, plot, who, counts[i], true);
                 away[i] = hour(server, plot, who, counts[i], false);
                 r.check(counts[i] + " pumpjacks: online $" + on[i][0] + " (pipeline " + on[i][1] + " barrels), away $" + away[i][0] + " (pipeline " + away[i][1] + ") an hour",
-                        on[i][0] > 0 && away[i][0] > 0 && on[i][0] <= 920_000);
+                        on[i][0] > 0 && away[i][0] > 0);
+                // the limit is for a day with the normal fuel price: the refined products follow it, the crude in the pipeline does not
+                long pipe = on[i][1] * OilStaff.PIPE_PRICE, normal = Math.round((on[i][0] - pipe) / fuel) + pipe;
+                r.check(counts[i] + " pumpjacks: $" + normal + " an hour at the normal fuel price (today x" + String.format(java.util.Locale.US, "%.2f", fuel) + "), at most 920000", normal <= 920_000);
             }
             r.check("8 pumpjacks: nothing by pipeline", on[0][1] == 0 && away[0][1] == 0);
             long extra = on[2][1] * OilStaff.PIPE_PRICE;

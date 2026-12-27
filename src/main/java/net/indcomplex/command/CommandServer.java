@@ -70,6 +70,12 @@ public final class CommandServer {
             Lockdown.lift(site, who);
             return "Lockdown lifted. Doors stay shut.";
         }
+        if (action.equals("automation")) {   // 043
+            var base = net.indcomplex.garrison.GuardSites.at(sp.server, sp.getUUID(), site.console);
+            if (base == null || !net.indcomplex.milbase.MilBase.on()) return "There is no base page for this land.";
+            net.indcomplex.milbase.BaseNet.automation(sp, base);
+            return "";
+        }
         CommandData.Post post = CommandData.get(sp.server).find(site.level, site.console);
         CommandData.Link link = post == null ? null : post.link(BlockPos.of(d.getLong("at")));
         if (link == null || !site.contains(link.pos)) return "";

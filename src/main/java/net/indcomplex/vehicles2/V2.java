@@ -110,9 +110,9 @@ public final class V2 {
         double sp = Math.hypot(v.getX() - v.xo, v.getZ() - v.zo);
         if (v instanceof net.indcomplex.karts.KartEntity k) sp = k.serverSpeed();
         if (v instanceof net.indcomplex.rides.Ride r) sp = r.serverSpeed();
-        if (v instanceof Fighter) {
+        if (v instanceof Fighter j) {
             float t = Mth.clamp(v.inThrottle, 0, 1);
-            return (0.10f + 0.90f * t) * (v.flag(VehicleBase.F_AB) ? 3f : 1f);
+            return (0.10f + 0.90f * t) * 1f + (j.afterburner() ? j.spec().burnerFuel() - 0.1f - 0.9f * t : 0);   // 043 jets: the burner drinks for five
         }
         if (v instanceof Helicopter) return (float) (0.45 + 0.55 * Mth.clamp(sp / Helicopter.MAX, 0, 1));
         return (float) (0.10 + 0.90 * Mth.clamp(sp / Math.max(0.1, v.maxSpeed()), 0, 1));
@@ -226,6 +226,7 @@ public final class V2 {
             if (v.ammo() >= maxAmmo(v)) return null;
             if (!v.level().isClientSide) {
                 v.setAmmo(v.ammo() + 24);
+                if (v instanceof Fighter f) f.fillFlares();
                 if (!p.getAbilities().instabuild) held.shrink(1);
                 v.playSound(SoundEvents.IRON_DOOR_CLOSE, 0.8f, 1.5f);
                 p.displayClientMessage(Component.literal(ammoLabel(v) + ": " + v.ammo() + "/" + maxAmmo(v)), true);
@@ -337,6 +338,7 @@ public final class V2 {
         long c = (long) Math.ceil((maxAmmo(v) - v.ammo()) * 0.4) + (long) (maxAmmo2(v) - v.ammo2()) * (v instanceof TankEntity ? 18 : 9);
         int mm = maxMissiles(v), cur = missiles(v);
         if (mm > 0 && cur >= 0) c += (long) (mm - cur) * 120;
+        if (v instanceof Fighter f) c += (long) (f.maxFlares() - f.flares()) * 3;   // 043 jets
         return c;
     }
     public static boolean needsRearm(VehicleBase v) { return rearmCost(v) > 0; }

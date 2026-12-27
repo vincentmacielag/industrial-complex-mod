@@ -69,6 +69,7 @@ public class PlaqueRackBlock extends HorizontalDirectionalBlock {
         net.indcomplex.news.News.robbed(sl, sp, "casino", rackLoot, p);
         sl.playSound(null, p, net.minecraft.sounds.SoundEvents.ARMOR_EQUIP_GOLD.value(), SoundSource.BLOCKS, 1f, 1.2f);
         net.indcomplex.security.Restock.schedule(sl, p, false);
+        net.indcomplex.security.Wanted.because(sp, "you robbed the casino");
         Alarms.raise(sl, p, sp, 48, false, 3);
         sp.displayClientMessage(Component.literal("Plaques grabbed. Get out of there!").withStyle(ChatFormatting.GOLD), true);
         return InteractionResult.CONSUME;

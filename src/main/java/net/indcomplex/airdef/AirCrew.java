@@ -49,6 +49,7 @@ final class AirCrew {
         CrewLink.centers = (lv, site) -> AirDef.on() ? center(lv, site) : consoles.of(lv, site);
         CrewLink.seats = AirCrew::seats;
         AirCrewCheck.register();
+        AutoLoadCheck.register();
     }
     static void clear() { SEATS.clear(); WATCH.clear(); LOADERS.clear(); said = ""; }
 
@@ -130,14 +131,16 @@ final class AirCrew {
     }
     /** Automatic may fire: a radar operator and a battery operator are at work in the control center where it was chosen. The only place that asks. */
     static boolean onDuty(ServerLevel lv, Rec r) {
+        if (r.holder.startsWith("n:")) return true;
         if (test != null) return test.test(lv.getServer(), r.holder);
         if (r.center == 0) return false;
         BlockPos c = BlockPos.of(r.center);
         return r.holder.equals(AirDefServer.holder(lv, c)) && CrewLink.crewOnDuty(lv, c);
     }
-    static boolean onDuty(ServerLevel lv, String holder, BlockPos center) { return test != null ? test.test(lv.getServer(), holder) : center != null && CrewLink.crewOnDuty(lv, center); }
+    static boolean onDuty(ServerLevel lv, String holder, BlockPos center) { return holder.startsWith("n:") || (test != null ? test.test(lv.getServer(), holder) : center != null && CrewLink.crewOnDuty(lv, center)); }
     /** Ticks from the first look at a target to the automatic launch. A missile is only seconds away: they need half as long. */
     static int reaction(ServerLevel lv, Rec r, boolean missile) {
+        if (r.holder.startsWith("n:")) return missile ? 20 : 45;
         int t = r.center == 0 ? 100 : CrewLink.reactionTicks(lv, BlockPos.of(r.center));
         return missile ? t / 2 : t;
     }
@@ -189,13 +192,13 @@ final class AirCrew {
         return c == null ? null : c.owner;
     }
     /** What is carried here comes out of an ammo dump: it waits like rounds from a player's own bag, costs nothing again and is never paid back as money. */
-    private static final class Loader implements CompoundDevice {
+    private static final class Loader implements AirSupply.Launcher {
         final ServerLevel lv; final Rec r; UUID who;
         Loader(ServerLevel lv, Rec r) { this.lv = lv; this.r = r; }
         @Override public UUID owner() { return who; }
         @Override public ServerLevel deviceLevel() { return lv; }
         @Override public BlockPos devicePos() { return BlockPos.of(r.pos); }
-        @Override public String kind() { return r.unit == Unit.BATTERY ? "sam_battery" : "sam_launcher"; }
+        @Override public String kind() { return r.unit == Unit.STOLB ? "sam_long_e" : r.unit == Unit.BATTERY ? "sam_battery" : "sam_launcher"; }
         @Override public String linkId() { return ""; }
         @Override public void setLinkId(String id) {}
         @Override public List<Item> ammoTypes() { return List.of(AirDefServer.round(r.unit)); }
@@ -203,5 +206,29 @@ final class AirCrew {
         @Override public int addAmmo(Item it, int count) { return it == AirDefServer.round(r.unit) ? AirDefServer.carry(lv, r, count) : 0; }
         @Override public float ammoFill() { return AirDef.on() ? (r.rounds + r.queued) / (float) AirDefServer.max(r.unit) : 1f; }
         @Override public int defenseValue() { return 0; }
+        @Override public boolean battery() { return r.unit.longRange(); }
+        @Override public List<BlockPos> cells() {
+            BlockPos o = devicePos();
+            BlockState s = ChunkGate.has(lv, o) ? lv.getBlockState(o) : null;
+            return s != null && s.getBlock() instanceof AirBigBlock b ? b.cells(o, s.getValue(AirBigBlock.FACING)) : List.of(o.offset(-6, 0, -1), o.offset(6, 0, 1));   // one block, but a 13 m truck along x is drawn on it
+        }
+        @Override public boolean insert() { return AirDefServer.insert(lv, r); }
+        @Override public void loading(net.minecraft.world.phys.Vec3 from) { AirDefServer.hands(lv, r, from); }
+        @Override public List<net.minecraft.world.phys.Vec3> spots() {
+            BlockPos o = devicePos();
+            BlockState s = ChunkGate.has(lv, o) ? lv.getBlockState(o) : null;
+            if (s != null && s.getBlock() instanceof AirBigBlock b) {   // behind the truck: the box lies along it, its rear ends over the bumper
+                net.minecraft.core.Direction f = s.getValue(AirBigBlock.FACING);
+                boolean ns = f.getAxis() == net.minecraft.core.Direction.Axis.Z;
+                return List.of(new net.minecraft.world.phys.Vec3(o.getX() + (ns ? b.w() : b.d()) / 2.0 - f.getStepX() * (b.d() / 2.0 + 4.5), o.getY(), o.getZ() + (ns ? b.d() : b.w()) / 2.0 - f.getStepZ() * (b.d() / 2.0 + 4.5)));
+            }
+            double x = o.getX() + 0.5 - 30 / 16.0;
+            return List.of(new net.minecraft.world.phys.Vec3(x, o.getY(), o.getZ() + 5.5), new net.minecraft.world.phys.Vec3(x, o.getY(), o.getZ() - 4.5));
+        }
+        @Override public int tube(java.util.Set<Integer> busy) {
+            int full = lv.getBlockEntity(devicePos()) instanceof AirUnitBE b ? b.canisters : (1 << r.rounds) - 1, max = AirDefServer.max(r.unit);
+            for (int i = 0; i < max; i++) if ((full >> i & 1) == 0 && !busy.contains(i)) return i;
+            return Math.max(0, max - 1);
+        }
     }
 }

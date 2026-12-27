@@ -78,5 +78,12 @@ public final class MyClient {
         if (where != null) open(where);
     }
 
+    /** 043 chain: straight to one facility's page, or a company's page without a key. */
+    public static void openPlace(String account, String key, String page) {
+        MyScreen s = new MyScreen(new CompoundTag());
+        Minecraft.getInstance().setScreen(s);
+        s.jump(key, account, page);
+    }
+
     static void send(String action, CompoundTag data) { PacketDistributor.sendToServer(new MyNet.Req(action, data)); }
 }

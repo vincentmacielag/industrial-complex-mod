@@ -78,7 +78,7 @@ final class ConstructCommands {
         if (why != null && !why.startsWith("All of")) { s.sendFailure(Component.literal("[construct] " + why)); return 0; }
         // the middle of the 64 x 64 square
         int mx = c.getMinBlockX(), mz = c.getMinBlockZ(), r = 27, ok = 0;
-        ok += say(s, Jobs.order(p, "bastion_works", "command_post", 1, 0, 0, mx, mz - 14, true, true), "command post");
+        ok += say(s, Jobs.order(p, "bastion_works", "command_post", 1, 0, 0, mx, mz - 14, true, true), "security office");
         ok += say(s, Jobs.order(p, "bastion_works", "ammo_dump", 1, 0, 0, mx - 14, mz + 4, true, true), "ammo dump");
         ok += say(s, Jobs.order(p, "bastion_works", "pit_sandbag", 1, 0, 0, mx + 14, mz + 4, true, true), "pit");
         ok += say(s, Jobs.order(p, "bastion_works", "watchtower", 1, 0, 0, mx - 20, mz + 19, true, true), "tower");

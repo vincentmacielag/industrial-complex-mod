@@ -17,8 +17,9 @@ import java.util.*;
 public final class Catalogue {
     private Catalogue() {}
     public record Firm(String id, String name, String skin, boolean facilities, boolean fort, double mult, double speed, String blurb) {}
-    /** styles = nations whose template index has this building (empty for Industrial Park tiers and fort pieces). sizes[i] = {w, d, h} for styles[i] (one row when no styles). */
+    /** styles = nations whose template index has this building (empty for Industrial Park tiers and fort pieces). sizes[i] = {w, d, h} for styles[i] (one row when no styles; one row per tier for fort pieces whose tiers differ in size). */
     public record Piece(String id, String label, String group, boolean fort, String tier, String tpl, List<String> styles, int[][] sizes, long[] base, String[] tierNames) {
+        public String label() { String t = BuildMenu.title(id); return t == null ? label : t; }
         public int tiers() { return base.length; }
         public int[] size(int style) { return sizes[Math.max(0, Math.min(style, sizes.length - 1))]; }
     }
@@ -60,7 +61,9 @@ public final class Catalogue {
                 JsonArray pr = o.getAsJsonArray("prices"), tn = o.getAsJsonArray("tiers"); long[] b = new long[pr.size()]; String[] names = new String[pr.size()];
                 for (int i = 0; i < b.length; i++) { b[i] = pr.get(i).getAsLong(); names[i] = tn.get(i).getAsString(); }
                 int w = o.get("w").getAsInt(), d = o.get("d").getAsInt();
-                PIECES.put(o.get("id").getAsString(), new Piece(o.get("id").getAsString(), o.get("label").getAsString(), "Fortifications", true, "", "", List.of(), new int[][]{{w, d, 12}}, b, names));
+                int[][] size = {{w, d, 12}};
+                if (o.has("sizes")) { JsonArray z = o.getAsJsonArray("sizes"); size = new int[z.size()][]; for (int i = 0; i < size.length; i++) size[i] = new int[]{z.get(i).getAsJsonArray().get(0).getAsInt(), z.get(i).getAsJsonArray().get(1).getAsInt(), 12}; }
+                PIECES.put(o.get("id").getAsString(), new Piece(o.get("id").getAsString(), o.get("label").getAsString(), "Fortifications", true, "", "", List.of(), size, b, names));
             }
             for (JsonElement e : root.getAsJsonArray("walls")) { JsonObject o = e.getAsJsonObject();
                 JsonArray pc = o.getAsJsonArray("perCell"), hs = o.getAsJsonArray("heights"), tn = o.getAsJsonArray("tiers");
@@ -89,48 +92,6 @@ public final class Catalogue {
     public static Piece piece(String id) { load(); return PIECES.get(id); }
     /** false = an older building: no longer listed for new orders. Its id, plan and price stay, so what was ordered or built keeps working. */
     public static boolean offered(String id) { return !id.equals("estate_chip_factory"); }
-
-    /** one line on the Builders screen: what the piece is for; "" = none (the firm's own words are shown) */
-    public static String note(String id) {
-        if (id.startsWith("estate_warehouse_")) return "Larger sorting hall for a site. You fit it out.";
-        if (id.startsWith("estate_jet_")) return "Jet engine hall for a site. You fit it out.";
-        if (id.startsWith("estate_aircraft_")) return "Large aircraft assembly hall. You fit it out.";
-        if (id.startsWith("pharma_")) return "Pharma building only: no equipment comes with it.";
-        return switch (id) {
-            case "med_works" -> "Pharma factory. Can come fitted out.";
-            case "hq_small", "hq_medium", "hq_large" -> "Company offices.";
-            case "warehouse" -> "Small store. Can come fitted out.";
-            case "gatehouse" -> "Guard house for the way in.";
-            case "parking" -> "Parking for a site.";
-            case "power_yard" -> "Yard for your generators.";
-            case "garage", "shop", "workshop" -> "Small works building for your machines.";
-            case "factory" -> "General machine shop.";
-            case "complex" -> "Biggest general plant. Stands in for an Industrial Complex lot.";
-            case "test_site" -> "Jet test cell and static fire stand ground.";
-            case "hangar" -> "Aircraft hall. Can come with two assembly jigs.";
-            case "aerospace_works" -> "Very large plant. Airframe and engine lines can come with it.";
-            case "space_hop_site" -> "Small rocket hops only.";
-            case "space_orbit_site" -> "Ready Heron pad: mount, landing pad, tank, console.";
-            case "space_test_site" -> "Rocket engine pad. You add the stand.";
-            case "space_mission_control" -> "Ready launch desk with screens.";
-            case "space_catch_tower" -> "Add-on: catch arms for a launch tower.";
-            case "launch_control" -> "Launch Site offices and assembly. No working consoles.";
-            case "launch_test" -> "Launch Site part: engine test ground.";
-            case "launch_heron" -> "Launch Site part: the Heron pad. Equipment sold apart.";
-            case "launch_anvil" -> "Launch Site part: tower and arms for the larger Anvil.";
-            case "launch_ground" -> "Flat ground kept free for the Anvil add-on.";
-            case "launch_power" -> "Launch Site part: room for three generators.";
-            case "command_center_hall" -> "Air defense control room. Buy it furnished under Fit out; opens numbered spots for radars and missile launchers.";
-            case "chip_fab_shell" -> "Chip making hall with room for the whole chip line.";
-            case "computer_factory" -> "Computer assembly hall.";
-            case "data_hall" -> "Hall for server racks.";
-            case "hospital" -> "Hospital building.";
-            case "vehicle_hall" -> "Hall with big doors and a yard for trucks and tanks.";
-            case "estate_yard" -> "Yard for a shipping company.";
-            case "estate_rocket_factory" -> "Tall hall for rocket engines.";
-            default -> "";
-        };
-    }
 
     public static Collection<Wall> walls() { load(); return WALLS.values(); }
     public static Wall wall(String id) { load(); return WALLS.get(id); }

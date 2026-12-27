@@ -157,12 +157,24 @@ final class Props {
         c.fill(sx - 1, 22, sz + 3, sx + 3, 22, sz + 3, B.CRAFTING); c.fill(sx - 1, 23, sz + 3, sx + 3, 23, sz + 3, B.AIR);
         for (int i = -1; i <= 3; i += 2) c.set(sx + i, 23, sz + 3, B.LECTERN);
         c.set(sx + 1, 23, sz + 3, B.COMPARATOR);
+        // 043: illuminated ATC radar cabinets, controller chair, cab lighting & ATC Controller NPC slot
+        c.set(sx - 1, 22, sz - 1, net.indcomplex.airdef.AirDefBlocks.CABINET.get().defaultBlockState().setValue(net.indcomplex.airdef.AirBigBlock.FACING, Direction.SOUTH));
+        c.set(sx + 3, 22, sz - 1, net.indcomplex.airdef.AirDefBlocks.CABINET.get().defaultBlockState().setValue(net.indcomplex.airdef.AirBigBlock.FACING, Direction.SOUTH));
+        c.set(sx + 1, 22, sz + 2, net.indcomplex.airdef.AirDefBlocks.CHAIR.get().defaultBlockState().setValue(net.indcomplex.airdef.AirBigBlock.FACING, Direction.SOUTH));
+        c.set(sx - 1, 21, sz - 1, B.SEA_LANTERN); c.set(sx + 3, 21, sz - 1, B.SEA_LANTERN);
+        c.set(sx - 1, 21, sz + 3, B.SEA_LANTERN); c.set(sx + 3, 21, sz + 3, B.SEA_LANTERN);
+        c.sign(sx + 1, 23, sz - 1, Direction.SOUTH, Blocks.OAK_WALL_SIGN, "ATC RADAR OPS", "TWR 118.1 MHz", "GND 121.9 MHz", "MIL AIRSPACE");
+        x.atcController(sx + 2, 22, sz + 1, 0);
         c.fill(sx - 3, 25, sz - 3, sx + 5, 25, sz + 5, s.trim);
         c.fill(sx - 2, 26, sz - 2, sx + 4, 26, sz + 4, s.roof);
-        c.fill(sx + 1, 27, sz + 1, sx + 1, 31, sz + 1, B.IRON_BARS); c.set(sx + 1, 32, sz + 1, B.LIGHTNING_ROD);
-        x.alarmLamp(sx + 1, 27, sz + 1);
+        c.set(sx + 1, 27, sz + 1, Mil.RADAR.get().defaultBlockState());
+        for (int[] ant : new int[][]{{sx - 2, sz - 2}, {sx + 4, sz - 2}, {sx - 2, sz + 4}, {sx + 4, sz + 4}}) {
+            c.fill(ant[0], 27, ant[1], ant[0], 29, ant[1], B.IRON_BARS);
+            c.set(ant[0], 30, ant[1], B.LIGHTNING_ROD);
+        }
+        x.alarmLamp(sx + 1, 26, sz + 3);
         c.set(sx - 3, 26, sz - 3, B.SEA_LANTERN); c.set(sx + 5, 26, sz - 3, B.SEA_LANTERN); c.set(sx - 3, 26, sz + 5, B.SEA_LANTERN); c.set(sx + 5, 26, sz + 5, B.SEA_LANTERN);
-        c.sign(sx + 1, 5, z0 + 9, S, Blocks.OAK_WALL_SIGN, "AIR OPERATIONS", "CONTROL TOWER");
+        c.sign(sx + 1, 5, z0 + 9, S, Blocks.OAK_WALL_SIGN, "AIR OPERATIONS", "ATC TOWER");
         flagpole(c, x0 + 11, z0 + 8, 14); flag(c, x0 + 12, 14, z0 + 8, 5, 3, x.s.flagA, x.s.flagB, true, 3);
     }
 

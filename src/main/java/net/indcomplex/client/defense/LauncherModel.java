@@ -9,6 +9,7 @@
 package net.indcomplex.client.defense;
 
 import net.indcomplex.client.machine.MachineModel;
+import net.indcomplex.client.mesh.Mesh;
 import net.indcomplex.client.mesh.MeshDraw;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.defense.MissileLauncherBlockEntity;
@@ -23,6 +24,8 @@ import net.minecraft.util.Mth;
 public final class LauncherModel implements MachineModel {
     static final float HX = 24, HY = 56, HZ = 12;   // erector hinge (tail of the missile)
     static final float TX = 24, TZ = 12;            // turntable axis (same column as the hinge)
+    static final String TRUCK = "missile_truck";    // tools/mesh/missile_truck.py: foot of the rams, length of one stage
+    static final float FOOT_Y = 30, FOOT_Z = 22, STAGE = 25;
 
     @Override
     public void render(MultiblockBlockEntity be0, RenderCtx r, float pt) {
@@ -41,6 +44,8 @@ public final class LauncherModel implements MachineModel {
         // ------------------------------------------------------------ hardstand
         r.sprite("concrete").box(0, 0, 0, 48, 1, 192, 0b111110);
         r.sprite("warning_stripes").box(0, 1, 0, 48, 1.1f, 1.5f, 2).box(0, 1, 190.5f, 48, 1.1f, 192, 2).box(0, 1, 1.5f, 1.5f, 1.1f, 190.5f, 2).box(46.5f, 1, 1.5f, 48, 1.1f, 190.5f, 2);
+        var truck = mesh == null ? null : MeshDraw.pick(TRUCK);
+        if (truck != null) { truck(r, truck, mesh, phi, elev, load, flash, busy, time, far); return; }
         // ------------------------------------------------------------ chassis
         r.sprite("paint_dark").box(9, 12, 3, 39, 17, 190);
         r.sprite("steel_bare").box(8, 12.5f, 3, 9, 16.5f, 190).box(39, 12.5f, 3, 40, 16.5f, 190);
@@ -153,6 +158,43 @@ public final class LauncherModel implements MachineModel {
         // status beacon on the cab roof
         r.sprite(busy ? "red_button" : "paint_green").glow(true).box(22, 46.6f, 170, 26, 49, 174).glow(false);
         r.sprite("steel_bare").box(38.6f, 46, 160, 39.4f, 62, 160.8f);
+        r.noTint();
+    }
+
+    /** The truck from its mesh: jacks slide out and go down, the turntable turns, two rams of three stages push the erector up. */
+    private static void truck(RenderCtx r, Mesh truck, Mesh missile, float phi, float elev, int load, int flash, boolean busy, float time, boolean far) {
+        float ext = 2.4f * Mth.clamp(elev / 3f, 0, 1), drop = 9.6f * Mth.clamp((elev - 3f) / 3f, 0, 1);
+        r.push().translate(TX, 0, 96).rotate(1, -90, 0, 0, 0);
+        MeshDraw.part(r, truck, far, "base");
+        MeshDraw.part(r, truck, far, "lamp", busy ? 0xFFFF4030 : 0xFF40E060, true);
+        for (int s = -1; s < 2; s += 2) {
+            String side = s > 0 ? "l" : "r";
+            MeshDraw.moved(r, truck, far, "jack_" + side, 0, 0, s * ext);
+            MeshDraw.moved(r, truck, far, "leg_" + side, 0, -drop, s * ext);
+        }
+        r.pop();
+        r.push().rotate(1, phi, TX, 0, TZ);
+        r.push().translate(TX, 0, TZ);
+        MeshDraw.part(r, truck, far, "turret");
+        float e = (float) Math.toRadians(elev), c = Mth.cos(e), s = Mth.sin(e);
+        float dy = HY - 13 * c + 44 * s - FOOT_Y, dz = 13 * s + 44 * c - FOOT_Z, reach = Mth.sqrt(dy * dy + dz * dz), out = Math.max(0, reach - STAGE);
+        for (float x : new float[]{-7.5f, 7.5f}) {
+            r.push().translate(x, FOOT_Y, FOOT_Z).rotate(0, -(float) Math.toDegrees(Math.atan2(dy, dz)), 0, 0, 0);
+            MeshDraw.part(r, truck, far, "ram_body");
+            MeshDraw.moved(r, truck, far, "ram_mid", 0, 0, out / 2);
+            MeshDraw.moved(r, truck, far, "ram_rod", 0, 0, out);
+            r.pop();
+        }
+        r.pop();
+        r.push().rotate(0, -elev, HX, HY, HZ);
+        BallisticModel.onTruck(r, missile, far, load, elev);
+        if (flash > 0) {
+            r.push().translate(HX, HY + BallisticModel.UP, HZ);
+            MissileModel.bigPlume(r, 0.4f + 0.6f * flash / 24f, time, 1.7f);
+            r.pop();
+        }
+        r.pop();
+        r.pop();
         r.noTint();
     }
 }

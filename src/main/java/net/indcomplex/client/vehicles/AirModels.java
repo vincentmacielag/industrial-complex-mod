@@ -42,6 +42,24 @@ final class AirModels {
     }
 
     static void jet(Fighter v, RenderCtx r, float pt) {
+        String fid = null;
+        for (String tag : v.getTags()) if (tag.startsWith("indc_air:")) { fid = tag.substring(9); break; }
+        if (fid == null) fid = net.indcomplex.factions.Sides.bloc(v.faction()) < 0 ? "jet_medium_e" : "fighter_jet";
+        boolean far = AirMesh.far(v, v.cullRadius());
+        float gp0 = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin0 = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle), power0 = v.power(), time0 = v.tickCount + pt;
+        float elev0 = Mth.clamp((v.xRotO - v.getXRot()) * 0.8f, -14, 14), ail0 = Mth.clamp(v.tailRoll * 0.5f, -14, 14), rud0 = Mth.clamp((v.yRotO - v.getYRot()) * 2f, -16, 16);
+        int accent0 = mk(v, 0);
+        var pose = new net.indcomplex.client.aircombat.FleetModels.Pose(gp0, 0f, 0f, elev0, ail0, rud0, spin0, (time0 * 28f) % 360f, power0, v.missiles() + v.shipMissiles(), v.flag(VehicleBase.F_ENGINE));
+        r.push().scale(1f / v.modelScale());
+        boolean drew = net.indcomplex.client.aircombat.FleetModels.draw(r, fid, far, pose, accent0);
+        if (drew) {
+            var craft = net.indcomplex.client.aircombat.FleetPoints.ALL.get(fid);
+            if (craft != null && power0 > 0.05f) for (var p : craft.points()) if ("nozzle".equals(p.kind()))
+                AirMesh.flame(r, p.ax(), p.ay(), p.az(), p.r() * 0.55f, power0, v.burnerVis(pt), time0);
+            r.pop();
+            return;
+        }
+        r.pop();
         Mesh m = AirMesh.get("air_jet");
         if (m != null) { jetMesh(v, r, pt, m); return; }
         int body = 0xFF98A2B2, belly = 0xFF7E8898, accent = 0xFFB03028;
@@ -67,14 +85,8 @@ final class AirModels {
             // tail booms + nozzles
             cone(r, PANEL, belly, 2, 4.2f * s, 12, -38, 4.6f, 3.9f, 10, 10);
             cone(r, STEEL, 0xFF3A3E44, 2, 4.2f * s, 12, -44.5f, 4.0f, 3.5f, 4, 10);
-            cyl(r, FLAME, power > 0.05f ? 0xFFFF9A40 : 0xFF2A1A12, 2, 4.2f * s, 12, -43.2f, 3.0f, 1, 10);
-            if (power > 0.1f) {
-                float L = ab ? 17 + (float) Math.sin(time * 1.9f + s) * 3.5f : 3 + power * 4;
-                r.glow(true);
-                cone(r, FLAME, ab ? 0xFFFF8828 : 0xFFFFB060, 2, 4.2f * s, 12, -45.5f - L / 2, 0.3f, 3.0f, L, 10);
-                cone(r, FLAME, 0xFFFFF0B0, 2, 4.2f * s, 12, -45.5f - L * 0.3f, 0.2f, 1.7f, L * 0.6f, 8);
-                r.glow(false).noTint();
-            }
+            cyl(r, FLAME, AirMesh.burn(power, v.burnerVis(pt)), 2, 4.2f * s, 12, -43.2f, 3.0f, 1, 10);
+            AirMesh.flame(r, 4.2f * s, 12, -44f, 3.0f, power, v.burnerVis(pt), time);
             // wings: swept delta from slices
             for (int i = 0; i < 8; i++) {
                 float x0 = 7 + i * 3.9f, x1 = x0 + 3.9f;
@@ -143,13 +155,13 @@ final class AirModels {
         AirMesh.part(r, m, far, "body");
         AirMesh.part(r, m, far, "mark", accent, false);
         AirMesh.strips(r, m, far, v);
-        AirMesh.part(r, m, far, "burn", AirMesh.burn(power), power > 0.05f);
+        AirMesh.part(r, m, far, "burn", AirMesh.burn(power, v.burnerVis(pt)), power > 0.05f);
         for (int s = -1; s <= 1; s += 2) {
             AirMesh.surface(r, m, far, "flap_l", "flap_r", s, -gp * 16, 9.6f, 11.96f, -12.9f, 22.8f, 11.8f, -16.15f);
             AirMesh.surface(r, m, far, "ail_l", "ail_r", s, -ail * s * 0.8f, 23.2f, 11.8f, -16.2f, 36.8f, 11.62f, -19.6f);
             AirMesh.turn(r, m, far, s > 0 ? "stab_l" : "stab_r", elev - ail * s * 0.3f, 0, 11.9f, -36, 1, 0, 0);
             AirMesh.turn(r, m, far, s > 0 ? "rud_l" : "rud_r", rud, 6.2f * s, 16.5f, -34.2f, 5.1f * s, 20.3f, -7.1f);
-            AirMesh.flame(r, 4.5f * s, 11.8f, -47.3f, 3.1f, power, v.afterburner(), time);
+            AirMesh.flame(r, 4.5f * s, 11.8f, -47.3f, 3.1f, power, v.burnerVis(pt), time);
             if (gp > 0.02f) {
                 r.push().rotate(2, -s * (1 - gp) * 88, 9 * s, 6, -6);
                 AirMesh.part(r, m, far, s > 0 ? "gear_l" : "gear_r");

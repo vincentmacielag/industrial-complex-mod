@@ -58,13 +58,13 @@ public final class FortifyClient {
     private static final ModelResourceLocation STAND = ModelResourceLocation.standalone(Reg.id("item/gun/mount_stand"));
     private static String model(Gun g) {
         return switch (g) { case MG50 -> "item/gun/heavy_mg_body"; case MG30 -> "item/gun/mg30_body"; case RECOILLESS -> "item/gun/recoilless_body";
-            case TOW -> "item/gun/tow_body"; case SPIKE -> "item/gun/spike_body"; };
+            default -> null; };   // 043: TOW and Spike are drawn by StandModels
     }
 
     @EventBusSubscriber(modid = IndComplex.MODID, bus = EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
     public static final class ModBus {
         @SubscribeEvent public static void models(ModelEvent.RegisterAdditional e) {
-            for (Gun g : Gun.values()) if (g != Gun.MG50) e.register(ModelResourceLocation.standalone(Reg.id(model(g))));   // .50 is registered by GunModels
+            for (Gun g : Gun.values()) if (g != Gun.MG50 && model(g) != null) e.register(ModelResourceLocation.standalone(Reg.id(model(g))));   // .50 is registered by GunModels
             e.register(STAND);   // 042 milbase
         }
         @SubscribeEvent public static void layers(RegisterGuiLayersEvent e) { e.registerAboveAll(Reg.id("emplace_hud"), FortifyClient::hud); }
@@ -128,6 +128,15 @@ public final class FortifyClient {
                 Minecraft.getInstance().getBlockRenderer().getModelRenderer().renderModel(pose.last(), buf.getBuffer(Sheets.cutoutBlockSheet()), null,
                         Minecraft.getInstance().getModelManager().getModel(STAND), 1f, 1f, 1f, light, OverlayTexture.NO_OVERLAY);
                 pose.popPose();
+            }
+            if (e.gun() == Gun.TOW || e.gun() == Gun.SPIKE) {   // 043: drawn launchers, +z is ahead
+                pose.pushPose();
+                pose.mulPose(Axis.YP.rotationDegrees(-aim));
+                RenderCtx c = new RenderCtx(pose, buf, light);
+                boolean far = Minecraft.getInstance().gameRenderer.getMainCamera().getPosition().distanceToSqr(e.position()) > 48 * 48;
+                if (e.gun() == Gun.TOW) net.indcomplex.client.sentry.StandModels.tow(c, far); else net.indcomplex.client.sentry.StandModels.spike(c, far);
+                pose.popPose();
+                return;
             }
             pose.pushPose();
             pose.mulPose(Axis.YP.rotationDegrees(180f - aim));

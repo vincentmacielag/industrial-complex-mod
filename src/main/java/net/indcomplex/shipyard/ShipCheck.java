@@ -195,7 +195,7 @@ public final class ShipCheck {
             if (!net.indcomplex.map.NationMap.mapMode) for (int shape = 0; shape <= ShipModel.SHAPE; shape++) slip(r, t, shape);
             net.indcomplex.IndComplex.LOG.info("CHECK ships info: {} blocks {} -> {}", o[0], count(t, 0), count(t, ShipModel.SHAPE));
         }
-        r.check("nine ships, all on the board", ShipTypes.ALL.size() == ProjectMenu.SLOTS.length, ShipTypes.ALL.size());
+        r.check("all ships on the board", ShipTypes.ALL.size() - Warships.ALL.size() == ProjectMenu.SLOTS.length && Warships.ALL.size() <= ProjectMenu.WAR_SLOTS.length && ShipTypes.ALL.keySet().containsAll(Warships.ALL.keySet()), ShipTypes.ALL.size());
 
         for (ShipTypes.Type t : ShipTypes.ALL.values()) {
             DockData.State all = new DockData.State();

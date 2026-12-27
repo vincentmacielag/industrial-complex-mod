@@ -77,7 +77,7 @@ public final class Frisk {
     public static void seize(ServerPlayer p, String nat, long value) {
         for (int i = 0; i < p.getInventory().items.size(); i++) if (isBlack(p.getInventory().items.get(i))) p.getInventory().items.set(i, ItemStack.EMPTY);
         long fine = Math.max(200, value / 10); Hooks.charge.charge(p, fine, "Police fine");
-        Wanted.raise(p, 1, 0);
+        Wanted.raise(p, 1, 0, "police found stolen goods on you");
         Hooks.addStanding.add(p, nat, -4, "caught carrying contraband");
         Nation nn = Nation.get(nat);
         p.sendSystemMessage(Component.literal("An officer searches your bag and finds contraband. Goods seized, fine $" + String.format("%,d", fine) + ".").withStyle(ChatFormatting.RED));

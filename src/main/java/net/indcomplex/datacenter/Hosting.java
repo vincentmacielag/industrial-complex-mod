@@ -187,6 +187,29 @@ public final class Hosting {
 
     static UUID person(UUID owner, List<Site> sites) { return sites.get(0).buyer != null ? sites.get(0).buyer : owner; }
 
+    /**
+     * Breakdown of live cooled & powered servers across sites:
+     * {cooledCompute, cooledStorage, cooledAi, hasUps (0/1), totalInstalled, totalCooled}.
+     */
+    public static int[] cooledBreakdown(List<Site> sites) {
+        int c = 0, s = 0, a = 0, ups = 0, installed = 0, cooled = 0;
+        if (sites != null) {
+            for (Site site : sites) {
+                installed += site.compute + site.storage + site.ai;
+                if (!site.power || site.away || site.paused == 1) continue;
+                int rest = Math.max(0, site.cooled - site.cooledAi);
+                int comp = Math.min(site.compute, rest);
+                int stor = Math.min(site.storage, Math.max(0, rest - comp));
+                a += site.cooledAi;
+                c += comp;
+                s += stor;
+                cooled += site.cooled;
+                if (site.upsKw > 0 && site.upsKw >= site.load) ups = 1;
+            }
+        }
+        return new int[]{c, s, a, ups, installed, cooled};
+    }
+
     static double perHour(List<Site> sites) {
         double sum = 0;
         for (Site s : sites) sum += s.net();
@@ -224,13 +247,16 @@ public final class Hosting {
             if (!on && !net.indcomplex.manage.Away.onShift(server, account)) return;
             if (!on && !net.indcomplex.manage.AwayCap.fits(server, account, (long) Math.ceil(h * EVERY / TICKS_PER_HOUR))) return;
             var deals = on ? d.deals.get(owner) : null;
-            if (h <= 0 && deals == null) return;
+            var rentals = d.rentals.get(owner);
+            boolean hasRentals = rentals != null && !rentals.isEmpty();
+            if (h <= 0 && (deals == null || deals.isEmpty()) && !hasRentals) return;
             List<Site> here = list.stream().filter(s -> !s.away).toList();   // a day does not count while nobody can tell
             double bonus = deals == null || deals.isEmpty() || here.isEmpty() ? 0 : Deals.step(deals, here, EVERY, room - h, TICKS_PER_HOUR);
+            double rentalPay = !hasRentals || here.isEmpty() ? 0 : Rentals.step(rentals, here, EVERY);
             double held = deals == null ? 0 : Math.min(room - h, deals.stream().mapToDouble(x -> x.offer.perHour()).sum());   // contracts share the same limit
             taken.merge(person, h + held, Double::sum);
             if (!list.get(0).biz.isEmpty()) d.companies.put(owner, list.get(0).biz + "|" + list.get(0).buyer);
-            double before = d.due.getOrDefault(owner, 0.0), after = d.due.merge(owner, h * EVERY / TICKS_PER_HOUR + bonus, Double::sum);
+            double before = d.due.getOrDefault(owner, 0.0), after = d.due.merge(owner, h * EVERY / TICKS_PER_HOUR + bonus + rentalPay, Double::sum);
             long more = (long) Math.floor(after) - (long) Math.floor(before);
             if (!on) net.indcomplex.manage.Away.earned(server, account, more);
             if (more > 0) net.indcomplex.hq.my.PlaceBook.take(server, "data:" + account, more);   // 040 parity: shown as earned today

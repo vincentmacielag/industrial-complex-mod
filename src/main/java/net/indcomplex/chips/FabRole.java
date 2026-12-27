@@ -18,12 +18,12 @@ import static net.indcomplex.machine.MachineType.Kind.*;
 
 public enum FabRole {
     CRYSTAL("fab_crystal", "Crystal Grower", 500, "titanium_tech", Set.of(MachineType.Kind.CRYSTAL, MachineType.Kind.WAFER, MachineType.Kind.SLICE), Set.of("quartz_crucible"),
-            "Runs the arc furnace for silicon, grows rods and ingots, saws and polishes wafers, fires the crucibles", "no new wafers are made"),
-    LITHO("fab_litho", "Lithography Engineer", 700, "exec", Set.of(MachineType.Kind.LITHO, MachineType.Kind.EUV), Set.of(), "Writes the mask sets and prints the wafers", "no wafer gets a circuit"),
+            "Makes silicon, grows rods and ingots, saws and polishes wafers, makes crucibles, mask blanks, ultrapure water and fab chemicals", "no new wafers are made"),
+    LITHO("fab_litho", "Lithography Engineer", 700, "exec", Set.of(MachineType.Kind.LITHO, MachineType.Kind.EUV), Set.of(), "Writes the mask sets, prints the wafers and makes photoresist", "no wafer gets a circuit"),
     FILM("fab_film", "Thin Film Engineer", 500, "smelter_worker", Set.of(MachineType.Kind.THINFILM), Set.of("sputter_target"),
-            "Etches and coats the printed wafers, turns the sputter targets", "printed wafers pile up"),
+            "Etches and coats the printed wafers, makes sputter targets and process gas", "printed wafers pile up"),
     TEST("fab_test", "Test Technician", 450, "steelworker", Set.of(MachineType.Kind.PACK), Set.of("lead_frame", "package_substrate"),
-            "Inspects wafers in the Quality Lab, dices and packages the chips, makes lead frames and substrates", "no finished chip comes out"),
+            "Inspects wafers in the Quality Lab, dices and packages the chips, makes lead frames, substrates, epoxy and solder", "no finished chip comes out"),
     HANDLER("fab_handler", "Material Handler", 350, "machinist", "Carries goods between the chests and machines, and finished chips to the shipping crate"),
 
     PC_BOARD(Plant.COMPUTER, "pc_board", "Electronics Technician", 500, "exec", "smt_line", "",
@@ -63,10 +63,17 @@ public enum FabRole {
     RK_FIRE(Plant.ROCKET, "rk_fire", "Hot Fire Test Engineer", 650, "exec", "kind:FIRE", "",
             "Fires each engine on the test stand and certifies it", "no heavy engine is certified"),
     RK_SPACE(Plant.ROCKET, "rk_space", "Spacecraft Assembler", 650, "steelworker", "kind:AEROFAB", "",
-            "Builds tanks, fairings, satellites and spacecraft sections", "no tank or satellite is built"),
+            "Builds tanks, fairings and spacecraft sections", "no tank or fairing is built"),
     RK_MACHINIST(Plant.ROCKET, "rk_machinist", "Rocket Machinist", 600, "machinist", "", "*",
             "Makes the chambers, pumps, nozzles and other parts on your other machines", "parts have to be bought or made by others"),
     RK_HANDLER(Plant.ROCKET, "rk_handler", "Pad Stores Clerk", 350),
+
+    // 043: the satellite workshop
+    SAT_TECH(Plant.SATELLITE, "sat_tech", "Satellite Technician", 650, "titanium_tech", "kind:SATELLITE", "",
+            "Builds and tests satellites in the Satellite Assembly Station", "no satellite is built"),
+    SAT_PARTS(Plant.SATELLITE, "sat_parts", "Satellite Parts Fabricator", 500, "steelworker", "", "*",
+            "Makes panels, boards, tanks and other parts on your other machines", "parts have to be bought or made by others"),
+    SAT_HANDLER(Plant.SATELLITE, "sat_handler", "Clean Room Stores Clerk", 350),
 
     // 040 parity: the plate mill
     ML_ROLL(Plant.MILL, "ml_roll", "Rolling Mill Operator", 450, "smelter_worker", "kind:ROLL", "",
@@ -77,7 +84,24 @@ public enum FabRole {
             "Loads ore and fuel from the chests by the furnace and takes the ingots out", "nothing is melted"),
     ING_BUYER(Plant.INGOT, "ing_buyer", "Ore and Fuel Buyer", 400, "exec", "", "",
             "Buys ore and coal into the chests, up to the amount you set for a game day", "you bring the ore and coal"),
-    ING_HANDLER("ing_handler", Plant.INGOT, "Ingot Yard Clerk", 350, "Sells the ingots you tick from the shipping crate", "you sell the ingots yourself");
+    ING_HANDLER("ing_handler", Plant.INGOT, "Ingot Yard Clerk", 350, "Sells the ingots you tick from the shipping crate", "you sell the ingots yourself"),
+    // 043 defense_industry: Armor Plant crew
+    ARMOR_WELDER(Plant.ARMOR, "armor_welder", "Armor Welder", 650, "smelter_worker", "kind:WELD", "",
+            "Welds armored hulls and turrets on the Robot Welding Cell and Section Welding Line", "no hulls or turrets are welded"),
+    ARMOR_GUN(Plant.ARMOR, "armor_gun", "Gun Machinist", 600, "machinist", "kind:BARREL", "TURNING MILLING GRIND FORGE HEAT",
+            "Bores and builds heavy guns and autocannons on the Gun Barrel Line", "no heavy guns or autocannons are built"),
+    ARMOR_FITTER(Plant.ARMOR, "armor_fitter", "Vehicle Fitter", 600, "steelworker", "kind:ARMORLINE kind:VEHICLE robotic_assembly_line", "*",
+            "Assembles tanks, fighting vehicles, engine packs and drives on the Heavy Vehicle Line", "no armored vehicle is assembled"),
+    ARMOR_HANDLER(Plant.ARMOR, "armor_handler", "Yard Handler", 350),
+    // 043 defense_industry: Weapons Plant crew
+    WP_OPTICS(Plant.WEAPONS, "wp_optics", "Optics Technician", 700, "exec", "kind:OPTICS", "",
+            "Builds fire control sets, missile seekers and laser units in the Optics Clean Room", "no fire control or seekers are built"),
+    WP_FITTER(Plant.WEAPONS, "wp_fitter", "Weapons Fitter", 650, "titanium_tech", "robotic_assembly_line kind:ELECTRONICS kind:PCLINE", "*",
+            "Assembles close-in guns, turrets, compact radars and mission computers", "no turrets or radars are assembled"),
+    WP_MUNITIONS(Plant.WEAPONS, "wp_munitions", "Munitions Handler", 600, "smelter_worker", "kind:MUNITIONS", "",
+            "Assembles interceptors, missiles, heavy shells and air defense guns in the Munitions Cell", "no missiles or heavy shells are built"),
+    WP_TEST(Plant.WEAPONS, "wp_test", "Test Engineer", 700, "steelworker", "kind:ASSEMBLY quality_lab", "",
+            "Tests and inspects weapons assemblies and components", "components are not tested");
 
     /** The kind of factory: its crew, the machines that make it one, and what can be ordered (nothing for weapons). */
     public enum Plant {
@@ -85,11 +109,16 @@ public enum FabRole {
         COMPUTER("Computer Plant", "computer", 4, "boxed_cpu ram_kit graphics_card laptop gaming_desktop workstation loaded_server_rack desktop_computer compute_server storage_server"),
         PHARMA("Pharma Plant", "medicine", 4, "allergy_tablets rehydration_salts saline_vials vaccine_vials injector_pens painkillers antidote trauma_kit adrenaline_shot stim_shot"),
         JET("Jet Factory", "aircraft", 1, "turbofan_ti_engine turbofan_cf_engine civil_plane private_jet passenger_airliner business_jet airliner"),
-        ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine comms_satellite gps_satellite orbital_rocket"),
+        ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine"),
+        /** 043: the Satellite Assembly Station. */
+        SATELLITE("Satellite Workshop", "satellite", 1, "comms_satellite gps_satellite recon_satellite"),
         /** 040 parity. Keep it last: a place is named after the first kind it has. */
         MILL("Plate Mill", "plate", 8, "steel_plate aluminum_plate titanium_plate inconel_plate"),
         /** 040 parity2: furnaces. Has no machines with orders: its desk runs it (hq.my.Ingots). */
-        INGOT("Ingot Mill", "ingot", 16, "");
+        INGOT("Ingot Mill", "ingot", 16, ""),
+        /** 043 defense_industry: Armor Plant and Weapons Plant crews. */
+        ARMOR("Armor Plant", "armor", 1, "heavy_engine_pack track_set wheel_drive_set rotor_gearbox armored_hull armored_turret armored_truck"),
+        WEAPONS("Weapons Plant", "weapons", 1, "fire_control_set seeker_head laser_unit compact_radar mission_computer weapon_station_set cockpit_set");
 
         /** 040 parity2: metal works that many workshops also have; such a place stays a workshop when more stands on it. */
         public boolean metal() { return this == MILL || this == INGOT; }
@@ -113,8 +142,11 @@ public enum FabRole {
                 case PHARMA -> t.kind == PHARMALAB || t.kind == MachineType.Kind.PHARMA;
                 case JET -> t.kind == JETASM || t.kind == JIG;
                 case ROCKET -> t.kind == ROCKASM || t.kind == FIRE;
+                case SATELLITE -> t.kind == MachineType.Kind.SATELLITE;
                 case MILL -> t.kind == MachineType.Kind.ROLL;
                 case INGOT -> false;   // furnaces are on their own list
+                case ARMOR -> t.kind == ARMORLINE || t.kind == BARREL;
+                case WEAPONS -> t.kind == OPTICS || t.kind == MUNITIONS;
             };
         }
 
@@ -138,7 +170,7 @@ public enum FabRole {
 
     FabRole(String id, String title, int wage, String skin, String does) {
         this.plant = Plant.CHIP; this.id = id; this.title = title; this.wage = wage; this.skin = skin; this.kinds = Set.of(); this.extra = Set.of();
-        this.does = does; this.without = "goods move only through chests touching the machines"; this.porter = true; this.own = ""; this.support = "";
+        this.does = does; this.without = "the crew fetches and puts away everything itself, which is slower"; this.porter = true; this.own = ""; this.support = "";
     }
 
     FabRole(Plant plant, String id, String title, int wage, String skin, String own, String support, String does, String without) {
@@ -149,7 +181,7 @@ public enum FabRole {
     FabRole(Plant plant, String id, String title, int wage) {
         this.plant = plant; this.id = id; this.title = title; this.wage = wage; this.skin = "machinist"; this.kinds = Set.of(); this.extra = Set.of();
         this.does = "Carries goods between the chests and machines, and finished goods to the shipping crate";
-        this.without = "goods move only through chests touching the machines"; this.porter = true; this.own = ""; this.support = "";
+        this.without = "the crew fetches and puts away everything itself, which is slower"; this.porter = true; this.own = ""; this.support = "";
     }
 
     FabRole(String id, Plant plant, String title, int wage, String does, String without) {

@@ -52,22 +52,6 @@ public final class DefCommands {
                     if (c.getSource().getLevel().getBlockEntity(BlockPosArgument.getLoadedBlockPos(c, "pos")) instanceof MissileLauncherBlockEntity be) be.requestFireAnon(c.getSource().getEntity() != null ? c.getSource().getEntity().getUUID() : null);
                     return 1;
                 })))
-                .then(Commands.literal("pad").then(Commands.argument("pos", BlockPosArgument.blockPos()).executes(c -> {
-                    ServerLevel l = c.getSource().getLevel();
-                    BlockPos p = BlockPosArgument.getLoadedBlockPos(c, "pos");
-                    place(l, p, Direction.SOUTH, Defense.PAD_BLOCK.get(), MachineType.LAUNCH_PAD);
-                    if (l.getBlockEntity(p) instanceof LaunchPadBlockEntity be) {
-                        be.inv.setStackInSlot(0, new ItemStack(DefItems.ORBITAL_ROCKET.get()));
-                        be.inv.setStackInSlot(1, new ItemStack(DefItems.RECON_SAT.get()));
-                    }
-                    return 1;
-                })))
-                .then(Commands.literal("countdown").then(Commands.argument("pos", BlockPosArgument.blockPos())
-                        .then(Commands.argument("ticks", IntegerArgumentType.integer(1, 400)).executes(c -> {
-                            if (c.getSource().getLevel().getBlockEntity(BlockPosArgument.getLoadedBlockPos(c, "pos")) instanceof LaunchPadBlockEntity be)
-                                be.startAnon(IntegerArgumentType.getInteger(c, "ticks"));
-                            return 1;
-                        }))))
                 .then(Commands.literal("perk").then(Commands.argument("name", StringArgumentType.word()).executes(c -> {
                     ServerPlayer sp = c.getSource().getPlayerOrException();
                     Perks pk = Perks.get(sp.server);

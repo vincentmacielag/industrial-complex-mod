@@ -68,6 +68,13 @@ public final class AirDefServer {
         long ready, load = -1, powerAt = Long.MIN_VALUE; boolean power;
         /** a round was ordered and waits until the box points at the target */
         boolean held;
+        /** a hired loader works at it until this moment */
+        long hands = Long.MIN_VALUE;
+        /** it had a target until this moment: then it stays up, whoever is loading */
+        long fight = Long.MIN_VALUE;
+        /** where the small launcher looks while it is loaded: away from the loader */
+        float loadYaw = Float.NaN;
+        boolean loads(long now) { return now < hands && now >= fight; }
         /** where the box really points by now, turned at the speed the players see */
         private float boxYaw = Float.NaN, boxTilt = -50; private long boxAt;
         float cur = Float.NaN, yaw = Float.NaN, pitch = -60; private Vec3 eye;
@@ -149,6 +156,27 @@ public final class AirDefServer {
     /** A radar or launcher was placed (rounds 0, HOLD, linked by itself) or its block entity ticks for the first time in an old world. */
     public static void added(ServerLevel lv, BlockPos origin, Unit unit) { sign(lv, origin, unit, 0); }
 
+    /** 043: place a nation-owned AirBigBlock (Patriot / Array / Stolb / Stolb Radar) on unclaimed military/naval land with fillers and active AUTO defense. */
+    public static boolean placeNationUnit(ServerLevel lv, BlockPos origin, Direction facing, AirBigBlock block, String nation) {
+        if (lv.dimension() != Level.OVERWORLD || block == null || block.what.unit() == null || nation == null || nation.isEmpty()) return false;
+        for (BlockPos c : block.cells(origin, facing)) {
+            if (!lv.isInWorldBounds(c) || Site.claimAt(lv, c.getX(), c.getZ()) != null) return false;
+        }
+        for (BlockPos c : block.cells(origin, facing)) {
+            lv.setBlock(c, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), 2);
+        }
+        lv.setBlock(origin, block.defaultBlockState().setValue(AirBigBlock.FACING, facing), 3);
+        if (lv.getBlockEntity(origin) instanceof AirUnitBE u) {
+            u.nation = nation;
+            u.sync();
+        }
+        for (BlockPos c : block.cells(origin, facing)) if (!c.equals(origin)) {
+            lv.setBlock(c, AirDefBlocks.FILLER.get().defaultBlockState(), 3);
+            if (lv.getBlockEntity(c) instanceof AirFillerBlock.BE f) f.setController(origin);
+        }
+        return sign(lv, origin, block.what.unit(), max(block.what.unit()));
+    }
+
     public static boolean sam(ServerLevel lv, BlockPos pos, boolean first) {
         AirDefData d = AirDefData.get(lv.getServer());
         Rec r = d.units.get(pos.asLong());
@@ -166,7 +194,11 @@ public final class AirDefServer {
         if ((unit == Unit.DISH || unit == Unit.SAM) && holder.isEmpty()) return false;   // what stands already always counts, also over the limit
         if (had != null) forget(lv, d, had);
         Rec r = new Rec();
-        r.pos = origin.asLong(); r.unit = unit; r.holder = holder; r.rounds = rounds; r.checked = lv.getGameTime();
+        r.pos = origin.asLong(); r.unit = unit; r.holder = holder;
+        boolean nat = holder.startsWith("n:");
+        r.rounds = nat && !unit.radar() ? max(unit) : rounds;
+        r.mode = nat && !unit.radar() ? Mode.AUTO : Mode.HOLD;
+        r.checked = lv.getGameTime();
         BlockState s = lv.getBlockState(origin);
         if (s.hasProperty(AirBigBlock.FACING)) r.facing = s.getValue(AirBigBlock.FACING).toYRot();
         d.units.put(r.pos, r);
@@ -182,7 +214,7 @@ public final class AirDefServer {
         AirDefData d = AirDefData.get(lv.getServer());
         Rec r = d.units.get(origin.asLong());
         if (r == null) return;
-        drop(lv, r, r.rounds, true);
+        if (!r.holder.startsWith("n:")) drop(lv, r, r.rounds, true);
         r.rounds = 0;
         forget(lv, d, r);
     }
@@ -204,8 +236,8 @@ public final class AirDefServer {
     }
 
     // ------------------------------------------------------------------ rounds and money
-    static int max(Unit u) { return u == Unit.BATTERY ? AirDef.BATTERY_ROUNDS : u == Unit.SAM ? AirDef.SAM_ROUNDS : 0; }
-    static String roundId(Unit u) { return Prices.ind(u == Unit.BATTERY ? AirDef.INTERCEPTOR : AirDef.SAM_ROUND_ITEM); }
+    static int max(Unit u) { return u == Unit.BATTERY ? AirDef.BATTERY_ROUNDS : u == Unit.STOLB ? AirDef.STOLB_ROUNDS : u == Unit.SAM ? AirDef.SAM_ROUNDS : 0; }
+    static String roundId(Unit u) { return Prices.ind(u.longRange() ? AirDef.INTERCEPTOR : AirDef.SAM_ROUND_ITEM); }
     static Item round(Unit u) { return Prices.item(roundId(u)); }
     private static final Map<Unit, long[]> EACH = new HashMap<>();
     /**
@@ -250,6 +282,28 @@ public final class AirDefServer {
         r.state = state(lv, AirDefData.get(lv.getServer()), r, live(r));
         return in;
     }
+    static void hands(ServerLevel lv, Rec r, Vec3 from) {
+        Live l = live(r);
+        long now = lv.getGameTime();
+        if (now >= l.hands && r.unit == Unit.SAM) {
+            BlockPos o = BlockPos.of(r.pos);
+            double dx = o.getX() + 0.5 - 30 / 16.0 - from.x, dz = o.getZ() + 0.5 - from.z;
+            l.loadYaw = (float) (Mth.atan2(-dx, dz) * Mth.RAD_TO_DEG);
+        }
+        l.hands = now + 40;
+        show(lv, r, false);
+    }
+    /** A loader puts one missile straight into its tube. False = no room, nothing happened. */
+    static boolean insert(ServerLevel lv, Rec r) {
+        if (room(lv, r) <= 0) return false;
+        r.rounds++;
+        AirDefData d = AirDefData.get(lv.getServer());
+        r.state = state(lv, d, r, live(r));
+        d.setDirty();
+        show(lv, r, false);
+        lv.playSound(null, BlockPos.of(r.pos), SoundEvents.IRON_TRAPDOOR_CLOSE, SoundSource.BLOCKS, 1.2f, r.unit.longRange() ? 0.55f : 0.75f);
+        return true;
+    }
     private static CompoundTag own() { CompoundTag t = new CompoundTag(); t.putBoolean("own", true); return t; }
 
     // ------------------------------------------------------------------ the clock
@@ -274,7 +328,12 @@ public final class AirDefServer {
     }
     private static boolean stands(ServerLevel lv, Rec r) {
         BlockState s = lv.getBlockState(BlockPos.of(r.pos));
-        return s.is(switch (r.unit) { case DISH -> Mil.RADAR.get(); case SAM -> Mil.SAM.get(); case ARRAY -> AirDefBlocks.ARRAY.get(); case BATTERY -> AirDefBlocks.BATTERY.get(); });
+        return s.is(switch (r.unit) {
+            case DISH -> Mil.RADAR.get(); case SAM -> Mil.SAM.get();
+            case ARRAY -> AirDefBlocks.ARRAY.get(); case BATTERY -> AirDefBlocks.BATTERY.get();
+            case STATION -> RadarStation.CORE.get();
+            case STOLB_RADAR -> AirDefBlocks.STOLB_RADAR.get(); case STOLB -> AirDefBlocks.STOLB.get();
+        });
     }
 
     /** Once a second for each unit whose land is awake: holder, power, link, reload, state, picture. */
@@ -285,6 +344,10 @@ public final class AirDefServer {
         if (!stands(lv, r)) { forget(lv, d, r); return; }
         BlockPos pos = BlockPos.of(r.pos);
         BlockState bs = lv.getBlockState(pos);
+        if (r.unit == Unit.STATION && l.eye == null) {   // 043: over the roof of the whole building
+            RadarForm form = bs.getValue(RadarStation.FORM); RadarForm.Data f = form.data();
+            r.half = f.half; l.eye = form.world(pos, bs.getValue(AirBigBlock.FACING), f.eye.x, f.eye.y, f.eye.z);
+        }
         if (l.eye == null) l.eye = bs.getBlock() instanceof AirBigBlock b
                 ? new Vec3(pos.getX() + (bs.getValue(AirBigBlock.FACING).getAxis() == Direction.Axis.Z ? b.w() : b.d()) / 2.0, pos.getY() + b.h() + 0.2, pos.getZ() + (bs.getValue(AirBigBlock.FACING).getAxis() == Direction.Axis.Z ? b.d() : b.w()) / 2.0)
                 : Vec3.atBottomCenterOf(pos).add(0, 1.6, 0);
@@ -292,12 +355,18 @@ public final class AirDefServer {
         if (!holder.equals(r.holder)) {
             refund(lv, r);
             AirShots.cancel(r);
-            r.holder = holder; r.mode = Mode.HOLD; r.radar = 0; r.center = 0;
+            r.holder = holder; r.mode = holder.startsWith("n:") && !r.unit.radar() ? Mode.AUTO : Mode.HOLD; r.radar = 0; r.center = 0;
+            if (holder.startsWith("n:") && !r.unit.radar()) r.rounds = max(r.unit);
+        }
+        if (r.holder.startsWith("n:") && !r.unit.radar()) {
+            if (r.mode != Mode.AUTO) r.mode = Mode.AUTO;
+            if (r.rounds < max(r.unit) && now % 600 == 0) r.rounds++;
         }
         r.checked = now;
-        if (r.unit == Unit.ARRAY) {
+        if (r.unit.arrayLike()) {
             if (Float.isNaN(l.cur)) l.cur = r.facing;
-            l.cur = Mth.wrapDegrees(l.cur + Mth.clamp(Mth.wrapDegrees(r.facing - l.cur), -8, 8));
+            float rate = r.unit == Unit.STOLB_RADAR ? 5 : 8;   // Eastern Stolb radar slews slower
+            l.cur = Mth.wrapDegrees(l.cur + Mth.clamp(Mth.wrapDegrees(r.facing - l.cur), -rate, rate));
         }
         if (!r.unit.radar()) { link(d, r); load(lv, r, l); AirCrew.here(lv, r); }
         r.state = state(lv, d, r, l);
@@ -317,10 +386,12 @@ public final class AirDefServer {
         lv.playSound(null, BlockPos.of(r.pos), SoundEvents.IRON_TRAPDOOR_CLOSE, SoundSource.BLOCKS, 1f, 0.7f);
     }
 
-    /** A radar this launcher can be led by: a battery only by an array radar. */
-    private static boolean fits(Rec r, Rec radar) {
-        if (radar == null || !radar.unit.radar() || radar.holder.isEmpty() || !radar.holder.equals(r.holder) || r.unit == Unit.BATTERY && radar.unit != Unit.ARRAY) return false;
-        int reach = r.unit == Unit.BATTERY ? AirDef.BATTERY_LINK : AirDef.SAM_LINK;
+    /** A radar this launcher can be led by: Western battery -> Array radar or Radar station; Eastern Stolb -> Stolb radar. */
+    static boolean fits(Rec r, Rec radar) {
+        if (radar == null || !radar.unit.radar() || radar.holder.isEmpty() || !radar.holder.equals(r.holder)) return false;
+        if (r.unit == Unit.BATTERY && radar.unit != Unit.ARRAY && radar.unit != Unit.STATION) return false;
+        if (r.unit == Unit.STOLB && radar.unit != Unit.STOLB_RADAR) return false;
+        int reach = radar.unit == Unit.STATION ? RadarStation.LINK : r.unit == Unit.STOLB ? AirDef.STOLB_LINK : r.unit == Unit.BATTERY ? AirDef.BATTERY_LINK : AirDef.SAM_LINK;
         return BlockPos.of(r.pos).distSqr(BlockPos.of(radar.pos)) <= (double) reach * reach;
     }
     static boolean works(Rec radar) { return radar.state == State.READY; }
@@ -338,13 +409,14 @@ public final class AirDefServer {
     private static State state(ServerLevel lv, AirDefData d, Rec r, Live l) {
         if (!AirDef.on() || r.off && r.unit.radar()) return State.OFF;
         long now = lv.getGameTime();
-        if (r.unit == Unit.ARRAY) return State.READY;
-        if (r.unit == Unit.DISH) {
+        if (r.unit.arrayLike()) return State.READY;
+        if (r.unit == Unit.STATION && (!RadarStation.on() || !RadarStation.whole(lv, BlockPos.of(r.pos)))) return State.OFF;
+        if (r.unit == Unit.DISH || r.unit == Unit.STATION) {
             if (l.powerAt == Long.MIN_VALUE || now - l.powerAt >= 60 || now < l.powerAt) { l.powerAt = now; l.power = PowerGrid.powered(lv, BlockPos.of(r.pos)); }
-            return l.power ? State.READY : State.NO_POWER;
+            return !l.power ? State.NO_POWER : r.unit == Unit.DISH || RadarStation.crew(lv, r.holder) ? State.READY : State.NO_CREW;
         }
-        if (r.rounds <= 0) return r.queued > 0 ? State.RELOADING : State.EMPTY;
-        if (r.unit == Unit.BATTERY && (r.radar == 0 || d.units.get(r.radar) == null || !works(d.units.get(r.radar)))) return State.NO_RADAR;
+        if (r.rounds <= 0) return r.queued > 0 || now < l.hands ? State.RELOADING : State.EMPTY;
+        if (r.unit.longRange() && (r.radar == 0 || d.units.get(r.radar) == null || !works(d.units.get(r.radar)))) return State.NO_RADAR;
         return l.held || now < l.ready ? State.COOLING : State.READY;
     }
 
@@ -352,17 +424,19 @@ public final class AirDefServer {
     static void aim(ServerLevel lv, Rec r, Entity target, boolean fired) {
         Live l = live(r);
         turn(lv, r, l);
+        l.fight = lv.getGameTime() + 200;
         Vec3 v = target.position().subtract(l.eye(r));
-        l.yaw = (float) (Mth.atan2(-v.x, v.z) * Mth.RAD_TO_DEG);
+        l.yaw = r.unit == Unit.STOLB ? r.facing : (float) (Mth.atan2(-v.x, v.z) * Mth.RAD_TO_DEG);
         float up = (float) -(Mth.atan2(v.y, v.horizontalDistance()) * Mth.RAD_TO_DEG);
-        l.pitch = r.unit == Unit.BATTERY ? Mth.clamp(up, -65, -38) : Mth.clamp(up, -75, -30);   // steep enough to clear what stands around it
+        l.pitch = r.unit == Unit.STOLB ? -90f : r.unit == Unit.BATTERY ? Mth.clamp(up, -65, -38) : Mth.clamp(up, -75, -30);   // Stolb launches straight vertical; others clear obstacles
         show(lv, r, fired);
     }
     /** Brings the box to where the players see it now: the same easing as on their screens (AirDefModels.ease, MilClient). */
     private static void turn(ServerLevel lv, Rec r, Live l) {
         long now = lv.getGameTime();
-        boolean big = r.unit == Unit.BATTERY, stow = big && (r.state == State.OFF || r.state == State.RELOADING);
-        float yaw = stow || Float.isNaN(l.yaw) ? r.facing : l.yaw, up = stow ? -4 : big ? Float.isNaN(l.yaw) ? -60 : l.pitch : l.pitch;
+        boolean big = r.unit.longRange(), loads = l.loads(now), stow = big && (r.state == State.OFF || r.state == State.RELOADING || loads);
+        float yaw = !big && loads ? l.loadYaw : stow || Float.isNaN(l.yaw) || r.unit == Unit.STOLB ? r.facing : l.yaw;
+        float up = stow ? -4 : !big && loads ? -50 : r.unit == Unit.STOLB ? -90 : big ? Float.isNaN(l.yaw) ? -60 : l.pitch : l.pitch;
         if (Float.isNaN(l.boxYaw) || now - l.boxAt > 200 || now < l.boxAt) { l.boxYaw = yaw; l.boxTilt = up; l.boxAt = now; return; }
         for (; l.boxAt < now; l.boxAt++) {
             float d = Mth.wrapDegrees(yaw - l.boxYaw);
@@ -387,6 +461,15 @@ public final class AirDefServer {
         double yaw = l.boxYaw * Mth.DEG_TO_RAD, a = l.boxTilt * Mth.DEG_TO_RAD, lx = -Math.sin(yaw), lz = Math.cos(yaw), sin = Math.sin(a), cos = Math.cos(a);
         double cx = o.getX() + 0.5 - 30 / 16.0, cz = o.getZ() + 0.5, side = (tube % 2 == 0 ? -10.5 : 10.5) / 16, dy = (tube / 2 % 2 == 0 ? 66 : 87) - 56, z = (dy * sin + 147 * cos) / 16, y = o.getY() + (56 + dy * cos - 147 * sin) / 16;
         BlockState s = lv.getBlockState(o);
+        if (r.unit == Unit.STOLB && s.getBlock() instanceof AirBigBlock b) {
+            Direction f = s.getValue(AirBigBlock.FACING);
+            boolean ns = f.getAxis() == Direction.Axis.Z;
+            double mx = o.getX() + (ns ? b.w() : b.d()) / 2.0 - f.getStepX() * 2.2;
+            double mz = o.getZ() + (ns ? b.d() : b.w()) / 2.0 - f.getStepZ() * 2.2;
+            double off = ((tube % 4) - 1.5) * 0.65;
+            double sx = ns ? off : 0, sz = ns ? 0 : off;
+            return new Vec3[]{new Vec3(mx + sx, o.getY() + 8.4, mz + sz), new Vec3(0, 1, 0)};   // vertical cold-launch
+        }
         if (big && s.getBlock() instanceof AirBigBlock b) {
             Direction f = s.getValue(AirBigBlock.FACING);
             boolean ns = f.getAxis() == Direction.Axis.Z;
@@ -401,10 +484,12 @@ public final class AirDefServer {
         BlockPos p = BlockPos.of(r.pos);
         if (!ChunkGate.has(lv, p)) return;   // never loads anything
         if (!r.unit.radar()) turn(lv, r, l);
-        if (r.unit == Unit.SAM) { Gear.TurretBE t = AirShots.turret(lv, r); if (t != null) t.show(r.holder.isEmpty() ? -1 : r.rounds, Float.isNaN(l.yaw) ? t.aimYaw : l.yaw, l.pitch, fired); }
+        boolean loads = !fired && l.loads(lv.getGameTime());
+        if (r.unit == Unit.SAM) { Gear.TurretBE t = AirShots.turret(lv, r); if (t != null) t.show(r.holder.isEmpty() ? -1 : r.rounds, loads ? l.loadYaw : Float.isNaN(l.yaw) ? t.aimYaw : l.yaw, loads ? -50 : l.pitch, fired); }
+        else if (lv.getBlockEntity(p) instanceof RadarStation.BE b) b.show(r.state);
         else if (lv.getBlockEntity(p) instanceof AirUnitBE b) {
             if (fired) { b.fired++; b.state = State.ASLEEP; }   // a changed state makes show() send it
-            b.show(r.rounds, r.state, r.unit == Unit.ARRAY ? l.facing(r) : Float.isNaN(l.yaw) ? r.facing : l.yaw, r.unit == Unit.ARRAY ? 0 : l.pitch);
+            b.show(r.rounds, loads && r.unit.longRange() ? State.RELOADING : r.state, r.unit.arrayLike() ? l.facing(r) : Float.isNaN(l.yaw) ? r.facing : l.yaw, r.unit.arrayLike() ? 0 : l.pitch);
         }
     }
 
@@ -412,19 +497,23 @@ public final class AirDefServer {
     static String label(AirDefData d, Rec r) {
         int n = 1;
         for (Rec o : d.units.values()) { if (o == r) break; if (o.unit == r.unit && o.holder.equals(r.holder)) n++; }
-        return switch (r.unit) { case DISH -> "Dish "; case ARRAY -> "Array radar "; case SAM -> "SAM "; case BATTERY -> "Battery "; } + n;
+        return switch (r.unit) {
+            case DISH -> "Dish "; case ARRAY -> "Array radar "; case SAM -> "SAM "; case BATTERY -> "Battery ";
+            case STATION -> "Radar station "; case STOLB_RADAR -> "Stolb radar "; case STOLB -> "Stolb ";
+        } + n;
     }
     /** "" = this launcher can fire now, else the reason as a sentence. */
     static String refusal(Rec r) {
         return switch (r.state) {
             case READY -> "";
             case NO_POWER -> "It has no power.";
-            case NO_RADAR -> "The battery has no working array radar within " + AirDef.BATTERY_LINK + " blocks.";
+            case NO_RADAR -> r.unit == Unit.STOLB ? "The Stolb battery has no working Stolb radar within " + AirDef.STOLB_LINK + " blocks." : "The battery has no working array radar within " + AirDef.BATTERY_LINK + " blocks and no radar station within " + RadarStation.LINK + ".";
             case EMPTY -> "It is empty. Reload it first.";
             case RELOADING -> "It is being reloaded.";
             case COOLING -> live(r).held ? "It is turning to its target." : "It is getting ready for the next shot.";
-            case OFF -> AirDef.on() ? "It is switched off." : AirDef.OFF_TEXT;
-            case ASLEEP -> "Nobody is near it: that launcher is asleep.";
+            case OFF -> !AirDef.on() ? AirDef.OFF_TEXT : r.unit == Unit.STATION && !RadarStation.on() ? RadarStation.OFF_TEXT : "It is switched off.";
+            case ASLEEP -> r.unit.radar() ? "Nobody is near it: that radar is asleep." : "Nobody is near it: that launcher is asleep.";
+            case NO_CREW -> "No radar operator is at work. Sit down at a control station, press Crew and base and hire one.";
         };
     }
     private static String modeName(Mode m) { return m == Mode.HOLD ? "Hold" : m == Mode.ASK ? "Ask me" : "Automatic"; }
@@ -467,7 +556,7 @@ public final class AirDefServer {
             else { if (AirDef.isUsed(hand)) r.worn++; hand.shrink(1); queue(lv, r, 1, own(), 0); r.state = state(lv, d, r, live(r)); add = " One missile goes in now."; }
         }
         String line = label(d, r) + ": ";
-        if (r.unit.radar()) line += r.state == State.READY ? "working, sees " + (r.unit == Unit.DISH ? AirDef.DISH_RANGE : AirDef.ARRAY_RANGE) + " blocks." : refusal(r);
+        if (r.unit.radar()) line += r.state == State.READY ? "working, sees " + AirContacts.range(r.unit) + " blocks" + (r.unit == Unit.STATION ? ", " + 2 * r.half + " degrees wide." : ".") : refusal(r);
         else line += r.rounds + " of " + max(r.unit) + " rounds" + (r.queued > 0 ? " (+" + r.queued + ")" : "") + ", " + modeName(r.mode) + ", " + (r.radar == 0 ? "no radar." : "radar linked.");
         p.displayClientMessage(Component.literal(line + add), true);
     }
@@ -586,7 +675,7 @@ public final class AirDefServer {
                 if (radar) return "That is a radar.";
                 long to = t.getLong("r");
                 Rec o = to == 0 ? null : d.units.get(to);
-                if (to != 0 && (o == null || !visible(p, k, o) || !fits(r, o))) return r.unit == Unit.BATTERY ? "The battery needs an array radar within " + AirDef.BATTERY_LINK + " blocks." : "That radar is too far away.";
+                if (to != 0 && (o == null || !visible(p, k, o) || !fits(r, o))) return r.unit == Unit.STOLB ? "The Stolb battery needs a Stolb radar within " + AirDef.STOLB_LINK + " blocks." : r.unit == Unit.BATTERY ? "The battery needs an array radar within " + AirDef.BATTERY_LINK + " blocks or a radar station within " + RadarStation.LINK + "." : "That radar is too far away.";
                 r.radar = to;
                 link(d, r);
                 d.setDirty();
@@ -594,7 +683,7 @@ public final class AirDefServer {
             }
             case "turn" -> {
                 float f = t.getFloat("f");
-                if (r.unit != Unit.ARRAY || !Float.isFinite(f)) return "Only an array radar can be turned.";
+                if (!r.unit.arrayLike() || !Float.isFinite(f)) return "Only a sector radar can be turned.";
                 if (Float.isNaN(live(r).cur)) live(r).cur = r.facing;
                 r.facing = Mth.wrapDegrees(f);
                 d.setDirty();
@@ -649,7 +738,7 @@ public final class AirDefServer {
         if (d.units.get(r.pos) != r || !r.holder.equals(k.holder)) return "That launcher is gone.";
         int n = Math.min(Math.max(1, want), max(r.unit) - r.rounds - r.queued);
         if (n <= 0) return r.queued > 0 ? "It is already being filled." : "It is full.";
-        String what = r.unit == Unit.BATTERY ? "interceptor" : "SAM";
+        String what = r.unit.longRange() ? "interceptor" : "SAM";
         if (own) {
             if (r.queued > 0 && !r.payer.getBoolean("own")) return "Bought missiles are being loaded first.";
             Item it = round(r.unit);
@@ -733,9 +822,9 @@ public final class AirDefServer {
         t.putBoolean("crew", crew);
         if (!crew) t.putString("crewWhy", AirCrew.missing(lv, center));
         var site = net.indcomplex.milbase.MilBase.on() ? net.indcomplex.garrison.GuardSites.at(p.server, p.getUUID(), k.at) : null;
-        if (site != null) t.putString("site", site.key());   // the button Crew and base
+        if (site != null) t.putString("site", site.key());   // the button Automation
         CompoundTag each = new CompoundTag();
-        each.putLong("SAM", reloadEach(Unit.SAM)); each.putLong("BATTERY", reloadEach(Unit.BATTERY));
+        each.putLong("SAM", reloadEach(Unit.SAM)); each.putLong("BATTERY", reloadEach(Unit.BATTERY)); each.putLong("STOLB", reloadEach(Unit.STOLB));
         t.put("reloadEach", each);
         ListTag fs = new ListTag();
         if (k.full) for (UUID u : d.friends.getOrDefault(k.holder, Set.of())) fs.add(net.minecraft.nbt.StringTag.valueOf(name(p.server, u)));
@@ -752,15 +841,20 @@ public final class AirDefServer {
     }
 
     // ------------------------------------------------------------------ read by screens, wall display and map (SCREENS); cached, no world access
-    /** Holder of the land at pos, "" when nobody owns it. */
-    public static String holder(ServerLevel lv, BlockPos pos) { return Site.holding(Site.claimAt(lv, pos.getX(), pos.getZ())); }
+    /** Holder of the land at pos, "" when nobody owns it; nation-owned base units use "n:<nation>" when unclaimed. */
+    public static String holder(ServerLevel lv, BlockPos pos) {
+        String h = Site.holding(Site.claimAt(lv, pos.getX(), pos.getZ()));
+        if (!h.isEmpty()) return h;
+        if (ChunkGate.has(lv, pos) && lv.getBlockEntity(pos) instanceof AirUnitBE u && u.nation != null && !u.nation.isEmpty()) return "n:" + u.nation;
+        return "";
+    }
     /** Every holder whose whole network this player may see (owner or company member). Partners of one lot use the station. */
     public static List<String> holders(ServerPlayer p) {
         Set<String> out = new LinkedHashSet<>();
         for (Rec r : AirDefData.get(p.server).units.values()) if (!r.holder.isEmpty() && !out.contains(r.holder) && user(p.getUUID(), r.holder)) out.add(r.holder);
         return List.copyOf(out);
     }
-    private static View view(Rec r) { return new View(r.pos, r.unit, r.state, r.mode, r.rounds, max(r.unit), r.queued, r.radar, r.unit == Unit.ARRAY ? live(r).facing(r) : r.facing, r.checked); }
+    private static View view(Rec r) { return new View(r.pos, r.unit, r.state, r.mode, r.rounds, r.unit == Unit.STATION ? r.half : max(r.unit), r.queued, r.radar, r.unit.arrayLike() ? live(r).facing(r) : r.facing, r.checked); }
     public static List<View> units(MinecraftServer s, String holder) {
         List<View> out = new ArrayList<>();
         if (!holder.isEmpty()) for (Rec r : AirDefData.get(s).units.values()) if (r.holder.equals(holder)) out.add(view(r));

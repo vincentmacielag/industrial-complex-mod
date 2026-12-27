@@ -49,6 +49,7 @@ final class LaunchCheck {
                     if (!r.check(id + " " + Looks.name(style) + " can be planned", plan != null)) continue;
                     int blocked = 0;
                     for (Spot s : Spots.of(id, style)) {
+                        if (s.auto()) continue;   // 043: Rooms finds its place
                         Placed at = Spots.place(p, 0, 0, style, rot, 0, 0, 64, s);
                         for (BlockPos q : BlockPos.betweenClosed(at.min(), at.max())) {
                             BlockState b = plan.blocks.get(q);
@@ -76,6 +77,7 @@ final class LaunchCheck {
             int[] c = Campus.turn(part.x(), part.z(), side, front);
             int style = Looks.of(part.piece()).isEmpty() ? 0 : Looks.of(part.piece()).get(0);
             for (Spot s : Spots.of(part.piece(), style)) {
+                if (s.auto()) continue;
                 Placed pl = Spots.place(p, 0, 0, style, (part.rot() + front) & 3, c[0], c[1], 64, s);
                 at.put(s.id(), pl.min());
                 item.put(s.id(), s.item().substring(s.item().indexOf(':') + 1));

@@ -34,7 +34,7 @@ final class SupplyCapCheck {
         int orders = 0;
         java.util.List<String> over = new java.util.ArrayList<>();
         ArmsData none = new ArmsData();
-        for (DefCo.Co co : DefCo.ALL.values()) for (long d = day; d < day + 10; d++) for (Trade.Order o : Trade.orders(server, none, co, d, 80)) {
+        for (DefCo.Co co : DefCo.ALL.values()) for (long d = day; d < day + 10; d++) for (Trade.Order o : Trade.orders(server, none, co, d, 80, 0, 5, 1.12)) {
             long shop = PriceRules.cheapest(o.item(), d);
             if (shop <= 0) continue;
             orders++;

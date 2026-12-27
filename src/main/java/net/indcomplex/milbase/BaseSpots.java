@@ -54,6 +54,12 @@ public final class BaseSpots {
     /** outside = on the ground beside the building; wall = counts for {@link #MAX_WALL}; facing null = away from the middle of the land. */
     private record Raw(String key, String building, String label, SpotKind kind, BlockPos at, Direction facing, boolean raised, boolean outside, boolean wall) {}
 
+    public static List<BlockPos> guards(ConstructData.Site b) {
+        List<BlockPos> out = new ArrayList<>();
+        for (Raw r : built(b, q -> true)) if (r.kind == SpotKind.GUARD && !r.raised) out.add(r.at);
+        return out;
+    }
+
     public static List<BaseSpot> of(MinecraftServer s, GuardSites.Site site) {
         Predicate<BlockPos> own = site::contains;
         Map<String, Raw> all = new LinkedHashMap<>(), walls = new LinkedHashMap<>();
@@ -197,7 +203,7 @@ public final class BaseSpots {
         if (b.wall) return wall(b, own);
         Catalogue.Piece p = Catalogue.piece(b.what);
         if (p == null) return List.of();
-        List<SpotTable.Local> table = HallSpots.is(b.what) ? HallSpots.of(p, b.tier, b.style) : SpotTable.of(b.what, b.tier);
+        List<SpotTable.Local> table = HallSpots.is(b.what) ? HallSpots.of(p, b.tier, b.style) : SpotTable.of(b.what, b.tier, b.style);
         BlockPos origin = table.isEmpty() ? null : Plans.world(p, b.tier, b.style, b.rot, b.cx, b.cz, b.floorY, 0, 0, 0);
         return origin == null ? List.of() : framed(keyOf(b), table, new Frame(origin, Rotation.values()[b.rot & 3]));
     }
@@ -310,7 +316,7 @@ public final class BaseSpots {
     /** The spots of a Builders piece in its own frame. A hall is read in its first style: the weapon spots have the same ids in all (checked). */
     static List<SpotTable.Local> table(String what, int tier) {
         Catalogue.Piece p = HallSpots.is(what) ? Catalogue.piece(what) : null;
-        return p != null ? HallSpots.of(p, tier, 0) : SpotTable.of(what, tier);
+        return p != null ? HallSpots.of(p, tier, 0) : SpotTable.of(what, tier, Plans.FORT2);
     }
     static String piece(FortGrid.Choice c) {
         return switch (c) {

@@ -89,12 +89,12 @@ public class PoliceHeli extends Entity {
     @Override public boolean hurt(DamageSource src, float amt) {
         if (level().isClientSide || isRemoved()) return false;
         if (src.is(net.minecraft.tags.DamageTypeTags.IS_FALL)) return false;
-        if (src.getEntity() instanceof ServerPlayer p) { if (Wanted.level(p) < 3) Wanted.raise(p, 3, 0); if (target == null && !flying()) dispatch(p, level().getGameTime()); }
+        if (src.getEntity() instanceof ServerPlayer p) { if (Wanted.level(p) < 3) Wanted.raise(p, 3, 0, "you shot at a police helicopter"); if (target == null && !flying()) dispatch(p, level().getGameTime()); }
         float h = hp() - amt; entityData.set(HP, h);
         if (h <= 0 && level() instanceof ServerLevel sl) {
             sl.explode(null, getX(), getY(), getZ(), 0f, Level.ExplosionInteraction.NONE);
             sl.sendParticles(net.minecraft.core.particles.ParticleTypes.LARGE_SMOKE, getX(), getY(), getZ(), 40, 2, 1, 2, 0.05);
-            if (src.getEntity() instanceof ServerPlayer p) Wanted.raise(p, 5, 0);
+            if (src.getEntity() instanceof ServerPlayer p) Wanted.raise(p, 5, 0, "you shot down a police helicopter");
             discard();
         }
         return true;

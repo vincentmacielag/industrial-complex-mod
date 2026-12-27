@@ -25,6 +25,7 @@ public final class ScreensCheck {
     private ScreensCheck() {}
 
     public static void init() {
+        Checks.add("share", ShareCheck::run);   // 043 share
         Checks.add("screens", r -> {
             var s = r.server;
             var lv = s.overworld();

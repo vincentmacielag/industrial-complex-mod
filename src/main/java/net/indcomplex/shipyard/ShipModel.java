@@ -143,6 +143,53 @@ public final class ShipModel {
     private static void box(List<int[]> l, int u0, int u1, int v0, int v1, int y0, int y1, int p) {
         for (int y = y0; y <= y1; y++) for (int u = u0; u <= u1; u++) for (int v = v0; v <= v1; v++) add(l, u, v, y, p);
     }
+    // 043 yard: what stands on a warship's deck. Bow = high u.
+    /** hollow block of plating with a dark roof */
+    private static void plated(List<int[]> l, int u0, int u1, int w, int y0, int y1) {
+        for (int y = y0; y <= y1; y++) for (int u = u0; u <= u1; u++) for (int v = -w; v <= w; v++)
+            if (y == y1 || u == u0 || u == u1 || Math.abs(v) == w) add(l, u, v, y, y == y1 && u > u0 && u < u1 && Math.abs(v) < w ? DECK : TOP);
+    }
+    private static void cells8(List<int[]> l, int u0, int u1, int w, int y) {
+        for (int u = u0; u <= u1; u++) for (int v = -w; v <= w; v++) add(l, u, v, y, ((u - u0) & 1) == 1 && ((v + w) & 1) == 1 ? FUNNEL : DECK);
+    }
+    private static void warHouse(List<int[]> l, ShipTypes.Type T, int h) {
+        int n = T.len(), w = T.beam() / 2 - 2; boolean big = n > 120;
+        int a = (int) (n * 0.40), b = (int) (n * 0.70), c = (int) (n * 0.57);
+        plated(l, a, b, w, h, h + 2);                                            // long deckhouse
+        plated(l, c, b - 1, w - 1, h + 3, h + 9);                                // bridge block
+        for (int v = -(w - 2); v <= w - 2; v++) put(l, b - 1, v, h + 7, WINDOW);
+        for (int u = b - 5; u < b - 1; u++) for (int s = -1; s <= 1; s += 2) put(l, u, s * (w - 1), h + 7, WINDOW);
+        for (int y = h + 3; y <= h + 5; y++) for (int k = -1; k <= 1; k++) {     // the flat radar faces
+            put(l, b - 1, k, y, DECK);
+            for (int s = -1; s <= 1; s += 2) put(l, c + 3 + k, s * (w - 1), y, DECK);
+        }
+        int m = c + 3;                                                          // mast
+        box(l, m - 1, m + 1, -1, 1, h + 10, h + 13, TOP);
+        box(l, m, m, -3, 3, h + 14, h + 14, TOP); box(l, m, m, 0, 0, h + 15, h + 17, TOP); add(l, m, 0, h + 18, MAST);
+        for (int s = -1; s <= 1; s += 2) add(l, m, s * 3, h + 15, MAST);
+        for (int k = 0; k < (big ? 2 : 1); k++) {                               // funnels
+            int f = a + 4 + k * 8;
+            box(l, f, f + 4, -2, 2, h + 3, h + 6, TOP); box(l, f, f + 3, -1, 1, h + 7, h + 7, FUNNEL);
+        }
+        int g0 = (int) (n * 0.21), g1 = (int) (n * 0.33);                       // hangar, its door looks aft
+        plated(l, g0, g1, w - 1, h, h + 4);
+        for (int y = h; y <= h + 2; y++) for (int v = -2; v <= 2; v++) put(l, g0, v, y, DECK);
+        int[] ci = big ? new int[]{g0 + 3, b - 3} : new int[]{g0 + 3};           // close defense guns
+        for (int i = 0; i < ci.length; i++) {
+            int y = i == 0 ? h + 5 : h + 10, d = i == 0 ? -1 : 1;
+            add(l, ci[i], 0, y, GUN); add(l, ci[i], 0, y + 1, WHITE); add(l, ci[i] + d, 0, y + 1, BARREL);
+        }
+        cells8(l, b + 2, b + (big ? 10 : 8), 2, h);                             // launch cells
+        if (big) cells8(l, g1 + 2, g1 + 8, 2, h);
+        int q = (int) (n * 0.84);                                               // deck gun
+        box(l, q - 1, q + 1, -1, 1, h, h + 1, GUN);
+        for (int u = q + 2; u <= q + 5; u++) add(l, u, 0, h + 1, BARREL);
+    }
+    /** white lines of the landing deck */
+    private static void warDeck(List<int[]> l, ShipTypes.Type T, int h) {
+        int m = (int) (T.len() * 0.12), r = 5;
+        for (int u = -r; u <= r; u++) for (int v = -r; v <= r; v++) { double d = Math.sqrt(u * u + v * v); if (d > r - 0.6 && d < r + 0.4 || Math.abs(v) == 2 && Math.abs(u) <= 2 || u == 0 && Math.abs(v) < 2) put(l, m + u, v, h - 1, WHITE); }
+    }
     /** changes the block already listed at this spot, or adds one */
     private static void put(List<int[]> l, int u, int v, int y, int p) {
         for (int[] c : l) if (c[0] == u && c[1] == v && c[2] == y) { c[3] = p; return; }
@@ -305,6 +352,7 @@ public final class ShipModel {
                     for (int k = 0; k < 4; k++) { int a = (int) (len * 0.30) + k * 11; for (int u = a; u < a + 9; u++) for (int dv = -hw; dv <= hw; dv++) add(l, u, dv, hgt, HATCH); }
                 }
                 if (civil(T.id())) { civilHouse(l, T, neu); break; }
+                if (Warships.is(T.id())) { warHouse(l, T, hgt); break; }   // 043 yard
                 int hu = houseU(T), hl = T.houseLen(), hb = Math.max(1, T.beam() / 2 - 3), F = T.houseFloors();
                 for (int f = 0; f < F; f++) {
                     int base = hgt + 3 * f;
@@ -348,6 +396,7 @@ public final class ShipModel {
                 }
                 for (int u = 1; u < len - 1; u += 6) for (int s = -1; s <= 1; s += 2) { int dv = s * (int) Math.round(half(T, u, hgt - 2)); if (occ(T, u, dv, hgt - 2)) add(l, u, dv, hgt - 2, WHITE); }
                 if (civil(T.id())) civilPaint(l, T, neu);
+                if (Warships.is(T.id())) warDeck(l, T, hgt);
             }
         }
         return l;

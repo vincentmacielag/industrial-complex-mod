@@ -31,7 +31,7 @@ public final class DiploClient {
     private DiploClient() {}
     private static String tName = ""; private static int tx, tz; private static boolean has;
 
-    static void setTarget(String name, int x, int z) { tName = name; tx = x; tz = z; has = true; }
+    public static void setTarget(String name, int x, int z) { tName = name; tx = x; tz = z; has = true; }
     static void clearTarget() { has = false; }
     static boolean hasTarget() { return has; }
     /** x, z of the chosen destination, or null (mini map). */

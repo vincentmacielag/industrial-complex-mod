@@ -18,7 +18,7 @@ public final class Plume {
     /** xyz = 4 corners (12 floats); argb = one colour per corner; add = additive glow. */
     public interface Quads { void quad(float[] xyz, int[] argb, boolean add); }
 
-    private static final int SIDES = 10;
+    private static final int SIDES = 12;
 
     /**
      * engines in pixels as from VehicleModel.engines; lit = bit mask. thin: 0 at sea level to 1 in vacuum (the flame
@@ -40,31 +40,51 @@ public final class Plume {
             float x = engines[i][0] / 16f, z = engines[i][1] / 16f, e = engines[i][2] / 16f;
             biggest = Math.max(biggest, e);
             float fl = 1 + 0.09f * (float) Math.sin(time * 47 + i * 2.1) + 0.06f * (float) Math.sin(time * 83 + i);
-            float len = (e * 17 + 0.8f) * (0.35f + 0.65f * power) * fl * (1 + 0.7f * thin);
+            float len = (e * 19 + 1.0f) * (0.35f + 0.65f * power) * fl * (1 + 0.75f * thin);
             float cut = Math.max(0.05f, Math.min(len, room));
             float k = cut / len;
-            float endR = e * (0.25f + 7.5f * thin);
-            // white hot core, yellow, orange skirt
-            cone(q, x, z, e * 0.78f, lerp(e * 0.78f, e * 0.15f + endR * 0.3f, k * 0.55f), cut * 0.45f, argb(255 * alpha, 0xFFF6D8), argb(150 * alpha, 0xFFE08A), false);
-            cone(q, x, z, e * 0.96f, lerp(e * 0.96f, endR * 0.7f, k * 0.8f), cut * 0.75f, argb(225 * alpha, 0xFFB534), argb(70 * alpha, 0xFF7A12), false);
-            cone(q, x, z, e * 1.1f, lerp(e * 1.1f, endR + e * 0.2f, k), cut, argb(170 * alpha, 0xFF7410), argb(0, 0xE0400A), false);
+            float endR = e * (0.28f + 7.5f * thin);
+            // blazing white-hot inner plasma core (additive + solid core)
+            cone(q, x, z, e * 0.56f, lerp(e * 0.56f, e * 0.10f + endR * 0.18f, k * 0.45f), cut * 0.38f, argb(255 * alpha, 0xFFFFFF), argb(190 * alpha, 0xFFF2C0), true, time + i);
+            cone(q, x, z, e * 0.78f, lerp(e * 0.78f, e * 0.16f + endR * 0.30f, k * 0.55f), cut * 0.50f, argb(255 * alpha, 0xFFF8DF), argb(155 * alpha, 0xFFE080), false, time + i * 1.3f);
+            // golden-orange supersonic shear envelope & expanding translucent exhaust tail
+            cone(q, x, z, e * 0.98f, lerp(e * 0.98f, endR * 0.74f, k * 0.82f), cut * 0.78f, argb(230 * alpha, 0xFFB838), argb(75 * alpha, 0xFF7610), false, time + i * 2.1f);
+            cone(q, x, z, e * 1.14f, lerp(e * 1.14f, endR + e * 0.32f, k), cut, argb(175 * alpha, 0xFF6E0E), argb(0, 0xD83808), false, time + i * 2.9f);
+            // glowing golden-orange Mach shock diamonds in dense sea-level / lower-atmosphere air
+            if (thin < 0.58f) {
+                float diaFade = (1f - thin / 0.58f) * power;
+                float step = e * 2.35f * (0.88f + 0.12f * fl);
+                for (int d = 1; d <= 5; d++) {
+                    float yc = -step * d;
+                    float hh = e * (0.85f + 0.08f * d);
+                    if (-yc + hh * 0.5f > cut) break;
+                    float wr = e * (0.72f - 0.06f * d) * (1 + 0.08f * (float) Math.sin(time * 61 + d * 1.7 + i));
+                    float aCore = (185 - 26 * d) * diaFade;
+                    float aHalo = (115 - 16 * d) * diaFade;
+                    diamond(q, x, z, yc, hh, wr * 0.62f, argb(aCore, 0xFFFCE4), argb(0, 0xFFCC60));
+                    diamond(q, x, z, yc, hh * 1.35f, wr * 1.05f, argb(aHalo, 0xFFAA30), argb(0, 0xE85010));
+                }
+            }
         }
-        // one soft glow around the whole cluster
+        // one soft radiant glow around the whole cluster
         float spread = 0;
         for (int i = 0; i < engines.length; i++)
             if ((lit >> i & 1) != 0) spread = Math.max(spread, (float) Math.hypot(engines[i][0] / 16f - sx, engines[i][1] / 16f - sz));
         float g = spread + biggest;
-        float len = (biggest * 24 + 1.5f + spread * 6) * (0.4f + 0.6f * power) * (1 + thin);
+        float len = (biggest * 26 + 1.8f + spread * 6.5f) * (0.4f + 0.6f * power) * (1 + thin);
         float cut = Math.max(0.05f, Math.min(len, room));
-        cone(q, sx, sz, g * 1.25f, g * (1.7f + 6 * thin), cut, argb((60 - 35 * thin) * power, 0xFF8A20), argb(0, 0xE04808), false);
-        // where the flame hits something it spreads out flat
+        cone(q, sx, sz, g * 1.28f, g * (1.85f + 6 * thin), cut, argb((75 - 40 * thin) * power, 0xFF9024), argb(0, 0xE04408), false, time);
+        cone(q, sx, sz, g * 0.95f, g * (1.25f + 2.5f * thin), Math.min(cut, len * 0.42f), argb((110 - 65 * thin) * power, 0xFFD070), argb(0, 0xFF7018), true, time * 1.3f);
+        // where the flame hits the flame deflector / ground, it spreads out into a scorching radial fire sheet
         if (room < len * 0.85f) {
             float hit = 1 - room / len;
-            float rad = g * (2.5f + 7 * hit) * (0.85f + 0.15f * (float) Math.sin(time * 31));
+            float pulse = 0.88f + 0.12f * (float) Math.sin(time * 37);
+            float rad = g * (2.8f + 7.8f * hit) * pulse;
             float y = -Math.max(0.02f, room) + 0.12f;
-            ring(q, sx, y, sz, g * 0.8f, rad * 0.55f, argb(235 * hit * power, 0xFFD060), argb(190 * hit * power, 0xFF8A18), false);
-            ring(q, sx, y + 0.04f, sz, rad * 0.55f, rad, argb(190 * hit * power, 0xFF8A18), argb(0, 0xD03A06), false);
-            ring(q, sx, y + 0.1f, sz, 0.1f, rad * 1.3f, argb(60 * hit * power, 0xFFB050), argb(0, 0xFF7010), true);
+            ring(q, sx, y, sz, 0.1f, rad * 0.36f, argb(250 * hit * power, 0xFFF8D8), argb(225 * hit * power, 0xFFD058), true);
+            ring(q, sx, y + 0.03f, sz, g * 0.7f, rad * 0.62f, argb(235 * hit * power, 0xFFD060), argb(195 * hit * power, 0xFF8416), false);
+            ring(q, sx, y + 0.06f, sz, rad * 0.55f, rad * 1.08f, argb(195 * hit * power, 0xFF8416), argb(0, 0xC83406), false);
+            ring(q, sx, y + 0.12f, sz, 0.1f, rad * 1.45f, argb(85 * hit * power, 0xFFB854), argb(0, 0xFF6810), true);
         }
     }
 
@@ -119,13 +139,30 @@ public final class Plume {
         }
     }
 
-    private static void cone(Quads q, float x, float z, float r0, float r1, float len, int top, int end, boolean add) {
-        int segs = 3;
+    /** One glowing Mach shock diamond: two back-to-back additive cones meeting at yc. */
+    private static void diamond(Quads q, float x, float z, float yc, float hh, float rad, int midCol, int tipCol) {
+        int n = 10;
+        for (int i = 0; i < n; i++) {
+            double t0 = 2 * Math.PI * i / n, t1 = 2 * Math.PI * (i + 1) / n;
+            float c0 = (float) Math.cos(t0), s0 = (float) Math.sin(t0), c1 = (float) Math.cos(t1), s1 = (float) Math.sin(t1);
+            float rTip = rad * 0.16f;
+            q.quad(new float[] {x + c0 * rTip, yc + hh, z + s0 * rTip, x + c1 * rTip, yc + hh, z + s1 * rTip,
+                    x + c1 * rad, yc, z + s1 * rad, x + c0 * rad, yc, z + s0 * rad}, new int[] {tipCol, tipCol, midCol, midCol}, true);
+            q.quad(new float[] {x + c0 * rad, yc, z + s0 * rad, x + c1 * rad, yc, z + s1 * rad,
+                    x + c1 * rTip, yc - hh, z + s1 * rTip, x + c0 * rTip, yc - hh, z + s0 * rTip}, new int[] {midCol, midCol, tipCol, tipCol}, true);
+        }
+    }
+
+    private static void cone(Quads q, float x, float z, float r0, float r1, float len, int top, int end, boolean add, float time) {
+        int segs = 6;
         for (int s = 0; s < segs; s++) {
             float a = s / (float) segs, b = (s + 1) / (float) segs;
-            // a soft bulge: widest a little below the nozzle
-            float ra = lerp(r0, r1, a) * (1 + 0.35f * (float) Math.sin(Math.PI * a)), rb = lerp(r0, r1, b) * (1 + 0.35f * (float) Math.sin(Math.PI * b));
-            if (s == segs - 1) rb *= 0.35f;
+            // a soft bulge widest below the nozzle + lively supersonic flame-lick oscillation
+            float la = 1 + 0.08f * a * (float) Math.sin(time * 34 - a * 15);
+            float lb = 1 + 0.08f * b * (float) Math.sin(time * 34 - b * 15);
+            float ra = lerp(r0, r1, a) * (1 + 0.32f * (float) Math.sin(Math.PI * a)) * la;
+            float rb = lerp(r0, r1, b) * (1 + 0.32f * (float) Math.sin(Math.PI * b)) * lb;
+            if (s == segs - 1) rb *= 0.30f;
             int ca = blend(top, end, a), cb = blend(top, end, b);
             float ya = -len * a, yb = -len * b;
             for (int i = 0; i < SIDES; i++) {

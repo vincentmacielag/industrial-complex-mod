@@ -50,10 +50,10 @@ public final class Looks {
         return i >= 0 && i < NAMES.length ? NAMES[i] : "Standard";
     }
 
-    /** texture path of the small picture of this piece in this look */
+    /** texture path of the small picture of this piece in this look; 1 and 2 = the second and third tier of a piece with tiers */
     public static String picture(String piece, int style) {
         int i = style - BASE;
-        return "textures/gui/looks/" + piece + "__" + (i >= 0 && i < IDS.length ? IDS[i] : "standard") + ".png";
+        return "textures/gui/looks/" + piece + "__" + (i >= 0 && i < IDS.length ? IDS[i] : style > 0 && style < 10 ? "t" + (style + 1) : "standard") + ".png";
     }
 
     /** the blocks of the look, or null when the standard building is to be used */

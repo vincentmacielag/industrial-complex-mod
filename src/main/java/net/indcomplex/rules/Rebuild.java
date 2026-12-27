@@ -136,10 +136,17 @@ public final class Rebuild {
     }
 
     // ------------------------------------------------------------------ capture
-    static boolean capture(ServerLevel sl, RulesData d, BlockPos p) {
-        BlockState st = sl.getBlockState(p);
+    public static boolean capture(ServerLevel sl, RulesData d, BlockPos p) {
+        BlockState st = net.indcomplex.sentry.GunRoom.repaired(sl.getBlockState(p));
+        // 043: a cell of a gun turret is the turret: a player's own drops, a public one is saved and taken away whole
+        if (st.getBlock() instanceof net.indcomplex.sentry.GunPart) {
+            BlockPos home = net.indcomplex.sentry.GunPart.home(sl, p);
+            if (home.equals(p) || ownLot(sl, home) || !capture(sl, d, home)) return false;
+            silentRemove(sl, home);
+            return true;
+        }
         if (st.isAir() || !st.getFluidState().isEmpty() && st.getBlock() instanceof net.minecraft.world.level.block.LiquidBlock || ore(st) || natural(st) && p.getY() < floorOf(sl, p)) return false;
-        if (d.placed.remove(p.asLong())) { d.setDirty(); return false; }
+        if (d.placed.remove(p.asLong())) { if (st.hasProperty(HALF)) d.placed.remove((lower(st) ? p.above() : p.below()).asLong()); d.setDirty(); return false; }
         BlockEntity be = sl.getBlockEntity(p);
         // a machine comes back empty: what it holds drops once, here, so nothing is doubled and nothing goes with a dropped repair
         List<net.minecraft.world.item.ItemStack> held = be instanceof net.indcomplex.machine.KeepsMaterial k ? k.takeContents() : List.of();
@@ -200,11 +207,14 @@ public final class Rebuild {
         }
     }
 
+    private static final net.minecraft.world.level.block.state.properties.EnumProperty<net.minecraft.world.level.block.state.properties.DoubleBlockHalf> HALF = net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF;
+    private static boolean lower(BlockState s) { return s.hasProperty(HALF) && s.getValue(HALF) == net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER; }
+
     static void onPlace(BlockEvent.EntityPlaceEvent e) {
         if (!(e.getLevel() instanceof ServerLevel sl) || sl.dimension() != Level.OVERWORLD || !(e.getEntity() instanceof ServerPlayer p) || p.isCreative()) return;
         if (!inZone(sl, e.getPos())) return;
         RulesData d = RulesData.get(sl);
-        if (d.placed.size() < RulesData.MAX_PLACED) { d.placed.add(e.getPos().asLong()); d.setDirty(); }
+        if (d.placed.size() < RulesData.MAX_PLACED) { d.placed.add(e.getPos().asLong()); if (lower(e.getPlacedBlock())) d.placed.add(e.getPos().above().asLong()); d.setDirty(); }
         d.byPos.computeIfPresent(e.getPos().asLong(), (k, en) -> { d.entries.remove(en); d.setDirty(); return null; });   // they built over the gap: that is theirs now
     }
 
