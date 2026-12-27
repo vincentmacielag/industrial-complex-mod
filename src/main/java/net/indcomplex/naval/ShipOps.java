@@ -52,8 +52,8 @@ import java.util.Set;
 import java.util.UUID;
 
 public final class ShipOps {
-    public static final int HELM = 0, COMBAT = 1, GUN = 2, DEFENCE = 3, CREW = 4, SUPPLY = 5, PATROL = 6, DAMAGE = 7, HANGAR = 8, FLEET = 9, TABS = 10;
-    public static final String[] TAB = {"Helm", "Combat", "Gun", "Air def", "Crew", "Supply", "Patrol", "Damage", "Hangar", "Fleet"};
+    public static final int HELM = 0, COMBAT = 1, GUN = 2, DEFENCE = 3, CREW = 4, SUPPLY = 5, PATROL = 6, DAMAGE = 7, HANGAR = 8, FLEET = 9, SONAR = 10, TABS = 11;
+    public static final String[] TAB = {"Helm", "Combat", "Gun", "Air def", "Crew", "Supply", "Patrol", "Damage", "Hangar", "Fleet", "Sonar"};
     public static final String[] ORDER = {"Astern", "Stop", "Slow ahead", "Half ahead", "Full ahead"};   // order + 1
     private static final double[] SPEED = {-0.3, 0, 0.3, 0.6, 1};
     public static final int CAPTAIN = 0, GUNNERS = 1, OPERATOR = 2, ENGINEER = 3, PILOT = 4, MEDIC = 5, FLIGHTOPS = 6;
@@ -65,7 +65,7 @@ public final class ShipOps {
     static final String[] ROUND = {"anti_ship_missile", "interceptor_missile", "manpads_missile", "cannon_shell", "ammo_can_50"};
     static final int[] PER = {1, 1, 1, 1, 100};   // rounds in one item
     static final int[] RANGE = {ShipMissiles.RANGE, 220, 90, 230, 70}, NEAR = {ShipMissiles.MIN, 25, 8, 12, 0};
-    static final int RADAR = 400, DOCK = 150;
+    static final int RADAR = 1200, DOCK = 150;
     public static final double SHELL = 3.6;
     public static final int OFF = 0, ASK = 1, AUTO = 2;
     public static final String SINKS = "If she sinks she is gone for good, with her crew. There is no insurance and no money back. You land in the water and keep your things. What was still loaded floats up as items.";
@@ -80,7 +80,8 @@ public final class ShipOps {
     public final DamageControl dc;
     public final ShipHangar hangar;
     public final FleetOrders fleet;
-    ShipOps(FleetShip s) { this.s = s; this.dc = new DamageControl(s); this.hangar = new ShipHangar(s); this.fleet = new FleetOrders(s); }
+    public final SonarOps sonar;
+    ShipOps(FleetShip s) { this.s = s; this.dc = new DamageControl(s); this.hangar = new ShipHangar(s); this.fleet = new FleetOrders(s); this.sonar = new SonarOps(s); }
 
     // ---- saved
     int crew, defence = ASK, fire, order;
@@ -113,18 +114,20 @@ public final class ShipOps {
     public boolean has(int role) { return (crew >> role & 1) == 1; }
     int max(int w) {
         return switch (w) {
-            case ASM -> ShipMissiles.tubes(s.cls());
+            case ASM -> s.cls().isSub() ? Math.max(4, s.cls().vlsCells) : ShipMissiles.tubes(s.cls());
             case CELLS -> s.cls().vlsCells > 0 ? s.cls().vlsCells : s.fleet().lids;
             case LAUNCHER -> hasLauncher() ? (s.cls() == WarClass.COR_C ? 8 : s.cls() == WarClass.COR_R ? 12 : s.cls() == WarClass.FMB_US ? 22 : 21) : 0;
-            case BOW -> s.cls().hp >= 800 ? 320 : s.cls().hp >= 400 ? 240 : 160;
+            case BOW -> s.cls().isSub() ? 48 : (s.cls().hp >= 800 ? 320 : s.cls().hp >= 400 ? 240 : 160);
             default -> closeGuns() == 0 ? 0 : (s.cls() == WarClass.CG_W ? 1600 : 1200);
         };
     }
-    int rounds(int w) { return w == ASM ? s.missiles() : mag[w]; }
+    public int rounds(int w) { return w == ASM && !s.cls().isSub() ? s.missiles() : mag[w]; }
+    /** Consumes 1 missile from the VLS/SLBM cell bank (used by SlbmNet when firing from loaded SSBN tubes). */
+    public boolean consumeCell() { if (mag[CELLS] <= 0) return false; mag[CELLS]--; return true; }
     int range(int w) {
         return switch (w) {
             case ASM -> s.cls().asmRange();
-            case CELLS -> s.cls().vlsRange();
+            case CELLS -> s.cls().isSsbn() ? (s.cls() == WarClass.SUB_COLUMBIA ? net.indcomplex.strategic.SlbmNet.RANGE_TRIDENT : net.indcomplex.strategic.SlbmNet.RANGE_BULAVA) : s.cls().vlsRange();
             case LAUNCHER -> s.cls().ramRange();
             case BOW -> s.cls().gunRange();
             default -> s.cls().closeRange();
@@ -156,15 +159,15 @@ public final class ShipOps {
         if (!t.contains("Ops")) return;
         CompoundTag o = t.getCompound("Ops");
         crew = o.getInt("crew"); defence = o.getInt("def"); fire = o.getInt("fire"); order = o.getInt("order"); course = o.getBoolean("course"); nextPatrol = o.getLong("next");
-        int[] m = o.getIntArray("mag"); for (int i = 1; i < Math.min(m.length, WEAPONS); i++) mag[i] = Mth.clamp(m[i], 0, 5000);
+        int[] m = o.getIntArray("mag"); for (int i = 0; i < Math.min(m.length, WEAPONS); i++) mag[i] = Mth.clamp(m[i], 0, 5000);
         way.clear(); int[] w = o.getIntArray("way"); for (int i = 0; i + 1 < w.length; i += 2) way.add(new int[]{w[i], w[i + 1]});
         warned.clear(); for (Tag x : o.getList("warned", Tag.TAG_INT_ARRAY)) warned.add(NbtUtils.loadUUID(x));
         owed.clear(); for (Tag x : o.getList("owed", Tag.TAG_COMPOUND)) owed.put(((CompoundTag) x).getUUID("u"), ((CompoundTag) x).getLong("v"));
         dc.load(o); hangar.load(o); fleet.load(o);
     }
     /** What a new ship from the harbor has aboard. */
-    void firstLoad() { mag[CELLS] = Math.min(8, max(CELLS)); mag[LAUNCHER] = max(LAUNCHER); mag[BOW] = 120; mag[CLOSE] = max(CLOSE) / 2; dc.ensureInit(); hangar.ensureInit(); hangar.syncVis(); }
-    void supply() { for (int i = 1; i < WEAPONS; i++) mag[i] = max(i); s.setMissiles(max(ASM)); crew = (1 << ROLE.length) - 1; defence = AUTO; fire = 0; s.setHealth(s.maxHealth()); dc.dockRestore(); hangar.dockRestore(); }
+    void firstLoad() { if (s.cls().isSub()) mag[ASM] = Math.min(4, max(ASM)); mag[CELLS] = Math.min(8, max(CELLS)); mag[LAUNCHER] = max(LAUNCHER); mag[BOW] = s.cls().isSub() ? 16 : 120; mag[CLOSE] = max(CLOSE) / 2; dc.ensureInit(); hangar.ensureInit(); hangar.syncVis(); }
+    void supply() { for (int i = 1; i < WEAPONS; i++) mag[i] = max(i); if (s.cls().isSub()) mag[ASM] = max(ASM); else s.setMissiles(max(ASM)); crew = (1 << ROLE.length) - 1; defence = AUTO; fire = 0; s.setHealth(s.maxHealth()); dc.dockRestore(); hangar.dockRestore(); }
 
     // ================================================================ who is where
     private ServerLevel lv() { return (ServerLevel) s.level(); }
@@ -294,6 +297,11 @@ public final class ShipOps {
             case ShipOpsNet.FLEET_ORDER -> say(p, fleetOrderOp(p, a, o.b(), Mth.floor(o.x()), Mth.floor(o.z())));
             case ShipOpsNet.FLEET_ROE -> say(p, fleetRoeOp(p, a, o.b()));
             case ShipOpsNet.FLEET_GROUP -> say(p, fleetGroupOp(p, a, o.b()));
+            case ShipOpsNet.OP_SUB_DEPTH -> say(p, sonar.setSubDepth(p, a, o.b() == 1));
+            case ShipOpsNet.OP_ACTIVE_SONAR -> say(p, sonar.toggleActiveSonar(p));
+            case ShipOpsNet.OP_SONAR_TARGET -> sonar.selectTarget(a);
+            case ShipOpsNet.OP_TORPEDO -> { String m = sonar.fireTorpedo(p, o.b() == 1); if (!m.isEmpty()) say(p, m); }
+            case ShipOpsNet.OP_SONOBUOY -> say(p, sonar.dropSonobuoy(p));
             default -> { return; }
         }
         int[] v = open.get(p.getUUID());
@@ -369,7 +377,7 @@ public final class ShipOps {
     }
 
     // ================================================================ radar picture
-    public static final int SEA = 0, AIR = 1, MISSILE = 2, FRIEND = 0, NEUTRAL = 1, HOSTILE = 2;
+    public static final int SEA = 0, AIR = 1, MISSILE = 2, GROUND = 3, FRIEND = 0, NEUTRAL = 1, HOSTILE = 2;
     static final class Contact {
         Entity e; int id, kind, side; String name; Vec3 at, v = Vec3.ZERO; double dist; boolean coming, viaHeli; int first, asked = -1000; int shots; int shotAt = -1000; long sideAt = -1000;
         int eta() { return (int) (dist / Math.max(0.3, v.length())); }
@@ -380,26 +388,43 @@ public final class ShipOps {
         ServerLevel l = lv();
         Set<Integer> now = new HashSet<>();
         int t = s.tickCount;
+        // Submarines below periscope depth (> 7m) cannot use surface radar; at periscope depth (2.5..7m) radar works at 45% range
         double rMax = s.cls().radarRange() * dc.radarFactor();
-        double stealthDet = s.cls().stealthDetect();
-        for (Entity e : l.getEntities(s, new AABB(s.position(), s.position()).inflate(rMax, 300, rMax), ShipOps::shows)) {
-            double d = Math.hypot(e.getX() - s.getX(), e.getZ() - s.getZ());
-            double sig = e.getTags().contains("indcomplex_stealth") ? stealthDet : 1.0;
-            if (e instanceof WarShip w && w.cls().rcs < 1.0f) sig = Math.min(sig, Math.min(1.0, w.cls().rcs + (s.cls().isUS() ? 0.12 : 0.0)));
-            if (d > rMax * sig) continue;
-            addContact(e, d, t, false, now);
+        if (s.cls().isSub()) {
+            if (s.subDepth() > 7.0f) rMax = 0.0;
+            else if (s.subDepth() > 2.5f) rMax *= 0.45;
         }
-        for (NavalHeli h : hangar.airborneHelis()) {
-            for (Entity e : h.scanContacts(l, s)) {
+        double stealthDet = s.cls().stealthDetect();
+        if (rMax > 0.0) {
+            for (Entity e : l.getEntities(s, new AABB(s.position(), s.position()).inflate(rMax, 300, rMax), ShipOps::shows)) {
+                if (e instanceof FleetShip fs && fs.submerged()) continue;   // underwater submarines are invisible to surface radar
+                double d = Math.hypot(e.getX() - s.getX(), e.getZ() - s.getZ());
+                double sig = e.getTags().contains("indcomplex_stealth") ? stealthDet : 1.0;
+                if (e instanceof WarShip w && w.cls().rcs < 1.0f) sig = Math.min(sig, Math.min(1.0, w.cls().rcs + (s.cls().isUS() ? 0.12 : 0.0)));
+                if (d > rMax * sig) continue;
+                addContact(e, d, t, false, now);
+            }
+            for (NavalHeli h : hangar.airborneHelis()) {
+                for (Entity e : h.scanContacts(l, s)) {
+                    if (e instanceof FleetShip fs && fs.submerged()) continue;
+                    if (now.contains(e.getId())) continue;
+                    double d = Math.hypot(e.getX() - s.getX(), e.getZ() - s.getZ());
+                    addContact(e, d, t, true, now);
+                }
+            }
+            for (Entity e : HeavyNavalRadarBE.datalinkContacts(l, s)) {
+                if (e instanceof FleetShip fs && fs.submerged()) continue;
                 if (now.contains(e.getId())) continue;
                 double d = Math.hypot(e.getX() - s.getX(), e.getZ() - s.getZ());
                 addContact(e, d, t, true, now);
             }
         }
-        for (Entity e : HeavyNavalRadarBE.datalinkContacts(l, s)) {
-            if (now.contains(e.getId())) continue;
-            double d = Math.hypot(e.getX() - s.getX(), e.getZ() - s.getZ());
-            addContact(e, d, t, true, now);
+        if (s.cls().hasAsw()) {
+            sonar.scan();
+            for (SonarOps.SonarContact sc : sonar.allContacts()) {
+                if (now.contains(sc.id)) continue;
+                addContact(sc.ship, sc.range, t, sc.viaBuoy, now);
+            }
         }
         seen.keySet().retainAll(now);
         if (target >= 0 && chosen() == null) { target = -1; salvo = 0; }
@@ -407,7 +432,7 @@ public final class ShipOps {
     }
     private void addContact(Entity e, double d, int t, boolean viaHeli, Set<Integer> now) {
         Contact c = seen.get(e.getId());
-        if (c == null || c.e != e) { c = new Contact(); c.e = e; c.id = e.getId(); c.first = t; c.at = e.position(); c.kind = missile(e) ? MISSILE : e instanceof ShipBase ? SEA : AIR; seen.put(c.id, c); }
+        if (c == null || c.e != e) { c = new Contact(); c.e = e; c.id = e.getId(); c.first = t; c.at = e.position(); c.kind = missile(e) ? MISSILE : e instanceof ShipBase ? SEA : flies(e) ? AIR : GROUND; seen.put(c.id, c); }
         else { Vec3 v = e.position().subtract(c.at).scale(1.0 / Math.max(1, SCAN)); c.v = t - c.first <= SCAN ? v : c.v.scale(0.4).add(v.scale(0.6)); c.at = e.position(); }
         if (c.kind == MISSILE && c.v.lengthSqr() < 1e-4) c.v = e.getDeltaMovement();
         c.dist = d;
@@ -422,10 +447,13 @@ public final class ShipOps {
     static UUID shotBy(Entity e) { return e instanceof ShipMissileEntity m ? m.shooter : e instanceof net.indcomplex.vehicles.JetMissile j ? j.owner() : e instanceof net.indcomplex.defense.TacticalMissileEntity x ? x.owner() : null; }
     static boolean flies(Entity e) { return e instanceof TargetDrone || e instanceof NavalHeli || e instanceof net.indcomplex.vehicles.Fighter || e instanceof net.indcomplex.vehicles.Helicopter; }
     private static boolean shows(Entity e) {
-        if (e.isRemoved()) return false;
+        if (e.isRemoved() || !e.isAlive()) return false;
         if (missile(e)) return true;
         if (e instanceof ShipBase b) return ShipMissiles.afloat(b);
-        return flies(e) && !(e.onGround() && e.getDeltaMovement().lengthSqr() < 0.0004);
+        if (flies(e)) return !(e.onGround() && e.getDeltaMovement().lengthSqr() < 0.0004);
+        if (e instanceof VehicleBase && !(e instanceof net.indcomplex.aviation.CivilPlane)) return true;
+        if (e instanceof net.indcomplex.factions.Soldier sol) return sol.armed() || sol.raider();
+        return e instanceof net.minecraft.world.entity.LivingEntity && e.getTags().contains("indc_raider");
     }
     private String name(Entity e) {
         if (e instanceof LifeRaftEntity) return "Life raft";
@@ -457,7 +485,14 @@ public final class ShipOps {
         for (Entity q : e.getIndirectPassengers()) if (q instanceof Player p) { manned = true; if (friend(p.getUUID())) return FRIEND; }
         if (manned || e instanceof ShipBase) return NEUTRAL;
         if (e.getTags().contains("indc_raider")) return HOSTILE;
-        if (e instanceof VehicleBase v && v.npcPatrol && v.faction() != null) for (ServerPlayer p : us()) if (net.indcomplex.military.Mil.hostile(p, v.faction())) return HOSTILE;
+        if (e instanceof net.indcomplex.factions.Soldier sol) {
+            if (sol.raider()) return HOSTILE;
+            for (ServerPlayer p : us()) if (net.indcomplex.military.Mil.hostile(p, sol.nation())) return HOSTILE;
+            return NEUTRAL;
+        }
+        if (e instanceof VehicleBase v && v.faction() != null && !v.faction().isEmpty()) {
+            for (ServerPlayer p : us()) if (net.indcomplex.military.Mil.hostile(p, v.faction())) return HOSTILE;
+        }
         return NEUTRAL;
     }
     private boolean coming(Contact c) {
@@ -478,20 +513,23 @@ public final class ShipOps {
         if (max(w) == 0) return "Not on this ship";
         if (w == BOW && !dc.systemOperational(DamageControl.Sys.GUN)) return "Bow gun section is damaged or sealed";
         if ((w == ASM || w == CELLS) && !dc.systemOperational(DamageControl.Sys.CELLS)) return "Missile cells section is damaged or sealed";
+        if (w == BOW && s.cls().isSub()) return "Torpedoes — fire on Sonar tab";
         if (c == null) return "Pick a target";
+        if (c.e instanceof FleetShip fs && fs.submerged()) return "Submerged — use Torpedo on Sonar tab";
         if (rounds(w) <= 0) return w == ASM ? "No missiles loaded" : "Empty";
-        if (c.side == FRIEND) return "Friend";
-        if (w == ASM && c.kind != SEA) return "Only at ships";
-        if ((w == CELLS || w == LAUNCHER) && c.kind == SEA) return "Only at aircraft and missiles";
+        if (w == ASM && c.kind != SEA && c.kind != GROUND) return "Only at ships and ground targets";
+        if (w == CELLS && s.cls().isSsbn() && c.kind != SEA && c.kind != GROUND) return "Ballistic missiles only hit ships and ground targets";
+        if (w == CELLS && !s.cls().isSsbn() && c.kind == GROUND) return "Only at air or sea targets";
+        if (w == LAUNCHER && (c.kind == SEA || c.kind == GROUND)) return "Only at aircraft and missiles";
         if (c.e instanceof NpcShip) return "Merchant ship, protected";
-        if (c.e instanceof ShipBase && !(c.e instanceof WarShip x && !x.playerShip())) return "Player ships cannot be targets";
-        if (c.kind == AIR) for (Entity q : c.e.getIndirectPassengers()) if (q instanceof Player p) { String f = NavyRules.fair(lv().getServer(), s.owner(), p.getUUID()); if (!f.isEmpty()) return f; }
+        if (c.e instanceof FleetShip fs && fs.offlineProtected()) return "Owner offline, protected";
+        if (c.kind == AIR && c.side != FRIEND) for (Entity q : c.e.getIndirectPassengers()) if (q instanceof Player p) { String f = NavyRules.fair(lv().getServer(), s.owner(), p.getUUID()); if (!f.isEmpty()) return f; }
         int rg = range(w);
         if (c.dist > rg) return "Too far, reaches " + rg;
         if (c.dist < NEAR[w]) return "Too close";
         if (w == ASM) {
             if (!ShipMissiles.on()) return "Switched off on this server";
-            String x = ShipMissiles.why(lv(), s.position(), (ShipBase) c.e);
+            String x = c.e instanceof ShipBase sb ? ShipMissiles.why(lv(), s.position(), sb) : ShipMissiles.whyEntity(lv(), s.position(), c.e);
             if (x != null) return x.equals("busy") ? "Too many missiles in the air" : "Too far away, sail closer";
             if (s.missileCd > 0) return "Ready in " + (s.missileCd / 20 + 1) + " s";
         }
@@ -502,7 +540,10 @@ public final class ShipOps {
         }
         return "";
     }
-    private double flight(int w, double d) { return switch (w) { case ASM -> (d / (1.3 * s.cls().asmSpeedMul()) + 25) / 20; case CELLS -> (d / s.cls().vlsSpeed() + 18) / 20; case LAUNCHER -> (d / s.cls().ramSpeed() + 6) / 20; case BOW -> d / s.cls().gunSpeed() / 20; default -> 0.1; }; }
+    private double flight(int w, double d) { return switch (w) { case ASM -> (d / (2.45 * s.cls().asmSpeedMul()) + 16) / 20; case CELLS -> (d / s.cls().vlsSpeed() + 18) / 20; case LAUNCHER -> (d / s.cls().ramSpeed() + 6) / 20; case BOW -> d / s.cls().gunSpeed() / 20; default -> 0.1; }; }
+
+    /** Autonomous deck-gun / CIWS burst used by FleetOrders when a crewed ship defends itself unmanned. */
+    void fireCloseAuto(int id) { closeUntil = s.tickCount + 40; closeAt = id; closeBy = s.owner(); }
 
     String engage(ServerPlayer p, int w, boolean sure) {
         if (w < 0 || w >= WEAPONS) return "";
@@ -511,13 +552,98 @@ public final class ShipOps {
         Contact c = chosen();
         String no = why(w, c);
         if (!no.isEmpty()) return no + ".";
-        if (c.side == NEUTRAL && !sure) return "";
+        if ((c.side == NEUTRAL || c.side == FRIEND) && !sure) return "";
         switch (w) {
-            case ASM -> { if (ShipMissiles.fire(s, (ShipBase) c.e, p.getUUID()) == null) return "It could not be fired."; s.missileCd = 30; s.setLock(c.id); return "Missile away."; }
-            case CELLS, LAUNCHER -> { launch(w == CELLS, c, p.getUUID()); return "Missile away."; }
+            case ASM -> {
+                if (s.cls().isSub()) {
+                    if (!fireSubVerticalAsm(c.e, p.getUUID())) return "It could not be fired.";
+                    s.missileCd = 30; s.setLock(c.id);
+                    return s.submerged() ? "Submerged VLS missile away — breaching surface!" : "VLS missile away.";
+                }
+                ShipMissileEntity launched = c.e instanceof ShipBase sb
+                        ? ShipMissiles.fire(s, sb, p.getUUID())
+                        : ShipMissiles.fireAtEntity(s, c.e, p.getUUID());
+                if (launched == null) return "It could not be fired.";
+                s.missileCd = 30; s.setLock(c.id);
+                return "Missile away.";
+            }
+            case CELLS, LAUNCHER -> {
+                if (w == CELLS && s.cls().isSsbn()) {
+                    if (!fireSsbnSlbm(c, p)) return "SLBM launch failed.";
+                    return "Ballistic missile away! Heavy MIRV inbound to target.";
+                }
+                launch(w == CELLS, c, p.getUUID());
+                return "Missile away.";
+            }
             case BOW -> { salvo = 6; salvoBy = p.getUUID(); gunUntil = 0; return "The gunners fire six shells."; }
             default -> { closeUntil = s.tickCount + 80; closeAt = c.id; closeBy = p.getUUID(); return "Deck guns fire."; }
         }
+    }
+
+    /** Launches a real strategic SLBM (Trident II D5LE / Bulava) at a locked surface/ground target from an SSBN. */
+    private boolean fireSsbnSlbm(Contact c, ServerPlayer p) {
+        if (mag[CELLS] <= 0) return false;
+        ServerLevel sl = lv();
+        var slbm = net.indcomplex.strategic.StrategicModule.SLBM.get().create(sl);
+        if (slbm == null) return false;
+        int n = Math.max(0, mag[CELLS] - 1);
+        Vec3 hatch = vlsHatchWorld(n);
+        if (s.fleet().lids > 0) {
+            lidBit |= 1L << (n % s.fleet().lids);
+            lidUntil = s.tickCount + 80;
+            s.setLids(s.lids() | lidBit);
+        }
+        int variant = s.cls() == WarClass.SUB_COLUMBIA
+                ? net.indcomplex.strategic.SlbmEntity.VARIANT_TRIDENT
+                : net.indcomplex.strategic.SlbmEntity.VARIANT_BULAVA;
+        int tx = Mth.floor(c.at.x + c.v.x * 60.0);
+        int tz = Mth.floor(c.at.z + c.v.z * 60.0);
+        slbm.configure(variant, false, p.getUUID(), p.getGameProfile().getName(), hatch, List.of(new int[]{tx, tz}));
+        if (!sl.addFreshEntity(slbm)) return false;
+        mag[CELLS]--;
+        airCd = 80;
+        return true;
+    }
+
+    private boolean fireSubVerticalAsm(Entity targetEntity, UUID by) {
+        if (mag[ASM] <= 0) return false;
+        int n = Math.max(0, mag[ASM] - 1);
+        Vec3 hatch = vlsHatchWorld(n);
+        if (s.fleet().lids > 0) {
+            lidBit |= 1L << (n % s.fleet().lids);
+            lidUntil = s.tickCount + 60;
+            s.setLids(s.lids() | lidBit);
+        }
+        Vec3 spawnPos = subBreachLaunchFx(hatch);
+        ShipMissileEntity m = targetEntity instanceof ShipBase sb
+                ? ShipMissiles.fire(lv(), spawnPos, new Vec3(0, 1, 0), s.faction(), by, s, sb)
+                : ShipMissiles.fireAtEntity(lv(), spawnPos, new Vec3(0, 1, 0), s.faction(), by, s, targetEntity);
+        if (m == null) return false;
+        m.setDoctrine(s.cls().asmDmgMul(), s.cls().asmSpeedMul(), s.cls().asmEvadeMul());
+        mag[ASM]--;
+        return true;
+    }
+
+    private Vec3 vlsHatchWorld(int n) {
+        float[] b = s.fleet().lidBox.length == 0 ? new float[0] : s.fleet().lidBox[0];
+        double fx = (n % 4 + 0.5) / 4.0, fz = (n / 4 % 8 + 0.5) / 8.0;
+        return b.length == 6
+                ? DeckPhysics.world(s, Mth.lerp(fx, b[0] + 0.3, b[3] - 0.3), s.fleet().deck + 1.2, Mth.lerp(fz, b[2] + 0.3, b[5] - 0.3))
+                : DeckPhysics.world(s, (fx - 0.5) * 4, s.cls().deck + 3, 29 + (fz - 0.5) * 3);
+    }
+
+    private Vec3 subBreachLaunchFx(Vec3 hatch) {
+        if (!s.submerged()) return hatch;
+        ServerLevel sl = lv();
+        double surf = s.surfaceAt(hatch.x, hatch.z);
+        double topY = Double.isNaN(surf) ? hatch.y + s.subDepth() : surf;
+        for (double y = hatch.y; y <= topY; y += 2.2) {
+            NavalWar.fx(sl, ParticleTypes.BUBBLE_COLUMN_UP, hatch.x, y, hatch.z, 8, 0.55, 0.4, 0.55, 0.14);
+        }
+        NavalWar.fx(sl, ParticleTypes.SPLASH, hatch.x, topY + 0.4, hatch.z, 26, 1.1, 0.5, 1.1, 0.25);
+        NavalWar.fx(sl, ParticleTypes.CLOUD, hatch.x, topY + 1.2, hatch.z, 12, 0.7, 0.4, 0.7, 0.06);
+        sl.playSound(null, hatch.x, topY, hatch.z, SoundEvents.GENERIC_SPLASH, SoundSource.NEUTRAL, 2.8f, 0.65f);
+        return new Vec3(hatch.x, Math.max(hatch.y, topY + 1.2), hatch.z);
     }
 
     /** One air defence missile. */
@@ -526,9 +652,8 @@ public final class ShipOps {
         if (m == null) return null;
         Vec3 pos, dir;
         if (cells) {
-            int n = Math.max(0, mag[CELLS] - 1); float[] b = s.fleet().lidBox.length == 0 ? new float[0] : s.fleet().lidBox[0];
-            double fx = (n % 4 + 0.5) / 4, fz = (n / 4 % 8 + 0.5) / 8;
-            pos = b.length == 6 ? DeckPhysics.world(s, Mth.lerp(fx, b[0] + 0.3, b[3] - 0.3), s.fleet().deck + 1.2, Mth.lerp(fz, b[2] + 0.3, b[5] - 0.3)) : DeckPhysics.world(s, (fx - 0.5) * 4, s.cls().deck + 3, 29 + (fz - 0.5) * 3);
+            int n = Math.max(0, mag[CELLS] - 1);
+            pos = subBreachLaunchFx(vlsHatchWorld(n));
             dir = new Vec3(0, 1, 0);
             if (s.fleet().lids > 0) { lidBit |= 1L << n % s.fleet().lids; lidUntil = s.tickCount + 50; s.setLids(s.lids() | lidBit); }
             mag[CELLS]--; airCd = s.cls().vlsCd();
@@ -556,10 +681,11 @@ public final class ShipOps {
     private void defend() {
         ask = null;
         if (defence == OFF || !on()) return;
-        boolean auto = defence == AUTO && has(OPERATOR), free = auto || s.tickCount < okUntil;
+        boolean unmannedCrew = s.getPassengers().isEmpty() && (has(OPERATOR) || has(GUNNERS) || has(CAPTAIN));
+        boolean auto = (defence == AUTO && has(OPERATOR)) || unmannedCrew, free = auto || s.tickCount < okUntil;
         Contact best = null; double bs = 1e9;
         for (Contact c : seen.values()) {
-            if (c.side != HOSTILE || c.kind == SEA || c.kind == MISSILE && !c.coming || c.e.isRemoved()) continue;
+            if (c.side != HOSTILE || c.kind == SEA || c.kind == GROUND || c.kind == MISSILE && !c.coming || c.e.isRemoved()) continue;
             if (manned(c.e)) continue;   // never a player by itself
             if (c.dist > Math.max(range(CELLS), Math.max(range(LAUNCHER), range(CLOSE)))) continue;
             int coolsAfter = c.kind == MISSILE && c.eta() < 60 ? (s.cls().isUS() ? 16 : s.cls().isEurope() ? 22 : 28) : (s.cls().isUS() ? 40 : s.cls().isEurope() ? 55 : 65);
@@ -572,7 +698,7 @@ public final class ShipOps {
         if (bs >= 5000) return;
         UUID by = null;
         if (why(LAUNCHER, best).isEmpty() && best.dist < range(LAUNCHER) - 10) launch(false, best, by);
-        else if (why(CELLS, best).isEmpty()) launch(true, best, by);
+        else if (!s.cls().isSsbn() && why(CELLS, best).isEmpty()) launch(true, best, by);
         else if (why(LAUNCHER, best).isEmpty()) launch(false, best, by);
     }
     /** The deck guns or the close-in gun: a burst every 4 ticks. */
@@ -679,8 +805,9 @@ public final class ShipOps {
         helmTick();
         fleet.tick();
         hangar.tick();
+        sonar.tick();
         if (airCd > 0) airCd--; if (shortCd > 0) shortCd--; if (fightCd > 0) fightCd--;
-        boolean busy = !s.getPassengers().isEmpty() || defence == AUTO || course || fleet.order != FleetOrders.HOLD || fleet.roe != FleetOrders.ROE_HOLD || !hangar.airborneHelis().isEmpty();
+        boolean busy = !s.getPassengers().isEmpty() || crew != 0 || defence == AUTO || course || fleet.order != FleetOrders.HOLD || fleet.roe != FleetOrders.ROE_HOLD || !hangar.airborneHelis().isEmpty() || s.activeSonar() || sonar.hasActiveTorpedoes();
         if (busy && t % SCAN == 0) { scan(); defend(); } else if (!busy && !seen.isEmpty()) seen.clear();
         gunTick(); closeTick();
         if (t % 40 == 0 && t >= closeUntil && airCd <= 0) s.airAim(-1);
@@ -769,7 +896,7 @@ public final class ShipOps {
         say(p, m);
     }
     static Item item(int w) { return BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", ROUND[w])); }
-    void add(int w, int items) { if (w == ASM) s.setMissiles(s.missiles() + items); else mag[w] = Math.min(max(w), mag[w] + items * PER[w]); }
+    void add(int w, int items) { if (w == ASM && !s.cls().isSub()) s.setMissiles(s.missiles() + items); else mag[w] = Math.min(max(w), mag[w] + items * PER[w]); }
     /** Whole items that still fit. */
     int room(int w) { return Math.max(0, (max(w) - rounds(w)) / PER[w]); }
     private void load(ServerPlayer p, int w) {
@@ -843,7 +970,7 @@ public final class ShipOps {
         if (pullMunitions) {
             BlockPos center = port.origin != null ? port.origin : port.pos;
             ServerLevel sl = lv();
-            for (BlockPos q : BlockPos.betweenClosed(center.offset(-28, -4, -28), center.offset(28, 6, 28))) {
+            for (BlockPos q : BlockPos.betweenClosed(center.offset(-56, -6, -56), center.offset(56, 8, 56))) {
                 if (!ChunkGate.has(sl, q)) continue;
                 if (!(sl.getBlockEntity(q) instanceof net.minecraft.world.Container cont)) continue;
                 for (int w = 0; w < WEAPONS; w++) {
@@ -873,11 +1000,11 @@ public final class ShipOps {
         return res;
     }
     /** What floats up from a sunk ship. */
-    Map<Item, Integer> lost() { Map<Item, Integer> m = new HashMap<>(); for (int i = 1; i < WEAPONS; i++) if (mag[i] >= PER[i]) m.put(item(i), mag[i] / PER[i]); java.util.Arrays.fill(mag, 0); return m; }
+    Map<Item, Integer> lost() { Map<Item, Integer> m = new HashMap<>(); for (int i = s.cls().isSub() ? 0 : 1; i < WEAPONS; i++) if (mag[i] >= PER[i]) m.put(item(i), mag[i] / PER[i]); java.util.Arrays.fill(mag, 0); return m; }
 
     // ================================================================ patrols & fleet missions
-    static final WarClass[] PREY = {WarClass.PATROL, WarClass.CORVETTE, WarClass.FRIGATE, WarClass.CORVETTE, WarClass.FRIGATE};
-    static final long[] PAY = {8000, 20000, 40000, 24000, 34000};
+    static final WarClass[] PREY = {WarClass.FMB_C, WarClass.COR_C, WarClass.FFG_C, WarClass.COR_R, WarClass.FFG_N};
+    static final long[] PAY = {45000, 120000, 260000, 150000, 220000};
     static final int PATROL_TICKS = 24000, PATROL_WAIT = 12000;
     String patrol(ServerPlayer p, int k) {
         if (k < 0 || k >= PREY.length) return "";
@@ -982,6 +1109,10 @@ public final class ShipOps {
         if (tab == PATROL) { t.putBoolean("onjob", prey != null); if (prey != null) t.putInt("left", (preyUntil - s.tickCount) / 1200); t.putInt("wait", (int) Math.max(0, (nextPatrol - lv().getGameTime() + 1199) / 1200)); }
         if (tab == DAMAGE || tab == HANGAR) { dc.writeState(t); hangar.writeState(p, t); }
         if (tab == FLEET) fleet.writeState(p, t);
+        if (tab == SONAR) sonar.writeState(p, t);
+        t.putBoolean("sub", s.cls().isSub());
+        t.putBoolean("ssbn", s.cls().isSsbn());
+        t.putFloat("subDep", s.subDepth());
         return t;
     }
 }

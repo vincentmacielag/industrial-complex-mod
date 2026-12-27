@@ -71,14 +71,39 @@ public final class Reg {
         return SOUNDS.register(name, () -> SoundEvent.createVariableRangeEvent(ResourceLocation.fromNamespaceAndPath(MODID, name)));
     }
 
+    /** Obsolete legacy items and non-placeable placeholder variants kept registered for save safety, hidden from Creative tabs. */
+    private static final Set<String> HIDDEN_CREATIVE = Set.of(
+            "gunboat", "radar_dish_e", "aa_gun_e"
+    );
+
+    private static int defenseOrder(String path) {
+        if (path.equals("stealth_jet") || path.equals("jet_strike_w") || path.equals("fighter_jet") || path.equals("jet_light_w")) return 10;
+        if (path.startsWith("jet_") || path.startsWith("bomber_")) return 15;
+        if (path.contains("heli")) return 20;
+        if (path.equals("tank") || path.equals("apc") || path.equals("ifv_w") || path.equals("mrap_w") || path.equals("shorad_w") || path.equals("laser_w")) return 30;
+        if (path.equals("tank_e") || path.equals("carrier_e") || path.equals("ifv_e") || path.equals("mrap_e") || path.equals("shorad_e")) return 35;
+        if (path.equals("aegis_console") || path.equals("tactical_radar_console") || path.equals("coastal_asm_launcher") || path.equals("coastal_asm_launcher_e") || path.equals("heavy_naval_radar")) return 40;
+        if (path.equals("lrasm_missile") || path.equals("jassm_missile") || path.equals("cruise_missile") || path.contains("missile") || path.startsWith("sam_") || path.contains("radar")) return 45;
+        return 100;
+    }
+
     private static DeferredHolder<CreativeModeTab, CreativeModeTab> tab(Tab tab, String title, Supplier<ItemStack> icon) {
         return TABS.register(tab.name().toLowerCase(Locale.ROOT), () -> CreativeModeTab.builder()
                 .title(Component.literal(title))
                 .icon(icon)
                 .displayItems((params, out) -> {
-                    for (Supplier<? extends Item> s : TAB_ITEMS.getOrDefault(tab, List.of()))
-                        // on an older server an item it does not have gets no number: keep it off the tab there
-                        if (net.minecraft.core.registries.BuiltInRegistries.ITEM.getId(s.get()) >= 0) out.accept(s.get());
+                    List<Item> list = new ArrayList<>();
+                    for (Supplier<? extends Item> s : TAB_ITEMS.getOrDefault(tab, List.of())) {
+                        Item it = s.get();
+                        if (net.minecraft.core.registries.BuiltInRegistries.ITEM.getId(it) < 0) continue;
+                        String path = net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(it).getPath();
+                        if (HIDDEN_CREATIVE.contains(path)) continue;
+                        list.add(it);
+                    }
+                    if (tab == Tab.DEFENSE) {
+                        list.sort(Comparator.comparingInt(it -> defenseOrder(net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(it).getPath())));
+                    }
+                    for (Item it : list) out.accept(it);
                 })
                 .build());
     }

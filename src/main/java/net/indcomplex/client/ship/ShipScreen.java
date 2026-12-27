@@ -36,18 +36,61 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
     private int live;
     private int px, py, pw, ph;
 
-    public ShipScreen(boolean viaTablet) { super(Component.literal("Parcels")); this.viaTablet = viaTablet; }
+    public ShipScreen(boolean viaTablet) { super(Component.literal("Shipping")); this.viaTablet = viaTablet; }
 
     @Override public boolean isPauseScreen() { return false; }
     @Override public void renderBackground(GuiGraphics g, int mx, int my, float pt) { }
+
+    private static CompoundTag bestInsured(CompoundTag job) {
+        if (job == null || !job.getBoolean("can")) return null;
+        CompoundTag best = null;
+        for (Tag t : job.getList("opts", Tag.TAG_COMPOUND)) {
+            CompoundTag o = (CompoundTag) t;
+            String k = o.getString("k");
+            if (!o.getBoolean("ok") || k.equals("self") || k.equals("truck_u")) continue;
+            if (best == null || o.getLong("fee") < best.getLong("fee")
+                    || o.getLong("fee") == best.getLong("fee") && o.getInt("secs") < best.getInt("secs")) {
+                best = o;
+            }
+        }
+        return best;
+    }
+
+    private void autoSelect(CompoundTag job) {
+        CompoundTag best = bestInsured(job);
+        if (best == null && job != null && job.getBoolean("can")) {
+            for (Tag t : job.getList("opts", Tag.TAG_COMPOUND)) {
+                CompoundTag o = (CompoundTag) t;
+                if (!o.getBoolean("ok")) continue;
+                if (best == null || o.getLong("fee") < best.getLong("fee")) best = o;
+            }
+        }
+        selOpt = best == null ? "" : best.getString("k");
+    }
 
     public void apply(CompoundTag t) {
         st = t; recv = System.currentTimeMillis();
         if (!t.getString("msg").isEmpty()) { msg = t.getString("msg"); msgOk = t.getBoolean("ok"); msgAt = recv; selOpt = ""; }
         ListTag jobs = t.getList("jobs", Tag.TAG_COMPOUND);
-        boolean found = false;
-        for (Tag x : jobs) if (((CompoundTag) x).getString("key").equals(selKey)) found = true;
-        if (!found) { selKey = jobs.isEmpty() ? "" : ((CompoundTag) jobs.get(0)).getString("key"); selOpt = ""; }
+        CompoundTag selJob = null;
+        for (Tag x : jobs) {
+            CompoundTag j = (CompoundTag) x;
+            if (j.getString("key").equals(selKey)) { selJob = j; break; }
+        }
+        if (selJob == null) {
+            selJob = jobs.isEmpty() ? null : jobs.getCompound(0);
+            selKey = selJob == null ? "" : selJob.getString("key");
+            autoSelect(selJob);
+        } else {
+            boolean optValid = false;
+            if (!selOpt.isEmpty() && selJob.getBoolean("can")) {
+                for (Tag x : selJob.getList("opts", Tag.TAG_COMPOUND)) {
+                    CompoundTag o = (CompoundTag) x;
+                    if (o.getString("k").equals(selOpt) && o.getBoolean("ok")) { optValid = true; break; }
+                }
+            }
+            if (!optValid) autoSelect(selJob);
+        }
     }
 
     @Override public void tick() { if (++live > 100) { live = 0; ShipClient.send("refresh", new CompoundTag()); } }
@@ -92,7 +135,7 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
         g.fill(px, py, px + pw, py + ph, 0xFF0F141D);
         // top bar
         g.fill(px, py, px + pw, py + 14, 0xFF0C1016);
-        txt(g, "Parcels", px + 6, py + 3, AMBER);
+        txt(g, "Shipping", px + 6, py + 3, AMBER);
         txtR(g, "Balance " + Money.fmt(st.getLong("bal")), px + pw - (viaTablet ? 52 : 8), py + 3, TEXT);
         if (viaTablet) button(g, mx, my, px + pw - 46, py + 1, 44, 12, "Home", false, true, TabletApps::home);
 
@@ -105,15 +148,18 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
         for (Tag x : jobs) if (((CompoundTag) x).getString("key").equals(selKey)) sel = (CompoundTag) x;
         jobList.set(jobs.size(), cards);
         jobList.bar(g, lx + lw + 1, y, cards * 29 - 3);
+        String full = "";   // a cut-off reason, shown whole under the mouse
         for (int i = jobList.off; i < jobs.size() && i < jobList.off + cards; i++) {
             CompoundTag j = jobs.getCompound(i);
             boolean isSel = j.getString("key").equals(selKey);
             g.fill(lx, y, lx + lw, y + 26, isSel ? CARD_SEL : CARD);
             g.fill(lx, y, lx + 2, y + 26, j.getInt("kind") == 1 ? AMBER : 0xFF60A5FA);
             txt(g, clip(j.getString("title"), lw - 8), lx + 5, y + 3, TEXT);
-            txt(g, clip(j.getString("sub"), lw - 8), lx + 5, y + 14, j.getBoolean("can") ? DIM : RED);
+            String jSub = j.getString("sub");
+            txt(g, clip(jSub, lw - 8), lx + 5, y + 14, j.getBoolean("can") ? DIM : RED);
+            if (in(mx, my, lx, y, lw, 26) && font.width(jSub) > lw - 8) full = jSub;
             String k = j.getString("key");
-            zones.add(new Zone(lx, y, lw, 26, () -> { selKey = k; selOpt = ""; }));
+            zones.add(new Zone(lx, y, lw, 26, () -> { selKey = k; autoSelect(j); }));
             y += 29;
         }
         if (jobs.isEmpty()) {
@@ -126,11 +172,18 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
         txt(g, "Travel by", rx, top, DIM);
         txt(g, "Fee", rx + rw - 130, top, DIM); txt(g, "Time", rx + rw - 88, top, DIM); txt(g, sel != null && sel.getInt("kind") == 1 ? "You net" : "You pay", rx + rw - 42, top, DIM);
         CompoundTag selO = null;
-        String full = "";   // a cut-off reason, shown whole under the mouse
         if (sel != null) {
-            ListTag opts = sel.getList("opts", Tag.TAG_COMPOUND);
             int oy = top + 11;
-            int lines = (split - 3 - oy) / 21;
+            String crateInfo = remoteInfo(sel);
+            if (!crateInfo.isEmpty()) {
+                boolean hasBlocker = !sel.getBoolean("can") || !sel.getString("blocker").isEmpty() || !sel.getString("why").isEmpty();
+                int infoCol = hasBlocker ? RED : 0xFF7DD3A0;
+                txt(g, clip(crateInfo, rw - 6), rx + 2, oy, infoCol);
+                if (in(mx, my, rx, oy, rw, 10) && font.width(crateInfo) > rw - 6) full = crateInfo;
+                oy += 11;
+            }
+            ListTag opts = sel.getList("opts", Tag.TAG_COMPOUND);
+            int lines = Math.max(1, (split - 3 - oy) / 21);
             for (Tag x : opts) if (((CompoundTag) x).getString("k").equals(selOpt)) selO = (CompoundTag) x;
             optList.set(opts.size(), lines);
             optList.bar(g, rx + rw + 1, oy, lines * 21 - 1);
@@ -209,22 +262,62 @@ public class ShipScreen extends net.indcomplex.client.news.FitScreen {
         // two contracts for the same goods may not both have enough: then the count is the most that can go
         java.util.Set<String> items = new java.util.HashSet<>();
         String most = "";
+        List<String[]> cheapBatch = new ArrayList<>();
         for (Tag x : jobs) {
             CompoundTag j = (CompoundTag) x;
             if (!j.getBoolean("can") || j.getBoolean("others")) continue;
             if (j.contains("item") && !items.add(j.getString("item"))) most = "up to ";
-            for (Tag y2 : j.getList("opts", Tag.TAG_COMPOUND)) {
-                CompoundTag o = (CompoundTag) y2;
-                if (o.getString("k").equals(auto) && o.getBoolean("ok")) { goes++; total += o.getLong("fee"); }
+            if (!auto.isEmpty()) {
+                for (Tag y2 : j.getList("opts", Tag.TAG_COMPOUND)) {
+                    CompoundTag o = (CompoundTag) y2;
+                    if (o.getString("k").equals(auto) && o.getBoolean("ok")) { goes++; total += o.getLong("fee"); }
+                }
+            } else {
+                CompoundTag best = bestInsured(j);
+                if (best != null) {
+                    goes++;
+                    total += best.getLong("fee");
+                    cheapBatch.add(new String[]{j.getString("key"), best.getString("k")});
+                }
             }
         }
-        String all = auto.isEmpty() ? "Ship all: set a default first" : goes == 0 ? "Ship all: none can go by " + an
-                : "Ship " + (most.isEmpty() ? "all " : most) + goes + " by " + an + ", " + (total == 0 ? "free" : most + Money.fmt(total));
-        button(g, mx, my, px + 6, fy, pw - 168, 14, clip(all, pw - 174), false, goes > 0, () -> ShipClient.send("all", new CompoundTag()));
+        String all = auto.isEmpty()
+                ? (goes == 0 ? "Ship all: nothing ready" : "Ship " + (most.isEmpty() ? "all " : most) + goes + " (cheapest insured), " + (total == 0 ? "free" : most + Money.fmt(total)))
+                : (goes == 0 ? "Ship all: none can go by " + an : "Ship " + (most.isEmpty() ? "all " : most) + goes + " by " + an + ", " + (total == 0 ? "free" : most + Money.fmt(total)));
+        button(g, mx, my, px + 6, fy, pw - 168, 14, clip(all, pw - 174), false, goes > 0, () -> {
+            if (!auto.isEmpty()) {
+                ShipClient.send("all", new CompoundTag());
+            } else {
+                for (String[] pair : cheapBatch) {
+                    CompoundTag a = new CompoundTag();
+                    a.putString("key", pair[0]);
+                    a.putString("opt", pair[1]);
+                    ShipClient.send("send", a);
+                }
+            }
+        });
         int my2 = py + ph - 45;
         if (!msg.isEmpty() && System.currentTimeMillis() - msgAt < 9000) txt(g, clip(msg, pw - 12), px + 6, my2, msgOk ? GREEN : RED);
         else if (!st.getBoolean("pad") && jobs.isEmpty()) txt(g, "No helipad yet: get a Helipad Kit, or own a factory.", px + 6, my2, 0xFF566176);
         else if (!auto.isEmpty()) txt(g, clip("Big orders are booked and charged by " + an + " without asking.", pw - 12), px + 6, my2, AMBER);
         if (!full.isEmpty()) g.renderTooltip(font, font.split(net.minecraft.network.chat.Component.literal(full), 200), mx, my);
+    }
+
+    /** Formats any remote crate location, status, or blocker info attached to a job snapshot. */
+    private static String remoteInfo(CompoundTag sel) {
+        List<String> parts = new ArrayList<>();
+        String crate = sel.getString("crate");
+        if (!crate.isEmpty()) parts.add(crate);
+        String loc = sel.getString("loc");
+        if (!loc.isEmpty() && !crate.contains(loc)) parts.add(loc);
+        String status = sel.getString("status");
+        if (!status.isEmpty()) parts.add(status);
+        String blocker = sel.getString("blocker");
+        if (!blocker.isEmpty()) parts.add(blocker);
+        String why = sel.getString("why");
+        if (!why.isEmpty() && !why.equals(blocker)) parts.add(why);
+        if (!parts.isEmpty()) return String.join("  |  ", parts);
+        String sub = sel.getString("sub");
+        return sub.contains("|") || sub.toLowerCase(java.util.Locale.ROOT).contains("crate") ? sub : "";
     }
 }

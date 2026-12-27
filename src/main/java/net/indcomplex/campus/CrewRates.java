@@ -17,9 +17,9 @@ final class CrewRates {
     /** Of a building's price: the foundation; the rest is the building. */
     static final double FOUNDATION = 0.10;
     static final double DEPOSIT = 0.20, UNDONE_BACK = 0.90;
-    static final int SLOPE = 8, CREWS = 2, RETRY_TICKS = 600, BLOCKS_PER_TICK = 200, COLUMNS_PER_TICK = 64;
-    static final long NANOS_PER_TICK = 5_000_000L;
+    static final int SLOPE = 8, CREWS = 4, RETRY_TICKS = 600, BLOCKS_PER_TICK = 800, COLUMNS_PER_TICK = 320;
+    static final long NANOS_PER_TICK = 12_000_000L;
     /** A building goes up over at least this many ticks, a ground job over at least GROUND_TICKS. */
-    static final int BUILD_TICKS = 2400, GROUND_TICKS = 600;
+    static final int BUILD_TICKS = 600, GROUND_TICKS = 120;
     static final int LEFT_LIMIT = 24;
 }

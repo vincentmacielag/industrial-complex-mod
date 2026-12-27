@@ -79,7 +79,26 @@ public final class Install {
         return out;
     }
     public static String setName(String set) {
-        return switch (set) { case "machining" -> "Machine shop"; case "auto" -> "Car line"; case "arms" -> "Arms works"; case "engines" -> "Engine works"; case "airframe" -> "Airframe line"; case OPS -> "Operations room"; case OPS_SMALL -> "Small operations room"; case "" -> "Equipment"; default -> set; };
+        return switch (set) {
+            case "machining" -> "Machine shop";
+            case "foundry" -> "Foundry and plate mill";
+            case "auto" -> "Car line";
+            case "arms" -> "Arms works";
+            case "armor" -> "Armor production line";
+            case "weapons" -> "Weapons and optics line";
+            case "engines" -> "Engine works";
+            case "airframe" -> "Airframe line";
+            case "rocket" -> "Rocket propulsion line";
+            case "pharma" -> "Pharma line";
+            case "marine" -> "Marine fitting shop";
+            case "power" -> "Power generation";
+            case "logistics" -> "Logistics and dispatch";
+            case "security" -> "Security and armory";
+            case OPS -> "Operations room";
+            case OPS_SMALL -> "Small operations room";
+            case "" -> "Equipment";
+            default -> set;
+        };
     }
     public static String itemName(String item) {
         return BuiltInRegistries.BLOCK.get(ResourceLocation.parse(item)).getName().getString();
@@ -437,7 +456,13 @@ public final class Install {
             for (Spot t : Rooms.spots(lv, c.what, c.tier, c.style)) if (t.id().equals(l.spot)) spot = t;
             if (spot == null || spot.auto() || !spot.item().equals(l.item)) { giveBack(s, d, l, "that spot is not in this building any more"); return; }
             Placed at = at(s, c, spot);
-            if (at == null || !loaded(lv, at.min(), at.max())) continue;
+            if (at == null) continue;
+            if (!loaded(lv, at.min(), at.max())) {
+                // Keep remote finished buildings loaded so purchased equipment installs even while away or after relog
+                Target t = target(s, c);
+                if (t != null) reach(s, t);
+                if (!loaded(lv, at.min(), at.max())) continue;
+            }
             if (Spots.filled(lv, at)) { giveBack(s, d, l, "you filled the spot yourself"); return; }
             String why = place(lv, at, l);
             if (why.isEmpty()) {
@@ -524,8 +549,19 @@ public final class Install {
             if (!hangs && q.getY() == at.min().getY() && !lv.getBlockState(q.below()).isFaceSturdy(lv, q.below(), Direction.UP) && !onTower(lv, block, q))
                 return "No solid floor at " + q.below().toShortString() + ".";
         }
-        if (!lv.getEntitiesOfClass(LivingEntity.class, new AABB(at.min().getX(), at.min().getY(), at.min().getZ(), at.max().getX() + 1, at.max().getY() + 1, at.max().getZ() + 1)).isEmpty())
-            return "Somebody is standing in the spot.";
+        AABB spotBox = new AABB(at.min().getX(), at.min().getY(), at.min().getZ(), at.max().getX() + 1, at.max().getY() + 1, at.max().getZ() + 1);
+        List<LivingEntity> inSpot = lv.getEntitiesOfClass(LivingEntity.class, spotBox);
+        if (!inSpot.isEmpty()) {
+            boolean blocked = false;
+            for (LivingEntity le : inSpot) {
+                if (le instanceof net.minecraft.world.entity.player.Player) {
+                    blocked = true;
+                } else if (!stepOutOfBox(lv, le, at.min(), at.max(), spotBox)) {
+                    blocked = true;
+                }
+            }
+            if (blocked) return "Somebody is standing in the spot.";
+        }
         if (!lamps.isEmpty()) unhang(lv, l.site, block, lamps);
         for (Gen g : Gen.values()) if (g.type == type) {
             Power.place(lv, origin, f, g);
@@ -537,10 +573,46 @@ public final class Install {
         else if (st.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) st = st.setValue(BlockStateProperties.HORIZONTAL_FACING, f);
         lv.setBlock(origin, st, 3);
         block.setPlacedBy(lv, origin, st, buyer, new ItemStack(block));
+        if (l.account != null && l.account.player() != null && lv.dimension() == net.minecraft.world.level.Level.OVERWORLD
+                && lv.getBlockEntity(origin) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity) {
+            if (!(block instanceof net.indcomplex.storage.StorageBlock sb) || sb.partOf(st) == 0)
+                net.indcomplex.orders.Sites.put(lv, origin, l.account.player());
+        }
+        // Ensure shipping crates installed while the buyer is away still belong to the buyer
+        if (lv.getBlockEntity(origin) instanceof net.indcomplex.ship.ShipCrateBE cr && cr.owner == null) {
+            cr.owner = l.account.player();
+            cr.setChanged();
+        }
         if (net.indcomplex.machine.ListPaid.covers(new ItemStack(block)) && lv.getBlockEntity(origin) instanceof net.indcomplex.machine.MultiblockBlockEntity pm)
             pm.setListPaid(l.paid * 10 / 11);
         if (type != null) ShopRegistry.owner(lv, origin, l.account.player());
         return "";
+    }
+
+    /** Steps a hired worker / NPC / mob cleanly out of a machine install spot onto the nearest clear floor tile outside it. */
+    private static boolean stepOutOfBox(ServerLevel lv, LivingEntity e, BlockPos min, BlockPos max, AABB box) {
+        int y0 = min.getY();
+        for (int pad = 1; pad <= 6; pad++) {
+            for (int dy : new int[]{0, 1, -1}) {
+                int y = y0 + dy;
+                for (int x = min.getX() - pad; x <= max.getX() + pad; x++) {
+                    for (int z = min.getZ() - pad; z <= max.getZ() + pad; z++) {
+                        boolean onBorder = x == min.getX() - pad || x == max.getX() + pad || z == min.getZ() - pad || z == max.getZ() + pad;
+                        if (!onBorder) continue;
+                        BlockPos p = new BlockPos(x, y, z);
+                        if (!lv.isLoaded(p)) continue;
+                        var below = lv.getBlockState(p.below());
+                        if (!Block.isFaceFull(below.getCollisionShape(lv, p.below()), Direction.UP)) continue;
+                        AABB there = e.getBoundingBox().move(x + 0.5 - e.getX(), y - e.getY(), z + 0.5 - e.getZ());
+                        if (there.intersects(box)) continue;
+                        if (!lv.noCollision(e, there.deflate(0.05))) continue;
+                        e.teleportTo(x + 0.5, y, z + 0.5);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /** Tower sections stand on the section below and catch arms hang on a section, so the tower goes up bottom first. */

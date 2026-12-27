@@ -24,7 +24,7 @@ public final class StoreClient {
     static boolean messageOk = true;
 
     public static void registerApp() {
-        TabletApps.add(25, "machines", "Machines", 0xFF0E7490,
+        TabletApps.add(24, "machines", "Machines", 0xFF0E7490,
                 () -> { var it = Machines.MACHINE_ITEMS.get(MachineType.CNC_LATHE); return it == null ? ItemStack.EMPTY : new ItemStack(it.get()); },
                 StoreClient::openScreen, () -> 0);
     }

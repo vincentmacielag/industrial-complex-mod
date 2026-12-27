@@ -50,7 +50,7 @@ public abstract class LandVehicle extends VehicleBase {
         double grip = grounded ? grip() : 0.97;
         lx *= grip; lz *= grip;
         double spd = Math.abs(s) / max;
-        float turn = (float) (-steer * turnRate() * Math.min(1.0, 0.18 + spd * 5.0) * (0.55 + 0.45 * Math.min(1.0, (1.0 - spd) + 0.3)) * (s < -0.01 ? -1 : 1));
+        float turn = (float) (-steer * turnRate() * Math.min(1.0, 0.45 + spd * 4.5) * (0.55 + 0.45 * Math.min(1.0, (1.0 - spd) + 0.3)) * (s < -0.01 ? -1 : 1));
         if (grounded) { yaw += turn; setYRot(yaw); }
         steerTarget = Mth.clamp(-steer, -1, 1);
         hx = -Math.sin(yaw * Mth.DEG_TO_RAD); hz = Math.cos(yaw * Mth.DEG_TO_RAD);

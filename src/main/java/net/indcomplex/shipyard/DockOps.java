@@ -44,7 +44,7 @@ public final class DockOps {
         return any ? f : 1;
     }
     static double rate(DockDef d, DockData.State st) {
-        if (Warships.is(st.ship)) return 1.0 + 3.0 * Math.min(st.welders, d.maxWelders) + Warships.TRADE_RATE * st.crew.getOrDefault(Warships.trade(st.stage).id, 0);
+        if (Warships.is(st.ship)) return 1.0 + 3.0 * Math.min(st.welders, d.maxWelders) + Warships.TRADE_RATE * st.crew.getOrDefault(Warships.tradeFor(st.ship, st.stage).id, 0);
         return 1.0 + 3.0 * Math.min(st.welders, d.maxWelders);
     }
 
@@ -55,12 +55,38 @@ public final class DockOps {
         if (active(st)) return "A ship is already on the slip.";
         if (st.phase != DockData.DRY) return "The basin must be dry (pump out first).";
         net.indcomplex.economy.ContractBoard.Contract deal = null;
+        int subLockToApply = 0;
         if (Warships.is(typeId)) {
             if (!Warships.on()) return ShipTypes.OFF;
+            if (Warships.isSub(typeId)) {
+                int reqBloc = Warships.subBloc(typeId);
+                var cyd = net.indcomplex.turnkey.yard.CoastalYardData.get(lv);
+                var ce = cyd.yards.get(d.id);
+                if (st.subBloc == 0 && ce != null && ce.subBloc != 0) {
+                    st.subBloc = ce.subBloc;
+                    DockData.get(lv).setDirty();
+                }
+                if (st.subBloc != 0 && st.subBloc != reqBloc) {
+                    return "This shipyard is locked to " + (st.subBloc > 0 ? "Western" : "Eastern") + " submarines only. You cannot build opposing-bloc submarines here.";
+                }
+                String subNo = YardDeals.missingSubStartGear(lv, d);
+                if (subNo != null) return subNo;
+                if (st.subBloc == 0) subLockToApply = reqBloc;
+            }
             deal = YardDeals.waiting(lv, d, p, typeId);
             if (deal == null && !YardHook.can(typeId)) return "No country has ordered one from you. Sign an order first on the Tablet: My Company, your shipyard.";
-            String no = YardDeals.missingGear(lv, d, 0);
+            String no = YardDeals.missingGear(lv, d, typeId, 0);
             if (no != null) return no;
+        }
+        if (subLockToApply != 0) {
+            st.subBloc = subLockToApply;
+            var cyd = net.indcomplex.turnkey.yard.CoastalYardData.get(lv);
+            var ce = cyd.yards.get(d.id);
+            if (ce != null && ce.subBloc == 0) {
+                ce.subBloc = subLockToApply;
+                cyd.setDirty();
+            }
+            p.sendSystemMessage(Component.literal(d.name + ": Nuclear Submarine Program permanently locked to " + Warships.blocName(subLockToApply) + " ONLY."));
         }
         if (st.pause == 1) st.pause = 0;   // 040 parity2: a ship started by hand is meant to be built
         st.ship = typeId; st.shape = ShipModel.SHAPE; st.stage = 0; st.work = 0; st.placed = 0; st.delivered.clear(); st.extras.clear(); st.pending = "";

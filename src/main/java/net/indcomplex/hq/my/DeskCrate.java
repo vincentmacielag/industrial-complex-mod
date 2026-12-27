@@ -59,25 +59,57 @@ final class DeskCrate {
 
     /** The facility's crate this player's goods can go into, in reach of one of its machines; only = this one or none (-1 = the nearest). One that is not loaded is taken only by that name. */
     static BlockPos near(MinecraftServer s, Desk d, UUID who, long only) {
+        return near(s, d, who, only, null);
+    }
+
+    /** Plant-aware crate lookup: measures distance to this plant's machines (falling back to all machines in the desk box) and prefers crates with free space. */
+    static BlockPos near(MinecraftServer s, Desk d, UUID who, long only, Plant plant) {
         if (d.crates.isEmpty()) return null;
         ServerLevel ow = s.overworld();
         Claim home = PlantDesk.home(s, d);
         if (home == null) return null;
+        List<ShopRegistry.Rec> targets = new ArrayList<>();
+        if (plant != null && d.box != null && d.box.length == 4) {
+            targets.addAll(net.indcomplex.chips.FabCrew.machines(s, plant, d.box[0], d.box[1], d.box[2], d.box[3]));
+        }
+        if (targets.isEmpty() && d.box != null && d.box.length == 4) {
+            for (ShopRegistry.Rec r : ShopRegistry.get(s).recs.values()) {
+                if ("minecraft:overworld".equals(r.dim) && r.pos.getX() >= d.box[0] && r.pos.getZ() >= d.box[1]
+                        && r.pos.getX() <= d.box[2] && r.pos.getZ() <= d.box[3]) targets.add(r);
+            }
+        }
         BlockPos best = null;
+        boolean bestRoom = false;
         double far = Double.MAX_VALUE;
         for (long k : d.crates.keySet()) {
             if (only != -1 && k != only) continue;
             BlockPos at = BlockPos.of(k);
             boolean loaded = ChunkGate.has(ow, at);
             if (!loaded && only == -1) continue;
-            if (loaded && !(ow.getBlockEntity(at) instanceof ShipCrateBE c && PlantDesk.ours(s, c, home) && net.indcomplex.business.Business.canUse(who, c.owner))) continue;
-            for (ShopRegistry.Rec r : ShopRegistry.get(s).recs.values()) {
-                if (!"minecraft:overworld".equals(r.dim) || r.pos.getX() < d.box[0] || r.pos.getZ() < d.box[1] || r.pos.getX() > d.box[2] || r.pos.getZ() > d.box[3]) continue;
+            boolean room = true;
+            if (loaded) {
+                if (!(ow.getBlockEntity(at) instanceof ShipCrateBE c && PlantDesk.ours(s, c, home) && net.indcomplex.business.Business.canUse(who, c.owner))) continue;
+                room = hasRoom(c);
+            }
+            for (ShopRegistry.Rec r : targets) {
+                if (!reaches(ow, at, r.pos)) continue;
                 double far2 = r.pos.distSqr(at);
-                if (far2 < far && reaches(ow, at, r.pos)) { far = far2; best = at; }
+                if (best == null || (room && !bestRoom) || (room == bestRoom && far2 < far)) {
+                    far = far2;
+                    best = at;
+                    bestRoom = room;
+                }
             }
         }
         return best;
+    }
+
+    private static boolean hasRoom(ShipCrateBE c) {
+        for (int i = 0; i < c.getContainerSize(); i++) {
+            var st = c.getItem(i);
+            if (st.isEmpty() || st.getCount() < st.getMaxStackSize()) return true;
+        }
+        return false;
     }
 
     /** As the planner counts storage: anywhere on the machine's own plot, else within its range. */
@@ -106,11 +138,14 @@ final class DeskCrate {
         if (cost <= 0) return "Shipping Crates are not sold on this server.";
         if (cost > shown) return "The price changed. Look at the page again.";
         PlantDesk.scan(s, d);
-        for (long k : d.crates.keySet()) for (ShopRegistry.Rec r : machines(p, q))
-            if (reaches(ow, BlockPos.of(k), r.pos)) return "A Shipping Crate already stands by the machines, at " + BlockPos.of(k).getX() + ", " + BlockPos.of(k).getZ() + ".";
-        if (machines(p, q).isEmpty()) return "No machine of yours stands here yet. Set up a machine first.";
+        List<ShopRegistry.Rec> macs = machines(p, q);
+        for (long k : d.crates.keySet()) for (ShopRegistry.Rec r : macs) {
+            boolean close = q.plant != null ? BlockPos.of(k).closerThan(r.pos, OrderManager.RANGE) : reaches(ow, BlockPos.of(k), r.pos);
+            if (close) return "A Shipping Crate already stands by the machines, at " + BlockPos.of(k).getX() + ", " + BlockPos.of(k).getZ() + ".";
+        }
+        if (macs.isEmpty()) return "No machine of yours stands here yet. Set up a machine first.";
         List<MultiblockBlockEntity> at = new ArrayList<>();
-        for (ShopRegistry.Rec r : machines(p, q)) if (ChunkGate.has(ow, r.pos) && ow.getBlockEntity(r.pos) instanceof MultiblockBlockEntity m) at.add(m);
+        for (ShopRegistry.Rec r : macs) if (ChunkGate.has(ow, r.pos) && ow.getBlockEntity(r.pos) instanceof MultiblockBlockEntity m) at.add(m);
         if (at.isEmpty()) return "Nobody is near the machines. Go there and press again.";
         if (!Payer.within(p, cost)) return "That is more than you may spend for the company.";
         if (Hooks.balance.balance(p) < cost) return "Not enough money: a Shipping Crate costs " + Money.fmt(cost) + ".";
@@ -133,6 +168,10 @@ final class DeskCrate {
     }
 
     private static List<ShopRegistry.Rec> machines(ServerPlayer p, Places.Place q) {
+        if (q.plant != null) {
+            List<ShopRegistry.Rec> own = Floor.machines(p, q, q.plant);
+            if (!own.isEmpty()) return own;
+        }
         List<ShopRegistry.Rec> out = new ArrayList<>();
         for (Plant x : Plant.values()) for (ShopRegistry.Rec r : Floor.machines(p, q, x)) if (!out.contains(r)) out.add(r);
         if (!out.isEmpty()) return out;

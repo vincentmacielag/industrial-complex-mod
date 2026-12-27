@@ -222,20 +222,29 @@ final class Stepper {
         }
         if (s.cursor < cols.size()) return null;
         if (s.left.length > 0) {
-            int[] still = new int[s.left.length];
-            int n = 0;
-            Entity first = null;
-            for (int k : s.left) {
-                int[] c = cols.get(k);
-                if (!run.ready(c[0] - 16, c[1] - 16, c[0] + 16, c[1] + 16) || !run.entities(c[0], c[1], c[0], c[1])) return null;
-                Entity e = column(run, o, m, s, c);
-                if (e == null) continue;
-                still[n++] = k;
-                if (first == null) first = e;
+            if (o.flat()) {
+                // Free plot flattening: attempt any loaded leftover columns once, then finish instead of locking the plot at 100% done forever
+                for (int k : s.left) {
+                    int[] c = cols.get(k);
+                    if (run.ready(c[0] - 16, c[1] - 16, c[0] + 16, c[1] + 16) && run.entities(c[0], c[1], c[0], c[1])) column(run, o, m, s, c);
+                }
+                s.left = new int[0];
+            } else {
+                int[] still = new int[s.left.length];
+                int n = 0;
+                Entity first = null;
+                for (int k : s.left) {
+                    int[] c = cols.get(k);
+                    if (!run.ready(c[0] - 16, c[1] - 16, c[0] + 16, c[1] + 16) || !run.entities(c[0], c[1], c[0], c[1])) return null;
+                    Entity e = column(run, o, m, s, c);
+                    if (e == null) continue;
+                    still[n++] = k;
+                    if (first == null) first = e;
+                }
+                s.left = Arrays.copyOf(still, n);
+                if (first != null) return "Waiting: " + first.getName().getString() + " at " + first.blockPosition().toShortString()
+                        + " is in the way of the " + name(s) + " work. Move it away and the crew carries on.";
             }
-            s.left = Arrays.copyOf(still, n);
-            if (first != null) return "Waiting: " + first.getName().getString() + " at " + first.blockPosition().toShortString()
-                    + " is in the way of the " + name(s) + " work. Move it away and the crew carries on.";
         }
         finishGround(run, o, s, cols);
         return null;
@@ -405,6 +414,13 @@ final class Stepper {
             if (side == s.rot) gateSite = s.siteId;
         }
         s.siteId = gateSite;
+    }
+
+    static void finishFlatNow(MinecraftServer server, Order o) {
+        for (Slot s : o.slots) {
+            if (s.state != Slot.State.DONE && s.state != Slot.State.SKIPPED) { s.left = new int[0]; s.state = Slot.State.DONE; s.waiting = ""; }
+        }
+        finishOrder(server, o);
     }
 
     private static void finishOrder(MinecraftServer server, Order o) {

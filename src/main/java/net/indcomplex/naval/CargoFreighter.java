@@ -36,6 +36,11 @@ import net.minecraft.world.phys.Vec3;
 /** Slow bulk freighter: bridge seats, 54-slot cargo hold, deck containers that show when the hold has cargo. */
 public class CargoFreighter extends ShipBase {
     private static final EntityDataAccessor<Integer> STACKS = SynchedEntityData.defineId(CargoFreighter.class, EntityDataSerializers.INT);
+    private static final EntityDataAccessor<Long> IN_DOORS = SynchedEntityData.defineId(CargoFreighter.class, EntityDataSerializers.LONG);
+    public final net.indcomplex.naval.inside.Inside inside = new net.indcomplex.naval.inside.Inside(this);
+    @Override public net.indcomplex.naval.inside.Inside inside() { return inside; }
+    @Override public long inDoors() { return entityData.get(IN_DOORS); }
+    @Override public void inDoors(long bits) { entityData.set(IN_DOORS, bits); }
     public final HoldContainer hold = new HoldContainer(this);
     /** client: crane/anchor idle animation phase */
     public float prevX, prevZ;
@@ -58,7 +63,7 @@ public class CargoFreighter extends ShipBase {
 
     public CargoFreighter(EntityType<? extends CargoFreighter> type, Level level) { super(type, level); }
 
-    @Override protected void defineSynchedData(SynchedEntityData.Builder b) { super.defineSynchedData(b); b.define(STACKS, 0); }
+    @Override protected void defineSynchedData(SynchedEntityData.Builder b) { super.defineSynchedData(b); b.define(STACKS, 0).define(IN_DOORS, 0L); }
     public int stacks() { return entityData.get(STACKS); }
     void updateStacks() {
         if (level().isClientSide) return;
@@ -72,15 +77,28 @@ public class CargoFreighter extends ShipBase {
     @Override public double maxSpeed() { return 0.27; }
     @Override public double accel() { return 0.0055; }
     @Override public double turnRate() { return 1.25; }
-    public static final double K = 3.5;
-    @Override protected double draft() { return 0.8 * K; }
+    public static final double K = 1.0;
+    @Override protected double draft() { return 2.8; }
     @Override public int maxSeats() { return 2; }
-    @Override protected double halfLength() { return 7.0 * K; }
+    @Override protected double halfLength() { return 25.0; }
     @Override public float hornPitch() { return 0.6f; }
     @Override public Item shipItem() { return Naval.CARGO_FREIGHTER_ITEM.get(); }
     @Override protected int wreckPlates() { return 12; }
 
-    @Override protected Vec3 seatOffset(int i) { return new Vec3(i == 0 ? -0.55 : 0.55, 4.35, -5.3).scale(K); }
+    @Override protected Vec3 seatOffset(int i) { return new Vec3(i == 0 ? -1.2 : 1.2, 12.15, -13.0); }
+
+    @Override public void tick() {
+        super.tick();
+        inside.tick();
+    }
+
+    @Override public InteractionResult interact(Player player, InteractionHand hand) {
+        if (hand == InteractionHand.MAIN_HAND && !player.isSecondaryUseActive()) {
+            int at = inside.looks(player);
+            if (at <= net.indcomplex.naval.inside.Inside.NOTHING) return inside.use(player, hand, at);
+        }
+        return super.interact(player, hand);
+    }
 
     @Override protected void onWreck(ServerLevel sl) { Containers.dropContents(sl, blockPosition(), hold); }
 
@@ -114,10 +132,12 @@ public class CargoFreighter extends ShipBase {
     @Override protected void addAdditionalSaveData(CompoundTag t) {
         super.addAdditionalSaveData(t);
         t.put("Hold", hold.createTag(registryAccess()));
+        inside.save(t);
     }
     @Override protected void readAdditionalSaveData(CompoundTag t) {
         super.readAdditionalSaveData(t);
         if (t.contains("Hold", 9)) hold.fromTag(t.getList("Hold", 10), registryAccess());
         updateStacks();
+        inside.load(t);
     }
 }

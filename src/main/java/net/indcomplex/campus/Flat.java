@@ -418,8 +418,17 @@ public final class Flat {
         d.setDirty();
     }
 
-    /** Now and then: land that was sold is left at once, and what waited for flat ground goes on for whoever is here. */
+    /** Now and then: land that was sold is left at once, stuck 100%-done flat orders finish immediately, and what waited for flat ground goes on for whoever is here. */
     static void tick(MinecraftServer server, CampusData d) {
+        for (Order o : List.copyOf(d.orders.values())) if (o.open() && o.flat() && o.state == Order.State.ACTIVE && !o.slots.isEmpty()) {
+            boolean allAtEnd = true;
+            for (Slot s : o.slots) {
+                if (s.state == Slot.State.DONE || s.state == Slot.State.SKIPPED) continue;
+                long total = (long) (s.x1 - s.x0 + 1) * (s.z1 - s.z0 + 1);
+                if (s.cursor < total) { allAtEnd = false; break; }
+            }
+            if (allAtEnd) { Stepper.finishFlatNow(server, o); continue; }
+        }
         for (Order o : List.copyOf(d.orders.values())) if (o.open() && o.flat() && !Stepper.ownsStill(server.overworld(), o)) {
             Claim c = Campus.claim(server, o.claimKind, o.claimId);
             if (c != null && Objects.equals(c.owner, o.account.player()) && o.state == Order.State.ACTIVE && o.slots.stream().anyMatch(s -> s.piece.startsWith("flatedge") && s.state != Slot.State.DONE && s.state != Slot.State.SKIPPED)) {

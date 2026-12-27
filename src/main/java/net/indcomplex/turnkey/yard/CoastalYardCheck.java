@@ -132,7 +132,7 @@ final class CoastalYardCheck {
                     valid.reason() + " depth=" + valid.avgDepth() + " water=" + valid.waterPct());
 
             // ---------------- 2. Step 1: Build Base Coastal Shipyard ----------------
-            EconData.get(sv).add(player.getUUID(), 45_000_000L, "check fund", Bank.day(sv));
+            EconData.get(sv).add(player.getUUID(), 85_000_000L, "check fund", Bank.day(sv));
             long preBuildBal = EconData.get(sv).balance(player.getUUID());
             CoastalYardBuilder.BuildOutcome built = CoastalYardBuilder.buildForPlayer(player, valid, "Check Naval Yard", CoastalYardSurvey.Tier.MEDIUM.price);
             builtEntry = built.entry();
@@ -159,10 +159,11 @@ final class CoastalYardCheck {
                         !blockedFit.ok() && !blockedHarbor.ok() && !blockedCtrlOp.ok(),
                         blockedFit.message() + " | " + blockedHarbor.message());
 
-                // ---------------- 3. Step 2: Add All 3 Modular Wings ----------------
+                // ---------------- 3. Step 2: Add All 4 Modular Wings (including Western Nuclear Sub Complex) ----------------
                 CoastalYardBuilder.BuildOutcome mfg = CoastalYardBuilder.addWingForPlayer(player, builtEntry, CoastalYardBuilder.Wing.MANUFACTURING, CoastalYardBuilder.Wing.MANUFACTURING.price);
                 CoastalYardBuilder.BuildOutcome port = CoastalYardBuilder.addWingForPlayer(player, builtEntry, CoastalYardBuilder.Wing.NAVAL_PORT, CoastalYardBuilder.Wing.NAVAL_PORT.price);
                 CoastalYardBuilder.BuildOutcome ctrl = CoastalYardBuilder.addWingForPlayer(player, builtEntry, CoastalYardBuilder.Wing.NAVAL_CONTROL, CoastalYardBuilder.Wing.NAVAL_CONTROL.price);
+                CoastalYardBuilder.BuildOutcome nuc = CoastalYardBuilder.addWingForPlayer(player, builtEntry, CoastalYardBuilder.Wing.NUCLEAR_SUB_HALL, CoastalYardBuilder.Wing.NUCLEAR_SUB_HALL.price, 1);
 
                 NavalData.Port navPort = NavalData.get(ow).nearest(builtEntry.harborPos, 4);
                 boolean hasHarbor = ow.getBlockState(builtEntry.harborPos).is(Naval.HARBOR_MASTER.get());
@@ -172,12 +173,12 @@ final class CoastalYardCheck {
                 boolean hasControlConsole = ow.getBlockState(dock.at(cb[0] + 4, (cb[2] + cb[3]) / 2 - 2, builtEntry.deckY + 1)).is(AirDefBlocks.STATION.get());
                 boolean hasRadarDome = !ow.getBlockState(dock.at((cb[0] + cb[1]) / 2, (cb[2] + cb[3]) / 2, builtEntry.deckY + 18)).isAir();
 
-                r.check("Step 2: All 3 modular wings build cleanly (Manufacturing, Naval Port, Naval Station Control Facility)",
-                        mfg.ok() && port.ok() && ctrl.ok()
-                                && builtEntry.wingManufacturing && builtEntry.wingNavalPort && builtEntry.wingNavalControl
+                r.check("Step 2: All 4 modular wings build cleanly (Manufacturing, Naval Port, Naval Control, Nuclear Sub Complex)",
+                        mfg.ok() && port.ok() && ctrl.ok() && nuc.ok()
+                                && builtEntry.wingManufacturing && builtEntry.wingNavalPort && builtEntry.wingNavalControl && builtEntry.wingNuclearSub && builtEntry.subBloc == 1
                                 && hasHarbor && hasPier && hasWeaponsFloor && hasControlConsole && hasRadarDome
                                 && navPort != null && navPort.playerPort && navPort.isOwnerOrMember(player.getUUID()),
-                        "mfg=" + mfg.ok() + " port=" + port.ok() + " ctrl=" + ctrl.ok() + " console=" + hasControlConsole + " dome=" + hasRadarDome);
+                        "mfg=" + mfg.ok() + " port=" + port.ok() + " ctrl=" + ctrl.ok() + " nuc=" + nuc.ok() + " console=" + hasControlConsole + " dome=" + hasRadarDome);
 
                 // ---------------- 4. Step 3: 1-Click Buy & Auto-Install Equipment ----------------
                 int eqOk = 0;
@@ -238,7 +239,7 @@ final class CoastalYardCheck {
 
                     ownShip.setHealth(ownShip.maxHealth() - 100f);
                     ownShip.setMissiles(0);
-                    BlockPos ammoChest = dock.at(-4, -(dock.hw + 18) - 3, builtEntry.deckY + 1);
+                    BlockPos ammoChest = dock.at(-4, -(dock.hw + 22) - 3, builtEntry.deckY + 1);
                     if (ow.getBlockEntity(ammoChest) instanceof ChestBlockEntity cbe) {
                         cbe.setItem(0, new ItemStack(Naval.ANTI_SHIP_MISSILE.get(), 4));
                         cbe.setChanged();

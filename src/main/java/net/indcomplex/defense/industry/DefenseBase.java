@@ -50,7 +50,7 @@ public final class DefenseBase {
         // ---- Existing items with updated recipes: frozen counter values (Section 5c #4) ----
         b.put("tank", 35_888L);
         b.put("apc", 30_000L);
-        b.put("armored_truck", 28_000L);
+        b.put("armored_truck", 22_000L);
         b.put("sentry_cram", 19_375L);
         b.put("sentry_bofors", 12_199L);
         b.put("sentry_5in", 36_000L);
@@ -114,6 +114,11 @@ public final class DefenseBase {
         b.put("jet_stealth_e", 140_000L);
         b.put("heli_attack_e", 33_000L);
         b.put("heli_transport_e", 23_000L);
+        b.put("bomber_stealth_w", 340_000L);
+        b.put("bomber_fast_w", 260_000L);
+        b.put("bomber_heavy_w", 210_000L);
+        b.put("bomber_fast_e", 230_000L);
+        b.put("bomber_heavy_e", 175_000L);
         BASE = Collections.unmodifiableMap(b);
 
         // ---- Dealer asking price & country contract base pay P (Sections 2 & 3) ----
@@ -123,7 +128,7 @@ public final class DefenseBase {
         p.put("tank_e", 80_000L);
         p.put("ifv_w", 66_000L);
         p.put("ifv_e", 59_000L);
-        p.put("apc", 30_000L);
+        p.put("apc", 38_000L);
         p.put("carrier_e", 27_000L);
         p.put("mrap_w", 24_000L);
         p.put("mrap_e", 21_000L);
@@ -141,8 +146,8 @@ public final class DefenseBase {
         p.put("aa_gun", 18_000L);
         p.put("aa_gun_e", 15_500L);
         // Missiles
-        p.put("interceptor_missile", 20_000L);
-        p.put("interceptor_e", 17_000L);
+        p.put("interceptor_missile", 28_000L);
+        p.put("interceptor_e", 24_000L);
         p.put("anti_ship_missile", 30_000L);
         p.put("anti_ship_missile_e", 26_000L);
         // Turrets (Section 3a & 3b)
@@ -174,6 +179,11 @@ public final class DefenseBase {
         p.put("heli_attack_e", 130_000L);
         p.put("transport_helicopter", 95_000L);
         p.put("heli_transport_e", 84_000L);
+        p.put("bomber_stealth_w", 3_200_000L);
+        p.put("bomber_fast_w", 2_200_000L);
+        p.put("bomber_heavy_w", 1_650_000L);
+        p.put("bomber_fast_e", 1_900_000L);
+        p.put("bomber_heavy_e", 1_350_000L);
         ASK_P = Collections.unmodifiableMap(p);
     }
 

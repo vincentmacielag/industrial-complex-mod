@@ -211,7 +211,44 @@ public final class Economy {
             for (int i = 0; i < n; i++) sd.newDay(sv, Math.max(sd.lastDay, 0) + 1, new java.util.HashMap<>(Contracts.AWARDS));
             return 1;
         }));
-        e.getDispatcher().register(Commands.literal("indc").requires(s -> s.hasPermission(2)).then(money).then(open).then(meet).then(rep).then(actCmd).then(closeCmd).then(fillCmd).then(bidAll).then(fillX).then(dockCmd).then(shipCmd).then(stocksCmd).then(divCmd).then(traderCmd).then(fbCmd));
+        var extendCmd = Commands.literal("econ_extend")
+                .then(Commands.argument("who", StringArgumentType.word())
+                .then(Commands.argument("minutes", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 1440)).executes(c -> {
+                    var sv = c.getSource().getServer();
+                    String who = StringArgumentType.getString(c, "who");
+                    int mins = com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(c, "minutes");
+                    long addTicks = mins * 1200L;
+                    java.util.UUID target = null;
+                    if (!who.equalsIgnoreCase("all")) {
+                        ServerPlayer online = sv.getPlayerList().getPlayerByName(who);
+                        if (online != null) target = online.getUUID();
+                        else {
+                            var prof = sv.getProfileCache() == null ? java.util.Optional.<com.mojang.authlib.GameProfile>empty() : sv.getProfileCache().get(who);
+                            if (prof.isPresent()) target = prof.get().getId();
+                            else {
+                                c.getSource().sendFailure(Component.literal("Unknown player: " + who));
+                                return 0;
+                            }
+                        }
+                    }
+                    ContractBoard b = ContractBoard.get(sv);
+                    var om = net.indcomplex.orders.OrderManager.get(sv);
+                    long now = Bank.now(sv);
+                    int count = 0;
+                    for (var k : b.contracts) {
+                        if (k.state != ContractBoard.S_AWARDED) continue;
+                        if (target != null && !target.equals(k.winner)) continue;
+                        k.deliverBy = Math.max(k.deliverBy, now) + addTicks;
+                        if (k.kind == ContractBoard.QUICK) k.closeAt = Math.max(k.closeAt, now) + addTicks;
+                        om.deadlineMoved(k.id, k.kind == ContractBoard.QUICK ? k.closeAt : k.deliverBy);
+                        count++;
+                    }
+                    b.setDirty();
+                    final int n = count;
+                    c.getSource().sendSuccess(() -> Component.literal("Extended " + n + " active contract(s) by " + mins + " min."), true);
+                    return n;
+                })));
+        e.getDispatcher().register(Commands.literal("indc").requires(s -> s.hasPermission(2)).then(money).then(open).then(meet).then(rep).then(actCmd).then(closeCmd).then(fillCmd).then(bidAll).then(fillX).then(dockCmd).then(shipCmd).then(stocksCmd).then(divCmd).then(traderCmd).then(fbCmd).then(extendCmd));
     }
 
     // ------------------------------------------------------------------ items

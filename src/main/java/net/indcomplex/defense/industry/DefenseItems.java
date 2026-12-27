@@ -51,17 +51,17 @@ public final class DefenseItems {
     // Missing item for existing CashTruck entity ("armored_truck")
     public static final DeferredItem<VehicleItem> ARMORED_TRUCK = Reg.item("armored_truck", p -> new VehicleItem(Vehicles.CASH_TRUCK, p), Reg.Tab.DEFENSE);
 
-    // Eastern tank & carrier (placeable via VehicleItem using Tank/APC entities) + new Western/Eastern ground units
-    public static final DeferredItem<VehicleItem> TANK_E = Reg.item("tank_e", p -> new VehicleItem(Tank.TANK, p), Reg.Tab.DEFENSE);
-    public static final DeferredItem<VehicleItem> CARRIER_E = Reg.item("carrier_e", p -> new VehicleItem(Vehicles.APC, p), Reg.Tab.DEFENSE);
+    // Eastern tank & carrier (placeable via DefenseUnitItem with synced modelId) + new Western/Eastern ground units
+    public static final DeferredItem<Item> TANK_E = unitAir("tank_e", "Eastern main battle tank (Tverd)", Tank.TANK, "indc_ground:tank_e");
+    public static final DeferredItem<Item> CARRIER_E = unitAir("carrier_e", "Eastern armored personnel carrier", Vehicles.APC, "indc_ground:carrier_e");
 
-    public static final DeferredItem<Item> IFV_W = unit("ifv_w", 1, "Western tracked fighting vehicle (Catamount)");
-    public static final DeferredItem<Item> IFV_E = unit("ifv_e", 1, "Eastern tracked fighting vehicle (Dornik)");
-    public static final DeferredItem<Item> MRAP_W = unit("mrap_w", 1, "Western armored patrol truck (Anvil)");
-    public static final DeferredItem<Item> MRAP_E = unit("mrap_e", 1, "Eastern armored patrol truck (Kamen)");
-    public static final DeferredItem<Item> SHORAD_W = unit("shorad_w", 1, "Western mobile air defense vehicle (Kingbird)");
-    public static final DeferredItem<Item> SHORAD_E = unit("shorad_e", 1, "Eastern tracked air defense vehicle (Strazhar)");
-    public static final DeferredItem<Item> LASER_W = unit("laser_w", 1, "Western directed-energy air defense vehicle (Lantern)");
+    public static final DeferredItem<Item> IFV_W = unitAir("ifv_w", "Western tracked fighting vehicle (Catamount IFV)", Vehicles.APC, "indc_ground:ifv_w");
+    public static final DeferredItem<Item> IFV_E = unitAir("ifv_e", "Eastern tracked fighting vehicle (Dornik IFV)", Vehicles.APC, "indc_ground:ifv_e");
+    public static final DeferredItem<Item> MRAP_W = unitAir("mrap_w", "Western armored patrol truck (Anvil MRAP)", Vehicles.APC, "indc_ground:mrap_w");
+    public static final DeferredItem<Item> MRAP_E = unitAir("mrap_e", "Eastern armored patrol truck (Kamen MRAP)", Vehicles.APC, "indc_ground:mrap_e");
+    public static final DeferredItem<Item> SHORAD_W = unitAir("shorad_w", "Western mobile air defense vehicle (Kingbird SHORAD)", Vehicles.APC, "indc_ground:shorad_w");
+    public static final DeferredItem<Item> SHORAD_E = unitAir("shorad_e", "Eastern tracked air defense vehicle (Strazhar SHORAD)", Vehicles.APC, "indc_ground:shorad_e");
+    public static final DeferredItem<Item> LASER_W = unitAir("laser_w", "Western directed-energy air defense vehicle (Lantern DE-SHORAD)", Vehicles.APC, "indc_ground:laser_w");
 
     // Eastern air defense, missiles, shoulder launcher, and heavy mount
     public static final DeferredItem<Item> INTERCEPTOR_E = unit("interceptor_e", 8, "Eastern long-range air defense interceptor");
@@ -74,17 +74,27 @@ public final class DefenseItems {
     public static final DeferredItem<Item> RADAR_DISH_E = unit("radar_dish_e", 1, "Eastern early-warning radar dish");
     public static final DeferredItem<Item> AA_GUN_E = unit("aa_gun_e", 1, "Eastern twin-barrel anti-aircraft gun");
 
-    // Western & Eastern aircraft items (Section 2d)
-    public static final DeferredItem<Item> JET_LIGHT_W = unit("jet_light_w", 1, "Western light multirole fighter (Redtail)");
-    public static final DeferredItem<Item> JET_LIGHT_E = unit("jet_light_e", 1, "Eastern light interceptor fighter (Vetra)");
-    public static final DeferredItem<Item> JET_MEDIUM_E = unit("jet_medium_e", 1, "Eastern twin-engine heavy fighter (Grozna)");
-    public static final DeferredItem<Item> JET_STRIKE_W = unit("jet_strike_w", 1, "Western stealth strike fighter (Halberd)");
-    public static final DeferredItem<Item> JET_STEALTH_E = unit("jet_stealth_e", 1, "Eastern stealth interceptor (Cernik)");
-    public static final DeferredItem<Item> HELI_ATTACK_E = unit("heli_attack_e", 1, "Eastern armored attack helicopter");
-    public static final DeferredItem<Item> HELI_TRANSPORT_E = unit("heli_transport_e", 1, "Eastern heavy transport helicopter");
+    public static final DeferredItem<Item> JET_LIGHT_W = unitAir("jet_light_w", "Western light multirole fighter (F-16C)", Vehicles.JET, "indc_air:jet_light_w");
+    public static final DeferredItem<Item> JET_LIGHT_E = unitAir("jet_light_e", "Eastern light interceptor fighter (MiG-29)", Vehicles.JET, "indc_air:jet_light_e");
+    public static final DeferredItem<Item> JET_MEDIUM_E = unitAir("jet_medium_e", "Eastern twin-engine heavy fighter (Su-27)", Vehicles.JET, "indc_air:jet_medium_e");
+    public static final DeferredItem<Item> JET_STRIKE_W = unitAir("jet_strike_w", "Western stealth strike fighter (F-35A)", Vehicles.STEALTH, "indc_air:jet_strike_w");
+    public static final DeferredItem<Item> JET_STEALTH_E = unitAir("jet_stealth_e", "Eastern stealth interceptor (J-20)", Vehicles.STEALTH, "indc_air:jet_stealth_e");
+    public static final DeferredItem<Item> HELI_ATTACK_E = unitAir("heli_attack_e", "Eastern armored attack helicopter", Vehicles.ATTACK_HELI, "indc_air:heli_attack_e");
+    public static final DeferredItem<Item> HELI_TRANSPORT_E = unitAir("heli_transport_e", "Eastern heavy transport helicopter", Vehicles.TRANSPORT_HELI, "indc_air:heli_transport_e");
+
+    public static final DeferredItem<Item> BOMBER_STEALTH_W = unitAir("bomber_stealth_w", "Western flying-wing stealth strategic bomber (B-2 Spirit)", Vehicles.STEALTH, "indc_air:bomber_stealth_w");
+    public static final DeferredItem<Item> BOMBER_FAST_W = unitAir("bomber_fast_w", "Western variable-sweep supersonic bomber (B-1B Lancer)", Vehicles.JET, "indc_air:bomber_fast_w");
+    public static final DeferredItem<Item> BOMBER_HEAVY_W = unitAir("bomber_heavy_w", "Western long-range heavy strategic bomber (B-52H)", Vehicles.JET, "indc_air:bomber_heavy_w");
+    public static final DeferredItem<Item> BOMBER_FAST_E = unitAir("bomber_fast_e", "Eastern supersonic heavy bomber (Tu-160)", Vehicles.JET, "indc_air:bomber_fast_e");
+    public static final DeferredItem<Item> BOMBER_HEAVY_E = unitAir("bomber_heavy_e", "Eastern turboprop strategic bomber (Tu-95)", Vehicles.JET, "indc_air:bomber_heavy_e");
 
     private static DeferredItem<Item> unit(String id, int stack, String desc) {
-        DeferredItem<Item> it = Reg.item(id, p -> new DefenseUnitItem(desc, p.stacksTo(stack)), Reg.Tab.DEFENSE);
+        DeferredItem<Item> it = Reg.item(id, p -> new DefenseUnitItem(desc, null, null, p.stacksTo(stack)), Reg.Tab.DEFENSE);
+        UNITS.put(id, it);
+        return it;
+    }
+    private static DeferredItem<Item> unitAir(String id, String desc, java.util.function.Supplier<? extends net.minecraft.world.entity.EntityType<? extends net.indcomplex.vehicles.VehicleBase>> type, String airTag) {
+        DeferredItem<Item> it = Reg.item(id, p -> new DefenseUnitItem(desc, type, airTag, p.stacksTo(1)), Reg.Tab.DEFENSE);
         UNITS.put(id, it);
         return it;
     }
@@ -101,9 +111,43 @@ public final class DefenseItems {
 
     public static final class DefenseUnitItem extends Item {
         private final String desc;
-        DefenseUnitItem(String desc, Properties p) { super(p); this.desc = desc; }
+        private final java.util.function.Supplier<? extends net.minecraft.world.entity.EntityType<? extends net.indcomplex.vehicles.VehicleBase>> spawnType;
+        private final String spawnTag;
+        DefenseUnitItem(String desc, java.util.function.Supplier<? extends net.minecraft.world.entity.EntityType<? extends net.indcomplex.vehicles.VehicleBase>> spawnType, String spawnTag, Properties p) {
+            super(p); this.desc = desc; this.spawnType = spawnType; this.spawnTag = spawnTag;
+        }
         @Override public void appendHoverText(ItemStack s, TooltipContext c, List<Component> tip, TooltipFlag f) {
             tip.add(Component.literal(desc).withStyle(ChatFormatting.GRAY));
+        }
+        @Override public net.minecraft.world.InteractionResultHolder<ItemStack> use(net.minecraft.world.level.Level level, net.minecraft.world.entity.player.Player player, net.minecraft.world.InteractionHand hand) {
+            ItemStack stack = player.getItemInHand(hand);
+            if (spawnType == null) return super.use(level, player, hand);
+            var hit = getPlayerPOVHitResult(level, player, net.minecraft.world.level.ClipContext.Fluid.NONE);
+            if (hit.getType() == net.minecraft.world.phys.HitResult.Type.MISS) return net.minecraft.world.InteractionResultHolder.pass(stack);
+            if (!level.isClientSide) {
+                var v = spawnType.get().create(level);
+                if (v == null) return net.minecraft.world.InteractionResultHolder.fail(stack);
+                var p = hit.getLocation();
+                v.moveTo(p.x, p.y + 0.05, p.z, player.getYRot(), 0);
+                for (int i = 0; i < 4 && !level.noCollision(v, v.getBoundingBox().deflate(0.05)); i++) v.moveTo(p.x, v.getY() + 0.5, p.z, player.getYRot(), 0);
+                if (!level.noCollision(v, v.getBoundingBox().deflate(0.05))) return net.minecraft.world.InteractionResultHolder.fail(stack);
+                if (spawnTag != null && !spawnTag.isEmpty()) {
+                    v.addTag(spawnTag);
+                    int col = spawnTag.indexOf(':');
+                    v.setModelId(col >= 0 ? spawnTag.substring(col + 1) : spawnTag);
+                }
+                float h = VehicleItem.storedHealth(stack);
+                if (h >= 0) v.setHealth(h);
+                var data = stack.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA);
+                if (data != null && data.copyTag().getBoolean("Army")) v.addTag(net.indcomplex.vehicles.VehicleBase.ARMY_TAG);
+                v.onPlaced(player);
+                v.defenseOrigin = DefenseOrigin.originOf(stack);
+                level.addFreshEntity(v);
+                level.gameEvent(player, net.minecraft.world.level.gameevent.GameEvent.ENTITY_PLACE, p);
+                if (!player.getAbilities().instabuild) stack.shrink(1);
+            }
+            player.awardStat(net.minecraft.stats.Stats.ITEM_USED.get(this));
+            return net.minecraft.world.InteractionResultHolder.sidedSuccess(stack, level.isClientSide);
         }
     }
 }

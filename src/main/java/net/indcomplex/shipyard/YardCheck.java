@@ -113,6 +113,16 @@ public final class YardCheck {
     }
 
     private static void first(Checks.Report r, ServerLevel lv, ServerPlayer p, DockDef d) {
+        YardHook.Fleet prevFleet = YardHook.fleet;
+        YardHook.fleet = null;
+        try {
+            firstBody(r, lv, p, d);
+        } finally {
+            YardHook.fleet = prevFleet;
+        }
+    }
+
+    private static void firstBody(Checks.Report r, ServerLevel lv, ServerPlayer p, DockDef d) {
         var s = r.server; DockData.State st = DockData.get(lv).st(ID);
         setCash(p, 30_000_000);
         r.check("no order: the keel is refused", String.valueOf(DockOps.start(lv, d, st, SHIP, p)).contains("ordered") && st.ship.isEmpty());
@@ -203,7 +213,8 @@ public final class YardCheck {
             @Override public boolean exists(String id) { return true; }
             @Override public boolean deliver(ServerLevel l, BlockPos at, float yaw, String id, java.util.UUID owner) { if (room[0]) out[0]++; return room[0]; }
         };
-        r.check("each country sells only its own types", YardDeals.sold("valemont").size() == 3 && YardDeals.sold("verdant").isEmpty());
+        r.check("each country sells only its own types", YardDeals.sold("valemont").size() >= 3 && YardDeals.sold("valemont").stream().allMatch(w -> w.maker().equals("valemont"))
+                && YardDeals.sold("verdant").stream().allMatch(w -> w.maker().equals("verdant")) && YardDeals.sold("brinehold").isEmpty());
         lv.getChunk(d.at(14 + ShipTypes.get(SHIP).len() / 2, 0, 0));
         String full = YardDeals.buy(lv, d, p, SHIP);
         r.check("no room for the ship: the money comes back", full != null && cash(p) == 39_000_000, full);

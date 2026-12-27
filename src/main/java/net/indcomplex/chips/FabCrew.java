@@ -123,6 +123,19 @@ public final class FabCrew {
             for (String path : p.products) todo.add(BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", path)));
             Set<Item> seen = new HashSet<>();
             Set<String> out = new HashSet<>();
+            if (p == FabRole.Plant.CHIP) {
+                for (ChipJobs.Family f : ChipJobs.FAMILIES) todo.add(ChipJobs.lookup(ChipJobs.chipId(f.id())));
+                todo.add(ChipJobs.lookup("silicon_wafer"));
+                todo.add(ChipJobs.lookup("accelerator_card"));
+                for (String cid : net.indcomplex.clients.avionics.Avionics.CHIPS) todo.add(ChipJobs.lookup(cid));
+                for (FabRole r : FabRole.Plant.CHIP.roles()) {
+                    for (String ex : r.extra) {
+                        out.add(ex);
+                        Job ej = Jobs.get(ex);
+                        if (ej != null) todo.add(ej.output().get().asItem());
+                    }
+                }
+            }
             while (!todo.isEmpty()) {
                 Item item = todo.pop();
                 if (!seen.add(item)) continue;
@@ -151,9 +164,8 @@ public final class FabCrew {
         boolean own = r.owns(pm.machineType());
         if (!own && !r.helps(pm.machineType().kind)) return null;
         if (!own && r.plant.roles().stream().anyMatch(o -> o.owns(pm.machineType()))) return null;   // a colleague's own machine is never anyone's side job
-        if ((r.plant == FabRole.Plant.ARMOR || r.plant == FabRole.Plant.WEAPONS) && own) return Set.of();   // 043 defense_industry: plant specialists run all jobs on their owned defense machines
+        if (own) return Set.of();   // plant specialists run every valid job on their dedicated machines
         if (r == FabRole.WP_TEST && pm.isLab()) return Set.of();
-        if (r.plant == FabRole.Plant.COMPUTER && own) return Set.of();   // computer/electronics line specialists run all jobs on their owned machines (servers, AI servers, mission computers, boards)
         Set<String> chain = chain(r.plant);
         for (Job j : pm.jobs()) if (chain.contains(j.id())) return chain;
         return null;
@@ -164,15 +176,23 @@ public final class FabCrew {
         int[] s = n.getPersistentData().getIntArray(SITE);
         if (role == null || s.length != 4 || !on()) { gone(n); n.fabSeen = true; return; }
         boolean far = false;
+        OrderManager om = OrderManager.get(sl.getServer());
         List<IndustrialNpc> others = Triggers.hired(sl.getServer());
-        List<AutomatonEntity> robots = Triggers.robotsNow(sl.getServer(), n.owner());
+        List<AutomatonEntity> robots = Triggers.robotsNow(sl.getServer(), n.owner()).stream()
+                .filter(a -> a.mode() == AutomatonEntity.Mode.TEND && om.worksOnOrders(a.getUUID())).toList();
         Set<BlockPos> his = new LinkedHashSet<>();
         Set<Object> support = new HashSet<>();   // one support machine is enough (other plants: one of each type)
         CompoundTag saved = n.getPersistentData().getCompound(JOBS);
         CompoundTag keep = new CompoundTag();
+        BlockPos origin = n.homePos() != null ? n.homePos() : n.blockPosition();
+        List<ShopRegistry.Rec> recs = new ArrayList<>();
         for (ShopRegistry.Rec r : ShopRegistry.get(sl.getServer()).recs.values()) {
             BlockPos at = r.pos;
-            if (!"minecraft:overworld".equals(r.dim) || at.getX() < s[0] || at.getZ() < s[1] || at.getX() > s[2] || at.getZ() > s[3]) continue;
+            if ("minecraft:overworld".equals(r.dim) && at.getX() >= s[0] && at.getZ() >= s[1] && at.getX() <= s[2] && at.getZ() <= s[3]) recs.add(r);
+        }
+        recs.sort(Comparator.comparingDouble(r -> r.pos.distSqr(origin)));
+        for (ShopRegistry.Rec r : recs) {
+            BlockPos at = r.pos;
             if (!ChunkGate.has(sl, at)) {
                 String key = Long.toString(at.asLong());
                 if (n.fab.containsKey(at)) his.add(at);
@@ -181,11 +201,17 @@ public final class FabCrew {
             }
             if (!(sl.getBlockEntity(at) instanceof ProductionMachineBlockEntity pm)) continue;
             Set<String> only = takes(role, pm);
-            if (only == null || !OrderManager.get(sl.getServer()).usable(n.owner(), r)) continue;
-            if (others.stream().anyMatch(o -> at.equals(o.machinePos())) || robots.stream().anyMatch(a -> a.machines.contains(at) || a.covers(at))) continue;
-            if (others.stream().anyMatch(o -> o != n && o.fab.containsKey(at)
-                    && (o.role().equals(n.role()) || plantOf(o) != role.plant))) continue;   // never two of one step, nor two crews
-            if (!ownMachine(role, pm) && !support.add(role.plant == FabRole.Plant.CHIP ? only : pm.machineType())) continue;
+            if (only == null || !om.usable(n.owner(), r)) continue;
+            boolean own = ownMachine(role, pm);
+            if (others.stream().anyMatch(o -> at.equals(o.machinePos()))
+                    || robots.stream().anyMatch(a -> own ? a.machines.contains(at) : a.machines.contains(at) || a.covers(at))) continue;
+            if (others.stream().anyMatch(o -> o != n && o.fab.containsKey(at))) continue;
+            if (!own && others.stream().anyMatch(o -> {
+                if (o == n || !n.owner().equals(o.owner()) || !worksAt(o, at.getX(), at.getZ(), at.getX(), at.getZ())) return false;
+                FabRole or = FabRole.of(o.role());
+                return or != null && !or.porter && ownMachine(or, pm);
+            })) continue;
+            if (role.plant == FabRole.Plant.CHIP && !own && !support.add(pm.machineType().kind)) continue;
             his.add(at);
             if (!n.fab.containsKey(at)) {
                 WorkerJob w = new WorkerJob(n, at, only.isEmpty() ? null : only);
@@ -439,18 +465,21 @@ public final class FabCrew {
         if (role == null || s.length != 4 || !(n.level() instanceof ServerLevel sl)) return "nothing to do here yet";
         String taken = "", crew = "", usable = "";
         boolean far = false;
+        OrderManager om = OrderManager.get(sl.getServer());
         List<IndustrialNpc> others = Triggers.hired(sl.getServer());
-        List<AutomatonEntity> robots = Triggers.robotsNow(sl.getServer(), n.owner());
+        List<AutomatonEntity> robots = Triggers.robotsNow(sl.getServer(), n.owner()).stream()
+                .filter(a -> a.mode() == AutomatonEntity.Mode.TEND && om.worksOnOrders(a.getUUID())).toList();
         for (ShopRegistry.Rec r : ShopRegistry.get(sl.getServer()).recs.values()) {
             BlockPos at = r.pos;
             if (!"minecraft:overworld".equals(r.dim) || at.getX() < s[0] || at.getZ() < s[1] || at.getX() > s[2] || at.getZ() > s[3]) continue;
             if (!ChunkGate.has(sl, at)) { far = true; continue; }
             if (!(sl.getBlockEntity(at) instanceof ProductionMachineBlockEntity pm) || takes(role, pm) == null) continue;
             String name = pm.machineType().display;
+            boolean own = ownMachine(role, pm);
             if (others.stream().anyMatch(o -> at.equals(o.machinePos()))) taken = "a machinist already runs the " + name + ". Let the machinist go, or let this worker go";
-            else if (robots.stream().anyMatch(a -> a.machines.contains(at) || a.covers(at))) taken = "a robot already runs the " + name + ". Give the robot other work, or let this worker go";
+            else if (robots.stream().anyMatch(a -> own ? a.machines.contains(at) : a.machines.contains(at) || a.covers(at))) taken = "a robot already runs the " + name + ". Give the robot other work, or let this worker go";
             else if (others.stream().anyMatch(o -> o != n && o.fab.containsKey(at))) crew = "another worker already runs the " + name + ". One of the two is enough";
-            else usable = !OrderManager.get(sl.getServer()).usable(n.owner(), r) ? "the " + name + " belongs to somebody else. Buy one for this place" : "about to start at the " + name;
+            else usable = !om.usable(n.owner(), r) ? "the " + name + " belongs to somebody else. Buy one for this place" : "about to start at the " + name;
         }
         if (!usable.isEmpty()) return usable;
         if (!taken.isEmpty()) return taken;

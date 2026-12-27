@@ -71,7 +71,7 @@ final class CompanyPage {
                 for (Places.Place q : mine) {
                     List<String> crews = new ArrayList<>();
                     long day = 0;
-                    if (Floor.on()) for (var plant : net.indcomplex.chips.FabRole.Plant.values()) {
+                    if (Floor.on()) for (var plant : (q.plant != null ? new net.indcomplex.chips.FabRole.Plant[]{q.plant} : net.indcomplex.chips.FabRole.Plant.values())) {
                         var team = Floor.team(p, q, plant);
                         if (team.isEmpty()) continue;
                         crews.add(plant.title + " crew " + team.size() + " of " + plant.roles().size());

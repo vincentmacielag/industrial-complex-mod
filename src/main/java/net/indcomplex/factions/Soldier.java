@@ -101,6 +101,19 @@ public class Soldier extends PathfinderMob {
         if (role.equals("officer")) getAttribute(Attributes.MAX_HEALTH).setBaseValue(50);
         setHealth(getMaxHealth());
         if (role.equals("guard") || role.equals("officer") || role.equals("merchant")) restrictTo(home, role.equals("guard") ? 6 : 4);
+        equipDoctrineWeapon();
+    }
+
+    /** Equips armed soldiers with their country/alliance's authentic real-world service firearm. */
+    private void equipDoctrineWeapon() {
+        if (!armed()) return;
+        if (!getMainHandItem().isEmpty()) return;
+        var gt = FactionDoctrine.soldierWeapon(nation(), role(), Math.abs(getUUID().hashCode()));
+        var reg = net.indcomplex.defense.DefItems.GUNS.get(gt);
+        if (reg != null) {
+            setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, new net.minecraft.world.item.ItemStack(reg.get()));
+            setDropChance(net.minecraft.world.entity.EquipmentSlot.MAINHAND, 0f);
+        }
     }
 
     @Override protected void registerGoals() {
@@ -257,6 +270,7 @@ public class Soldier extends PathfinderMob {
         route.clear(); int[] r = t.getIntArray("Route");
         for (int i = 0; i + 2 < r.length; i += 3) route.add(new BlockPos(r[i], r[i + 1], r[i + 2]));
         if (role().equals("guard") || role().equals("officer") || role().equals("merchant")) restrictTo(home, role().equals("guard") ? 6 : 4);
+        equipDoctrineWeapon();
     }
     @Override public boolean removeWhenFarAway(double d) { return false; }
 }

@@ -29,7 +29,7 @@ public final class ShipClient {
 
     @SubscribeEvent
     public static void setup(FMLClientSetupEvent e) {
-        e.enqueueWork(() -> TabletApps.add(28, "shipping", "Parcels", 0xFFD97706,
+        e.enqueueWork(() -> TabletApps.add(28, "shipping", "Shipping", 0xFFD97706,
                 () -> new ItemStack(Items.CHEST_MINECART),
                 () -> { viaTablet = true; PacketDistributor.sendToServer(new ShipNet.Act("open", new CompoundTag())); },
                 () -> 0));

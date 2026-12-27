@@ -16,7 +16,7 @@ import net.minecraft.world.item.ItemStack;
 
 public final class InsideHook {
     private InsideHook() {}
-    public static boolean allowed(FleetShip s, Player p) { return NavyRules.allowed(s, p); }
+    public static boolean allowed(ShipBase s, Player p) { return NavyRules.allowed(s, p); }
     public static boolean open(FleetShip s, ServerPlayer p, int tab) { return s.ops.open(p, tab); }
     public static double turnRate(FleetShip s) { return s.turnRate(); }
     public static int crew(FleetShip s) { return s.ops.crew & 0x7F; }

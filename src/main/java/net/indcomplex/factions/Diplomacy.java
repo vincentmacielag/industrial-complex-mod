@@ -78,14 +78,12 @@ public final class Diplomacy {
         if (p.contains("ammo") || p.contains("shells")) return 9;
         if (p.contains("rpg") || p.contains("launcher") || p.contains("missile")) return 1800;
         if (p.contains("grenade")) return 140;
-        if (p.contains("sniper") || p.contains("lmg") || p.contains("assault") || p.contains("rail")) return 900;
-        if (p.contains("rifle") || p.contains("carbine") || p.contains("shotgun") || p.contains("pistol") || p.contains("smg")) return 480;
-        if (p.contains("ammo") || p.contains("shells")) return 9;
+        if (p.contains("sniper") || p.contains("lmg") || p.contains("machine_gun") || p.contains("anti_materiel") || p.contains("marksman") || p.contains("assault") || p.contains("rail")) return 900;
+        if (p.contains("rifle") || p.contains("carbine") || p.contains("shotgun") || p.contains("pistol") || p.contains("revolver") || p.contains("bullpup") || p.contains("smg")) return 480;
         if (p.contains("plate")) return 70;
         if (p.contains("steel")) return 30;
         return 14;
     }
-    private static final String[] GUNS = {"indcomplex:service_pistol", "indcomplex:carbine", "indcomplex:battle_rifle", "indcomplex:shotgun", "indcomplex:rail_rifle", "indcomplex:rpg_launcher", "indcomplex:frag_grenade", "indcomplex:smg", "indcomplex:assault_rifle", "indcomplex:sniper_rifle", "indcomplex:lmg"};
     private static final String[] AMMO = {"indcomplex:pistol_ammo", "indcomplex:rifle_ammo", "indcomplex:shotgun_shells"};
 
     static List<Contract> contracts(ServerPlayer p, String nation) {
@@ -109,7 +107,8 @@ public final class Diplomacy {
             String it = pick(r, supply); int n = 16 + r.nextInt(5) * 8;
             out.add(new Contract("supply", it, n, 900 + (int) (n * unit(it) * 1.3), false, "", 3));
         }
-        String gun = pickAllowed(p.server, nation, r, GUNS); int gn = gun.contains("grenade") ? 8 : 2 + r.nextInt(3);
+        String[] nationGuns = FactionDoctrine.smallArms(nation);
+        String gun = pickAllowed(p.server, nation, r, nationGuns); int gn = gun.contains("grenade") ? 8 : 2 + r.nextInt(3);
         out.add(new Contract("arms", gun, gn, 2500 + (int) (gn * unit(gun) * 1.35), false, "", 4));
         String am = pickAllowed(p.server, nation, r, AMMO); int an = 64 + 32 * r.nextInt(3);
         out.add(new Contract("arms", am, an, 2500 + (int) (an * unit(am) * 1.4), false, "", 3));
@@ -117,13 +116,13 @@ public final class Diplomacy {
             for (int i = 0; i < 2; i++) { String it = pick(r, supply); int n = 24 + r.nextInt(5) * 8; out.add(new Contract("citizen", it, n, 1500 + (int) (n * unit(it) * 1.6), false, "", 3)); }
         }
         if (war) {
-            String wg = pickAllowed(p.server, nation, r, GUNS); int wn = 4 + r.nextInt(4);
+            String wg = pickAllowed(p.server, nation, r, nationGuns); int wn = 4 + r.nextInt(4);
             out.add(new Contract("war", wg, wn, 6000 + (int) (wn * unit(wg) * 2.2), true, enemy, 8));
             String wa = pickAllowed(p.server, nation, r, AMMO); int wc = 128 + 64 * r.nextInt(3);
             out.add(new Contract("war", wa, wc, 6000 + (int) (wc * unit(wa) * 2.2), true, enemy, 6));
         }
         if (Sides.friend(p, nation) >= 2 && !nation.equals("sunreach")) {   // 043 sides: one big order a day for a partner of this side, never paying what a shop asks for the goods
-            String ag = pickAllowed(p.server, nation, r, GUNS); int an2 = ag.contains("grenade") ? 24 : 8 + r.nextInt(5);
+            String ag = pickAllowed(p.server, nation, r, nationGuns); int an2 = ag.contains("grenade") ? 24 : 8 + r.nextInt(5);
             out.add(new Contract("ally", ag, an2, 2500 + (int) (an2 * Math.min(unit(ag) * 1.35, net.indcomplex.economy.PriceRules.cap(ag, day))), false, "", 5));
         }
         return out;

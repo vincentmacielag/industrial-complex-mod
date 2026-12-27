@@ -57,13 +57,14 @@ public class CashTruck extends LandVehicle {
     @Override public double turnRate() { return 3.3; }
     @Override public float wheelRadiusPx() { return 7f; }
     @Override public int maxSeats() { return 2; }
-    @Override public boolean boardable() { return false; }
-    @Override public boolean controlsByPlayer() { return false; }
-    @Override public Item vehicleItem() { return Items_NONE; }
+    private boolean isHeistConvoy() { return !route.isEmpty() || dest != null || isLocked(); }
+    @Override public boolean boardable() { return !isHeistConvoy(); }
+    @Override public boolean controlsByPlayer() { return !isHeistConvoy(); }
+    @Override public Item vehicleItem() { return isHeistConvoy() ? Items_NONE : net.indcomplex.defense.industry.DefenseItems.ARMORED_TRUCK.get(); }
     private static final Item Items_NONE = net.minecraft.world.item.Items.AIR;
-    @Override public ItemStack getPickResult() { return ItemStack.EMPTY; }
-    @Override protected ItemStack wreckStack() { return ItemStack.EMPTY; }
-    @Override protected boolean packUp(Player p) { return false; }
+    @Override public ItemStack getPickResult() { return isHeistConvoy() ? ItemStack.EMPTY : new ItemStack(net.indcomplex.defense.industry.DefenseItems.ARMORED_TRUCK.get()); }
+    @Override protected ItemStack wreckStack() { return isHeistConvoy() ? ItemStack.EMPTY : super.wreckStack(); }
+    @Override protected boolean packUp(Player p) { return !isHeistConvoy() && super.packUp(p); }
     @Override public Container storage() { return vault; }
     @Override public float engineSoundPitch() { return 0.55f; }
     @Override public float hornPitch() { return 1.1f; }

@@ -39,6 +39,7 @@ public final class DeckPhysics {
         final Map<Integer, Double> aboard = new HashMap<>();
         final Set<UUID> noGrav = new HashSet<>();
         public int aboardCount() { return aboard.size(); }
+        public void forget(int id) { aboard.remove(id); }
     }
 
     // ---------------------------------------------------------------- frame maths
@@ -113,7 +114,7 @@ public final class DeckPhysics {
             double vy = e.getDeltaMovement().y;
             double ox = lp[0], oy = lp[1], oz = lp[2];
             float[][] solids = g.near(all, oz);
-            net.indcomplex.naval.inside.Inside rooms = g.inside != null && s instanceof FleetShip fs ? fs.inside : null;
+            net.indcomplex.naval.inside.Inside rooms = g.inside != null ? s.inside() : null;
             boolean standing = rooms != null ? rooms.move(g.inside, solids, e, lp, hw, h, vy) : resolve(solids, lp, hw, h, prevY, vy);
             boolean in = rooms != null && g.inside.indoors(lp);
             boolean climbing = false;

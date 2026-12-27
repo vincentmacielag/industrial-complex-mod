@@ -41,7 +41,7 @@ public final class Parts {
     static {
         for (String id : new String[]{"logic_chip", "memory_chip", "power_chip", "package_substrate", "display_panel", "control_deck", "monitor", "keyboard", "mouse"}) bought(id);
         // no creative tab: these three only have a use once the chip fab is in
-        for (String id : new String[]{"processor_chip", "ai_chip", "accelerator_card"}) ALL.put(id, Reg.ITEMS.registerSimpleItem(id));
+        for (String id : new String[]{"processor_chip", "ai_chip", "accelerator_card"}) bought(id);
     }
 
     private static DeferredItem<Item> bought(String id) {

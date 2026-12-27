@@ -118,14 +118,20 @@ final class Yards {
         private final boolean dry;   // only a question: nothing is remembered
         private final List<Pile> piles = new ArrayList<>();
         private final Map<BlockPos, Map<BlockPos, Boolean>> walks = new HashMap<>();
+        private final Map<BlockPos, Integer> lands = new HashMap<>();
         private BlockPos home, to;
+        private boolean driving;
+        private int homeLand = -1;
 
         Look(OrderManager om, ServerLevel lv, UUID owner, List<Planner.Spot> spots, BlockPos crate, Set<Item> kept, boolean dry) {
             this.lv = lv; this.owner = owner; this.dry = dry;
             if (!on()) return;
             if (!dry) SNAPS.remove(owner);   // this look planned with fresh stock, so the places have to be as fresh
             for (Lot l : lots(om, lv, owner)) if (!l.at.equals(crate) || kept != null && !kept.contains(l.stack.getItem())) pile(l.at, l.stack, l.stack.getCount(), false);
-            for (Planner.Spot s : spots) s.stock.forEach((i, n) -> pile(s.pos, new ItemStack(i), n, false));
+            for (Planner.Spot s : spots) {
+                if (!s.stockStacks.isEmpty()) for (ItemStack st : s.stockStacks) pile(s.pos, st, st.getCount(), false);
+                else s.stock.forEach((i, n) -> pile(s.pos, new ItemStack(i), n, false));
+            }
             for (var r : Triggers.robotsOf(lv.getServer(), owner)) if (r.level() == lv) for (ItemStack s : r.carriedAll()) pile(r.blockPosition(), s, s.getCount(), false);
             for (var n : Triggers.workersOf(lv.getServer(), owner))
                 if (n.level() == lv && (n.machinePos() == null || net.indcomplex.chips.FabCrew.station(n))) pile(n.blockPosition(), n.getMainHandItem(), n.getMainHandItem().getCount(), false);
@@ -134,15 +140,28 @@ final class Yards {
         /** Parts a claimed task is still going to make. */
         void coming(BlockPos at, Item i, int n) { if (on()) pile(at, new ItemStack(i), n, true); }
 
+        private int landmassOf(BlockPos p) {
+            if (p == null || lv.dimension() != Level.OVERWORLD) return -1;
+            return lands.computeIfAbsent(p, k -> {
+                var pl = net.indcomplex.cargo.Places.get(net.indcomplex.cargo.Places.bayId(k));
+                return pl == null ? -1 : pl.landmass();
+            });
+        }
+        private boolean sameLand(BlockPos p) {
+            if (homeLand < 0) return true;
+            int l = landmassOf(p);
+            return l < 0 || l == homeLand;
+        }
+
         private boolean near(BlockPos from, BlockPos p) {
             return from != null && walks.computeIfAbsent(from, k -> new HashMap<>()).computeIfAbsent(p, k -> walk(lv, owner, from, p));
         }
-        boolean here(BlockPos p) { return !on() || home == null || near(home, p); }
-        private boolean ours(BlockPos p) { return home == null && to == null || near(home, p) || near(to, p); }
+        boolean here(BlockPos p) { return !on() || (driving ? sameLand(p) : home == null || near(home, p)); }
+        private boolean ours(BlockPos p) { return driving ? sameLand(p) : home == null && to == null || near(home, p) || near(to, p); }
 
         /** The next order: around which machine is it made? One near its crate, else one that somebody works, and where it was made before. */
         void begin(Order o, Item item, BlockPos crate, List<Planner.Spot> spots) {
-            to = crate; home = null;
+            to = crate; home = null; driving = false; homeLand = -1;
             if (!on()) return;
             if (!dry) BORN.putIfAbsent(o.id, lv.getServer().getTickCount());
             BlockPos had = HOME.get(o.id);
@@ -151,12 +170,18 @@ final class Yards {
                 Job j = Jobs.get(id);
                 if (j == null || j.output().get().asItem() != item) continue;
                 boolean works = s.reachable && !s.deny.containsKey(id);
-                int rank = (near(to, s.pos) ? 0 : 4) + (works ? 0 : 2) + (s.pos.equals(had) ? 0 : 1);
+                // a staffed machine comes first, then one near the crate, then where it was made before
+                int rank = (works ? 0 : 4) + (near(to, s.pos) ? 0 : 2) + (s.pos.equals(had) ? 0 : 1);
                 if (rank < best) { best = rank; home = s.pos; }
             }
             if (home != null) { if (!dry) HOME.put(o.id, home); }
             else home = to != null ? to : spots.isEmpty() ? null : spots.get(0).pos;
-            if (drives(lv, o)) { home = null; to = null; }
+            if (drives(lv, o)) {
+                BlockPos ref = home != null ? home : to;
+                driving = true;
+                homeLand = landmassOf(ref);
+                if (homeLand < 0) { home = null; to = null; }
+            }
         }
 
         /** Finished pieces of this grade that lie where this order is made or delivered, after what the orders before it took. */
@@ -198,19 +223,19 @@ final class Yards {
             Planner.Ledger here = own.start.copy();
             Set<BlockPos> before = new java.util.HashSet<>(used);
             Planner.Result p = Planner.plan(o.id, item, need, o.minGrade, here, own.near, used);
-            if (!p.clean() && !dry && home != null) far(o, item, need, p, ledger, own.start, spots, own.near, before, own.away, own.where);
+            if (!p.clean() && !dry && (home != null || driving && homeLand >= 0)) far(o, item, need, p, ledger, own.start, spots, own.near, before, own.away, own.where);
             if (!p.tasks.isEmpty() || p.problems.isEmpty()) spent(own, here);   // else the order takes nothing (the caller gives the ledger back)
             back(own, here, ledger);
             return p;
         }
 
-        private final Map<BlockPos, List<Planner.Spot>> nears = new HashMap<>();
+        private final Map<String, List<Planner.Spot>> nears = new HashMap<>();
         private List<Planner.Spot> nearOf;
         Local local(Planner.Ledger ledger, List<Planner.Spot> spots) {
             Map<Item, Integer> away = new HashMap<>(), checked = new HashMap<>(), later = new HashMap<>();
             Map<Item, BlockPos> where = new HashMap<>();
             Planner.Ledger start = ledger.copy();
-            if (!on() || home == null) return new Local(start, spots, away, checked, later, where);
+            if (!on() || !driving && home == null || driving && homeLand < 0) return new Local(start, spots, away, checked, later, where);
             for (Pile p : piles) {
                 if (p.n <= 0 || here(p.at)) continue;
                 Item i = p.stack.getItem();
@@ -222,7 +247,8 @@ final class Yards {
             }
             less(start.stock, away); less(start.checked, checked); less(start.coming, later);
             if (nearOf != spots) { nears.clear(); nearOf = spots; }   // the same list for every order of a place: the planner remembers what these machines make
-            List<Planner.Spot> near = nears.computeIfAbsent(home, h -> spots.stream().filter(s -> here(s.pos)).toList());
+            String key = driving ? "L:" + homeLand : "H:" + home.asLong();
+            List<Planner.Spot> near = nears.computeIfAbsent(key, h -> spots.stream().filter(s -> here(s.pos)).toList());
             return new Local(start, near, away, checked, later, where);
         }
         /** This order's plan stands: what it takes is gone for the next one, what lies elsewhere is not. */
@@ -263,7 +289,7 @@ final class Yards {
                 b.append(b.isEmpty() ? "" : " ").append("The ").append(s.type.display).append(" at ").append(place(s.pos)).append(" makes ").append(Planner.name(e.getKey())).append(": order it there and bring it here.");
                 break;
             }
-            if (!b.isEmpty() && Share.on() && lv.dimension() == Level.OVERWORLD) b.append(" A hired Manager on automatic sends such goods by truck, for a fee.");
+            if (!b.isEmpty() && !driving && Share.on() && lv.dimension() == Level.OVERWORLD) b.append(" A hired Manager on automatic sends such goods by truck, for a fee.");
             if (!b.isEmpty()) AWAY.put(o.id, b.toString());
         }
     }

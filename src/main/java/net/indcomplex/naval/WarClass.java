@@ -30,7 +30,14 @@ public enum WarClass {
     COR_C("cor_c", "navy_cor_c", 290f, 0.49, 0.0030, 0.31,  80, Doctrine.EAST,   "ironhaven", 1.00f,   4),
     FMB_C("fmb_c", "navy_fmb_c", 190f, 0.66, 0.0046, 0.46,  75, Doctrine.EAST,   "ironhaven", 1.00f,   2),
     COR_R("cor_r", "navy_cor_r", 300f, 0.52, 0.0033, 0.34,  85, Doctrine.EAST,   "ostrand",   1.00f,   8),
-    FMB_US("fmb_us", "navy_fmb_us", 310f, 0.64, 0.0048, 0.54, 95, Doctrine.US,   "valemont",  0.45f,   0);
+    FMB_US("fmb_us", "navy_fmb_us", 310f, 0.64, 0.0048, 0.54, 95, Doctrine.US,   "valemont",  0.45f,   0),
+    // ---- 6 nuclear submarines (appended at the end to preserve existing save ordinals)
+    SUB_VIRGINIA("sub_virginia", "navy_sub_virginia", 560f, 0.44, 0.0024, 0.28, 120, Doctrine.US,   "valemont",  0.14f,  6),
+    SUB_SEAWOLF ("sub_seawolf",  "navy_sub_seawolf",  640f, 0.50, 0.0028, 0.30, 120, Doctrine.US,   "valemont",  0.10f,  2),
+    SUB_COLUMBIA("sub_columbia", "navy_sub_columbia", 720f, 0.38, 0.0018, 0.20, 140, Doctrine.US,   "valemont",  0.12f, 16),
+    SUB_YASEN   ("sub_yasen",    "navy_sub_yasen",    480f, 0.39, 0.0020, 0.22, 110, Doctrine.EAST, "ostrand",   0.32f,  8),
+    SUB_093B    ("sub_093b",     "navy_sub_093b",     440f, 0.37, 0.0019, 0.23, 105, Doctrine.EAST, "ironhaven", 0.38f, 12),
+    SUB_BOREI   ("sub_borei",    "navy_sub_borei",    620f, 0.34, 0.0016, 0.18, 130, Doctrine.EAST, "ostrand",   0.30f, 16);
 
     public enum Doctrine {
         US("US Navy"),
@@ -90,27 +97,93 @@ public enum WarClass {
     public boolean isUS() { return doctrine == Doctrine.US; }
     public boolean isEurope() { return doctrine == Doctrine.EUROPE; }
     public boolean isEast() { return doctrine == Doctrine.EAST; }
+    public boolean isSub() {
+        return this == SUB_VIRGINIA || this == SUB_SEAWOLF || this == SUB_COLUMBIA
+                || this == SUB_YASEN || this == SUB_093B || this == SUB_BOREI;
+    }
+    public boolean isSsbn() { return this == SUB_COLUMBIA || this == SUB_BOREI; }
+    /** Maximum safe dive depth in blocks below water surface (0 for surface ships). */
+    public int maxDiveDepth() {
+        return switch (this) {
+            case SUB_SEAWOLF -> 48;
+            case SUB_VIRGINIA -> 40;
+            case SUB_COLUMBIA -> 38;
+            case SUB_YASEN -> 30;
+            case SUB_BOREI -> 28;
+            case SUB_093B -> 24;
+            default -> 0;
+        };
+    }
+    public float acousticNoise() {
+        return switch (this) {
+            case SUB_SEAWOLF -> 0.12f;
+            case SUB_COLUMBIA -> 0.14f;
+            case SUB_VIRGINIA -> 0.16f;
+            case SUB_BOREI -> 0.44f;
+            case SUB_YASEN -> 0.48f;
+            case SUB_093B -> 0.56f;
+            case CG_W -> 0.65f;
+            case FFG_W, FFG_N -> 0.68f;
+            case DDG_W -> 0.72f;
+            case COR_W, COR_G -> 0.74f;
+            case LCS_W, FMB_US -> 0.75f;
+            case FMB_W -> 0.78f;
+            case COR_C, COR_R -> 0.82f;
+            case FFG_C -> 0.84f;
+            case FMB_C -> 0.85f;
+            case CG_E, DDG_C -> 0.86f;
+            default -> 0.88f;
+        };
+    }
+    /** Passive/active ASW sonar detection rating (blocks). */
+    public int sonarRange() {
+        return switch (this) {
+            case SUB_SEAWOLF -> 950;
+            case SUB_VIRGINIA -> 900;
+            case DDG_W -> 860;
+            case FFG_W -> 840;
+            case SUB_COLUMBIA, FFG_N -> 820;
+            case CG_W -> 720;
+            case LCS_W -> 680;
+            case COR_W, COR_G -> 580;
+            case SUB_YASEN -> 560;
+            case SUB_BOREI -> 520;
+            case DDG_C, CG_E -> 500;
+            case FFG_C -> 480;
+            case SUB_093B -> 460;
+            case COR_C, COR_R -> 400;
+            default -> 280;
+        };
+    }
+    /** True for vessels equipped with full ASW sonar, torpedoes, and sonobuoy datalink. */
+    public boolean hasAsw() {
+        return isSub() || this == DDG_W || this == FFG_W || this == CG_W || this == LCS_W
+                || this == FFG_N || this == COR_W || this == COR_G
+                || this == CG_E || this == DDG_C || this == FFG_C || this == COR_C || this == COR_R;
+    }
 
     /** Surface/air radar detection range (blocks). US SPY-6/SPY-3 Aegis leads; East lags. */
     public int radarRange() {
         return switch (this) {
-            case CG_W, DDG_W -> 500;
-            case FFG_W, LCS_W -> 480;
-            case FMB_US -> 420;
-            case FFG_N, CG_E -> 400;
-            case COR_W, COR_G -> 380;
-            case DDG_C -> 370;
-            case FFG_C -> 350;
-            case FMB_W -> 340;
-            case COR_C, COR_R -> 330;
-            case FMB_C -> 300;
-            default -> 400;
+            case CG_W, DDG_W -> 2800;
+            case FFG_W, LCS_W -> 2400;
+            case FMB_US -> 2000;
+            case FFG_N, CG_E -> 2000;
+            case COR_W, COR_G -> 1800;
+            case DDG_C -> 1800;
+            case FFG_C -> 1600;
+            case FMB_W -> 1500;
+            case COR_C, COR_R -> 1500;
+            case FMB_C -> 1400;
+            case SUB_VIRGINIA, SUB_SEAWOLF, SUB_COLUMBIA -> 1400;
+            case SUB_YASEN, SUB_093B, SUB_BOREI -> 1100;
+            default -> 1600;
         };
     }
     /** How well this ship's radar pierces stealth targets (higher = detects stealth farther away). */
-    public double stealthDetect() { return isUS() ? 0.45 : isEurope() ? 0.30 : 0.20; }
-    /** Anti-ship missile engagement range (blocks). US LRASM/Harpoon/NSM outranges Exocet and YJ-18/Kalibr. */
-    public int asmRange() { return isUS() ? 280 : isEurope() ? 230 : 210; }
+    public double stealthDetect() { return isUS() ? 0.50 : isEurope() ? 0.35 : 0.25; }
+    /** Anti-ship / land-attack cruise missile engagement range (blocks). US LRASM/Tomahawk outranges Exocet and YJ-18/Kalibr. */
+    public int asmRange() { return isUS() ? 1800 : isEurope() ? 1400 : 1200; }
     /** Anti-ship missile warhead damage multiplier. */
     public float asmDmgMul() { return isUS() ? 1.30f : isEurope() ? 1.05f : 0.95f; }
     /** Anti-ship missile cruise speed multiplier. */
@@ -118,8 +191,8 @@ public enum WarClass {
     /** Close-in defense evasion factor against enemy CIWS (<1 = harder to intercept; US LRASM stealth advantage). */
     public float asmEvadeMul() { return isUS() ? 0.72f : isEurope() ? 0.92f : 1.05f; }
 
-    /** VLS air-defense interceptor range (blocks). US SM-6/ESSM > European Aster > Eastern HHQ-9/HQ-16. */
-    public int vlsRange() { return isUS() ? 270 : isEurope() ? 225 : 195; }
+    /** VLS air-defense / dual-purpose SM-6 interceptor range (blocks). US SM-6/ESSM > European Aster > Eastern HHQ-9/HQ-16. */
+    public int vlsRange() { return isUS() ? 650 : isEurope() ? 500 : 420; }
     /** VLS interceptor hit probability (0..1). */
     public float vlsHit() { return isUS() ? 0.88f : isEurope() ? 0.74f : 0.60f; }
     /** VLS interceptor cruise speed (blocks/tick). */
@@ -132,7 +205,7 @@ public enum WarClass {
     public int vlsCd() { return isUS() ? 10 : isEurope() ? 14 : 18; }
 
     /** Short-range point-defense missile range (RAM Block 2 vs Mistral/HHQ-10/Pantsir). */
-    public int ramRange() { return isUS() ? 110 : isEurope() ? 90 : 75; }
+    public int ramRange() { return isUS() ? 220 : isEurope() ? 180 : 150; }
     public float ramHit() { return isUS() ? 0.78f : isEurope() ? 0.64f : 0.52f; }
     public double ramSpeed() { return isUS() ? 3.4 : isEurope() ? 3.0 : 2.7; }
     public float ramDmg() { return isUS() ? 115f : isEurope() ? 90f : 75f; }
@@ -140,20 +213,20 @@ public enum WarClass {
     /** Bow gun range (blocks). US 155mm AGS LRLAP & 5-inch Mk 45 outrange all peers. */
     public int gunRange() {
         return switch (this) {
-            case CG_W -> 290;
-            case DDG_W -> 260;
-            case FFG_W -> 245;
-            case LCS_W -> 240;
-            case FMB_US -> 235;
-            case CG_E -> 230;
-            case DDG_C, FFG_N -> 220;
-            case COR_G -> 215;
-            case COR_W -> 210;
-            case FMB_W, FFG_C -> 200;
-            case COR_R -> 190;
-            case COR_C -> 185;
-            case FMB_C -> 140;
-            default -> 230;
+            case CG_W -> 480;
+            case DDG_W -> 420;
+            case FFG_W -> 390;
+            case LCS_W -> 380;
+            case FMB_US -> 370;
+            case CG_E -> 360;
+            case DDG_C, FFG_N -> 340;
+            case COR_G -> 330;
+            case COR_W -> 320;
+            case FMB_W, FFG_C -> 310;
+            case COR_R -> 290;
+            case COR_C -> 285;
+            case FMB_C -> 220;
+            default -> 350;
         };
     }
     /** Bow gun shell damage multiplier. */
@@ -210,6 +283,8 @@ public enum WarClass {
                 case CG_E, DDG_C -> "YJ-18 Anti-Ship";
                 case FFG_C, COR_C, FMB_C -> "YJ-83 Anti-Ship";
                 case COR_R -> "Kalibr / Onyx";
+                case SUB_VIRGINIA, SUB_SEAWOLF, SUB_COLUMBIA -> "Tomahawk / Harpoon";
+                case SUB_YASEN, SUB_093B, SUB_BOREI -> "Kalibr / Oniks";
                 default -> ShipOps.WEAPON[slot];
             };
             case ShipOps.CELLS -> switch (this) {
@@ -223,6 +298,11 @@ public enum WarClass {
                 case FFG_C -> "HQ-16 VLS";
                 case COR_C, FMB_C -> "HHQ-10 Cells";
                 case COR_R -> "UKSK VLS";
+                case SUB_COLUMBIA -> "Trident II D5LE SLBM";
+                case SUB_VIRGINIA -> "VPM Cruise Cells";
+                case SUB_SEAWOLF -> "Sub-Launched VLS";
+                case SUB_BOREI -> "Bulava SLBM";
+                case SUB_YASEN, SUB_093B -> "UKSK VLS";
                 default -> ShipOps.WEAPON[slot];
             };
             case ShipOps.LAUNCHER -> switch (this) {
@@ -245,6 +325,8 @@ public enum WarClass {
                 case FFG_C, COR_C -> "76 mm H/PJ-26";
                 case COR_R -> "76 mm AK-176MA";
                 case FMB_C -> "30 mm AK-630";
+                case SUB_VIRGINIA, SUB_SEAWOLF, SUB_COLUMBIA -> "Mk 48 ADCAP Torpedoes";
+                case SUB_YASEN, SUB_093B, SUB_BOREI -> "UGST / Type 65 Torpedoes";
                 default -> ShipOps.WEAPON[slot];
             };
             default -> switch (this) {

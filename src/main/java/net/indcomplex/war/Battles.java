@@ -124,7 +124,8 @@ final class Battles {
             float yaw = (float) Math.toDegrees(Math.atan2(-(p.getX() - x), p.getZ() - z));
             if (!b.level.hasChunk((int) x >> 4, (int) z >> 4)) continue;
             if (b.sea) {
-                WarClass cls = i == 0 && c.sunk >= 3 ? WarClass.DESTROYER : c.sunk + i >= 2 ? WarClass.FRIGATE : WarClass.CORVETTE;
+                String slot = i == 0 && c.sunk >= 3 ? "destroyer" : c.sunk + i >= 2 ? "frigate" : "corvette";
+                WarClass cls = NavalWar.modernClass(nation, slot, b.level.random);
                 if (!open(b.level, p, x, z)) continue;
                 WarShip w = NavalWar.spawn(b.level, x, p.getY(), z, nation, cls, yaw);
                 if (w == null) continue;
@@ -132,8 +133,17 @@ final class Battles {
                 b.units.put(w.getUUID(), nation);
                 return;
             }
-            VehicleBase v = (p.getVehicle() instanceof AttackHeli ? Vehicles.ATTACK_HELI.get() : Vehicles.JET.get()).create(b.level);
+            boolean heli = p.getVehicle() instanceof AttackHeli;
+            boolean east = net.indcomplex.factions.Sides.defaultBloc(nation) < 0;
+            String airframe = heli
+                    ? (east ? "heli_attack_e" : "")
+                    : (east ? (i == 0 && c.sunk >= 2 ? "jet_stealth_e" : i % 2 == 0 ? "jet_medium_e" : "jet_light_e")
+                            : ("valemont".equals(nation) ? (i == 0 && c.sunk >= 2 ? "jet_strike_w" : "jet_light_w") : "jet_light_w"));
+            net.minecraft.world.entity.EntityType<? extends VehicleBase> et = heli ? Vehicles.ATTACK_HELI.get()
+                    : ("jet_stealth_e".equals(airframe) || "jet_strike_w".equals(airframe) ? Vehicles.STEALTH.get() : Vehicles.JET.get());
+            VehicleBase v = et.create(b.level);
             if (v == null) return;
+            if (!airframe.isEmpty()) { v.addTag("indc_air:" + airframe); v.setModelId(airframe); }
             double y = Math.max(p.getY() + 15, b.level.getHeight(Heightmap.Types.MOTION_BLOCKING, (int) x, (int) z) + 45);
             v.moveTo(x, y, z, yaw, 0);
             v.setFaction(nation, 100 + RNG.nextInt(900));

@@ -13,12 +13,41 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.saveddata.SavedData;
 
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 public final class MineBook extends SavedData {
     public static final int KEEP = 0, SELL = 1, DELIVER = 2, MILL = 3;
     public static final long[] LIMITS = {250, 500, 1_000, 2_500, 5_000, 10_000, 25_000};
+
+    public static final class MillRoute {
+        public String choice = "", name = "";
+        public boolean toMe = true;
+        public long pos;
+
+        public MillRoute() {}
+        public MillRoute(String choice, boolean toMe, long pos, String name) {
+            this.choice = choice == null ? "" : choice;
+            this.toMe = toMe;
+            this.pos = toMe ? 0L : pos;
+            this.name = name == null ? "" : name;
+        }
+        public MillRoute copy() { return new MillRoute(choice, toMe, pos, name); }
+    }
+
+    /** Per-material raw delivery route: destination container. */
+    public static final class DeliverRoute {
+        public long pos;
+        public String name = "";
+
+        public DeliverRoute() {}
+        public DeliverRoute(long pos, String name) {
+            this.pos = pos;
+            this.name = name == null ? "" : name;
+        }
+        public DeliverRoute copy() { return new DeliverRoute(pos, name); }
+    }
 
     public static final class Cfg {
         public String account = "", pad = "";
@@ -28,6 +57,9 @@ public final class MineBook extends SavedData {
         public long millPos;
         public java.util.UUID millBy;
         public final Map<String, Integer> toMill = new LinkedHashMap<>();
+        /** per-material mill and raw-delivery destination overrides */
+        public final Map<String, MillRoute> millRoutes = new LinkedHashMap<>();
+        public final Map<String, DeliverRoute> deliverRoutes = new LinkedHashMap<>();
         public int mode = KEEP;
         /** item id to its own choice; no entry: as the plot */
         public final Map<String, Integer> items = new LinkedHashMap<>();
@@ -38,6 +70,28 @@ public final class MineBook extends SavedData {
         public final Map<String, Integer> last = new LinkedHashMap<>(), owed = new LinkedHashMap<>();
 
         public int mode(String item) { return items.getOrDefault(item, mode); }
+
+        public MillRoute millRoute(String item) {
+            MillRoute r = millRoutes.get(item);
+            return r != null ? r : new MillRoute(millChoice, millToMe, millPos, millName);
+        }
+
+        public DeliverRoute deliverRoute(String item) {
+            DeliverRoute r = deliverRoutes.get(item);
+            if (r != null) return r;
+            return hasTarget ? new DeliverRoute(target, targetName) : null;
+        }
+
+        public boolean goesToMill(String item) { return mode(item) == MILL; }
+
+        public boolean anyAutoMill(Collection<String> knownMillable) {
+            if (knownMillable != null) {
+                for (String id : knownMillable) if (goesToMill(id)) return true;
+            }
+            if (mode == MILL && (knownMillable == null || knownMillable.isEmpty())) return true;
+            for (var e : items.entrySet()) if (e.getValue() == MILL) return true;
+            return false;
+        }
     }
 
     public final Map<String, Cfg> plots = new LinkedHashMap<>();
@@ -78,6 +132,28 @@ public final class MineBook extends SavedData {
             t.put("last", ints(c.last)); t.put("owed", ints(c.owed));
             t.putString("mchoice", c.millChoice); t.putString("mname", c.millName); t.putBoolean("mchest", !c.millToMe); t.putLong("mpos", c.millPos); t.put("tomill", ints(c.toMill));
             if (c.millBy != null) t.putUUID("mby", c.millBy);
+            if (!c.millRoutes.isEmpty()) {
+                CompoundTag mr = new CompoundTag();
+                c.millRoutes.forEach((k, r) -> {
+                    CompoundTag rt = new CompoundTag();
+                    rt.putString("choice", r.choice);
+                    rt.putBoolean("chest", !r.toMe);
+                    rt.putLong("pos", r.pos);
+                    rt.putString("name", r.name);
+                    mr.put(k, rt);
+                });
+                t.put("mroutes", mr);
+            }
+            if (!c.deliverRoutes.isEmpty()) {
+                CompoundTag dr = new CompoundTag();
+                c.deliverRoutes.forEach((k, r) -> {
+                    CompoundTag rt = new CompoundTag();
+                    rt.putLong("pos", r.pos);
+                    rt.putString("name", r.name);
+                    dr.put(k, rt);
+                });
+                t.put("droutes", dr);
+            }
             all.put(pad, t);
         });
         tag.put("plots", all);
@@ -98,6 +174,20 @@ public final class MineBook extends SavedData {
             c.pad = pad; c.millChoice = t.getString("mchoice"); c.millName = t.getString("mname"); c.millToMe = !t.getBoolean("mchest"); c.millPos = t.getLong("mpos");
             ints(t.getCompound("tomill"), c.toMill);
             if (t.hasUUID("mby")) c.millBy = t.getUUID("mby");
+            if (t.contains("mroutes")) {
+                CompoundTag mr = t.getCompound("mroutes");
+                for (String k : mr.getAllKeys()) {
+                    CompoundTag rt = mr.getCompound(k);
+                    c.millRoutes.put(k, new MillRoute(rt.getString("choice"), !rt.getBoolean("chest"), rt.getLong("pos"), rt.getString("name")));
+                }
+            }
+            if (t.contains("droutes")) {
+                CompoundTag dr = t.getCompound("droutes");
+                for (String k : dr.getAllKeys()) {
+                    CompoundTag rt = dr.getCompound(k);
+                    c.deliverRoutes.put(k, new DeliverRoute(rt.getLong("pos"), rt.getString("name")));
+                }
+            }
             b.plots.put(pad, c);
         }
         return b;

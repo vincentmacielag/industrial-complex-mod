@@ -242,54 +242,111 @@ public final class AirDefModels {
         }
     }
 
+    private static final float[] STOLB_AX = {50f, 26f, -19f, -43f};
+
+    private static void stolbChassis(RenderCtx c, Mesh m, boolean far, boolean deployed) {
+        MeshDraw.part(c, m, far, "body");
+        for (float z : STOLB_AX) {
+            c.push().translate(18f, 11.9f, z);
+            MeshDraw.part(c, m, far, "wheel");
+            c.pop();
+            c.push().translate(-18f, 11.9f, z).rotate(1, 180f, 0, 0, 0);
+            MeshDraw.part(c, m, far, "wheel");
+            c.pop();
+        }
+        for (float s : new float[]{1f, -1f}) {
+            c.push().translate(s * 20f, 19f, 12.4f).rotate(0, deployed ? 0f : -90f, 0, 0, 0);
+            MeshDraw.part(c, m, far, "foot");
+            c.pop();
+            c.push().translate(s * 20f, 19f, -59.6f).rotate(0, deployed ? 0f : -180f, 0, 0, 0);
+            MeshDraw.part(c, m, far, "foot");
+            c.pop();
+        }
+    }
+
     static void stolb(RenderCtx c, float pitch, int canisters, AirTypes.State st, long time, int tube, float since) {
+        Mesh m = MeshDraw.pick("fleet_sam_long_e");
+        if (m != null) {
+            boolean far = MeshDraw.far(c, 55);
+            boolean deployed = st != AirTypes.State.OFF && st != AirTypes.State.RELOADING;
+            float elev = Mth.clamp(-pitch, 0f, 90f);
+            float rad = elev * Mth.DEG_TO_RAD;
+            c.push().rotate(1, 90f, 0, 0, 0);
+            stolbChassis(c, m, far, deployed);
+            // Erector cradle + 4-tube cold-launch pack pivoting at (0, 29, -59) (-elev raises +Z upward into +Y)
+            c.push().translate(0f, 29f, -59f).rotate(0, -elev, 0, 0, 0);
+            MeshDraw.part(c, m, far, "gun");
+            c.push().translate(0f, 0f, -3.8f * (elev / 90f));
+            MeshDraw.part(c, m, far, "pack");
+            if (tube >= 0 && tube < 4) {
+                float f = Math.max(0.1f, 1f - since / 5f);
+                float[] cx = {-7.5f, 7.5f, -7.5f, 7.5f};
+                float[] cy = {12.3f, 12.3f, 27.3f, 27.3f};
+                float fx = cx[tube], fy = cy[tube];
+                c.glow(true).sprite("flame").noTint()
+                        .box(fx - 5 * f, fy - 5 * f, 80, fx + 5 * f, fy + 5 * f, 86 + 44 * f)
+                        .box(fx - 4 * f, fy - 4 * f, -26 - 20 * f, fx + 4 * f, fy + 4 * f, -22);
+                c.glow(false);
+            }
+            c.pop();
+            c.pop();
+            // Hydraulic erector ram from (0, 29.6, 14.4) to cradle pin (0.6, 25)
+            float pinY = 29f + 0.6f * Mth.cos(rad) + 25f * Mth.sin(rad);
+            float pinZ = -59f + 25f * Mth.cos(rad) - 0.6f * Mth.sin(rad);
+            float dy = pinY - 29.6f, dz = 14.4f - pinZ;
+            float ramDeg = (float) (Math.atan2(dy, dz) * Mth.RAD_TO_DEG);
+            float reach = Mth.sqrt(dy * dy + dz * dz);
+            c.push().translate(0f, 29.6f, 14.4f).rotate(0, ramDeg, 0, 0, 0);
+            MeshDraw.part(c, m, far, "ram");
+            c.push().translate(0f, 0f, 44f - reach);
+            MeshDraw.part(c, m, far, "rod");
+            c.pop();
+            c.pop();
+            c.pop();
+            return;
+        }
         int olive = 0xFF556347, tubeCol = 0xFF49573D, bandCol = 0xFF2D3428;
         boolean slow = time % 20 < 10;
         int lamp = switch (st) { case READY, COOLING -> 0xFF40FF60; case RELOADING -> slow ? 0xFFFFB030 : 0xFF5A4420; case EMPTY, NO_RADAR, NO_POWER -> 0xFFFF3020; default -> 0xFF6A6A60; };
         boolean lit = st != AirTypes.State.OFF && st != AirTypes.State.ASLEEP && (st != AirTypes.State.RELOADING || slow);
         easternTruck(c, 88, 36, 52);
         c.sprite("paint_white").tint(lamp).glow(lit).box(58, 54, -4, 62, 57, 4).glow(false).noTint();
-        // Rear erector cradle pivoting from flat (-4 deg) up to full vertical (-90 deg)
         c.push().translate(-68, 28, 0).rotate(2, -(pitch + 90), 0, 0, 0);
         c.sprite("paint_white").tint(bandCol).box(-12, 0, -22, 12, 14, 22);
         float[] tz = {-15.5f, -5.2f, 5.2f, 15.5f};
         for (int i = 0; i < 4; i++) {
             float z = tz[i];
-            // Tall ribbed cylindrical launch tube (S-300/S-400 silhouette)
             c.sprite("paint_white").tint(tubeCol).cylinder(1, 0, 58, z, 4.8f, 106, 12);
             c.sprite("paint_white").tint(bandCol)
                     .cylinder(1, 0, 18, z, 5.4f, 4, 12)
                     .cylinder(1, 0, 58, z, 5.4f, 4, 12)
                     .cylinder(1, 0, 96, z, 5.4f, 4, 12);
-            if ((canisters >> i & 1) != 0) {
-                c.sprite("paint_white").tint(0xFFB5B9A8).cylinder(1, 0, 111.5f, z, 4.4f, 2, 12);
-            }
-            if (i == tube) {
-                float f = Math.max(0.1f, 1 - since / 5f);
-                c.glow(true).sprite("flame").noTint()
-                        .box(-5 * f, 108, z - 5 * f, 5 * f, 112 + 44 * f, z + 5 * f)
-                        .box(-4 * f, -16 * f, z - 4 * f, 4 * f, 4, z + 4 * f);
-                c.glow(false);
-            }
+            if ((canisters >> i & 1) != 0) c.sprite("paint_white").tint(0xFFB5B9A8).cylinder(1, 0, 111.5f, z, 4.4f, 2, 12);
         }
         c.noTint().pop();
     }
 
     static void stolbRadar(RenderCtx c, float local, float lean, AirTypes.State st, long time) {
+        Mesh m = MeshDraw.pick("fleet_sam_radar_e");
+        if (m != null) {
+            boolean far = MeshDraw.far(c, 55);
+            boolean deployed = st != AirTypes.State.OFF;
+            c.push().rotate(1, 90f, 0, 0, 0);
+            stolbChassis(c, m, far, deployed);
+            c.push().translate(0f, 32f, -29f).rotate(1, local - 90f, 0, 0, 0);
+            MeshDraw.part(c, m, far, "radar");
+            c.pop();
+            c.pop();
+            return;
+        }
         int olive = 0xFF556347, darkOlive = 0xFF3C4733, dishCol = 0xFF637056;
         boolean on = st == AirTypes.State.READY && time % 40 < 10;
         easternTruck(c, 80, 8, 50);
         c.sprite("paint_white").tint(on ? 0xFFFF4030 : 0xFF5A2020).glow(on).box(46, 54, -4, 50, 57, 4).glow(false).noTint();
-        // Elevated mast + rotating eastern clamshell/tombstone engagement radar
         c.push().translate(R_AXIS, 0, 0).rotate(1, local, 0, 0, 0);
-        c.sprite("paint_white").tint(darkOlive)
-                .box(-14, 28, -14, 14, 42, 14)
-                .box(-8, 42, -8, 8, 72, 8);   // elevated radar mast
+        c.sprite("paint_white").tint(darkOlive).box(-14, 28, -14, 14, 42, 14).box(-8, 42, -8, 8, 72, 8);
         c.rotate(0, lean, 0, 72, 0);
         c.sprite("paint_white").tint(dishCol).box(-26, 60, -6, 26, 106, 4);
-        c.sprite("vent_grille").tint(0xFF8EA07E).box(-22, 66, 4, 22, 102, 5.2f);
-        // Feed horn boom sticking out in front of the reflector
-        c.sprite("paint_white").tint(darkOlive).box(-3, 76, 4, 3, 82, 22).box(-6, 74, 20, 6, 84, 26);
         c.noTint().pop();
     }
 

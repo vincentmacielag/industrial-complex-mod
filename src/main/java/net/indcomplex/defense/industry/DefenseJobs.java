@@ -259,7 +259,7 @@ public final class DefenseJobs {
                 "circuit_board", 4, "battery_pack", 2, "wiring_harness", 2, "track_drive_kit", 1);
 
         // New Eastern ammo
-        unit("ammo_30mm_belt", ASSEMBLY, 2, PartSize.M, 70f, true,
+        unit("ammo_30mm_belt", MUNITIONS, 2, PartSize.M, 70f, true,
                 "cartridge_case", 42, "minecraft:gunpowder", 60, "minecraft:iron_ingot", 18, "wiring_harness", 1);
         unit("ammo_130mm_shell", MUNITIONS, 1, PartSize.L, 75f, true,
                 "cartridge_case", 38, "minecraft:gunpowder", 64, "minecraft:iron_ingot", 32, "warhead", 1);
@@ -288,6 +288,23 @@ public final class DefenseJobs {
         unit("jet_stealth_e", JIG, 4, PartSize.XL, 670f, true,
                 "airframe_structure", 6, "landing_gear_assembly", 1, "turbojet_engine", 2, "cockpit_set", 2,
                 "mission_computer", 6, "compact_radar", 8, "weapon_station_set", 6, "stealth_skin_panel", 20, "autocannon", 1);
+
+        // Strategic Bombers (JIG tier 4)
+        unit("bomber_stealth_w", JIG, 4, PartSize.XL, 1200f, true,
+                "airframe_structure", 12, "landing_gear_assembly", 2, "turbojet_engine", 4, "cockpit_set", 2,
+                "mission_computer", 14, "compact_radar", 12, "weapon_station_set", 10, "stealth_skin_panel", 64, "stealth_inlet_duct", 8);
+        unit("bomber_fast_w", JIG, 4, PartSize.XL, 1020f, true,
+                "airframe_structure", 12, "landing_gear_assembly", 2, "turbojet_engine", 4, "cockpit_set", 2,
+                "mission_computer", 10, "compact_radar", 10, "weapon_station_set", 10, "stealth_skin_panel", 24, "titanium_plate", 64);
+        unit("bomber_heavy_w", JIG, 4, PartSize.XL, 900f, true,
+                "airframe_structure", 14, "landing_gear_assembly", 3, "turbojet_engine", 4, "cockpit_set", 2,
+                "mission_computer", 8, "compact_radar", 8, "weapon_station_set", 10, "titanium_plate", 64);
+        unit("bomber_fast_e", JIG, 4, PartSize.XL, 960f, true,
+                "airframe_structure", 12, "landing_gear_assembly", 2, "turbojet_engine", 4, "cockpit_set", 2,
+                "mission_computer", 8, "compact_radar", 8, "weapon_station_set", 8, "titanium_plate", 64);
+        unit("bomber_heavy_e", JIG, 4, PartSize.XL, 780f, true,
+                "airframe_structure", 12, "landing_gear_assembly", 3, "jet_engine", 4, "cockpit_set", 2,
+                "mission_computer", 5, "compact_radar", 6, "weapon_station_set", 8, "aluminum_plate", 64);
 
         // Helicopters (JIG tier 3/4)
         unit("attack_helicopter", JIG, 3, PartSize.XL, 360f, false,

@@ -53,18 +53,43 @@ public final class Sites {
         return a.closerThan(b, OrderManager.RANGE);
     }
 
+    private static BlockPos otherHalf(ServerLevel lv, BlockPos p) {
+        if (!net.indcomplex.core.ChunkGate.has(lv, p)) return null;
+        var s = lv.getBlockState(p);
+        if (s.getBlock() instanceof net.minecraft.world.level.block.ChestBlock
+                && s.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) != net.minecraft.world.level.block.state.properties.ChestType.SINGLE)
+            return p.relative(net.minecraft.world.level.block.ChestBlock.getConnectedDirection(s));
+        return null;
+    }
+
     /** May this owner's robots and workers use the container: never another person's, on a shared lot only their own. */
     public static boolean mayUse(ServerLevel lv, UUID owner, BlockPos p) {
         if (!net.indcomplex.core.Lanes.on("robots")) return true;
         var rack = net.indcomplex.storage.StorageBlock.unitAt(lv, p, lv.getBlockState(p));
         if (rack != null) p = rack.getBlockPos();   // 043 crew: every cell of a rack belongs to who put it down
-        UUID by = lv.dimension() == Level.OVERWORLD ? Placed.get(lv).by.get(p.asLong()) : null;
+        Placed d = lv.dimension() == Level.OVERWORLD ? Placed.get(lv) : null;
+        UUID by = d == null ? null : d.by.get(p.asLong());
+        if (by == null && d != null) {
+            BlockPos other = otherHalf(lv, p);
+            if (other != null) by = d.by.get(other.asLong());
+        }
         if (lv.getBlockEntity(p) instanceof net.minecraft.world.level.block.entity.RandomizableContainerBlockEntity r && r.getLootTable() != null) return false;   // treasure nobody opened yet
         Claim c = claim(lv, p);
         if (c == null) return by == null || by.equals(owner);
-        if (!c.isMember(owner)) return false;
+        BizData.Biz b = null;
+        if (c.isMember(owner)) {
+            if (c.company()) b = BizData.get(lv.getServer()).biz.get(c.biz);
+        } else {
+            String eb = net.indcomplex.estate.Estate.companyAt(lv, p);
+            if (eb.isEmpty()) return false;
+            b = BizData.get(lv.getServer()).biz.get(eb);
+            if (b == null || b.role(owner) < 0) return false;
+        }
         boolean shared = shared(lv, c, owner);
-        return shared ? owner.equals(by) : by == null || by.equals(owner);   // nobody on record on a shared lot: /robots mine
+        if (!shared) return by == null || by.equals(owner);
+        if (by == null) return false;   // nobody on record on a shared lot: /robots mine
+        if (owner.equals(by)) return true;
+        return b != null && b.role(by) >= 0;
     }
 
     private static boolean shared(ServerLevel lv, Claim c, UUID owner) {
@@ -85,8 +110,37 @@ public final class Sites {
     /** 040 leadfix: a container a page put down for this player; null = it is gone again. */
     public static void put(ServerLevel lv, BlockPos p, UUID who) {
         Placed d = Placed.get(lv);
-        if (who == null) d.by.remove(p.asLong()); else d.by.put(p.asLong(), who);
+        BlockPos other = otherHalf(lv, p);
+        if (who == null) {
+            d.by.remove(p.asLong());
+            if (other != null) d.by.remove(other.asLong());
+        } else {
+            d.by.put(p.asLong(), who);
+            if (other != null) d.by.putIfAbsent(other.asLong(), who);
+        }
         d.bulk.remove(p.asLong());
+        if (other != null) d.bulk.remove(other.asLong());
+        d.setDirty();
+        OrderManager.get(lv.getServer()).forgetStores();
+    }
+
+    /** Hired movers: container ownership records follow relocated chests and shelves. */
+    public static void moved(ServerLevel lv, Map<BlockPos, BlockPos> to) {
+        if (lv == null || to == null || to.isEmpty()) return;
+        Placed d = Placed.get(lv);
+        Map<Long, UUID> addBy = new HashMap<>();
+        Set<Long> addBulk = new HashSet<>();
+        boolean changed = false;
+        for (var e : to.entrySet()) {
+            long from = e.getKey().asLong(), dst = e.getValue().asLong();
+            if (from == dst) continue;
+            UUID u = d.by.remove(from);
+            if (u != null) { addBy.put(dst, u); changed = true; }
+            if (d.bulk.remove(from)) { addBulk.add(dst); changed = true; }
+        }
+        if (!changed) return;
+        d.by.putAll(addBy);
+        d.bulk.addAll(addBulk);
         d.setDirty();
         OrderManager.get(lv.getServer()).forgetStores();
     }
@@ -176,9 +230,14 @@ public final class Sites {
         BlockEntity be = lv.getBlockEntity(e.getPos());
         if (be == null || !OrderManager.storage(be)) return;
         Placed d = Placed.get(lv);
-        if (e.getEntity() instanceof Player p) { d.by.put(e.getPos().asLong(), p.getUUID()); d.bulk.remove(e.getPos().asLong()); }
-        else d.by.remove(e.getPos().asLong());
+        BlockPos other = otherHalf(lv, e.getPos());
+        if (e.getEntity() instanceof Player p) {
+            d.by.put(e.getPos().asLong(), p.getUUID());
+            d.bulk.remove(e.getPos().asLong());
+            if (other != null) d.by.putIfAbsent(other.asLong(), p.getUUID());
+        } else d.by.remove(e.getPos().asLong());
         d.setDirty();
+        OrderManager.get(lv.getServer()).forgetStores();
     }
 
     /** Who put this container down, null when nobody is on record. */

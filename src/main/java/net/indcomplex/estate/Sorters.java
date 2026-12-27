@@ -154,6 +154,7 @@ public final class Sorters {
     private static BlockPos standIn(ServerLevel lv, ConstructData.Site b, BlockPos player) {
         if (player != null && inside(b, player)) return player;
         int cx = (b.x0b + b.x1b) / 2, cz = (b.z0b + b.z1b) / 2;
+        ChunkGate.loadBriefly(lv, new BlockPos(cx, b.floorY, cz));
         for (int r = 0; r <= 8; r++) for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
             if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
             if (!ChunkGate.hasChunk(lv, (cx + dx) >> 4, (cz + dz) >> 4)) continue;

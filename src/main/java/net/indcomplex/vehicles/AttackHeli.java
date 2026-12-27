@@ -41,19 +41,28 @@ public class AttackHeli extends Helicopter {
     @Override public float armor() { return 0.3f; }
     @Override protected double speedMul() { return 1.15; }
     @Override public int maxSeats() { return 2; }
-    @Override public Item vehicleItem() { return Vehicles.ATTACK_HELI_ITEM.get(); }
+    @Override public Item vehicleItem() {
+        String m = modelId();
+        if (!m.isEmpty()) {
+            var it = net.indcomplex.defense.industry.DefenseItems.UNITS.get(m);
+            if (it != null) return it.get();
+        }
+        return Vehicles.ATTACK_HELI_ITEM.get();
+    }
     @Override public float modelScale() { return 1.8f; }
     @Override protected double exitZ() { return 2.8; }
     @Override protected double[][] partSpec() { return new double[][]{{5.5, 1.5, 2.0}, {-4.5, 1.2, 1.6}, {-7, 1.0, 2.2}, {0.2, 5.0, 1.0}}; }
     @Override public double cullRadius() { return 11.0; }
-    @Override public boolean gunnerSeat(int seat) { return seat == 1; }
-    @Override protected boolean keepPassengerFree(Entity e) { return getPassengers().indexOf(e) == 1; }
+    @Override public boolean gunnerSeat(int seat) { return seat == 1 || (seat == 0 && getPassengers().size() == 1); }
+    @Override protected boolean keepPassengerFree(Entity e) { int idx = getPassengers().indexOf(e); return idx == 1 || (idx == 0 && getPassengers().size() == 1); }
     @Override protected Vec3 seatOffset(int i) { return i == 0 ? new Vec3(0, 0.375, 0.05) : new Vec3(0, 0.125, 1.35); }
     @Override protected double npcRange() { return 90; }
 
     public Vec3 turretPivot() { return toWorld(0, 0.33, 2.4); }
 
-    @Override protected void seatInput(ServerPlayer p, int seat, int flags) { if (seat == 1) gunFlags = flags; }
+    @Override protected void seatInput(ServerPlayer p, int seat, int flags) {
+        if (seat == 1 || (seat == 0 && getPassengers().size() == 1)) gunFlags = flags;
+    }
     @Override protected void onInputEdges(ServerPlayer p, int edges) { if ((edges & IN_MISSILE) != 0) guidedMissile(p); }
 
     @Override protected void serverTick() {
@@ -64,12 +73,15 @@ public class AttackHeli extends Helicopter {
         if (npcRocketCd > 0) npcRocketCd--;
         if (rockets < 14 && ++reload > 100) { rockets = 14; reload = 0; }
         if (missiles() < 2 && tickCount % 400 == 0) entityData.set(MISSILES, missiles() + 1);
-        Entity g = getPassengers().size() > 1 ? getPassengers().get(1) : null;
-        if (g instanceof ServerPlayer gp) {
+        ServerPlayer gp = null;
+        int flags = 0;
+        if (getPassengers().size() > 1 && getPassengers().get(1) instanceof ServerPlayer p1) { gp = p1; flags = gunFlags; }
+        else if (!getPassengers().isEmpty() && getPassengers().get(0) instanceof ServerPlayer p0) { gp = p0; flags = inFlags | gunFlags; }
+        if (gp != null) {
             setAim(Mth.wrapDegrees(gp.getYRot() - getYRot()), gp.getXRot());
-            if ((gunFlags & IN_FIRE) != 0) cannon(gp, gp.getLookAngle());
-            if ((gunFlags & IN_MISSILE) != 0 && (prevGunFlags & IN_MISSILE) == 0) rocketSalvo(gp, gp.getLookAngle());
-            prevGunFlags = gunFlags;
+            if ((flags & IN_FIRE) != 0) cannon(gp, gp.getLookAngle());
+            if (getPassengers().size() > 1 && (flags & IN_MISSILE) != 0 && (prevGunFlags & IN_MISSILE) == 0) rocketSalvo(gp, gp.getLookAngle());
+            prevGunFlags = flags;
         } else { gunFlags = 0; prevGunFlags = 0; }
         if (cannonCd <= 0) setFlag(F_FIRE, false);
     }

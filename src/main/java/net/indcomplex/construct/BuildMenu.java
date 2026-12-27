@@ -39,7 +39,7 @@ public final class BuildMenu {
 
     public static final String POWER = "Power for the machines: the grid or your own generators.";
     private static final String SHELL = "The finished building.",
-            MACHINES = "The machines you want in it.", FUEL = "A rocket and its propellant.", SHELVES = "The finished hall with shelves, tables and an office.";
+            MACHINES = "Order machines from the tablet Machines tab once built.", FUEL = "A rocket and its propellant.", SHELVES = "The finished hall with shelves, tables and an office.";
 
     private static final List<Kind> KINDS = List.of(
             // ---------------------------------------------------------------- offices
@@ -54,11 +54,11 @@ public final class BuildMenu {
                     c("garage", "Garage", SHELL, MACHINES, POWER), c("shop", "Small Shop", SHELL, MACHINES, POWER), c("workshop", "Workshop", SHELL, MACHINES, POWER),
                     c("factory", "Factory", SHELL, "", POWER), c("complex", "Industrial Complex", "The finished building. Counts as an Industrial Complex lot for machines that ask for one.", "", POWER)),
             k("powerplant", "Power Station Hall", 1, "Big halls in the style of a power station, for your own generators.", "The Power Yard under Storage and yards is a small open yard for two turbines.", "coal nuclear energy plant turbine generator electricity",
-                    c("plant_coal_hall", "Coal turbine hall", SHELL, "The generators.", ""), c("plant_coal_boiler", "Coal boiler house", SHELL, "The generators.", ""),
-                    c("plant_nuclear_hall", "Nuclear turbine hall", "The finished building. No reactor.", "The generators.", "")),
+                    c("plant_coal_hall", "Coal turbine hall", SHELL, "", ""), c("plant_coal_boiler", "Coal boiler house", SHELL, "", ""),
+                    c("plant_nuclear_hall", "Nuclear turbine hall", "The finished building. Reactors can be ordered from the Machines tab.", "", "")),
             // ---------------------------------------------------------------- storage
             k("warehouse", "Warehouse", 2, "Storage and sorting for a site.", "", "store sorting big hall",
-                    c("warehouse", "Small", SHELL, "", ""), c("estate_warehouse_a", "Big", "The finished hall with racks, loading bays and an office.", "Any machines: you place them yourself.", "")),
+                    c("warehouse", "Small", SHELL, "", ""), c("estate_warehouse_a", "Big", "The finished hall with racks, loading bays and an office.", "", "")),
             k("truckyard", "Shipping Company Yard", 2, "Yard with garages for a shipping company.", "The Vehicle Hall under Military has the same size, for trucks and tanks of your own.", "truck freight cargo lorry",
                     c("estate_yard", "", "The garages, the paved yard and an office.", "The trucks.", "")),
             k("dock", "Dock Building", 2, "Buildings for a harbor.", "They are buildings only. The crane is a landmark, it does not load ships.", "harbor port ship crane pier shipyard",
@@ -75,12 +75,12 @@ public final class BuildMenu {
                     c("data_hall", "", SHELL, "", "Power for the racks: the grid or your own generators.")),
             // ---------------------------------------------------------------- aircraft
             k("aircraft", "Aircraft Building", 4, "Halls to build aircraft in.", "Engines alone are made in the Jet Engine Plant.", "plane airplane jet hangar aerospace assembly",
-                    c("hangar", "Hangar", "The finished hall.", "", POWER), c("estate_aircraft_a", "Aircraft Plant", SHELVES, "The machines: you place them yourself.", POWER),
+                    c("hangar", "Hangar", "The finished hall.", "", POWER), c("estate_aircraft_a", "Aircraft Plant", SHELVES, "", POWER),
                     c("aerospace_works", "Aerospace Plant", "The finished plant, with room for aircraft and engines.", "", POWER)),
             k("jetplant", "Jet Engine Plant", 4, "Hall to build jet engines in.", "Engines are tested on the Engine Test Site.", "engine turbine",
-                    c("estate_jet_a", "", SHELVES, "The machines: you place them yourself.", POWER)),
+                    c("estate_jet_a", "", SHELVES, "", POWER)),
             k("enginetest", "Engine Test Site", 4, "Ground to test jet engines and rocket engines.", "For rocket engines only, the Rocket Engine Test Pad under Space is much cheaper.", "jet static fire",
-                    c("test_site", "", "The finished site.", "A Jet Engine Test Cell.", POWER)),
+                    c("test_site", "", "The finished site.", "", POWER)),
             // ---------------------------------------------------------------- space
             k("launchsite", "Launch Site", 5, "A whole space port. Order it complete, or add single parts to one you have.", "Single pads, test pads and control rooms have their own rows here.", "space port spaceport rocket complete",
                     c(LAUNCH_APP, "Whole site", "Control building, test area, Heron Pad, Anvil ground and power yard.", "", "The Launch Site app shows the price."),
@@ -97,11 +97,11 @@ public final class BuildMenu {
             k("rockettest", "Rocket Engine Test Pad", 5, "Ground to test rocket engines on.", "The Engine Test Site under Aircraft and engines is for jet engines too.", "static fire stand rocket test area",
                     ready("space_test_site", "Compact", "2 Flame Deflectors, a Propellant Tank, a water basin and a bunker.", "A Static Fire Test Stand for the marked spot.", "Rocket engines to test."),
                     c("launch_test", "Full size", "The big test ground with its frame and lights.", "A Static Fire Test Stand.", "Rocket engines to test.")),
-            k("control", "Mission Control", 5, "Where launches are run from.", "The big one is for the look of a Launch Site: it has no working console.", "control room launch desk",
+            k("control", "Mission Control", 5, "Where launches are run from.", "The big one has offices, an assembly hall, and ordered spots for consoles and satellites.", "control room launch desk",
                     ready("space_mission_control", "Control room", "Working launch desk and wall screens.", "", "A launch pad."),
-                    c("launch_control", "Launch Site control", "Offices and a tall assembly hall. No working console.", "A Flight Console.", "")),
+                    c("launch_control", "Launch Site control", "Offices and a tall assembly hall. Order Flight Console and satellite bay from Machines.", "", "")),
             k("rocketfactory", "Rocket Factory", 5, "Tall hall to build rocket engines in.", "", "engine",
-                    c("estate_rocket_factory", "", SHELVES, "The machines: you place them yourself.", POWER)),
+                    c("estate_rocket_factory", "", SHELVES, "", POWER)),
             // ---------------------------------------------------------------- military
             k("tower", "Watchtower", 6, "Look-out with spots for guards and guns.", "", "fort guard weapon gun",
                     c("watchtower", "", "The finished tower.", "", "")),
@@ -120,15 +120,21 @@ public final class BuildMenu {
                     c("command_center_hall", "", SHELL, "Radars and launchers.", "Power for the control stations.")),
             k("vehicles", "Vehicle Hall", 6, "Hall with big doors and a yard for trucks and tanks.", "The Shipping Company Yard under Storage and yards has the same size, for a freight company.", "tank garage motor pool",
                     c("vehicle_hall", "", "The garages, the paved yard and an office.", "The vehicles.", "")),
+            k("armorplant", "Armor Plant", 6, "Heavy defense plant for main battle tanks, IFVs, and SHORAD armor.", "Builds armored vehicles and heavy defense lines.", "tank ifv apc mrap armor factory defense",
+                    c("estate_armor_plant", "", SHELVES, "", POWER)),
+            k("weaponsplant", "Weapons & Munitions Plant", 6, "Specialized defense plant for cannons, missiles, radars, and munitions.", "Makes defense weapons, turrets, and missiles.", "munitions missiles guns artillery defense factory",
+                    c("estate_weapons_plant", "", SHELVES, "", POWER)),
+            k("radarstation", "Early Warning Radar Station", 6, "Long-range strategic phased-array radar building linking to air defense networks.", "Tracks high-altitude aircraft and ballistic threats across huge sectors.", "radar phased array air defense early warning",
+                    c("radar_pyramid", "360-deg Pyramid", SHELL, "", POWER), c("radar_oneface", "Single-Face Array", SHELL, "", POWER)),
             // ---------------------------------------------------------------- medical
             k("hospital", "Hospital", 7, "Hospital building for your own land.", "", "doctor clinic", c("hospital", "", SHELL, "", "")),
-            k("pharma", "Medicine Factory", 7, "Makes medicine.", "The Medicine Works has marked machine bays and can come with its machines. The others are bigger and only a building.", "pharma drugs plant",
-                    c("med_works", "Medicine Works", "The finished building with marked machine bays.", "", POWER), c("pharma_calloway_works", "Calloway Works", SHELL, MACHINES, POWER),
-                    c("pharma_kestrel_works", "Kestrel Works", SHELL, MACHINES, POWER), c("pharma_meridian_works", "Meridian Works", SHELL, MACHINES, POWER),
-                    c("pharma_halvorsen_works", "Halvorsen Works", SHELL, MACHINES, POWER)),
+            k("pharma", "Medicine Factory", 7, "Makes medicine.", "All medicine factories support ordered machine packages from the Machines tab once built.", "pharma drugs plant",
+                    c("med_works", "Medicine Works", "The finished building with marked machine bays.", "", POWER), c("pharma_calloway_works", "Calloway Works", SHELL, "", POWER),
+                    c("pharma_kestrel_works", "Kestrel Works", SHELL, "", POWER), c("pharma_meridian_works", "Meridian Works", SHELL, "", POWER),
+                    c("pharma_halvorsen_works", "Halvorsen Works", SHELL, "", POWER)),
             k("lab", "Medicine Lab", 7, "Small lab building. They differ in look and size only.", "For a whole production line take the Medicine Factory.", "pharma drugs laboratory medicine",
-                    c("pharma_lab_garage", "Garage", SHELL, MACHINES, POWER), c("pharma_lab_desert", "Desert", SHELL, MACHINES, POWER), c("pharma_lab_townhouse", "Townhouse", SHELL, MACHINES, POWER),
-                    c("pharma_lab_harbor", "Harbor", SHELL, MACHINES, POWER), c("pharma_lab_jungle", "Jungle", SHELL, MACHINES, POWER), c("pharma_lab_distillery", "Distillery", SHELL, MACHINES, POWER)));
+                    c("pharma_lab_garage", "Garage", SHELL, "", POWER), c("pharma_lab_desert", "Desert", SHELL, "", POWER), c("pharma_lab_townhouse", "Townhouse", SHELL, "", POWER),
+                    c("pharma_lab_harbor", "Harbor", SHELL, "", POWER), c("pharma_lab_jungle", "Jungle", SHELL, "", POWER), c("pharma_lab_distillery", "Distillery", SHELL, "", POWER)));
 
     static String[] tierLines(String id) {
         return switch (id) {

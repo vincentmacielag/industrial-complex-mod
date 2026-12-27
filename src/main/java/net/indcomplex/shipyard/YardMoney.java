@@ -25,8 +25,10 @@ final class YardMoney {
 
     /** Parts the builder makes himself at each level; everything else is bought into the dock or for the machines. */
     static final Set<String> WEAPONS = Set.of("naval_radar_face", "antenna_panel", "radar_processor", "naval_armor_panel", "hull_plate", "naval_vls_module", "launch_canister",
-            "naval_deck_gun", "naval_ciws", "minigun", "rifle_barrel", "launcher_turntable", "servo_pack");
-    static final Set<String> CHIPS = Set.of("combat_computer", "ai_chip", "processor_chip", "memory_chip", "logic_chip", "power_chip", "circuit_board", "wiring_harness", "electronics_enclosure");
+            "naval_deck_gun", "naval_ciws", "minigun", "rifle_barrel", "launcher_turntable", "servo_pack",
+            "anechoic_cladding", "pumpjet_propulsor", "slbm_launch_tube");
+    static final Set<String> CHIPS = Set.of("combat_computer", "ai_chip", "processor_chip", "memory_chip", "logic_chip", "power_chip", "circuit_board", "wiring_harness", "electronics_enclosure",
+            "marine_reactor_core", "sonar_sphere_array");
     static final String[] LEVELS = {"all parts bought", "own radars, plates and guns", "own chips and computers too"};
     static final int[] GOAL = {25, 42, 55};
     /** Welders and trades for the days a ship takes with a normal crew, plus hiring them. */

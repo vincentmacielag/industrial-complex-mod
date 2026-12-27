@@ -41,22 +41,32 @@ public final class FreighterModel {
         r.noTint();
     }
 
+    private static final float[][] STACKS = {{-2.0f, 7.54f, -3.7f}, {2.0f, 7.54f, -3.7f}, {-2.0f, 7.54f, 10.1f}, {2.0f, 7.54f, 10.1f}};
+
     public static void render(CargoFreighter b, RenderCtx r, float pt) {
         float time = b.tickCount + pt;
         boolean hurt = b.hurtFlash > 0;
         Mesh mesh = MeshDraw.pick("ship_freighter");
         if (mesh != null) {
             boolean far = ShipRenderer.far(b, 25);
+            r.push().scale(2);
             MeshDraw.part(r, mesh, far, "body", hurt ? 0xFFFFE6DE : 0xFFFFFFFF, false);
-            for (int i = 0; i < b.stacks() && i < 4; i++) for (int lv = 0; lv < 3; lv++) {
-                r.push().translate(i % 2 == 0 ? -11.5f : 11.5f, DECK + 4.7f + lv * 14.1f, i < 2 ? -34f : 28f);
+            r.pop();
+            for (int i = 0; i < b.stacks() && i < STACKS.length; i++) for (int lv = 0; lv < 3; lv++) {
+                r.push();
+                r.pose.translate(STACKS[i][0], STACKS[i][1] + lv * 2.61f, STACKS[i][2]);
+                r.scale(2);
                 MeshDraw.part(r, mesh, far, "box", ContainerShipModel.BOX[(i + lv) % 4], false);
                 r.pop();
             }
-            r.push().translate(0, DECK + 64f, -78f).rotate(1, time * 9f, 0, 0, 0);
+            r.push();
+            r.pose.translate(0, 19.60f, -15.0f);
+            r.pose.mulPose(com.mojang.math.Axis.YP.rotationDegrees(time * 9f));
+            r.scale(2);
             MeshDraw.part(r, mesh, far, "radar");
             r.pop();
             r.noTint().glow(false);
+            net.indcomplex.client.naval.inside.InsideDraw.draw(b, r, pt);
             return;
         }
         ShipHull.F step = z -> z < -96 ? 4f : z < 58 ? Math.min(24f, 58 - z) : 4f;

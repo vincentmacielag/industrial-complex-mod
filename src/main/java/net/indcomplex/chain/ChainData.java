@@ -54,7 +54,7 @@ public final class ChainData extends SavedData {
         int cid;
         UUID owner;
         String root = "", dock = "";
-        boolean on, begun, over, released;
+        boolean on, begun, over, released, manual;
         long limit, spent;
         transient long wake, ready;
         final Map<String, String> mode = new LinkedHashMap<>();   // item -> make / buy, set by the player
@@ -87,7 +87,7 @@ public final class ChainData extends SavedData {
         for (Plan p : plans.values()) {
             CompoundTag t = new CompoundTag();
             t.putInt("cid", p.cid); t.putUUID("owner", p.owner); t.putString("root", p.root); t.putString("dock", p.dock);
-            t.putBoolean("on", p.on); t.putBoolean("begun", p.begun); t.putBoolean("over", p.over); t.putBoolean("released", p.released);
+            t.putBoolean("on", p.on); t.putBoolean("begun", p.begun); t.putBoolean("over", p.over); t.putBoolean("released", p.released); t.putBoolean("manual", p.manual);
             t.putLong("limit", p.limit); t.putLong("spent", p.spent);
             t.put("mode", texts(p.mode)); t.put("pick", texts(p.pick));
             CompoundTag owes = new CompoundTag(); p.owes.forEach(owes::putLong); t.put("owes", owes);
@@ -123,7 +123,7 @@ public final class ChainData extends SavedData {
             CompoundTag t = (CompoundTag) x;
             Plan p = new Plan();
             p.cid = t.getInt("cid"); p.owner = t.getUUID("owner"); p.root = t.getString("root"); p.dock = t.getString("dock");
-            p.on = t.getBoolean("on"); p.begun = t.getBoolean("begun"); p.over = t.getBoolean("over"); p.released = t.getBoolean("released");
+            p.on = t.getBoolean("on"); p.begun = t.getBoolean("begun"); p.over = t.getBoolean("over"); p.released = t.getBoolean("released"); p.manual = t.getBoolean("manual");
             p.limit = t.getLong("limit"); p.spent = t.getLong("spent");
             CompoundTag m = t.getCompound("mode"); for (String k : m.getAllKeys()) p.mode.put(k, m.getString(k));
             m = t.getCompound("pick"); for (String k : m.getAllKeys()) p.pick.put(k, m.getString(k));

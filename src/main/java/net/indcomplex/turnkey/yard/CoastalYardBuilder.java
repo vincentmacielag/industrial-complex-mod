@@ -54,6 +54,7 @@ import java.util.UUID;
 public final class CoastalYardBuilder {
     private CoastalYardBuilder() {}
     private static final int F = 2 | 16;
+    private static @Nullable UUID buildOwner;
 
     public enum Wing {
         MANUFACTURING("manufacturing", "Advanced Naval Manufacturing Wing", 1_800_000L,
@@ -61,7 +62,9 @@ public final class CoastalYardBuilder {
         NAVAL_PORT("naval_port", "Naval Port & Fleet Harbor Wing", 1_400_000L,
                 "Dredges deep-water fleet berths, builds the Naval Pier, Harbor Master office, fuel pumps & munitions depot for refueling, rearming & 50% owner-cost ship repair."),
         NAVAL_CONTROL("naval_control", "Naval Station Control Facility", 2_200_000L,
-                "Dedicated Maritime Operations & Fleet Control Center (distinct from land Command Center) with CIC radar display wall, tactical consoles, bridge & radar dome.");
+                "Dedicated Maritime Operations & Fleet Control Center (distinct from land Command Center) with CIC radar display wall, tactical consoles, bridge & radar dome."),
+        NUCLEAR_SUB_HALL("nuclear_sub_hall", "Nuclear Submarine Construction Complex", 14_500_000L,
+                "Massive enclosed nuclear submarine complex: Radiation-Shielded Marine Reactor Clean Room & glass gallery, Anechoic Hull Autoclave Bay, Propulsor & Sonar Lab, Briefing Room & perimeter fence. PERMANENTLY locks yard to Western OR Eastern submarines!");
 
         public final String id, title, desc;
         public final long price;
@@ -77,6 +80,7 @@ public final class CoastalYardBuilder {
                 case MANUFACTURING -> e.wingManufacturing;
                 case NAVAL_PORT -> e.wingNavalPort;
                 case NAVAL_CONTROL -> e.wingNavalControl;
+                case NUCLEAR_SUB_HALL -> e.wingNuclearSub;
             };
         }
     }
@@ -124,18 +128,46 @@ public final class CoastalYardBuilder {
 
     /** Adds a modular wing onto its predesigned optimized spot at an existing player Coastal Shipyard. */
     public static BuildOutcome addWingForPlayer(ServerPlayer p, CoastalYardData.Entry e, Wing wing, long shownPrice) {
+        return addWingForPlayer(p, e, wing, shownPrice, 0);
+    }
+
+    public static BuildOutcome addWingForPlayer(ServerPlayer p, CoastalYardData.Entry e, Wing wing, long shownPrice, int requestedSubBloc) {
         if (e == null || wing == null) return new BuildOutcome(false, "Invalid shipyard or wing.", null);
         if (!CoastalYardOps.canManage(p, e)) return new BuildOutcome(false, "Only the shipyard owner or company member can add upgrades.", e);
         if (wing.has(e)) return new BuildOutcome(false, wing.title + " is already built at " + e.name + ".", e);
         if (shownPrice != wing.price) return new BuildOutcome(false, "The price is " + Money.fmt(wing.price) + ". Press again to confirm.", e);
 
+        DockData dd = DockData.get(p.serverLevel());
+        DockData.State ds = dd.st(e.id);
+        int existingBloc = e.subBloc != 0 ? e.subBloc : ds.subBloc;
+        if (wing == Wing.NUCLEAR_SUB_HALL) {
+            if (requestedSubBloc != 1 && requestedSubBloc != -1) {
+                return new BuildOutcome(false, "Choose Western (US/NATO) or Eastern (Russia/PLAN) Nuclear Sub Program before building.", e);
+            }
+            if (existingBloc != 0 && existingBloc != requestedSubBloc) {
+                return new BuildOutcome(false, "This shipyard is permanently locked to " + (existingBloc > 0 ? "Western (US/NATO)" : "Eastern (Russia/PLAN)") + " submarines only.", e);
+            }
+        }
+
         Account paid = Account.charge(p, wing.price, wing.title + " (" + e.name + ")");
         if (paid == null) return new BuildOutcome(false, "You need " + Money.fmt(wing.price) + " (" + Business.payerName(p) + ").", e);
+        int prevEntryBloc = e.subBloc;
+        int prevDockBloc = ds.subBloc;
         try {
+            if (wing == Wing.NUCLEAR_SUB_HALL) {
+                e.subBloc = requestedSubBloc;
+                ds.subBloc = requestedSubBloc;
+            }
             buildWingBlocks(p.serverLevel(), e, wing, p);
             CoastalYardData.get(p.serverLevel()).setDirty();
-            return new BuildOutcome(true, "Added " + wing.title + " to " + e.name + " for " + Money.fmt(wing.price) + ".", e);
+            dd.setDirty();
+            String extra = wing == Wing.NUCLEAR_SUB_HALL
+                    ? " Permanently locked to " + (requestedSubBloc > 0 ? "WESTERN (US/NATO)" : "EASTERN (RUSSIA/PLAN)") + " submarines ONLY."
+                    : "";
+            return new BuildOutcome(true, "Added " + wing.title + " to " + e.name + " for " + Money.fmt(wing.price) + "." + extra, e);
         } catch (Exception ex) {
+            e.subBloc = prevEntryBloc;
+            ds.subBloc = prevDockBloc;
             IndComplex.LOG.error("coastal_yard: wing {} failed, refunding", wing.id, ex);
             paid.refund(p.server, wing.price, wing.title + " refund");
             return new BuildOutcome(false, "Upgrade failed: " + ex.getMessage() + ". Full refund issued.", e);
@@ -169,6 +201,9 @@ public final class CoastalYardBuilder {
 
         DockDef d = e.toDockDef();
         loadComplexChunks(lv, d);
+        UUID prevOwner = buildOwner;
+        buildOwner = owner;
+        try {
 
         int deckY = d.deckY(lv);
         int seaY = d.seaY(lv);
@@ -312,6 +347,9 @@ public final class CoastalYardBuilder {
 
         IndComplex.LOG.info("coastal_yard: built BASE {} ({}) at {},{} facing {} deckY={} owner={}", id, e.size, e.gateX, e.gateZ, e.seaDir, deckY, e.ownerName);
         return e;
+        } finally {
+            buildOwner = prevOwner;
+        }
     }
 
     // ------------------------------------------------------------------ Modular Wing Construction
@@ -324,6 +362,9 @@ public final class CoastalYardBuilder {
             DockDef.registerDynamic(d);
         }
         loadComplexChunks(lv, d);
+        UUID prevOwner = buildOwner;
+        buildOwner = e.owner;
+        try {
         int deckY = d.deckY(lv);
         int seaY = d.seaY(lv);
         BlockState STEEL = steel();
@@ -344,23 +385,23 @@ public final class CoastalYardBuilder {
             }
             case NAVAL_PORT -> {
                 int hw = d.hw;
-                int portV0 = -(hw + 32), portV1 = -(hw + 8), pierCenterV = -(hw + 18);
-                // Dredge deep-water naval port berths (>= 8m deep)
-                int minBed = Math.max(lv.getMinBuildHeight() + 2, seaY - 8);
+                int portV0 = -(hw + 76), portV1 = -(hw + 8), pierCenterV = -(hw + 22);
+                // Dredge large deep-water fleet harbor basin (>= 9m deep, room for multiple destroyers/cruisers)
+                int minBed = Math.max(lv.getMinBuildHeight() + 2, seaY - 9);
                 int waterTop = seaY - 1;
                 BlockState WATER = Blocks.WATER.defaultBlockState();
-                for (int u = 1; u <= 46; u++) {
-                    for (int v = -(hw + 34); v <= -(hw + 4); v++) {
+                for (int u = 1; u <= 92; u++) {
+                    for (int v = -(hw + 82); v <= -(hw + 4); v++) {
                         BlockPos p = d.at(u, v, 0);
                         int x = p.getX(), z = p.getZ();
                         clearCol(lv, x, z, seaY, deckY + 18);
-                        int y0 = u > 38 ? Math.max(minBed, seaY - 6) : Math.max(minBed, seaY - 8);
+                        int y0 = u > 82 ? Math.max(minBed, seaY - 7) : Math.max(minBed, seaY - 9);
                         fillCol(lv, x, z, y0, waterTop, WATER);
                     }
                 }
                 BlockPos harborPos = buildNavalPort(lv, d, deckY, seaY, portV0, portV1, pierCenterV, STEEL, BLUE, WHITE, YEL, GC);
                 e.harborPos = harborPos;
-                e.pierPos = d.at(18, pierCenterV, deckY + 1);
+                e.pierPos = d.at(36, pierCenterV, deckY + 1);
                 e.wingNavalPort = true;
                 // Register owned Player Naval Port in NavalData for FleetShip docking, refuel, rearm & 50% owner-cost repair
                 NavalData.get(lv).registerPlayerPort(harborPos, d.dir, deckY, e.name + " Naval Port", e.owner, e.biz, e.id);
@@ -371,8 +412,19 @@ public final class CoastalYardBuilder {
                 e.controlFacilityPos = ctrlPos;
                 e.wingNavalControl = true;
             }
+            case NUCLEAR_SUB_HALL -> {
+                int[] nb = nuclearSubHallBounds(d);
+                int bloc = e.subBloc != 0 ? e.subBloc : 1;
+                BlockPos nucPos = buildNuclearSubmarineComplex(lv, d, deckY, nb[0], nb[1], nb[2], nb[3], bloc, STEEL, YEL, WHITE, GC, LGC, builder);
+                e.nuclearSubHallPos = nucPos;
+                e.wingNuclearSub = true;
+                expandClaimForNuclearSubHall(lv, e, d, nb);
+            }
         }
         IndComplex.LOG.info("coastal_yard: added wing {} to {} ({})", wing.id, e.id, e.name);
+        } finally {
+            buildOwner = prevOwner;
+        }
     }
 
     // ------------------------------------------------------------------ Layout Helpers (shared with CoastalYardOps)
@@ -393,12 +445,51 @@ public final class CoastalYardBuilder {
         return new int[]{cu0, cu1, cv0, cv1};
     }
 
+    /** Nuclear Submarine Construction Complex bounds {nu0, nu1, nv0, nv1} (48x34 enclosed complex beyond the Hull Hall on +v). */
+    public static int[] nuclearSubHallBounds(DockDef d) {
+        int nu1 = d.hallU1() - 10;
+        int nu0 = nu1 - 47;
+        int nv0 = d.hallV1() + 4;
+        int nv1 = nv0 + 33;
+        return new int[]{nu0, nu1, nv0, nv1};
+    }
+
     public static void loadComplexChunks(ServerLevel lv, DockDef d) {
         int[] bb = CoastalYardSurvey.fullBounds(d);
-        for (int cx = (bb[0] - 16) >> 4; cx <= (bb[2] + 16) >> 4; cx++) {
-            for (int cz = (bb[1] - 16) >> 4; cz <= (bb[3] + 16) >> 4; cz++) {
+        int x0 = bb[0], z0 = bb[1], x1 = bb[2], z1 = bb[3];
+        int[] nb = nuclearSubHallBounds(d);
+        for (int u : new int[]{nb[0] - 4, nb[1] + 4}) {
+            for (int v : new int[]{nb[2] - 4, nb[3] + 4}) {
+                BlockPos p = d.at(u, v, 0);
+                if (p.getX() < x0) x0 = p.getX();
+                if (p.getX() > x1) x1 = p.getX();
+                if (p.getZ() < z0) z0 = p.getZ();
+                if (p.getZ() > z1) z1 = p.getZ();
+            }
+        }
+        for (int cx = (x0 - 16) >> 4; cx <= (x1 + 16) >> 4; cx++) {
+            for (int cz = (z0 - 16) >> 4; cz <= (z1 + 16) >> 4; cz++) {
                 lv.getChunk(cx, cz);
             }
+        }
+    }
+
+    /** Expands the shipyard EXT claim to cover the newly built Nuclear Submarine Construction Complex so ChainRun & YardDeals find its machines. */
+    private static void expandClaimForNuclearSubHall(ServerLevel lv, CoastalYardData.Entry e, DockDef d, int[] nb) {
+        PropertyData pd = PropertyData.get(lv.getServer().overworld());
+        for (Claim c : pd.exts) {
+            if (!e.id.equals(c.key)) continue;
+            for (int u : new int[]{nb[0] - 4, nb[1] + 4}) {
+                for (int v : new int[]{nb[2] - 4, nb[3] + 4}) {
+                    BlockPos p = d.at(u, v, 0);
+                    if (p.getX() < c.x0) c.x0 = p.getX();
+                    if (p.getX() > c.x1) c.x1 = p.getX();
+                    if (p.getZ() < c.z0) c.z0 = p.getZ();
+                    if (p.getZ() > c.z1) c.z1 = p.getZ();
+                }
+            }
+            pd.setDirty();
+            break;
         }
     }
 
@@ -602,7 +693,7 @@ public final class CoastalYardBuilder {
         fillLocal(lv, d, deckY, midU, wv0 + 1, HH - 1, midU, wv1 - 1, HH - 1, STEEL);
     }
 
-    /** Upgrade 2: Player Naval Port & Deep-Water Fleet Pier (berths, Harbor Master, fuel pumps, pier munitions storage). */
+    /** Upgrade 2: Large Multi-Berth Player Naval Port & Fleet Harbor (wide quay + two 84m warship piers, cranes, Harbor Master, fuel & munitions). */
     private static BlockPos buildNavalPort(ServerLevel lv, DockDef d, int deckY, int seaY, int portV0, int portV1, int pierV,
                                            BlockState STEEL, BlockState BLUE, BlockState WHITE, BlockState YEL, BlockState GC) {
         BlockState PIER_DECK = Blocks.STONE_BRICKS.defaultBlockState();
@@ -610,56 +701,90 @@ public final class CoastalYardBuilder {
         BlockState PILING = Blocks.STRIPPED_DARK_OAK_LOG.defaultBlockState();
         BlockState BOLLARD = Blocks.POLISHED_BLACKSTONE_WALL.defaultBlockState();
 
-        for (int u = 1; u <= 38; u++) {
-            for (int dv = -3; dv <= 3; dv++) {
-                int v = pierV + dv;
-                boolean edge = Math.abs(dv) == 3 || u == 38;
-                setLocal(lv, d, deckY, u, v, 0, edge ? PIER_EDGE : (Math.abs(dv) == 2 ? YEL : PIER_DECK));
-                clearLocal(lv, d, deckY, u, v, 1, 6);
-            }
-            if (u % 6 == 0 || u == 38) {
-                for (int dv : new int[]{-3, 0, 3}) {
-                    for (int y = -1; y >= -10; y--) {
-                        BlockPos bp = d.at(u, pierV + dv, deckY + y);
-                        if (bp.getY() <= lv.getMinBuildHeight() + 1) break;
-                        setAbs(lv, bp.getX(), bp.getY(), bp.getZ(), PILING);
-                    }
+        // Wide concrete naval quay apron connecting both warship piers along the shoreline (u = -12..0, v = portV0..portV1)
+        for (int u = -12; u <= 0; u++) {
+            for (int v = portV0; v <= portV1; v++) {
+                boolean seaEdge = u == 0;
+                setLocal(lv, d, deckY, u, v, 0, seaEdge ? YEL : (u == -1 ? PIER_EDGE : GC));
+                clearLocal(lv, d, deckY, u, v, 1, 8);
+                for (int y = -1; y >= -8; y--) {
+                    BlockPos bp = d.at(u, v, deckY + y);
+                    if (bp.getY() <= lv.getMinBuildHeight() + 1) break;
+                    if (seaEdge || u == -12 || v == portV0 || v == portV1) setAbs(lv, bp.getX(), bp.getY(), bp.getZ(), PIER_EDGE);
                 }
-                setLocal(lv, d, deckY, u, pierV - 3, 1, BOLLARD);
-                setLocal(lv, d, deckY, u, pierV + 3, 1, BOLLARD);
-            }
-            if (u % 12 == 6) {
-                fillLocal(lv, d, deckY, u, pierV, 1, u, pierV, 4, Blocks.IRON_BARS.defaultBlockState());
-                setLocal(lv, d, deckY, u, pierV, 5, Blocks.SEA_LANTERN.defaultBlockState());
             }
         }
 
-        // Naval Port Harbor Office (u = -20..-12, v = pierV - 4 .. pierV + 4)
+        // Two massive 84-block-long, 11-block-wide deepwater warship piers (40 blocks open basin between them for Destroyers/Cruisers)
+        int[] piers = {pierV, pierV - 40};
+        for (int pv : piers) {
+            for (int u = 1; u <= 84; u++) {
+                for (int dv = -5; dv <= 5; dv++) {
+                    int v = pv + dv;
+                    boolean edge = Math.abs(dv) == 5 || u == 84;
+                    setLocal(lv, d, deckY, u, v, 0, edge ? PIER_EDGE : (Math.abs(dv) == 4 ? YEL : PIER_DECK));
+                    clearLocal(lv, d, deckY, u, v, 1, 10);
+                }
+                if (u % 8 == 0 || u == 84) {
+                    for (int dv : new int[]{-5, 0, 5}) {
+                        for (int y = -1; y >= -11; y--) {
+                            BlockPos bp = d.at(u, pv + dv, deckY + y);
+                            if (bp.getY() <= lv.getMinBuildHeight() + 1) break;
+                            setAbs(lv, bp.getX(), bp.getY(), bp.getZ(), PILING);
+                        }
+                    }
+                    setLocal(lv, d, deckY, u, pv - 5, 1, BOLLARD);
+                    setLocal(lv, d, deckY, u, pv + 5, 1, BOLLARD);
+                }
+                if (u % 16 == 8) {
+                    fillLocal(lv, d, deckY, u, pv, 1, u, pv, 6, Blocks.IRON_BARS.defaultBlockState());
+                    setLocal(lv, d, deckY, u, pv, 7, Blocks.SEA_LANTERN.defaultBlockState());
+                }
+            }
+            // Dockside munitions/replenishment crane at mid-pier (u = 42)
+            fillLocal(lv, d, deckY, 41, pv - 1, 1, 43, pv + 1, 2, STEEL);
+            fillLocal(lv, d, deckY, 42, pv, 3, 42, pv, 9, YEL);
+            fillLocal(lv, d, deckY, 42, pv - 5, 9, 42, pv + 5, 9, YEL);
+            setLocal(lv, d, deckY, 42, pv - 5, 8, Blocks.CHAIN.defaultBlockState());
+            setLocal(lv, d, deckY, 42, pv + 5, 8, Blocks.CHAIN.defaultBlockState());
+        }
+
+        // Naval Port Harbor Office (u = -20..-12, v = pierV - 4 .. pierV + 4): realistic naval grey concrete, dark steel pilasters, tinted glass & roof antenna
+        BlockState NAVAL_WALL = Blocks.LIGHT_GRAY_CONCRETE.defaultBlockState();
+        BlockState DARK_TRIM = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState TINT_PANE = Blocks.GRAY_STAINED_GLASS_PANE.defaultBlockState();
         int ou0 = -20, ou1 = -12, ov0 = pierV - 4, ov1 = pierV + 4;
         for (int u = ou0; u <= ou1; u++) for (int v = ov0; v <= ov1; v++) {
             boolean wall = u == ou0 || u == ou1 || v == ov0 || v == ov1;
-            boolean corner = (u == ou0 || u == ou1) && (v == ov0 || v == ov1);
+            boolean pilaster = (u == ou0 || u == ou1 || u == (ou0 + ou1) / 2) && (v == ov0 || v == ov1 || v == pierV);
             if (wall) {
-                for (int y = 1; y <= 4; y++) {
-                    setLocal(lv, d, deckY, u, v, y, (y == 1 || corner) ? WHITE : y == 4 ? BLUE : Blocks.GLASS_PANE.defaultBlockState());
+                for (int y = 1; y <= 5; y++) {
+                    setLocal(lv, d, deckY, u, v, y, (y == 1 || pilaster) ? DARK_TRIM : y == 5 ? STEEL : y == 2 ? NAVAL_WALL : TINT_PANE);
                 }
             }
-            setLocal(lv, d, deckY, u, v, 5, wall ? BLUE : WHITE);
+            setLocal(lv, d, deckY, u, v, 6, wall ? DARK_TRIM : GC);
+            if (wall) setLocal(lv, d, deckY, u, v, 7, Blocks.POLISHED_DEEPSLATE_SLAB.defaultBlockState()); // roof parapet
         }
+        // Entrance overhang canopy & roof comms mast
+        for (int v = pierV - 2; v <= pierV + 2; v++) setLocal(lv, d, deckY, ou1 + 1, v, 4, DARK_TRIM);
+        fillLocal(lv, d, deckY, ou0 + 2, pierV, 7, ou0 + 2, pierV, 11, Blocks.IRON_BARS.defaultBlockState());
+        setLocal(lv, d, deckY, ou0 + 2, pierV, 12, Blocks.REDSTONE_LAMP.defaultBlockState());
         fillLocal(lv, d, deckY, ou1, pierV - 1, 1, ou1, pierV + 1, 3, Blocks.AIR.defaultBlockState());
-        setLocal(lv, d, deckY, (ou0 + ou1) / 2, pierV, 4, Blocks.SEA_LANTERN.defaultBlockState());
+        setLocal(lv, d, deckY, (ou0 + ou1) / 2, pierV, 5, Blocks.SEA_LANTERN.defaultBlockState());
 
         BlockPos harborPos = d.at(ou1 - 2, pierV, deckY + 1);
         setAbs(lv, harborPos.getX(), harborPos.getY(), harborPos.getZ(),
                 Naval.HARBOR_MASTER.get().defaultBlockState().setValue(HorizontalDirectionalBlock.FACING, d.dir));
 
-        // Pier Munitions Storage Depot
-        for (int dv : new int[]{-3, -2, 2, 3}) {
-            setLocal(lv, d, deckY, -4, pierV + dv, 1, Blocks.CHEST.defaultBlockState());
-            setLocal(lv, d, deckY, -5, pierV + dv, 1, Blocks.BARREL.defaultBlockState());
+        // Pier Munitions Storage Depot & Fueling Stations across both piers
+        for (int pv : piers) {
+            for (int dv : new int[]{-3, -2, 2, 3}) {
+                setLocal(lv, d, deckY, -4, pv + dv, 1, Blocks.CHEST.defaultBlockState());
+                setLocal(lv, d, deckY, -5, pv + dv, 1, Blocks.BARREL.defaultBlockState());
+            }
+            placeById(lv, d.at(-3, pv - 5, deckY + 1), "indcomplex:fuel_pump", d.dir);
+            placeById(lv, d.at(-3, pv + 5, deckY + 1), "indcomplex:fuel_pump", d.dir);
         }
-        placeById(lv, d.at(-3, pierV - 5, deckY + 1), "indcomplex:fuel_pump", d.dir);
-        placeById(lv, d.at(-3, pierV + 5, deckY + 1), "indcomplex:fuel_pump", d.dir);
         return harborPos;
     }
 
@@ -673,9 +798,9 @@ public final class CoastalYardBuilder {
                                                              int cu0, int cu1, int cv0, int cv1,
                                                              BlockState STEEL, BlockState BLUE, BlockState WHITE, BlockState GC,
                                                              @Nullable ServerPlayer builder) {
-        BlockState NAVY = Blocks.BLUE_TERRACOTTA.defaultBlockState();
-        BlockState CYAN = Blocks.CYAN_CONCRETE.defaultBlockState();
-        BlockState GLASS = Blocks.BLUE_STAINED_GLASS.defaultBlockState();
+        BlockState NAVY = Blocks.LIGHT_GRAY_CONCRETE.defaultBlockState();
+        BlockState CYAN = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState GLASS = Blocks.GRAY_STAINED_GLASS.defaultBlockState();
         BlockState FLOOR = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
         BlockState AIR = Blocks.AIR.defaultBlockState();
         int midU = (cu0 + cu1) / 2;
@@ -761,6 +886,223 @@ public final class CoastalYardBuilder {
         return d.at(midU, midV, deckY + 1);
     }
 
+    /**
+     * Upgrade 4: Massive Enclosed Nuclear Submarine Construction Complex (48x34 high-bay + perimeter security):
+     *  - Radiation-Shielded Marine Reactor Assembly Clean Room (left bay) with yellow/black hazard stripes & 2nd-floor glass viewing gallery
+     *  - Anechoic Pressure Hull Autoclave Bay (center bay) with acoustic dark flooring & pressure gantry
+     *  - Precision Propulsor & Sonar Array Lab (right bay) with clean calibration bay
+     *  - Submariner Command Briefing Room (front-left) with faction-colored accent stripe (Western cyan/blue vs Eastern crimson) & tactical consoles
+     *  - Overhead yellow/black bridge crane spanning the full 48-block hall, glowing high-bay sea lanterns, and perimeter iron-bar security fence
+     */
+    private static BlockPos buildNuclearSubmarineComplex(ServerLevel lv, DockDef d, int deckY,
+                                                         int nu0, int nu1, int nv0, int nv1, int bloc,
+                                                         BlockState STEEL, BlockState YEL, BlockState WHITE,
+                                                         BlockState GC, BlockState LGC, @Nullable ServerPlayer builder) {
+        int HH = 18;
+        BlockState STONE = Blocks.STONE.defaultBlockState();
+        BlockState BLK = Blocks.BLACK_CONCRETE.defaultBlockState();
+        BlockState DARK = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState FLOOR = Blocks.POLISHED_ANDESITE.defaultBlockState();
+        BlockState GLASS = Blocks.LIGHT_BLUE_STAINED_GLASS.defaultBlockState();
+        BlockState TINT = Blocks.GRAY_STAINED_GLASS.defaultBlockState();
+        BlockState BARS = Blocks.IRON_BARS.defaultBlockState();
+        BlockState LANTERN = Blocks.SEA_LANTERN.defaultBlockState();
+        BlockState AIR = Blocks.AIR.defaultBlockState();
+        BlockState ACCENT = bloc >= 0 ? Blocks.CYAN_CONCRETE.defaultBlockState() : Blocks.RED_CONCRETE.defaultBlockState();
+        BlockState ACCENT_DEEP = bloc >= 0 ? Blocks.BLUE_CONCRETE.defaultBlockState() : Blocks.RED_NETHER_BRICKS.defaultBlockState();
+        int midU = (nu0 + nu1) / 2;
+        int div1 = nu0 + 16; // Reactor Clean Room | Anechoic Bay
+        int div2 = nu0 + 32; // Anechoic Bay | Propulsor & Sonar Lab
+        int corrV = nv0 + 9; // Corridor / Bay partition line
+
+        // 1. Concrete foundation & cleared high-bay envelope including 2-block perimeter security apron
+        int floorBase = Math.max(lv.getMinBuildHeight() + 2, deckY - DockDef.DEPTH - 4);
+        for (int u = nu0 - 3; u <= nu1 + 3; u++) {
+            for (int v = nv0 - 3; v <= nv1 + 3; v++) {
+                BlockPos p = d.at(u, v, 0);
+                int x = p.getX(), z = p.getZ();
+                int base = Math.max(floorBase, Math.min(deckY - 1, lv.getHeight(Heightmap.Types.OCEAN_FLOOR, x, z) - 2));
+                fillCol(lv, x, z, base, deckY - 1, STONE);
+                clearCol(lv, x, z, deckY + 1, deckY + HH + 6);
+                boolean inHall = u >= nu0 && u <= nu1 && v >= nv0 && v <= nv1;
+                BlockState top;
+                if (!inHall) {
+                    top = (v < nv0 && Math.abs(u - midU) <= 5) ? BLK : GC;
+                } else if (v >= corrV && u < div1) {
+                    boolean hazard = u == nu0 + 1 || u == div1 - 1 || v == corrV + 1 || v == nv1 - 1;
+                    top = hazard ? (((u + v) & 1) == 0 ? YEL : BLK) : WHITE;
+                } else if (v >= corrV && u < div2) {
+                    top = (u == div1 + 1 || u == div2 - 1 || v == nv1 - 1) ? ACCENT : DARK;
+                } else if (v >= corrV) {
+                    top = (u == div2 + 1 || u == nu1 - 1 || v == nv1 - 1) ? ACCENT : FLOOR;
+                } else if (u < div1) {
+                    top = ACCENT_DEEP; // Submariner Command Briefing Room floor
+                } else {
+                    top = (v == nv0 + 4 && Math.floorMod(u, 4) == 0) ? YEL : FLOOR;
+                }
+                setAbs(lv, x, deckY, z, top);
+            }
+        }
+
+        // 2. Outer steel-truss high-bay shell, clerestory glass & roof trusses
+        for (int u = nu0; u <= nu1; u++) {
+            for (int v = nv0; v <= nv1; v++) {
+                boolean wallU = u == nu0 || u == nu1, wallV = v == nv0 || v == nv1;
+                if (wallU || wallV) {
+                    boolean pil = (wallU && wallV) || (wallV ? Math.floorMod(u - nu0, 6) == 0 : Math.floorMod(v - nv0, 6) == 0);
+                    for (int y = 1; y <= HH; y++) {
+                        BlockState bs = pil ? STEEL
+                                : y <= 2 ? DARK
+                                : y == 3 ? ACCENT
+                                : (y >= 13 && y <= 15) ? TINT
+                                : (y == HH ? STEEL : LGC);
+                        setLocal(lv, d, deckY, u, v, y, bs);
+                    }
+                }
+                boolean skylight = Math.floorMod(u - nu0, 12) >= 4 && Math.floorMod(u - nu0, 12) <= 7 && v >= nv0 + 6 && v <= nv1 - 6;
+                setLocal(lv, d, deckY, u, v, HH + 1, skylight ? TINT : (Math.floorMod(u - nu0, 6) == 0 ? STEEL : GC));
+            }
+        }
+        // Main heavy blast doorway facing the shipyard apron / Hull Hall (v = nv0)
+        fillLocal(lv, d, deckY, midU - 4, nv0, 1, midU + 4, nv0, 9, AIR);
+        for (int y = 1; y <= 9; y++) {
+            BlockState hz = (y & 1) == 0 ? YEL : BLK;
+            setLocal(lv, d, deckY, midU - 5, nv0, y, hz);
+            setLocal(lv, d, deckY, midU + 5, nv0, y, hz);
+        }
+        fillLocal(lv, d, deckY, midU - 5, nv0, 10, midU + 5, nv0, 10, STEEL);
+
+        // 3. Overhead Steel Roof Trusses, Glowing High-Bay Lighting & Full-Span Bridge Crane
+        for (int u = nu0 + 6; u <= nu1 - 6; u += 6) {
+            fillLocal(lv, d, deckY, u, nv0 + 1, HH, u, nv1 - 1, HH, STEEL);
+        }
+        for (int u = nu0 + 5; u <= nu1 - 5; u += 8) {
+            for (int v = nv0 + 5; v <= nv1 - 5; v += 8) {
+                setLocal(lv, d, deckY, u, v, HH - 1, LANTERN);
+            }
+        }
+        // Overhead bridge crane spanning the full hall at u = midU - 1..midU + 1, y = 15..16
+        fillLocal(lv, d, deckY, nu0 + 1, nv0 + 1, 14, nu1 - 1, nv0 + 1, 14, STEEL);
+        fillLocal(lv, d, deckY, nu0 + 1, nv1 - 1, 14, nu1 - 1, nv1 - 1, 14, STEEL);
+        fillLocal(lv, d, deckY, midU - 1, nv0 + 1, 15, midU + 1, nv1 - 1, 16, YEL);
+        fillLocal(lv, d, deckY, midU - 1, nv0 + 18, 13, midU + 1, nv0 + 20, 14, BLK);
+        fillLocal(lv, d, deckY, midU, nv0 + 19, 10, midU, nv0 + 19, 12, Blocks.CHAIN.defaultBlockState().setValue(BlockStateProperties.AXIS, Direction.Axis.Y));
+        setLocal(lv, d, deckY, midU, nv0 + 19, 9, Blocks.HOPPER.defaultBlockState());
+
+        // 4. Internal Room Partitions (3 Specialized Nuclear Bays)
+        // Front corridor wall (v = corrV)
+        for (int u = nu0 + 1; u <= nu1 - 1; u++) {
+            for (int y = 1; y <= 11; y++) {
+                boolean isReactorSide = u < div1;
+                BlockState w = y <= 2 ? (isReactorSide ? ((u & 1) == 0 ? YEL : BLK) : DARK)
+                        : (y >= 4 && y <= 7) ? GLASS
+                        : (y == 11 ? STEEL : (isReactorSide ? WHITE : LGC));
+                setLocal(lv, d, deckY, u, corrV, y, w);
+            }
+        }
+        // Dividing walls between Reactor Clean Room | Anechoic Bay | Propulsor Lab
+        for (int divU : new int[]{div1, div2}) {
+            for (int v = corrV; v <= nv1 - 1; v++) {
+                for (int y = 1; y <= 11; y++) {
+                    BlockState w = y <= 2 ? (divU == div1 ? (((v + y) & 1) == 0 ? YEL : BLK) : DARK)
+                            : (y >= 5 && y <= 8 && v > corrV + 3 && v < nv1 - 3) ? GLASS
+                            : (y == 11 ? STEEL : (divU == div1 ? WHITE : GC));
+                    setLocal(lv, d, deckY, divU, v, y, w);
+                }
+            }
+        }
+        // Wide doorways into each of the 3 specialized machine bays
+        fillLocal(lv, d, deckY, nu0 + 6, corrV, 1, nu0 + 10, corrV, 6, AIR);   // Reactor Clean Room airlock
+        fillLocal(lv, d, deckY, nu0 + 22, corrV, 1, nu0 + 26, corrV, 6, AIR);  // Anechoic Autoclave Bay
+        fillLocal(lv, d, deckY, nu0 + 38, corrV, 1, nu0 + 42, corrV, 6, AIR);  // Propulsor & Sonar Lab
+
+        // 5. Radiation-Shielded Reactor Clean Room: 2nd-Floor Glass Viewing Gallery (y = 7..11, v = corrV+1..corrV+4)
+        for (int u = nu0 + 1; u <= div1 - 1; u++) {
+            for (int v = corrV + 1; v <= corrV + 4; v++) {
+                setLocal(lv, d, deckY, u, v, 7, DARK);
+                if (v == corrV + 4) {
+                    setLocal(lv, d, deckY, u, v, 8, WHITE);
+                    setLocal(lv, d, deckY, u, v, 9, GLASS);
+                    setLocal(lv, d, deckY, u, v, 10, GLASS);
+                }
+            }
+        }
+        // Ladder access up to viewing gallery
+        for (int y = 1; y <= 7; y++) {
+            setLocal(lv, d, deckY, nu0 + 2, corrV + 1, y, Blocks.LADDER.defaultBlockState().setValue(HorizontalDirectionalBlock.FACING, d.w(0, 1)));
+        }
+        setLocal(lv, d, deckY, nu0 + 2, corrV + 1, 7, AIR);
+        setLocal(lv, d, deckY, nu0 + 8, corrV + 2, 8, Blocks.LECTERN.defaultBlockState().setValue(HorizontalDirectionalBlock.FACING, d.w(0, 1)));
+        setLocal(lv, d, deckY, nu0 + 5, corrV + 2, 10, LANTERN);
+        setLocal(lv, d, deckY, nu0 + 11, corrV + 2, 10, LANTERN);
+
+        // 6. Marked Machine Pads inside the 3 Bays (keep floor clear at y >= 1 for Auto-Install!)
+        markSubMachinePad(lv, d, deckY, nu0 + 4, nu0 + 12, nv0 + 16, nv0 + 24, YEL, WHITE);
+        markSubMachinePad(lv, d, deckY, nu0 + 20, nu0 + 28, nv0 + 16, nv0 + 24, ACCENT, DARK);
+        markSubMachinePad(lv, d, deckY, nu0 + 36, nu0 + 43, nv0 + 16, nv0 + 24, ACCENT, FLOOR);
+
+        // Back-wall workbenches, chests & cleanroom instruments (v = nv1 - 2, well clear of machine pads)
+        for (int u : new int[]{nu0 + 4, nu0 + 8, nu0 + 12, nu0 + 20, nu0 + 24, nu0 + 28, nu0 + 36, nu0 + 40, nu0 + 44}) {
+            setLocal(lv, d, deckY, u, nv1 - 2, 1, Blocks.CHEST.defaultBlockState());
+            setLocal(lv, d, deckY, u + 1, nv1 - 2, 1, Blocks.SMITHING_TABLE.defaultBlockState());
+        }
+
+        // 7. Submariner Command Briefing Room (front-left: u = nu0+1..div1-1, v = nv0+1..corrV-1)
+        for (int v = nv0 + 1; v <= corrV - 1; v++) {
+            for (int y = 1; y <= 6; y++) {
+                setLocal(lv, d, deckY, div1, v, y, y <= 2 ? DARK : y <= 4 ? GLASS : STEEL);
+            }
+        }
+        fillLocal(lv, d, deckY, div1, nv0 + 4, 1, div1, nv0 + 6, 3, AIR); // briefing room entry door
+        fillLocal(lv, d, deckY, nu0 + 1, nv0 + 1, 6, div1 - 1, corrV - 1, 6, DARK);
+        setLocal(lv, d, deckY, nu0 + 5, nv0 + 4, 5, LANTERN);
+        setLocal(lv, d, deckY, nu0 + 11, nv0 + 4, 5, LANTERN);
+        // Tactical Submarine Plotting Table & Consoles
+        fillLocal(lv, d, deckY, nu0 + 6, nv0 + 3, 1, nu0 + 10, nv0 + 5, 1, Blocks.DARK_PRISMARINE.defaultBlockState());
+        setLocal(lv, d, deckY, nu0 + 8, nv0 + 4, 2, Blocks.LECTERN.defaultBlockState().setValue(HorizontalDirectionalBlock.FACING, d.dir));
+        placeAirProp(lv, d.at(nu0 + 3, nv0 + 3, deckY + 1), AirDefBlocks.STATION.get(), d.w(1, 0), builder);
+        placeAirProp(lv, d.at(nu0 + 3, nv0 + 6, deckY + 1), AirDefBlocks.CABINET.get(), d.w(1, 0), builder);
+
+        // Front-right Nuclear Logistics & Security Desk (u = div2+2..nu1-1, v = nv0+1..corrV-1)
+        for (int u = div2 + 3; u <= nu1 - 3; u += 3) {
+            setLocal(lv, d, deckY, u, nv0 + 2, 1, Blocks.CHEST.defaultBlockState());
+            setLocal(lv, d, deckY, u + 1, nv0 + 2, 1, Blocks.BARREL.defaultBlockState());
+        }
+
+        // 8. Perimeter High-Security Iron-Bar Fence & Corner Floodlight Masts (2 blocks outside walls)
+        int fu0 = nu0 - 2, fu1 = nu1 + 2, fv0 = nv0 - 2, fv1 = nv1 + 2;
+        for (int u = fu0; u <= fu1; u++) {
+            for (int v : new int[]{fv0, fv1}) {
+                if (v == fv0 && Math.abs(u - midU) <= 5) continue; // security vehicle entrance gap
+                boolean post = u == fu0 || u == fu1 || Math.floorMod(u - fu0, 6) == 0;
+                for (int y = 1; y <= 4; y++) setLocal(lv, d, deckY, u, v, y, post ? STEEL : BARS);
+            }
+        }
+        for (int v = fv0 + 1; v <= fv1 - 1; v++) {
+            for (int u : new int[]{fu0, fu1}) {
+                boolean post = Math.floorMod(v - fv0, 6) == 0;
+                for (int y = 1; y <= 4; y++) setLocal(lv, d, deckY, u, v, y, post ? STEEL : BARS);
+            }
+        }
+        for (int u : new int[]{fu0, fu1}) {
+            for (int v : new int[]{fv0, fv1}) {
+                fillLocal(lv, d, deckY, u, v, 5, u, v, 9, STEEL);
+                setLocal(lv, d, deckY, u, v, 10, LANTERN);
+            }
+        }
+
+        return d.at(midU, nv0 + 5, deckY + 1);
+    }
+
+    private static void markSubMachinePad(ServerLevel lv, DockDef d, int deckY, int u0, int u1, int v0, int v1, BlockState border, BlockState fill) {
+        for (int u = u0; u <= u1; u++) {
+            for (int v = v0; v <= v1; v++) {
+                boolean edge = u == u0 || u == u1 || v == v0 || v == v1;
+                setLocal(lv, d, deckY, u, v, 0, edge ? border : fill);
+            }
+        }
+    }
+
     private static void placeAirProp(ServerLevel lv, BlockPos pos, net.indcomplex.airdef.AirBigBlock block, Direction facing, @Nullable ServerPlayer by) {
         if (!ChunkGate.has(lv, pos)) return;
         for (BlockPos c : block.cells(pos, facing)) {
@@ -786,7 +1128,14 @@ public final class CoastalYardBuilder {
 
     static void setAbs(ServerLevel lv, int x, int y, int z, BlockState st) {
         BlockPos p = new BlockPos(x, y, z);
-        if (!lv.isOutsideBuildHeight(p) && ChunkGate.has(lv, p)) lv.setBlock(p, st, F);
+        if (!lv.isOutsideBuildHeight(p) && ChunkGate.has(lv, p)) {
+            lv.setBlock(p, st, F);
+            if (buildOwner != null && lv.dimension() == net.minecraft.world.level.Level.OVERWORLD
+                    && lv.getBlockEntity(p) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity) {
+                if (!(st.getBlock() instanceof net.indcomplex.storage.StorageBlock sb) || sb.partOf(st) == 0)
+                    net.indcomplex.orders.Sites.put(lv, p, buildOwner);
+            }
+        }
     }
 
     static void fillCol(ServerLevel lv, int x, int z, int y0, int y1, BlockState st) {

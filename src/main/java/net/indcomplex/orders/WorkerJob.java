@@ -48,9 +48,9 @@ import java.util.UUID;
  * an order made the machine run and which part to put back.
  */
 public final class WorkerJob {
-    private static final int FEED_SETS = 8;        // stock put in ahead, like a machinist's own loop
-    private static final int STUCK = 200;          // ticks without getting closer before another side is tried
-    private static final int HAND_OVER = 100;      // 043 crew: ticks before goods change hands where no way on foot leads
+    private static final int FEED_SETS = 16;       // larger batch stocking so crews keep machines continuously fed
+    private static final int STUCK = 30;           // 1.5s without getting closer before stepping cleanly along the verified route
+    private static final int HAND_OVER = 50;       // 043 crew: ticks before goods change hands where no way on foot leads
     private final IndustrialNpc npc;
     private String ran = "";                        // the part this worker started for an order, "" = none
     private String prev;                            // the part picked before, to put back; null = nothing to put back
@@ -388,7 +388,7 @@ public final class WorkerJob {
     }
 
     // ---------------------------------------------------------------- the loader or hauler
-    private int load() { return npc.role().equals("loader") || !npc.carriesForOrders() ? 16 : 64; }
+    private int load() { return npc.role().equals("loader") || !npc.carriesForOrders() ? 32 : 64; }
 
     /** One step: walk to a place, and there move one stack. Items only move within reach. */
     public void carry(ServerLevel sl) {
@@ -440,14 +440,25 @@ public final class WorkerJob {
         if (route.legs() != null) {
             var legs = route.legs();
             boolean next = stand == null;
-            while (legs.size() > 1 && npc.distanceToSqr(legs.peek().getX() + 0.5, legs.peek().getY(), legs.peek().getZ() + 0.5) < 30) { legs.poll(); next = true; }
+            while (legs.size() > 1 && npc.distanceToSqr(legs.peek().getX() + 0.5, legs.peek().getY(), legs.peek().getZ() + 0.5) < 9) { legs.poll(); next = true; }
             stand = legs.peek();
-            if (next) { nearest = 1e9; gainAt = now; npc.getNavigation().moveTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 0.9); }
+            if (next) { nearest = 1e9; gainAt = now; npc.getNavigation().moveTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5, 1.15); }
             double d = Math.sqrt(npc.distanceToSqr(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5));
             if (d < nearest - 0.5) { nearest = d; gainAt = now; }
             if (now - gainAt < STUCK) { walk = stand; return false; }
+            // Stalled on a doorway/pillar/corner: step cleanly onto the verified route cell so carriers never bounce forever
+            if (stand != null && sl.isLoaded(stand)) {
+                npc.teleportTo(stand.getX() + 0.5, stand.getY(), stand.getZ() + 0.5);
+                npc.getNavigation().stop();
+                legs.poll();
+                stand = null;
+                nearest = 1e9;
+                gainAt = now;
+                if (legs.isEmpty()) { goal = null; drop(); return true; }
+                return false;
+            }
             drop();
-            if (++sides < 3) { gainAt = now; return false; }
+            if (++sides < 2) { gainAt = now; return false; }
         }
         drop();
         outOfReach.put(p, now + 2400);
@@ -467,18 +478,54 @@ public final class WorkerJob {
         return reach(sl, front(pm), at);
     }
 
+    /** True when pos lies inside this FabCrew worker's own facility box. */
+    private boolean inOwnPlant(BlockPos pos) {
+        int[] s = npc.getPersistentData().getIntArray("FabSite");
+        return s.length == 4 && pos.getX() >= s[0] && pos.getX() <= s[2] && pos.getZ() >= s[1] && pos.getZ() <= s[3];
+    }
+
+    /** True when task belongs to this crew member's plant (its machine or its job chain). */
+    private static boolean samePlant(ServerLevel sl, net.indcomplex.chips.FabRole.Plant myPlant, Task task) {
+        if (myPlant == null) return false;
+        ProductionMachineBlockEntity pm = machine(sl, task.machine());
+        if (pm != null && myPlant.has(pm.machineType())) return true;
+        if (myPlant == net.indcomplex.chips.FabRole.Plant.CHIP && task.jobId().startsWith(Jobs.INSPECT)) return true;
+        return net.indcomplex.chips.FabCrew.chain(myPlant).contains(task.jobId());
+    }
+
+    /** True when this order's item is made by this plant. */
+    private static boolean makesOrder(net.indcomplex.chips.FabRole.Plant plant, Order o) {
+        if (plant == null) return false;
+        String path = net.indcomplex.economy.Prices.path(o.item);
+        if (plant.products.contains(path)) return true;
+        if (plant == net.indcomplex.chips.FabRole.Plant.CHIP && (path.equals("silicon_wafer") || path.equals("accelerator_card")
+                || net.indcomplex.chips.ChipJobs.FAMILIES.stream().anyMatch(f -> path.equals(net.indcomplex.chips.ChipJobs.chipId(f.id())))
+                || net.indcomplex.clients.avionics.Avionics.CHIPS.contains(path))) return true;
+        Item it = net.indcomplex.economy.Prices.item(o.item);
+        if (it != null) {
+            Set<String> ch = net.indcomplex.chips.FabCrew.chain(plant);
+            for (Job j : Planner.jobsFor(it)) if (ch.contains(j.id())) return true;
+        }
+        return false;
+    }
+
     private List<Map.Entry<UUID, OrderData.Held>> tasks(ServerLevel sl, OrderManager om) {
         List<Map.Entry<UUID, OrderData.Held>> out = new ArrayList<>(om.crewTasks(npc.owner()));
         out.removeIf(e -> !walks(sl, e.getValue().task().machine()));
         List<UUID> own = npc.stationIds();
-        out.sort(java.util.Comparator.comparing(e -> !own.contains(e.getKey())));
+        net.indcomplex.chips.FabRole myRole = net.indcomplex.chips.FabRole.of(npc.role());
+        net.indcomplex.chips.FabRole.Plant myPlant = myRole == null ? null : myRole.plant;
+        out.sort(java.util.Comparator.<Map.Entry<UUID, OrderData.Held>, Boolean>comparing(e -> !own.contains(e.getKey()))
+                .thenComparing(e -> !samePlant(sl, myPlant, e.getValue().task()))
+                .thenComparing(e -> !inOwnPlant(e.getValue().task().machine())));
         return out;
     }
     private List<BlockPos> nearest(ServerLevel sl, java.util.Collection<BlockPos> all) {
         List<BlockPos> out = new ArrayList<>(all);
         out.removeIf(p -> !walks(sl, p));
         BlockPos here = npc.blockPosition();
-        out.sort(java.util.Comparator.comparingDouble(p -> p.distSqr(here)));
+        out.sort(java.util.Comparator.<BlockPos, Boolean>comparing(p -> !inOwnPlant(p))
+                .thenComparingDouble(p -> p.distSqr(here)));
         return out;
     }
 
@@ -507,12 +554,62 @@ public final class WorkerJob {
                 return true;
             }
             // 043 crew: goods of another part left in the stock slots make room for this order
-            if (working.contains(at) && attended && !pm.inProcess()) for (int slot : ProductionMachineBlockEntity.STOCK) {
-                ItemStack s = pm.inv.getStackInSlot(slot);
-                if (s.isEmpty() || pm.wantsStock(s) || !crewsOwn(om, pm) || store(sl, om, s) == null || !om.reserve("out:" + at.asLong(), id())) continue;
-                status = "Clearing " + Planner.name(s.getItem()) + " out of the machine";
-                if (reach(sl, pm)) take(sl, om, pm, slot);
-                return true;
+            if (working.contains(at) && attended && !pm.inProcess()) {
+                for (int slot : ProductionMachineBlockEntity.STOCK) {
+                    ItemStack s = pm.inv.getStackInSlot(slot);
+                    if (s.isEmpty() || pm.wantsStock(s) || !crewsOwn(om, pm) || store(sl, om, s) == null || !om.reserve("out:" + at.asLong(), id())) continue;
+                    status = "Clearing " + Planner.name(s.getItem()) + " out of the machine";
+                    if (reach(sl, pm)) take(sl, om, pm, slot);
+                    return true;
+                }
+                // All 12 STOCK slots filled by one input while another required input is missing: clear 1 excess stack back to storage
+                if (crewsOwn(om, pm) && pm.job() != null) {
+                    boolean allFull = true;
+                    for (int slot : ProductionMachineBlockEntity.STOCK) if (pm.inv.getStackInSlot(slot).isEmpty()) { allFull = false; break; }
+                    boolean missingIn = allFull && pm.job().inputs().stream().anyMatch(in -> pm.count(in) < in.count());
+                    if (missingIn) {
+                        for (int slot : ProductionMachineBlockEntity.STOCK) {
+                            ItemStack s = pm.inv.getStackInSlot(slot);
+                            if (s.isEmpty() || store(sl, om, s) == null) continue;
+                            boolean surplus = false;
+                            for (Job.Input in : pm.job().inputs()) {
+                                if (in.ingredient().test(s) && pm.count(in) - s.getCount() >= in.count()) { surplus = true; break; }
+                            }
+                            if (!surplus || !om.reserve("out:" + at.asLong(), id())) continue;
+                            status = "Making room in the machine";
+                            if (reach(sl, pm)) take(sl, om, pm, slot);
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Idle attended machine holding stranded stock needed by another task (not needed on this machine)
+            if (!working.contains(at) && attended && !pm.running() && !pm.inProcess() && !pm.playersRun(true)) {
+                List<Task> open = om.openTasks(npc.owner());
+                List<Map.Entry<UUID, OrderData.Held>> held = om.crewTasks(npc.owner());
+                for (int slot : ProductionMachineBlockEntity.STOCK) {
+                    ItemStack s = pm.inv.getStackInSlot(slot);
+                    if (s.isEmpty() || store(sl, om, s) == null) continue;
+                    boolean forHere = false, forOther = false;
+                    for (Task ot : open) {
+                        Job oj = Jobs.get(ot.jobId());
+                        if (oj == null || oj.inputs().stream().noneMatch(in -> in.ingredient().test(s))) continue;
+                        if (ot.machine().equals(at)) { forHere = true; break; }
+                        forOther = true;
+                    }
+                    if (!forHere && !forOther) {
+                        for (var he : held) {
+                            Task ht = he.getValue().task();
+                            if (ht.machine().equals(at)) continue;
+                            Job hj = Jobs.get(ht.jobId());
+                            if (hj != null && hj.inputs().stream().anyMatch(in -> in.ingredient().test(s))) { forOther = true; break; }
+                        }
+                    }
+                    if (forHere || !forOther || !om.reserve("out:" + at.asLong(), id())) continue;
+                    status = "Clearing " + Planner.name(s.getItem()) + " out of the machine";
+                    if (reach(sl, pm)) take(sl, om, pm, slot);
+                    return true;
+                }
             }
         }
         return false;
@@ -611,7 +708,11 @@ public final class WorkerJob {
 
     /** Parts in storage (or left in a machine) to the order's crate or dock. */
     private boolean ship(ServerLevel sl, OrderManager om) {
-        for (Order o : om.orders(npc.owner())) {
+        net.indcomplex.chips.FabRole myRole = net.indcomplex.chips.FabRole.of(npc.role());
+        net.indcomplex.chips.FabRole.Plant myPlant = myRole == null ? null : myRole.plant;
+        List<Order> orders = new ArrayList<>(om.orders(npc.owner()));
+        orders.sort(java.util.Comparator.comparing(o -> !makesOrder(myPlant, o)));
+        for (Order o : orders) {
             if (o.state.over() || o.state == Order.State.SHIPPING || o.paused) continue;
             BlockPos to = om.target(o);
             if (to == null || shut(to) || !walks(sl, to)) continue;
@@ -633,16 +734,23 @@ public final class WorkerJob {
         return false;
     }
 
-    /** A container with room: where it came from first. Never a crate or dock. */
+    /** A container with room: where it came from first, then containers nearest home/own building. Never a crate or dock. */
     private BlockPos store(ServerLevel sl, OrderManager om, ItemStack s) {
+        BlockPos from = npc.carriedFrom();
+        BlockPos home = npc.homePos() != null ? npc.homePos() : npc.blockPosition();
         List<BlockPos> all = new ArrayList<>();
-        if (npc.carriedFrom() != null && walks(sl, npc.carriedFrom())) all.add(npc.carriedFrom());
-        all.addAll(nearest(sl, om.containers(npc.owner())));
+        if (from != null && walks(sl, from)) all.add(from);
+        List<BlockPos> rest = new ArrayList<>(om.containers(npc.owner()));
+        rest.removeIf(p -> !walks(sl, p) || p.equals(from));
+        rest.sort(java.util.Comparator.<BlockPos, Boolean>comparing(outOfReach::containsKey)
+                .thenComparing(p -> !inOwnPlant(p))
+                .thenComparingDouble(p -> p.distSqr(home)));
+        all.addAll(rest);
         all.sort(java.util.Comparator.comparing(outOfReach::containsKey));   // one without a way on foot only when there is no other
         for (BlockPos p : all) {
             if (!net.indcomplex.core.ChunkGate.has(sl, p)) continue;
             var be = sl.getBlockEntity(p);
-            if (be == null || !OrderManager.storage(be) || be instanceof ShipCrateBE) continue;
+            if (be == null || !OrderManager.keepsSupplies(be)) continue;
             IItemHandler h = Links.handler(sl, p);
             if (h != null && AutomatonEntity.fits(h, s) > 0) return p;
         }
@@ -661,8 +769,8 @@ public final class WorkerJob {
             IItemHandler mh = pm.automationHandler();
             ItemStack weak = pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT);
             if (want > 0 && hand.getCount() == 1 && hand.getItem() instanceof MachineItems.InsertItem && !weak.isEmpty()) {
+                if (!om.reserve("feed:" + t.key(), id())) continue;
                 status = "Changing the cutting insert for order #" + t.order();
-                om.reserve("feed:" + t.key(), id());
                 if (reach(sl, pm)) {
                     ItemStack old = weak.copy();
                     pm.inv.setStackInSlot(ProductionMachineBlockEntity.INSERT, hand.copy());
@@ -671,8 +779,8 @@ public final class WorkerJob {
                 return;
             }
             if (want <= 0 || ItemHandlerHelper.insertItem(mh, hand.copyWithCount(want), true).getCount() >= want) continue;
+            if (!om.reserve("feed:" + t.key(), id())) continue;
             status = "Bringing " + name + " for order #" + t.order();
-            om.reserve("feed:" + t.key(), id());
             if (reach(sl, pm)) {
                 ItemStack rest = ItemHandlerHelper.insertItem(mh, hand.copyWithCount(want), false);
                 npc.orderCarry(hand.copyWithCount(hand.getCount() - want + rest.getCount()), null);
@@ -702,7 +810,10 @@ public final class WorkerJob {
         full = back == null;
         if (back == null) { waits("Waiting: no room to put the " + name + " down, still holding it", "No room for the " + name + ": put down a chest"); return; }
         status = "Putting " + name + " back";
-        if (reach(sl, back)) npc.orderCarry(ItemHandlerHelper.insertItemStacked(Links.handler(sl, back), hand.copy(), false), null);
+        if (reach(sl, back)) {
+            IItemHandler bh = Links.handler(sl, back);
+            if (bh != null) npc.orderCarry(ItemHandlerHelper.insertItemStacked(bh, hand.copy(), false), null);
+        }
     }
 
     /** Every place on the floor to stand at this container. */

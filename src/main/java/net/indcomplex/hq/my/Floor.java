@@ -49,11 +49,57 @@ public final class Floor {
 
     record Member(UUID id, UUID owner, String name, IndustrialNpc npc) {}
 
+    private static final net.minecraft.server.level.TicketType<ChunkPos> REACH =
+            net.minecraft.server.level.TicketType.create("indcomplex_floor_reach", Comparator.comparingLong(ChunkPos::toLong), 600);
+
+    /** Loads the chunks holding these machines (30 s) so viewing and hiring crew from the tablet works from anywhere. */
+    private static void reach(net.minecraft.server.MinecraftServer s, List<ShopRegistry.Rec> at) {
+        if (at.isEmpty()) return;
+        ServerLevel ow = s.overworld();
+        Set<Long> seen = new LinkedHashSet<>();
+        for (ShopRegistry.Rec r : at) seen.add(ChunkPos.asLong(r.pos));
+        for (long k : seen) {
+            ChunkPos cp = new ChunkPos(k);
+            ow.getChunkSource().addRegionTicket(REACH, cp, 1, cp);
+            ow.getChunk(cp.x, cp.z);
+        }
+    }
+
+    /** Maps a building label (or piece id) to its factory crew Plant, or null for non-factory buildings. */
+    static Plant plantOfBuilding(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String s = raw.toLowerCase(Locale.ROOT);
+        if (s.contains("chip fab") || s.contains("chip factory") || s.contains("chip_fab")) return Plant.CHIP;
+        if (s.contains("computer factory") || s.contains("computer plant") || s.contains("computer_factory")) return Plant.COMPUTER;
+        if (s.contains("medicine") || s.contains("pharma") || s.contains("calloway") || s.contains("kestrel") || s.contains("meridian") || s.contains("halvorsen")) return Plant.PHARMA;
+        if (s.contains("jet engine") || s.contains("jet factory") || s.contains("aircraft") || s.contains("aerospace") || s.contains("hangar") || s.contains("engine test") || s.contains("estate_jet") || s.contains("estate_aircraft")) return Plant.JET;
+        if (s.contains("rocket factory") || s.contains("rocket_factory")) return Plant.ROCKET;
+        if (s.contains("satellite")) return Plant.SATELLITE;
+        if (s.contains("armor plant") || s.contains("armor_plant")) return Plant.ARMOR;
+        if (s.contains("weapons") || s.contains("munitions")) return Plant.WEAPONS;
+        if (s.contains("plate mill")) return Plant.MILL;
+        if (s.contains("ingot mill")) return Plant.INGOT;
+        return null;
+    }
+
+    /** Matches a facility's building labels to its factory crew kind (e.g. Jet Engine Plant -> JET, Calloway Works -> PHARMA). */
+    private static boolean matchesBuilding(Places.Place q, Plant plant) {
+        if (q.plant != null) return q.plant == plant;
+        if (q.label.equals(plant.title)) return true;
+        List<String> names = new ArrayList<>();
+        if (!q.label.isEmpty()) names.add(q.label);
+        names.addAll(q.buildings);
+        for (String raw : names) {
+            if (plantOfBuilding(raw) == plant) return true;
+        }
+        return false;
+    }
+
     /** The machines of this kind of factory here that this player may use. */
     static List<ShopRegistry.Rec> machines(ServerPlayer p, Places.Place q, Plant plant) {
         if (!on() || q.shop != null) return List.of();
         // a factory split over several claims shows on each that holds a machine, and on the one named after the building
-        if (!q.label.equals(plant.title) && FabCrew.machines(p.server, plant, q.x0, q.z0, q.x1, q.z1).isEmpty()) return List.of();
+        if (!matchesBuilding(q, plant) && FabCrew.machines(p.server, plant, q.x0, q.z0, q.x1, q.z1).isEmpty()) return List.of();
         int[] l = land(p, q);
         return FabCrew.machines(p.server, plant, l[0], l[1], l[2], l[3]).stream().filter(r -> ShopRegistry.mayUse(p.server, p, r)).toList();
     }
@@ -122,7 +168,8 @@ public final class Floor {
     /** The crews of the factories that stand here, one section each. */
     static Map<String, List<Row>> sections(ServerPlayer p, Places.Place q) {
         Map<String, List<Row>> out = new LinkedHashMap<>();
-        for (Plant plant : Plant.values()) {
+        Plant[] list = q.plant != null ? new Plant[]{q.plant} : Plant.values();
+        for (Plant plant : list) {
             List<Row> r = rows(p, q, plant);
             if (!r.isEmpty()) out.put(crewName(plant), r);
         }
@@ -142,12 +189,15 @@ public final class Floor {
         String key = plant == Plant.CHIP ? "" : "_" + plant.name().toLowerCase(Locale.ROOT);
         String lower = plant.title.toLowerCase(Locale.ROOT);
         if (at.isEmpty() && crew.isEmpty()) {
-            if (on() && q.shop == null && q.label.equals(plant.title))
-                out.add(row("floornone" + key, "No " + plant.word + " machines here yet", "Buy them on the Machines tab, then hire the " + lower + " crew here."));
+            if (on() && q.shop == null && matchesBuilding(q, plant))
+                out.add(row("floornone" + key, "No " + plant.word + " machines here yet",
+                        "Order them on the Machines tab, then hire the " + lower + " crew right here.",
+                        PlantDesk.page("MACHINES", "Open Machines")));
             return out;
         }
+        if (!loaded(p, at)) reach(p.server, at);
         if (!loaded(p, at)) {
-            out.add(row("floorfar" + key, "Too far to see the crew", "Go to the " + lower + " to see who works there, or to hire."));
+            out.add(row("floorfar" + key, "Loading crew area...", "Reopen Staff in a moment to hire or manage the " + lower + " crew."));
             return out;
         }
         List<FabRole> roles = plant.roles();
@@ -213,20 +263,31 @@ public final class Floor {
     /** What can be ordered here: the job and how many one press orders. */
     static List<Job> products(Plant plant) {
         List<Job> out = new ArrayList<>();
-        if (plant == Plant.CHIP) for (ChipJobs.Family f : ChipJobs.FAMILIES) {
-            Job j = Jobs.get(ChipJobs.chipId(f.id()));
-            if (j != null) out.add(j);
+        if (plant == Plant.CHIP) {
+            for (ChipJobs.Family f : ChipJobs.FAMILIES) {
+                Job j = Jobs.get(ChipJobs.chipId(f.id()));
+                if (j != null) out.add(j);
+            }
+            for (String path : net.indcomplex.clients.avionics.Avionics.CHIPS) {
+                Job j = Jobs.get(path);
+                if (j != null) out.add(j);
+            }
         }
         for (String path : plant.products)
             Jobs.producing(BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", path))).ifPresent(out::add);
         return out;
     }
 
-    static boolean plantOrder(Order o, Plant plant) {
-        String id = Prices.path(o.item);
-        if (o.state.over()) return false;
+    static boolean makesItem(String item, Plant plant) {
+        String id = Prices.path(item);
         if (plant != Plant.CHIP) return plant.products.contains(id);
-        return id.equals("silicon_wafer") || ChipJobs.FAMILIES.stream().anyMatch(f -> id.equals(ChipJobs.chipId(f.id())));
+        return id.equals("silicon_wafer")
+                || ChipJobs.FAMILIES.stream().anyMatch(f -> id.equals(ChipJobs.chipId(f.id())))
+                || net.indcomplex.economy.FabMade.CHIPS.contains(id);
+    }
+
+    static boolean plantOrder(Order o, Plant plant) {
+        return !o.state.over() && makesItem(o.item, plant);
     }
 
     private static String line(Order o) {
@@ -235,7 +296,8 @@ public final class Floor {
 
     static List<Row> orders(ServerPlayer p, Places.Place q) {
         List<Row> out = new ArrayList<>();
-        for (Plant plant : Plant.values()) orders(p, q, plant, out);
+        Plant[] list = q.plant != null ? new Plant[]{q.plant} : Plant.values();
+        for (Plant plant : list) orders(p, q, plant, out);
         return out;
     }
 
@@ -253,8 +315,10 @@ public final class Floor {
             CompoundTag a = new CompoundTag();
             a.putInt("order", o.id);
             a.putString("plant", plant.name());
+            CompoundTag toggle = a.copy();
             a.putString("ask", "Cancel order #" + o.id + ": " + o.qty + " " + Prices.nice(o.item) + "?");
-            out.add(row("floororder" + o.id, line(o), o.note.isEmpty() ? "Being planned." : o.note, new Action("floor:cancel", "Cancel", a, true)));
+            Action pauseAct = o.paused ? new Action("floor:resume", "Resume", toggle, false) : new Action("floor:pause", "Pause", toggle, false);
+            out.add(row("floororder" + o.id, line(o), o.note.isEmpty() ? "Being planned." : o.note, pauseAct, new Action("floor:cancel", "Cancel", a, true)));
         }
         for (Job j : products(plant)) {
             String id = Prices.idOf(j.output().get());
@@ -271,7 +335,8 @@ public final class Floor {
     /** The Overview: what is being made and what is missing. */
     static List<Row> overview(ServerPlayer p, Places.Place q) {
         List<Row> out = new ArrayList<>();
-        for (Plant plant : Plant.values()) overview(p, q, plant, out);
+        Plant[] list = q.plant != null ? new Plant[]{q.plant} : Plant.values();
+        for (Plant plant : list) overview(p, q, plant, out);
         return out;
     }
 
@@ -292,15 +357,19 @@ public final class Floor {
         }
         String key = plant == Plant.CHIP ? "" : "_" + plant.name().toLowerCase(Locale.ROOT);
         if (hired < plant.roles().size()) out.add(row("floorbare" + key, crewName(plant) + ": " + hired + " of " + plant.roles().size() + " hired", "", staff));
+        Action goMake = PlantDesk.on() ? PlantDesk.page("MAKE", "Open Production") : staff;
         int orders = 0;
         for (Order o : OrderManager.get(p.server).orders(p.getUUID())) {
             if (!plantOrder(o, plant)) continue;
             orders++;
             boolean runs = making && !o.paused;
             String state = !mine(p, crew) ? "" : runs ? "Making: " : "Waiting: ";
-            out.add(row("floornow" + o.id, state + line(o), runs || waits.isEmpty() ? PlantDesk.brief(o.note) : waits.stream().filter(w -> !w.isEmpty()).map(w -> Character.toUpperCase(w.charAt(0)) + w.substring(1)).distinct().collect(java.util.stream.Collectors.joining(". ")) + "."));
+            String detail = runs || waits.isEmpty() ? PlantDesk.brief(o.note) : waits.stream().filter(w -> !w.isEmpty()).map(w -> Character.toUpperCase(w.charAt(0)) + w.substring(1)).distinct().collect(java.util.stream.Collectors.joining(". ")) + ".";
+            if (PlantDesk.on()) out.add(row("floornow" + o.id, state + line(o), detail, goMake));
+            else out.add(row("floornow" + o.id, state + line(o), detail));
         }
-        if (orders == 0 && hired > 0 && plant != Plant.INGOT) out.add(row("floorwait" + key, "The crew has no " + plant.word + " order", PlantDesk.on() ? "Choose what to make on the Make and sell tab." : "Choose what to make on the Staff tab.", staff));
+        if (orders == 0 && hired > 0 && plant != Plant.INGOT) out.add(row("floorwait" + key, "The crew has no " + plant.word + " order",
+                PlantDesk.on() ? "Choose what to make on the Production tab." : "Choose what to make on the Staff tab.", goMake));
     }
 
     /** One fab can lie over several claims (a land grant makes one per chunk): the box of the claim and all of the same owner's that touch it. */
@@ -377,19 +446,35 @@ public final class Floor {
             om.cancel(o.id);
             return Outcome.yes("Order #" + o.id + " cancelled.");
         }
+        if (action.equals("floor:resume") || action.equals("floor:pause")) {
+            Order o = om.order(a.getInt("order"));
+            if (o == null || o.state.over() || !o.owner.equals(p.getUUID()) || !plantOrder(o, plant)) return Outcome.no("That order is not yours.");
+            boolean resume = action.equals("floor:resume");
+            om.setPaused(o.id, !resume);
+            if (resume) {
+                om.setBuyMissing(o.id, true);
+                if (o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(p.server, o.contractId);
+                for (DeskData.Desk dk : DeskData.get(p.server).desks) dk.held.remove(o.id);
+                DeskData.get(p.server).setDirty();
+            }
+            return Outcome.yes(resume ? "Order #" + o.id + " resumed." : "Order #" + o.id + " paused.");
+        }
         if (action.equals("floor:make")) {
-            if (products(plant).stream().noneMatch(j -> Prices.idOf(j.output().get()).equals(a.getString("item")) && j.outCount() * plant.batch == a.getInt("qty")))
+            int qty = a.getInt("qty");
+            String item = a.getString("item");
+            if (qty < 1 || qty > 640 || products(plant).stream().noneMatch(j -> Prices.idOf(j.output().get()).equals(item)))
                 return Outcome.no("That cannot be ordered here.");
             DeskData.Desk desk = PlantDesk.on() ? PlantDesk.peek(p.server, q) : null;
             if (desk != null && desk.paused) return Outcome.no("This facility is paused. Start it again first.");
             Map<FabRole, Member> crew = team(p, q, plant);
             if (!crew.isEmpty() && !mine(p, crew)) return Outcome.no("The crew here works only for the player who hired them.");
-            Order o = om.create(p.getUUID(), Order.MANUAL, -1, a.getString("item"), a.getInt("qty"));
+            Order o = om.create(p.getUUID(), Order.MANUAL, -1, item, qty);
             PlantDesk.made(p, q, o);   // 040 parity: its parts are paid by the facility
             if (o == null) return Outcome.no("Hire the crew first: an order needs someone of your own to work on it.");
             return Outcome.yes(line(o) + " is on the list.");
         }
-        if (!loaded(p, at)) return Outcome.no("Go to the " + plant.title.toLowerCase(Locale.ROOT) + " first: it isn't loaded.");
+        if (!loaded(p, at)) reach(p.server, at);
+        if (!loaded(p, at)) return Outcome.no("Still loading the " + plant.title.toLowerCase(Locale.ROOT) + ": try again in a second.");
         if (action.equals("floor:fire")) {
             Member m = asked == null ? null : team(p, q, plant).get(asked);
             if (m == null) return Outcome.no("That person does not work here any more.");

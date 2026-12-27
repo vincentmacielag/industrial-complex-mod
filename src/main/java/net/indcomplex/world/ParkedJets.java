@@ -42,7 +42,7 @@ public final class ParkedJets {
     static final String SITE = "military_base";
     /** Where a block jet was drawn (nose tip side, local) and where the real one stands now, turn in degrees. */
     record Stand(int bx, int bz, boolean grey, double x, double z, float turn) {}
-    static final Stand[] STANDS = {new Stand(84, 19, false, 84.5, 25.5, 0), new Stand(88, 46, true, 86.5, 51.5, 0), new Stand(96, 56, false, 99.5, 61.5, 0)};
+    static final Stand[] STANDS = {new Stand(84, 19, false, 84.5, 22.5, 0), new Stand(88, 46, true, 84.5, 48.5, 0), new Stand(96, 56, false, 106.5, 64.5, 0)};
     public record Parked(double x, double y, double z, float yaw) {}
 
     public static void init() { NeoForge.EVENT_BUS.addListener((ServerTickEvent.Post e) -> { if (e.getServer().getTickCount() % 100 == 50) tick(e.getServer()); }); }
@@ -61,11 +61,28 @@ public final class ParkedJets {
         return new Parked(p.getX() + 0.5, p.getY(), p.getZ() + 0.5, c.dir(Direction.NORTH).toYRot() + s.turn);
     }
     static void spawn(WorldGenLevel lv, Canvas c) { for (Parked p : c.parked) spawn(lv, p); }
+    /** Assigns bloc-accurate nation markings and airframe modelId (e.g. Su-27/MiG-29 in Kaldera, F-15/F-16 in Valemont) to a parked display Fighter. */
+    public static void assignDoctrine(ServerLevel lv, Fighter f) {
+        String nation = net.indcomplex.core.Hooks.nationAt.at(lv, f.blockPosition());
+        if (nation == null || nation.isEmpty()) return;
+        String[] pool = net.indcomplex.factions.FactionDoctrine.airframes(nation);
+        String chosen = null;
+        int pick = Math.abs(f.blockPosition().getX() * 31 + f.blockPosition().getZ()) % Math.max(1, pool.length);
+        for (int i = 0; i < pool.length; i++) {
+            String cand = pool[(pick + i) % pool.length];
+            if (!net.indcomplex.factions.FactionDoctrine.isStealthAirframe(cand)) { chosen = cand; break; }
+        }
+        if (chosen == null) chosen = net.indcomplex.factions.Sides.bloc(nation) < 0 ? "jet_medium_e" : "fighter_jet";
+        if (f.faction().isEmpty()) f.setFaction(nation, 1 + Math.abs(f.blockPosition().getX()) % 99);
+        f.setModelId(chosen);
+        f.addTag("indc_air:" + chosen);
+    }
     private static boolean spawn(WorldGenLevel lv, Parked p) {
         Fighter f = Vehicles.JET.get().create(lv.getLevel());
         if (f == null) return false;
         f.moveTo(p.x, p.y, p.z, p.yaw, 0);
         f.addTag(Fighter.DISPLAY_TAG);
+        assignDoctrine(lv.getLevel(), f);
         return lv.addFreshEntity(f);
     }
 

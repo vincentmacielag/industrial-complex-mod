@@ -79,6 +79,9 @@ public final class Naval {
     public static final DeferredHolder<EntityType<?>, EntityType<LifeRaftEntity>> LIFE_RAFT = Reg.ENTITIES.register("life_raft",   // 043 fleet ops
             () -> EntityType.Builder.<LifeRaftEntity>of(LifeRaftEntity::new, MobCategory.MISC).sized(2.4f, 1.2f)
                     .clientTrackingRange(32).updateInterval(2).fireImmune().build("life_raft"));
+    public static final DeferredHolder<EntityType<?>, EntityType<SonobuoyEntity>> SONOBUOY = Reg.ENTITIES.register("sonobuoy",   // 043 ASW
+            () -> EntityType.Builder.<SonobuoyEntity>of(SonobuoyEntity::new, MobCategory.MISC).sized(0.45f, 1.4f)
+                    .clientTrackingRange(48).updateInterval(4).fireImmune().build("sonobuoy"));
 
     public static final DeferredItem<ShipItem> PATROL_BOAT_ITEM = Reg.item("patrol_boat", p -> new ShipItem(PATROL_BOAT, p), Reg.Tab.DEFENSE);
     public static final DeferredItem<ShipItem> CARGO_FREIGHTER_ITEM = Reg.item("cargo_freighter", p -> new ShipItem(CARGO_FREIGHTER, p), Reg.Tab.DEFENSE);
@@ -86,6 +89,7 @@ public final class Naval {
     public static final DeferredItem<Item> CANNON_SHELL = Reg.item("cannon_shell", Reg.Tab.DEFENSE);
     public static final DeferredItem<ShipMissileItem> ANTI_SHIP_MISSILE = Reg.item("anti_ship_missile", ShipMissileItem::new, Reg.Tab.DEFENSE);
     public static final DeferredItem<ShipMissileItem> CRUISE_MISSILE = Reg.item("cruise_missile", p -> new ShipMissileItem("cruise_missile", p), Reg.Tab.DEFENSE);   // 043 navy
+    public static final DeferredItem<SonobuoyEntity.BuoyItem> SONOBUOY_ITEM = Reg.item("sonobuoy", SonobuoyEntity.BuoyItem::new, new Item.Properties().stacksTo(16), Reg.Tab.DEFENSE);
     public static final DeferredItem<Item> MARINE_ENGINE = Reg.item("marine_engine", Reg.Tab.PARTS);
 
     public static final DeferredBlock<HarborMasterBlock> HARBOR_MASTER = Reg.BLOCKS.register("harbor_master",
@@ -118,6 +122,7 @@ public final class Naval {
         net.indcomplex.core.Shops.price("indcomplex:cannon_shell", 120, net.indcomplex.core.Shops.ARMS);
 
         net.indcomplex.core.Shops.price("indcomplex:cruise_missile", 6500, net.indcomplex.core.Shops.ARMS);   // 043 navy: job in DefItems
+        net.indcomplex.core.Shops.price("indcomplex:sonobuoy", 1400, net.indcomplex.core.Shops.ARMS);
 
         Jobs.retire(new Job("patrol_boat", PATROL_BOAT_ITEM, 1, MachineType.Kind.ASSEMBLY, 1, List.of(
                 Job.in(() -> Parts.get("hull_plate").get(), 6), Job.in(MARINE_ENGINE, 1),
@@ -134,6 +139,9 @@ public final class Naval {
                 90 * 20, null, false));
         Jobs.register(new Job("cannon_shell", CANNON_SHELL, 8, MachineType.Kind.MUNITIONS, 1, List.of(
                 Job.in(() -> Parts.get("hull_plate").get(), 1), Job.in(() -> net.minecraft.world.item.Items.GUNPOWDER, 4)),
+                20 * 20, null, false));
+        Jobs.register(new Job("sonobuoy", SONOBUOY_ITEM, 4, MachineType.Kind.MUNITIONS, 1, List.of(
+                Job.in(() -> Parts.get("hull_plate").get(), 1), Job.in(() -> Parts.CIRCUIT_BOARD.get(), 1)),
                 20 * 20, null, false));
         net.indcomplex.core.Checks.add(ShipMissiles.LANE, ShipMissileCheck::run);
         net.indcomplex.core.Checks.add("navy", NavyCheck::run);

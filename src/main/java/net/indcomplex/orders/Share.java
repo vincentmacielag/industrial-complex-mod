@@ -153,15 +153,27 @@ public final class Share {
     private static final Map<Set<FabRole.Plant>, Set<String>> WIDE = new HashMap<>();
     /** With the crews of two kinds of factory, a worker on a shared machine (press brake, lathe, laser) makes the parts of both. */
     static Set<String> widen(Set<String> only, net.indcomplex.world.IndustrialNpc n) {
-        if (!on() || n.getServer() == null) return only;
+        if (!on() || n.getServer() == null || n.owner() == null) return only;
         Set<FabRole.Plant> plants = java.util.EnumSet.noneOf(FabRole.Plant.class);
-        for (var w : Triggers.workersOf(n.getServer(), n.owner())) { FabRole r = FabRole.of(w.role()); if (r != null && !r.plant.metal()) plants.add(r.plant); }
+        for (var w : Triggers.workersOf(n.getServer(), n.owner())) {
+            FabRole r = FabRole.of(w.role());
+            if (r != null && r.plant != FabRole.Plant.INGOT) plants.add(r.plant);
+        }
+        for (CompoundTag t : net.indcomplex.shop.ShopRegistry.get(n.getServer()).crews.values()) {
+            if (t.getBoolean("gone") || !t.hasUUID("own") || !n.owner().equals(t.getUUID("own"))) continue;
+            FabRole r = FabRole.of(t.getString("role"));
+            if (r != null && r.plant != FabRole.Plant.INGOT) plants.add(r.plant);
+        }
         if (plants.size() < 2) return only;
-        return WIDE.computeIfAbsent(plants, k -> {
+        Set<String> wide = WIDE.computeIfAbsent(Set.copyOf(plants), k -> {
             Set<String> all = new HashSet<>();
             for (FabRole.Plant p : k) all.addAll(net.indcomplex.chips.FabCrew.chain(p));
-            return all;
+            return Set.copyOf(all);
         });
+        if (wide.containsAll(only)) return wide;
+        Set<String> merged = new HashSet<>(wide);
+        merged.addAll(only);
+        return merged;
     }
 
     // ------------------------------------------------------------------ what one look at an owner's facilities knows
@@ -442,19 +454,19 @@ public final class Share {
             for (Job.Input in : job.inputs()) {
                 int n = in.count() * sets - pm.count(in);
                 n -= road(lv.getServer(), owner, y, lv, in.ingredient());
-                if (n > 0) n -= speak(om, lv, boxes.getOrDefault(y, List.of()), in.ingredient(), n, spoken, null);
+                if (n > 0) n -= speak(om, lv, boxes.getOrDefault(y, List.of()), in.ingredient(), n, spoken, null, t.machine(), Integer.MAX_VALUE);
                 if (n > 0) lacks.add(new Lack(o, t.machine(), in.ingredient(), new int[]{n}));
             }
             Predicate<ItemStack> cuts = s -> s.getItem() instanceof MachineItems.InsertItem i && i.level >= t.insertLevel();
             if (sets > 0 && t.insertLevel() > 0 && !cuts.test(pm.inv.getStackInSlot(ProductionMachineBlockEntity.INSERT)) && road(lv.getServer(), owner, y, lv, cuts) == 0
-                    && speak(om, lv, boxes.getOrDefault(y, List.of()), cuts, 1, spoken, null) == 0) lacks.add(new Lack(o, t.machine(), cuts, new int[]{1}));
+                    && speak(om, lv, boxes.getOrDefault(y, List.of()), cuts, 1, spoken, null, t.machine(), Integer.MAX_VALUE) == 0) lacks.add(new Lack(o, t.machine(), cuts, new int[]{1}));
         }
         for (Order o : list) {   // finished goods to the yard of their crate or dock
             BlockPos to = o.paused || o.state.over() ? null : om.target(o);
             int y = to == null ? -1 : yard(lv, owner, to), n = om.loose(o);
             if (y < 0 || n <= 0) continue;
             Predicate<ItemStack> fits = s -> Contracts.matches(s, o.item, o.minGrade);
-            n -= speak(om, lv, boxes.getOrDefault(y, List.of()), fits, n, spoken, null);
+            n -= speak(om, lv, boxes.getOrDefault(y, List.of()), fits, n, spoken, null, null, Integer.MAX_VALUE);
             if (n > 0) lacks.add(new Lack(o, to, fits, new int[]{n}));
         }
         Set<String> pairs = new HashSet<>();
@@ -475,17 +487,19 @@ public final class Share {
             Map<BlockPos, Map<Integer, Integer>> aside = new HashMap<>();
             for (BlockPos p : src.getValue()) if (spoken.containsKey(p)) aside.put(p, new HashMap<>(spoken.get(p)));
             // no truck: the goods and the shortages are as before, and an order with another account may send it
+            Order[] billedRef = {first.order};
             java.util.function.Consumer<String> no = text -> {
                 for (int i = 0; i < was.length; i++) lacks.get(i).n[0] = was[i];
                 for (BlockPos p : src.getValue()) if (aside.containsKey(p)) spoken.put(p, aside.get(p)); else spoken.remove(p);
-                String who = payer.get(first.order.id);
+                String who = payer.get(billedRef[0].id);
                 refused.add(pair + who);
                 if (!text.isEmpty()) for (int id : rides) if (who.equals(payer.get(id))) st.waits.putIfAbsent(id, text);
             };
             for (Lack l : lacks) {
+                if (slots.size() >= LOAD) break;
                 if (l.n[0] <= 0 || yard(lv, owner, l.to) != y || refused.contains(pair + payer.get(l.order.id))) continue;
                 List<Object[]> got = new ArrayList<>();
-                speak(om, lv, src.getValue(), l.fits, l.n[0], spoken, got);
+                speak(om, lv, src.getValue(), l.fits, l.n[0], spoken, got, null, LOAD - slots.size());
                 for (Object[] g : got) {
                     if (slots.size() >= LOAD) break;
                     at.add((BlockPos) g[0]); slots.add((int[]) g[1]);
@@ -495,6 +509,11 @@ public final class Share {
                 }
             }
             if (slots.isEmpty()) continue;
+            if (!rides.contains(first.order.id)) {
+                Order ro = om.order(rides.iterator().next());
+                if (ro != null) billedRef[0] = ro;
+            }
+            Order billed = billedRef[0];
             BlockPos from = at.get(0);
             String a = Places.bayId(from), b = Places.bayId(first.to), place = "in the " + st.places.getOrDefault(from, new Place("store", 0, from)).title + " at " + from.getX() + ", " + from.getZ();
             if (Places.get(a) == null || Places.get(b) == null || Places.get(a).landmass() != Places.get(b).landmass()) {
@@ -503,13 +522,16 @@ public final class Share {
             }
             long[] plan = Cargo.engine(lv.getServer()).carrierPlan(Carrier.HAULIER, a, b, slots.size());
             long takes = 2 * plan[1] + plan[2];
-            String why = SupplyLink.fee(lv.getServer(), first.order, plan[0], false);
+            String why = SupplyLink.fee(lv.getServer(), billed, plan[0], false);
             if (!why.isEmpty()) {
                 no.accept("Too far to carry: " + list(what, 4) + " " + place + ". The haulage firm brings it for " + Money.fmt(plan[0]) + " in about " + minutes(takes) + " min, but " + why + ".");
                 continue;
             }
-            why = om.supply(lv, from).extractItem(slots.get(0)[0], slots.get(0)[1], true).isEmpty() ? "the goods are not free now" : SupplyLink.fee(lv.getServer(), first.order, plan[0], true);
-            if (!why.isEmpty()) { no.accept(""); continue; }   // paid first: nothing rides for free
+            why = om.supply(lv, from).extractItem(slots.get(0)[0], slots.get(0)[1], true).isEmpty() ? "the goods are not free now" : SupplyLink.fee(lv.getServer(), billed, plan[0], true);
+            if (!why.isEmpty()) {
+                no.accept("Too far to carry: " + list(what, 4) + " " + place + ". The haulage firm brings it for " + Money.fmt(plan[0]) + " in about " + minutes(takes) + " min, but " + why + ".");
+                continue;
+            }   // paid first: nothing rides for free
             pairs.add(pair);
             for (int id : rides) if (lacks.stream().noneMatch(l -> l.order.id == id && l.n[0] > 0)) st.waits.remove(id);
             Haul h = new Haul();
@@ -519,7 +541,7 @@ public final class Share {
             }
             if (h.goods.isEmpty()) continue;
             Hauls d = Hauls.get(lv.getServer());
-            h.id = d.next++; h.order = first.order.id; h.owner = owner; h.from = from; h.to = first.to; h.fee = plan[0]; h.arrive = Bank.now(lv.getServer()) + takes;
+            h.id = d.next++; h.order = billed.id; h.owner = owner; h.from = from; h.to = first.to; h.fee = plan[0]; h.arrive = Bank.now(lv.getServer()) + takes;
             d.list.add(h);
             d.setDirty();
             om.again(owner);
@@ -534,14 +556,27 @@ public final class Share {
     }
 
     /** Sets up to n of the fitting goods aside; returns how many there were. got = {container, {slot, count}}. */
-    private static int speak(OrderManager om, ServerLevel lv, List<BlockPos> boxes, Predicate<ItemStack> fits, int n, Map<BlockPos, Map<Integer, Integer>> spoken, List<Object[]> got) {
+    private static int speak(OrderManager om, ServerLevel lv, List<BlockPos> boxes, Predicate<ItemStack> fits, int n, Map<BlockPos, Map<Integer, Integer>> spoken, List<Object[]> got, BlockPos skip, int maxSlots) {
+        if (got != null && maxSlots <= 0) return 0;
         int have = 0;
         for (BlockPos p : boxes) {
-            if (have >= n) break;
-            boolean machine = lv.getBlockEntity(p) instanceof ProductionMachineBlockEntity;   // finished parts still in the machine: the crew puts them in a chest first
-            IItemHandler h = machine && got != null ? null : om.supply(lv, p);
+            if (have >= n || got != null && got.size() >= maxSlots) break;
+            if (p.equals(skip)) continue;
+            if (lv.getBlockEntity(p) instanceof ProductionMachineBlockEntity pm) {   // finished parts still in the machine: the crew puts them in a chest first
+                if (got != null) continue;
+                for (int i = ProductionMachineBlockEntity.OUT0; i < ProductionMachineBlockEntity.OUT0 + ProductionMachineBlockEntity.OUT_N && have < n; i++) {
+                    ItemStack s = pm.inv.getStackInSlot(i);
+                    if (s.isEmpty() || !fits.test(s) || Contracts.used(s)) continue;
+                    int free = s.getCount() - spoken.getOrDefault(p, Map.of()).getOrDefault(i, 0), k = Math.min(Math.min(free, n - have), s.getMaxStackSize());
+                    if (k <= 0) continue;
+                    spoken.computeIfAbsent(p, x -> new HashMap<>()).merge(i, k, Integer::sum);
+                    have += k;
+                }
+                continue;
+            }
+            IItemHandler h = om.supply(lv, p);
             if (h == null) continue;
-            for (int i = 0; i < h.getSlots() && have < n; i++) {
+            for (int i = 0; i < h.getSlots() && have < n && (got == null || got.size() < maxSlots); i++) {
                 ItemStack s = h.getStackInSlot(i);
                 if (s.isEmpty() || !fits.test(s) || Contracts.used(s)) continue;
                 int free = s.getCount() - spoken.getOrDefault(p, Map.of()).getOrDefault(i, 0), k = Math.min(Math.min(free, n - have), s.getMaxStackSize());
@@ -560,7 +595,11 @@ public final class Share {
         if (d.list.isEmpty()) return;
         long now = Bank.now(lv.getServer());
         for (Haul h : List.copyOf(d.list)) {
-            if (now < h.arrive || !ChunkGate.has(lv, h.to)) continue;
+            if (now < h.arrive) continue;
+            if (!ChunkGate.has(lv, h.to)) {
+                ChunkGate.loadBriefly(lv, h.to);
+                if (!ChunkGate.has(lv, h.to)) continue;
+            }
             Order o = om.order(h.order);
             BlockPos crate = o == null || o.state.over() ? null : om.target(o);
             List<BlockPos> boxes = new ArrayList<>(om.spare(h.owner, lv, h.to));

@@ -8,7 +8,8 @@
  */
 package net.indcomplex.client.naval.inside;
 
-import net.indcomplex.naval.FleetShip;
+import net.indcomplex.naval.ShipBase;
+import net.indcomplex.naval.inside.Inside;
 import net.indcomplex.naval.inside.InsidePlan;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.culling.Frustum;
@@ -30,22 +31,26 @@ public final class InsideSight {
         Minecraft mc = Minecraft.getInstance();
         if (mc.level == null || !net.indcomplex.core.Lanes.on(net.indcomplex.naval.inside.InsideSolids.LANE)) return false;
         Vec3 c = mc.gameRenderer.getMainCamera().getPosition();
-        for (FleetShip s : mc.level.getEntitiesOfClass(FleetShip.class, new AABB(c, c).inflate(70))) {
-            InsidePlan p = s.inside.plan();
-            if (p == null || s.sinking()) continue;
+        for (ShipBase s : mc.level.getEntitiesOfClass(ShipBase.class, new AABB(c, c).inflate(140))) {
+            Inside in = s.inside();
+            if (in == null || s.sinking()) continue;
+            InsidePlan p = in.plan();
+            if (p == null) continue;
             Vec3 l = local(s, c, mc.getTimer().getGameTimeDeltaPartialTick(false));
             if (p.roomAt(l.x, l.y, l.z) >= 0) return true;
+            // Also check slightly below camera eye (e.g. standing near ceiling of a submarine compartment)
+            if (p.roomAt(l.x, l.y - 0.5, l.z) >= 0) return true;
         }
         return false;
     }
     /** World to ship frame, where the ship is drawn now. */
-    static Vec3 local(FleetShip s, Vec3 w, float pt) {
+    static Vec3 local(ShipBase s, Vec3 w, float pt) {
         double x = w.x - Mth.lerp(pt, s.xo, s.getX()), y = w.y - Mth.lerp(pt, s.yo, s.getY()), z = w.z - Mth.lerp(pt, s.zo, s.getZ()), a = Mth.rotLerp(pt, s.yRotO, s.getYRot()) * Mth.DEG_TO_RAD, c = Math.cos(a), n = Math.sin(a);
         return new Vec3(x * c + z * n, y, -x * n + z * c);
     }
 
     /** steps[room] = steps from the camera + 1, 0 = not seen. Returns the room of the camera, OUTSIDE = in none. */
-    static int look(FleetShip s, InsidePlan p, Vec3 cam, float pt, int[] steps) {
+    static int look(ShipBase s, InsidePlan p, Vec3 cam, float pt, int[] steps) {
         int here = p.roomAt(cam.x, cam.y, cam.z);
         Frustum f = Minecraft.getInstance().levelRenderer.getFrustum();
         ArrayDeque<Integer> q = new ArrayDeque<>();
@@ -73,12 +78,12 @@ public final class InsideSight {
         }
         return here;
     }
-    static boolean ajar(FleetShip s, InsidePlan.Door d) { return d.closes() ? s.inside.swing[d.bit()] > 0.01f || s.inside.open(d) : s.inside.open(d); }
+    static boolean ajar(ShipBase s, InsidePlan.Door d) { Inside in = s.inside(); return in != null && (d.closes() ? in.swing[d.bit()] > 0.01f || in.open(d) : in.open(d)); }
     static double dist(float[] b, Vec3 c) {
         double x = Math.max(0, Math.max(b[0] - c.x, c.x - b[3])), y = Math.max(0, Math.max(b[1] - c.y, c.y - b[4])), z = Math.max(0, Math.max(b[2] - c.z, c.z - b[5]));
         return Math.sqrt(x * x + y * y + z * z);
     }
-    static boolean sees(FleetShip s, Frustum f, float[] b, float pt) {
+    static boolean sees(ShipBase s, Frustum f, float[] b, float pt) {
         double a = Mth.rotLerp(pt, s.yRotO, s.getYRot()) * Mth.DEG_TO_RAD, c = Math.cos(a), n = Math.sin(a), x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
         for (int k = 0; k < 4; k++) {
             double lx = (k & 1) == 0 ? b[0] : b[3], lz = (k & 2) == 0 ? b[2] : b[5], x = lx * c - lz * n, z = lx * n + lz * c;

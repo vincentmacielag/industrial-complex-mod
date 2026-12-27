@@ -101,8 +101,8 @@ public class ShipRenderer<T extends ShipBase> extends EntityRenderer<T> {
         return mc != null && mc.gameRenderer.getMainCamera().getPosition().distanceToSqr(s.position()) > d * d;
     }
 
-    public static ShipRenderer<PatrolBoat> patrol(EntityRendererProvider.Context c) { return new ShipRenderer<>(c, PatrolModel::render, 8f, 0.03f, e -> net.indcomplex.naval.PatrolBoat.K); }
-    public static ShipRenderer<net.indcomplex.naval.NpcShip> container(EntityRendererProvider.Context c) { return new ShipRenderer<net.indcomplex.naval.NpcShip>(c, ContainerShipModel::render, 17f, 0.01f).withScale3(e -> new float[]{(float) net.indcomplex.naval.NpcShip.KW, (float) net.indcomplex.naval.NpcShip.KW, (float) net.indcomplex.naval.NpcShip.KL}); }
+    public static ShipRenderer<PatrolBoat> patrol(EntityRendererProvider.Context c) { return new ShipRenderer<>(c, PatrolModel::render, 16f, 0.02f, e -> 1.0); }
+    public static ShipRenderer<net.indcomplex.naval.NpcShip> container(EntityRendererProvider.Context c) { return new ShipRenderer<>(c, ContainerShipModel::render, 14f, 0.01f, e -> 1.0); }
     public static ShipRenderer<net.indcomplex.naval.WarShip> warship(EntityRendererProvider.Context c) { return new ShipRenderer<>(c, WarshipModel::render, 14f, 0.012f, e -> 1.0); }
-    public static ShipRenderer<CargoFreighter> freighter(EntityRendererProvider.Context c) { return new ShipRenderer<>(c, FreighterModel::render, 12f, 0.015f, e -> net.indcomplex.naval.CargoFreighter.K); }
+    public static ShipRenderer<CargoFreighter> freighter(EntityRendererProvider.Context c) { return new ShipRenderer<>(c, FreighterModel::render, 14f, 0.015f, e -> 1.0); }
 }

@@ -56,19 +56,21 @@ final class ContractView {
         return c.getInt("state") == ContractBoard.S_BIDDING && (!c.getString(NEED).isEmpty() || c.getInt("tier") > myTier);
     }
     static boolean canMake(CompoundTag c, int myTier) {
-        return won(c) || c.getInt("state") == ContractBoard.S_BIDDING && !locked(c, myTier) && (!c.contains(CAN) || c.getBoolean(CAN));   // CAN: a machine of theirs, or their company's, makes it
+        return c.getInt("state") == ContractBoard.S_BIDDING && !locked(c, myTier) && (!c.contains(CAN) || c.getBoolean(CAN));   // CAN: a machine of theirs, or their company's, makes it
     }
 
     private static boolean passes(CompoundTag c) {
         int s = c.getInt("state");
         return switch (filter) {
-            case "open" -> s == ContractBoard.S_BIDDING || (s == ContractBoard.S_AWARDED && c.getBoolean("mine"));
+            case "open" -> s == ContractBoard.S_BIDDING;
             case "mine" -> c.getBoolean("mine") || c.getLong("my") >= 0;
             default -> true;
         };
     }
     private static boolean shown(CompoundTag c, String key, int myTier) {
-        return passes(c) && (won(c) || (key.equals("all") || sectionOf(c).equals(key)) && (!canOnly || canMake(c, myTier)));
+        if (!passes(c)) return false;
+        if (canOnly && !filter.equals("mine")) return (key.equals("all") || sectionOf(c).equals(key)) && canMake(c, myTier);
+        return won(c) || (key.equals("all") || sectionOf(c).equals(key)) && (!canOnly || canMake(c, myTier));
     }
 
     /** Rows a section would show under the other filters; for the counts in the dropdown. */

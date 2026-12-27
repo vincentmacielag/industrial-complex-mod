@@ -34,7 +34,7 @@ final class TrafficModels {
             case Kinds.SEMI -> semi(r, col, seed, spin, steer, Mth.lerp(pt, v.artO, v.art), night, brake);
             case Kinds.BUS -> bus(r, col, seed, spin, steer, night, brake);
             case Kinds.MIL_TRUCK -> milTruck(r, col, seed, spin, steer, night, brake);
-            default -> escort(r, col, seed, spin, steer, night, brake);
+            default -> escort(r, v.nation(), col, seed, spin, steer, night, brake);
         }
     }
 
@@ -427,21 +427,32 @@ final class TrafficModels {
         box(r, DARK, 0xFF2E331E, -18, 22, -62.4f, 18, 33, -62f);
     }
 
-    // =========================================================================== escort car (light armoured 4x4)
-    static void escort(RenderCtx r, int col, int seed, float spin, float steer, boolean night, boolean brake) {
-        int oliv = 0xFF6B7545;
-        Mesh m = VehicleMeshes.trucks();
-        if (m != null) {
-            VehicleMeshes.body(r, m, "escort", col, night, brake);
-            for (int s = -1; s <= 1; s += 2) {
-                wheel(r, 18f * s, 8f, 30, 8f, 8f, spin, steer, s, false);
-                wheel(r, 18f * s, 8f, -28, 8f, 8f, spin, 0, s, false);
+    // =========================================================================== escort car (modern JLTV / Tigr MRAP)
+    static void escort(RenderCtx r, String nation, int col, int seed, float spin, float steer, boolean night, boolean brake) {
+        boolean east = net.indcomplex.factions.Sides.bloc(nation) < 0;
+        Mesh fm = MeshDraw.pick(east ? "fleet_mrap_e" : "fleet_mrap_w");
+        if (fm != null) {
+            boolean far = VehicleMeshes.far(r);
+            MeshDraw.part(r, fm, far, "body");
+            float[] ax = {24f, -22f};
+            for (int s = -1; s <= 1; s += 2) for (int i = 0; i < ax.length; i++) {
+                r.push().translate(s * 17f, 9.5f, ax[i]);
+                if (i == 0) r.rotate(1, steer * 0.8f, 0, 0, 0);
+                if (s < 0) r.rotate(1, 180f, 0, 0, 0);
+                r.rotate(0, s < 0 ? -spin : spin, 0, 0, 0);
+                MeshDraw.part(r, fm, far, "wheel");
+                r.pop();
             }
-            person(r, seed >> 4, 0, 36, -10, false);
-            if (night) { beam(r, 18f, 19f, 44.5f, 62, 10); beam(r, -18f, 19f, 44.5f, 62, 10); }
-            MeshDraw.part(r, m, VehicleMeshes.far(r), "escort_lamp", brake ? 0xFFFFA010 : 0xFF6A4A10, brake);
+            r.push().translate(0f, 36f, -2f);
+            MeshDraw.part(r, fm, far, "turret");
+            r.push().translate(0f, east ? 4.6f : 7.0f, east ? 6f : 2f);
+            MeshDraw.part(r, fm, far, "gun");
+            r.pop();
+            r.pop();
+            if (night) { beam(r, 15f, 18f, 42f, 62, 10); beam(r, -15f, 18f, 42f, 62, 10); }
             return;
         }
+        int oliv = 0xFF6B7545;
         box(r, PAINT, 0xFF14161A, -14, 8, -44, 14, 13, 44);
         for (int s = -1; s <= 1; s += 2) {
             float f = s;

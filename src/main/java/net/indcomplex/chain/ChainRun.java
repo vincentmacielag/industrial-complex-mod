@@ -66,7 +66,7 @@ import java.util.UUID;
  * Every piece is counted in one place at a time (at the dock, landed, under way, in an open order, finished in a crate), and all of that is
  * saved, so a restart orders nothing twice.
  */
-final class ChainRun {
+public final class ChainRun {
     static final int EVERY = 100, CARRY = 200, STACKS = 18, ORDERS = 10, DEPTH = 6, RETRY = 200;
     /** The self check has no shops and no staff of its own: it sets these. */
     static long lead = Supplies.LEAD;
@@ -104,6 +104,7 @@ final class ChainRun {
     int stuck;
     int doneRows, makingRows, buyingRows, shippingRows, choiceCount, makeChoiceCount;
     final Set<String> choiceItems = new java.util.LinkedHashSet<>();
+    final Set<String> activeAccounts = new HashSet<>();
 
     ChainRun(ServerPlayer p, Plan plan, boolean act) {
         this.p = p; this.plan = plan; this.act = act;
@@ -114,9 +115,22 @@ final class ChainRun {
 
     static void tick(MinecraftServer s) {
         if (s.getTickCount() % EVERY != 37) return;
-        for (Plan plan : List.copyOf(ChainData.get(s).plans.values())) {
+        ChainData d = ChainData.get(s);
+        ContractBoard cb = ContractBoard.get(s);
+        for (Plan plan : List.copyOf(d.plans.values())) {
+            if (!noCrewNeeded && plan.begun && !plan.manual && plan.mode.isEmpty()) {
+                ContractBoard.Contract c = cb.find(plan.cid);
+                if (c != null && c.state == ContractBoard.S_AWARDED && tryHealSingleSite(s, plan, c, d)) continue;
+            }
             ServerPlayer p = s.getPlayerList().getPlayer(plan.owner);
             if (p != null) round(p, plan);
+        }
+    }
+
+    /** Offline manager round: runs active supply chains for this account using the away stand-in player. */
+    public static void tickAway(MinecraftServer s, ServerPlayer stand, String account) {
+        for (Plan plan : List.copyOf(ChainData.get(s).plans.values())) {
+            if (account.equals(plan.root) && plan.owner.equals(stand.getUUID())) round(stand, plan);
         }
     }
 
@@ -126,6 +140,7 @@ final class ChainRun {
         boolean over = c == null || c.state != ContractBoard.S_AWARDED || Crew.role(p.server, plan.root, plan.owner) != BizData.OWNER;
         if (!ChainNet.on()) plan.on = false;   // switched off: goods on the way still arrive
         if (!plan.begun) { if (over) { d.plans.remove(plan.cid); d.setDirty(); } return; }
+        if (!over && tryHealSingleSite(p.server, plan, c, d)) return;
         if (!plan.on && !over && plan.loads.isEmpty()) return;
         try {
             ChainRun r = new ChainRun(p, plan, true);
@@ -135,6 +150,121 @@ final class ChainRun {
             net.indcomplex.IndComplex.LOG.error("[chain] contract {} stopped", plan.cid, ex);
         }
         d.setDirty();
+    }
+
+    /** Heals all auto-started single-site supply chain plans for this player immediately (e.g. when opening Production). */
+    public static void healFor(ServerPlayer p) {
+        if (p == null || noCrewNeeded || !ChainNet.on()) return;
+        ChainData d = ChainData.get(p.server);
+        ContractBoard cb = ContractBoard.get(p.server);
+        for (Plan plan : List.copyOf(d.plans.values())) {
+            if (!p.getUUID().equals(plan.owner) || !plan.begun) continue;
+            ContractBoard.Contract c = cb.find(plan.cid);
+            if (c == null || c.state != ContractBoard.S_AWARDED) continue;
+            if (Crew.role(p.server, plan.root, plan.owner) != BizData.OWNER) continue;
+            tryHealSingleSite(p.server, plan, c, d);
+        }
+    }
+
+    /** Releases a contract's supply chain hold when the player explicitly clicks Resume on its production order. */
+    public static void releaseContract(MinecraftServer s, int contractId) {
+        if (s == null || contractId < 0) return;
+        ChainData d = ChainData.get(s);
+        Plan plan = d.plans.get(contractId);
+        if (plan == null) return;
+        plan.released = true;
+        if (!plan.manual && plan.mode.isEmpty() && plan.loads.isEmpty()) {
+            OrderManager om = OrderManager.get(s);
+            for (Line l : plan.lines.values()) {
+                if (l.order < 0) continue;
+                Order sub = om.order(l.order);
+                if (sub != null && !sub.state.over() && sub.kind == Order.MANUAL && sub.contractId != contractId) om.cancel(sub.id);
+            }
+            d.plans.remove(contractId);
+        }
+        d.setDirty();
+    }
+
+    /** Probes whether fulfilling contract c genuinely spans >1 distinct owned account across the player's facilities. */
+    static boolean isMultiCompany(ServerPlayer p, ContractBoard.Contract c, String rootAccount) {
+        if (p == null || c == null) return false;
+        Plan tmp = new Plan();
+        tmp.cid = c.id;
+        tmp.owner = p.getUUID();
+        tmp.root = rootAccount == null ? "" : rootAccount;
+        ChainRun probe = new ChainRun(p, tmp, false);
+        probe.run();
+        return probe.activeAccounts.size() > 1;
+    }
+
+    private static boolean planMultiCompany(MinecraftServer s, Plan plan, ContractBoard.Contract c) {
+        Set<String> accs = new HashSet<>();
+        if (plan.root != null && !plan.root.isEmpty()) accs.add(plan.root);
+        Set<String> siteKeys = new HashSet<>();
+        for (Line l : plan.lines.values()) {
+            if (!l.account.isEmpty()) accs.add(l.account);
+            if (!l.maker.isEmpty()) siteKeys.add(l.maker);
+            if (!l.site.isEmpty()) siteKeys.add(l.site);
+        }
+        if (accs.size() > 1) return true;
+        if (!siteKeys.isEmpty()) {
+            PropertyData pd = PropertyData.get(s.overworld());
+            for (List<Claim> all : List.of(new ArrayList<>(pd.lots.values()), pd.deeds, pd.exts)) {
+                for (Claim k : all) {
+                    if (k.owner == null) continue;
+                    String key = "c:" + k.kind.name() + ":" + k.id;
+                    if (siteKeys.contains(key)) {
+                        accs.add(k.biz == null || k.biz.isEmpty() ? "p:" + k.owner : "b:" + k.biz);
+                        if (accs.size() > 1) return true;
+                    }
+                }
+            }
+        }
+        if (plan.lines.isEmpty()) {
+            ServerPlayer op = s.getPlayerList().getPlayer(plan.owner);
+            return op == null || isMultiCompany(op, c, plan.root);
+        }
+        return false;
+    }
+
+    /**
+     * Self-heals previously auto-started single-company non-ship, non-defense ChainData plans
+     * so paused assembly orders unpause immediately and run directly in OrderManager without Shipping Crate sub-order detours.
+     * Respects manually started/configured plans, shipyard hulls, country defense contracts (PartsDesk), and multi-company chains (>1 distinct account).
+     */
+    private static boolean tryHealSingleSite(MinecraftServer s, Plan plan, ContractBoard.Contract c, ChainData d) {
+        if (noCrewNeeded || c == null || !plan.begun || plan.manual || !plan.mode.isEmpty()
+                || YardChain.ship(c) || net.indcomplex.defense.industry.DefenseContracts.ours(c)) return false;
+        if (planMultiCompany(s, plan, c)) return false;
+        if (!plan.on && !plan.loads.isEmpty()) return false;
+        OrderManager om = OrderManager.get(s);
+        for (Line l : plan.lines.values()) {
+            if (l.order < 0) continue;
+            Order o = om.order(l.order);
+            if (o == null || o.state.over()) continue;
+            if (l.item.equals(c.item) && o.contractId == c.id) {
+                om.setPaused(o.id, false);
+                om.setBuyMissing(o.id, true);
+            } else if (o.kind == Order.MANUAL) {
+                om.cancel(o.id);
+            }
+        }
+        boolean hasRoot = false;
+        for (Order o : om.orders(plan.owner)) {
+            if (o.contractId == c.id && !o.state.over()) {
+                hasRoot = true;
+                if (o.paused) om.setPaused(o.id, false);
+                om.setBuyMissing(o.id, true);
+            }
+        }
+        if (!hasRoot) {
+            int kind = c.kind == ContractBoard.QUICK ? Order.QUICK : Order.BID;
+            Order created = om.create(plan.owner, kind, c.id, c.item, c.qty);
+            if (created != null) om.setBuyMissing(created.id, true);
+        }
+        d.plans.remove(plan.cid);
+        d.setDirty();
+        return true;
     }
 
     private void survey() {
@@ -188,7 +318,7 @@ final class ChainRun {
     private Maker maker(Item item, Site near) {
         Maker best = null; int top = -1;
         for (Job j : OrderManager.jobs(item)) for (Site x : sites.values()) {
-            if (x.machines.values().stream().noneMatch(t -> t.canRun(j))) continue;
+            if (x.machines.values().stream().noneMatch(t -> t.canRun(j) && net.indcomplex.machine.brand.Sizing.fits(t, j))) continue;
             int v = (reachable(x, near) ? 4 : 0) + (x.crew || !x.loaded ? 2 : 0) + (x == near ? 1 : 0);
             if (v > top) { top = v; best = new Maker(j, x); }
         }
@@ -231,10 +361,15 @@ final class ChainRun {
         return x.boxes;
     }
     private BlockPos crate(Site x) {
-        BlockPos best = null;
-        for (BlockEntity be : boxes(x)) if (be instanceof ShipCrateBE k && k.owner != null && (k.owner.equals(plan.owner) || !Crew.bizId(x.account).isEmpty() && Crew.role(s, x.account, k.owner) >= 0)
-                && (best == null || be.getBlockPos().distSqr(x.at) < best.distSqr(x.at))) best = be.getBlockPos();
-        return best;
+        BlockPos best = null, bestOpen = null;
+        for (BlockEntity be : boxes(x)) if (be instanceof ShipCrateBE k && k.owner != null && (k.owner.equals(plan.owner) || !Crew.bizId(x.account).isEmpty() && Crew.role(s, x.account, k.owner) >= 0)) {
+            BlockPos bp = be.getBlockPos();
+            if (best == null || bp.distSqr(x.at) < best.distSqr(x.at)) best = bp;
+            boolean open = false;
+            for (int i = 0; i < k.getContainerSize(); i++) if (k.getItem(i).isEmpty()) { open = true; break; }
+            if (open && (bestOpen == null || bp.distSqr(x.at) < bestOpen.distSqr(x.at))) bestOpen = bp;
+        }
+        return bestOpen != null ? bestOpen : best;
     }
     private static boolean plain(ItemStack x, Item item) { return x.is(item) && !(x.has(net.minecraft.core.component.DataComponents.CUSTOM_DATA) && x.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA).contains("indc_import")); }
     private static int count(Container k, Item item) { int n = 0; for (int i = 0; i < k.getContainerSize(); i++) if (plain(k.getItem(i), item)) n += k.getItem(i).getCount(); return n; }
@@ -365,6 +500,7 @@ final class ChainRun {
     // ------------------------------------------------------------------ one round
     void run() {
         if (c == null) return;
+        if (plan.root != null && !plan.root.isEmpty()) activeAccounts.add(plan.root);
         boolean ship = YardChain.ship(c);
         plan.dock = ship ? YardChain.dock(lv, plan.cid) : "";
         if (act) { arrivals(); hold(); if (!plan.on || asleep()) return; }
@@ -504,6 +640,7 @@ final class ChainRun {
         int colour = 0;
         boolean trouble = false;
         if (mode.equals("make") && m != null) {
+            if (!m.site.account.isEmpty()) activeAccounts.add(m.site.account);
             if (act && l.order < 0) l.maker = m.site.key;
             int max = it.getDefaultMaxStackSize(), sets = in(rem, m.job.outCount()), lot = Math.min(sets, 640 / Math.max(1, m.job.outCount()));
             int stacks = 0;
@@ -671,7 +808,7 @@ final class ChainRun {
         if (n <= 0) return 0;
         Item it = Prices.item(l.item);
         BlockPos a = crate != 0 ? BlockPos.of(crate) : from.at, b = sink != null ? sink.at : YardChain.at(plan.dock);
-        long fee = 0, time = CARRY;
+        long fee = 0, time = from == sink ? 20 : CARRY;
         if (from != sink && !Share.walk(lv, plan.owner, a, b)) {
             String x = net.indcomplex.cargo.Places.bayId(a), y = net.indcomplex.cargo.Places.bayId(b);
             var px = net.indcomplex.cargo.Places.get(x); var py = net.indcomplex.cargo.Places.get(y);
@@ -789,6 +926,7 @@ final class ChainRun {
         Order o = null;
         for (Order x : om.openOrders()) if (x.contractId == plan.cid && x.owner.equals(plan.owner)) o = x;
         Maker m = maker(it, null);
+        if (m != null && !m.site.account.isEmpty()) activeAccounts.add(m.site.account);
         if (act && l.retry <= now && l.said < now) { l.why = ""; l.fix = ""; }
         if (act && o == null && m != null && l.retry <= now && (m.site.crew || !m.site.loaded)) {
             int oKind = c.kind == ContractBoard.EXPORT ? Order.EXPORT : c.kind == ContractBoard.QUICK ? Order.QUICK : Order.BID;

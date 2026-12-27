@@ -46,7 +46,7 @@ public class VehicleRenderer<T extends VehicleBase> extends EntityRenderer<T> {
         ps.translate(0, Mth.lerp(pt, e.prevBobVis, e.bobVis), 0);
         ps.mulPose(Axis.YP.rotationDegrees(-yaw));
         float k = e.modelScale();
-        if (RideCamera.firstPersonRider(e) && e.cockpitFrame()) { cockpitFrame(e, ps, buf, light, pitch, roll); ps.popPose(); return; }
+        if (RideCamera.firstPersonRider(e) && e.cockpitFrame()) { if (!GroundOpticsHud.isZoomed()) cockpitFrame(e, ps, buf, light, pitch, roll); ps.popPose(); return; }
         ps.scale(k, k, k);
         ps.translate(0, pivotY / 16f, 0);
         ps.mulPose(Axis.XP.rotationDegrees(pitch));

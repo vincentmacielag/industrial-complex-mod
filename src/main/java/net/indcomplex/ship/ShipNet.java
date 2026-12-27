@@ -154,14 +154,43 @@ public final class ShipNet {
             }
         }
         ContractBoard b = ContractBoard.get(sv);
+        var om = net.indcomplex.orders.OrderManager.get(sv);
+        List<ShipCrateBE> cachedCrates = null;
         for (ContractBoard.Contract c : b.contracts) {
             if (!Ship.shippable(c, p) || Ship.inTransit(sv, c.id)) continue;
-            int have = Ship.haveFor(p, c);
+            if (cachedCrates == null) cachedCrates = Ship.cratesFor(p);
+            int have = Ship.haveFor(p, c, cachedCrates);
             Ship.Route route = Ship.contractRoute(p, c);
             CompoundTag j = new CompoundTag();
             j.putString("key", "c" + c.id); j.putString("item", c.item);
             j.putString("title", "Contract #" + c.id + ": " + c.qty + "x " + Prices.nice(c.item));
-            j.putString("sub", "Pays " + Money.fmt(c.winBid) + ", " + Math.max(0, (c.deliverBy - now) / 1200) + " min left" + (have < c.qty ? "  |  you have " + have + "/" + c.qty : ""));
+            String where = "", state = "", issue = "";
+            if (c.winner != null) {
+                for (var o : om.orders(c.winner)) {
+                    if (o.contractId == c.id && !o.state.over()) {
+                        where = om.whereParts(o);
+                        state = o.paused ? "PAUSED" : o.state.name();
+                        issue = !o.shipProblem.isEmpty() ? o.shipProblem : !o.noWay.isEmpty() ? o.noWay : o.state == net.indcomplex.orders.Order.State.BLOCKED ? o.note : "";
+                        break;
+                    }
+                }
+            }
+            String extra = "";
+            if (have < c.qty) {
+                extra = "  |  you have " + have + "/" + c.qty;
+                if (!issue.isEmpty()) extra += " (" + issue + ")";
+                else if (!where.isEmpty()) extra += " (" + where + ")";
+                else if ("PAUSED".equals(state)) extra += " (paused)";
+            } else if (!issue.isEmpty()) {
+                extra = "  |  " + issue;
+            }
+            j.putString("sub", "Pays " + Money.fmt(c.winBid) + ", " + Math.max(0, (c.deliverBy - now) / 1200) + " min left" + extra);
+            j.putString("where", where);
+            j.putString("loc", where);
+            j.putString("state", state);
+            j.putString("status", state);
+            j.putString("issue", issue);
+            j.putString("blocker", issue);
             j.putInt("n", c.qty); j.putInt("kind", 1); j.putBoolean("can", have >= c.qty);
             j.putLong("pay", c.winBid);
             j.put("opts", opts(Ship.options(p, c.qty, route, c.deliverBy - now), c.winBid));

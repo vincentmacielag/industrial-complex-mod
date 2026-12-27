@@ -10,6 +10,7 @@ package net.indcomplex.client.graphics;
 
 import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.platform.GlStateManager;
+import com.mojang.blaze3d.platform.Lighting;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
 import net.minecraft.client.Minecraft;
@@ -17,6 +18,7 @@ import net.minecraft.client.renderer.FogRenderer;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.RenderStateShard;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.neoforged.api.distmarker.Dist;
@@ -111,6 +113,7 @@ public final class PackDraw {
             RenderSystem.applyModelViewMatrix();
             RenderSystem.setShaderColor(1, 1, 1, 1);
             FogRenderer.setupNoFog();
+            Lighting.setupLevel();
             draw(false, false);
             draw(false, true);
             mv.popMatrix();
@@ -130,13 +133,29 @@ public final class PackDraw {
         if (b instanceof MultiBufferSource.BufferSource && b != Minecraft.getInstance().renderBuffers().bufferSource()) return b;
         return new Lit(b);
     }
+    /** Translucent glass for machines and cleanrooms drawn over the shader pack's finished world so deferred G-buffer packs never turn it opaque. */
+    private static final RenderType GLASS = GlassType.make();
+    private static final class GlassType extends RenderType {
+        private GlassType() { super("", DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 0, false, false, () -> {}, () -> {}); }
+        static RenderType make() {
+            return create("indcomplex_glass", DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS, 1536, true, true, CompositeState.builder()
+                    .setShaderState(RENDERTYPE_ENTITY_TRANSLUCENT_CULL_SHADER)
+                    .setTextureState(new RenderStateShard.TextureStateShard(TextureAtlas.LOCATION_BLOCKS, false, false))
+                    .setTransparencyState(TRANSLUCENT_TRANSPARENCY).setLightmapState(LIGHTMAP).setOverlayState(OVERLAY).setWriteMaskState(COLOR_WRITE)
+                    .createCompositeState(false));
+        }
+    }
+
     private static final class Lit implements MultiBufferSource, VertexConsumer {
-        private static final RenderType SOLID = RenderType.entityCutout(TextureAtlas.LOCATION_BLOCKS), GLOW = RenderType.eyes(TextureAtlas.LOCATION_BLOCKS);
+        private static final RenderType SOLID = RenderType.entityCutout(TextureAtlas.LOCATION_BLOCKS),
+                GLOW = RenderType.eyes(TextureAtlas.LOCATION_BLOCKS),
+                CLEAR = RenderType.entityTranslucentCull(TextureAtlas.LOCATION_BLOCKS);
         private final MultiBufferSource all;
         private VertexConsumer solid, glow;
         Lit(MultiBufferSource all) { this.all = all; }
 
         @Override public VertexConsumer getBuffer(RenderType t) {
+            if (t == CLEAR || t.equals(CLEAR)) return SCENE.getBuffer(GLASS);
             VertexConsumer v = all.getBuffer(t);
             if (t != SOLID) return v;
             solid = v; glow = null;

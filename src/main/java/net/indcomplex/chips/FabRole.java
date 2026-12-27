@@ -52,7 +52,7 @@ public enum FabRole {
             "Runs each engine on the test stand and certifies it", "no engine is certified"),
     JET_AIRFRAME(Plant.JET, "jet_airframe", "Airframe Assembler", 700, "steelworker", "kind:JIG kind:AEROFAB", "",
             "Builds wings and fuselages and joins the aircraft on the jig", "no aircraft is built"),
-    JET_BLADES(Plant.JET, "jet_blades", "Blade and Casting Specialist", 600, "smelter_worker", "", "CAST COAT FORGE PRINT GRIND HEAT EDM CURING LAYUP MOLD",
+    JET_BLADES(Plant.JET, "jet_blades", "Blade and Casting Specialist", 600, "smelter_worker", "kind:CAST kind:COAT", "FORGE PRINT GRIND HEAT EDM CURING LAYUP MOLD",
             "Casts, forges, coats and finishes the engine blades and disks", "no blades or disks are made"),
     JET_MACHINIST(Plant.JET, "jet_machinist", "Aerospace Machinist", 550, "machinist", "", "-CAST COAT FORGE PRINT GRIND HEAT EDM CURING LAYUP MOLD",
             "Makes the other parts on your lathes, mills, welders and bays", "other parts have to be bought or made by others"),
@@ -106,10 +106,10 @@ public enum FabRole {
     /** The kind of factory: its crew, the machines that make it one, and what can be ordered (nothing for weapons). */
     public enum Plant {
         CHIP("Chip Fab", "chip", 4, ""),
-        COMPUTER("Computer Plant", "computer", 4, "boxed_cpu ram_kit graphics_card laptop gaming_desktop workstation loaded_server_rack desktop_computer compute_server storage_server"),
+        COMPUTER("Computer Plant", "computer", 4, "boxed_cpu ram_kit graphics_card laptop gaming_desktop workstation loaded_server_rack desktop_computer compute_server storage_server ai_server network_switch network_key sensor_suite radar_processor radar_console command_console video_wall_panel lockdown_switch mri_scanner flight_computer engine_control_unit inertial_nav_unit star_tracker satcom_unit encrypted_radio"),
         PHARMA("Pharma Plant", "medicine", 4, "allergy_tablets rehydration_salts saline_vials vaccine_vials injector_pens painkillers antidote trauma_kit adrenaline_shot stim_shot"),
-        JET("Jet Factory", "aircraft", 1, "turbofan_ti_engine turbofan_cf_engine civil_plane private_jet passenger_airliner business_jet airliner"),
-        ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine"),
+        JET("Jet Factory", "aircraft", 1, "jet_engine turbojet_engine turbofan_ti_engine turbofan_cf_engine civil_plane private_jet passenger_airliner business_jet airliner fighter_jet stealth_jet helicopter attack_helicopter transport_helicopter heavy_lift_helicopter"),
+        ROCKET("Rocket Factory", "space", 1, "rocket_engine heavy_rocket_engine vacuum_rocket_engine orbital_rocket fuel_tank payload_fairing"),
         /** 043: the Satellite Assembly Station. */
         SATELLITE("Satellite Workshop", "satellite", 1, "comms_satellite gps_satellite recon_satellite"),
         /** 040 parity. Keep it last: a place is named after the first kind it has. */
@@ -140,7 +140,7 @@ public enum FabRole {
                 case CHIP -> Chips.fabKind(t.kind);
                 case COMPUTER -> t == MachineType.COMPUTER_LINE || t == MachineType.BURN_IN_RACK || t == MachineType.SMT_LINE;
                 case PHARMA -> t.kind == PHARMALAB || t.kind == MachineType.Kind.PHARMA;
-                case JET -> t.kind == JETASM || t.kind == JIG;
+                case JET -> t.kind == JETASM || t.kind == JIG || t.kind == MachineType.Kind.TEST || t.kind == AEROFAB || t.kind == CAST || t.kind == COAT;
                 case ROCKET -> t.kind == ROCKASM || t.kind == FIRE;
                 case SATELLITE -> t.kind == MachineType.Kind.SATELLITE;
                 case MILL -> t.kind == MachineType.Kind.ROLL;

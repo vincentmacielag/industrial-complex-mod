@@ -464,6 +464,10 @@ final class RobotJob {
         IItemHandler h = Links.handler(e.level(), target);
         if (h == null) return 0;
         int n = AutomatonEntity.fits(h, s);
+        if (n <= 0 && e.level() instanceof net.minecraft.server.level.ServerLevel sl && sl.getBlockEntity(target) instanceof ShipCrateBE) {
+            OrderManager.clearCrateSpace(sl, e.owner, target, s.getItem(), om().orders(e.owner), new java.util.LinkedHashSet<>(spares()));
+            n = AutomatonEntity.fits(h, s);
+        }
         if (e.level().getBlockEntity(target) instanceof ShipCrateBE crate) n = Math.min(n, o.qty + Math.max(0, o.skip) - inCrate(crate, o) - om().inbound(o, null));   // the planner does not count what was there before
         return Math.max(0, n);
     }
@@ -488,11 +492,17 @@ final class RobotJob {
             if (spare == null) spare = p;
         }
         if (spare != null) return spare;
-        // nothing else: the order's crate keeps the parts
+        // nothing else: only overflow non-order parts into a shipping crate if it still has plenty of empty slots (never clog it)
         for (Order o : om().orders(e.owner)) {
             BlockPos t = o.state.over() ? null : om().target(o);
             IItemHandler h = t == null ? null : Links.handler(e.level(), t);
-            if (h != null && AutomatonEntity.fits(h, s) > 0) return t;
+            if (h == null || AutomatonEntity.fits(h, s) <= 0) continue;
+            if (e.level().getBlockEntity(t) instanceof ShipCrateBE) {
+                int empty = 0;
+                for (int i = 0; i < h.getSlots(); i++) if (h.getStackInSlot(i).isEmpty()) empty++;
+                if (empty < 6) continue;
+            }
+            return t;
         }
         return null;
     }
@@ -529,6 +539,8 @@ final class RobotJob {
         for (int i = 0; i < e.carry.size(); i++) {
             ItemStack c = e.carry.get(i);
             if (c.isEmpty() || !to.equals(destination(c))) continue;
+            if (AutomatonEntity.fits(h, c) <= 0 && e.level() instanceof net.minecraft.server.level.ServerLevel sl && sl.getBlockEntity(to) instanceof ShipCrateBE)
+                OrderManager.clearCrateSpace(sl, e.owner, to, c.getItem(), om().orders(e.owner), new java.util.LinkedHashSet<>(spares()));
             ItemStack rest = ItemHandlerHelper.insertItemStacked(h, c, false);
             any |= rest.getCount() < c.getCount();
             e.carry.set(i, rest);
@@ -595,8 +607,9 @@ final class RobotJob {
     }
 
     private boolean planShip(List<Order> orders) {
+        long bankNow = net.indcomplex.economy.Bank.now(e.getServer());
         for (Order o : orders) {
-            if (o.contractId < 0 || o.state.over() || o.state == Order.State.SHIPPING || o.paused || !o.noWay.isEmpty() || now() < o.shipWait || !om().mayWork(e, o)) continue;
+            if (o.contractId < 0 || o.state.over() || o.state == Order.State.SHIPPING || o.paused || !o.noWay.isEmpty() || bankNow < o.shipWait || !om().mayWork(e, o)) continue;
             BlockPos target = om().target(o);
             if (target == null || !net.indcomplex.core.ChunkGate.has(e.level(), target) || !(e.level().getBlockEntity(target) instanceof ShipCrateBE crate) || inCrate(crate, o) < o.qty) continue;
             BlockPos pc = computer(o, target);
@@ -607,7 +620,7 @@ final class RobotJob {
                 if (o.state.over() || o.state == Order.State.SHIPPING || o.paused || !(e.level().getBlockEntity(target) instanceof ShipCrateBE c)) return false;
                 String why = AutoShip.book(e.getServer(), o, c);
                 if (why == null) { pcSkip = -1; om().booked(o); }
-                else { om().shipProblem(o, why); o.shipWait = now() + 200; }
+                else { om().shipProblem(o, why); o.shipWait = net.indcomplex.economy.Bank.now(e.getServer()) + 200; }
                 return true;
             });
         }

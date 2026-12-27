@@ -126,7 +126,7 @@ public final class Ship {
         Component link = Component.literal("[Choose delivery]").withStyle(Style.EMPTY.withColor(ChatFormatting.AQUA).withUnderlined(true)
                 .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/ship")));
         p.sendSystemMessage(Component.literal("[Shipping] Big order paid: " + s.count() + " items from " + s.from + " are waiting at the depot. Pick how they get to you: ")
-                .withStyle(ChatFormatting.YELLOW).append(link).append(Component.literal(" (or Tablet > Parcels)").withStyle(ChatFormatting.GRAY)));
+                .withStyle(ChatFormatting.YELLOW).append(link).append(Component.literal(" (or Tablet > Shipping)").withStyle(ChatFormatting.GRAY)));
     }
 
     // ------------------------------------------------------------------ options
@@ -252,7 +252,7 @@ public final class Ship {
         ShipData d = ShipData.get(p.server);
         BlockPos best = null; double bd = Double.MAX_VALUE;
         for (ShipData.Pad pad : d.pads) {
-            if (!pad.owner().equals(p.getUUID())) continue;
+            if (!net.indcomplex.business.Business.canUse(p.getUUID(), pad.owner())) continue;
             BlockPos b = BlockPos.of(pad.pos()); double dd = b.distSqr(at);
             if (dd < bd) { bd = dd; best = b; }
         }
@@ -325,17 +325,100 @@ public final class Ship {
         return out;
     }
 
+    private static void addCrate(Map<BlockPos, ShipCrateBE> found, ServerLevel lv, ServerPlayer p, BlockPos pos) {
+        if (lv == null || pos == null || found.containsKey(pos) || !net.indcomplex.core.ChunkGate.has(lv, pos)) return;
+        if (lv.getBlockEntity(pos) instanceof ShipCrateBE c && (c.owner == null || canUse(p, c.owner) || net.indcomplex.property.CompanyLand.member(lv, pos, p.getUUID()))) {
+            found.put(pos.immutable(), c);
+        }
+    }
+
+    /** All loaded Shipping Crates usable by p: nearby first, plus those tracked by OrderManager and on owned/shared facilities. */
+    static List<ShipCrateBE> cratesFor(ServerPlayer p) {
+        Map<BlockPos, ShipCrateBE> found = new LinkedHashMap<>();
+        for (ShipCrateBE c : cratesNear(p, 24)) found.put(c.getBlockPos().immutable(), c);
+        ServerLevel ow = p.server.overworld();
+        var om = net.indcomplex.orders.OrderManager.get(p.server);
+        addCrate(found, ow, p, om.crateOf(p.getUUID()));
+        addCrate(found, ow, p, om.settings(p.getUUID()).crate);
+        for (var o : om.orders(p.getUUID())) {
+            if (!o.state.over()) addCrate(found, ow, p, om.target(o));
+        }
+        for (BlockPos q : om.spare(p.getUUID(), ow, p.blockPosition())) addCrate(found, ow, p, q);
+        net.indcomplex.property.PropertyData pd = net.indcomplex.property.PropertyData.get(ow);
+        Set<Long> scanned = new HashSet<>();
+        for (Collection<net.indcomplex.property.Claim> col : List.of(pd.lots.values(), pd.deeds, pd.exts)) {
+            for (net.indcomplex.property.Claim k : col) {
+                if (k.owner == null || (!canUse(p, k.owner) && !k.isMember(p.getUUID()))) continue;
+                for (int cx = k.x0 >> 4; cx <= k.x1 >> 4; cx++) {
+                    for (int cz = k.z0 >> 4; cz <= k.z1 >> 4; cz++) {
+                        if (scanned.size() >= 160) break;
+                        long ck = net.minecraft.world.level.ChunkPos.asLong(cx, cz);
+                        if (!scanned.add(ck)) continue;
+                        var ch = ow.getChunkSource().getChunkNow(cx, cz);
+                        if (ch == null) continue;
+                        for (BlockEntity be : ch.getBlockEntities().values()) {
+                            if (be instanceof ShipCrateBE c && (c.owner == null || canUse(p, c.owner) || net.indcomplex.property.CompanyLand.member(ow, be.getBlockPos(), p.getUUID()))) {
+                                found.putIfAbsent(be.getBlockPos().immutable(), c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return new ArrayList<>(found.values());
+    }
+
+    /** Primary crate plus any sibling owned/usable loaded crates on the same facility or walkable yard. */
+    static List<ShipCrateBE> cratesOnFacility(ServerPlayer p, ServerLevel lv, BlockPos at, ShipCrateBE primary) {
+        Map<BlockPos, ShipCrateBE> out = new LinkedHashMap<>();
+        if (primary != null) out.put(primary.getBlockPos().immutable(), primary);
+        for (ShipCrateBE c : cratesFor(p)) {
+            if (c.getLevel() != lv) continue;
+            BlockPos pos = c.getBlockPos();
+            if (pos.closerThan(at, 96) || net.indcomplex.orders.Sites.same(lv, at, pos) || net.indcomplex.orders.Share.walk(lv, p.getUUID(), at, pos)) {
+                out.putIfAbsent(pos.immutable(), c);
+            }
+        }
+        return new ArrayList<>(out.values());
+    }
+
+    /** Finds the best loaded Shipping Crate for an active order (loading its target chunk briefly if needed). */
+    public static ShipCrateBE crateForOrder(ServerPlayer p, net.indcomplex.orders.Order o) {
+        if (p == null || o == null) return null;
+        ServerLevel ow = p.server.overworld();
+        var om = net.indcomplex.orders.OrderManager.get(p.server);
+        BlockPos pos = om.target(o);
+        if (pos == null) pos = om.crateOf(o.owner);
+        if (pos != null) {
+            if (!net.indcomplex.core.ChunkGate.has(ow, pos)) net.indcomplex.core.ChunkGate.loadBriefly(ow, pos);
+            if (ow.getBlockEntity(pos) instanceof ShipCrateBE be) return be;
+        }
+        List<ShipCrateBE> all = cratesFor(p);
+        for (ShipCrateBE be : all) {
+            for (int i = 0; i < be.getContainerSize(); i++) {
+                if (Contracts.matches(be.getItem(i), o.item, o.minGrade)) return be;
+            }
+        }
+        return all.isEmpty() ? null : all.get(0);
+    }
+
     static int haveFor(ServerPlayer p, ContractBoard.Contract c) {
+        return haveFor(p, c, cratesFor(p));
+    }
+    static int haveFor(ServerPlayer p, ContractBoard.Contract c, List<ShipCrateBE> crates) {
         int n = Contracts.count(p, c.item, c.minGrade);
-        for (ShipCrateBE be : cratesNear(p, 24)) for (int i = 0; i < be.getContainerSize(); i++) if (Contracts.matches(be.getItem(i), c.item, c.minGrade)) n += be.getItem(i).getCount();
+        for (ShipCrateBE be : crates) for (int i = 0; i < be.getContainerSize(); i++) if (Contracts.matches(be.getItem(i), c.item, c.minGrade)) n += be.getItem(i).getCount();
         return n;
     }
 
     /** removes qty goods (crates first, then inventory) and returns them */
     static List<ItemStack> takeFor(ServerPlayer p, ContractBoard.Contract c, ShipCrateBE only) {
+        return takeFor(p, c, only, only != null && only.getLevel() instanceof ServerLevel sl ? sl : p.serverLevel(), only != null ? only.getBlockPos() : p.blockPosition());
+    }
+    static List<ItemStack> takeFor(ServerPlayer p, ContractBoard.Contract c, ShipCrateBE only, ServerLevel lv, BlockPos at) {
         List<ItemStack> got = new ArrayList<>();
         int need = c.qty;
-        List<ShipCrateBE> src = only != null ? List.of(only) : cratesNear(p, 24);
+        List<ShipCrateBE> src = only != null ? cratesOnFacility(p, lv, at, only) : cratesFor(p);
         for (ShipCrateBE be : src) for (int i = 0; i < be.getContainerSize() && need > 0; i++) {
             ItemStack s = be.getItem(i);
             if (!Contracts.matches(s, c.item, c.minGrade)) continue;
@@ -360,7 +443,9 @@ public final class Ship {
     }
 
     static boolean shippable(ContractBoard.Contract c, ServerPlayer p) {
-        return c.state == ContractBoard.S_AWARDED && (c.kind == ContractBoard.BID || c.kind == ContractBoard.QUICK) && !c.launchOnly && c.mark.isEmpty() && c.winner != null && canUse(p, c.winner);
+        return c.state == ContractBoard.S_AWARDED && (c.kind == ContractBoard.BID || c.kind == ContractBoard.QUICK)
+                && !c.launchOnly && c.mark.isEmpty() && !net.indcomplex.defense.industry.DefenseContracts.ours(c)
+                && c.winner != null && canUse(p, c.winner);
     }
 
     /** @return null when booked / done, else the reason */
@@ -373,9 +458,15 @@ public final class Ship {
         if (c == null || !shippable(c, p)) return "that contract is not open for shipping";
         if (inTransit(sv, cid)) return "a shipment for it is already on its way";
         int have = crate != null ? 0 : haveFor(p, c);
-        if (crate != null) for (int i = 0; i < crate.getContainerSize(); i++) if (Contracts.matches(crate.getItem(i), c.item, c.minGrade)) have += crate.getItem(i).getCount();
         boolean old = Contracts.onlyUsed(p, c.item, c.minGrade, c.qty);
-        if (crate != null) for (int i = 0; i < crate.getContainerSize(); i++) old |= Contracts.refused(crate.getItem(i)) && Prices.idOf(crate.getItem(i).getItem()).equals(c.item);
+        if (crate != null) {
+            for (ShipCrateBE box : cratesOnFacility(p, lv, at, crate)) {
+                for (int i = 0; i < box.getContainerSize(); i++) {
+                    if (Contracts.matches(box.getItem(i), c.item, c.minGrade)) have += box.getItem(i).getCount();
+                    old |= Contracts.refused(box.getItem(i)) && Prices.idOf(box.getItem(i).getItem()).equals(c.item);
+                }
+            }
+        }
         if (have < c.qty && old) return Contracts.USED;
         if (have < c.qty) return "you have " + have + " of " + c.qty + " " + Prices.nice(c.item)
                 + (net.indcomplex.economy.PharmaOrders.medicine(c.item) ? " that count. " + net.indcomplex.economy.PharmaOrders.ONLY_NEW : "");
@@ -390,7 +481,7 @@ public final class Ship {
         if (o == null) return "unknown method";
         if (!o.ok()) return o.why();
         if (m == Method.SELF) {
-            List<ItemStack> goods = takeFor(p, c, crate);
+            List<ItemStack> goods = takeFor(p, c, crate, lv, at);
             ShipData d = ShipData.get(sv);
             ShipData.Shipment s = new ShipData.Shipment();
             s.id = d.nextId++; s.stage = ShipData.CARRY; s.kind = 1; s.owner = p.getUUID(); s.ownerName = p.getGameProfile().getName();
@@ -411,10 +502,11 @@ public final class Ship {
         }
         BlockPos dpad = null;
         if (m == Method.DRONE) { dpad = Delivery.findPad(lv, p.getUUID(), at); if (dpad == null) return "no free drone"; }
+        long pay = Math.max(c.winBid, c.kind == ContractBoard.QUICK ? c.budget : 0);
         boolean cod = o.fee() > 0 && !net.indcomplex.manage.Crew.orderFee(p, c.id, o.fee(), "Shipping: " + o.label());
-        // air freight may be the only way in time: nobody is stranded, the fee comes out of the pay (it is at most 15% of it)
-        if (cod && m != Method.AIR) return "you need " + Money.fmt(o.fee()) + " for the fee";
-        List<ItemStack> goods = takeFor(p, c, crate);
+        // insured contract methods can deduct the shipping fee from payout on delivery (COD), up to half the contract pay
+        if (cod && (uninsured || m != Method.AIR && (pay <= 0 || o.fee() > pay / 2))) return "you need " + Money.fmt(o.fee()) + " for the fee";
+        List<ItemStack> goods = takeFor(p, c, crate, lv, at);
         ShipData d = ShipData.get(sv);
         ShipData.Shipment s = new ShipData.Shipment();
         s.id = d.nextId++; s.stage = ShipData.TRANSIT; s.kind = 1; s.owner = p.getUUID(); s.ownerName = p.getGameProfile().getName();
@@ -439,16 +531,19 @@ public final class Ship {
         return null;
     }
 
-    /** a loading crate with auto-ship on: ships when it holds a whole awarded contract */
+    /** a loading crate with auto-ship on: ships when it (or sibling facility crates) holds a whole awarded contract */
     static void crateAuto(ShipCrateBE be) {
         if (!(be.getLevel() instanceof ServerLevel lv) || be.owner == null) return;
         ServerPlayer p = DevBot.who(lv.getServer(), be.owner);
+        if (p == null) p = net.indcomplex.manage.Away.standInFor(lv.getServer(), be.owner);
         if (p == null) return;
         ContractBoard b = ContractBoard.get(lv.getServer());
+        List<ShipCrateBE> crates = null;
         for (ContractBoard.Contract c : b.contracts) {
             if (!shippable(c, p) || inTransit(lv.getServer(), c.id)) continue;
+            if (crates == null) crates = cratesOnFacility(p, lv, be.getBlockPos(), be);
             int have = 0;
-            for (int i = 0; i < be.getContainerSize(); i++) if (Contracts.matches(be.getItem(i), c.item, c.minGrade)) have += be.getItem(i).getCount();
+            for (ShipCrateBE box : crates) for (int i = 0; i < box.getContainerSize(); i++) if (Contracts.matches(box.getItem(i), c.item, c.minGrade)) have += box.getItem(i).getCount();
             if (have < c.qty) {
                 if (net.indcomplex.economy.PharmaOrders.medicine(c.item) && heldUnmarked(be, c.item) >= c.qty)   // say why the crate stays put
                     p.displayClientMessage(Component.literal("Shipping crate: " + net.indcomplex.economy.PharmaOrders.ONLY_NEW).withStyle(ChatFormatting.RED), true);
@@ -625,7 +720,7 @@ public final class Ship {
         if (c == null || c.state != ContractBoard.S_AWARDED) { giveNow(p, s.items); p.sendSystemMessage(Component.literal("[Shipping] Contract #" + s.contractId + " is no longer open: your goods came back to you.").withStyle(ChatFormatting.GOLD)); return; }
         long base = c.winBid;
         long extra = s.bonus > 0 ? s.fee + Math.round(base * s.bonus) : 0;
-        long pay = Contracts.complete(p, c, extra - (s.cod ? s.fee : 0));
+        long pay = Contracts.complete(p, c, extra - (s.cod ? s.fee : 0), s.originPos());
         c.winBid = base + extra;
         b.setDirty();
         p.sendSystemMessage(Component.literal("[Shipping] Delivered " + s.title + " to " + s.from + ". " + (extra > 0 ? "Express bonus +" + Money.fmt(extra) + ". " : "")

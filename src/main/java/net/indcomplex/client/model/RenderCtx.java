@@ -86,7 +86,17 @@ public final class RenderCtx {
     public RenderCtx scale(float s) { pose.scale(s, s, s); return this; }
     public RenderCtx scale(float x, float y, float z) { pose.scale(x, y, z); return this; }   // 042 airdef
 
+    private static final VertexConsumer DROP = new VertexConsumer() {
+        @Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
+        @Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+        @Override public VertexConsumer setUv(float u, float v) { return this; }
+        @Override public VertexConsumer setUv1(int u, int v) { return this; }
+        @Override public VertexConsumer setUv2(int u, int v) { return this; }
+        @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
+    };
+
     private VertexConsumer vc() {
+        if (glass && net.indcomplex.client.graphics.PackDraw.shadowPass()) return DROP;
         return buffers.getBuffer(glass ? RenderType.entityTranslucentCull(TextureAtlas.LOCATION_BLOCKS)
                 : RenderType.entityCutout(TextureAtlas.LOCATION_BLOCKS));
     }

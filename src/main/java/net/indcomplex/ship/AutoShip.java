@@ -73,7 +73,9 @@ public final class AutoShip {
             return "that contract is not open for shipping";
         }
         int have = 0;
-        for (int i = 0; i < crate.getContainerSize(); i++) if (Contracts.matches(crate.getItem(i), c.item, c.minGrade)) have += crate.getItem(i).getCount();
+        for (ShipCrateBE box : Ship.cratesOnFacility(p, lv, at, crate)) {
+            for (int i = 0; i < box.getContainerSize(); i++) if (Contracts.matches(box.getItem(i), c.item, c.minGrade)) have += box.getItem(i).getCount();
+        }
         if (have < c.qty) return "the crate holds " + have + " of " + c.qty
                 + (net.indcomplex.economy.PharmaOrders.medicine(c.item) ? " that count. " + net.indcomplex.economy.PharmaOrders.ONLY_NEW : "");
 

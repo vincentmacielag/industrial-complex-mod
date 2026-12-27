@@ -38,11 +38,11 @@ import java.util.List;
 public final class StationScreen extends Screen {
     static CompoundTag st = new CompoundTag();
     static long stAt;
-    private static int zoom = 2, radar = 400;
+    private static int zoom = 2, radar = 1600;
     private static final int[] SCALE = {1, 2, 4, 8, 16, 32};
     private static final int GOLD = 0xFFE8B84A, WHITE = 0xFFFFFFFF, GREY = 0xFF8FA3BC, SOFT = 0xFFB8C4D4, RED = 0xFFE0604A, GREEN = 0xFF6BD68A, PANEL = 0xFF111A2A;
     private static final int[] SIDE = {0xFF5AA8FF, 0xFFE8D060, 0xFFFF5A48};
-    private static final String[] SIDES = {"Friend", "Neutral", "Hostile"}, KIND = {"ship", "aircraft", "missile"};
+    private static final String[] SIDES = {"Friend", "Neutral", "Hostile"}, KIND = {"ship", "aircraft", "missile", "ground"};
     private record Hit(String label, int x, int y, int w, int h, Runnable r) {}
     private final List<Hit> hits = new ArrayList<>();
     private int tab, scroll, age, lx, ly, lw, lh;   // l* = the scrolling list
@@ -71,6 +71,7 @@ public final class StationScreen extends Screen {
         if (++age % 20 == 0) send(ShipOpsNet.OPEN, tab);
         if (steer != 0 && age % 4 == 0) send(ShipOpsNet.STEER, 0, 0, 0, 0, steer, 0);
         if (tab == ShipOps.HELM) Chart.tick(ship(), SCALE[zoom]);
+        if (tab == ShipOps.SONAR && age % 3 == 0) SonarWaterfall.push(st.getCompound("sonar"));
     }
     private void go(int t) { tab = t; scroll = 0; sure = ""; steer = 0; st.putString("note", ""); send(ShipOpsNet.OPEN, t); }
     /** Test runs: presses the first button whose words start with this. */
@@ -121,6 +122,13 @@ public final class StationScreen extends Screen {
         g.drawCenteredString(font, cut(label, w - 2), x + w / 2, y + (h - 8) / 2, on ? WHITE : 0xFF77808C);
         if (on) hits.add(new Hit(label, x, y, w, h, r));
     }
+    private void colorButton(GuiGraphics g, String label, int x, int y, int w, int h, boolean on, int bg, int bgHov, int border, int textCol, Runnable r) {
+        boolean hov = on && mxx >= x && mxx < x + w && myy >= y && myy < y + h;
+        g.fill(x, y, x + w, y + h, !on ? 0xFF242C38 : hov ? bgHov : bg);
+        if (on && border != 0) g.renderOutline(x, y, w, h, border);
+        g.drawCenteredString(font, cut(label, w - 4), x + w / 2, y + (h - 8) / 2, on ? textCol : 0xFF77808C);
+        if (on) hits.add(new Hit(label, x, y, w, h, r));
+    }
     /** Costs money: two clicks. */
     private void pay(GuiGraphics g, String key, String label, int x, int y, int w, boolean on, Runnable r) {
         boolean ask = sure.equals(key);
@@ -140,8 +148,13 @@ public final class StationScreen extends Screen {
         g.drawString(font, h, hx - font.width(h) - 4, y + 3, st.getInt("fire") > 0 ? RED : SOFT, false);
         bar(g, hx, y + 4, 76, 6, st.getFloat("hull") / Math.max(1, st.getFloat("max")));
         button(g, "Close", x + pw - 36, y + 1, 34, 12, true, false, this::onClose);
-        int tw = pw / ShipOps.TABS;
-        for (int i = 0; i < ShipOps.TABS; i++) { int t = i; button(g, ShipOps.TAB[i], x + i * tw + 1, y + 16, tw - 2, 13, true, i == tab, () -> go(t)); }
+        boolean isSub = st.getBoolean("sub"), isSsbn = st.getBoolean("ssbn");
+        for (int i = 0; i < ShipOps.TABS; i++) {
+            int t = i;
+            int tx0 = x + i * pw / ShipOps.TABS, tx1 = x + (i + 1) * pw / ShipOps.TABS;
+            String lbl = (i == ShipOps.GUN && isSub) ? (isSsbn ? "SLBM" : "Strike") : ShipOps.TAB[i];
+            button(g, lbl, tx0 + 1, y + 16, tx1 - tx0 - 2, 13, true, i == tab, () -> go(t));
+        }
         int top = y + 32;
         FleetShip s = ship();
         if (s == null) return;
@@ -156,7 +169,8 @@ public final class StationScreen extends Screen {
             case ShipOps.PATROL -> patrol(g, x + 8, top, pw - 16);
             case ShipOps.DAMAGE -> damageControl(g, x + 8, top, pw - 16, end);
             case ShipOps.HANGAR -> hangar(g, s, x + 8, top, pw - 16, end);
-            default -> fleetTab(g, s, x + 8, top, pw - 16, end);
+            case ShipOps.FLEET -> fleetTab(g, s, x + 8, top, pw - 16, end);
+            default -> sonarTab(g, s, x + 4, top, pw - 8, end);
         }
         boolean fights = tab == ShipOps.COMBAT || tab == ShipOps.GUN || tab == ShipOps.DEFENCE || tab == ShipOps.PATROL;
         if (fights && st.getBoolean("warn")) {
@@ -240,12 +254,22 @@ public final class StationScreen extends Screen {
             CompoundTag c = (CompoundTag) q; double dx = c.getFloat("x") - s.getX(), dz = c.getFloat("z") - s.getZ();
             if (Math.hypot(dx, dz) > radar) continue;
             int px = cx + (int) (dx / radar * r), py = cy + (int) (dz / radar * r), col = SIDE[c.getByte("s")], k = c.getByte("k"), id = c.getInt("id");
-            if (k == 0) g.fill(px - 2, py - 2, px + 3, py + 3, col); else if (k == 1) { g.fill(px - 2, py, px + 3, py + 1, col); g.fill(px, py - 2, px + 1, py + 3, col); } else g.fill(px - 1, py - 1, px + 1, py + 1, col);
+            if (k == 0) g.fill(px - 2, py - 2, px + 3, py + 3, col);
+            else if (k == 1) { g.fill(px - 2, py, px + 3, py + 1, col); g.fill(px, py - 2, px + 1, py + 3, col); }
+            else if (k == 3) { g.renderOutline(px - 2, py - 2, 5, 5, col); g.fill(px - 1, py - 1, px + 2, py + 2, col); }
+            else g.fill(px - 1, py - 1, px + 1, py + 1, col);
             line(g, px, py, px + (int) (c.getFloat("vx") * 12), py + (int) (c.getFloat("vz") * 12), col);
             if (id == tid) g.renderOutline(px - 5, py - 5, 11, 11, WHITE);
             hits.add(new Hit("dot", px - 4, py - 4, 9, 9, () -> send(ShipOpsNet.TARGET, id)));
         }
-        button(g, "Radar " + radar + " blocks", x, y + 2 * r + 3, 2 * r + 2, 10, true, false, () -> radar = radar == 400 ? 500 : radar == 500 ? 200 : radar == 200 ? 100 : 400);
+        if (st.getBoolean("ssbn")) {
+            int halfR = (2 * r + 2) / 2;
+            button(g, "Radar " + radar, x, y + 2 * r + 3, halfR - 1, 10, true, false, () -> radar = radar == 1600 ? 2400 : radar == 2400 ? 3200 : radar == 3200 ? 400 : radar == 400 ? 800 : 1600);
+            colorButton(g, "SLBM Map", x + halfR + 1, y + 2 * r + 3, 2 * r + 2 - halfR - 1, 10, true, 0xFF7C2D12, 0xFF9A3412, 0xFFFB923C, WHITE,
+                    () -> net.indcomplex.client.strategic.SlbmLaunchScreen.openForShip(s.getId()));
+        } else {
+            button(g, "Radar " + radar + " blocks", x, y + 2 * r + 3, 2 * r + 2, 10, true, false, () -> radar = radar == 1600 ? 2400 : radar == 2400 ? 3200 : radar == 3200 ? 400 : radar == 400 ? 800 : 1600);
+        }
         // contacts
         int tx = x + 2 * r + 8, tw = x + w - tx, rows = (wy - y - 12) / 11, n = con.size();
         scroll = Mth.clamp(scroll, 0, Math.max(0, n - rows));
@@ -274,11 +298,34 @@ public final class StationScreen extends Screen {
             g.drawString(font, "to " + q.getInt("rg"), x + 186, ry + 2, SOFT, false);
             if (t != null && q.getInt("m") > 0) g.drawString(font, String.format(java.util.Locale.ROOT, "%.0f s", Math.max(1, q.getFloat("t"))), x + 228, ry + 2, SOFT, false);
             if (!ok) { g.drawString(font, cut(why, w - 252), x + 250, ry + 2, 0xFFE07A6A, false); continue; }
-            boolean neutral = t.getByte("s") == 1; String key = "eng" + i + ":" + tid;
-            button(g, neutral ? sure.equals(key) ? "NOT hostile! Click again to fire" : "Engage (neutral)" : "Engage", x + 250, ry + 1, w - 252, 10, true, !neutral, () -> { if (neutral && !sure.equals(key)) { sure = key; return; } sure = ""; send(ShipOpsNet.ENGAGE, wi, neutral ? 1 : 0, 0, 0, 0, 0); });
+            boolean friend = t.getByte("s") == 0, neutral = t.getByte("s") == 1, warn = friend || neutral;
+            String key = "eng" + i + ":" + tid;
+            String lbl = friend ? (sure.equals(key) ? "FRIENDLY! Click again to fire" : "Engage (friend)")
+                    : neutral ? (sure.equals(key) ? "NOT hostile! Click again to fire" : "Engage (neutral)")
+                    : "Engage";
+            button(g, lbl, x + 250, ry + 1, w - 252, 10, true, !warn, () -> { if (warn && !sure.equals(key)) { sure = key; return; } sure = ""; send(ShipOpsNet.ENGAGE, wi, warn ? 1 : 0, 0, 0, 0, 0); });
         }
     }
     private void gun(GuiGraphics g, int x, int y, int w, String who, String me) {
+        if (st.getBoolean("sub")) {
+            FleetShip s = ship();
+            if (st.getBoolean("ssbn") && s != null) {
+                g.drawString(font, "STRATEGIC BALLISTIC MISSILE LAUNCH CONTROL", x, y + 4, GOLD, false);
+                y = text(g, "Open the interactive Strategic World Map to click anywhere on the planet, assign up to 4 independent MIRV warhead targets, choose Heavy Conventional or Strategic Thermonuclear warheads, and launch Trident II D5LE / Bulava SLBMs.", x, y + 18, w, 5, SOFT) + 10;
+                CompoundTag q = st.getList("wep", Tag.TAG_COMPOUND).getCompound(ShipOps.CELLS);
+                g.drawString(font, weaponLabel(q, ShipOps.CELLS) + " loaded: " + q.getInt("r") + " / " + q.getInt("m") + "  (Range: " + q.getInt("rg") + " blocks)", x, y, q.getInt("r") > 0 ? GREEN : RED, false);
+                colorButton(g, "Open Strategic SLBM Map & Warhead Selector", x, y + 18, Math.min(260, w), 20, true, 0xFF7C2D12, 0xFF9A3412, 0xFFFB923C, WHITE,
+                        () -> net.indcomplex.client.strategic.SlbmLaunchScreen.openForShip(s.getId()));
+                button(g, "Go to Sonar / Torpedoes", x, y + 46, 160, 16, true, false, () -> go(ShipOps.SONAR));
+                button(g, "Go to Combat / Cruise Missiles", x + 168, y + 46, 180, 16, true, false, () -> go(ShipOps.COMBAT));
+            } else {
+                g.drawString(font, "SUBMARINE STRIKE & TORPEDO SYSTEMS", x, y + 4, GOLD, false);
+                y = text(g, "Submarines do not carry a deck gun. Engage surface and land targets with VPM / UKSK cruise missiles on the Combat tab, or launch heavyweight torpedoes on the Sonar tab.", x, y + 18, w, 4, SOFT) + 10;
+                button(g, "Open Combat (Cruise Missiles)", x, y + 6, 180, 18, true, true, () -> go(ShipOps.COMBAT));
+                button(g, "Open Sonar (Torpedoes & Depth)", x + 188, y + 6, 185, 18, true, false, () -> go(ShipOps.SONAR));
+            }
+            return;
+        }
         y = text(g, "Look through the sight of the front gun and shoot by hand: at ships, aircraft, drones and land. The gun finds the range by itself, you put the cross on the target.", x, y + 4, w, 4, SOFT) + 6;
         CompoundTag q = st.getList("wep", Tag.TAG_COMPOUND).getCompound(ShipOps.BOW);
         g.drawString(font, "Shells: " + q.getInt("r") + " of " + q.getInt("m"), x, y, q.getInt("r") > 0 ? WHITE : RED, false);
@@ -303,7 +350,7 @@ public final class StationScreen extends Screen {
         if (st.contains("ask")) button(g, "Shoot down " + st.getString("ask") + ", " + st.getInt("askd") + " blocks", x, y, Math.min(260, w), 16, true, true, () -> send(ShipOpsNet.SHOOT, 0));
         y += 20;
         ListTag con = st.getList("con", Tag.TAG_COMPOUND);
-        for (int i = 0; i < con.size() && y < end - 10; i++) { CompoundTag c = con.getCompound(i); if (c.getByte("k") == 0) continue; g.drawString(font, c.getString("n") + ", " + SIDES[c.getByte("s")].toLowerCase(java.util.Locale.ROOT) + ", " + c.getInt("d") + " blocks" + (c.getBoolean("in") ? ", INCOMING" : ""), x, y, SIDE[c.getByte("s")], false); y += 10; }
+        for (int i = 0; i < con.size() && y < end - 10; i++) { CompoundTag c = con.getCompound(i); int ck = c.getByte("k"); if (ck == 0 || ck == 3) continue; g.drawString(font, c.getString("n") + ", " + SIDES[c.getByte("s")].toLowerCase(java.util.Locale.ROOT) + ", " + c.getInt("d") + " blocks" + (c.getBoolean("in") ? ", INCOMING" : ""), x, y, SIDE[c.getByte("s")], false); y += 10; }
     }
     private void purse(GuiGraphics g, int x, int y) { g.drawString(font, "Pays: " + st.getString("payer") + ", " + money(st.getLong("bal")), x, y, GREEN, false); }
     private void crew(GuiGraphics g, int x, int y, int w) {
@@ -353,7 +400,7 @@ public final class StationScreen extends Screen {
     private void patrol(GuiGraphics g, int x, int y, int w) {
         y = text(g, "Naval missions for friendly ports: hunt raiders, enforce embargoes, or guard convoys. 20 minutes per job. Angers raiders only (neutral traffic stays safe).", x, y + 2, w, 3, SOFT) + 4;
         String[] n = {"Raider patrol boat, light gun", "Raider corvette, gun & missiles", "Raider frigate, heavy", "Embargo inspection (contraband runner)", "Convoy sea lane guard"};
-        long[] p = {8000, 20000, 40000, 24000, 34000};
+        long[] p = {45000, 120000, 260000, 150000, 220000};
         boolean on = st.getBoolean("onjob"); int wait = st.getInt("wait");
         for (int i = 0; i < n.length; i++, y += 20) {
             int k = i; g.fill(x, y, x + w, y + 18, PANEL);
@@ -572,8 +619,267 @@ public final class StationScreen extends Screen {
         }
     }
 
-    /** Sea map around the ship, read from the loaded land; the rest stays dark. */
+    private void sonarTab(GuiGraphics g, FleetShip s, int x, int y, int w, int end) {
+        CompoundTag sn = st.getCompound("sonar");
+        boolean hasAsw = sn.getBoolean("asw") || s.cls().hasAsw();
+        if (!hasAsw) {
+            g.fill(x, y + 6, x + w, y + 42, PANEL);
+            g.drawString(font, "NO ASW SONAR SUITE INSTALLED", x + 8, y + 14, GOLD, false);
+            g.drawString(font, "Fast missile boats carry surface radar only. Deploy a submarine, frigate, destroyer, cruiser, or corvette for ASW.", x + 8, y + 26, SOFT, false);
+            return;
+        }
+        boolean isSub = sn.getBoolean("sub") || s.cls().isSub();
+        boolean isSsbn = sn.getBoolean("ssbn") || s.cls().isSsbn();
+        boolean act = sn.getBoolean("act");
+        int maxDep = Math.max(1, sn.getInt("maxDep"));
+        float dep = sn.getFloat("dep");
+        float tdep = sn.getFloat("tdep");
+        float clear = sn.getFloat("clear");
+        float noise = sn.getFloat("noise");
+        String noiseLbl = sn.getString("noiseLbl");
+        if (noiseLbl.isEmpty()) noiseLbl = "QUIET";
+        ListTag con = sn.getList("con", Tag.TAG_COMPOUND);
+        int tid = sn.getInt("tgt");
+        CompoundTag locked = null;
+        for (int i = 0; i < con.size(); i++) {
+            CompoundTag c = con.getCompound(i);
+            if (c.getInt("id") == tid) { locked = c; break; }
+        }
+
+        // ---- Left column: Sonar Waterfall + Own Noise & Depth + Sub Ballast / SSBN
+        int lw2 = 212;
+        int wfY = y + 20, wfH = 78;
+        g.fill(x, y, x + lw2, wfY + wfH + 2, 0xFF041410);
+        g.renderOutline(x, y, lw2, wfY + wfH + 2 - y, 0xFF1F5A46);
+        g.drawString(font, "SONAR WATERFALL", x + 4, y + 2, 0xFF4CF0A8, false);
+        String rngTxt = (act ? "ACT " : "PAS ") + sn.getInt("range") + "m";
+        g.drawString(font, rngTxt, x + lw2 - font.width(rngTxt) - 4, y + 2, act ? 0xFFFFB040 : 0xFF7AC8A8, false);
+
+        // Bearing scale ruler 0..360
+        for (int b = 0; b <= 360; b += 90) {
+            int bx = x + 3 + (lw2 - 6) * b / 360;
+            g.fill(bx, y + 18, bx + 1, wfY + wfH, 0x3338A070);
+            String lbl = String.format(java.util.Locale.ROOT, "%03d", b % 360);
+            int lx = Mth.clamp(bx - font.width(lbl) / 2, x + 2, x + lw2 - font.width(lbl) - 2);
+            if (b < 360) g.drawString(font, lbl, lx, y + 11, 0xFF5FA88A, false);
+        }
+        // Own heading caret on bearing axis
+        int ownH = heading(s.getYRot());
+        int ohx = x + 3 + (lw2 - 6) * ownH / 360;
+        g.fill(ohx - 1, wfY - 2, ohx + 2, wfY + 1, GOLD);
+
+        // Render scrolling sonar waterfall rows
+        SonarWaterfall.render(g, x + 3, wfY, lw2 - 6, wfH);
+
+        // Current contact bearing ticks & lock brackets on top of waterfall
+        for (int i = 0; i < con.size(); i++) {
+            CompoundTag c = con.getCompound(i);
+            int cid = c.getInt("id"), brg = Mth.clamp(c.getInt("b"), 0, 359);
+            int cx = x + 3 + (lw2 - 6) * brg / 360;
+            int col = SIDE[Mth.clamp(c.getByte("s"), 0, 2)];
+            g.fill(cx - 1, wfY, cx + 2, wfY + 3, col);
+            if (cid == tid) {
+                g.fill(cx - 4, wfY, cx - 3, wfY + wfH, 0xAAFFFFFF);
+                g.fill(cx + 4, wfY, cx + 5, wfY + wfH, 0xAAFFFFFF);
+                g.renderOutline(cx - 5, wfY, 11, 10, WHITE);
+            }
+            hits.add(new Hit("wf_" + cid, cx - 5, wfY, 11, wfH, () -> { sure = ""; send(ShipOpsNet.OP_SONAR_TARGET, cid); }));
+        }
+
+        // Own noise signature & Depth/Thermal Layer panel
+        int iy = wfY + wfH + 5;
+        g.fill(x, iy, x + lw2, iy + 40, PANEL);
+        int nCol = noiseLbl.equals("SILENT") ? 0xFF40F0D0 : noiseLbl.equals("QUIET") ? GREEN : noiseLbl.equals("MODERATE") ? GOLD : RED;
+        g.drawString(font, "NOISE: " + noiseLbl, x + 4, iy + 3, nCol, false);
+        int barX = x + 116, barW = lw2 - 122;
+        g.fill(barX, iy + 4, barX + barW, iy + 10, 0xFF1A222C);
+        float nFrac = Mth.clamp(noise / 1.5f, 0.04f, 1.0f);
+        g.fill(barX, iy + 4, barX + Math.round(barW * nFrac), iy + 10, nCol);
+
+        String depLine = isSub
+                ? String.format(java.util.Locale.ROOT, "Depth %.0fm->%.0fm/%dm  Bed %.0fm", dep, tdep, maxDep, clear)
+                : String.format(java.util.Locale.ROOT, "Surface Vessel   Seabed %.0fm", clear);
+        g.drawString(font, cut(depLine, lw2 - 8), x + 4, iy + 15, clear < 3.0f ? RED : WHITE, false);
+        boolean belowLayer = isSub && dep >= 16.0f;
+        String layerTxt = "Layer 16m: " + (belowLayer ? "BELOW (STEALTH)" : "ABOVE") + (act ? " | PING!" : "");
+        g.drawString(font, cut(layerTxt, lw2 - 8), x + 4, iy + 27, act ? RED : belowLayer ? 0xFF4CF0D8 : SOFT, false);
+
+        // Submarine Ballast Controls & SSBN Strategic SLBM Control
+        int cy = iy + 43;
+        if (isSub) {
+            int bw = (lw2 - 6) / 4;
+            button(g, "Surf 0m", x, cy, bw, 13, true, tdep <= 0.5f, () -> send(ShipOpsNet.OP_SUB_DEPTH, 0, 0, 0, 0, 0, 0));
+            button(g, "Peri 6m", x + bw + 2, cy, bw, 13, true, tdep > 2.5f && tdep <= 7.5f, () -> send(ShipOpsNet.OP_SUB_DEPTH, 6, 0, 0, 0, 0, 0));
+            button(g, "Pat 20m", x + (bw + 2) * 2, cy, bw, 13, maxDep >= 20, Math.abs(tdep - 20f) < 2f, () -> send(ShipOpsNet.OP_SUB_DEPTH, 20, 0, 0, 0, 0, 0));
+            button(g, "Deep " + maxDep + "m", x + (bw + 2) * 3, cy, lw2 - (bw + 2) * 3, 13, true, tdep >= maxDep - 1.5f, () -> send(ShipOpsNet.OP_SUB_DEPTH, maxDep, 0, 0, 0, 0, 0));
+            cy += 16;
+            colorButton(g, "EMERGENCY BLOW — SURFACE NOW", x, cy, lw2, 14, dep > 0.5f, 0xFF7A1C16, 0xFFA42820, 0xFFFF5A48, WHITE,
+                    () -> send(ShipOpsNet.OP_SUB_DEPTH, 0, 1, 0, 0, 0, 0));
+            cy += 17;
+            if (isSsbn) {
+                colorButton(g, "STRATEGIC SLBM LAUNCH CONTROL", x, cy, lw2, 16, true, 0xFF6B1410, 0xFF941E18, GOLD, GOLD,
+                        () -> net.indcomplex.strategic.StrategicBridge.openSlbmScreen.accept(s.getId()));
+            } else {
+                g.drawString(font, cut("Walkable dry rooms below! Radar offline >7m.", lw2), x + 2, cy + 3, GREY, false);
+            }
+        } else {
+            g.fill(x, cy, x + lw2, Math.min(end - 2, cy + 44), PANEL);
+            text(g, "ASW ESCORT: Active ping pierces the 16m thermal layer. Drop sonobuoys here or press B in a shipboard helicopter to hunt deep subs.", x + 5, cy + 4, lw2 - 10, 4, GREY);
+        }
+
+        // ---- Right column: Active Sonar / Sonobuoy / Torpedo + Contacts Table + Detail Card
+        int rx = x + lw2 + 6, rw = w - lw2 - 6;
+        int halfBtn = (rw - 4) / 2;
+        colorButton(g, act ? "Active Ping: ON" : "Active Ping: OFF", rx, y, halfBtn, 14, true,
+                act ? 0xFF1F6E5A : 0xFF2B4163, act ? 0xFF2B8C74 : 0xFF3C5A86, act ? 0xFF4CF0D0 : 0, WHITE,
+                () -> send(ShipOpsNet.OP_ACTIVE_SONAR, 0));
+        int invB = sn.getInt("invBuoys"), actB = sn.getInt("buoys");
+        button(g, "Drop Sonobuoy (" + invB + ")", rx + halfBtn + 4, y, rw - halfBtn - 4, 14, !isSub || dep <= 2.5f, false,
+                () -> send(ShipOpsNet.OP_SONOBUOY, 0));
+
+        int torpAmmo = sn.getInt("torpAmmo"), torpAlt = sn.getInt("torpAlt"), torpRng = sn.getInt("torpRng"), torpCd = sn.getInt("torpCd");
+        String torpShort = s.cls().isUS() ? (isSub ? "Mk 48" : "Mk 54") : s.cls().isEurope() ? "MU90" : "UGST";
+        boolean hasAmmo = torpAmmo > 0 || torpAlt > 0;
+        boolean canTorp = locked != null && hasAmmo && torpCd <= 0 && locked.getInt("r") <= torpRng && locked.getInt("r") >= 18;
+        boolean tWarn = locked != null && (locked.getByte("s") == 0 || locked.getByte("s") == 1);
+        String tKey = "torp:" + tid;
+        String torpBtnLbl = locked == null ? "Fire " + torpShort + " (" + torpAmmo + ")"
+                : tWarn && sure.equals(tKey) ? "CONFIRM FIRE (" + SIDES[locked.getByte("s")] + ")"
+                : "Fire " + torpShort + " (" + torpAmmo + ")";
+        colorButton(g, torpBtnLbl, rx, y + 16, rw - 66, 14, canTorp,
+                tWarn ? 0xFF6A4E1A : 0xFF2B6E3A, tWarn ? 0xFF8C6824 : 0xFF388E4A, canTorp ? (tWarn ? GOLD : GREEN) : 0, WHITE, () -> {
+                    if (tWarn && !sure.equals(tKey)) { sure = tKey; return; }
+                    sure = "";
+                    send(ShipOpsNet.OP_TORPEDO, 0, tWarn ? 1 : 0, 0, 0, 0, 0);
+                });
+        g.fill(rx + rw - 63, y + 16, rx + rw, y + 30, PANEL);
+        int liveT = sn.getInt("liveTorp");
+        g.drawCenteredString(font, liveT > 0 ? "TORP:" + liveT : "Buoys:" + actB, rx + rw - 31, y + 19, liveT > 0 ? 0xFF4CF0D0 : SOFT);
+
+        // Sonar Contacts Table
+        int ty = y + 34, detailH = 42, tableEnd = end - detailH - 4;
+        int cBrg = rx + 2, cNam = rx + 26, cCls = rx + rw - 104, cRng = rx + rw - 72, cDep = rx + rw - 44, cSig = rx + rw - 22;
+        g.drawString(font, "Brg", cBrg, ty, GREY, false);
+        g.drawString(font, "Contact", cNam, ty, GREY, false);
+        g.drawString(font, "Cls", cCls, ty, GREY, false);
+        g.drawString(font, "Rng", cRng, ty, GREY, false);
+        g.drawString(font, "Dep", cDep, ty, GREY, false);
+        g.drawString(font, "Sig", cSig, ty, GREY, false);
+        int rows = Math.max(1, (tableEnd - ty - 11) / 11);
+        int n = con.size();
+        scroll = Mth.clamp(scroll, 0, Math.max(0, n - rows));
+        if (n == 0) g.drawString(font, "Sonar clear — no acoustic contacts.", rx + 3, ty + 14, SOFT, false);
+        for (int i = 0; i < rows && i + scroll < n; i++) {
+            CompoundTag c = con.getCompound(i + scroll);
+            int ry = ty + 10 + i * 11, id = c.getInt("id"), col = SIDE[Mth.clamp(c.getByte("s"), 0, 2)];
+            g.fill(rx, ry, rx + rw, ry + 10, id == tid ? 0xFF1F4C3C : mxx >= rx && mxx < rx + rw && myy >= ry && myy < ry + 10 ? 0xFF18302A : PANEL);
+            g.drawString(font, String.format(java.util.Locale.ROOT, "%03d", c.getInt("b")), cBrg, ry + 1, WHITE, false);
+            String nm = (c.getBoolean("buoy") ? "[B] " : "") + c.getString("n");
+            g.drawString(font, cut(nm, cCls - cNam - 3), cNam, ry + 1, col, false);
+            String cl = c.getString("cls");
+            g.drawString(font, cl.equals("SURFACE") ? "SURF" : cl, cCls, ry + 1, cl.equals("SURFACE") ? SOFT : 0xFF5CF0D0, false);
+            g.drawString(font, c.getInt("r") + "m", cRng, ry + 1, WHITE, false);
+            g.drawString(font, c.getInt("d") + "m", cDep, ry + 1, c.getInt("d") >= 16 ? 0xFF4CF0D8 : SOFT, false);
+            g.drawString(font, c.getInt("sig") + "%", cSig, ry + 1, GREEN, false);
+            hits.add(new Hit("son_" + id, rx, ry, rw, 10, () -> { sure = ""; send(ShipOpsNet.OP_SONAR_TARGET, id); }));
+        }
+        if (n > rows) {
+            int bh = Math.max(6, rows * 11 * rows / n);
+            int by = ty + 10 + (rows * 11 - bh) * scroll / Math.max(1, n - rows);
+            g.fill(rx + rw - 2, by, rx + rw, by + bh, 0xFF4CA888);
+        }
+
+        // Selected Contact Detail Readout
+        int dy = end - detailH - 1;
+        g.fill(rx, dy, rx + rw, dy + detailH, 0xFF0A1A16);
+        g.renderOutline(rx, dy, rw, detailH, 0xFF1F5A46);
+        if (locked == null) {
+            g.drawString(font, "NO SONAR LOCK", rx + 5, dy + 5, SOFT, false);
+            g.drawString(font, cut("Click a contact row or waterfall streak to lock.", rw - 10), rx + 5, dy + 17, GREY, false);
+            g.drawString(font, cut("Torpedo max range: " + torpRng + "m  (uses Cannon Shells)", rw - 10), rx + 5, dy + 28, GREY, false);
+        } else {
+            int col = SIDE[Mth.clamp(locked.getByte("s"), 0, 2)];
+            String hdr = locked.getString("cls") + " | " + locked.getString("n");
+            g.drawString(font, cut(hdr, rw - 10), rx + 5, dy + 4, col, false);
+            String l2 = String.format(java.util.Locale.ROOT, "Brg %03d°  Rng %dm  Dep %dm  Sig %d%%",
+                    locked.getInt("b"), locked.getInt("r"), locked.getInt("d"), locked.getInt("sig"));
+            g.drawString(font, cut(l2, rw - 10), rx + 5, dy + 16, WHITE, false);
+            String src = locked.getBoolean("buoy") ? "SONOBUOY RELAY" : "HULL/TOWED SONAR";
+            String status = torpCd > 0 ? "Reloading " + (torpCd / 20 + 1) + "s"
+                    : !hasAmmo ? "NO TORPEDO AMMO"
+                    : locked.getInt("r") > torpRng ? "Out of range (" + torpRng + "m)"
+                    : "IN RANGE — READY";
+            g.drawString(font, cut(src + " | " + status, rw - 10), rx + 5, dy + 28, locked.getInt("r") <= torpRng && hasAmmo ? GREEN : GOLD, false);
+        }
+    }
+
+    /** Scrolling bearing-vs-time phosphor waterfall buffer for the Sonar tab. */
+    private static final class SonarWaterfall {
+        private static final int BINS = 72, ROWS = 39;
+        private static final float[][] energy = new float[ROWS][BINS];
+        private static final byte[][] kind = new byte[ROWS][BINS];
+        private static int head, seed = 1337;
+
+        static void push(CompoundTag sn) {
+            head = (head + ROWS - 1) % ROWS;
+            float[] row = energy[head];
+            byte[] krow = kind[head];
+            for (int b = 0; b < BINS; b++) {
+                seed = seed * 1664525 + 1013904223;
+                float n = ((seed >>> 24) & 255) / 255f;
+                row[b] = n * 0.14f;
+                krow[b] = 0;
+            }
+            if (sn == null || sn.isEmpty()) return;
+            ListTag con = sn.getList("con", Tag.TAG_COMPOUND);
+            for (int i = 0; i < con.size(); i++) {
+                CompoundTag c = con.getCompound(i);
+                int brg = Math.floorMod(c.getInt("b"), 360);
+                int bin = (brg * BINS / 360) % BINS;
+                float sig = Mth.clamp(c.getInt("sig") / 100f, 0.2f, 1.0f);
+                byte k = c.getBoolean("buoy") && c.getByte("s") != 2 ? (byte) 4 : (byte) (c.getByte("s") + 1);
+                for (int off = -1; off <= 1; off++) {
+                    int idx = (bin + off + BINS) % BINS;
+                    float val = off == 0 ? sig : sig * 0.45f;
+                    if (val > row[idx]) { row[idx] = val; krow[idx] = k; }
+                }
+            }
+        }
+
+        static void render(GuiGraphics g, int x, int y, int w, int h) {
+            int rowH = Math.max(1, h / ROWS);
+            for (int r = 0; r < ROWS; r++) {
+                int idx = (head + r) % ROWS;
+                int ry = y + r * rowH;
+                if (ry >= y + h) break;
+                float fade = 1.0f - (r / (float) ROWS) * 0.55f;
+                for (int b = 0; b < BINS; b++) {
+                    float v = energy[idx][b] * fade;
+                    if (v < 0.04f) continue;
+                    int x0 = x + b * w / BINS, x1 = x + (b + 1) * w / BINS;
+                    if (x1 <= x0) x1 = x0 + 1;
+                    int col = colorOf(kind[idx][b], v);
+                    g.fill(x0, ry, x1, Math.min(y + h, ry + rowH), col);
+                }
+            }
+        }
+
+        private static int colorOf(byte k, float v) {
+            int a = Mth.clamp((int) (v * 255), 24, 255);
+            return switch (k) {
+                case 3 -> (a << 24) | 0xFF5A38;   // Hostile bright orange-red streak
+                case 2 -> (a << 24) | 0xE8D858;   // Neutral yellow-green
+                case 1 -> (a << 24) | 0x48B8FF;
+                case 4 -> (a << 24) | 0x38F8D8;   // Buoy relay cyan
+                default -> ((a / 2) << 24) | 0x1E8058; // Ambient ocean floor phosphor green
+            };
+        }
+    }
+
+    /** Sea map around the ship: nations_map.png world chart underlay + live loaded-chunk detail on top. */
     static final class Chart {
+        private static final ResourceLocation WORLD_MAP = ResourceLocation.fromNamespaceAndPath("indcomplex", "textures/gui/nations_map.png");
+        private static final int PICTURE = 1536, HALF = -net.indcomplex.map.NationMap.ORG;
         private static final int N = 200;
         private static NativeImage img; private static DynamicTexture tex; private static ResourceLocation id;
         private static int row, scale; private static double ox, oz, nx, nz; private static int shown;
@@ -595,8 +901,16 @@ public final class StationScreen extends Screen {
             if (row >= N) { row = 0; ox = nx; oz = nz; shown = sc; tex.upload(); }
         }
         static void draw(GuiGraphics g, FleetShip s, int sc, int cx, int cy, int x, int y, int w, int h) {
+            g.enableScissor(x, y, x + w, y + h);
+            float px = (float) ((2.0 * HALF / PICTURE) / sc);
+            g.pose().pushPose();
+            g.pose().translate(cx - (float) ((s.getX() + HALF) / sc), cy - (float) ((s.getZ() + HALF) / sc), 0);
+            g.pose().scale(px, px, 1f);
+            g.blit(WORLD_MAP, 0, 0, 0, 0, PICTURE, PICTURE, PICTURE, PICTURE);
+            g.pose().popPose();
             if (id != null && shown == sc) g.blit(id, cx - N / 2 + (int) ((ox - s.getX()) / sc), cy - N / 2 + (int) ((oz - s.getZ()) / sc), 0, 0, N, N, N, N);
-            for (int i = -4; i <= 4; i++) { g.fill(cx + i * 40, y, cx + i * 40 + 1, y + h, 0x18FFFFFF); g.fill(x, cy + i * 40, x + w, cy + i * 40 + 1, 0x18FFFFFF); }
+            for (int i = -4; i <= 4; i++) { g.fill(cx + i * 40, y, cx + i * 40 + 1, y + h, 0x22FFFFFF); g.fill(x, cy + i * 40, x + w, cy + i * 40 + 1, 0x22FFFFFF); }
+            g.disableScissor();
         }
     }
 }

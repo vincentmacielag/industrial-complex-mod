@@ -32,6 +32,7 @@ public final class VehicleClient {
     public static final KeyMapping DOWN = new KeyMapping("key.indcomplex.vehicle_down", InputConstants.KEY_F, CAT);
     public static final KeyMapping ACTION = new KeyMapping("key.indcomplex.vehicle_action", InputConstants.KEY_G, CAT);
     public static final KeyMapping MISSILE = new KeyMapping("key.indcomplex.vehicle_missile", InputConstants.KEY_V, CAT);
+    public static final KeyMapping OPTICS_ZOOM = new KeyMapping("key.indcomplex.vehicle_zoom", InputConstants.KEY_Z, CAT);
 
     private static int lastFlags = -1, sendTimer;
     private static float lastThrottle = -1;
@@ -70,7 +71,7 @@ public final class VehicleClient {
         if (mc.options.keySprint.isDown()) f |= VehicleBase.IN_BOOST;
         if (mc.options.keyJump.isDown()) { f |= VehicleBase.IN_BRAKE; if (v instanceof Helicopter) f |= VehicleBase.IN_UP; }
         boolean gunner = v.gunnerSeat(v.getPassengers().indexOf(mc.player));
-        if (gunner && (mc.options.keyUse.isDown() || v instanceof Fighter && (held(mc.options.keyAttack) || fireTap > 0))) f |= VehicleBase.IN_FIRE;   // 043 jets: either mouse button
+        if (gunner && (mc.options.keyUse.isDown() || held(mc.options.keyAttack) || fireTap > 0)) f |= VehicleBase.IN_FIRE;   // 043: either mouse button fires gun/autocannon/laser
         return f;
     }
 
@@ -105,7 +106,7 @@ public final class VehicleClient {
             e.registerEntityRenderer(Vehicles.JET_MISSILE.get(), MissileRenderer::new);
             installHooks();
         }
-        @SubscribeEvent public static void keys(RegisterKeyMappingsEvent e) { e.register(HORN); e.register(UP); e.register(DOWN); e.register(ACTION); e.register(MISSILE); }
+        @SubscribeEvent public static void keys(RegisterKeyMappingsEvent e) { e.register(HORN); e.register(UP); e.register(DOWN); e.register(ACTION); e.register(MISSILE); e.register(OPTICS_ZOOM); }
     }
 
     @EventBusSubscriber(modid = IndComplex.MODID, bus = EventBusSubscriber.Bus.GAME, value = Dist.CLIENT)
@@ -120,10 +121,13 @@ public final class VehicleClient {
             if (fireTap > 0) fireTap--;
             if (missileTap > 0) missileTap--;
             while (MISSILE.consumeClick()) missileTap = 3;
+            if (mc.player != null && mc.player.getVehicle() instanceof Apc apc && apc.hasMissiles()) {
+                while (UP.consumeClick()) missileTap = 3;   // R also fires ground vehicle ATGMs/SAMs
+            }
             if (mc.player == null || !(mc.player.getVehicle() instanceof VehicleBase v)) { lastFlags = -1; return; }
             int f = flagsFor(v, mc);
             float thr = v.inThrottle;
-            if (isPilotSeat(v, mc.player) && v.getControllingPassenger() == mc.player) f = v.inFlags | (f & VehicleBase.IN_HORN);
+            if (isPilotSeat(v, mc.player) && v.getControllingPassenger() == mc.player) f = v.inFlags | (f & (VehicleBase.IN_HORN | VehicleBase.IN_MISSILE | VehicleBase.IN_FIRE));
             if (f != lastFlags || Math.abs(thr - lastThrottle) > 0.004f || ++sendTimer >= 10) {
                 sendTimer = 0; lastFlags = f; lastThrottle = thr;
                 PacketDistributor.sendToServer(new VehicleNet.Input(f, thr));
@@ -134,7 +138,7 @@ public final class VehicleClient {
         @SubscribeEvent public static void interact(InputEvent.InteractionKeyMappingTriggered e) {
             Minecraft mc = Minecraft.getInstance();
             if (!(e.isUseItem() || e.isAttack()) || mc.player == null || !(mc.player.getVehicle() instanceof VehicleBase v)) return;
-            if (e.isAttack() && !(v instanceof Fighter)) return;
+            if (e.isAttack() && !(v instanceof Fighter || v instanceof Apc)) return;
             int seat = v.getPassengers().indexOf(mc.player);
             if (v.gunnerSeat(seat)) { fireTap = 3; e.setCanceled(true); e.setSwingHand(false); }
         }

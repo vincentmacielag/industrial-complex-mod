@@ -167,9 +167,29 @@ public final class GunClient {
         }
     }
 
+    private static boolean freedIrisR;
+
+    /** Iris defaults "Reload Shaders" to bare R, colliding with gun reload; move it to F10 once so R reloads guns cleanly. */
+    private static void freeIrisReloadKey(Minecraft mc) {
+        if (freedIrisR || mc.options == null) return;
+        freedIrisR = true;
+        for (KeyMapping km : mc.options.keyMappings) {
+            if (!km.getName().equals("iris.keybind.reload")) continue;
+            InputConstants.Key k = km.getKey();
+            if (k.getType() == InputConstants.Type.KEYSYM && k.getValue() == GLFW.GLFW_KEY_R
+                    && km.getKeyModifier() == net.neoforged.neoforge.client.settings.KeyModifier.NONE) {
+                km.setKey(InputConstants.Type.KEYSYM.getOrCreate(GLFW.GLFW_KEY_F10));
+                KeyMapping.resetMapping();
+                mc.options.save();
+            }
+            break;
+        }
+    }
+
     @SubscribeEvent
     public static void tickPre(ClientTickEvent.Pre e) {
         Minecraft mc = Minecraft.getInstance();
+        freeIrisReloadKey(mc);
         if (mc.player == null || !holding()) return;
         // stop vanilla from digging blocks while a gun is held; firing uses the click event / our own polling
         if (mc.options.keyAttack.isDown()) mc.options.keyAttack.setDown(false);

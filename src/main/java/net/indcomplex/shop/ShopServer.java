@@ -345,6 +345,28 @@ public final class ShopServer {
         return false;
     }
 
+    private static final net.minecraft.server.level.TicketType<net.minecraft.world.level.ChunkPos> HIRE_REACH =
+            net.minecraft.server.level.TicketType.create("indcomplex_hire_reach", Comparator.comparingLong(net.minecraft.world.level.ChunkPos::toLong), 600);
+
+    /** Temporarily loads the chunk around a remote machine or facility so remote tablet hiring always works. */
+    public static void loadAt(ServerLevel sl, BlockPos pos) {
+        if (sl == null || pos == null) return;
+        var cp = new net.minecraft.world.level.ChunkPos(pos);
+        sl.getChunkSource().addRegionTicket(HIRE_REACH, cp, 2, cp);
+        sl.getChunk(cp.x, cp.z);
+    }
+
+    private static ServerLevel levelOf(net.minecraft.server.MinecraftServer s, ShopRegistry.Rec rec) {
+        if (rec != null && rec.dim != null && !rec.dim.isEmpty()) {
+            var rl = net.minecraft.resources.ResourceLocation.tryParse(rec.dim);
+            if (rl != null) {
+                ServerLevel lv = s.getLevel(net.minecraft.resources.ResourceKey.create(net.minecraft.core.registries.Registries.DIMENSION, rl));
+                if (lv != null) return lv;
+            }
+        }
+        return s.overworld();
+    }
+
     // ------------------------------------------------------------------ hiring
     public static String hire(ServerPlayer p, String role, ShopRegistry.Rec rec) {
         if (!Arrays.asList(ROLES).contains(role)) return "";
@@ -353,40 +375,55 @@ public final class ShopServer {
         int fee = wage(role);
         if (role.equals("welder") || role.equals("aircraft_tech")) {
             if (rec == null || !ShopRegistry.mayUse(p.server, p, rec)) return "Pick one of your machines on the left first. (You need property and a machine.)";
+            loadAt(levelOf(p.server, rec), rec.pos);
             var cbe = ShopRegistry.get(p.server).loaded(p.server, rec);
             if (cbe == null) return "Go to that machine first: it isn't loaded.";
             return hireCrew(p, cbe, fee, role);
         }
         if (role.equals("machinist")) {
             if (rec == null || !ShopRegistry.mayUse(p.server, p, rec)) return "Pick one of your machines on the left first. (You need property and a machine.)";
+            loadAt(levelOf(p.server, rec), rec.pos);
             var be = ShopRegistry.get(p.server).loaded(p.server, rec);
             if (be == null) return "Go to that machine first: it isn't loaded.";
             return hireMachinist(p, be, fee);
         }
         if (role.equals("sorter")) return net.indcomplex.estate.Sorters.hireHere(p).say();
-        BlockPos spawn = p.blockPosition();
+        return hireAt(p, role, p.blockPosition(), sl);
+    }
+
+    /** Hires a site worker (guard, hauler, loader, salesperson) directly at a chosen facility location (works remotely from the tablet). */
+    public static String hireAt(ServerPlayer p, String role, BlockPos spawn, ServerLevel sl) {
+        if (!Arrays.asList(ROLES).contains(role)) return "";
+        loadAt(sl, spawn);
+        // Pick a safe standing Y at the facility spot
+        int sy = sl.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, spawn.getX(), spawn.getZ());
+        if (spawn.getY() > sl.getMinBuildHeight() + 2 && sl.getBlockState(spawn).getCollisionShape(sl, spawn).isEmpty()
+                && sl.getBlockState(spawn.above()).getCollisionShape(sl, spawn.above()).isEmpty()
+                && !sl.getBlockState(spawn.below()).getCollisionShape(sl, spawn.below()).isEmpty()) sy = spawn.getY();
+        BlockPos at = new BlockPos(spawn.getX(), sy, spawn.getZ());
+        long day = net.indcomplex.core.Days.of(sl);
+        int fee = wage(role);
         IndustrialNpc n = net.indcomplex.world.World.NPC.get().create(sl);
         if (n == null) return "";
         if (role.equals("guard")) {
             if (!Hooks.charge.charge(p, fee, "Hire guard")) return "You need $" + fee + " for the signing fee.";
-            var g = Hooks.spawnGuard.spawn(sl, spawn, p.getUUID(), "property");
+            var g = Hooks.spawnGuard.spawn(sl, at, p.getUUID(), "property");
             if (g == null) {
-                n.moveTo(spawn.getX() + 0.5, spawn.getY(), spawn.getZ() + 0.5, 0, 0);
-                n.setup("ironclad_security", "guard", "soldier", null, spawn);
-                n.hireWorker(p.getUUID(), day, spawn);
+                n.moveTo(at.getX() + 0.5, at.getY(), at.getZ() + 0.5, 0, 0);
+                n.setup("ironclad_security", "guard", "soldier", null, at);
+                n.hireWorker(p.getUUID(), day, at);
                 sl.addFreshEntity(n);
             }
-            return "Guard hired ($" + fee + "/day). They stay here and hold fire until provoked.";
+            return "Guard hired ($" + fee + "/day) at " + at.getX() + ", " + at.getZ() + ". They defend this site and hold fire until provoked.";
         }
         if (!Hooks.charge.charge(p, fee, "Hire " + role)) return "You need $" + fee + " for the signing fee.";
-        BlockPos at = spawn;
         n.moveTo(at.getX() + 0.5, at.getY(), at.getZ() + 0.5, 0, 0);
         n.setup("machinist_union", role, role.equals("salesperson") ? "salesperson" : "machinist", null, at);
         n.hireWorker(p.getUUID(), day, at);
         sl.addFreshEntity(n);
-        p.sendSystemMessage(net.minecraft.network.chat.Component.literal(n.npcName() + " hired as " + role + " ($" + fee + "/day). " + n.npcName() + " is waiting: " + n.routeSteps())
+        p.sendSystemMessage(net.minecraft.network.chat.Component.literal(n.npcName() + " hired as " + role + " ($" + fee + "/day) at " + at.getX() + ", " + at.getZ() + ".")
                 .withStyle(net.minecraft.ChatFormatting.GOLD));
-        return n.npcName() + " hired ($" + fee + "/day) and waiting. " + (role.equals("salesperson") ? "Pick their chest" : "Set their route") + " with the Task Clipboard: see chat or CREW.";
+        return n.npcName() + " hired as " + role + " ($" + fee + "/day) at " + at.getX() + ", " + at.getZ() + ".";
     }
 
     static String hireCrew(ServerPlayer p, ProductionMachineBlockEntity m, int fee, String role) {

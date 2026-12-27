@@ -26,6 +26,7 @@ public class IndComplex {
         Materials.init();
         ModSounds.init();
         Modules.init(modBus, container);
+        net.indcomplex.strategic.StrategicModule.init(modBus);
         Reg.init(modBus);
         net.indcomplex.core.VersionGate.init(modBus);
         container.registerConfig(net.neoforged.fml.config.ModConfig.Type.COMMON, net.indcomplex.core.Config.SPEC);

@@ -146,24 +146,28 @@ final class DockPlan {
     /** one block of the caisson gate (u -2..0, y -DEPTH..0 relative to the deck) */
     BlockState gateAt(int u, int v, int y) {
         BlockState STEEL = steel();
+        if (y == 0) return (Math.floorMod(v, 2) == 0 ? b(Blocks.YELLOW_CONCRETE) : b(Blocks.BLACK_CONCRETE));
         if (u == 0 && y <= -6) return b(Blocks.RED_CONCRETE);
-        if (y == 0) return b(Blocks.YELLOW_CONCRETE);
-        if (u == 0 && Math.floorMod(v, 4) == 0) return STEEL;
-        if (y == -1 && (u == 0 || u == -2)) return STEEL;
-        return b(Blocks.GRAY_CONCRETE);
+        if ((u == 0 || u == -2) && Math.floorMod(v, 3) == 0) return STEEL;
+        if (y == -2 && (u == 0 || u == -2) && Math.floorMod(v, 3) != 0) return b(Blocks.IRON_BARS);
+        if (y == -1 || y == -4) return STEEL;
+        return b(Blocks.POLISHED_DEEPSLATE);
     }
 
     // ---- the caisson gate and its machinery
     private void gate(BlockState STEEL, BlockState YEL) {
         final int hw = d.hw;
         for (int v = -hw; v <= hw; v++) for (int y = -DockDef.DEPTH; y <= 0; y++) for (int u = -2; u <= 0; u++) set(u, v, y, gateAt(u, v, y));
-        for (int s = -1; s <= 1; s += 2) {                                                                       // gate machinery houses on the coping
-            fill(-3, s * (hw + 1), 1, -1, s * (hw + 3), 3, b(Blocks.LIGHT_GRAY_CONCRETE));
-            fill(-2, s * (hw + 2), 4, -2, s * (hw + 2), 4, STEEL);
+        for (int s = -1; s <= 1; s += 2) {                                                                       // hydraulic gate machinery houses on the coping
+            fill(-3, s * (hw + 1), 1, -1, s * (hw + 3), 3, b(Blocks.POLISHED_DEEPSLATE));
+            fill(-2, s * (hw + 2), 4, -2, s * (hw + 2), 5, STEEL);
+            set(-2, s * (hw + 2), 6, b(Blocks.REDSTONE_LAMP));
             set(-2, s * (hw + 1), 2, b(Blocks.BLACK_STAINED_GLASS));
         }
-        for (int v = -hw; v <= hw; v += 3) set(0, v, 1, b(Blocks.ANDESITE_WALL));                                 // rail posts on the gate walkway
-        for (int v = -hw; v <= hw; v += 3) set(-1, v, 1, b(Blocks.ANDESITE_WALL));
+        for (int v = -hw; v <= hw; v++) {
+            set(0, v, 1, Math.floorMod(v, 3) == 0 ? b(Blocks.POLISHED_BLACKSTONE_WALL) : b(Blocks.IRON_BARS));
+            set(-2, v, 1, Math.floorMod(v, 3) == 0 ? b(Blocks.POLISHED_BLACKSTONE_WALL) : b(Blocks.IRON_BARS));
+        }
         // sign plinth, west of the gate on the quay, 3 x 3 yellow pad
         int sv = -(hw + 6), su = -6;
         fill(su - 1, sv - 1, 0, su + 1, sv + 1, 0, YEL);
@@ -346,29 +350,35 @@ final class DockPlan {
         placeBoard(d.at(bu, bv, deckY + 1), d.w(0, -1));
     }
 
-    // ---- pump house behind the end wall
+    // ---- naval drydock control & pump station behind the end wall
     private void pumpHouse(BlockState STEEL, BlockState YEL) {
         final int L = d.L;
         int a = -(L + 17), z = -(L + 6);
-        BlockState LGC = b(Blocks.LIGHT_GRAY_CONCRETE), GC = b(Blocks.GRAY_CONCRETE), GLASS = b(Blocks.GRAY_STAINED_GLASS);
+        BlockState LGC = b(Blocks.LIGHT_GRAY_CONCRETE), DS = b(Blocks.POLISHED_DEEPSLATE), GLASS = b(Blocks.GRAY_STAINED_GLASS), PARAPET = b(Blocks.POLISHED_DEEPSLATE_SLAB);
         for (int u = a; u <= z; u++) for (int v = -8; v <= 8; v++) {
             boolean edge = u == a || u == z || v == -8 || v == 8;
-            for (int y = 1; y <= 9; y++) {
+            boolean pilaster = (u == a || u == z || u == (a + z) / 2) && (Math.abs(v) == 8 || Math.abs(v) == 4 || v == 0);
+            for (int y = 1; y <= 10; y++) {
                 if (edge) {
-                    boolean corner = (u == a || u == z) && Math.abs(v) == 8;
-                    set(u, v, y, corner ? STEEL : (y <= 2 ? GC : (y >= 5 && y <= 6 && Math.floorMod(u + v, 3) != 0 ? GLASS : LGC)));
+                    boolean gallery = (u == z && Math.abs(v) <= 6 && y >= 6 && y <= 8) || (y >= 6 && y <= 7 && Math.floorMod(u + v, 3) != 0);
+                    set(u, v, y, pilaster ? DS : (y <= 2 ? DS : (y == 5 || y == 9 ? STEEL : (gallery ? GLASS : LGC))));
                 }
             }
-            set(u, v, 10, GC);
+            set(u, v, 10, edge ? DS : LGC);
+            if (edge) set(u, v, 11, PARAPET);
+            if (u == z && Math.abs(v) <= 7) set(u + 1, v, 9, DS); // cantilevered observation brow over drydock
         }
-        for (int y = 1; y <= 4; y++) for (int du = -1; du <= 1; du++) set((a + z) / 2 + du, 8, y, b(Blocks.AIR));      // door onto the service road
-        for (int i = 0; i < 3; i++) {                                                                             // pumps and pipes
+        for (int y = 1; y <= 4; y++) for (int du = -1; du <= 1; du++) set((a + z) / 2 + du, 8, y, b(Blocks.AIR));      // framed service bay entrance
+        for (int i = 0; i < 3; i++) {                                                                             // high-capacity dewatering pumps & manifolds
             int v = -5 + i * 5;
-            fill(a + 2, v - 1, 1, a + 5, v + 1, 3, STEEL); fill(a + 3, v, 4, a + 4, v, 4, b(Blocks.LIGHTNING_ROD));
+            fill(a + 2, v - 1, 1, a + 5, v + 1, 3, DS); fill(a + 3, v, 4, a + 4, v, 4, b(Blocks.LIGHTNING_ROD));
             fill(a + 6, v, 2, z, v, 2, b(Blocks.OXIDIZED_COPPER)); fill(z, v, 3, z, v, 8, b(Blocks.OXIDIZED_COPPER));
             set(a + 8, v, 3, b(Blocks.SEA_LANTERN));
         }
-        for (int s = -1; s <= 1; s += 2) { fill(a + 2, s * 6, 11, a + 2, s * 6, 20, STEEL); fill(a + 2, s * 6, 21, a + 2, s * 6, 21, b(Blocks.RED_CONCRETE)); }   // vent stacks
+        for (int s = -1; s <= 1; s += 2) {
+            for (int y = 11; y <= 20; y++) set(a + 2, s * 6, y, y >= 18 && y % 2 == 0 ? b(Blocks.RED_CONCRETE) : STEEL);
+            set(a + 2, s * 6, 21, b(Blocks.REDSTONE_LAMP));
+        }
     }
 
     // ---- floodlight towers, lamp posts, bollards

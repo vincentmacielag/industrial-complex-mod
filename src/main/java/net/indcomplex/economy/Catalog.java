@@ -62,8 +62,11 @@ public final class Catalog {
             "shorad_w", "shorad_e", "laser_w", "sam_long_e", "sam_radar_e", "radar_dish_e", "aa_gun_e",
             "interceptor_e", "short_missile_e", "air_missile_e", "anti_ship_missile_e", "atgm_missile_e", "manpads_e", "heavy_mg_e",
             "ammo_30mm_belt", "ammo_130mm_shell",
-            "sentry_cram_e", "sentry_light_e", "sentry_heavy_e", "sentry_rifle_e", "sentry_50_e", "sentry_bofors_e", "sentry_5in_e", "sentry_robot_e",
-            "jet_light_w", "jet_light_e", "jet_medium_e", "jet_strike_w", "jet_stealth_e", "heli_attack_e", "heli_transport_e");
+            "sentry_cram_e", "sentry_light_e", "sentry_heavy_e", "sentry_rifle_e", "sentry_50_e", "sentry_bofors_e", "sentry_5in_e", "sentry_robot", "sentry_robot_e",
+            "jet_light_w", "jet_light_e", "jet_medium_e", "jet_strike_w", "jet_stealth_e", "heli_attack_e", "heli_transport_e",
+            "bomber_stealth_w", "bomber_fast_w", "bomber_heavy_w", "bomber_fast_e", "bomber_heavy_e",
+            "trident_slbm", "bulava_slbm", "conventional_rv", "nuclear_warhead",
+            "marine_reactor_core", "pressure_hull_ring", "anechoic_cladding", "pumpjet_propulsor", "sonar_sphere_array", "slbm_launch_tube");
 
     /** Markup of a supplier for an item (0 = not sold). */
     public static double markup(String sup, String id, long day) {

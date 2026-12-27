@@ -200,7 +200,7 @@ public class ComputerScreen extends FitScreen {
             auto.end();
         }
         List<CompoundTag> orders = list(st, "orders");
-        if (orders.isEmpty()) line(g, "No orders. Win a bid, take a quick job (Contracts app: Have robots make it) or press New order.", DIM);
+        if (orders.isEmpty()) line(g, "No orders. Win a bid, take a quick job (Contracts app: Auto-Make) or press New order.", DIM);
         for (CompoundTag o : orders) {
             int id = o.getInt("id");
             String state = o.getString("state");

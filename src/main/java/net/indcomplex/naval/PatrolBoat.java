@@ -34,8 +34,19 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Vector3f;
 
-/** Fast patrol boat: driver, bow gunner on a mounted machine gun, two passengers. */
+/** Fast Coast Guard patrol cutter (17.5m x 5.2m): walkable deck + walk-in pilot house, driver, bow gunner, passengers. */
 public class PatrolBoat extends ShipBase {
+    private static final net.minecraft.network.syncher.EntityDataAccessor<Long> IN_DOORS =
+            net.minecraft.network.syncher.SynchedEntityData.defineId(PatrolBoat.class, net.minecraft.network.syncher.EntityDataSerializers.LONG);
+    public final net.indcomplex.naval.inside.Inside inside = new net.indcomplex.naval.inside.Inside(this);
+    @Override public net.indcomplex.naval.inside.Inside inside() { return inside; }
+    @Override public long inDoors() { return entityData.get(IN_DOORS); }
+    @Override public void inDoors(long bits) { entityData.set(IN_DOORS, bits); }
+    @Override protected void defineSynchedData(net.minecraft.network.syncher.SynchedEntityData.Builder b) { super.defineSynchedData(b); b.define(IN_DOORS, 0L); }
+    @Override protected int partPool() { return 24; }
+    @Override public ShipGeo geo() { return ShipGeo.patrol(); }
+    @Override public boolean canBeCollidedWith() { return false; }
+
     private int fireCooldown;
     private int shotsSinceAmmo;
     /** client: recoil kick 0..1 for the gun model */
@@ -45,25 +56,25 @@ public class PatrolBoat extends ShipBase {
     public PatrolBoat(EntityType<? extends PatrolBoat> type, Level level) { super(type, level); }
 
     @Override public float maxHealth() { return 80; }
-    public static final double K = 2.0;
+    public static final double K = 1.0;
     @Override public double maxSpeed() { return 0.78; }
     @Override public double accel() { return 0.032; }
     @Override public double turnRate() { return 4.6; }
-    @Override protected double draft() { return 0.45 * K; }
+    @Override protected double draft() { return 1.2; }
     @Override public int maxSeats() { return 4; }
-    @Override protected double halfLength() { return 3.2 * K; }
+    @Override protected double halfLength() { return 8.75; }
     @Override public float hornPitch() { return 1.25f; }
     @Override public Item shipItem() { return Naval.PATROL_BOAT_ITEM.get(); }
     @Override protected int wreckPlates() { return 4; }
 
-    /** seats: 0 driver (cabin, right), 1 gunner (bow), 2 co-pilot (cabin, left), 3 aft bench. Blocks, model space. */
+    /** seats: 0 driver (pilot house, starboard), 1 gunner (bow), 2 co-pilot (pilot house, port), 3 aft bench. True 1:1 metres. */
     @Override protected Vec3 seatOffset(int i) {
-        return (switch (i) {
-            case 0 -> new Vec3(-0.30, 1.05, -0.95);
-            case 1 -> new Vec3(0, 1.0, 1.45);
-            case 2 -> new Vec3(0.55, 1.05, -0.95);
-            default -> new Vec3(0, 1.0, -2.55);
-        }).scale(K);
+        return switch (i) {
+            case 0 -> new Vec3(-0.50, 2.45, -1.25);
+            case 1 -> new Vec3(0, 2.55, 4.35);
+            case 2 -> new Vec3(0.85, 2.45, -1.25);
+            default -> new Vec3(0, 2.55, -7.45);
+        };
     }
 
     public boolean isGunner(Entity e) { return getPassengers().indexOf(e) == 1; }
@@ -71,7 +82,7 @@ public class PatrolBoat extends ShipBase {
     // ---------------------------------------------------------------- mounted gun
     public Vec3 muzzle() {
         double yr = -getYRot() * Mth.DEG_TO_RAD;
-        return position().add(new Vec3(0, 1.75, 2.45).scale(K).yRot((float) yr));
+        return position().add(new Vec3(0, 4.185, 5.60).yRot((float) yr));
     }
 
     public void fire(ServerPlayer gunner) {
@@ -96,8 +107,8 @@ public class PatrolBoat extends ShipBase {
         fireCooldown = 2;
         Vec3 from = muzzle();
         Vec3 dir = gunner.getLookAngle();
-        // recompute muzzle along the aim so tracers start at the barrel tip
-        from = from.add(dir.scale(1.6 * K));
+        // recompute muzzle along the aim so tracers start at the barrel tip (3.27m from trunnion)
+        from = from.add(dir.scale(3.27));
         Vec3 to = from.add(dir.scale(120));
         BlockHitResult bh = sl.clip(new ClipContext(from, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, gunner));
         Vec3 end = bh.getType() == HitResult.Type.MISS ? to : bh.getLocation();
@@ -131,10 +142,22 @@ public class PatrolBoat extends ShipBase {
         if (id == 9) recoil = 1f; else super.handleEntityEvent(id);
     }
 
+    @Override public net.minecraft.world.InteractionResult interact(net.minecraft.world.entity.player.Player player, net.minecraft.world.InteractionHand hand) {
+        if (hand == net.minecraft.world.InteractionHand.MAIN_HAND && !player.isSecondaryUseActive()) {
+            int at = inside.looks(player);
+            if (at <= net.indcomplex.naval.inside.Inside.NOTHING) return inside.use(player, hand, at);
+        }
+        return super.interact(player, hand);
+    }
+
     @Override public void tick() {
         if (fireCooldown > 0) fireCooldown--;
         super.tick();
+        inside.tick();
     }
+
+    @Override protected void addAdditionalSaveData(net.minecraft.nbt.CompoundTag t) { super.addAdditionalSaveData(t); inside.save(t); }
+    @Override protected void readAdditionalSaveData(net.minecraft.nbt.CompoundTag t) { super.readAdditionalSaveData(t); inside.load(t); }
 
     @Override protected void clientTick() {
         super.clientTick();

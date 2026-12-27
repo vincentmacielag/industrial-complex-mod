@@ -35,7 +35,7 @@ public final class DeskClient {
                 if (mc.screen instanceof DeskScreen d && d.at(s.desk())) d.apply(s);
                 else if (s.open() && !s.desk().equals(CargoNet.TABLET)) { DeskScreen d = new DeskScreen(s.desk()); mc.setScreen(d); d.apply(s); }
             };
-            TabletApps.add(43, "cargo", "Shipping co.", 0xFF0E7490,
+            TabletApps.add(42, "cargo", "Shipping co.", 0xFF0E7490,
                     () -> new ItemStack(BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("indcomplex", "dispatch_desk"))),
                     DeskClient::openApp, () -> 0);
         });

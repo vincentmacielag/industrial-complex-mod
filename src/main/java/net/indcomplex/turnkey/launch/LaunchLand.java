@@ -58,14 +58,59 @@ final class LaunchLand {
         return new Area(x, z, x + side - 1, z + side - 1);
     }
 
+    /** 192x192 launch site footprint centered on (cx, cz). */
+    static Area spotAt(int cx, int cz) {
+        int side = LandSize.M.side, x0 = cx - side / 2, z0 = cz - side / 2;
+        return new Area(x0, z0, x0 + side - 1, z0 + side - 1);
+    }
+
+    /** Returns the player's claim at center if ALL of Area a lies inside the player's owned claims, else null. */
+    static Claim ownerCovering(ServerPlayer p, Area a) {
+        ServerLevel ow = p.server.overworld();
+        List<Claim> mine = new ArrayList<>();
+        for (Claim c : PropertyData.get(ow).deeds) if (c.isMember(p.getUUID())) mine.add(c);
+        if (mine.isEmpty()) return null;
+        for (int ix = 0; ix <= 4; ix++) {
+            int x = a.x0() + (a.x1() - a.x0()) * ix / 4;
+            for (int iz = 0; iz <= 4; iz++) {
+                int z = a.z0() + (a.z1() - a.z0()) * iz / 4;
+                boolean in = false;
+                for (Claim c : mine) if (c.contains(x, z)) { in = true; break; }
+                if (!in) return null;
+            }
+        }
+        int cx = a.cx(), cz = a.cz();
+        for (Claim c : mine) if (c.contains(cx, cz)) return c;
+        return mine.get(0);
+    }
+
+    /** Checks ONLY the chosen 192x192 Area a (not the entire surrounding claim) for oil, existing buildings, pads, or active orders. */
+    static String whySpot(ServerLevel ow, Area a) {
+        for (OilPlots.Plot p : OilPlots.all()) if (a.intersects(OilLand.area(p))) return "Overlaps an oil plot.";
+        for (ConstructData.Site s : ConstructData.get(ow).sites.values())
+            if (s.x1b >= a.x0() && s.x0b <= a.x1() && s.z1b >= a.z0() && s.z0b <= a.z1()) return "Overlaps an existing building.";
+        if (PadBuy.overlaps(ow.getServer(), a.x0(), a.z0(), a.x1(), a.z1())) return "Overlaps an existing launch pad.";
+        String taken = Campus.spotTaken(ow, a.x0(), a.z0(), a.x1(), a.z1());
+        if (taken != null) return taken;
+        if (!FortOrders.pending(ow, a.x0(), a.z0(), a.x1(), a.z1()).isEmpty()) return "A builder order is already working here.";
+        return "";
+    }
+
     /** brief = the same in a few words, for the list */
     private record Seen(long at, String why, String brief) {}
     private static final Map<Area, Seen> SEEN = new HashMap<>();
     private static final long KEEP = 1200;
     static void forget() { SEEN.clear(); }
 
+    /** True if block position q is a property deed boundary/sale sign belonging to any claim. */
+    static boolean isClaimSign(ServerLevel ow, BlockPos q) {
+        long key = q.asLong();
+        for (Claim c : PropertyData.get(ow).deeds) if (c.signs.contains(key) || c.signPos == key) return true;
+        return false;
+    }
+
     static String things(ServerLevel ow, Claim c, boolean fresh) {
-        return things(ow, square(c), q -> c.signs.contains(q.asLong()) || c.signPos == q.asLong(), fresh);
+        return things(ow, square(c), q -> c.signs.contains(q.asLong()) || c.signPos == q.asLong() || isClaimSign(ow, q), fresh);
     }
     /** Machines, chests, signs and anything built there, also where nothing is loaded. "" = none, WAIT = still being read. fresh = look again now. */
     static String things(ServerLevel ow, Area a, Predicate<BlockPos> skip, boolean fresh) {
@@ -77,7 +122,7 @@ final class LaunchLand {
         if (!look.hits().isEmpty()) {
             BlockPos q = look.hits().get(0);
             int n = look.hits().size();
-            return seen(a, now, n + (n == 1 ? " machine, chest or sign" : " machines, chests or signs"), "the first at " + q.getX() + ", " + q.getZ(), q);
+            return seen(a, now, n + (n == 1 ? " machine, chest or sign" : " machines, chests or signs"), "the first at " + q.getX() + ", " + q.getY() + ", " + q.getZ(), q);
         }
         LaunchLook.Look built = LaunchLook.built(ow, a, skip);
         if (!built.hits().isEmpty()) {

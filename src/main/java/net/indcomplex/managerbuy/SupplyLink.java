@@ -33,7 +33,8 @@ public final class SupplyLink {
     public static boolean plans(MinecraftServer s, Order o) {
         String account = Supplies.accountOf(ManageData.get(s), SupplyData.get(s), o);
         ManageData.Account hired = ManageData.get(s).accounts.get(account);
-        return hired != null && hired.auto && Roster.api.count(s, account, StaffRole.MANAGER) > 0;
+        return hired != null && hired.auto && Roster.api.count(s, account, StaffRole.MANAGER) > 0
+                && SupplyData.get(s).peek(account).budget > 0;
     }
 
     /** "" = the order's account can pay the haulage firm today (and has, with pay); else why not. */
@@ -41,12 +42,18 @@ public final class SupplyLink {
         SupplyData data = SupplyData.get(s);
         String account = Supplies.accountOf(ManageData.get(s), data, o);
         if (Roster.api.count(s, account, StaffRole.MANAGER) == 0) return "only a Manager sends it: hire one";
-        if (!plans(s, o)) return "your Manager is not on automatic";
+        ManageData.Account hired = ManageData.get(s).accounts.get(account);
+        if (hired == null || !hired.auto) return "your Manager is not on automatic";
         SupplyData.Account a = data.of(account);
+        if (a.budget <= 0) return "your Manager's supply budget is $0";
         long day = Bank.day(s);
         if (a.spentDay != day) { a.spentDay = day; a.spent = 0; data.setDirty(); }
-        if (a.budget - a.spent < fee) return "only " + Money.fmt(Math.max(0, a.budget - a.spent)) + " of your Manager's daily limit is left";
-        if (Crew.balance(s, account) - a.reserve < fee) return "the account has not enough money";
+        long balRoom = Math.max(0L, Crew.balance(s, account) - a.reserve);
+        // Decouple small inter-yard haulage fees from supply-buying exhaustion when a real daily budget (>= $5,000) is set.
+        long budgetRoom = a.budget - a.spent;
+        long avail = a.budget >= 5000L ? Math.max(budgetRoom, Math.min(2000L, balRoom)) : budgetRoom;
+        if (avail < fee) return "only " + Money.fmt(Math.max(0, budgetRoom)) + " of your Manager's daily limit is left";
+        if (balRoom < fee) return "the account has not enough money";
         if (!pay) return "";
         if (!Crew.debit(s, account, fee, "Haulage between your places, order #" + o.id)) return "the account could not pay";
         a.spent += fee;

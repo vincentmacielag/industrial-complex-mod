@@ -244,10 +244,10 @@ public final class Sentry {
                 Job.in(shaft, 4), Job.in(receiver, 8), Job.in(panel, 16), Job.in(rail, 12), Job.in(gear, 12), Job.in(circuit, 8), Job.in(battery, 8), Job.in(harness, 8)), 600 * 20, null, true));
         Supplier<? extends net.minecraft.world.level.ItemLike> powder = () -> net.minecraft.world.item.Items.GUNPOWDER, nugget = () -> net.minecraft.world.item.Items.IRON_NUGGET,
                 ingot = () -> net.minecraft.world.item.Items.IRON_INGOT;
-        Jobs.register(new Job("ammo_762_box", CAN_762, 1, MachineType.Kind.ASSEMBLY, 1, List.of(Job.in(casing, 24), Job.in(powder, 32), Job.in(nugget, 40)), 40 * 20, null, true));
-        Jobs.register(new Job("ammo_50bmg_can", CAN_50, 1, MachineType.Kind.ASSEMBLY, 1, List.of(Job.in(casing, 24), Job.in(powder, 40), Job.in(ingot, 8)), 50 * 20, null, true));
-        Jobs.register(new Job("ammo_20mm_belt", BELT_20, 1, MachineType.Kind.ASSEMBLY, 2, List.of(Job.in(casing, 48), Job.in(powder, 64), Job.in(ingot, 16), Job.in(harness, 1)), 80 * 20, null, true));
-        Jobs.register(new Job("ammo_50mm_flak_can", CAN_50MM, 1, MachineType.Kind.ASSEMBLY, 2, List.of(Job.in(casing, 40), Job.in(powder, 64), Job.in(ingot, 20), Job.in(() -> net.minecraft.world.item.Items.REDSTONE, 8)), 80 * 20, null, true));
+        Jobs.register(new Job("ammo_762_box", CAN_762, 1, MachineType.Kind.MUNITIONS, 1, List.of(Job.in(casing, 24), Job.in(powder, 32), Job.in(nugget, 40)), 40 * 20, null, true));
+        Jobs.register(new Job("ammo_50bmg_can", CAN_50, 1, MachineType.Kind.MUNITIONS, 1, List.of(Job.in(casing, 24), Job.in(powder, 40), Job.in(ingot, 8)), 50 * 20, null, true));
+        Jobs.register(new Job("ammo_20mm_belt", BELT_20, 1, MachineType.Kind.MUNITIONS, 2, List.of(Job.in(casing, 48), Job.in(powder, 64), Job.in(ingot, 16), Job.in(harness, 1)), 80 * 20, null, true));
+        Jobs.register(new Job("ammo_50mm_flak_can", CAN_50MM, 1, MachineType.Kind.MUNITIONS, 2, List.of(Job.in(casing, 40), Job.in(powder, 64), Job.in(ingot, 20), Job.in(() -> net.minecraft.world.item.Items.REDSTONE, 8)), 80 * 20, null, true));
         Jobs.register(new Job("ammo_5in_shell", SHELL_5IN, 1, MachineType.Kind.MUNITIONS, 1, List.of(Job.in(casing, 40), Job.in(powder, 64), Job.in(ingot, 32), Job.in(() -> net.indcomplex.defense.DefItems.WARHEAD.get(), 1)), 80 * 20, null, true));
     }
 

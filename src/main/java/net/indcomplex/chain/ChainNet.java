@@ -110,16 +110,82 @@ public final class ChainNet {
         return autoStart(p, c);
     }
 
+    /** Finds an auto-enabled account with a hired Manager that owns this contract (or binds an unbound player-won contract to an owned managed company). */
+    private static String managedAccount(ServerPlayer p, ContractBoard.Contract c) {
+        MinecraftServer s = p.server;
+        ManageData md = ManageData.get(s);
+        String explicit = md.contracts.get(c.id);
+        if (explicit != null) {
+            return md.peek(explicit).auto && net.indcomplex.hq.my.Roster.api.count(s, explicit, net.indcomplex.hq.my.StaffRole.MANAGER) > 0 ? explicit : null;
+        }
+        String personal = "p:" + c.winner;
+        if (md.peek(personal).auto && net.indcomplex.hq.my.Roster.api.count(s, personal, net.indcomplex.hq.my.StaffRole.MANAGER) > 0) return personal;
+        String activeBiz = net.indcomplex.business.Business.payerOf(p);
+        if (activeBiz != null && !activeBiz.isEmpty()) {
+            String acc = "b:" + activeBiz;
+            if (Crew.role(s, acc, p.getUUID()) == BizData.OWNER && md.peek(acc).auto
+                    && net.indcomplex.hq.my.Roster.api.count(s, acc, net.indcomplex.hq.my.StaffRole.MANAGER) > 0) {
+                if (md.contracts.putIfAbsent(c.id, acc) == null) {
+                    md.own.add(c.id);
+                    md.setDirty();
+                }
+                return acc;
+            }
+        }
+        for (String acc : List.copyOf(md.accounts.keySet())) {
+            if (Crew.role(s, acc, p.getUUID()) == BizData.OWNER && md.peek(acc).auto
+                    && net.indcomplex.hq.my.Roster.api.count(s, acc, net.indcomplex.hq.my.StaffRole.MANAGER) > 0) {
+                if (md.contracts.putIfAbsent(c.id, acc) == null) {
+                    md.own.add(c.id);
+                    md.setDirty();
+                }
+                return acc;
+            }
+        }
+        return null;
+    }
+
     public static boolean autoStart(ServerPlayer p, ContractBoard.Contract c) {
         if (p == null || c == null || !on() || refusal(p, c) != null) return false;
+        if (p instanceof net.neoforged.neoforge.common.util.FakePlayer || p.getUUID().equals(net.indcomplex.manage.line.OrderLine.noJobsFor)) return false;
         MinecraftServer s = p.server;
-        String acc = root(s, c);
+        String acc = managedAccount(p, c);
+        boolean ship = YardChain.ship(c);
+        OrderManager om = OrderManager.get(s);
+        // Even without a hired Manager, if the player has hired factory staff or robots on-site that can build a single-site contract, start it automatically!
+        if (acc == null) {
+            if (!ship && om.hasHands(p.getUUID()) && om.cannotMake(p.getUUID(), c).isEmpty()) {
+                boolean hasOrder = false;
+                for (var o : om.orders(p.getUUID())) if (o.contractId == c.id && !o.state.over()) { hasOrder = true; break; }
+                if (!hasOrder) {
+                    int kind = c.kind == ContractBoard.QUICK ? net.indcomplex.orders.Order.QUICK : net.indcomplex.orders.Order.BID;
+                    om.create(p.getUUID(), kind, c.id, c.item, c.qty);
+                }
+            }
+            return false;
+        }
         ManageData md = ManageData.get(s);
-        if (!md.peek(acc).auto || net.indcomplex.hq.my.Roster.api.count(s, acc, net.indcomplex.hq.my.StaffRole.MANAGER) <= 0) return false;
         ChainData cd = ChainData.get(s);
         Plan existing = cd.plans.get(c.id);
         if (existing != null && existing.begun) return false;
+        // Single-company non-ship, non-defense factory contracts run directly inside OrderManager with buyMissing enabled.
+        // Shipyard hulls, signed country defense contracts (PartsDesk), and verified multi-company chains (>1 distinct account) auto-start a ChainData plan.
+        boolean defense = net.indcomplex.defense.industry.DefenseContracts.ours(c);
+        boolean multi = !ship && !defense && ChainRun.isMultiCompany(p, c, acc);
+        if (!ship && !defense && !multi) {
+            cd.plans.remove(c.id);
+            cd.setDirty();
+            boolean hasOrder = false;
+            for (var o : om.orders(p.getUUID())) if (o.contractId == c.id && !o.state.over()) { hasOrder = true; if (o.paused) om.setPaused(o.id, false); om.setBuyMissing(o.id, true); break; }
+            if (!hasOrder) {
+                int kind = c.kind == ContractBoard.QUICK ? net.indcomplex.orders.Order.QUICK : net.indcomplex.orders.Order.BID;
+                var o = om.create(p.getUUID(), kind, c.id, c.item, c.qty);
+                if (o != null) om.setBuyMissing(o.id, true);
+            }
+            return false;
+        }
         Plan x = plan(p, c);
+        x.root = acc;
         ChainRun probe = new ChainRun(p, x, false);
         probe.run();
         if (x.limit <= 0) x.limit = Math.min(1_000_000_000L, Math.max(10_000L, round(probe.todo + probe.todo / 5 + 5_000)));
@@ -127,7 +193,6 @@ public final class ChainNet {
         x.begun = true;
         x.wake = 0;
         cd.setDirty();
-        boolean ship = YardChain.ship(c);
         String label = ship ? YardChain.name(c) : c.qty + "x " + Prices.nice(c.item);
         md.log(acc, "Manager auto-started supply chain for " + label + " (limit " + Money.fmt(x.limit) + ")");
         if (!(p instanceof net.neoforged.neoforge.common.util.FakePlayer)) {
@@ -142,13 +207,56 @@ public final class ChainNet {
         if (boss == null || boss instanceof net.neoforged.neoforge.common.util.FakePlayer || !on()) return;
         if (boss.getUUID().equals(net.indcomplex.manage.line.OrderLine.noJobsFor)) return;
         MinecraftServer s = boss.server;
-        if (!ManageData.get(s).peek(account).auto || net.indcomplex.hq.my.Roster.api.count(s, account, net.indcomplex.hq.my.StaffRole.MANAGER) <= 0) return;
+        ManageData md = ManageData.get(s);
+        if (!md.peek(account).auto || net.indcomplex.hq.my.Roster.api.count(s, account, net.indcomplex.hq.my.StaffRole.MANAGER) <= 0) return;
+        boolean ownsAccount = Crew.role(s, account, boss.getUUID()) == BizData.OWNER;
         ChainData cd = ChainData.get(s);
         for (ContractBoard.Contract c : ContractBoard.get(s).contracts) {
             if (c.state != ContractBoard.S_AWARDED || !boss.getUUID().equals(c.winner)) continue;
-            if (!root(s, c).equals(account) || cd.plans.containsKey(c.id)) continue;
+            Plan existing = cd.plans.get(c.id);
+            if (existing != null && existing.begun) continue;
+            String bound = md.contracts.get(c.id);
+            if (bound != null && !bound.equals(account)) continue;
+            if (bound == null) {
+                if (!ownsAccount) continue;
+                if (md.contracts.putIfAbsent(c.id, account) == null) {
+                    md.own.add(c.id);
+                    md.setDirty();
+                }
+            }
             if (refusal(boss, c) == null) autoStart(boss, c);
         }
+    }
+
+    /** Non-dock supply chain loads currently in transit for this owner (unified with SupplyData.parcels). */
+    public static java.util.Map<net.minecraft.world.item.Item, Integer> comingLoads(MinecraftServer s, java.util.UUID owner) {
+        java.util.Map<net.minecraft.world.item.Item, Integer> out = new java.util.HashMap<>();
+        if (s == null || owner == null) return out;
+        for (Plan pl : ChainData.get(s).plans.values()) {
+            if (!owner.equals(pl.owner)) continue;
+            for (ChainData.Load l : pl.loads) {
+                if (!l.dock.isEmpty()) continue;
+                net.minecraft.world.item.Item it = Prices.item(l.item);
+                int n = l.count();
+                if (it != null && it != net.minecraft.world.item.Items.AIR && n > 0) out.merge(it, n, Integer::sum);
+            }
+        }
+        return out;
+    }
+
+    /** Latest arrival tick among non-dock supply chain loads matching any item in kinds (0 if none). */
+    public static long latestLoadArrival(MinecraftServer s, java.util.UUID owner, java.util.Set<net.minecraft.world.item.Item> kinds) {
+        if (s == null || owner == null || kinds == null || kinds.isEmpty()) return 0;
+        long arrive = 0;
+        for (Plan pl : ChainData.get(s).plans.values()) {
+            if (!owner.equals(pl.owner)) continue;
+            for (ChainData.Load l : pl.loads) {
+                if (!l.dock.isEmpty()) continue;
+                net.minecraft.world.item.Item it = Prices.item(l.item);
+                if (it != null && kinds.contains(it)) arrive = Math.max(arrive, l.arrive);
+            }
+        }
+        return arrive;
     }
 
     /** Live inter-company integration summary: for each account, what it is making and which downstream company it feeds. */
@@ -311,7 +419,7 @@ public final class ChainNet {
             case "start" -> {
                 if (x.on) return Outcome.yes("It is running.");
                 if (x.limit <= 0) x.limit = Math.max(1_000, d.getLong("limit"));
-                x.on = true; x.begun = true; x.wake = 0;
+                x.on = true; x.begun = true; x.manual = true; x.wake = 0;
                 for (Line l : x.lines.values()) { l.retry = 0; if (l.order >= 0) om.setPaused(l.order, false); }
                 return Outcome.yes("Started. At most " + Money.fmt(x.limit) + " are spent. Orders and purchases go out as each line needs them.");
             }

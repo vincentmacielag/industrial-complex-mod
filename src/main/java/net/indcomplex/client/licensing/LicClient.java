@@ -35,7 +35,7 @@ public final class LicClient {
 
     @SubscribeEvent static void setup(FMLClientSetupEvent e) {
         e.enqueueWork(() -> {
-            TabletApps.add(33, "licenses", "Licenses", 0xFF8A6D1F,
+            TabletApps.add(37, "licenses", "Licenses", 0xFF8A6D1F,
                     () -> new ItemStack(Items.WRITABLE_BOOK),
                     () -> PacketDistributor.sendToServer(new Licensing.ActPayload("open", "")), () -> 0);
             NeoForge.EVENT_BUS.addListener(LicClient::tooltip);

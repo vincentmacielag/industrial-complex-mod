@@ -92,6 +92,7 @@ public final class MeshDraw {
             Mesh.Material mat = g.mat();
             boolean lit = glow || (mat.flags() & Mesh.GLOW) != 0;
             boolean clear = (mat.flags() & Mesh.CLEAR) != 0;
+            if (clear && net.indcomplex.client.graphics.PackDraw.shadowPass()) continue;
             RenderType painted = skins && g.skin() != null && !lit ? g.skin().type() : null;   // null = no own picture, or it is still loading
             short[] t = painted == null ? null : g.uv();
             r.sprite(mat.sprite());

@@ -45,7 +45,8 @@ public final class InsidePeople {
 
     /** Once a second for a ship: writes down who is aboard and where. */
     static void aboard(Inside in) {
-        FleetShip s = in.ship;
+        FleetShip s = in.fleetShip();
+        if (s == null) return;
         ShipGeo g = s.geo();
         if (g == null) return;
         boolean any = false;

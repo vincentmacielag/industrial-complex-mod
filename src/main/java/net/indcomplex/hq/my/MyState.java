@@ -202,6 +202,11 @@ public final class MyState {
         return 0;
     }
 
+    /** Package-private helper for Places.state so the 1-click Manager Ops Bar works inside facility pages too. */
+    static void putOpsMeta(ServerPlayer p, String account, CompoundTag out) {
+        putOpsMeta(p, account, out, net.indcomplex.chain.ChainNet.activeFlow(p.server, p.getUUID()), null);
+    }
+
     private static void putOpsMeta(ServerPlayer p, String account, CompoundTag out,
             java.util.Map<String, net.indcomplex.chain.ChainNet.FlowInfo> flows, ListTag places) {
         var s = p.server;
@@ -228,11 +233,15 @@ public final class MyState {
         if (places != null) {
             long todaySum = 0;
             boolean anyToday = false;
+            Set<String> seenClaims = new HashSet<>();
             for (net.minecraft.nbt.Tag pt : places) {
                 CompoundTag pc = (CompoundTag) pt;
                 String pa = pc.getString("account");
                 boolean match = account.startsWith("p:") ? pa.startsWith("p:") : pa.equals(account);
-                if (match && pc.contains("today")) { todaySum += Math.max(0, pc.getLong("today")); anyToday = true; }
+                String pk = pc.getString("key");
+                int at = pk.indexOf('@');
+                String baseKey = at > 0 ? pk.substring(0, at) : pk;
+                if (match && pc.contains("today") && seenClaims.add(baseKey)) { todaySum += Math.max(0, pc.getLong("today")); anyToday = true; }
             }
             if (anyToday && todaySum > 0) out.putLong("today", todaySum);
         }

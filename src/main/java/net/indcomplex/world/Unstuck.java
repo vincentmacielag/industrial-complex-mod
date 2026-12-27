@@ -34,10 +34,28 @@ public final class Unstuck {
         // a rider's place is its seat: the vehicle puts it back the next tick, so a step out never sticks (cash truck crew with the cab against a wall)
         if (e.isPassenger()) return;
         if (e.tickCount % 20 != 0 || !(e.level() instanceof ServerLevel lv)) return;
-        // a hired worker or guard, and anybody on sold land, stays where the player put them
-        if (e instanceof IndustrialNpc n && n.isHired() || e instanceof net.indcomplex.security.SecurityGuard g && g.getOwnerId() != null || SafeSwap.owner(lv, new BoundingBox(e.blockPosition())) != null) return;
+        // a hired guard stays where posted; hired workers trapped inside a wall/glass pane step 1-3 blocks to the nearest clear floor
+        if (e instanceof IndustrialNpc n && n.isHired()) {
+            freeNear(e, 3);
+            return;
+        }
+        if (e instanceof net.indcomplex.security.SecurityGuard g && g.getOwnerId() != null || SafeSwap.owner(lv, new BoundingBox(e.blockPosition())) != null) return;
         BlockPos from = e.blockPosition();
         if (free(e)) IndComplex.LOG.info("unstuck: {} stood in {} at {}, now at {}", e.getName().getString(), e.level().getBlockState(BlockPos.containing(from.getX() + 0.5, from.getY() + 1.6, from.getZ() + 0.5)).getBlock().getDescriptionId(), from.toShortString(), e.blockPosition().toShortString());
+    }
+
+    /** Steps a wedged/stacked worker cleanly onto the nearest clear floor cell within maxR blocks. */
+    public static boolean freeNear(Entity e, int maxR) {
+        BlockPos at = e.blockPosition();
+        for (int r = 1; r <= maxR; r++) {
+            for (int dy : new int[]{0, -1, 1}) {
+                for (int dx = -r; dx <= r; dx++) for (int dz = -r; dz <= r; dz++) {
+                    if (Math.abs(dx) != r && Math.abs(dz) != r) continue;
+                    if (step(e, at.offset(dx, dy, dz))) return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean person(LivingEntity e) {
@@ -54,11 +72,21 @@ public final class Unstuck {
         return false;
     }
 
+    private static boolean thinWall(net.minecraft.world.level.block.Block b) {
+        return b instanceof net.minecraft.world.level.block.WallBlock
+                || b instanceof net.minecraft.world.level.block.FenceBlock
+                || b instanceof net.minecraft.world.level.block.IronBarsBlock
+                || b instanceof net.minecraft.world.level.block.DoorBlock;
+    }
+
     private static boolean step(Entity e, BlockPos p) {
         Level lv = e.level();
         if (!lv.isLoaded(p)) return false;
+        var below = lv.getBlockState(p.below());
+        if (thinWall(below.getBlock()) || thinWall(lv.getBlockState(p).getBlock()) || thinWall(lv.getBlockState(p.above()).getBlock())) return false;
+        if (!net.minecraft.world.level.block.Block.isFaceFull(below.getCollisionShape(lv, p.below()), net.minecraft.core.Direction.UP)) return false;
         AABB there = e.getBoundingBox().move(p.getX() + 0.5 - e.getX(), p.getY() - e.getY(), p.getZ() + 0.5 - e.getZ());
-        if (!lv.noCollision(e, there.deflate(0.05)) || lv.getBlockState(p.below()).getCollisionShape(lv, p.below()).isEmpty()) return false;
+        if (!lv.noCollision(e, there.deflate(0.05))) return false;
         e.teleportTo(p.getX() + 0.5, p.getY(), p.getZ() + 0.5);
         return true;
     }

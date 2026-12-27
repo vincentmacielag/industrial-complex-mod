@@ -191,12 +191,12 @@ public final class FloorCheck {
             }
             cd.sites.put(990100, site(p, 990100, "chip_fab_shell", o.getX(), o.getZ(), 225_000, true));
             Places.Place q = Places.find(p, "c:DEED:" + c.id);
-            if (!r.check("the place is named after the building", q != null && q.name.startsWith("Chip Fab at ") && q.auto && q.kind.equals("Factory"), q == null ? "none" : q.name)) return;
+            if (!r.check("the place is named after the building", q != null && (q.name.startsWith("Chip Fab at ") || q.name.startsWith("Chip Fab \u00b7 ")) && q.auto && q.kind.equals("Factory"), q == null ? "none" : q.name)) return;
             Places.Place fq = q;
             r.check("039: a fab is listed where one of its machines stands", at.stream().anyMatch(b -> b.getX() == fq.x && b.getZ() == fq.z), q.name);
             cd.sites.put(990101, site(p, 990101, "chip_fab_shell", o.getX() + 4, o.getZ() + 4, 500_000, false));
             q = Places.find(p, q.key);
-            r.check("two buildings: the finished one first, + 1 more", q.name.startsWith("Chip Fab + 1 more at ") && q.buildings.size() == 2 && q.buildings.get(1).endsWith("(under construction)"), q.name);
+            r.check("two buildings: the finished one first, + 1 more", (q.name.startsWith("Chip Fab + 1 more at ") || q.name.startsWith("Chip Fab + 1 more \u00b7 ")) && q.buildings.size() == 2 && q.buildings.get(1).endsWith("(under construction)"), q.name);
             cd.sites.get(990100).done = false;
             q = Places.find(p, q.key);
             r.check("nothing finished: it says under construction", q.name.endsWith("(under construction)"), q.name);

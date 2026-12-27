@@ -25,7 +25,9 @@ public final class ShipOpsNet {
             HELI_DOOR = 25, HELI_ROLL = 26, HELI_LAUNCH = 27, HELI_ORDER = 28, HELI_STOW = 29, HELI_FLY = 30, HELI_KIND = 31,
             RHIB_DEPLOY = 32, RHIB_RECOVER = 33, RHIB_LOAD = 34, ABANDON = 35,
             FLEET_ORDER = 36, FLEET_ROE = 37, FLEET_GROUP = 38,
-            HELI_CHARTER = 39;
+            HELI_CHARTER = 39,
+            OP_SUB_DEPTH = 40, OP_ACTIVE_SONAR = 41, OP_SONAR_TARGET = 42,
+            OP_TORPEDO = 43, OP_SONOBUOY = 44, HELI_SONOBUOY = 45;
 
     public record State(CompoundTag tag) implements CustomPacketPayload {
         public static final Type<State> TYPE = new Type<>(Reg.id("ship_station_state"));
@@ -42,6 +44,12 @@ public final class ShipOpsNet {
     static void register(RegisterPayloadHandlersEvent e) {
         var r = e.registrar("1").optional();
         r.playToClient(State.TYPE, State.CODEC, (p, ctx) -> ctx.enqueueWork(() -> net.indcomplex.client.naval.StationScreen.state(p.tag())));
-        r.playToServer(Op.TYPE, Op.CODEC, (o, ctx) -> { if (ctx.player() instanceof ServerPlayer sp) ctx.enqueueWork(() -> { if (o.sane() && sp.getVehicle() instanceof FleetShip f) f.ops.op(sp, o); }); });
+        r.playToServer(Op.TYPE, Op.CODEC, (o, ctx) -> {
+            if (ctx.player() instanceof ServerPlayer sp) ctx.enqueueWork(() -> {
+                if (!o.sane()) return;
+                if (sp.getVehicle() instanceof FleetShip f) f.ops.op(sp, o);
+                else if (o.op() == HELI_SONOBUOY && sp.getVehicle() instanceof NavalHeli h) h.dropSonobuoy(sp);
+            });
+        });
     }
 }

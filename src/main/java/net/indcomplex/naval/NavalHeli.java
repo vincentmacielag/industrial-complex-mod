@@ -64,7 +64,8 @@ public class NavalHeli extends Entity {
     private int charterPhase; // 0=takeoff, 1=cruise/transit, 2=approach, 3=landed
     private int transitTicks;
     private int ammo = 16;
-    private int fireCd;
+    private int sonobuoys = 6;
+    private int fireCd, buoyCd;
     private float orbitAngle;
     private int lerpSteps;
     private double lerpX, lerpY, lerpZ, lerpYRot, lerpXRot;
@@ -147,6 +148,7 @@ public class NavalHeli extends Entity {
         t.putString("Dn", destName);
         t.putInt("Cp", charterPhase);
         t.putInt("Ammo", ammo);
+        t.putInt("Buoys", sonobuoys);
         t.putString("Co", company);
         if (owner() != null) t.putUUID("Owner", owner());
         if (shipId != null) t.putUUID("Ship", shipId);
@@ -165,6 +167,7 @@ public class NavalHeli extends Entity {
         destName = t.getString("Dn");
         charterPhase = t.getInt("Cp");
         ammo = t.contains("Ammo") ? t.getInt("Ammo") : 16;
+        sonobuoys = t.contains("Buoys") ? t.getInt("Buoys") : 6;
         company = t.getString("Co");
         if (t.hasUUID("Owner")) entityData.set(OWNER, Optional.of(t.getUUID("Owner")));
         shipId = t.hasUUID("Ship") ? t.getUUID("Ship") : null;
@@ -232,7 +235,7 @@ public class NavalHeli extends Entity {
                 } else {
                     entityData.set(AI_PILOT, false);
                     if (ord == ShipHangar.ORD_CHARTER_WAIT) entityData.set(ORDER, ShipHangar.ORD_PATROL);
-                    p.displayClientMessage(Component.literal("Flying " + kind().name + " (Space/Ctrl climb/descend, WASD move, Left-click/V fire)."), true);
+                    p.displayClientMessage(Component.literal("Flying " + kind().name + " (Space/Ctrl climb/descend, WASD move, Left-click/V fire, B sonobuoy)."), true);
                 }
                 return InteractionResult.CONSUME;
             }
@@ -294,6 +297,7 @@ public class NavalHeli extends Entity {
     @Override public void tick() {
         if (hurtFlash > 0) hurtFlash--;
         if (fireCd > 0) fireCd--;
+        if (buoyCd > 0) buoyCd--;
         super.tick();
         if (level().isClientSide) {
             if (lerpSteps > 0) { lerpPositionAndRotationStep(lerpSteps, lerpX, lerpY, lerpZ, lerpYRot, lerpXRot); lerpSteps--; }
@@ -608,11 +612,43 @@ public class NavalHeli extends Entity {
         lv.playSound(null, from.x, from.y, from.z, ModSounds.ROCKET_LAUNCH.get(), SoundSource.NEUTRAL, 2.0f, 1.15f);
     }
 
+    /** Drops an ASW acoustic sonobuoy from this helicopter into the ocean below. */
+    public void dropSonobuoy(ServerPlayer pilot) {
+        if (buoyCd > 0 || !(level() instanceof ServerLevel lv) || !mayPilot(pilot)) return;
+        boolean usedRack = false;
+        if (sonobuoys > 0) {
+            sonobuoys--;
+            usedRack = true;
+        } else if (!pilot.getAbilities().instabuild) {
+            boolean found = false;
+            for (int i = 0; i < pilot.getInventory().getContainerSize(); i++) {
+                var st = pilot.getInventory().getItem(i);
+                if (st.is(Naval.SONOBUOY_ITEM.get())) { st.shrink(1); found = true; break; }
+            }
+            if (!found) {
+                pilot.displayClientMessage(Component.literal("Out of sonobuoys! Return to ship to reload or carry Sonobuoy items."), true);
+                buoyCd = 15;
+                return;
+            }
+        }
+        buoyCd = 24;
+        SonobuoyEntity buoy = Naval.SONOBUOY.get().create(lv);
+        if (buoy == null) return;
+        Vec3 at = position().add(0, -1.2, 0);
+        buoy.moveTo(at.x, at.y, at.z, getYRot(), 0f);
+        buoy.setDeltaMovement(getDeltaMovement().x * 0.25, -0.35, getDeltaMovement().z * 0.25);
+        buoy.configure(owner() != null ? owner() : pilot.getUUID(), company, "player");
+        if (!lv.addFreshEntity(buoy)) return;
+        lv.playSound(null, at.x, at.y, at.z, SoundEvents.DISPENSER_LAUNCH, SoundSource.PLAYERS, 1.4f, 0.85f);
+        pilot.displayClientMessage(Component.literal("ASW Sonobuoy dropped! (" + (usedRack ? sonobuoys + " left in rack" : "from inventory") + ")"), true);
+    }
+
     /** Airborne radar sweep: returns visible ships/aircraft/missiles within RADAR_RANGE blocks of this helicopter. */
     public List<Entity> scanContacts(ServerLevel lv, FleetShip parent) {
         List<Entity> out = new ArrayList<>();
         AABB box = new AABB(position(), position()).inflate(RADAR_RANGE, 200, RADAR_RANGE);
         for (Entity e : lv.getEntities(parent, box, x -> x != this && !x.isRemoved()
+                && !(x instanceof FleetShip fs && fs.submerged())
                 && (ShipOps.missile(x) || (x instanceof ShipBase b && ShipMissiles.afloat(b)) || ShipOps.flies(x)))) {
             if (Math.hypot(e.getX() - getX(), e.getZ() - getZ()) <= RADAR_RANGE) out.add(e);
         }

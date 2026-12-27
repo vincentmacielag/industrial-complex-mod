@@ -36,6 +36,7 @@ public final class DeskData extends SavedData {
         /** A spot on the land (a machine or the crate): the desk belongs to whoever has the land there. */
         long at;
         UUID owner;
+        public String plant = "";
         int[] box = {0, 0, 0, 0};
         boolean paused, handler;
         final Set<String> tick = new LinkedHashSet<>();
@@ -97,6 +98,7 @@ public final class DeskData extends SavedData {
             CompoundTag c = new CompoundTag();
             c.putLong("at", d.at);
             if (d.owner != null) c.putUUID("owner", d.owner);
+            if (!d.plant.isEmpty()) c.putString("plant", d.plant);
             c.putIntArray("box", d.box);
             c.putBoolean("paused", d.paused); c.putBoolean("contracts", d.contracts); c.putBoolean("handler", d.handler);
             c.putLong("budget", d.budget); c.putLong("spent", d.spent); c.putLong("spentDay", d.spentDay);
@@ -128,6 +130,7 @@ public final class DeskData extends SavedData {
             Desk d = new Desk();
             d.at = c.getLong("at");
             if (c.hasUUID("owner")) d.owner = c.getUUID("owner");
+            d.plant = c.getString("plant");
             if (c.getIntArray("box").length == 4) d.box = c.getIntArray("box");
             d.paused = c.getBoolean("paused"); d.contracts = c.getBoolean("contracts"); d.handler = c.getBoolean("handler");
             d.budget = c.getLong("budget"); d.spent = c.getLong("spent"); d.spentDay = c.getLong("spentDay");

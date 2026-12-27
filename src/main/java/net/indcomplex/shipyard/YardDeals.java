@@ -115,8 +115,26 @@ public final class YardDeals {
         long owed = owed(s, p.getUUID());
         if (owed > 0) return "You still owe " + Money.fmt(owed) + " from a ship order that was given up. Pay it off above first.";
         ShipTypes.Type t = ShipTypes.get(ship);
-        long fit = docks.stream().filter(x -> ShipTypes.fits(t, DockDef.get(x))).count();
-        if (fit == 0) return "She needs a " + t.minSize() + " shipyard or larger. You have none.";
+        List<String> fitting = docks.stream().filter(x -> ShipTypes.fits(t, DockDef.get(x))).toList();
+        if (fitting.isEmpty()) return "She needs a " + t.minSize() + " shipyard or larger. You have none.";
+        if (Warships.isSub(ship)) {
+            int reqBloc = Warships.subBloc(ship);
+            ServerLevel ow = s.overworld();
+            DockData dd = DockData.get(ow);
+            net.indcomplex.turnkey.yard.CoastalYardData cyd = net.indcomplex.turnkey.yard.CoastalYardData.get(ow);
+            boolean anyCompat = false;
+            for (String id : fitting) {
+                int bloc = dd.st(id).subBloc;
+                if (bloc == 0) {
+                    var ce = cyd.yards.get(id);
+                    if (ce != null) bloc = ce.subBloc;
+                }
+                if (bloc == 0 || bloc == reqBloc) { anyCompat = true; break; }
+            }
+            if (!anyCompat) {
+                return "Your large shipyards are locked to " + (reqBloc > 0 ? "Eastern" : "Western") + " submarines only. You cannot sign an opposing-bloc submarine order.";
+            }
+        }
         if (open(s, account).size() >= docks.size()) return "Every shipyard you have is already taken by a ship order.";
         ContractBoard b = ContractBoard.get(s);
         long now = Bank.now(s);
@@ -249,7 +267,7 @@ public final class YardDeals {
         return v;
     }
 
-    /** Yard machines standing on this dock's land. */
+    /** Yard machines standing on this dock's land (including the Nuclear Submarine Construction Complex). */
     static Set<MachineType> gear(ServerLevel lv, DockDef d) {
         Set<MachineType> out = java.util.EnumSet.noneOf(MachineType.class);
         int[] b = d.bounds();
@@ -257,27 +275,45 @@ public final class YardDeals {
         for (ShopRegistry.Rec r : ShopRegistry.get(lv.getServer()).recs.values()) {
             if (!"minecraft:overworld".equals(r.dim)) continue;
             int x = r.pos.getX(), z = r.pos.getZ();
-            if (x < b[0] - 40 || x > b[2] + 40 || z < b[1] - 40 || z > b[3] + 40) continue;
+            boolean inClaim = c != null && x >= c.x0 && x <= c.x1 && z >= c.z0 && z <= c.z1;
+            if (!inClaim && (x < b[0] - 90 || x > b[2] + 90 || z < b[1] - 90 || z > b[3] + 90)) continue;
             String id = r.snap.getString("typeId");
-            for (MachineType t : Warships.GEAR) if (t.id.equals(id)) {
-                boolean in = x >= b[0] && x <= b[2] && z >= b[1] && z <= b[3];
+            for (MachineType t : Warships.ALL_GEAR) if (t.id.equals(id)) {
+                boolean in = inClaim || (x >= b[0] && x <= b[2] && z >= b[1] && z <= b[3]);
                 if (in || c != null && r.owner != null && c.isMember(r.owner)) out.add(t);
             }
         }
         return out;
     }
     static String missingGear(ServerLevel lv, DockDef d, int stage) {
+        return missingGear(lv, d, "", stage);
+    }
+    static String missingGear(ServerLevel lv, DockDef d, String shipId, int stage) {
         Set<MachineType> have = gear(lv, d);
-        for (MachineType t : Warships.gear(stage)) if (!have.contains(t)) return "No " + t.display + " stands at this shipyard. Warships need one.";
+        boolean sub = Warships.isSub(shipId);
+        for (MachineType t : Warships.gearFor(shipId, stage)) {
+            if (!have.contains(t)) {
+                return "No " + t.display + " stands at this shipyard. " + (sub ? "Nuclear submarines" : "Warships") + " need one.";
+            }
+        }
+        return null;
+    }
+    static String missingSubStartGear(ServerLevel lv, DockDef d) {
+        Set<MachineType> have = gear(lv, d);
+        for (MachineType t : Warships.SUB_GEAR) {
+            if (!have.contains(t)) {
+                return "No " + t.display + " stands at this shipyard. Nuclear submarines require Marine Reactor Assembly Bay, Anechoic Pressure Hull Bay, Pump-Jet Propulsor Mill, and Heavy Gantry Crane.";
+            }
+        }
         return null;
     }
     /** Why the warship on this slip does not move on, or null. */
     static String stall(ServerLevel lv, DockDef d, DockData.State st) {
         if (!Warships.is(st.ship) || st.stage >= ShipTypes.STAGES) return null;
         if (!Warships.on()) return ShipTypes.OFF;
-        String no = missingGear(lv, d, st.stage);
+        String no = missingGear(lv, d, st.ship, st.stage);
         if (no != null) return no;
-        Warships.Trade t = Warships.trade(st.stage);
+        Warships.Trade t = Warships.tradeFor(st.ship, st.stage);
         return st.crew.getOrDefault(t.id, 0) > 0 ? null : "This stage needs at least one " + t.title + ". Hire one on the Staff page.";
     }
 
@@ -311,7 +347,7 @@ public final class YardDeals {
         if (no != null) return no;
         ShipTypes.Type t = ShipTypes.get(ship);
         BlockPos at = d.at(14 + t.len() / 2, 0, net.indcomplex.core.ChunkGate.sea(lv));
-        if (!net.indcomplex.core.ChunkGate.has(lv, at)) return "The water in front of the dock is not loaded. Go closer.";
+        if (!net.indcomplex.core.ChunkGate.has(lv, at) && !net.indcomplex.core.ChunkGate.loadBriefly(lv, at)) return "The water in front of the dock is not loaded. Go closer.";
         if (!Hooks.charge.charge(p, w.price(), t.label() + " from the " + Nation.get(d.nation).adjective() + " yard")) return "You need " + Money.fmt(w.price()) + " (you have " + Money.fmt(Crew.balance(lv.getServer(), "p:" + p.getUUID())) + ").";
         boolean ok = false;
         try { ok = YardHook.fleet.deliver(lv, at, yaw(d), ship, p.getUUID()); } catch (Exception e) { net.indcomplex.IndComplex.LOG.error("yard: ship not delivered", e); }

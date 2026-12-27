@@ -65,16 +65,21 @@ public final class Buildings {
 
     public static boolean jetPlant(ServerLevel lv, BlockPos pos) { return inside(lv, pos, what -> Facility.ofPiece(what) == Facility.JET_PLANT); }
 
-    /** AeroGate: true when pos is inside a finished building that stands in for a lot of this rank. */
+    /** AeroGate: true when pos is inside a finished building (or its lot/deed) that stands in for a lot of this rank. */
     public static boolean plant(ServerLevel lv, BlockPos pos, int needRank) { return inside(lv, pos, what -> rankOf(what) >= needRank); }
 
     private static boolean inside(ServerLevel lv, BlockPos pos, java.util.function.Predicate<String> which) {
         if (!Estate.on()) return false;
-        for (ConstructData.Site s : ConstructData.get(lv.getServer().overworld()).sites.values()) {
-            if (lv != lv.getServer().overworld() || s.wall || !s.done || !which.test(s.what)) continue;
-            Area a = Estate.footprint(s);
+        ServerLevel ow = lv.getServer().overworld();
+        if (lv != ow) return false;
+        Claim at = PropertyData.get(ow).claimAt(pos.getX(), pos.getZ());
+        Claim deed = at != null && at.kind == Claim.Kind.DEED && at.owner != null ? at : null;
+        for (ConstructData.Site s : ConstructData.get(ow).sites.values()) {
+            if (s.wall || !s.done || !which.test(s.what)) continue;
+            Area a = Estate.lot(s);
             if (pos.getX() >= a.x0() && pos.getX() <= a.x1() && pos.getZ() >= a.z0() && pos.getZ() <= a.z1()
                     && pos.getY() >= s.floorY && pos.getY() <= s.floorY + 30) return true;
+            if (deed != null && deed.contains((s.x0b + s.x1b) / 2, (s.z0b + s.z1b) / 2)) return true;
         }
         return false;
     }

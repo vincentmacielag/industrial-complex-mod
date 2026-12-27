@@ -30,7 +30,7 @@ public final class LaunchClient {
             LaunchNet.clientHandler = d -> {
                 if (Minecraft.getInstance().screen instanceof LaunchScreen s) s.show(d);
             };
-            TabletApps.add(46, "launch_site", "Launch Site", 0xFF1D4ED8,
+            TabletApps.add(53, "launch_site", "Launch Site", 0xFF1D4ED8,
                     () -> new ItemStack(BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath(IndComplex.MODID, "launch_mount"))),
                     LaunchClient::open, () -> 0);
         });

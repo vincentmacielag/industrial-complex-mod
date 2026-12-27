@@ -48,8 +48,8 @@ public final class Contracts {
         p("guidance_unit", 1, 2, "fdpa", 3, -1); p("solid_rocket_motor", 1, 2, "helix_propulsion", 3, -1);
         p("rail_rifle", 1, 2, "fdpa", 3, -1); p("battle_rifle", 1, 3, "fdpa", 3, -1);
         p("injector_plate", 1, 2, "helix_propulsion", 3, 0); p("turbopump_housing", 1, 2, "helix_propulsion", 3, -1);
-        p("impeller", 1, 3, "helix_propulsion", 3, -1); p("patrol_boat", 1, 1, "port_authority", 3, -1);
-        p("gunboat", 1, 1, "port_authority", 3, -1); p("cargo_freighter", 1, 1, "port_authority", 3, -1); p("rocket_engine", 1, 1, "atlas_aerospace", 3, -1);
+        p("impeller", 1, 3, "helix_propulsion", 3, -1);
+        p("cargo_freighter", 1, 1, "port_authority", 3, -1); p("rocket_engine", 1, 1, "atlas_aerospace", 3, -1);
         p("comms_satellite", 1, 1, "orbital_launch_services", 4, -1); p("gps_satellite", 1, 1, "orbital_launch_services", 4, -1);
         p("recon_satellite", 1, 1, "atlas_aerospace", 4, -1);
         p("pickup_truck", 1, 2, "ironvale_defense", 2, -1); p("armored_truck", 1, 1, "ironvale_defense", 3, -1);
@@ -85,10 +85,10 @@ public final class Contracts {
             "orbital_launch_services 2: payload_fairing 1 4, solar_panel_frame 8 20",
             "atlas_aerospace 3: jet_engine 1 2, composite_panel 2 5, titanium_lattice_bracket 2 5",
             "helix_propulsion 3: inconel_injector 1 3, inconel_turbopump_impeller 1 3, gas_blade_set_m 1 4, nozzle_ring_m 2 5",
-            "ironvale_defense 3: exo_helmet 1 3, exo_chestplate 1 2, power_cell 2 6, sentry_turret_housing 2 5, stealth_inlet_duct 1 2, attack_helicopter 1 1, transport_helicopter 1 1",
-            "bayside_shipyard 3: patrol_boat 1 1, generator_set_m 1 2",
+            "ironvale_defense 3: exo_helmet 1 3, exo_chestplate 1 2, power_cell 2 6, sentry_turret_housing 2 5, stealth_inlet_duct 1 2, attack_helicopter 1 1, transport_helicopter 1 1, heavy_lift_helicopter 1 1, ifv_w 1 2, mrap_w 1 2, shorad_w 1 1, laser_w 1 1",
+            "bayside_shipyard 3: generator_set_m 1 2",
             "skyfield_robotics 3: shop_robot 1 2, sensor_suite 1 2, automation_module 2 4",
-            "ironvale_defense 4: stealth_jet 1 1, heavy_lift_helicopter 1 1"};
+            "ironvale_defense 4: stealth_jet 1 1, jet_strike_w 1 1, jet_light_w 1 2, bomber_stealth_w 1 1, bomber_fast_w 1 1, bomber_heavy_w 1 1"};
     static {
         for (String l : MORE) {
             String[] h = l.substring(0, l.indexOf(':')).split(" ");
@@ -139,7 +139,7 @@ public final class Contracts {
 
     public static final String USED = "Orders do not take used goods or imported parts.";
     /** a vehicle item that was placed before: packUp and wreckStack put the hull (stampHealth) on it, a freshly built one has nothing */
-    public static boolean used(ItemStack s) { return s.getItem() instanceof net.indcomplex.vehicles.VehicleItem && s.has(net.minecraft.core.component.DataComponents.CUSTOM_DATA)
+    public static boolean used(ItemStack s) { return (s.getItem() instanceof net.indcomplex.vehicles.VehicleItem || s.getItem() instanceof net.indcomplex.defense.industry.DefenseItems.DefenseUnitItem) && s.has(net.minecraft.core.component.DataComponents.CUSTOM_DATA)
             || net.indcomplex.airdef.AirDef.isUsed(s); }   // 042 airdef: radars, launchers and rounds that were set up before
     /** used, or bought as an import: it can be built into something, but handing it in as it is would pay an order's fee for no work */
     public static boolean refused(ItemStack s) { return used(s) || net.indcomplex.managerbuy.Supplies.isImport(s); }
@@ -562,9 +562,11 @@ public final class Contracts {
     }
 
     /** Pay out an awarded/quick contract after items were taken. */
-    public static void complete(ServerPlayer p, ContractBoard.Contract c) { complete(p, c, 0); }
+    public static void complete(ServerPlayer p, ContractBoard.Contract c) { complete(p, c, 0, null); }
 
-    public static long complete(ServerPlayer p, ContractBoard.Contract c, long express) {
+    public static long complete(ServerPlayer p, ContractBoard.Contract c, long express) { return complete(p, c, express, null); }
+
+    public static long complete(ServerPlayer p, ContractBoard.Contract c, long express, net.minecraft.core.BlockPos originPos) {
         MinecraftServer s = p.server;
         EconData d = EconData.get(s);
         long base = c.kind == ContractBoard.QUICK ? c.budget : c.winBid;
@@ -576,6 +578,17 @@ public final class Contracts {
         if (c.kind == ContractBoard.QUICK) { c.winner = p.getUUID(); c.winnerName = p.getGameProfile().getName(); c.winBid = c.budget; }
         boolean limited = c.kind == ContractBoard.ORBITAL && satellite(c.item) && net.indcomplex.space.contracts.Payouts.limited(p, pay);
         if (!limited) net.indcomplex.manage.Crew.contractPaid(p, c.id, pay, () -> Bank.deposit(p, pay, "Contract #" + c.id + " " + Prices.nice(c.item)));
+        if (!limited && !c.launchOnly && c.winner != null) {
+            net.minecraft.core.BlockPos pos = originPos;
+            if (pos == null) {
+                var om = net.indcomplex.orders.OrderManager.get(s);
+                for (var o : om.orders(c.winner)) {
+                    if (o.contractId == c.id) { pos = om.target(o); if (pos != null) break; }
+                }
+                if (pos == null) pos = om.crateOf(c.winner);
+            }
+            net.indcomplex.hq.my.PlantDesk.recordContractIncome(s, c.winner, pos, c.item, pay);
+        }
         int gain = repGain(c);
         int before = d.tier(p.getUUID());
         d.rep.merge(p.getUUID(), gain, Integer::sum);
@@ -595,16 +608,31 @@ public final class Contracts {
 
     public static void payExport(MinecraftServer s, ContractBoard b, EconData d, ContractBoard.Contract c, long now, String why) {
         end(c, ContractBoard.S_DONE, now);
-        if (c.dock != 0) DockLabel.clear(s.overworld(), net.minecraft.core.BlockPos.of(c.dock));
+        net.minecraft.core.BlockPos dockPos = c.dock != 0 ? net.minecraft.core.BlockPos.of(c.dock) : null;
+        if (dockPos != null) DockLabel.clear(s.overworld(), dockPos);
         long extra = net.indcomplex.clients.ClientOrders.extra(s, c);
         extra += net.indcomplex.progress.Regulars.extra(s, c, c.winner);
-        Bank.pay(s, c.winner, c.winBid + extra, "Export #" + c.id + " " + Prices.nice(c.item));
+        long totalPay = c.winBid + extra;
+        net.indcomplex.manage.ManageData md = net.indcomplex.manage.ManageData.get(s);
+        String account = md.contracts.remove(c.id);
+        if (account != null) {
+            md.own.remove(c.id);
+            md.setDirty();
+        }
+        if (account != null && account.startsWith("b:") && net.indcomplex.business.BizData.get(s).biz.containsKey(net.indcomplex.manage.Crew.bizId(account))) {
+            net.indcomplex.manage.Crew.credit(s, account, totalPay, "Export #" + c.id + " " + Prices.nice(c.item));
+        } else {
+            Bank.pay(s, c.winner, totalPay, "Export #" + c.id + " " + Prices.nice(c.item));
+        }
+        if (!c.launchOnly && c.winner != null) {
+            net.indcomplex.hq.my.PlantDesk.recordContractIncome(s, c.winner, dockPos, c.item, totalPay);
+        }
         int gain = repGain(c);
         d.rep.merge(c.winner, gain, Integer::sum);
         d.setDirty(); b.setDirty();
         award(c.issuer, 2 + c.tier);
-        Bank.tell(s, c.winner, "Export #" + c.id + " shipped (" + why + "): +" + Money.fmt(c.winBid + extra) + ", +" + gain + " rep.", true);
-        net.indcomplex.progress.Feed.done(s, c, c.winBid + extra);
+        Bank.tell(s, c.winner, "Export #" + c.id + " shipped (" + why + "): +" + Money.fmt(totalPay) + ", +" + gain + " rep.", true);
+        net.indcomplex.progress.Feed.done(s, c, totalPay);
     }
 
     /** Hooks.shipDeparted: pay every loaded export dock within 64 blocks of the departing ship's dock. */

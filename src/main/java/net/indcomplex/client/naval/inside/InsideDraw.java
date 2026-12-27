@@ -15,13 +15,16 @@ import net.indcomplex.client.mesh.Meshes;
 import net.indcomplex.client.model.RenderCtx;
 import net.indcomplex.client.people.PeopleClient;
 import net.indcomplex.naval.FleetShip;
+import net.indcomplex.naval.ShipBase;
 import net.indcomplex.naval.inside.Inside;
 import net.indcomplex.naval.inside.InsideAir;
 import net.indcomplex.naval.inside.InsidePlan;
 import net.indcomplex.naval.inside.InsideSolids;
 import net.indcomplex.people.People;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
+import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.model.PlayerModel;
 import net.minecraft.client.model.geom.ModelLayers;
 import net.minecraft.client.renderer.LightTexture;
@@ -39,14 +42,16 @@ public final class InsideDraw {
     private static final int BLUE = 0xFFA8BEFF, RED = 0xFFFF7A6A;
     private static final double NEAR = 48;
 
-    public static void draw(FleetShip s, RenderCtx r, float pt) {
-        InsideSolids g = s.inside.solids();
+    public static void draw(ShipBase s, RenderCtx r, float pt) {
+        Inside in = s.inside();
+        if (in == null) return;
+        InsideSolids g = in.solids();
         if (g == null || s.sinking()) return;
         InsidePlan p = g.plan;
         Minecraft mc = Minecraft.getInstance();
         Vec3 cam = InsideSight.local(s, mc.gameRenderer.getMainCamera().getPosition(), pt);
-        double half = s.fleet().length / 2;
-        if (Math.abs(cam.z) > half + NEAR || Math.abs(cam.x) > 10 + NEAR || cam.y > s.fleet().height + NEAR) return;
+        double half = s.insideLength() / 2;
+        if (Math.abs(cam.z) > half + NEAR || Math.abs(cam.x) > 10 + NEAR || cam.y > s.insideHeight() + NEAR) return;
         int[] steps = new int[p.rooms.size()];
         int here = InsideSight.look(s, p, cam, pt, steps);
         Mesh m = Meshes.get(p.mesh), dm = Meshes.get("navy_doors");
@@ -69,26 +74,27 @@ public final class InsideDraw {
             if (!a && !b || InsideSight.dist(d.hole(), cam) > 32) continue;
             boolean out = d.b() < 0 && here < 0;
             InsidePlan.Room o = p.rooms.get(!a && d.b() >= 0 ? d.b() : d.a());
-            door(new RenderCtx(r.pose, r.buffers(), out ? r.light() : light(s, p, o, r.light(), night, alarm)), dm, p, d, Mth.lerp(pt, s.inside.swingO[d.bit()], s.inside.swing[d.bit()]), out ? 0xFFFFFFFF : tint(o.kind, night, alarm));
+            door(new RenderCtx(r.pose, r.buffers(), out ? r.light() : light(s, p, o, r.light(), night, alarm)), dm, p, d, Mth.lerp(pt, in.swingO[d.bit()], in.swing[d.bit()]), out ? 0xFFFFFFFF : tint(o.kind, night, alarm));
         }
-        crew(s, r, p, g, steps);
-        if (m != null) for (InsidePlan.Room o : p.rooms) if (steps[o.index] != 0) {
+        if (s instanceof FleetShip fs) crew(fs, r, p, g, steps);
+        // Skip translucent glass panes on bridge/wing rooms: shader packs (Iris/Photon) render entityTranslucentCull on LOCATION_BLOCKS opaque, blocking the view out the bridge windows.
+        if (m != null) for (InsidePlan.Room o : p.rooms) if (steps[o.index] != 0 && !o.kind.equals("bridge") && !o.kind.equals("wing")) {
             RenderCtx c = new RenderCtx(r.pose, r.buffers(), light(s, p, o, r.light(), night, alarm));
             c.push().scale(2);
             MeshDraw.part(c, m, false, "room_" + o.id + "_clear", 0xFFFFFFFF, false);
             c.pop();
         }
-        name(s, r, p, mc);
+        // 2D HUD prompt is drawn via hudPrompt() in NavalClient so Iris/Photon shaders never draw an opaque black bar across doors
     }
 
     private static int tint(String kind, boolean night, boolean alarm) {
         if (alarm && (kind.equals("passage") || kind.equals("lobby") || kind.equals("bridge") || kind.equals("wing"))) return RED;
         return switch (kind) { case "cic", "radio" -> BLUE; case "bridge", "wing" -> night ? RED : 0xFFFFFFFF; default -> 0xFFFFFFFF; };
     }
-    private static int light(FleetShip s, InsidePlan p, InsidePlan.Room o, int outside, boolean night, boolean alarm) {
+    private static int light(ShipBase s, InsidePlan p, InsidePlan.Room o, int outside, boolean night, boolean alarm) {
         int l = InsideAir.light(o.kind);
         if (o.kind.equals("bridge") || o.kind.equals("wing")) l = night || alarm ? 5 : l; else if (alarm && (o.kind.equals("passage") || o.kind.equals("lobby"))) l = 8;
-        if (o.kind.equals("hangar") || o.kind.equals("boat")) for (InsidePlan.Door d : p.doors) if (d.a() == o.index && d.type().equals("big") && s.inside.open(d)) return LightTexture.pack(Math.max(l, LightTexture.block(outside)), LightTexture.sky(outside));
+        if (o.kind.equals("hangar") || o.kind.equals("boat")) for (InsidePlan.Door d : p.doors) if (d.a() == o.index && d.type().equals("big") && s.inside().open(d)) return LightTexture.pack(Math.max(l, LightTexture.block(outside)), LightTexture.sky(outside));
         return LightTexture.pack(l, 0);
     }
 
@@ -204,19 +210,40 @@ public final class InsideDraw {
         }
     }
 
-    /** The name of the thing the player looks at. */
-    private static void name(FleetShip s, RenderCtx r, InsidePlan p, Minecraft mc) {
-        if (mc.player == null || mc.player.isPassenger() || mc.options.hideGui) return;
-        int at = s.inside.looks(mc.player);
-        if (at > Inside.STATION || at == Inside.PASS) return;
-        InsidePlan.Station q = p.stations.get(Inside.STATION - at);
-        Component t = Component.translatable("screen.indcomplex.inside." + q.use());
-        Vec3 eye = InsideSight.local(s, mc.gameRenderer.getMainCamera().getPosition(), 1), d = eye.subtract(q.x(), q.y(), q.z()).normalize().scale(0.45);
-        r.push();
-        r.pose.translate(q.x() + d.x, q.y() + 0.25, q.z() + d.z);
-        r.pose.mulPose(Axis.YP.rotation((float) Mth.atan2(d.x, d.z)));
-        r.pose.scale(0.011f, -0.011f, 0.011f);
-        mc.font.drawInBatch(t, -mc.font.width(t) / 2f, 0, 0xFFFFFFFF, false, r.pose.last().pose(), r.buffers(), Font.DisplayMode.NORMAL, 0xB0000000, 0xF000F0);
-        r.pop();
+    /** Crisp 2D HUD prompt right below the crosshair for ship doors, hatches, and stations (shader-safe, never draws a black 3D bar). */
+    public static void hudPrompt(GuiGraphics g, DeltaTracker dt) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player == null || mc.level == null || mc.player.isPassenger() || mc.options.hideGui || mc.screen != null) return;
+        for (ShipBase s : mc.level.getEntitiesOfClass(ShipBase.class, mc.player.getBoundingBox().inflate(120))) {
+            Inside in = s.inside();
+            if (in == null || s.sinking()) continue;
+            InsidePlan p = in.plan();
+            if (p == null) continue;
+            int at = in.looks(mc.player);
+            if (at == Inside.PASS || at == Inside.NOTHING) continue;
+            String label;
+            if (at <= Inside.STATION) {
+                InsidePlan.Station q = p.stations.get(Inside.STATION - at);
+                label = "[RMB] " + Component.translatable("screen.indcomplex.inside." + q.use()).getString();
+            } else if (at <= Inside.DOOR) {
+                int bit = Inside.DOOR - at;
+                if (bit < 0 || bit >= p.closing.length) continue;
+                InsidePlan.Door d = p.closing[bit];
+                String action = in.open(d) ? "Close" : "Open";
+                int curRoom = in.roomOf(mc.player);
+                int other = d.a() == curRoom ? d.b() : d.a();
+                String dest = other >= 0 && other < p.rooms.size() ? p.rooms.get(other).name : "Deck";
+                label = "[RMB] " + action + " — " + dest;
+            } else {
+                continue;
+            }
+            int tw = mc.font.width(label);
+            int x = (g.guiWidth() - tw) / 2;
+            int y = g.guiHeight() / 2 + 16;
+            g.fill(x - 5, y - 3, x + tw + 5, y + 11, 0xB8101620);
+            g.renderOutline(x - 5, y - 3, tw + 10, 14, 0x8094A3B8);
+            g.drawString(mc.font, label, x, y, 0xFFF8FAFC, true);
+            return;
+        }
     }
 }

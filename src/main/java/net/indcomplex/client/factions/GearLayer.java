@@ -63,7 +63,9 @@ public class GearLayer extends RenderLayer<Soldier, PlayerModel<Soldier>> {
         if (!s.role().equals("officer")) { helmet.copyFrom(pm.head); helmet.render(ps, vc, light, OverlayTexture.NO_OVERLAY); }
         if (s.armed()) {
             vest.copyFrom(pm.body); vest.render(ps, vc, light, OverlayTexture.NO_OVERLAY);
-            rifle.copyFrom(pm.rightArm); rifle.render(ps, vc, light, OverlayTexture.NO_OVERLAY);
+            if (s.getMainHandItem().isEmpty()) {
+                rifle.copyFrom(pm.rightArm); rifle.render(ps, vc, light, OverlayTexture.NO_OVERLAY);
+            }
         }
     }
 }

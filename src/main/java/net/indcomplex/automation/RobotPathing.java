@@ -123,6 +123,11 @@ public final class RobotPathing {
                 if (mob.distanceToSqr(node.getX() + .5, node.getY(), node.getZ() + .5) > 6.5) continue;
                 open(lv, node);
             }
+            if (mob.horizontalCollision) {
+                BlockPos here = mob.blockPosition();
+                open(lv, here);
+                for (var dir : net.minecraft.core.Direction.Plane.HORIZONTAL) open(lv, here.relative(dir));
+            }
         }
         opened.removeIf(p -> {
             if (!ChunkGate.has(lv, p)) return true;
@@ -143,6 +148,16 @@ public final class RobotPathing {
             BlockPos low = s.getValue(DoorBlock.HALF) == DoubleBlockHalf.UPPER ? p.below() : p;
             d.setOpen(mob, lv, lv.getBlockState(low), low, true);
             opened.add(low.immutable());
+            // Open paired double-door leaf too so workers never jam or stack in a half-open double doorway
+            for (var dir : net.minecraft.core.Direction.Plane.HORIZONTAL) {
+                BlockPos pair = low.relative(dir);
+                BlockState ps = lv.getBlockState(pair);
+                if (ps.getBlock() instanceof DoorBlock pd && shut(ps) && passable(lv, pair, ps, owner.get())) {
+                    BlockPos plow = ps.getValue(DoorBlock.HALF) == DoubleBlockHalf.UPPER ? pair.below() : pair;
+                    pd.setOpen(mob, lv, lv.getBlockState(plow), plow, true);
+                    opened.add(plow.immutable());
+                }
+            }
         } else if (s.getBlock() instanceof FenceGateBlock) {
             gate(lv, p, s, true);
             opened.add(p.immutable());

@@ -435,6 +435,11 @@ final class Work {
         if (c.footing ? !(now.isAir() || now.canBeReplaced()) : !c.old(now) && !removable(lv, o, logs, c.pos, now)) return false;
         if (now.isAir() && c.want.isAir()) return false;
         lv.setBlock(c.pos, c.want, FLAGS);
+        if (o.account != null && o.account.player() != null && lv.dimension() == net.minecraft.world.level.Level.OVERWORLD
+                && lv.getBlockEntity(c.pos) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity) {
+            if (!(c.want.getBlock() instanceof net.indcomplex.storage.StorageBlock sb) || sb.partOf(c.want) == 0)
+                net.indcomplex.orders.Sites.put(lv, c.pos, o.account.player());
+        }
         return true;
     }
 

@@ -20,8 +20,9 @@ public final class SpecialJobs {
             "fighter_jet", "stealth_jet", "helicopter", "attack_helicopter", "transport_helicopter", "heavy_lift_helicopter",
             // engines and space
             "jet_engine", "rocket_engine", "fuel_tank", "payload_fairing", "recon_satellite", "comms_satellite", "gps_satellite",
-            // ships
+            // ships & nuclear submarine components
             "patrol_boat", "gunboat", "cargo_freighter",
+            "marine_reactor_core", "pressure_hull_ring", "anechoic_cladding", "pumpjet_propulsor", "sonar_sphere_array", "slbm_launch_tube",
             // medicine
             "street_adrenaline", "combat_stims", "black_tar", "tablet_press", "blister_packer", "centrifuge", "chromatography_column",
             "bioreactor_vessel", "lyophilizer", "cleanroom_air_handler", "sterile_filling_line", "hepa_filter_bank",

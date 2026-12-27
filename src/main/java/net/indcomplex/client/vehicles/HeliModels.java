@@ -393,8 +393,10 @@ final class HeliModels {
 
     private static void attackMesh(AttackHeli v, RenderCtx r, float pt, Mesh m, boolean far) {
         float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle);
-        int accent = mk(v, 0xFFB03028);
-        AirMesh.part(r, m, far, "body");
+        boolean east = v.modelId().endsWith("_e");
+        int accent = mk(v, east ? 0xFFC02820 : 0xFFB03028);
+        if (east) AirMesh.part(r, m, far, "body", 0xFF8C9A7C, false);
+        else AirMesh.part(r, m, far, "body");
         AirMesh.part(r, m, far, "mark", accent, false);
         if (crewed(v)) { pilot(r, 0, 17, 0, 0xFF3C4450); pilot(r, 0, 13, 21, 0xFF3C4450); }
         for (int s = -1; s <= 1; s += 2) {
@@ -420,8 +422,10 @@ final class HeliModels {
 
     private static void transportMesh(TransportHeli v, RenderCtx r, float pt, Mesh m, boolean far) {
         float rot = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle), dz = -26 * Mth.lerp(pt, v.prevDoorProg, v.doorProg);
-        int accent = mk(v, 0xFF38403A);
-        AirMesh.part(r, m, far, "body");
+        boolean east = v.modelId().endsWith("_e");
+        int accent = mk(v, east ? 0xFFB82820 : 0xFF38403A);
+        if (east) AirMesh.part(r, m, far, "body", 0xFF88967A, false);
+        else AirMesh.part(r, m, far, "body");
         AirMesh.part(r, m, far, "mark", accent, false);
         for (int s = -1; s <= 1; s += 2) {
             AirMesh.wheel(r, far, 13.4f * s, 4.4f, -5.3f, 4.4f, 0);

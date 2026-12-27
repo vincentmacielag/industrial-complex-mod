@@ -30,7 +30,7 @@ public final class CoastalYardClient {
             CoastalYardNet.clientHandler = d -> {
                 if (Minecraft.getInstance().screen instanceof CoastalYardScreen s) s.show(d);
             };
-            TabletApps.add(48, "coastal_yard", "Shipyard", 0xFF0C4A6E,
+            TabletApps.add(55, "coastal_yard", "Shipyard", 0xFF0C4A6E,
                     () -> new ItemStack(Shipyard.BOARD_ITEM.get()),
                     CoastalYardClient::open, () -> 0);
         });

@@ -58,7 +58,7 @@ public final class FleetSale {
             // US Navy (Valemont) — FFG_W and DDG_W kept first for save/UI compatibility
             new Offer(WarClass.FFG_W,  9_000_000, "Warden Frigate", "US Navy: Aegis SPY-6 radar, 57 mm Mk 110, 16 NSM/Harpoon, 32 SM-2/ESSM VLS, RAM Block 2, hangar."),
             new Offer(WarClass.DDG_W, 14_000_000, "Alessandri Destroyer", "US Navy: Aegis SPY-6, 5-inch Mk 45, 16 LRASM/Harpoon, 96 SM-6 VLS, Phalanx CIWS, twin hangar."),
-            new Offer(WarClass.CG_W,  22_000_000, "Obelisk Stealth Cruiser", "US Navy flagship: stealth hull, twin 155 mm AGS LRLAP, 20 LRASM/Tomahawk, 80 SM-6 VLS, laser CIWS, twin hangar."),
+            new Offer(WarClass.CG_W,  22_000_000, "Zumwalt Stealth Cruiser", "US Navy flagship: stealth hull, twin 155 mm AGS LRLAP, 20 LRASM/Tomahawk, 80 SM-6 VLS, laser CIWS, twin hangar."),
             new Offer(WarClass.LCS_W,  6_500_000, "Freedom Littoral Combat Ship", "US Navy high-speed littoral craft: 57 mm Mk 110, 12 NSM anti-ship missiles, RAM Block 2, 30 mm guns, hangar."),
             new Offer(WarClass.FMB_US, 4_200_000, "Viper Stealth Patrol Boat", "US Navy coastal stealth missile boat: shallow waterjet draft, pop-up 57 mm stealth gun, 8 flush LRASM missiles, SeaRAM, twin 25 mm RWS."),
             // European (Verdant / Sunreach)
@@ -72,7 +72,15 @@ public final class FleetSale {
             new Offer(WarClass.FFG_C,  7_200_000, "Type 054A Frigate", "Eastern general-purpose frigate: 76 mm H/PJ-26, 8 YJ-83, 40 HQ-16 VLS, twin Type 1130 CIWS, hangar."),
             new Offer(WarClass.COR_C,  4_000_000, "Type 056A Corvette", "Eastern coastal corvette: 76 mm H/PJ-26, 4 YJ-83, HHQ-10 8-round launcher, twin 30 mm deck guns."),
             new Offer(WarClass.FMB_C,  2_600_000, "Type 022 Houbei Catamaran", "Eastern wave-piercing missile catamaran: 8 YJ-83 anti-ship missiles, 30 mm AK-630, high speed."),
-            new Offer(WarClass.COR_R,  4_400_000, "Karakurt Corvette", "Eastern missile corvette: 76 mm AK-176MA, 8 Kalibr/Onyx missiles, 8 UKSK VLS, Pantsir-M air defense."));
+            new Offer(WarClass.COR_R,  4_400_000, "Karakurt Corvette", "Eastern missile corvette: 76 mm AK-176MA, 8 Kalibr/Onyx missiles, 8 UKSK VLS, Pantsir-M air defense."),
+            // Western (US/NATO) Nuclear Submarines
+            new Offer(WarClass.SUB_VIRGINIA, 32_000_000, "Virginia-Class Block V SSN", "US Navy nuclear attack submarine: Virginia Payload Module, 40 Tomahawk/anti-ship VLS, heavy torpedoes, shrouded pump-jet, spherical bow sonar."),
+            new Offer(WarClass.SUB_SEAWOLF,  38_000_000, "Seawolf-Class SSN", "US Navy deep-diving hunter-killer SSN: HY-100 pressure hull, 8 torpedo tubes, extreme acoustic stealth, ultra-quiet pump-jet propulsor."),
+            new Offer(WarClass.SUB_COLUMBIA, 58_000_000, "Columbia-Class SSBN", "US Navy strategic ballistic missile submarine: 16 Trident II D5 SLBM launch tubes, life-of-ship nuclear core, electric-drive pump-jet."),
+            // Eastern (Russia/PLAN) Nuclear Submarines
+            new Offer(WarClass.SUB_YASEN, 28_000_000, "Yasen-M (Project 885M) SSN", "Eastern nuclear cruise missile submarine: 32 Kalibr/Onyx/Zircon VLS cells, 10 torpedo tubes, low-noise titanium-steel hull."),
+            new Offer(WarClass.SUB_093B,  25_000_000, "Type 093B Shang SSN", "Eastern nuclear attack submarine: VLS cruise missile module, shrouded pump-jet propulsor, anechoic acoustic cladding, bow sonar sphere."),
+            new Offer(WarClass.SUB_BOREI, 48_000_000, "Borei-A (Project 955A) SSBN", "Eastern strategic ballistic missile submarine: 16 Bulava SLBM launch tubes, shrouded pump-jet, reinforced Arctic pressure hull."));
     static Offer offer(String id) { for (Offer o : OFFERS) if (o.cls.id.equals(id)) return o; return null; }
 
     // ---------------------------------------------------------------- network
@@ -94,6 +102,15 @@ public final class FleetSale {
         });
         NeoForge.EVENT_BUS.addListener(FleetSale::commands);
         Checks.add("fleet", FleetCheck::run);
+        if (net.indcomplex.shipyard.YardHook.fleet == null) {
+            net.indcomplex.shipyard.YardHook.fleet = new net.indcomplex.shipyard.YardHook.Fleet() {
+                @Override public boolean exists(String id) { return net.indcomplex.shipyard.YardHook.warClass(id) != null; }
+                @Override public boolean deliver(ServerLevel lv, BlockPos at, float yaw, String id, UUID owner) {
+                    WarClass wc = net.indcomplex.shipyard.YardHook.warClass(id);
+                    return wc != null && deliverAt(lv, at, yaw, wc, owner, "") != null;
+                }
+            };
+        }
     }
 
     // ---------------------------------------------------------------- the desk
@@ -111,7 +128,7 @@ public final class FleetSale {
         for (Offer o : OFFERS) {
             CompoundTag c = new CompoundTag();
             c.putString("id", o.cls.id); c.putString("name", o.name); c.putString("text", o.text); c.putLong("price", o.price); c.putString("why", why(p, kiosk, o));
-            c.putString("bloc", o.cls.doctrine.label); c.putString("nation", o.cls.nation);
+            c.putString("bloc", o.cls.doctrine.name()); c.putString("nation", o.cls.nation);
             c.putInt("radar", o.cls.radarRange()); c.putBoolean("stealth", o.cls.rcs < 0.75f);
             c.putString("size", Math.round(o.cls.len) + " x " + Math.round(o.cls.half * 2) + ", hull " + (int) o.cls.hp + ", " + Math.round(o.cls.speed * 20) + " blocks/s");
             l.add(c);
@@ -170,6 +187,9 @@ public final class FleetSale {
         if (ship == null) { a.refund(p.server, o.price, o.name + " not delivered"); return "She could not be delivered. You have your money back."; }
         LAST.put(p, ship);
         return "";
+    }
+    static FleetShip deliverAt(ServerLevel l, BlockPos at, float yaw, WarClass c, UUID owner, String company) {
+        return deliver(l, new Spot(at.getX() + 0.5, at.getY(), at.getZ() + 0.5, yaw, ""), c, owner, company);
     }
     static FleetShip deliver(ServerLevel l, Spot s, WarClass c, UUID owner, String company) {
         if (!(WarShip.forPlayer(l, c, owner, company) instanceof FleetShip ship)) return null;
@@ -276,9 +296,13 @@ public final class FleetSale {
             FleetShip s = nearest(c.getSource());
             return s != null && c.getSource().getPlayerOrException().startRiding(s) ? 1 : fail(c.getSource(), "No big ship here, or she is full.");
         }));
-        // 043 stations: something to shoot at
-        for (boolean fights : new boolean[]{true, false}) ship.then(Commands.literal(fights ? "target" : "hulk").then(Commands.argument("distance", IntegerArgumentType.integer(40, 350)).executes(c -> target(c.getSource(), IntegerArgumentType.getInteger(c, "distance"), "corvette", fights))
-                .then(Commands.argument("class", StringArgumentType.word()).suggests((c, b) -> SharedSuggestionProvider.suggest(List.of("patrol", "corvette", "frigate", "destroyer"), b)).executes(c -> target(c.getSource(), IntegerArgumentType.getInteger(c, "distance"), StringArgumentType.getString(c, "class"), fights)))));
+        ship.then(Commands.literal("hostile").then(Commands.argument("type", StringArgumentType.word()).suggests((c, b) -> SharedSuggestionProvider.suggest(OFFERS.stream().map(o -> o.cls.id), b))
+                .executes(c -> spawnHostile(c.getSource(), StringArgumentType.getString(c, "type"), 0))
+                .then(Commands.argument("distance", IntegerArgumentType.integer(40, 1200))
+                        .executes(c -> spawnHostile(c.getSource(), StringArgumentType.getString(c, "type"), IntegerArgumentType.getInteger(c, "distance"))))));
+        // 043 stations: something to shoot at (supports all 15 modern warships up to 1200 blocks)
+        for (boolean fights : new boolean[]{true, false}) ship.then(Commands.literal(fights ? "target" : "hulk").then(Commands.argument("distance", IntegerArgumentType.integer(40, 1200)).executes(c -> target(c.getSource(), IntegerArgumentType.getInteger(c, "distance"), "cor_c", fights))
+                .then(Commands.argument("class", StringArgumentType.word()).suggests((c, b) -> SharedSuggestionProvider.suggest(OFFERS.stream().map(o -> o.cls.id), b)).executes(c -> target(c.getSource(), IntegerArgumentType.getInteger(c, "distance"), StringArgumentType.getString(c, "class"), fights)))));
         ship.then(Commands.literal("drone").then(Commands.argument("distance", IntegerArgumentType.integer(30, 300)).executes(c -> {
             FleetShip s = nearest(c.getSource());
             if (s == null) return fail(c.getSource(), "No big ship here.");
@@ -303,13 +327,43 @@ public final class FleetSale {
         }));
         e.getDispatcher().register(Commands.literal("indc").requires(s -> s.hasPermission(2)).then(ship));
     }
+    private static int spawnHostile(CommandSourceStack src, String type, int dist) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        ServerPlayer p = src.getPlayerOrException();
+        Offer o = offer(type);
+        if (o == null) return fail(src, "Ships: " + String.join(", ", OFFERS.stream().map(q -> q.cls.id).toList()));
+        ServerLevel lv = p.serverLevel();
+        if (dist > 0) {
+            FleetShip ref = nearest(src);
+            if (ref != null) {
+                WarShip t = ref.ops.place(o.cls, ShipOps.RAIDER, dist, Math.max(40, dist - 80));
+                if (t == null) return fail(src, "No open water at that distance, or the world does not run there.");
+                if (t instanceof FleetShip fs) fs.ops.supply();
+                src.sendSuccess(() -> Component.literal("Hostile " + o.name + " at " + t.getBlockX() + " " + t.getBlockY() + " " + t.getBlockZ() + " (" + (int) t.distanceTo(ref) + " blocks away)."), true);
+                return 1;
+            }
+        }
+        Spot s = spot(lv, p.blockPosition(), o.cls);
+        if (!s.why.isEmpty()) return fail(src, s.why.replace("the harbor master", "you"));
+        WarShip ship = o.cls.fleet != null ? Naval.FLEET_SHIP.get().create(lv) : Naval.WARSHIP.get().create(lv);
+        if (ship == null) return fail(src, "She could not be placed.");
+        ship.init(o.cls, ShipOps.RAIDER);
+        ship.setMissiles(Math.max(4, ShipMissiles.tubes(o.cls)));
+        ship.moveTo(s.x, s.y - o.cls.draft, s.z, s.yaw, 0);
+        ship.setHome(ship.position(), s.yaw);
+        if (!lv.addFreshEntity(ship)) return fail(src, "She could not be placed.");
+        if (ship instanceof FleetShip fs) fs.ops.supply();
+        src.sendSuccess(() -> Component.literal("Hostile " + o.name + " spawned at " + ship.getBlockX() + " " + ship.getBlockY() + " " + ship.getBlockZ()), true);
+        return 1;
+    }
     private static int target(CommandSourceStack c, int dist, String cls, boolean fights) {
         FleetShip s = nearest(c);
         if (s == null) return fail(c, "No big ship here.");
-        WarClass w = WarClass.byId(cls);
-        if (w.player() || w.fleet != null) w = WarClass.CORVETTE;
-        WarShip t = s.ops.place(w, fights ? ShipOps.RAIDER : ShipOps.TARGET, dist, Math.max(30, dist - 60));
+        Offer o = offer(cls);
+        WarClass w = o != null ? o.cls : WarClass.byId(cls);
+        if (w.player()) w = WarClass.COR_C;
+        WarShip t = s.ops.place(w, fights ? ShipOps.RAIDER : ShipOps.TARGET, dist, Math.max(30, dist - 80));
         if (t == null) return fail(c, "No open water at that distance, or the world does not run there. Try a shorter distance.");
+        if (fights && t instanceof FleetShip fs) fs.ops.supply();
         c.sendSuccess(() -> Component.literal((fights ? "Hostile " : "Harmless ") + t.cls().id + " " + (int) t.distanceTo(s) + " blocks away."), true);
         return 1;
     }

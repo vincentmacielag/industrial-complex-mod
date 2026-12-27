@@ -58,6 +58,7 @@ final class Planner {
         final Set<String> jobs = new HashSet<>();                 // jobs it has on its list and that fit
         final Map<String, String> deny = new HashMap<>();         // job -> why this owner may not run it here
         final Map<Item, Integer> stock = new HashMap<>();
+        final List<ItemStack> stockStacks = new ArrayList<>();
         Map<Item, Integer> around;   // 043 share: what lies where this machine's crew can walk to; null = everything does
         int bestGrade() { return Math.max(0, baseGrade - (precision ? 1 : 0) - (luck ? 1 : 0)); }
     }
@@ -203,7 +204,7 @@ final class Planner {
         }
         if (jobs.isEmpty()) { r.missing.merge(item, n, Integer::sum); return; }
         List<Job> own = jobs.stream().filter(j -> net.indcomplex.chips.FabLane.planned(j.id(), net.indcomplex.chips.FabLane.on(),
-                id -> spots.stream().anyMatch(s -> s.jobs.contains(id) && !s.deny.containsKey(id)), id -> held(ledger, id))).toList();
+                id -> spots.stream().anyMatch(s -> s.reachable && s.jobs.contains(id) && !s.deny.containsKey(id)), id -> held(ledger, id))).toList();
         if (!own.isEmpty()) jobs = own;
         if (ledger.smt && held(ledger, "logic_chip") > 0) jobs = jobs.stream().sorted(java.util.Comparator.comparing((Job j) -> !j.id().equals("circuit_board_smt"))).toList();
         jobs = useful(jobs, spots);

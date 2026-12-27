@@ -124,4 +124,68 @@ public final class FactionDoctrine {
     public static String longRangeRadar(String nation) {
         return isEastern(nation) ? net.indcomplex.airdef.AirDef.STOLB_RADAR : net.indcomplex.airdef.AirDef.ARRAY_RADAR;
     }
+
+    /** 043: Real-world bloc-authentic small arms contract list for each country/alliance. */
+    public static String[] smallArms(String nation) {
+        String id = nation == null ? "" : net.indcomplex.world.OldNames.fix(nation.toLowerCase(Locale.ROOT));
+        return switch (id) {
+            case "valemont" -> new String[]{
+                    "indcomplex:carbine", "indcomplex:battle_rifle", "indcomplex:light_machine_gun",
+                    "indcomplex:service_pistol", "indcomplex:combat_shotgun", "indcomplex:bolt_sniper",
+                    "indcomplex:anti_materiel_rifle", "indcomplex:grenade_launcher", "indcomplex:rail_rifle",
+                    "indcomplex:frag_grenade"
+            };
+            case "sunreach", "verdant" -> new String[]{
+                    "indcomplex:battle_rifle", "indcomplex:carbine", "indcomplex:bullpup_rifle",
+                    "indcomplex:smg", "indcomplex:light_machine_gun", "indcomplex:bolt_sniper",
+                    "indcomplex:service_pistol", "indcomplex:combat_shotgun", "indcomplex:grenade_launcher",
+                    "indcomplex:frag_grenade"
+            };
+            case "tarnfell" -> new String[]{
+                    "indcomplex:bullpup_rifle", "indcomplex:smg", "indcomplex:bolt_sniper",
+                    "indcomplex:service_pistol", "indcomplex:carbine", "indcomplex:frag_grenade"
+            };
+            case "ostrand", "kaldera" -> new String[]{
+                    "indcomplex:assault_rifle", "indcomplex:marksman_rifle", "indcomplex:rpg_launcher",
+                    "indcomplex:light_machine_gun", "indcomplex:shotgun", "indcomplex:heavy_revolver",
+                    "indcomplex:bolt_sniper", "indcomplex:frag_grenade"
+            };
+            case "ironhaven" -> new String[]{
+                    "indcomplex:assault_rifle", "indcomplex:bullpup_rifle", "indcomplex:marksman_rifle",
+                    "indcomplex:rpg_launcher", "indcomplex:light_machine_gun", "indcomplex:service_pistol",
+                    "indcomplex:frag_grenade"
+            };
+            default -> new String[]{ // brinehold, red_mesa, saltmarsh: regional mix
+                    "indcomplex:assault_rifle", "indcomplex:carbine", "indcomplex:battle_rifle",
+                    "indcomplex:marksman_rifle", "indcomplex:smg", "indcomplex:shotgun",
+                    "indcomplex:rpg_launcher", "indcomplex:service_pistol", "indcomplex:frag_grenade"
+            };
+        };
+    }
+
+    /** Standard-issue rifle carried by a nation's armed Soldier entities. */
+    public static net.indcomplex.defense.GunType soldierWeapon(String nation, String role, int seed) {
+        String id = nation == null ? "" : net.indcomplex.world.OldNames.fix(nation.toLowerCase(Locale.ROOT));
+        int k = Math.floorMod(seed, 10);
+        return switch (id) {
+            case "valemont" -> k < 5 ? net.indcomplex.defense.GunType.CARBINE
+                    : k < 8 ? net.indcomplex.defense.GunType.RIFLE
+                    : net.indcomplex.defense.GunType.LMG;
+            case "sunreach", "verdant" -> k < 5 ? net.indcomplex.defense.GunType.RIFLE
+                    : k < 8 ? net.indcomplex.defense.GunType.CARBINE
+                    : net.indcomplex.defense.GunType.BULLPUP;
+            case "tarnfell" -> k < 6 ? net.indcomplex.defense.GunType.BULLPUP
+                    : k < 8 ? net.indcomplex.defense.GunType.SMG
+                    : net.indcomplex.defense.GunType.CARBINE;
+            case "ostrand", "kaldera" -> k < 7 ? net.indcomplex.defense.GunType.ASSAULT
+                    : k < 9 ? net.indcomplex.defense.GunType.DMR
+                    : net.indcomplex.defense.GunType.LMG;
+            case "ironhaven" -> k < 6 ? net.indcomplex.defense.GunType.ASSAULT
+                    : k < 9 ? net.indcomplex.defense.GunType.BULLPUP
+                    : net.indcomplex.defense.GunType.DMR;
+            default -> k < 4 ? net.indcomplex.defense.GunType.ASSAULT
+                    : k < 7 ? net.indcomplex.defense.GunType.CARBINE
+                    : net.indcomplex.defense.GunType.RIFLE;
+        };
+    }
 }

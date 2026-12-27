@@ -86,7 +86,9 @@ public final class PatrolData extends SavedData {
         public String facilityId = "";
         public String facilityName = "Facility";
         public BlockPos homePos = BlockPos.ZERO;
+        public BlockPos lastPos = null;
         public int radius = 24;
+        public boolean pinnedPost = false;
         public Posture posture = Posture.PERIMETER_PATROL;
         public Roe roe = Roe.DEFEND_ONLY;
         public long dailyWage = 2_400L;
@@ -106,7 +108,9 @@ public final class PatrolData extends SavedData {
             t.putString("facId", facilityId);
             t.putString("facName", facilityName);
             t.putLong("home", homePos.asLong());
+            if (lastPos != null) t.putLong("last", lastPos.asLong());
             t.putInt("rad", radius);
+            t.putBoolean("pin", pinnedPost);
             t.putString("post", posture.name());
             t.putString("roe", roe.name());
             t.putLong("wage", dailyWage);
@@ -126,7 +130,9 @@ public final class PatrolData extends SavedData {
             v.facilityId = t.getString("facId");
             v.facilityName = t.getString("facName");
             v.homePos = BlockPos.of(t.getLong("home"));
-            v.radius = Math.max(10, t.getInt("rad"));
+            if (t.contains("last")) v.lastPos = BlockPos.of(t.getLong("last"));
+            v.radius = Math.max(8, t.getInt("rad"));
+            v.pinnedPost = t.getBoolean("pin");
             v.posture = Posture.byName(t.getString("post"));
             v.roe = Roe.byName(t.getString("roe"));
             v.dailyWage = Math.max(500L, t.getLong("wage"));

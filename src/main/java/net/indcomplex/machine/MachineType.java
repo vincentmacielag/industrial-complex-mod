@@ -120,6 +120,10 @@ public enum MachineType {
     HEAVY_VEHICLE_LINE("heavy_vehicle_line", "Heavy Vehicle Line", 14, 6, 6, Kind.ARMORLINE, 4, 1.0f, 320000, 1),
     GUN_BARREL_LINE("gun_barrel_line", "Gun Barrel Line", 9, 3, 3, Kind.BARREL, 3, 1.0f, 110000, 1),
     OPTICS_CLEAN_ROOM("optics_clean_room", "Optics Clean Room", 6, 5, 4, Kind.OPTICS, 3, 1.0f, 160000, 1),
+    // 043 nuclear_sub: specialized nuclear submarine construction machines
+    MARINE_REACTOR_CELL("marine_reactor_cell", "Marine Reactor Assembly Bay", 4, 3, 4, Kind.MARINE_REACTOR, 4, 1.0f, 3200000, 1),
+    ANECHOIC_HULL_BAY("anechoic_hull_bay", "Anechoic Pressure Hull Bay", 4, 3, 4, Kind.ANECHOIC_HULL, 4, 1.0f, 2400000, 1),
+    PROPULSOR_MILL("propulsor_mill", "Pump-Jet Propulsor Mill", 3, 3, 3, Kind.PROPULSOR, 4, 1.0f, 1850000, 1),
     ;
 
     public enum Kind { TURNING, MILLING, LASER, ASSEMBLY, LAYUP, CURING, PRINT, SPECIAL,
@@ -140,6 +144,8 @@ public enum MachineType {
         GANTRY, NAVAL,
         // 043 defense_industry
         ARMORLINE, BARREL, OPTICS,
+        // 043 nuclear_sub
+        MARINE_REACTOR, ANECHOIC_HULL, PROPULSOR,
         ;
         public boolean production() { return this != SPECIAL; }
         public boolean cutsWithInsert() { return this == TURNING || this == MILLING; } }

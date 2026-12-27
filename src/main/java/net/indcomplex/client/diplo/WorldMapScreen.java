@@ -87,7 +87,7 @@ public class WorldMapScreen extends Screen {
         if (act.visible) act.setMessage(Component.literal(font.width(p.button) <= sideW - 6 ? p.button : font.plainSubstrByWidth(p.button, sideW - 12) + ".."));
         clear.visible = DiploClient.hasTarget();
         int bottom = height - 4;
-        if (p != null) bottom = act.visible ? height - 53 : height - 37;
+        if (p != null) bottom = height - 53;
         else if (clear.visible) bottom = height - 21;
         listH = Math.max(12, bottom - listY);
         rows.clear();
@@ -111,16 +111,26 @@ public class WorldMapScreen extends Screen {
             for (MapData.Layer l : MapData.layers()) if (!l.id.equals(MapLayers.TOWNS)) layerRow(l.id, l.name, l.icon, l.color, l.on(), l.on() ? l.marks.size() : -1);
             note("Click a row to show or hide it. Click a place on the map for details.", NationsScreen.DIM);
             ListTag ns = nations();
-            if (!ns.isEmpty()) note("Nations", NationsScreen.TEXT);
+            if (!ns.isEmpty()) note("Nations (click to jump)", NationsScreen.TEXT);
             for (int i = 0; i < ns.size(); i++) {
                 CompoundTag n = ns.getCompound(i); String id = n.getString("id");
                 int col = id.equals("dust_reckoning") ? 0xFF7F1D1D : n.getInt("color") | 0xFF000000;
+                String baseName = id.equals("dust_reckoning") ? "Insurgents" : n.getString("name");
+                String tag = id.equals("dust_reckoning") ? "" : " [" + NationsMapView.blocTag(id) + "]";
+                int tagCol = id.equals("dust_reckoning") ? NationsScreen.DIM : NationsMapView.blocColor(id);
+                int cx = n.contains("cx") ? n.getInt("cx") : 0, cz = n.contains("cz") ? n.getInt("cz") : 0;
+                boolean hasPos = n.contains("cx");
                 List<MapDetails.Line> ls = new ArrayList<>();
-                MapDetails.wrap(font, ls, id.equals("dust_reckoning") ? "Insurgents" : n.getString("name"), tw - 12, NationsScreen.TEXT);
-                rows.add(new Row(ls.size() * 10, (g, x, y) -> {
+                MapDetails.wrap(font, ls, baseName + tag, tw - 12, NationsScreen.TEXT);
+                rows.add(new Row(ls.size() * 10 + 1, (g, x, y) -> {
                     g.fill(x + 1, y + 1, x + 8, y + 8, col);
-                    for (int k = 0; k < ls.size(); k++) g.drawString(font, ls.get(k).text(), x + 12, y + k * 10, NationsScreen.TEXT, false);
-                }, null));
+                    if (ls.size() == 1 && !tag.isEmpty()) {
+                        g.drawString(font, baseName, x + 12, y, NationsScreen.TEXT, false);
+                        g.drawString(font, tag, x + 12 + font.width(baseName), y, tagCol, false);
+                    } else {
+                        for (int k = 0; k < ls.size(); k++) g.drawString(font, ls.get(k).text(), x + 12, y + k * 10, NationsScreen.TEXT, false);
+                    }
+                }, hasPos ? () -> { mv.centreOn(cx, cz, 3.0); } : null));
             }
         }
         scroll = Math.max(0, Math.min(scroll, total() - listH));
@@ -202,12 +212,13 @@ public class WorldMapScreen extends Screen {
             if (button == 0) { onMap = true; downX = mx; downY = my; setFocused(null); }
             return true;
         }
+        if (super.mouseClicked(mx, my, button)) return true;
         if (mx >= sideX && mx < sideX + sideW && my >= listY && my < listY + listH) {
             double y = listY - scroll;
             for (Row r : rows) { if (my >= y && my < y + r.h()) { if (r.click() != null) r.click().run(); return true; } y += r.h(); }
             return true;
         }
-        return super.mouseClicked(mx, my, button);
+        return false;
     }
     @Override public boolean keyPressed(int key, int scan, int mods) {
         if (!(search != null && search.isFocused()) && DiploClient.MAP_KEY != null && DiploClient.MAP_KEY.matches(key, scan)) { onClose(); return true; }

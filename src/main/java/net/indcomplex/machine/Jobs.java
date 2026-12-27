@@ -47,6 +47,7 @@ public final class Jobs {
     public static Job site(Job job) {
         if (BY_ID.put(job.id(), job) != null) throw new IllegalStateException("Duplicate job " + job.id());
         SITE.add(job.id());
+        CACHE.clear();
         maker = null;
         return job;
     }

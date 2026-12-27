@@ -114,13 +114,26 @@ public final class AegisAshoreNet {
         t.put("stations", stations);
 
         ListTag claims = new ListTag();
+        net.indcomplex.map.NationMap nmap = null;
+        try { nmap = net.indcomplex.map.NationMap.get(); } catch (Exception ignored) {}
         for (Claim c : PropertyData.get(lv).deeds) {
             if (!c.isMember(sp.getUUID())) continue;
             CompoundTag cl = new CompoundTag();
+            int cx = (c.x0 + c.x1) / 2, cz = (c.z0 + c.z1) / 2;
+            String nat = "";
+            if (nmap != null) {
+                String nid = nmap.nationAt(cx, cz);
+                if (nid != null && !nid.isEmpty()) {
+                    var n = net.indcomplex.factions.Nation.get(nid);
+                    nat = n != null ? n.name() : nid;
+                }
+            }
+            String label = !c.business.isEmpty() ? c.business : ("Plot #" + c.id);
+            if (!nat.isEmpty()) label = label + " — " + nat;
             cl.putInt("id", c.id);
-            cl.putString("name", c.business.isEmpty() ? "Land #" + c.id : c.business);
-            cl.putInt("x", (c.x0 + c.x1) / 2);
-            cl.putInt("z", (c.z0 + c.z1) / 2);
+            cl.putString("name", label);
+            cl.putInt("x", cx);
+            cl.putInt("z", cz);
             cl.putInt("w", c.x1 - c.x0 + 1);
             cl.putInt("d", c.z1 - c.z0 + 1);
             cl.putBoolean("coastal", AegisAshoreBuilder.isCoastal(lv, c));

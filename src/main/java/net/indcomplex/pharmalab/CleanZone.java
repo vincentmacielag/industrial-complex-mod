@@ -9,6 +9,7 @@
 package net.indcomplex.pharmalab;
 
 import net.indcomplex.machine.MachineType;
+import net.indcomplex.machine.Multiblock;
 import net.indcomplex.machine.ProductionMachineBlockEntity;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
@@ -17,6 +18,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
 
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
@@ -43,7 +45,7 @@ public final class CleanZone {
         long now = be.getLevel().getGameTime();
         long[] c = SEEN.get(be);
         if (c == null || now < c[0] - KEEP || now >= c[0]) {
-            c = new long[]{now + KEEP, problem(be.getLevel(), be.getBlockPos(), t.h) == null ? 0 : 1};
+            c = new long[]{now + KEEP, problem(be) == null ? 0 : 1};
             SEEN.put(be, c);
         }
         return c[1] != 0;
@@ -51,27 +53,73 @@ public final class CleanZone {
 
     public static String scanner(ProductionMachineBlockEntity be) {
         if (be.machineType() != MachineType.EUV_SCANNER || !blocked(be)) return null;
+        Level lv = be.getLevel();
+        if (lv == null) return null;
         BlockPos c = be.getBlockPos();
-        for (int cx = c.getX() - RANGE >> 4; cx <= c.getX() + RANGE >> 4; cx++) for (int cz = c.getZ() - RANGE >> 4; cz <= c.getZ() + RANGE >> 4; cz++) if (!be.getLevel().hasChunk(cx, cz)) return null;
-        String why = problem(be.getLevel(), c, be.machineType().h);
+        int minX = c.getX(), maxX = c.getX(), minZ = c.getZ(), maxZ = c.getZ();
+        for (BlockPos p : Multiblock.cells(c, be.facing(), be.machineType())) {
+            if (p.getX() < minX) minX = p.getX();
+            if (p.getX() > maxX) maxX = p.getX();
+            if (p.getZ() < minZ) minZ = p.getZ();
+            if (p.getZ() > maxZ) maxZ = p.getZ();
+        }
+        for (int cx = (minX - RANGE) >> 4; cx <= (maxX + RANGE) >> 4; cx++)
+            for (int cz = (minZ - RANGE) >> 4; cz <= (maxZ + RANGE) >> 4; cz++)
+                if (!lv.hasChunk(cx, cz)) return null;
+        String why = problem(be);
         return why == null ? null : "The " + be.machineType().display + " cannot start: " + why;
     }
 
     /** Forget the kept answer (checks, and after a player changes the room). */
     static void forget() { SEEN.clear(); }
 
+    /** null = clean; else what is missing, in plain words. Checks air units within RANGE of the full multiblock footprint. */
+    static String problem(ProductionMachineBlockEntity be) {
+        Level level = be.getLevel();
+        if (level == null) return null;
+        BlockPos pos = be.getBlockPos();
+        boolean roof = level.getHeight(Heightmap.Types.MOTION_BLOCKING, pos.getX(), pos.getZ()) > pos.getY() + be.machineType().h;
+        boolean air = airUnitNear(be);
+        return formatProblem(roof, air);
+    }
+
     /** null = clean; else what is missing, in plain words. */
     static String problem(Level level, BlockPos pos, int height) {
+        if (level.getBlockEntity(pos) instanceof ProductionMachineBlockEntity be) return problem(be);
         boolean roof = level.getHeight(Heightmap.Types.MOTION_BLOCKING, pos.getX(), pos.getZ()) > pos.getY() + height;
         boolean air = airUnitNear(level, pos);
+        return formatProblem(roof, air);
+    }
+
+    private static String formatProblem(boolean roof, boolean air) {
         if (roof && air) return null;
         if (!roof && !air) return "no roof above it and no GMP Air Unit within " + RANGE + " blocks";
         return !roof ? "no roof above it" : "no GMP Air Unit within " + RANGE + " blocks";
     }
 
+    private static boolean airUnitNear(ProductionMachineBlockEntity be) {
+        Level level = be.getLevel();
+        if (level == null) return false;
+        BlockPos c = be.getBlockPos();
+        int minX = c.getX(), maxX = c.getX(), minY = c.getY(), maxY = c.getY(), minZ = c.getZ(), maxZ = c.getZ();
+        List<BlockPos> cells = Multiblock.cells(c, be.facing(), be.machineType());
+        for (BlockPos p : cells) {
+            if (p.getX() < minX) minX = p.getX();
+            if (p.getY() < minY) minY = p.getY();
+            if (p.getZ() < minZ) minZ = p.getZ();
+            if (p.getX() > maxX) maxX = p.getX();
+            if (p.getY() > maxY) maxY = p.getY();
+            if (p.getZ() > maxZ) maxZ = p.getZ();
+        }
+        return airUnitInBox(level, minX - RANGE, maxX + RANGE, minY - RANGE, maxY + RANGE, minZ - RANGE, maxZ + RANGE);
+    }
+
     private static boolean airUnitNear(Level level, BlockPos c) {
-        int x0 = c.getX() - RANGE, x1 = c.getX() + RANGE, z0 = c.getZ() - RANGE, z1 = c.getZ() + RANGE;
-        int y0 = Math.max(level.getMinBuildHeight(), c.getY() - RANGE), y1 = Math.min(level.getMaxBuildHeight() - 1, c.getY() + RANGE);
+        return airUnitInBox(level, c.getX() - RANGE, c.getX() + RANGE, c.getY() - RANGE, c.getY() + RANGE, c.getZ() - RANGE, c.getZ() + RANGE);
+    }
+
+    private static boolean airUnitInBox(Level level, int x0, int x1, int y0Raw, int y1Raw, int z0, int z1) {
+        int y0 = Math.max(level.getMinBuildHeight(), y0Raw), y1 = Math.min(level.getMaxBuildHeight() - 1, y1Raw);
         for (int cx = x0 >> 4; cx <= x1 >> 4; cx++) for (int cz = z0 >> 4; cz <= z1 >> 4; cz++) {
             if (!level.hasChunk(cx, cz)) continue;
             LevelChunk ch = level.getChunk(cx, cz);

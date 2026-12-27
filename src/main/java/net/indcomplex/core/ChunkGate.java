@@ -18,6 +18,8 @@ import java.util.Comparator;
 public final class ChunkGate {
     /** Tickets expire 60 s after the last ready() call, so nothing stays loaded if a build fails or is abandoned. */
     private static final TicketType<ChunkPos> TICKET = TicketType.create("indcomplex_build", Comparator.comparingLong(ChunkPos::toLong), 1200);
+    /** Short remote-UI access ticket (10 s) so tablet actions on distant owned facilities never fail with "not loaded". */
+    private static final TicketType<ChunkPos> BRIEF = TicketType.create("indcomplex_brief", Comparator.comparingLong(ChunkPos::toLong), 200);
 
     private ChunkGate() { }
 
@@ -34,6 +36,14 @@ public final class ChunkGate {
     }
     public static boolean hasBlock(net.minecraft.world.level.Level lv, int x, int z) { return hasChunk(lv, x >> 4, z >> 4); }
     public static boolean has(net.minecraft.world.level.Level lv, net.minecraft.core.BlockPos p) { return !lv.isOutsideBuildHeight(p) && hasChunk(lv, p.getX() >> 4, p.getZ() >> 4); }
+
+    /** Briefly loads a distant owned chunk (radius 2, 10 s ticket) so remote tablet actions work seamlessly. */
+    public static boolean loadBriefly(ServerLevel lv, net.minecraft.core.BlockPos p) {
+        if (lv == null || p == null || lv.isOutsideBuildHeight(p)) return false;
+        ChunkPos cp = new ChunkPos(p);
+        lv.getChunkSource().addRegionTicket(BRIEF, cp, 2, cp);
+        return lv.getChunk(cp.x, cp.z) != null;
+    }
 
     public static boolean ready(ServerLevel lv, int x1, int z1, int x2, int z2) {
         var cs = lv.getChunkSource();

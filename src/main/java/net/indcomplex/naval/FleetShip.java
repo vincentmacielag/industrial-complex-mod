@@ -8,6 +8,8 @@
  */
 package net.indcomplex.naval;
 
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.syncher.EntityDataAccessor;
@@ -16,6 +18,7 @@ import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -23,6 +26,7 @@ import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -40,18 +44,24 @@ public class FleetShip extends WarShip {
     private static final EntityDataAccessor<CompoundTag> HANGAR_VIS = SynchedEntityData.defineId(FleetShip.class, EntityDataSerializers.COMPOUND_TAG);
     private static final EntityDataAccessor<Float> DC_DRAFT = SynchedEntityData.defineId(FleetShip.class, EntityDataSerializers.FLOAT);
     private static final EntityDataAccessor<Float> DC_LIST = SynchedEntityData.defineId(FleetShip.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Float> SUB_DEPTH = SynchedEntityData.defineId(FleetShip.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Float> TARGET_DEPTH = SynchedEntityData.defineId(FleetShip.class, EntityDataSerializers.FLOAT);
+    private static final EntityDataAccessor<Boolean> ACTIVE_SONAR = SynchedEntityData.defineId(FleetShip.class, EntityDataSerializers.BOOLEAN);
     private static final double REACH = 6;
     public static final int SEATS = 8;
     /** Set by the client while its player looks through the gun sight. */
     public static boolean sight;
     public final ShipOps ops = new ShipOps(this);
     public final net.indcomplex.naval.inside.Inside inside = new net.indcomplex.naval.inside.Inside(this);
-    public long inDoors() { return entityData.get(IN_DOORS); }
-    public void inDoors(long bits) { entityData.set(IN_DOORS, bits); }
-    public int crewVis() { return entityData.get(CREW_VIS); }
-    public void crewVis(int bits) { entityData.set(CREW_VIS, bits); }
-    public CompoundTag inSeats() { return entityData.get(IN_SEATS); }
-    public void inSeats(CompoundTag t) { entityData.set(IN_SEATS, t); }
+    @Override public net.indcomplex.naval.inside.Inside inside() { return inside; }
+    @Override public float insideLength() { return fleet().length; }
+    @Override public float insideHeight() { return fleet().height; }
+    @Override public long inDoors() { return entityData.get(IN_DOORS); }
+    @Override public void inDoors(long bits) { entityData.set(IN_DOORS, bits); }
+    @Override public int crewVis() { return entityData.get(CREW_VIS); }
+    @Override public void crewVis(int bits) { entityData.set(CREW_VIS, bits); }
+    @Override public CompoundTag inSeats() { return entityData.get(IN_SEATS); }
+    @Override public void inSeats(CompoundTag t) { entityData.set(IN_SEATS, t); }
     /** Whoever has a station stands at it. */
     @Override public boolean shouldRiderSit() { return !inside.on(); }
 
@@ -60,6 +70,9 @@ public class FleetShip extends WarShip {
     private float rudder;
     private List<ShipBase> near = List.of();
     private int nearIn;
+    private boolean emergencyBlow;
+    private float seabedClearance = 40f;
+    private float divePitch, divePitchO;
 
     public FleetShip(EntityType<? extends FleetShip> type, Level level) { super(type, level); }
 
@@ -69,10 +82,35 @@ public class FleetShip extends WarShip {
         super.defineSynchedData(b);
         b.define(DOORS, 0).define(DOORS_HI, 0).define(LIDS, 0L).define(AIR, -1).define(FIRES, 0)
                 .define(IN_DOORS, 0L).define(CREW_VIS, 0).define(IN_SEATS, new CompoundTag())
-                .define(HANGAR_VIS, new CompoundTag()).define(DC_DRAFT, 0f).define(DC_LIST, 0f);
+                .define(HANGAR_VIS, new CompoundTag()).define(DC_DRAFT, 0f).define(DC_LIST, 0f)
+                .define(SUB_DEPTH, 0f).define(TARGET_DEPTH, 0f).define(ACTIVE_SONAR, false);
     }
-    @Override protected void addAdditionalSaveData(CompoundTag t) { super.addAdditionalSaveData(t); t.putInt("Doors", entityData.get(DOORS)); int hi = entityData.get(DOORS_HI); if (hi != 0) t.putInt("DoorsHi", hi); t.putLong("Lids", lids()); ops.save(t); inside.save(t); }
-    @Override protected void readAdditionalSaveData(CompoundTag t) { super.readAdditionalSaveData(t); entityData.set(DOORS, t.getInt("Doors")); entityData.set(DOORS_HI, t.getInt("DoorsHi")); entityData.set(LIDS, t.getLong("Lids")); ops.load(t); inside.load(t); }
+    @Override protected void addAdditionalSaveData(CompoundTag t) {
+        super.addAdditionalSaveData(t);
+        t.putInt("Doors", entityData.get(DOORS));
+        int hi = entityData.get(DOORS_HI);
+        if (hi != 0) t.putInt("DoorsHi", hi);
+        t.putLong("Lids", lids());
+        if (cls().isSub()) {
+            t.putFloat("SubDepth", subDepth());
+            t.putFloat("TargetDepth", targetDepth());
+        }
+        if (activeSonar()) t.putBoolean("ActiveSonar", true);
+        ops.save(t);
+        inside.save(t);
+    }
+    @Override protected void readAdditionalSaveData(CompoundTag t) {
+        super.readAdditionalSaveData(t);
+        entityData.set(DOORS, t.getInt("Doors"));
+        entityData.set(DOORS_HI, t.getInt("DoorsHi"));
+        entityData.set(LIDS, t.getLong("Lids"));
+        int maxD = cls().maxDiveDepth();
+        entityData.set(SUB_DEPTH, Mth.clamp(t.getFloat("SubDepth"), 0f, maxD));
+        entityData.set(TARGET_DEPTH, Mth.clamp(t.getFloat("TargetDepth"), 0f, maxD));
+        entityData.set(ACTIVE_SONAR, t.getBoolean("ActiveSonar"));
+        ops.load(t);
+        inside.load(t);
+    }
 
     // ---------------------------------------------------------------- shape
     @Override public ShipGeo geo() {
@@ -99,6 +137,21 @@ public class FleetShip extends WarShip {
     void setHangarVis(CompoundTag t) { entityData.set(HANGAR_VIS, t); }
     public CompoundTag hangarVis() { return entityData == null ? new CompoundTag() : entityData.get(HANGAR_VIS); }
     void setDcState(float extraDraft, float listDeg) { entityData.set(DC_DRAFT, extraDraft); entityData.set(DC_LIST, listDeg); }
+
+    // ---------------------------------------------------------------- submarine ballast, depth & sonar state
+    public float subDepth() { return entityData == null ? 0f : entityData.get(SUB_DEPTH); }
+    public float targetDepth() { return entityData == null ? 0f : entityData.get(TARGET_DEPTH); }
+    public boolean activeSonar() { return entityData != null && entityData.get(ACTIVE_SONAR); }
+    public boolean submerged() { return cls().isSub() && subDepth() > 2.5f; }
+    public boolean atPeriscopeDepth() { return cls().isSub() && subDepth() > 2.5f && subDepth() <= 7.0f; }
+    public float seabedClearance() { return seabedClearance; }
+    public void setTargetDepth(float depth, boolean blow) {
+        if (!cls().isSub()) return;
+        float clamped = Mth.clamp(depth, 0f, cls().maxDiveDepth());
+        entityData.set(TARGET_DEPTH, clamped);
+        emergencyBlow = blow && clamped <= 0.1f;
+    }
+    public void setActiveSonar(boolean on) { entityData.set(ACTIVE_SONAR, on); }
 
     /** Offline protection (PLAN_FLEET #6): while owner & company are offline and nobody is aboard, ship cannot be sunk. */
     public boolean offlineProtected() {
@@ -132,6 +185,69 @@ public class FleetShip extends WarShip {
     @Override public double turnRate() { return super.turnRate() * (ops == null ? 1.0 : ops.dc.steerFactor()); }
     @Override protected double draft() { return super.draft() + (entityData == null ? 0.0 : entityData.get(DC_DRAFT)); }
     @Override public float extraRoll(float pt) { return super.extraRoll(pt) + (entityData == null ? 0f : entityData.get(DC_LIST)); }
+    @Override public float extraPitch(float pt) { return super.extraPitch(pt) + Mth.lerp(pt, divePitchO, divePitch); }
+
+    @Override protected double surfaceAt(double x, double z) {
+        if (!cls().isSub()) return super.surfaceAt(x, z);
+        int bx = Mth.floor(x), bz = Mth.floor(z);
+        if (level() instanceof ServerLevel sl && sl.getChunkSource().getChunkNow(bx >> 4, bz >> 4) == null) return Double.NaN;
+        int y = Mth.floor(getY() + cls().draft + 1.5);
+        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos(bx, y, bz);
+        for (int i = 0; i < 12; i++) {
+            FluidState fs = level().getFluidState(p);
+            if (fs.is(FluidTags.WATER)) {
+                int guard = 0;
+                int limit = cls().maxDiveDepth() + 28;
+                while (guard++ < limit && level().getFluidState(p.above()).is(FluidTags.WATER)) p.move(0, 1, 0);
+                return p.getY() + level().getFluidState(p).getHeight(level(), p);
+            }
+            p.move(0, -1, 0);
+        }
+        return Double.NaN;
+    }
+
+    /** Probes seabed clearance under keel so a diving submarine never clips into the ocean floor or shallow ports. */
+    private float waterClearance(double surfY) {
+        double r = getYRot() * Mth.DEG_TO_RAD, sx = -Math.sin(r), sz = Math.cos(r);
+        double h = halfLength() * 0.45;
+        int probeMax = cls().maxDiveDepth() + (int) Math.ceil(draft()) + 8;
+        int minCol = probeMax;
+        boolean anyLoaded = false;
+        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+        for (int k = -1; k <= 1; k++) {
+            int bx = Mth.floor(getX() + sx * h * k), bz = Mth.floor(getZ() + sz * h * k);
+            if (level() instanceof ServerLevel sl && sl.getChunkSource().getChunkNow(bx >> 4, bz >> 4) == null) continue;
+            anyLoaded = true;
+            p.set(bx, Mth.floor(surfY - 0.5), bz);
+            int col = 0;
+            while (col < probeMax && p.getY() > level().getMinBuildHeight()) {
+                if (!level().getFluidState(p).is(FluidTags.WATER) || level().getBlockState(p).blocksMotion()) break;
+                col++;
+                p.move(0, -1, 0);
+            }
+            if (col < minCol) minCol = col;
+        }
+        if (!anyLoaded) return cls().maxDiveDepth();
+        float safeMax = Math.max(0f, (float) (minCol - draft() - 1.5));
+        seabedClearance = Math.max(0f, (float) (minCol - draft() - subDepth()));
+        return Math.min(cls().maxDiveDepth(), safeMax);
+    }
+
+    @Override protected double targetY() {
+        if (!cls().isSub()) return super.targetY();
+        double c = surfaceAt(getX(), getZ());
+        if (Double.isNaN(c)) return Double.NaN;
+        double sx = -Math.sin(getYRot() * Mth.DEG_TO_RAD), sz = Math.cos(getYRot() * Mth.DEG_TO_RAD);
+        double h = halfLength() * 0.5, sum = c;
+        int n = 1;
+        double f = surfaceAt(getX() + sx * h, getZ() + sz * h), b = surfaceAt(getX() - sx * h, getZ() - sz * h);
+        if (!Double.isNaN(f)) { sum += f; n++; }
+        if (!Double.isNaN(b)) { sum += b; n++; }
+        double surf = sum / n;
+        float maxSafe = waterClearance(surf);
+        float effDepth = Math.min(subDepth(), maxSafe);
+        return surf - draft() - effDepth;
+    }
     /** Eye of the gun sight: just over the barrel, in front of the gun house. */
     public Vec3 gunEye() { for (float[] g : fleet().guns) if (g[0] == 0) return DeckPhysics.world(this, g[1], g[2] + 1.5, g[3] + 0.6); return position().add(0, 12, 0); }
     double way() { return speed(); }
@@ -151,7 +267,8 @@ public class FleetShip extends WarShip {
         return switch (i) {
             case 7 -> new float[]{4.5f, e[1], e[2] - 0.3f};
             case 8 -> new float[]{-5.6f, e[1], e[2] - 0.3f};
-            default -> new float[]{5.6f, e[1], e[2] - 0.3f};
+            case 9 -> new float[]{5.6f, e[1], e[2] - 0.3f};
+            default -> new float[]{-6.7f, e[1], e[2] - 0.3f};
         };
     }
     private Vec3 exit() { float[] e = fleet().exit; return DeckPhysics.world(this, e[0], e[1] + 0.05, e[2]); }
@@ -257,7 +374,9 @@ public class FleetShip extends WarShip {
         if (!wet) turn = 0;
         if (Math.abs(turn) > 1e-4) { setYRot(was + turn); if (blocked(getX(), getZ(), getYRot(), was)) { setYRot(was); turn = 0; } }
         turnVis = turn;
-        double r = getYRot() * Mth.DEG_TO_RAD, vy = wet ? Mth.clamp((target - getY()) * 0.2, -0.2, 0.2) : Math.max(-0.5, (getDeltaMovement().y - 0.06) * 0.98);
+        double r = getYRot() * Mth.DEG_TO_RAD;
+        double maxVy = cls().isSub() ? (emergencyBlow ? 0.52 : 0.25) : 0.2;
+        double vy = wet ? Mth.clamp((target - getY()) * (cls().isSub() ? 0.28 : 0.2), -maxVy, maxVy) : Math.max(-0.5, (getDeltaMovement().y - 0.06) * 0.98);
         setDeltaMovement(-Math.sin(r) * s, vy, Math.cos(r) * s);
     }
     private double room(int dir, double s) {
@@ -301,11 +420,81 @@ public class FleetShip extends WarShip {
 
     @Override public void tick() {
         nearIn--;
-        if (!level().isClientSide && !sinking() && owned()) ops.tick();
+        if (!level().isClientSide && !sinking()) {
+            if (cls().isSub()) subServerTick();
+            if (owned()) ops.tick();
+        }
         super.tick();
         inside.tick();
         if (!(level() instanceof ServerLevel l) || isRemoved()) return;
         if (tickCount % 100 == 1 && owned() && !sinking()) FleetData.get(l.getServer()).seen(this);
+    }
+
+    private void subServerTick() {
+        double surf = surfaceAt(getX(), getZ());
+        float maxSafe = Double.isNaN(surf) ? 0f : waterClearance(surf);
+        float want = Math.min(targetDepth(), maxSafe);
+        float cur = subDepth();
+        float rate = emergencyBlow ? 0.45f : 0.18f;
+        float next = cur + Mth.clamp(want - cur, -rate, rate);
+        if (Math.abs(next - cur) > 1e-4f) {
+            entityData.set(SUB_DEPTH, next);
+            if (level() instanceof ServerLevel sl && (emergencyBlow || tickCount % 4 == 0)) {
+                int cnt = emergencyBlow ? 12 : 4;
+                NavalWar.fx(sl, ParticleTypes.BUBBLE_COLUMN_UP, getX(), getY() + cls().deck, getZ(), cnt, cls().half * 0.6, 0.4, cls().len * 0.25, 0.06);
+                if (emergencyBlow && !Double.isNaN(surf) && next < 6.0f) {
+                    NavalWar.fx(sl, ParticleTypes.SPLASH, getX(), surf + 0.3, getZ(), 16, cls().half, 0.4, cls().len * 0.3, 0.2);
+                }
+            }
+        }
+        if (emergencyBlow && next <= 0.2f) emergencyBlow = false;
+        // Guarantee dry breathing air for everyone aboard or walking inside submarine compartments (even when surfaced!)
+        if (level() instanceof ServerLevel sl) {
+            for (var e : getPassengers()) if (e instanceof LivingEntity le) le.setAirSupply(le.getMaxAirSupply());
+            double rad = insideLength() * 0.55 + 2.0;
+            boolean anyPlayer = false;
+            for (Player p : sl.getEntitiesOfClass(Player.class, new AABB(getX() - rad, getY() - 2, getZ() - rad, getX() + rad, getY() + insideHeight() + 2, getZ() + rad))) {
+                anyPlayer = true;
+                if (p.getVehicle() == this || inside.roomOf(p) >= 0) p.setAirSupply(p.getMaxAirSupply());
+            }
+            // Trim ocean kelp/seagrass intersecting interior rooms so underwater plants never poke through the submarine deck
+            if (anyPlayer && tickCount % 20 == 5) {
+                var plan = inside.plan();
+                if (plan != null) {
+                    double yawRad = getYRot() * Mth.DEG_TO_RAD, ca = Math.cos(yawRad), sa = Math.sin(yawRad);
+                    net.minecraft.core.BlockPos.MutableBlockPos mp = new net.minecraft.core.BlockPos.MutableBlockPos();
+                    for (var rm : plan.rooms) {
+                        for (int lx = Mth.floor(rm.box[0]); lx <= Mth.ceil(rm.box[3]); lx++) {
+                            for (int lz = Mth.floor(rm.box[2]); lz <= Mth.ceil(rm.box[5]); lz++) {
+                                double wx = getX() + lx * ca - lz * sa, wz = getZ() + lx * sa + lz * ca;
+                                int bx = Mth.floor(wx), bz = Mth.floor(wz);
+                                if (!net.indcomplex.core.ChunkGate.hasBlock(sl, bx, bz)) continue;
+                                for (int ly = Mth.floor(rm.box[1]); ly <= Mth.ceil(rm.box[4]); ly++) {
+                                    mp.set(bx, Mth.floor(getY() + ly), bz);
+                                    var st = sl.getBlockState(mp);
+                                    if (st.is(net.minecraft.world.level.block.Blocks.KELP) || st.is(net.minecraft.world.level.block.Blocks.KELP_PLANT)
+                                            || st.is(net.minecraft.world.level.block.Blocks.SEAGRASS) || st.is(net.minecraft.world.level.block.Blocks.TALL_SEAGRASS)) {
+                                        sl.setBlock(mp, net.minecraft.world.level.block.Blocks.WATER.defaultBlockState(), 2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Override protected void wake(float frac) {
+        if (cls().isSub() && subDepth() > 3.5f) {
+            if (frac < 0.15f) return;
+            double hx = -Math.sin(getYRot() * Mth.DEG_TO_RAD), hz = Math.cos(getYRot() * Mth.DEG_TO_RAD);
+            double stern = -halfLength() * 0.85;
+            level().addParticle(ParticleTypes.BUBBLE_POP, getX() + hx * stern + (random.nextDouble() - 0.5) * 1.4,
+                    getY() + cls().draft * 0.55, getZ() + hz * stern + (random.nextDouble() - 0.5) * 1.4, 0, 0.03, 0);
+            return;
+        }
+        super.wake(frac);
     }
     @Override public void remove(RemovalReason why) {
         if (why.shouldDestroy() && level() instanceof ServerLevel l) FleetData.get(l.getServer()).gone(getUUID());
@@ -315,6 +504,9 @@ public class FleetShip extends WarShip {
     // ---------------------------------------------------------------- client: the moving parts
     @Override protected void clientTick() {
         super.clientTick();
+        divePitchO = divePitch;
+        float wantDivePitch = cls().isSub() ? Mth.clamp((subDepth() - targetDepth()) * 1.6f, -9f, 11f) : 0f;
+        divePitch += (wantDivePitch - divePitch) * 0.12f;
         flames();
         List<FleetGeo.Elem> rig = fleet().rig;
         if (part.length != rig.size()) { part = new float[rig.size()]; for (int i = 0; i < part.length; i++) part[i] = want(rig.get(i), i, true); partO = part.clone(); }

@@ -100,12 +100,18 @@ public final class Crew implements Roster.Api {
             if (p instanceof net.neoforged.neoforge.common.util.FakePlayer && !Away.quiet) AwayCap.count(p.server, "p:" + p.getUUID(), pay);
             return;
         }
-        as(p, account, () -> { payIt.run(); return null; });
-        Away.earned(p.server, account, pay);
+        if (account.startsWith("b:") && BizData.get(p.server).biz.containsKey(bizId(account))) {
+            // Credit company accounts directly so b.incomeToBiz == false never misroutes company contract payouts to personal.
+            credit(p.server, account, pay, "Contract #" + contract);
+        } else {
+            as(p, account, () -> { payIt.run(); return null; });
+            Away.earned(p.server, account, pay);
+        }
         d.contracts.remove(contract);
         d.setDirty();
         if (d.own.remove(contract)) return;
-        Roster.api.share(p.server, account, pay / 10, "Manager's part of order #" + contract);
+        if (Roster.api.count(p.server, account, StaffRole.MANAGER) > 0)
+            Roster.api.share(p.server, account, pay / 10, "Manager's part of order #" + contract);
     }
 
     public static void bidClosed(MinecraftServer s, int contract, String what, boolean won) {
@@ -136,7 +142,8 @@ public final class Crew implements Roster.Api {
         if (booked == null) return;
         d.setDirty();
         String[] v = booked.split("\\|");
-        if (paid) Roster.api.share(s, v[0], Long.parseLong(v[1]), "Manager's part of a trip");
+        if (paid && Roster.api.count(s, v[0], StaffRole.MANAGER) > 0)
+            Roster.api.share(s, v[0], Long.parseLong(v[1]), "Manager's part of a trip");
     }
 
     // ------------------------------------------------------------------ the staff's spending limit

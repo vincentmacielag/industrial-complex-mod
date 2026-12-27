@@ -31,7 +31,7 @@ import java.util.UUID;
  * one hall. This one looks at a few cells every tick, all workers together at most half a millisecond, and hands out short legs.
  */
 final class Route {
-    private static final int CELLS = 30_000, FAR = 160, LEG = 10;
+    private static final int CELLS = 30_000, FAR = 160, LEG = 4;
     private static final long BUDGET = 500_000;   // nanoseconds a tick, for everybody
     private static final Deque<Route> QUEUE = new ArrayDeque<>();
 
@@ -104,7 +104,16 @@ final class Route {
         for (long k = at; ; k = came.get(k)) { way.add(BlockPos.of(k)); if (k == from.asLong()) break; }
         Collections.reverse(way);
         legs = new ArrayDeque<>();
-        for (int i = LEG; i < way.size() - 1; i += LEG) legs.add(way.get(i));
+        int since = 0;
+        for (int i = 1; i < way.size() - 1; i++) {
+            BlockPos w = way.get(i);
+            BlockState ws = lv.getBlockState(w);
+            boolean isDoor = RobotPathing.opens(lv, w, ws, owner);
+            if (isDoor || ++since >= LEG) {
+                legs.add(w);
+                since = 0;
+            }
+        }
         legs.add(way.get(way.size() - 1));
         done = true;
     }

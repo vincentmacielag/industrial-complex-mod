@@ -44,7 +44,7 @@ public class PatrolScreen extends Screen {
     @Override
     protected void init() {
         clearWidgets();
-        int left = Math.max(16, (width - 430) / 2);
+        int left = Math.max(8, (width - 460) / 2);
 
         ListTag facs = state.getList("facilities", Tag.TAG_COMPOUND);
         if (selFacIdx >= facs.size()) selFacIdx = 0;
@@ -53,39 +53,43 @@ public class PatrolScreen extends Screen {
 
         PatrolData.VehicleSpec spec = PatrolData.CATALOG.get(selTypeIdx % PatrolData.CATALOG.size());
 
-        // Top controls: select facility, select vehicle type, buy or assign built
-        addRenderableWidget(Button.builder(Component.literal("Site: " + facLabel), b -> {
+        // Top controls: select building/spot/site, select vehicle type, buy or assign built
+        addRenderableWidget(Button.builder(Component.literal("Target: " + trim(facLabel, 22)), b -> {
             if (!facs.isEmpty()) { selFacIdx = (selFacIdx + 1) % facs.size(); rebuildWidgets(); }
-        }).bounds(left, 44, 155, 18).build());
+        }).bounds(left, 44, 186, 18).build());
 
-        addRenderableWidget(Button.builder(Component.literal("Unit: " + spec.label()), b -> {
+        addRenderableWidget(Button.builder(Component.literal("Unit: " + trim(spec.label(), 15)), b -> {
             selTypeIdx = (selTypeIdx + 1) % PatrolData.CATALOG.size();
             rebuildWidgets();
-        }).bounds(left + 159, 44, 145, 18).build());
+        }).bounds(left + 190, 44, 144, 18).build());
 
         Button buyBtn = addRenderableWidget(Button.builder(Component.literal("BUY " + Money.fmt(spec.buyCost())), b -> {
             CompoundTag req = new CompoundTag();
             req.putString("fac", facId);
             req.putString("type", spec.id());
             PacketDistributor.sendToServer(new PatrolNet.Req("buy", req));
-        }).bounds(left + 308, 44, 122, 18).build());
+        }).bounds(left + 338, 44, 122, 18).build());
         buyBtn.active = !facId.isEmpty();
 
-        Button assignBtn = addRenderableWidget(Button.builder(Component.literal("STATION BUILT (INV)"), b -> {
+        Button assignBtn = addRenderableWidget(Button.builder(Component.literal("STATION BUILT"), b -> {
             CompoundTag req = new CompoundTag();
             req.putString("fac", facId);
             req.putString("type", spec.id());
             PacketDistributor.sendToServer(new PatrolNet.Req("assign_built", req));
-        }).bounds(left, 66, 140, 16).build());
+        }).bounds(left, 66, 94, 16).build());
         assignBtn.active = !facId.isEmpty();
 
-        // Per-facility bulk controls
-        addRenderableWidget(Button.builder(Component.literal("ALL: PATROL"), b -> sendFac("fac_posture", facId, "PERIMETER_PATROL"))
-                .bounds(left + 146, 66, 86, 16).build()).active = !facId.isEmpty();
-        addRenderableWidget(Button.builder(Component.literal("ALL: DEFEND"), b -> sendFac("fac_roe", facId, "DEFEND_ONLY"))
-                .bounds(left + 236, 66, 92, 16).build()).active = !facId.isEmpty();
-        addRenderableWidget(Button.builder(Component.literal("ALL: HOLD FIRE"), b -> sendFac("fac_roe", facId, "HOLD_FIRE"))
-                .bounds(left + 332, 66, 98, 16).build()).active = !facId.isEmpty();
+        // Bulk positioning & posture controls
+        addRenderableWidget(Button.builder(Component.literal("ALL: POST HERE"), b -> PacketDistributor.sendToServer(new PatrolNet.Req("all_post_here", new CompoundTag())))
+                .bounds(left + 98, 66, 94, 16).build());
+        addRenderableWidget(Button.builder(Component.literal("ALL: TO TARGET"), b -> sendFac("all_move_site", facId, ""))
+                .bounds(left + 196, 66, 94, 16).build()).active = !facId.isEmpty();
+        addRenderableWidget(Button.builder(Component.literal("PATROL"), b -> sendFac("fac_posture", facId, "PERIMETER_PATROL"))
+                .bounds(left + 294, 66, 52, 16).build()).active = !facId.isEmpty();
+        addRenderableWidget(Button.builder(Component.literal("DEFEND"), b -> sendFac("fac_roe", facId, "DEFEND_ONLY"))
+                .bounds(left + 350, 66, 52, 16).build()).active = !facId.isEmpty();
+        addRenderableWidget(Button.builder(Component.literal("HOLD"), b -> sendFac("fac_roe", facId, "HOLD_FIRE"))
+                .bounds(left + 406, 66, 54, 16).build()).active = !facId.isEmpty();
 
         // Stationed vehicle list (up to 6 visible rows)
         ListTag vehs = state.getList("vehicles", Tag.TAG_COMPOUND);
@@ -94,21 +98,46 @@ public class PatrolScreen extends Screen {
             CompoundTag v = vehs.getCompound(i);
             String vid = v.getString("id");
             boolean paused = v.getBoolean("paused");
-            addRenderableWidget(Button.builder(Component.literal(v.getString("posture")), b -> sendId("posture", vid))
-                    .bounds(left + 195, y, 86, 16).build());
-            addRenderableWidget(Button.builder(Component.literal(v.getString("roe")), b -> sendId("roe", vid))
-                    .bounds(left + 284, y, 74, 16).build());
+            addRenderableWidget(Button.builder(Component.literal("POST HERE"), b -> sendId("post_here", vid))
+                    .bounds(left + 188, y, 60, 16).build());
+            Button moveBtn = addRenderableWidget(Button.builder(Component.literal("TARGET"), b -> {
+                CompoundTag req = new CompoundTag();
+                req.putString("id", vid);
+                req.putString("fac", facId);
+                PacketDistributor.sendToServer(new PatrolNet.Req("move_site", req));
+            }).bounds(left + 250, y, 44, 16).build());
+            moveBtn.active = !facId.isEmpty();
+            addRenderableWidget(Button.builder(Component.literal(shortPosture(v.getString("posture"))), b -> sendId("posture", vid))
+                    .bounds(left + 296, y, 62, 16).build());
+            addRenderableWidget(Button.builder(Component.literal(shortRoe(v.getString("roe"))), b -> sendId("roe", vid))
+                    .bounds(left + 360, y, 56, 16).build());
             if (paused) {
                 addRenderableWidget(Button.builder(Component.literal("PAY"), b -> sendId("pay", vid))
-                        .bounds(left + 362, y, 32, 16).build());
+                        .bounds(left + 418, y, 24, 16).build());
             }
             addRenderableWidget(Button.builder(Component.literal("X"), b -> sendId("recall", vid))
-                    .bounds(left + 398, y, 22, 16).build());
+                    .bounds(left + 444, y, 16, 16).build());
             y += 22;
         }
 
         addRenderableWidget(Button.builder(Component.literal("CLOSE"), b -> onClose())
-                .bounds(left + 165, height - 24, 100, 16).build());
+                .bounds(left + 180, height - 24, 100, 16).build());
+    }
+
+    private static String trim(String s, int max) {
+        return s.length() <= max ? s : s.substring(0, Math.max(1, max - 2)) + "..";
+    }
+
+    private static String shortPosture(String p) {
+        if (p.startsWith("Guard")) return "Guard";
+        if (p.startsWith("Perimeter")) return "Patrol";
+        return "QRF";
+    }
+
+    private static String shortRoe(String r) {
+        if (r.startsWith("Hold")) return "Hold";
+        if (r.startsWith("Defend")) return "Defend";
+        return "Free";
     }
 
     private void sendId(String action, String id) {
@@ -130,9 +159,9 @@ public class PatrolScreen extends Screen {
     @Override
     public void render(GuiGraphics g, int mx, int my, float partial) {
         g.fill(0, 0, width, height, 0xFF0A120E);
-        int left = Math.max(16, (width - 430) / 2);
-        g.fill(left - 8, 10, left + 438, height - 6, 0xFF121F18);
-        g.renderOutline(left - 8, 10, 446, height - 16, 0xFF2D4F3C);
+        int left = Math.max(8, (width - 460) / 2);
+        g.fill(left - 8, 10, left + 468, height - 6, 0xFF121F18);
+        g.renderOutline(left - 8, 10, 476, height - 16, 0xFF2D4F3C);
 
         PatrolData.VehicleSpec spec = PatrolData.CATALOG.get(selTypeIdx % PatrolData.CATALOG.size());
         g.drawString(font, "FACILITY GROUND PATROL & ARMORED SECURITY", left, 16, 0xFF86EFAC);
@@ -140,20 +169,23 @@ public class PatrolScreen extends Screen {
                 + "  |  Daily Wages: " + Money.fmt(state.getLong("totalWage")) + "/day"
                 + "  |  Unit Wage: " + Money.fmt(spec.dailyWage()) + "/day", left, 29, 0xFFD1FAE5);
 
-        g.drawString(font, "STATIONED VEHICLES (Never shoots friends/neutrals/company; pauses safely if unpaid):", left, 86, 0xFF94A3B8);
+        g.drawString(font, "STATIONED VEHICLES (POST HERE = park where you stand; TARGET = patrol selected building):", left, 86, 0xFF94A3B8);
 
         ListTag vehs = state.getList("vehicles", Tag.TAG_COMPOUND);
         int y = 98;
         if (vehs.isEmpty()) {
-            g.drawString(font, "No vehicles stationed yet. Select a site & Buy or Station Built from inventory.", left, y + 4, 0xFF94A3B8);
+            g.drawString(font, "No vehicles stationed yet. Select a target & Buy or Station Built from inventory.", left, y + 4, 0xFF94A3B8);
         } else {
             for (int i = 0; i < Math.min(6, vehs.size()); i++) {
                 CompoundTag v = vehs.getCompound(i);
                 boolean paused = v.getBoolean("paused");
                 int col = paused ? 0xFFF59E0B : 0xFFE2E8F0;
-                g.drawString(font, v.getString("label") + " @ " + v.getString("facName"), left, y + 1, col);
-                String sub = paused ? "PAUSED: " + v.getString("reason") : Money.fmt(v.getLong("wage")) + "/day";
-                g.drawString(font, sub, left, y + 10, paused ? 0xFFFBBF24 : 0xFF6EE7B7);
+                g.drawString(font, trim(v.getString("label") + " @ " + v.getString("facName"), 31), left, y + 1, col);
+                String loc = v.getBoolean("live")
+                        ? "(" + v.getInt("ex") + ", " + v.getInt("ez") + ")"
+                        : "unloaded";
+                String sub = paused ? "PAUSED: " + trim(v.getString("reason"), 24) : Money.fmt(v.getLong("wage")) + "/d · " + loc;
+                g.drawString(font, sub, left, y + 10, paused ? 0xFFFBBF24 : (v.getBoolean("live") ? 0xFF6EE7B7 : 0xFF94A3B8));
                 y += 22;
             }
         }

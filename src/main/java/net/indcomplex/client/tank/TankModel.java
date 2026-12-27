@@ -88,7 +88,7 @@ final class TankModel {
         float rec = Mth.lerp(pt, v.prevGunRec, v.gunRec);
         float time = v.tickCount + pt;
         int fac = v.faction().isEmpty() ? 0 : (Hooks.factionColor.argb(v.faction()) | 0xFF000000);
-        boolean east = net.indcomplex.factions.Sides.bloc(v.faction()) < 0;
+        boolean east = "tank_e".equals(v.modelId()) || net.indcomplex.factions.Sides.bloc(v.faction()) < 0;
         var mesh = net.indcomplex.client.mesh.MeshDraw.pick(east ? "fleet_tank_e" : "fleet_tank");
         if (mesh != null) {
             boolean far = net.indcomplex.client.mesh.MeshDraw.far(r, 48);

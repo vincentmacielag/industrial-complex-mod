@@ -256,6 +256,7 @@ public final class ClientOrders {
         d.runs.put(c.id, r);
         if (seller.startsWith("biz:")) mark(s, c.id, r, "b:" + seller.substring(4), false);   // the company is paid, whoever hands it in
         d.setDirty();
+        net.indcomplex.chain.ChainNet.autoStart(s, c);
         return c;
     }
 

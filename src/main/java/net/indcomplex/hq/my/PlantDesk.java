@@ -74,42 +74,64 @@ public final class PlantDesk {
     static List<Plant> plants(ServerPlayer p, Places.Place q) {
         List<Plant> out = new ArrayList<>();
         if (!on() || q.claim == null || q.shop != null) return out;
+        if (q.plant != null) {
+            if (!Floor.machines(p, q, q.plant).isEmpty() || !Floor.team(p, q, q.plant).isEmpty()) out.add(q.plant);
+            return out;
+        }
         Set<Plant> crews = EnumSet.noneOf(Plant.class);   // looked up once: the list of facilities asks this for every place
         for (CompoundTag t : ShopRegistry.get(p.server).crews.values()) { FabRole r = FabRole.of(t.getString("role")); if (r != null) crews.add(r.plant); }
         for (Plant x : Plant.values()) if (!Floor.machines(p, q, x).isEmpty() || crews.contains(x) && !Floor.team(p, q, x).isEmpty()) out.add(x);
         return out;
     }
 
+    private static String plantKey(Places.Place q) { return q.plant == null ? "" : q.plant.name(); }
+
     static Desk peek(MinecraftServer s, Places.Place q) {
-        if (q.claim == null) return null;
+        if (q.claim == null || q.claim.owner == null) return null;
+        String pk = plantKey(q);
+        Desk legacy = null;
         for (Desk d : DeskData.get(s).desks) {
             BlockPos at = BlockPos.of(d.at);
-            if (q.in(at.getX(), at.getZ()) && q.claim.owner != null && q.claim.owner.equals(d.owner)) return d;
+            if (!q.in(at.getX(), at.getZ()) || !q.claim.owner.equals(d.owner)) continue;
+            if (pk.equals(d.plant)) return d;
+            if (pk.isEmpty() && legacy == null) legacy = d;
+            if (!pk.isEmpty() && d.plant.isEmpty() && legacy == null) {
+                if (FabCrew.machines(s, q.plant, at.getX() - 1, at.getZ() - 1, at.getX() + 1, at.getZ() + 1).stream().anyMatch(r -> r.pos.equals(at))) {
+                    legacy = d;
+                }
+            }
         }
-        return null;
+        return legacy;
     }
 
     /** The desk of this place, made when there is a machine or a crate to stand by; null = nothing to run here. */
     static Desk open(ServerPlayer p, Places.Place q) {
-        if (!on() || q.claim == null || q.shop != null || !q.plot.isEmpty()) return null;
+        if (!on() || q.claim == null || q.claim.owner == null || q.shop != null || !q.plot.isEmpty()) return null;
         DeskData data = DeskData.get(p.server);
+        String pk = plantKey(q);
         Desk d = peek(p.server, q);
         if (d == null) {
             BlockPos at = null;
-            for (ShopRegistry.Rec r : ShopRegistry.get(p.server).recs.values())
+            if (q.plant != null) {
+                for (ShopRegistry.Rec r : Floor.machines(p, q, q.plant)) { at = r.pos; break; }
+            }
+            if (at == null) for (ShopRegistry.Rec r : ShopRegistry.get(p.server).recs.values())
                 if ("minecraft:overworld".equals(r.dim) && q.in(r.pos.getX(), r.pos.getZ())) { at = r.pos; break; }
             if (at == null) for (ShopRegistry.Rec r : Floor.machines(p, q, Plant.INGOT)) { at = r.pos; break; }   // 040 parity2: furnaces only
             if (at == null) return null;
             d = new Desk();
             d.at = at.asLong();
             d.owner = q.claim.owner;
+            d.plant = pk;
             data.desks.add(d);
+        } else if (!pk.isEmpty() && d.plant.isEmpty()) {
+            d.plant = pk;
         }
-        // two facilities that grew together have one desk
+        // two facilities of the same plant that grew together have one desk (distinct plants on one plot stay independent)
         for (Iterator<Desk> it = data.desks.iterator(); it.hasNext(); ) {
             Desk e = it.next();
             BlockPos at = BlockPos.of(e.at);
-            if (e == d || !d.owner.equals(e.owner) || !q.in(at.getX(), at.getZ())) continue;
+            if (e == d || !Objects.equals(d.owner, e.owner) || !d.plant.equals(e.plant) || !q.in(at.getX(), at.getZ())) continue;
             e.keep.forEach(d.keep::putIfAbsent);
             d.tick.addAll(e.tick); d.orders.addAll(e.orders); 
             if (d.paused && e.paused) d.contracts |= e.contracts;
@@ -144,17 +166,86 @@ public final class PlantDesk {
         return null;
     }
 
-    /** 040 leadfix: where a manual order of a facility goes: into its own Shipping Crate. null = where the planner found one. */
+    private static Plant plantOfItem(String item) {
+        if (item == null || item.isEmpty()) return null;
+        for (Plant pl : Plant.values()) if (Floor.makesItem(item, pl)) return pl;
+        Item it = Prices.item(item);
+        if (it != null) {
+            for (Plant pl : Plant.values()) {
+                if (pl == Plant.INGOT) continue;
+                Set<String> chain = FabCrew.chain(pl);
+                for (Job j : OrderManager.jobs(it)) if (chain.contains(j.id())) return pl;
+            }
+        }
+        return plantOf(item);
+    }
+
+    /** True when this order belongs to one of the given plants (direct product, facility manual order, or plant chain sub-part). */
+    private static boolean orderBelongs(Desk d, List<Plant> plants, Order o) {
+        if (d != null && d.orders.contains(o.id)) return true;
+        if (plants.stream().anyMatch(x -> Floor.plantOrder(o, x))) return true;
+        Plant pl = plantOfItem(o.item);
+        return pl != null && plants.contains(pl);
+    }
+
+    /** Records contract payout against at most ONE matching facility desk (preferring the desk holding originPos, else a desk of owner whose plant makes itemId). */
+    public static void recordContractIncome(MinecraftServer s, UUID owner, BlockPos originPos, String itemId, long pay) {
+        if (s == null || pay <= 0 || !on()) return;
+        List<Desk> desks = DeskData.get(s).desks;
+        Plant pl = plantOfItem(itemId);
+        Desk match = null;
+        if (originPos != null) {
+            long key = originPos.asLong();
+            for (Desk d : desks) {
+                if (claim(s, d) == null) continue;
+                boolean inDesk = d.crates.containsKey(key)
+                        || (d.box != null && d.box.length == 4
+                            && originPos.getX() >= d.box[0] && originPos.getX() <= d.box[2]
+                            && originPos.getZ() >= d.box[1] && originPos.getZ() <= d.box[3]);
+                if (!inDesk) continue;
+                if (pl != null && !d.plant.isEmpty() && d.plant.equals(pl.name())) { match = d; break; }
+                if (match == null) match = d;
+            }
+        }
+        if (match == null && owner != null && pl != null) {
+            for (Desk d : desks) {
+                if (d.owner == null || !(owner.equals(d.owner) || net.indcomplex.business.Business.canUse(owner, d.owner))
+                        || claim(s, d) == null) continue;
+                if (!d.plant.isEmpty() && !d.plant.equals(pl.name())) continue;
+                if (d.box != null && d.box.length == 4 && !FabCrew.machines(s, pl, d.box[0], d.box[1], d.box[2], d.box[3]).isEmpty()) {
+                    match = d;
+                    break;
+                }
+            }
+        }
+        if (match != null) PlaceBook.take(s, "desk:" + match.at, pay);
+    }
+
+    /** 040 leadfix: where a facility's order goes: into its own Shipping Crate (manual AND contract orders!). null = where the planner found one. */
     public static BlockPos crateOf(MinecraftServer s, Order o, BlockPos found) {
         BlockPos chain = o.kind == Order.MANUAL ? net.indcomplex.chain.ChainData.crateOf(s, o.id) : null;   // 043 chain
         if (chain != null) return chain.equals(found) ? null : chain;
-        if (o.kind != Order.MANUAL || !on()) return null;
+        if (!on() || o.kind == Order.EXPORT) return null;
+        Plant pl = plantOfItem(o.item);
+        if (o.kind == Order.MANUAL) {
+            for (Desk d : DeskData.get(s).desks) {
+                if (!d.orders.contains(o.id) || claim(s, d) == null) continue;
+                long bound = o.skip >= 0 && d.crates.containsKey(o.skipAt) ? o.skipAt : -1;   // a begun order stays with its crate
+                if (found != null && bound != -1 && found.asLong() == bound) return null;
+                BlockPos at = DeskCrate.near(s, d, o.owner, bound, pl);
+                return at == null || at.equals(found) ? null : at;
+            }
+            return null;
+        }
+        // Contract orders (BID / QUICK): route to the facility desk whose plant makes this item so multiple factories never collide on one crate!
         for (Desk d : DeskData.get(s).desks) {
-            if (!d.orders.contains(o.id) || claim(s, d) == null) continue;
-            long bound = o.skip >= 0 && d.crates.containsKey(o.skipAt) ? o.skipAt : -1;   // a begun order stays with its crate
-            if (found != null && (found.asLong() == bound || bound == -1 && d.crates.containsKey(found.asLong()))) return null;
-            BlockPos at = DeskCrate.near(s, d, o.owner, bound);
-            return at == null || at.equals(found) ? null : at;
+            if (d.owner == null || !(o.owner.equals(d.owner) || net.indcomplex.business.Business.canUse(o.owner, d.owner))
+                    || d.box == null || d.box.length != 4 || d.crates.isEmpty() || claim(s, d) == null) continue;
+            if (!d.plant.isEmpty() && pl != null && !d.plant.equals(pl.name())) continue;
+            boolean match = pl != null && !FabCrew.machines(s, pl, d.box[0], d.box[1], d.box[2], d.box[3]).isEmpty();
+            if (!match) continue;
+            BlockPos at = DeskCrate.near(s, d, o.owner, -1, pl);
+            if (at != null) return at.equals(found) ? null : at;
         }
         return null;
     }
@@ -191,7 +282,7 @@ public final class PlantDesk {
         for (Collection<Claim> all : List.of(pd.lots.values(), pd.deeds, pd.exts))
             for (Claim c : all) if (Objects.equals(c.owner, home.owner) && Objects.equals(c.biz, home.biz)
                     && c.x0 <= d.box[2] && c.x1 >= d.box[0] && c.z0 <= d.box[3] && c.z1 >= d.box[1]) land.add(c);
-        int cx0 = d.box[0] >> 4, cz0 = d.box[1] >> 4, cx1 = Math.min(d.box[2] >> 4, cx0 + 15), cz1 = Math.min(d.box[3] >> 4, cz0 + 15);
+        int cx0 = d.box[0] >> 4, cz0 = d.box[1] >> 4, cx1 = d.box[2] >> 4, cz1 = d.box[3] >> 4;
         boolean any = false, ingots = melts(s, d);
         d.crates.keySet().removeIf(k -> land.stream().noneMatch(c -> c.contains(BlockPos.of(k).getX(), BlockPos.of(k).getZ())));   // land that was sold
         for (int x = cx0; x <= cx1; x++) for (int z = cz0; z <= cz1; z++) {
@@ -384,7 +475,9 @@ public final class PlantDesk {
                 data.setDirty();
                 continue;
             }   // sold: the new owner starts with a clean page
-            if (!s.overworld().isLoaded(BlockPos.of(d.at))) continue;
+            boolean loaded = s.overworld().isLoaded(BlockPos.of(d.at));
+            if (!loaded) for (long ck : d.crates.keySet()) if (s.overworld().isLoaded(BlockPos.of(ck))) { loaded = true; break; }
+            if (!loaded) continue;
             if ((turn + i) % 6 == 0) scan(s, d);
             OrderManager om = OrderManager.get(s);
             if (d.orders.removeIf(id -> om.order(id) == null || om.order(id).state.over() && d.keep.values().stream().noneMatch(k -> k.order == id))) data.setDirty();
@@ -443,7 +536,22 @@ public final class PlantDesk {
         if (d.spentDay != day) { d.spentDay = day; d.spent = 0; }
         List<String> why = new ArrayList<>();   // of every order: one that cannot go on does not stop or hide the others
         boolean looked = false;
-        for (int id : d.orders) {
+        String acc = account(c);
+        boolean mgrCovers = Roster.api.count(s, acc, StaffRole.MANAGER) > 0
+                && ManageData.get(s).peek(acc).auto
+                && MyState.suppliesBudget(boss, acc) > 0;
+        Set<Integer> ids = new LinkedHashSet<>(d.orders);
+        if (!mgrCovers && d.box != null && d.box.length == 4) {
+            for (Order o : om.openOrders()) {
+                if (o.contractId < 0 || o.state.over() || o.paused) continue;
+                if (o.owner == null || !(o.owner.equals(d.owner) || net.indcomplex.business.Business.canUse(o.owner, d.owner))) continue;
+                Plant pl = plantOfItem(o.item);
+                if (pl == null) continue;
+                if (!d.plant.isEmpty() && !d.plant.equals(pl.name())) continue;
+                if (!FabCrew.machines(s, pl, d.box[0], d.box[1], d.box[2], d.box[3]).isEmpty()) ids.add(o.id);
+            }
+        }
+        for (int id : ids) {
             Order o = om.order(id);
             if (o == null || o.state.over() || o.paused || o.awaiting() || o.state != Order.State.BLOCKED && !o.note.contains(Order.THEN)) continue;
             PartsNow.Auto a = PartsNow.auto(boss, o, d.budget - d.spent);
@@ -475,25 +583,60 @@ public final class PlantDesk {
     }
 
     static void rows(ServerPlayer p, Places.Place q, Map<String, List<Row>> out) {
+        net.indcomplex.chain.ChainRun.healFor(p);
         Desk d = open(p, q);
         if (d == null) return;
         MinecraftServer s = p.server;
         boolean boss = boss(p, q);
         List<Plant> plants = plants(p, q);
-        List<Row> now = new ArrayList<>(), make = new ArrayList<>(), sell = new ArrayList<>(), parts = new ArrayList<>();
+        List<Row> active = new ArrayList<>(), now = new ArrayList<>(), make = new ArrayList<>(), sell = new ArrayList<>();
         Map<String, Integer> goods = d.goods();
         String who = Payer.name(s, q.account);
 
-        if (!plants.isEmpty()) now.add(row("deskpause", d.paused ? "Paused" : "Running", d.paused ? "Nothing new is made or sold here. Wages go on: let people go on the Staff tab to save them."
-                : "The crew works on what you pick below.", boss ? pauseButtons(p, q, d).toArray(new Action[0]) : new Action[0]));
-        if (d.paused && d.contracts) now.add(row("deskgoon", "Orders for contracts go on", "Only what is needed for them is made" + (d.budget > 0 ? " and bought." : ".")));
+        if (!plants.isEmpty()) {
+            List<Order> openOrders = new ArrayList<>();
+            for (Order o : OrderManager.get(s).orders(p.getUUID()))
+                if (!o.state.over() && orderBelongs(d, plants, o)) openOrders.add(o);
+            openOrders.sort(Comparator.<Order>comparingInt(PlantDesk::orderSortKey).thenComparingInt(o -> o.id));
+            for (Order o : openOrders) active.add(order(p, q, o));
+
+            now.add(row("deskpause", d.paused ? "Paused" : "Running", d.paused ? "Nothing new is made or sold here. Wages go on: let people go on the Staff tab to save them."
+                    : "The crew works on what you pick below.", boss ? pauseButtons(p, q, d).toArray(new Action[0]) : new Action[0]));
+            if (d.paused && d.contracts) now.add(row("deskgoon", "Orders for contracts go on", "Only what is needed for them is made" + (d.budget > 0 ? " and bought." : ".")));
+
+            List<Action> ba = new ArrayList<>();
+            if (boss) for (long b : BUDGETS) if (b != d.budget) ba.add(act("desk:budget", b == 0 ? "Off" : "Up to " + Money.fmt(b), "to", String.valueOf(b)));
+            boolean manager = Roster.api.count(s, q.account, StaffRole.MANAGER) > 0;
+            long mgrBudget = MyState.suppliesBudget(p, q.account);
+            boolean mgrAuto = ManageData.get(s).peek(q.account).auto;
+            if (manager && mgrAuto && mgrBudget > 0 && d.budget == 0) {
+                now.add(row("deskparts", "Auto-Buy: Manager active (" + Money.fmt(mgrBudget) + "/day)",
+                        "Your Manager automatically buys missing parts for orders (up to " + Money.fmt(mgrBudget) + "/day). You can also set a separate facility budget below."
+                                + (d.why.isEmpty() ? "" : " Last try: " + d.why), ba.toArray(new Action[0])));
+            } else {
+                now.add(row("deskparts", "Auto-Buy missing parts: " + (d.budget == 0 ? "off" : "up to " + Money.fmt(d.budget) + " a game day"),
+                        d.budget == 0 ? plants.equals(List.of(Plant.INGOT)) ? "You bring ore and coal, or press Buy material at an ingot. With an amount here the Ore and Fuel Buyer does it."
+                                : (manager ? "Manager Auto-Buy is off or paused. Press Buy missing parts on an order, turn on Manager Auto-Buy above, or set a facility budget below."
+                                        : "You bring the material, or press Buy missing parts at an order. Set a budget below or hire a Manager above for automatic buying.")
+                                : "Bought from the shops for orders made here, paid by " + who + ". Used today: " + Money.fmt(d.spentDay == Bank.day(s) ? d.spent : 0) + ". "
+                                        + (manager ? "Your Manager buys while you are away." : "Works while you are online; hire a Manager for when you are away.") + (d.why.isEmpty() ? "" : " Last try: " + d.why),
+                        ba.toArray(new Action[0])));
+            }
+        }
+        if (d.crates.isEmpty()) {
+            now.add(row("desknocrate", "No Shipping Crate of yours seen on this land", "Put one within 32 blocks of the machines. Finished goods go into it, and are sold or shipped from it.",
+                    boss ? new Action[]{DeskCrate.button(q, d, s), act("client:app", "Machines", "app", "machines")} : new Action[]{act("client:app", "Machines", "app", "machines")}));
+        }
 
         if (!d.stop.isEmpty() && !d.keep.isEmpty()) make.add(row("deskstop", "Nothing new is made", d.stop, boss ? new Action[]{DeskCrate.button(q, d, s)} : new Action[0]));
+        Set<String> allPlantItems = new LinkedHashSet<>();
         for (Plant x : plants) {
             var crew = Floor.team(p, q, x);
             boolean mine = Floor.mine(p, crew);
             if (x == Plant.INGOT && !d.melt.isEmpty() && !crew.isEmpty()) make.add(row("deskmelt", "The furnaces now", d.melt + "."));   // 040 parity2
-            List<String> ids = x == Plant.INGOT ? Ingots.products(Floor.machines(p, q, x)) : Floor.products(x).stream().map(j -> Prices.idOf(j.output().get())).toList();
+            List<String> ids = new ArrayList<>(x == Plant.INGOT ? Ingots.products(Floor.machines(p, q, x)) : Floor.products(x).stream().map(j -> Prices.idOf(j.output().get())).toList());
+            allPlantItems.addAll(ids);
+            ids.sort(Comparator.comparing((String id) -> !d.keep.containsKey(id)));
             for (String id : ids) {
                 int lot = lot(x, id), have = goods.getOrDefault(id, 0);
                 Keep k = d.keep.get(id);
@@ -507,13 +650,20 @@ public final class PlantDesk {
                     }
                     if (x == Plant.INGOT) { if (k != null) ore(p, d, claim(s, d), id, a); }
                     else {
-                    CompoundTag once = new CompoundTag();
-                    once.putString("item", id); once.putInt("qty", lot); once.putString("plant", x.name());
-                    a.add(new Action("floor:make", "Make " + lot + " once", once, false));
+                        CompoundTag once = new CompoundTag();
+                        once.putString("item", id); once.putInt("qty", lot); once.putString("plant", x.name());
+                        a.add(new Action("floor:make", "Make " + lot + " once", once, false));
+                        CompoundTag custom = new CompoundTag();
+                        custom.putString("do", "floor:make");
+                        custom.putString("item", id);
+                        custom.putString("plant", x.name());
+                        custom.putString("prompt", "Order how many " + Prices.nice(id) + "? (1-640)");
+                        custom.putBoolean("qty", true);
+                        a.add(new Action("client:type", "Order qty...", custom, false));
                     }
                 }
                 String each = worth(s, id, 1) > 0 ? "One sells for " + Money.fmt(worth(s, id, 1)) + " today." : "No market buyer today: made for contracts.";
-                make.add(row("deskmake" + id, (k != null ? "[ON]  " : "") + Prices.nice(id) + (have > 0 ? ": " + have + " in the crate" : ""),
+                make.add(row("deskmake" + id, Prices.nice(id) + (have > 0 ? ": " + have + " in the crate" : "") + (k != null ? " [ON]" : ""),
                         (k != null ? "Made again until " + k.limit + (x == Plant.INGOT ? " lie in the crate and chests. " : " lie in the crate. ") : "") + each, a.toArray(new Action[0])));
             }
             if (crew.isEmpty()) make.add(0, row("deskcrew" + x, "Hire the " + x.title.toLowerCase(Locale.ROOT) + " crew first", "Then pick here what they make.", page("STAFF", "Open Staff")));
@@ -521,10 +671,21 @@ public final class PlantDesk {
         }
 
         boolean porter = hired(s, d, r -> r.porter, null);
-        if (!plants.isEmpty()) sell.add(row("deskwho", "Who sells: " + (d.handler ? "the stores clerk, by himself" : "you, with the buttons here"),
-                d.handler ? !porter ? "Nobody is hired to carry and sell: hire the clerk or handler on the Staff tab." : d.tick.isEmpty() ? "Tick the goods he may sell." : "Every minute he sells the ticked goods from the crate at the Market price."
-                        : "Finished goods wait in the shipping crate. For a contract, book the pickup in Parcels.",
-                !boss ? new Action[0] : new Action[]{act("desk:who", d.handler ? "I sell myself" : "Let the clerk sell", "", ""), act("client:app", "Parcels", "app", "shipping")}));
+        Set<String> tickable = new LinkedHashSet<>(allPlantItems);
+        tickable.addAll(goods.keySet());
+        boolean allTicked = !tickable.isEmpty() && d.tick.containsAll(tickable);
+        if (!plants.isEmpty()) {
+            List<Action> whoActs = new ArrayList<>();
+            if (boss) {
+                whoActs.add(act("desk:who", d.handler ? "I sell myself" : "Let the clerk sell", "", ""));
+                if (d.handler && !tickable.isEmpty()) whoActs.add(act("desk:tickall", allTicked ? "Untick all" : "Tick all", "", ""));
+                whoActs.add(act("client:app", "Shipping", "app", "shipping"));
+            }
+            sell.add(row("deskwho", "Who sells: " + (d.handler ? "the stores clerk, by himself" : "you, with the buttons here"),
+                    d.handler ? !porter ? "Nobody is hired to carry and sell: hire the clerk or handler on the Staff tab." : d.tick.isEmpty() ? "Tick the goods he may sell, or press Tick all." : "Every minute he sells the ticked goods from the crate at the Market price."
+                            : "Finished goods wait in the shipping crate. For a contract, book the pickup in Shipping.",
+                    whoActs.toArray(new Action[0])));
+        }
         long all = 0, ticked = 0;
         int n = 0, tn = 0;
         List<Row> list = new ArrayList<>();
@@ -537,27 +698,30 @@ public final class PlantDesk {
                     boss ? new Action[]{act("desk:tick", on ? "Untick" : "Tick", "item", e.getKey())} : new Action[0]));
         }
         for (String id : d.tick) if (!goods.containsKey(id)) list.add(row("deskgood" + id, "[x]  " + Prices.nice(id), "None in the crate now.", boss ? new Action[]{act("desk:tick", "Untick", "item", id)} : new Action[0]));
-        if (d.crates.isEmpty()) sell.add(row("desknocrate", "No Shipping Crate of yours seen on this land", "Put one within 32 blocks of the machines. Finished goods go into it, and are sold or shipped from it.",
-                boss ? new Action[]{DeskCrate.button(q, d, s), act("client:app", "Machines", "app", "machines")} : new Action[]{act("client:app", "Machines", "app", "machines")}));
-        else if (goods.isEmpty()) sell.add(row("deskempty", "The shipping crate holds no finished goods", ago(s, d)));
-        else if (boss) sell.add(row("deskall", n + " finished goods, about " + Money.fmt(all), "Paid to " + (q.account.equals("p:" + p.getUUID()) ? "you" : who) + ". Prices slip as more is sold. Goods for open orders stay. " + ago(s, d),
-                tn > 0 ? new Action[]{ask("desk:sellticked", "Sell ticked: " + tn + " for about " + Money.fmt(ticked), tn, ticked), ask("desk:sellall", "Sell everything", n, all)}
-                        : n > 0 ? new Action[]{ask("desk:sellall", "Sell everything", n, all)} : new Action[0]));
+        if (!d.crates.isEmpty()) {
+            if (goods.isEmpty()) sell.add(row("deskempty", "The shipping crate holds no finished goods", ago(s, d)));
+            else if (boss) sell.add(row("deskall", n + " finished goods, about " + Money.fmt(all), "Paid to " + (q.account.equals("p:" + p.getUUID()) ? "you" : who) + ". Prices slip as more is sold. Goods for open orders stay. " + ago(s, d),
+                    tn > 0 ? new Action[]{ask("desk:sellticked", "Sell ticked: " + tn + " for about " + Money.fmt(ticked), tn, ticked), ask("desk:sellall", "Sell everything", n, all)}
+                            : n > 0 ? new Action[]{ask("desk:sellall", "Sell everything", n, all)} : new Action[0]));
+        }
         sell.addAll(list);
 
-        if (!plants.isEmpty()) {
-            List<Action> a = new ArrayList<>();
-            if (boss) for (long b : BUDGETS) if (b != d.budget) a.add(act("desk:budget", b == 0 ? "Off" : "Up to " + Money.fmt(b), "to", String.valueOf(b)));
-            boolean manager = Roster.api.count(s, q.account, StaffRole.MANAGER) > 0;
-            parts.add(row("deskparts", "Buying missing parts: " + (d.budget == 0 ? "off" : "up to " + Money.fmt(d.budget) + " a game day"),
-                    d.budget == 0 ? plants.equals(List.of(Plant.INGOT)) ? "You bring ore and coal, or press Buy material at an ingot. With an amount here the Ore and Fuel Buyer does it." : "You bring the material, or press Buy missing parts at an order." : "Bought from the shops for orders made here, paid by " + who + ". Used today: " + Money.fmt(d.spentDay == Bank.day(s) ? d.spent : 0) + ". "
-                            + (manager ? "Your Manager buys while you are away." : "Works while you are online; hire a Manager for when you are away.") + (d.why.isEmpty() ? "" : " Last try: " + d.why), a.toArray(new Action[0])));
-            for (Order o : OrderManager.get(s).orders(p.getUUID())) if (!o.state.over() && plants.stream().anyMatch(x -> Floor.plantOrder(o, x))) parts.add(order(p, o));
-        }
+        if (!active.isEmpty()) out.put("Active orders", active);
         if (!now.isEmpty()) out.put("This facility", now);
-        if (!make.isEmpty()) out.put("What to make", make);
         out.put("Finished goods", sell);
-        if (!parts.isEmpty()) out.put("Parts and open orders", parts);
+        if (!make.isEmpty()) out.put("What to make", make);
+    }
+
+    private static int orderSortKey(Order o) {
+        if (o.paused) return 3;
+        return switch (o.state) {
+            case BLOCKED -> 0;
+            case LOADING -> 1;
+            case MAKING -> 2;
+            case PLANNING -> 4;
+            case SHIPPING -> 5;
+            default -> 6;
+        };
     }
 
     /** 040 parity2: the button that buys the material for one load of this ingot. */
@@ -579,51 +743,124 @@ public final class PlantDesk {
         return new Action(id, label, t, true);
     }
 
-    private static Row order(ServerPlayer p, Order o) {
+    private static String shortMoney(long v) {
+        if (Math.abs(v) >= 1_000_000) return String.format(Locale.US, "$%.1fM", v / 1_000_000.0);
+        if (Math.abs(v) >= 10_000) return String.format(Locale.US, "$%.0fk", v / 1_000.0);
+        return Money.fmt(v);
+    }
+
+    private static Row order(ServerPlayer p, Places.Place q, Order o) {
+        MinecraftServer s = p.server;
         CompoundTag t = new CompoundTag();
         t.putInt("order", o.id);
         CompoundTag cancel = t.copy();
         cancel.putString("ask", "Cancel order #" + o.id + ": " + o.qty + " " + Prices.nice(o.item) + "? It is then no longer made again by itself.");
         for (Plant x : Plant.values()) if (Floor.plantOrder(o, x)) { cancel.putString("plant", x.name()); break; }
+        String status = o.paused ? "PAUSED" : switch (o.state) {
+            case MAKING -> "MAKING";
+            case BLOCKED -> "STUCK";
+            case LOADING -> "READY TO SHIP";
+            case SHIPPING -> "IN TRANSIT";
+            default -> "PLANNING";
+        };
+        int done = Math.min(o.qty, Math.max(0, o.done()));
+        String title = "Order #" + o.id + ": " + done + " / " + o.qty + " " + Prices.nice(o.item) + " [" + status + "]";
+
+        ContractBoard.Contract c = o.contractId < 0 ? null : ContractBoard.get(s).find(o.contractId);
+        String prefix;
+        if (c != null) {
+            long pay = c.kind == ContractBoard.QUICK ? c.budget : c.winBid;
+            long until = c.state == ContractBoard.S_BIDDING ? c.closeAt : c.deliverBy;
+            long mins = Math.max(0, (until - Bank.now(s)) / 1200);
+            prefix = shortMoney(pay) + " \u00b7 " + mins + "m left";
+        } else {
+            prefix = "Stock order";
+        }
+
+        String held = net.indcomplex.managerbuy.Supplies.heldReason(s, q.account, o.id);
+        String skip = o.state == Order.State.BLOCKED && !o.paused ? net.indcomplex.managerbuy.Supplies.lastSkip(o.owner) : "";
+        String noteText = o.note.isEmpty() ? "Being planned." : brief(o.note);
+        StringBuilder detail = new StringBuilder(prefix).append(" \u2014 ").append(noteText);
+        if (!o.shipProblem.isEmpty() && !noteText.contains(o.shipProblem)) detail.append(" Ship: ").append(o.shipProblem);
+        if (!held.isEmpty()) {
+            String hMsg = held.length() > 2 && held.charAt(1) == '|' ? held.substring(2) : held;
+            if (!noteText.contains(hMsg)) detail.append(" Manager held: ").append(hMsg);
+        }
+        if (!skip.isEmpty() && !detail.toString().contains(skip)) detail.append(" Manager: ").append(skip);
+
         List<Action> a = new ArrayList<>();
-        if (PartsNow.on() && (o.state == Order.State.BLOCKED || o.note.contains(Order.THEN))) a.add(new Action("desk:parts", PartsNow.label(p, o.id), t, false));
-        a.add(new Action("floor:cancel", "Cancel", cancel, true));
-        return row("deskorder" + o.id, "Order #" + o.id + ": " + o.qty + " " + Prices.nice(o.item) + (o.paused ? " (paused)" : ""), o.note.isEmpty() ? "Being planned." : brief(o.note), a.toArray(new Action[0]));
+        if (o.paused) a.add(new Action("desk:resume", "Resume", t.copy(), false));
+        if (o.state == Order.State.LOADING && o.contractId >= 0) {
+            a.add(new Action("desk:ship", "Ship now", t.copy(), false));
+            a.add(act("client:app", "Shipping", "app", "shipping"));
+        }
+        if (held.startsWith("h|")) {
+            CompoundTag okTag = new CompoundTag();
+            okTag.putInt("id", o.id);
+            okTag.putInt("order", o.id);
+            a.add(new Action("sup_ok", "Buy anyway", okTag, false));
+        }
+        if (PartsNow.on() && (o.state == Order.State.BLOCKED || o.note.contains(Order.THEN)))
+            a.add(new Action("desk:parts", PartsNow.label(p, o.id), t.copy(), false));
+        if (c != null && net.indcomplex.chain.ChainNet.canOpen(p, c)) {
+            CompoundTag ch = new CompoundTag();
+            ch.putInt("cid", c.id);
+            a.add(new Action("chain", "Supply Chain", ch, false));
+        }
+        if (!o.paused) a.add(new Action("desk:orderpause", "Pause", t.copy(), false));
+        a.add(new Action("desk:cancel", "Cancel", cancel, true));
+
+        boolean going = !o.paused && (o.state == Order.State.MAKING || o.state == Order.State.LOADING || o.state == Order.State.SHIPPING);
+        String alert = o.state == Order.State.BLOCKED && !o.paused ? (!o.shipProblem.isEmpty() ? o.shipProblem : noteText) : "";
+        return new Row(Places.BUY, "deskorder" + o.id, title, detail.toString(), alert, a, going);
     }
 
     private static final java.util.regex.Pattern NEEDS = java.util.regex.Pattern.compile("You need an? ([^:.]+?) for order #");
 
-    /** An order's note on a card: which machines, what is missing. The long version stays in the Orders app. */
+    /** Extracts a single sentence containing needle (case-insensitive), or "". */
+    private static String sentence(String note, String needle) {
+        int idx = note.toLowerCase(Locale.ROOT).indexOf(needle.toLowerCase(Locale.ROOT));
+        if (idx < 0) return "";
+        int start = note.lastIndexOf(". ", idx);
+        start = start < 0 ? 0 : start + 2;
+        int end = note.indexOf(". ", idx);
+        return (end < 0 ? note.substring(start) : note.substring(start, end + 1)).trim();
+    }
+
+    /** An order's note on a card: blockers FIRST, then transit/ETA, then concise running status (never dumping verbose workshop transfer lists ahead of blockers). */
     static String brief(String note) {
-        if (note.length() <= 170) return note;
+        if (note == null || note.isEmpty()) return "";
+        StringBuilder out = new StringBuilder();
+        // 1. Blockers FIRST: missing machines, missing staff, crate issues, shipping errors, Missing: items (max 4)
         java.util.Set<String> machines = new java.util.LinkedHashSet<>();
         java.util.regex.Matcher m = NEEDS.matcher(note);
         while (m.find()) machines.add(m.group(1));
-        StringBuilder out = new StringBuilder();
-        if (!machines.isEmpty()) out.append("Machines to get first (Machines tab or Hartmann Machine Tools): ").append(String.join(", ", machines)).append(". ");
+        if (!machines.isEmpty()) out.append("Need machine: ").append(String.join(", ", machines)).append(". ");
+        for (String kw : new String[]{"Nobody works at", "No machinist", "Hire ", "crate is full", "No shipping crate", "Put a shipping crate", "Nothing can ship", "no shipping method", "Could not ship"}) {
+            String s = sentence(note, kw);
+            if (!s.isEmpty() && out.indexOf(s) < 0) out.append(s).append(' ');
+        }
         int from = note.indexOf("Missing: "), to = from < 0 ? -1 : note.indexOf(". ", from);
         if (from >= 0) {
             String[] parts = note.substring(from + 9, to < 0 ? note.length() : to).split(", ");
-            out.append("Missing: ").append(String.join(", ", java.util.Arrays.copyOf(parts, Math.min(5, parts.length))));
-            if (parts.length > 5) out.append(" and ").append(parts.length - 5).append(" more");
+            out.append("Missing: ").append(String.join(", ", java.util.Arrays.copyOf(parts, Math.min(4, parts.length))));
+            if (parts.length > 4) out.append(" + ").append(parts.length - 4).append(" more");
             out.append(". ");
         }
-        int way = note.indexOf("On the way: "), end = way < 0 ? -1 : note.indexOf(". ", way);   // 042 parts
-        if (way >= 0) out.append(end < 0 ? note.substring(way) : note.substring(way, end + 1)).append(' ');
-        int melt = note.indexOf("Your Crystal Grower melts"), stop = melt < 0 ? -1 : note.indexOf(". ", melt);
-        if (melt >= 0) out.append(stop < 0 ? note.substring(melt) : note.substring(melt, stop + 1)).append(' ');
-        if (from >= 0 && note.contains("Press Buy missing parts")) out.append("Press Buy missing parts. ");
-        // 043 share: where the parts come from, before what is missing
-        List<String> told = net.indcomplex.orders.Share.told(note);
-        if (!told.isEmpty()) {
-            String parts1 = String.join(" ", told.subList(0, Math.min(4, told.size())));
-            if (out.length() > 0) return parts1 + " " + out.toString().trim();
-            int first = note.indexOf(". ");
-            return (first > 0 && first < 120 && !told.contains(note.substring(0, first + 1)) ? note.substring(0, first + 1) + " " : "") + parts1;
+        // 2. Transit / ETA
+        for (String kw : new String[]{Order.WAITING, "On the way: ", "On the road", "Your Crystal Grower melts"}) {
+            String s = sentence(note, kw);
+            if (!s.isEmpty() && out.indexOf(s) < 0) out.append(s).append(' ');
         }
         if (out.length() > 0) return out.toString().trim();
-        int cut = note.indexOf(". ", 90);
-        return cut < 0 || cut > 220 ? note.substring(0, 167) + "..." : note.substring(0, cut + 1);
+        // 3. Concise running status (strip verbose "Taken from ..." clutter if any)
+        String clean = note;
+        for (String told : net.indcomplex.orders.Share.told(note)) clean = clean.replace(told, "").trim();
+        clean = clean.replaceAll("\\s{2,}", " ").trim();
+        if (clean.isEmpty()) clean = note;
+        if (clean.length() <= 160) return clean;
+        int cut = clean.indexOf(". ", 80);
+        return cut < 0 || cut > 180 ? clean.substring(0, 157) + "..." : clean.substring(0, cut + 1);
     }
 
     // ------------------------------------------------------------------ presses
@@ -636,6 +873,38 @@ public final class PlantDesk {
             if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
             PartsNow.Said said = PartsNow.press(p, o);
             return new Outcome(said.ok(), said.text());
+        }
+        if (action.equals("desk:ship")) {
+            Order o = om.order(a.getInt("order"));
+            if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
+            if (o.contractId < 0) return Outcome.no("This is a stock order, not a contract.");
+            ShipCrateBE crate = net.indcomplex.ship.Ship.crateForOrder(p, o);
+            if (crate == null) return Outcome.no("No loaded Shipping Crate found for order #" + o.id + ".");
+            String err = net.indcomplex.ship.AutoShip.book(s, o, crate);
+            if (err != null) return Outcome.no("Could not ship: " + err + ".");
+            om.booked(o);
+            return Outcome.yes("Shipped order #" + o.id + "!");
+        }
+        if (action.equals("desk:cancel")) {
+            Order o = om.order(a.getInt("order"));
+            if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
+            om.cancel(o.id);
+            for (Desk dk : DeskData.get(s).desks) { dk.orders.remove(o.id); dk.held.remove(o.id); }
+            DeskData.get(s).setDirty();
+            return Outcome.yes("Order #" + o.id + " cancelled.");
+        }
+        if (action.equals("desk:resume") || action.equals("desk:orderpause")) {
+            Order o = om.order(a.getInt("order"));
+            if (o == null || o.state.over() || !o.owner.equals(p.getUUID())) return Outcome.no("That order is gone.");
+            boolean resume = action.equals("desk:resume");
+            om.setPaused(o.id, !resume);
+            if (resume) {
+                om.setBuyMissing(o.id, true);
+                if (o.contractId >= 0) net.indcomplex.chain.ChainRun.releaseContract(s, o.contractId);
+                for (Desk dk : DeskData.get(s).desks) dk.held.remove(o.id);
+                DeskData.get(s).setDirty();
+            }
+            return Outcome.yes(resume ? "Order #" + o.id + " resumed." : "Order #" + o.id + " paused.");
         }
         if (!boss(p, q)) return Outcome.no("Only the owner or a partner can do that.");
         Desk d = open(p, q);
@@ -715,6 +984,21 @@ public final class PlantDesk {
                 }
                 return Outcome.yes("");
             }
+            case "desk:tickall" -> {
+                Set<String> allItems = new LinkedHashSet<>(d.goods().keySet());
+                for (Plant x : plants(p, q)) {
+                    if (x == Plant.INGOT) allItems.addAll(Ingots.products(Floor.machines(p, q, x)));
+                    else for (Job j : Floor.products(x)) allItems.add(Prices.idOf(j.output().get()));
+                }
+                allItems.removeIf(id -> Prices.item(id) == null || !product(Prices.item(id)) && !Ingots.makes(Prices.item(id)));
+                if (allItems.isEmpty()) return Outcome.no("No products to tick here.");
+                if (d.tick.containsAll(allItems)) {
+                    d.tick.clear();
+                    return Outcome.yes("Unticked all finished goods.");
+                }
+                d.tick.addAll(allItems);
+                return Outcome.yes("Ticked all " + d.tick.size() + " products for the clerk to sell.");
+            }
             case "desk:who" -> {
                 d.handler = !d.handler;
                 return Outcome.yes(d.handler ? "The clerk sells the ticked goods from now on." : "Nothing is sold until you press Sell.");
@@ -741,6 +1025,7 @@ public final class PlantDesk {
 
     /** What is in the way here, first thing first; null = not a factory with its own crew. */
     static Status status(ServerPlayer p, Places.Place q) {
+        net.indcomplex.chain.ChainRun.healFor(p);
         List<Plant> plants = plants(p, q);
         if (plants.isEmpty() || plants.stream().allMatch(x -> x.metal() && Floor.team(p, q, x).isEmpty()) && !Places.onlyMill(p, q)) return null;
         MinecraftServer s = p.server;
@@ -769,7 +1054,7 @@ public final class PlantDesk {
         Order stuck = open.stream().filter(o -> o.state == Order.State.BLOCKED && !o.paused).findFirst().orElse(null);
         if (stuck != null && !working) {
             List<Action> fix = new ArrayList<>();
-            for (Action a : order(p, stuck).actions()) if (a.id().equals("desk:parts")) fix.add(a);
+            for (Action a : order(p, q, stuck).actions()) if (a.id().equals("desk:parts")) fix.add(a);
             fix.add(page("MAKE", "See the order"));
             return new Status(MyState.RED, "Order #" + stuck.id + " for " + Prices.nice(stuck.item) + " cannot go on", brief(stuck.note), fix);
         }
@@ -784,10 +1069,16 @@ public final class PlantDesk {
             boolean melting = d.melt.startsWith("Melting") || d.melt.startsWith("Loading");
             if (melting || !d.melt.equals("Stock is full")) return new Status(melting ? MyState.GREEN : MyState.AMBER, d.melt, melting ? "" : "The furnaces wait for this.", List.of(page("MAKE", melting ? "Make and sell" : "Fix it")));
         }
-        if (open.isEmpty()) return n > 0 && (d == null || !d.handler)
+        if (open.isEmpty()) {
+            ContractBoard.Contract won = null;
+            for (ContractBoard.Contract k : ContractBoard.get(s).contracts)
+                if (k.state == ContractBoard.S_AWARDED && p.getUUID().equals(k.winner) && plants.stream().anyMatch(x -> Floor.makesItem(k.item, x))) { won = k; break; }
+            if (won != null) return new Status(MyState.AMBER, "Contract waiting: " + won.qty + "x " + Prices.nice(won.item), "Start its supply chain or order on Make and sell.", List.of(page("MAKE", "Make and sell")));
+            return n > 0 && (d == null || !d.handler)
                 ? new Status(MyState.AMBER, n + " finished goods wait, about " + Money.fmt(worth), "Sell them, or let the clerk sell by himself.", List.of(page("MAKE", "Sell them")))
                 : d != null && !d.keep.isEmpty() ? new Status(MyState.GREEN, "Stock is full", d.why.isEmpty() ? "The crew starts again when goods leave the crate." : d.why, List.of(page("MAKE", "Make and sell")))
                 : new Status(MyState.AMBER, "The crew has nothing to make", "Pick products on Make and sell.", List.of(page("MAKE", "Pick products")));
+        }
         Order first = open.stream().filter(o -> o.state == Order.State.MAKING && !o.paused).findFirst().orElse(open.get(0));
         return new Status(working ? MyState.GREEN : MyState.AMBER, (working ? "Making " : "Order open: ") + first.qty + " " + Prices.nice(first.item) + (open.size() > 1 ? " and " + (open.size() - 1) + " more orders" : ""),
                 first.paused ? "Paused." : first.note, List.of(page("MAKE", "Make and sell")));

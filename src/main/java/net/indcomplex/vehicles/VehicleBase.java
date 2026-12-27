@@ -55,6 +55,7 @@ public abstract class VehicleBase extends Entity {
     protected static final EntityDataAccessor<Integer> DMG = SynchedEntityData.defineId(VehicleBase.class, EntityDataSerializers.INT);
     protected static final EntityDataAccessor<Integer> AMMO = SynchedEntityData.defineId(VehicleBase.class, EntityDataSerializers.INT);
     protected static final EntityDataAccessor<Integer> AMMO2 = SynchedEntityData.defineId(VehicleBase.class, EntityDataSerializers.INT);
+    protected static final EntityDataAccessor<String> MODEL_ID = SynchedEntityData.defineId(VehicleBase.class, EntityDataSerializers.STRING);
     public static final int F_ENGINE = 1, F_DOORS = 4, F_GEAR = 8, F_AB = 16, F_FIRE = 32, F_BURN = 64;
 
     /** client -> server input bits */
@@ -134,6 +135,7 @@ public abstract class VehicleBase extends Entity {
         b.define(HEALTH, maxHealth()); b.define(FLAGS, 0); b.define(THROTTLE, 0f);
         b.define(FACTION, ""); b.define(NUM, 0); b.define(AIM_YAW, 0f); b.define(AIM_PITCH, 0f);
         b.define(FUEL, V2.capacity(this)); b.define(DMG, 0); b.define(AMMO, V2.maxAmmo(this)); b.define(AMMO2, V2.maxAmmo2(this));
+        b.define(MODEL_ID, "");
     }
     public float burnAcc;
     public float fuel() { return entityData.get(FUEL); }
@@ -172,6 +174,8 @@ public abstract class VehicleBase extends Entity {
     // ------------------------------------------------------------ factions / NPC crews (added for the army vehicles)
     /** nation this vehicle belongs to ("" = a normal player vehicle) */
     public String faction() { return entityData.get(FACTION); }
+    public String modelId() { return entityData.get(MODEL_ID); }
+    public void setModelId(String id) { entityData.set(MODEL_ID, id == null ? "" : id); }
     public int markNumber() { return entityData.get(NUM); }
     public static final String STOLEN_TAG = "indcomplex_stolen";
     public boolean isStolen() { return getTags().contains(STOLEN_TAG); }
@@ -303,6 +307,16 @@ public abstract class VehicleBase extends Entity {
         if (t.contains("Dmg")) entityData.set(DMG, t.getInt("Dmg"));
         if (t.contains("Ammo")) { entityData.set(AMMO, t.getInt("Ammo")); entityData.set(AMMO2, t.getInt("Ammo2")); }
         if (t.contains("Faction")) { setFaction(t.getString("Faction"), t.getInt("Num")); if (t.getBoolean("Patrol") && !isStolen() && !owned) startPatrol(position()); }
+        if (t.contains("ModelId")) setModelId(t.getString("ModelId"));
+        if (modelId().isEmpty()) {
+            for (String tag : getTags()) {
+                if (tag.startsWith("indc_air:")) { setModelId(tag.substring(9)); break; }
+                if (tag.startsWith("indc_ground:")) { setModelId(tag.substring(12)); break; }
+            }
+            if (modelId().isEmpty() && this instanceof Fighter f && getTags().contains(Fighter.DISPLAY_TAG) && level() instanceof net.minecraft.server.level.ServerLevel sl) {
+                net.indcomplex.world.ParkedJets.assignDoctrine(sl, f);
+            }
+        }
     }
     @Override protected void addAdditionalSaveData(CompoundTag t) {
         t.putFloat("Health", health());
@@ -311,6 +325,7 @@ public abstract class VehicleBase extends Entity {
         if (!defenseOrigin.isEmpty()) t.putString(net.indcomplex.defense.industry.DefenseOrigin.NBT_ORIGIN, defenseOrigin);
         t.putFloat("Fuel", fuel()); t.putInt("Dmg", dmg()); t.putInt("Ammo", ammo()); t.putInt("Ammo2", ammo2());
         t.putString("Faction", faction()); t.putInt("Num", markNumber()); t.putBoolean("Patrol", npcPatrol);
+        if (!modelId().isEmpty()) t.putString("ModelId", modelId());
     }
 
     // ------------------------------------------------------------ plumbing
@@ -544,7 +559,7 @@ public abstract class VehicleBase extends Entity {
         stampHealth(st, maxHealth() * 0.25f);
         return st;
     }
-    static final String ARMY_TAG = "indc_army";
+    public static final String ARMY_TAG = "indc_army";
     public void stampHealth(ItemStack st, float hp) {
         CompoundTag t = new CompoundTag();
         t.putFloat("Health", hp);

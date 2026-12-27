@@ -37,6 +37,10 @@ final class LaunchScreen extends FitScreen {
     private String tab = "", sel = "", say = "";
     private int step, scroll, content, ticks;
     private boolean tall, asked;
+    private double mapOffX, mapOffZ, mapReach = 280;
+    private int mapX, mapY, mapW, mapH;
+    private double mapCx, mapCz, mapK;
+    private boolean draggingMap;
 
     LaunchScreen() { super(Component.translatable("turnkey.launch.title")); }
 
@@ -52,7 +56,7 @@ final class LaunchScreen extends FitScreen {
     @Override public void tick() { if (++ticks % 40 == 0 && st.getBoolean("on")) ask("refresh"); }
 
     void show(CompoundTag t) {
-        String was = tab + st.getCompound("site").getString("key"), state = st.getCompound("site").getString("state");
+        String was = tab + ":" + sel, state = st.getCompound("site").getString("state");
         st = t;
         if (!t.getBoolean("on")) return;
         tab = t.getString("tab");
@@ -60,8 +64,8 @@ final class LaunchScreen extends FitScreen {
             if (!t.getBoolean("wait") || !t.getString("land").isEmpty()) pick.remove("first");
             pick.putString("land", t.getString("land"));
         }
-        if (tab.equals("mine")) sel = t.getCompound("site").getString("key");
-        if (!was.equals(tab + sel)) scroll = 0;
+        sel = tab.equals("mine") ? t.getCompound("site").getString("key") : "";
+        if (!was.equals(tab + ":" + sel)) scroll = 0;
         else if (!state.equals(t.getCompound("site").getString("state"))) say = "";   // the last answer was about the step before
         if (!t.getString("say").isEmpty()) { say = t.getString("say"); ui.answered(); }
     }
@@ -168,13 +172,26 @@ final class LaunchScreen extends FitScreen {
         }
         CompoundTag h = st.getCompound("here");
         String no = h.getString("no");
-        if (!no.equals("The land here is already yours."))
-            row = landRow(g, x + 6, row, w, now.equals("here") ? "New land at " + mid(h, 0) + ", " + mid(h, 1) : "Buy land where you stand", no.isEmpty() ? "192 x 192 blocks" : no,
-                    now.equals("here"), no.isEmpty(), no.isEmpty() ? money(h.getLong("price")) : "", WARN, mx, my, () -> land("here", h));
-        if (lands.isEmpty()) row += text(g, font, "None of your own land fits. A site needs 192 x 192 free blocks. Walk to free land and buy it here, or use Buy land on the tablet.", x + 8, row + 3, w - 8, 4, DIM) + 4;
+        boolean ownedSpot = h.getBoolean("owned");
+        boolean spotSel = now.equals("here") || now.equals("spot");
+        String titleHere = spotSel
+                ? (ownedSpot ? "Your land at " : "New land at ") + mid(h, 0) + ", " + mid(h, 1)
+                : (ownedSpot ? "Build on your land here" : "Buy land where you stand");
+        String rightHere = no.isEmpty() ? (ownedSpot ? "Yours ($0)" : money(h.getLong("price"))) : "";
+        row = landRow(g, x + 6, row, w, titleHere, no.isEmpty() ? "192 x 192 — click map to move" : no,
+                spotSel, no.isEmpty(), rightHere, ownedSpot ? GOOD : WARN, mx, my, () -> {
+                    if (minecraft.player != null) {
+                        pick.remove("first");
+                        pick.putString("land", "spot");
+                        pick.putInt("lx", minecraft.player.getBlockX());
+                        pick.putInt("lz", minecraft.player.getBlockZ());
+                        ask("refresh");
+                    }
+                });
+        if (lands.isEmpty()) row += text(g, font, "Click anywhere on the green map (right-drag or use arrows to pan) to pick a 192 x 192 spot on your own land ($0) or open land.", x + 8, row + 3, w - 8, 4, DIM) + 4;
         listEnd(g, row, x + 6 + w + 1, top, end);
         if (!st.getString("hidden").isEmpty()) text(g, font, "Not shown: " + st.getString("hidden") + ".", x + 8, end + 3, w, 2, DIM);
-        map(g, x + 258, top, 156, BOTTOM - TOP - 4, h);
+        map(g, x + 258, top, 156, BOTTOM - TOP - 18, h, mx, my);
     }
     private int landRow(GuiGraphics g, int x, int y, int w, String name, String note, boolean on, boolean ok, String right, int color, int mx, int my, Runnable run) {
         // a reason is never cut off: the row grows with it
@@ -188,29 +205,58 @@ final class LaunchScreen extends FitScreen {
         return y + h;
     }
     private static int mid(CompoundTag here, int axis) { int[] b = here.getIntArray("box"); return b.length < 4 ? 0 : (b[axis] + b[axis + 2]) / 2; }
-    private void map(GuiGraphics g, int x, int y, int w, int h, CompoundTag here) {
-        g.fill(x, y, x + w, y + h, 0xFF1B2A1F);
+    /** Interactive pannable/zoomable minimap: left-click picks a 192x192 launch spot (on your own land for $0 or unowned land), right-drag or arrows pan. */
+    private void map(GuiGraphics g, int x, int y, int w, int h, CompoundTag here, int mx, int my) {
+        mapX = x; mapY = y; mapW = w; mapH = h;
+        g.fill(x, y, x + w, y + h, 0xFF15221A);
         var me = minecraft.player;
         if (me == null) return;
-        double reach = 260;
-        int[] chosen = null;
+        double camX = me.getX() + mapOffX, camZ = me.getZ() + mapOffZ;
+        double k = Math.min(w, h) / 2.0 / mapReach;
+        int cx = x + w / 2, cy = y + h / 2;
+        mapCx = camX; mapCz = camZ; mapK = k;
         String now = pick.getString("land");
+        int[] chosen = null;
         ListTag boxes = st.getList("boxes", Tag.TAG_INT_ARRAY);
         for (int i = 0; i < boxes.size(); i++) { int[] b = boxes.getIntArray(i); if (now.equals("own:" + b[5])) chosen = b; }
-        if (now.equals("here")) chosen = here.getIntArray("box");
-        if (chosen != null && chosen.length >= 4) reach = Math.max(reach, 1.15 * Math.max(Math.max(Math.abs(chosen[0] - me.getX()), Math.abs(chosen[2] - me.getX())), Math.max(Math.abs(chosen[1] - me.getZ()), Math.abs(chosen[3] - me.getZ()))));
-        double k = Math.min(w, h) / 2.0 / reach;
-        int cx = x + w / 2, cy = y + h / 2;
+        boolean spotMode = now.equals("here") || now.equals("spot");
+        if (spotMode) chosen = here.getIntArray("box");
         clip(g, x, y, x + w, y + h);
-        for (int i = 0; i < boxes.size(); i++) { int[] b = boxes.getIntArray(i); box(g, b, me.getX(), me.getZ(), cx, cy, k, b == chosen ? 0x9938BDF8 : b[4] == 1 ? 0x667BE07B : 0x66808080, b == chosen ? ACC : b[4] == 1 ? GOOD : 0xFF808080); }
-        if (now.equals("here") && chosen != null && chosen.length >= 4) box(g, chosen, me.getX(), me.getZ(), cx, cy, k, 0x9938BDF8, ACC);
-        g.fill(cx - 3, cy, cx + 4, cy + 1, 0xFFFFFFFF); g.fill(cx, cy - 3, cx + 1, cy + 4, 0xFFFFFFFF);
+        // Owned plots: clear olive-green so you can see all your own land
+        for (int i = 0; i < boxes.size(); i++) {
+            int[] b = boxes.getIntArray(i);
+            boolean selPlot = b == chosen;
+            box(g, b, camX, camZ, cx, cy, k, selPlot ? 0x8838BDF8 : b[4] == 1 ? 0x664ADE80 : 0x553B7A57, selPlot ? ACC : b[4] == 1 ? GOOD : 0xFF66A87A);
+        }
+        // Existing buildings / sites in dark red so you know what to avoid
+        ListTag sites = st.getList("sites", Tag.TAG_INT_ARRAY);
+        for (int i = 0; i < sites.size(); i++) {
+            int[] sb = sites.getIntArray(i);
+            if (sb.length >= 4) box(g, sb, camX, camZ, cx, cy, k, 0x88B91C1C, 0xFFEF4444);
+        }
+        // Selected 192x192 launch footprint preview (bright blue if clear, amber-red if blocked)
+        int[] preview = here.getIntArray("box");
+        if (preview.length >= 4) {
+            boolean ok = here.getString("no").isEmpty();
+            box(g, preview, camX, camZ, cx, cy, k, ok ? (spotMode ? 0x8838BDF8 : 0x4438BDF8) : 0x55EF4444, ok ? ACC : WARN);
+        }
+        // Player crosshair (+)
+        int px = cx + (int) ((me.getX() - camX) * k), py = cy + (int) ((me.getZ() - camZ) * k);
+        g.fill(px - 3, py, px + 4, py + 1, 0xFFFFFFFF); g.fill(px, py - 3, px + 1, py + 4, 0xFFFFFFFF);
         g.disableScissor();
         g.renderOutline(x, y, w, h, EDGE);
-        g.drawString(font, "N", cx - 2, y + 3, DIM, false);
-        g.drawString(font, "+ you", x + 4, y + h - 11, TXT, false);
-        String s = "blue: chosen";
-        g.drawString(font, s, x + w - 4 - font.width(s), y + h - 11, ACC, false);
+        g.drawString(font, "N", cx - 2, y + 2, DIM, false);
+        g.drawString(font, "Click: place", x + 3, y + h - 10, TXT, false);
+        // Pan & zoom controls right beneath the map
+        int by = y + h + 2;
+        double step = Math.max(40, mapReach * 0.35);
+        ui.button(g, font, x,      by, 18, 13, "<", true, TXT, mx, my, () -> mapOffX -= step);
+        ui.button(g, font, x + 20, by, 18, 13, "^", true, TXT, mx, my, () -> mapOffZ -= step);
+        ui.button(g, font, x + 40, by, 18, 13, "v", true, TXT, mx, my, () -> mapOffZ += step);
+        ui.button(g, font, x + 60, by, 18, 13, ">", true, TXT, mx, my, () -> mapOffX += step);
+        ui.button(g, font, x + 82, by, 18, 13, "+", true, TXT, mx, my, () -> mapReach = Math.max(120, mapReach * 0.72));
+        ui.button(g, font, x + 102, by, 18, 13, "-", true, TXT, mx, my, () -> mapReach = Math.min(1200, mapReach * 1.4));
+        ui.button(g, font, x + 122, by, 34, 13, "Me", true, ACC, mx, my, () -> { mapOffX = 0; mapOffZ = 0; mapReach = 280; });
     }
     private void box(GuiGraphics g, int[] b, double px, double pz, int cx, int cy, double k, int fill, int edge) {
         int x0 = cx + (int) ((b[0] - px) * k), y0 = cy + (int) ((b[1] - pz) * k), x1 = Math.max(x0 + 3, cx + (int) ((b[2] + 1 - px) * k)), y1 = Math.max(y0 + 3, cy + (int) ((b[3] + 1 - pz) * k));
@@ -432,6 +478,33 @@ final class LaunchScreen extends FitScreen {
         said(g, x + 8, y + H - 22, w);
     }
 
-    @Override protected boolean click(double mx, double my, int b) { return b == 0 && ui.click(mx, my) || super.click(mx, my, b); }
-    @Override protected boolean wheel(double mx, double my, double dx, double dy) { scroll = Math.max(0, scroll - (int) Math.signum(dy) * 16); return true; }
+    @Override protected boolean click(double mx, double my, int b) {
+        if (tab.equals("new") && step == 0 && mapW > 0 && mx >= mapX && mx <= mapX + mapW && my >= mapY && my <= mapY + mapH) {
+            if (b == 1) { draggingMap = true; return true; }
+            if (b == 0 && mapK > 0) {
+                int wx = (int) Math.round(mapCx + (mx - (mapX + mapW / 2.0)) / mapK);
+                int wz = (int) Math.round(mapCz + (my - (mapY + mapH / 2.0)) / mapK);
+                pick.remove("first");
+                pick.putString("land", "spot");
+                pick.putInt("lx", wx);
+                pick.putInt("lz", wz);
+                ask("refresh");
+                return true;
+            }
+        }
+        return b == 0 && ui.click(mx, my) || super.click(mx, my, b);
+    }
+    @Override public boolean mouseReleased(double mx, double my, int b) { draggingMap = false; return super.mouseReleased(mx, my, b); }
+    @Override protected boolean drag(double mx, double my, int b, double dx, double dy) {
+        if (draggingMap && mapK > 0) { mapOffX -= dx / mapK; mapOffZ -= dy / mapK; return true; }
+        return super.drag(mx, my, b, dx, dy);
+    }
+    @Override protected boolean wheel(double mx, double my, double dx, double dy) {
+        if (tab.equals("new") && step == 0 && mapW > 0 && mx >= mapX && mx <= mapX + mapW && my >= mapY && my <= mapY + mapH) {
+            mapReach = Math.max(120, Math.min(1200, mapReach * (dy > 0 ? 0.82 : 1.22)));
+            return true;
+        }
+        scroll = Math.max(0, scroll - (int) Math.signum(dy) * 24);
+        return true;
+    }
 }

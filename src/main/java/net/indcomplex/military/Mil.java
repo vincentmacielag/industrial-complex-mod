@@ -438,10 +438,15 @@ public final class Mil {
         if (e != null || !Hooks.vehicleTypes.isEmpty()) return e;
         try { // dev fallback only when no vehicle provider is registered at all
             EntityType<?> et = switch (type) {
-                case "apc", "tank" -> Vehicles.APC.get();
+                case "apc" -> Vehicles.APC.get();
+                case "tank" -> net.indcomplex.tank.Tank.TANK.get();
                 case "pickup_truck" -> Vehicles.PICKUP.get();
-                case "fighter_jet", "stealth_jet" -> Vehicles.JET.get();
-                case "helicopter", "attack_helicopter", "transport_helicopter", "heavy_lift_helicopter" -> Vehicles.HELI.get();
+                case "fighter_jet" -> Vehicles.JET.get();
+                case "stealth_jet" -> Vehicles.STEALTH.get();
+                case "helicopter" -> Vehicles.HELI.get();
+                case "attack_helicopter" -> Vehicles.ATTACK_HELI.get();
+                case "transport_helicopter" -> Vehicles.TRANSPORT_HELI.get();
+                case "heavy_lift_helicopter" -> Vehicles.HEAVY_HELI.get();
                 default -> null; };
             if (et == null) return null;
             Entity v = et.create(lv); if (v == null) return null;
@@ -467,6 +472,7 @@ public final class Mil {
         if (e == null) { sl.uuid = null; return; }
         if (airframe != null && !airframe.isEmpty()) {
             e.addTag("indc_air:" + airframe);
+            if (e instanceof net.indcomplex.vehicles.VehicleBase vb) vb.setModelId(airframe);
             if (e instanceof net.indcomplex.vehicles.Fighter f) f.rearmAll();
         }
         e.setYRot(sl.yaw); e.setYHeadRot(sl.yaw); e.addTag("indcmil_" + site.id);

@@ -91,10 +91,10 @@ public final class AutoAssign {
     public static String run(ServerPlayer p, AutomatonEntity e) {
         if (!(e.level() instanceof ServerLevel lv)) return "";
         BlockPos o = e.blockPosition();
-        int R = 14;
+        int R = 40;
         List<BlockPos> machines = new ArrayList<>(), boxes = new ArrayList<>();
         BlockPos dock = null; double dd = 1e9;
-        for (BlockPos q : BlockPos.betweenClosed(o.offset(-R, -5, -R), o.offset(R, 5, R))) {
+        for (BlockPos q : BlockPos.betweenClosed(o.offset(-R, -8, -R), o.offset(R, 12, R))) {
             if (!net.indcomplex.core.ChunkGate.has(lv, q)) continue;
             var bs = lv.getBlockState(q);
             if (bs.is(Automation.CHARGING_DOCK.get())) { double d = q.distSqr(o); if (d < dd) { dd = d; dock = q.immutable(); } continue; }
@@ -142,6 +142,6 @@ public final class AutoAssign {
             return sb.toString() + ".";
         }
         // no machine around: say so. A hauling route is only ever set by hand.
-        return "No machine within 14 blocks. Put the robot next to your machine, or set a hauling route with the Task Tablet.";
+        return "No machine within 40 blocks. Put the robot inside your facility, or set a hauling route with the Task Tablet.";
     }
 }

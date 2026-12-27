@@ -131,10 +131,14 @@ public class IndustrialNpc extends PathfinderMob {
 
     @Override public boolean removeWhenFarAway(double d) { return false; }
     @Override public boolean requiresCustomPersistence() { return true; }
-    @Override public boolean isPushable() { return !isHired() && super.isPushable(); }
-    @Override public void push(net.minecraft.world.entity.Entity other) {   // hired workers and robots pass through each other
+    @Override public boolean isPushable() { return super.isPushable(); }
+    @Override public void push(net.minecraft.world.entity.Entity other) {   // hired workers and robots pass through each other; players can nudge them aside
         if (isHired() && (other instanceof net.indcomplex.automation.AutomatonEntity || other instanceof IndustrialNpc n && n.isHired())) return;
         super.push(other);
+    }
+    @Override protected void doPush(net.minecraft.world.entity.Entity other) {
+        if (isHired() && (other instanceof net.indcomplex.automation.AutomatonEntity || other instanceof IndustrialNpc n && n.isHired())) return;
+        super.doPush(other);
     }
     @Override public boolean isInvulnerableTo(DamageSource src) {
         if (mineShow() && !src.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) return true;
@@ -484,6 +488,21 @@ public class IndustrialNpc extends PathfinderMob {
         pathing.tick();
         if (level().isClientSide || !isHired() || !(level() instanceof ServerLevel sl)) return;
         if (tickCount % 20 != 0) return;
+        // Rescue hired workers wedged in glass panes/wall pillars/doorframes or stacked vertically on top of each other
+        BlockPos bp = blockPosition();
+        var atBlk = sl.getBlockState(bp).getBlock();
+        var belowBlk = sl.getBlockState(bp.below()).getBlock();
+        boolean inPillar = atBlk instanceof net.minecraft.world.level.block.WallBlock
+                || atBlk instanceof net.minecraft.world.level.block.FenceBlock
+                || atBlk instanceof net.minecraft.world.level.block.IronBarsBlock
+                || belowBlk instanceof net.minecraft.world.level.block.WallBlock
+                || belowBlk instanceof net.minecraft.world.level.block.FenceBlock
+                || belowBlk instanceof net.minecraft.world.level.block.IronBarsBlock;
+        boolean wedged = inPillar || !sl.noCollision(this, getBoundingBox().deflate(0.08));
+        boolean floating = !onGround() && !isInWater() && Math.abs(getDeltaMovement().y) < 0.05;
+        if (wedged || (floating && !sl.getEntitiesOfClass(IndustrialNpc.class, getBoundingBox().inflate(0.4, 1.2, 0.4), o -> o != this && o.isHired()).isEmpty())) {
+            Unstuck.freeNear(this, 3);
+        }
         if (tickCount % 40 == 0) entityData.set(WAITS, waits());
         net.indcomplex.prog3.Workers.tick(this, sl);
         if (net.indcomplex.chips.FabCrew.letGo(this)) return;
@@ -636,7 +655,8 @@ public class IndustrialNpc extends PathfinderMob {
         }
         if (net.indcomplex.chips.FabRole.of(role()) != null && !net.indcomplex.chips.FabCrew.on()) { lastPayDay = day; owedDays = 0; return; }
         if (lastPayDay < 0) lastPayDay = day;
-        if (day > lastPayDay) { owedDays += net.indcomplex.chips.FabRole.of(role()) != null ? 1 : (int) (day - lastPayDay); lastPayDay = day; }
+        // Days a worker's chunk was unloaded cost at most 1 day so returning after time away never drains wages and despawns your crew
+        if (day > lastPayDay) { owedDays += 1; lastPayDay = day; }
         if (owedDays <= 0) return;
         ServerPlayer p = owner == null ? null : sl.getServer().getPlayerList().getPlayer(owner);
         if (p == null) return;

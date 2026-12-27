@@ -116,8 +116,27 @@ public final class LaunchOrder {
             why = LaunchLand.things(ow, land, true);
             if (why.equals(LaunchLand.WAIT)) return "Still looking at the ground. Press again in a few seconds.";
             if (!why.isEmpty()) return why + " Pick other land.";
-        } else if (want.equals("here")) {
+        } else if (want.equals("here") || want.equals("spot")) {
             int x = d.getInt("lx"), z = d.getInt("lz");
+            Area spot = LaunchLand.spotAt(x, z);
+            Claim owned = LaunchLand.ownerCovering(p, spot);
+            if (owned != null) {
+                String whyS = LaunchLand.whySpot(ow, spot);
+                if (!whyS.isEmpty()) return whyS + " Click another clear spot on the map.";
+                String on = LaunchLand.things(ow, spot, q -> LaunchLand.isClaimSign(ow, q), true);
+                if (on.equals(LaunchLand.WAIT)) return "Still looking at the ground. Press again in a few seconds.";
+                if (!on.isEmpty()) return on + " Pick another clear spot on your land.";
+                Outcome o = Campus.surveyAt(p, owned.id, pick.preset(), pick.firm.id(), pick.front, pick.style, spot.x0(), spot.z0());
+                if (!o.ok()) return o.say();
+                Order order = CampusData.get(p.server).orders.get(CampusData.get(p.server).nextId - 1);
+                order.slots.removeIf(s -> s.piece.startsWith("launch_") && !pick.piece(s.piece));
+                order.total = order.slots.stream().mapToLong(s -> s.price).sum();
+                CampusData.get(p.server).setDirty();
+                LaunchData plans = LaunchData.get(p.server);
+                plans.plans.put(order.id, new LaunchData.Plan(pick.ids(), 0, List.of()));
+                plans.setDirty();
+                return MEASURING;
+            }
             LandQuote q = Land.quote(p, LandSize.M, x, z);
             if (!q.ok()) return q.refusals().get(0).say();
             if (d.getLong("shown") != q.price()) return "This land now costs " + money(q.price()) + ". Nothing was paid. Look at the price and press again.";
@@ -340,29 +359,58 @@ public final class LaunchOrder {
         ListTag boxes = new ListTag();
         for (Claim c : ch.all()) { boolean ok = ch.ok().contains(c); boxes.add(new net.minecraft.nbt.IntArrayTag(new int[]{c.x0, c.z0, c.x1, c.z1, ok ? 1 : 0, c.id})); }
         t.put("boxes", boxes);
-        boolean chose = land.equals("here");
+        ListTag siteBoxes = new ListTag();
+        for (ConstructData.Site s : ConstructData.get(ow).sites.values())
+            siteBoxes.add(new net.minecraft.nbt.IntArrayTag(new int[]{s.x0b, s.z0b, s.x1b, s.z1b}));
+        t.put("sites", siteBoxes);
+        boolean chose = land.equals("here") || land.equals("spot");
         int x = chose ? d.getInt("lx") : p.getBlockX(), z = chose ? d.getInt("lz") : p.getBlockZ();
-        LandQuote q = Land.quote(p, LandSize.M, x, z);
-        boolean own = q.refusals().stream().anyMatch(r -> r.code().equals("own"));
-        String on = own || !q.ok() ? "" : LaunchLand.things(ow, q.area(), b -> false, false);
-        boolean clear = on.isEmpty() || on.equals(LaunchLand.WAIT);
+        Area spot = LaunchLand.spotAt(x, z);
+        Claim owned = LaunchLand.ownerCovering(p, spot);
         CompoundTag h = new CompoundTag();
-        h.putInt("x", x); h.putInt("z", z); h.putLong("price", q.price());
-        h.putIntArray("box", new int[]{q.area().x0(), q.area().z0(), q.area().x1(), q.area().z1()});
-        if (own) h.putString("no", "The land here is already yours.");
-        else if (!q.ok()) h.putString("no", q.refusals().get(0).say());
-        else if (!clear) h.putString("no", on);
-        if (chose && !own && !q.ok()) t.putString("landNo", q.refusals().get(0).say());
-        else if (chose && !clear) t.putString("landNo", on);
-        t.put("here", h);
+        h.putInt("x", x); h.putInt("z", z);
         Area at = null;
-        if (chose && q.ok()) { if (clear) at = q.area(); }
-        else if (land.startsWith("own:")) {
+        if (owned != null) {
+            String whyS = LaunchLand.whySpot(ow, spot);
+            String on = whyS.isEmpty() ? LaunchLand.things(ow, spot, q -> LaunchLand.isClaimSign(ow, q), false) : "";
+            boolean clear = whyS.isEmpty() && (on.isEmpty() || on.equals(LaunchLand.WAIT));
+            h.putBoolean("owned", true);
+            h.putLong("price", 0L);
+            h.putIntArray("box", new int[]{spot.x0(), spot.z0(), spot.x1(), spot.z1()});
+            if (!whyS.isEmpty()) h.putString("no", whyS);
+            else if (!clear) h.putString("no", on);
+            if (chose && !whyS.isEmpty()) t.putString("landNo", whyS);
+            else if (chose && !clear) t.putString("landNo", on);
+            if (chose && clear) {
+                at = spot;
+                t.putString("landName", "Your land at " + spot.cx() + ", " + spot.cz());
+                t.putLong("landPrice", 0L);
+            }
+        } else {
+            LandQuote q = Land.quote(p, LandSize.M, x, z);
+            boolean own = q.refusals().stream().anyMatch(r -> r.code().equals("own"));
+            String on = own || !q.ok() ? "" : LaunchLand.things(ow, q.area(), b -> false, false);
+            boolean clear = on.isEmpty() || on.equals(LaunchLand.WAIT);
+            h.putBoolean("owned", false);
+            h.putLong("price", q.price());
+            h.putIntArray("box", new int[]{q.area().x0(), q.area().z0(), q.area().x1(), q.area().z1()});
+            if (own) h.putString("no", "Partly overlaps your plot — click further inside your plot (for $0) or further outside (to buy).");
+            else if (!q.ok()) h.putString("no", q.refusals().get(0).say());
+            else if (!clear) h.putString("no", on);
+            if (chose && !q.ok()) t.putString("landNo", own ? h.getString("no") : q.refusals().get(0).say());
+            else if (chose && !clear) t.putString("landNo", on);
+            if (chose && q.ok() && clear) {
+                at = q.area();
+                t.putString("landName", "New land at " + at.cx() + ", " + at.cz());
+                t.putLong("landPrice", q.price());
+            }
+        }
+        t.put("here", h);
+        if (land.startsWith("own:")) {
             Claim c = LaunchLand.byId(p, number(land));
             if (c != null && ch.ok().contains(c)) { at = LaunchLand.square(c); t.putString("landName", LaunchLand.name(c)); }
             else { if (c != null && !ch.checking().contains(c)) t.putString("landNo", LaunchLand.name(c) + " can no longer take a launch site. Pick other land."); land = ""; }
-        } else if (!chose || own) land = "";
-        if (chose && at != null) { t.putString("landName", "New land at " + at.cx() + ", " + at.cz()); t.putLong("landPrice", q.price()); }
+        } else if (!chose) land = "";
         t.putString("land", land);
         String town = at == null ? null : Land.launchRefusal(ow, at);
         if (town != null) t.putString("near", town.replace("No launch pad here: ", "Careful: ") + " You can still build here.");

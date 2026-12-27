@@ -62,8 +62,8 @@ final class StealthModel {
     }
 
     static void render(StealthJet v, RenderCtx r, float pt) {
-        String fid = null;
-        for (String tag : v.getTags()) if (tag.startsWith("indc_air:")) { fid = tag.substring(9); break; }
+        String fid = v.modelId().isEmpty() ? null : v.modelId();
+        if (fid == null) for (String tag : v.getTags()) if (tag.startsWith("indc_air:")) { fid = tag.substring(9); break; }
         if (fid == null) fid = net.indcomplex.factions.Sides.bloc(v.faction()) < 0 ? "jet_stealth_e" : "stealth_jet";
         boolean far = AirMesh.far(v, v.cullRadius());
         float gp0 = Mth.lerp(pt, v.prevGearProg, v.gearProg), spin0 = Mth.lerp(pt, v.prevRotorAngle, v.rotorAngle), bay0 = Mth.lerp(pt, v.prevDoorProg, v.doorProg);

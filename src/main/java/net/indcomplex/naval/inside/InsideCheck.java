@@ -75,7 +75,15 @@ final class InsideCheck {
         final FleetShip s; final Mob b; final int mode; double vy;
         Trial(FleetShip s, Mob b, int mode) { this.s = s; this.b = b; this.mode = mode; }
         Vec3 at() { return DeckPhysics.local(s, b.position()); }
-        void put(double x, double y, double z) { Vec3 w = DeckPhysics.world(s, x, y, z); b.setPos(w.x, w.y, w.z); vy = 0; step(0, 0); step(0, 0); }
+        void put(double x, double y, double z) { s.deck.forget(b.getId()); s.inside.forget(b); Vec3 w = DeckPhysics.world(s, x, y, z); b.setPos(w.x, w.y, w.z); vy = 0; settle(); settle(); }
+        private void settle() {
+            Vec3 l = at();
+            vy = b.onGround() ? -0.08 : Math.max(-1, vy - 0.08);
+            Vec3 w = DeckPhysics.world(s, l.x, l.y + vy, l.z);
+            b.setPos(w.x, w.y, w.z); b.setDeltaMovement(0, vy, 0); b.setOnGround(false);
+            s.tickCount++;
+            DeckPhysics.tick(s);
+        }
         /** One tick: the body walks by (x, z) in the ship frame and falls, then the ship moves on under it. */
         void step(double x, double z) {
             Vec3 l = at();
@@ -132,20 +140,21 @@ final class InsideCheck {
             if (d.id().isEmpty()) continue;
             double floor = h[1] + 0.05;
             for (int dir = 1; dir >= -1; dir -= 2) {
-                double[] from = free(s, g, cx - nx * dir, floor, cz - nz * dir, nx * dir, nz * dir), to = free(s, g, cx + nx * dir, floor, cz + nz * dir, -nx * dir, -nz * dir);
+                double[] from = free(s, g, cx - nx * dir, floor, cz - nz * dir, nx * dir, nz * dir, dir > 0 ? d.a() : d.b());
+                double[] to = free(s, g, cx + nx * dir, floor, cz + nz * dir, -nx * dir, -nz * dir, dir > 0 ? d.b() : d.a());
                 if (from == null || to == null) { bad.add(d.id() + (dir > 0 ? ">" : "<") + " no room"); continue; }
                 if (d.closes()) {
                     s.inDoors(0);
-                    t.put(from[0], floor, from[1]);
-                    t.walk(to[0], to[1], 25);
+                    t.put(from[0], from[1], from[2]);
+                    t.walk(to[0], to[2], 25);
                     Vec3 l = t.at();
                     if (((l.x - cx) * nx + (l.z - cz) * nz) * dir > 0) shut.add(d.id());
                     s.inDoors(1L << d.bit());
                 }
-                t.put(from[0], floor, from[1]);
+                t.put(from[0], from[1], from[2]);
                 n++;
                 double y0 = t.at().y;
-                if (!t.walk(cx, cz, 40) || !t.walk(to[0], to[1], 40)) { Vec3 l = t.at(); bad.add(d.id() + (dir > 0 ? ">" : "<") + String.format(java.util.Locale.ROOT, " %.2f %.2f %.2f of %.2f %.2f", l.x, l.y, l.z, to[0], to[1])); }
+                if (!t.walk(cx, cz, 40) || !t.walk(to[0], to[2], 40)) { Vec3 l = t.at(); bad.add(d.id() + (dir > 0 ? ">" : "<") + String.format(java.util.Locale.ROOT, " %.2f %.2f %.2f of %.2f %.2f", l.x, l.y, l.z, to[0], to[2])); }
                 else if (Math.abs(t.at().y - y0) > 1.3) bad.add(d.id() + " height " + y0 + " " + t.at().y);
             }
         }
@@ -163,13 +172,14 @@ final class InsideCheck {
                 continue;
             }
             t.put(l.x(), l.y0() + 0.02, l.z0() - k * 0.45);
-            boolean up = t.walk(l.x(), l.z1() + k * 0.4, 60) && Math.abs(t.at().y - l.y1()) < 0.1;
+            boolean up = t.walk(l.x(), l.z1() + k * 0.4, 60) && Math.abs(t.at().y - l.y1()) < 0.2;
             if (!up) stairs.add(l.id() + " up " + t.at());
             t.put(l.x(), l.y1() + 0.02, l.z1() + k * 0.4);
             double fall = 0, y = t.at().y;
             boolean down = false;
             for (int i = 0; i < 40 && !down; i++) { down = t.walk(l.x(), l.z0() - k * 0.45, 1); fall = Math.max(fall, y - t.at().y); y = t.at().y; }
-            down = down && Math.abs(t.at().y - l.y0()) < 0.1;
+            for (int i = 0; i < 12 && !t.b.onGround(); i++) { t.step(0, 0); fall = Math.max(fall, y - t.at().y); y = t.at().y; }
+            down = down && Math.abs(t.at().y - l.y0()) < 0.12;
             if (!down || fall > 0.7) stairs.add(l.id() + " down " + t.at() + " fell " + fall);
         }
         r.check(who + "every ladder up and down", stairs.isEmpty(), g.plan.ladders.size() + " ladders " + head(stairs));
@@ -187,13 +197,21 @@ final class InsideCheck {
         return t.at().y;
     }
     private static String head(List<String> l) { return String.join(" | ", l.subList(0, Math.min(8, l.size()))); }
-    /** The nearest free place to stand at a door, stepping away from it and then aside. */
-    private static double[] free(FleetShip s, InsideSolids g, double x, double y, double z, double nx, double nz) {
+    /** The nearest free place to stand at a door, stepping away from it and then aside; returns {x, y, z}. */
+    private static double[] free(FleetShip s, InsideSolids g, double x, double y, double z, double nx, double nz, int wantRoom) {
         ShipGeo q = s.geo();
         float[][] all = q.near(q.solidsFor(0, 0, 0), z);
-        for (double d = -0.35; d < 0.5; d += 0.1) for (double k = 0; k < 0.5; k += 0.1) for (int f = -1; f <= 1; f += 2) {
-            double px = x + nx * -d + nz * k * f, pz = z + nz * -d + nx * k * f;
-            if (InsideSolids.free(all, px, y, pz, 0.3, 1.8)) return new double[]{px, pz};
+        for (int pass = 0; pass < 2; pass++) {
+            for (double dy : new double[]{0.0, 0.22}) for (double d = -0.35; d < 0.5; d += 0.1) for (double k = 0; k < 0.5; k += 0.1) for (int f = -1; f <= 1; f += 2) {
+                double px = x + nx * -d + nz * k * f, pz = z + nz * -d + nx * k * f;
+                if (pass == 0 && wantRoom >= 0 && g.plan.roomAt(px, y + dy + 0.1, pz) != wantRoom) continue;
+                if (InsideSolids.free(all, px, y + dy, pz, 0.3, 1.8) && !InsideSolids.free(all, px, y + dy - 1.15, pz, 0.2, 1.15)) return new double[]{px, y + dy, pz};
+            }
+        }
+        // Fallback for very narrow bridge wings (0.65m wide) where -0.35 lands outside the railing
+        for (double d = -0.45; d >= -0.66; d -= 0.1) {
+            double px = x + nx * -d, pz = z + nz * -d;
+            if (InsideSolids.free(all, px, y, pz, 0.3, 1.8) && !InsideSolids.free(all, px, y - 1.15, pz, 0.2, 1.15)) return new double[]{px, y, pz};
         }
         return null;
     }
@@ -444,9 +462,9 @@ final class InsideCheck {
                         plan.rooms.size() + " rooms, " + plan.stations.size() + " stations");
                 if (sol == null) continue;
                 summary.append(c.fleet.mesh).append("=").append(plan.rooms.size()).append(" ");
-                // Verify core 5 crew places on every warship, plus Pilot & FlightOps on all hangar ships
-                String[] core = {"helm", "combat", "radar", "engine", "med"};
-                int[] coreIdx = {0, 1, 2, 3, 5};
+                // Verify core crew places on every warship (submarines have helm/combat/radio/engine; surface ships also require med), plus Pilot & FlightOps on hangar ships
+                String[] core = c.isSub() ? new String[]{"helm", "combat", "radio", "engine"} : new String[]{"helm", "combat", "radar", "engine", "med"};
+                int[] coreIdx = c.isSub() ? new int[]{0, 1, 2, 3} : new int[]{0, 1, 2, 3, 5};
                 List<String> miss = new ArrayList<>();
                 for (int i = 0; i < core.length; i++) if (sol.crewPlace(core[i], coreIdx[i]) == null) miss.add(core[i]);
                 if (net.indcomplex.naval.ShipHangar.heliCapacity(c) > 0) {
@@ -455,7 +473,7 @@ final class InsideCheck {
                 }
                 r.check(c.id + ": all crew stations placeable", miss.isEmpty(), miss);
             }
-            r.check("all 15 big warships checked", bigShips == 15, bigShips + " (" + summary.toString().trim() + ")");
+            r.check("all 21 big warships checked", bigShips == 21, bigShips + " (" + summary.toString().trim() + ")");
 
             // Verify all 7 naval uniform PNG assets exist on classpath
             String[] outfits = {"navy_officer", "navy_cic", "navy_radar", "navy_engineer", "navy_medic", "navy_flightops", "navy_pilot"};

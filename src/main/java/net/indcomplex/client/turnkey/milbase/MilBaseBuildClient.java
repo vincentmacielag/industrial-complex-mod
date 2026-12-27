@@ -31,7 +31,7 @@ public final class MilBaseBuildClient {
             MilBaseNet.clientHandler = d -> {
                 if (Minecraft.getInstance().screen instanceof MilBaseBuildScreen s) s.show(d);
             };
-            TabletApps.add(47, "milbase_build", "Mil Base", 0xFF3F6212,
+            TabletApps.add(54, "milbase_build", "Mil Base", 0xFF3F6212,
                     () -> new ItemStack(BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath(IndComplex.MODID, "shore_battery"))),
                     MilBaseBuildClient::open, () -> 0);
         });

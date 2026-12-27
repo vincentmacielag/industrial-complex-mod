@@ -38,10 +38,26 @@ public final class NavalWar {
     public static final long PROVOKE_TICKS = 12000;
     public static final List<String> NATIONS = List.copyOf(net.indcomplex.factions.Nation.ALL.keySet());
 
+    public static WarClass modernClass(String faction, String cls, net.minecraft.util.RandomSource rng) {
+        String f = faction == null ? "" : faction;
+        String c = cls == null ? "corvette" : cls.toLowerCase(Locale.ROOT);
+        WarClass direct = WarClass.byId(c);
+        if (direct.fleet != null) return direct;
+        boolean us = f.equals("valemont");
+        boolean east = net.indcomplex.factions.Sides.defaultBloc(f) < 0;
+        return switch (c) {
+            case "patrol", "gunboat" -> us ? WarClass.FMB_US : east ? WarClass.FMB_C : WarClass.FMB_W;
+            case "corvette" -> us ? WarClass.LCS_W : east ? (f.equals("ostrand") ? WarClass.COR_R : WarClass.COR_C) : (f.equals("sunreach") ? WarClass.COR_W : WarClass.COR_G);
+            case "frigate" -> us ? WarClass.FFG_W : east ? WarClass.FFG_C : WarClass.FFG_N;
+            case "destroyer" -> us ? (rng.nextInt(4) == 0 ? WarClass.CG_W : WarClass.DDG_W)
+                    : east ? (rng.nextInt(4) == 0 ? WarClass.CG_E : WarClass.DDG_C) : WarClass.FFG_N;
+            default -> us ? WarClass.FFG_W : east ? WarClass.FFG_C : WarClass.FFG_N;
+        };
+    }
+
     public static void init() {
         Hooks.spawnWarship = (level, pos, faction, cls) -> {
-            WarClass c = WarClass.byId(cls);
-            if (c.player()) c = WarClass.CORVETTE;
+            WarClass c = modernClass(faction, cls, level.random);
             return spawn(level, pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, faction, c, level.random.nextFloat() * 360f);
         };
         Hooks.shipFaction = NavalWar::factionOf;
@@ -134,7 +150,7 @@ public final class NavalWar {
     public static WarShip spawn(ServerLevel level, double x, double yHint, double z, String faction, WarClass c, float yaw) {
         double sy = waterSurface(level, x, yHint, z);
         if (Double.isNaN(sy)) return null;
-        WarShip s = Naval.WARSHIP.get().create(level);
+        WarShip s = c.fleet != null ? Naval.FLEET_SHIP.get().create(level) : Naval.WARSHIP.get().create(level);
         if (s == null) return null;
         s.init(c, faction);
         s.moveTo(x, sy - c.draft, z, yaw, 0);
@@ -195,7 +211,7 @@ public final class NavalWar {
                 double cx = p.x + hx * along + lx * 75 * -side, cz = p.z + hz * along + lz * 75 * -side;
                 // face the other fleet
                 float y = (float) Math.toDegrees(Math.atan2(-(lx * side), (lz * side)));
-                WarShip s = spawn(level, cx, p.y, cz, f, FLEET[i % FLEET.length], y);
+                WarShip s = spawn(level, cx, p.y, cz, f, modernClass(f, FLEET[i % FLEET.length].id, level.random), y);
                 if (s != null) n++;
             }
         }

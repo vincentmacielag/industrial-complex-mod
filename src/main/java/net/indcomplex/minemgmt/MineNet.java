@@ -102,9 +102,16 @@ public final class MineNet {
         }
         switch (action) {
             case "open" -> {}
-            case "pick" -> view = "pick";
+            case "pick" -> {
+                String id = d.getCompound("args").getString("id");
+                view = id.isEmpty() ? "pick" : "pick:" + id;
+            }
             case "mill" -> view = "mill";
-            case "back" -> view = "";
+            case "millroute" -> {
+                String id = d.getCompound("args").getString("id");
+                view = id.isEmpty() ? "mill" : "millroute:" + id;
+            }
+            case "back" -> view = view.startsWith("millroute:") ? "mill" : "";
             default -> {
                 try {
                     MineOps.Result r = MineOps.act(p, c, at ? BlockPos.of(d.getLong("mdesk")) : null, action, d.getCompound("args"));

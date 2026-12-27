@@ -185,7 +185,17 @@ public final class Campus {
     public static Outcome survey(ServerPlayer p, int claimId, String preset, String firm, int front) { return survey(p, claimId, preset, firm, front, -1); }
     /** look: a number from construct/Looks, 0 = standard, -1 = the layout's own */
     public static Outcome survey(ServerPlayer p, int claimId, String preset, String firm, int front, int look) {
-        return surveyCustom(p, claimId, preset, firm, front, look, null, true, true);
+        return surveyCustom(p, claimId, preset, firm, front, look, null, true, true, null);
+    }
+
+    /** 043: survey a preset at a player-chosen (x0, z0) inside their owned claim(s). */
+    public static Outcome surveyAt(ServerPlayer p, int claimId, String preset, String firm, int front, int look, int x0, int z0) {
+        return surveyCustom(p, claimId, preset, firm, front, look, null, true, true, new int[]{x0, z0});
+    }
+
+    public static Outcome surveyCustom(ServerPlayer p, int claimId, String preset, String firm, int front, int look,
+                                       java.util.Map<Integer, String> overrides, boolean keepWalls, boolean keepPads) {
+        return surveyCustom(p, claimId, preset, firm, front, look, overrides, keepWalls, keepPads, null);
     }
 
     /**
@@ -193,7 +203,7 @@ public final class Campus {
      * Validates bounds, existing sites, and inter-piece overlaps so swapped components never collide.
      */
     public static Outcome surveyCustom(ServerPlayer p, int claimId, String preset, String firm, int front, int look,
-                                       java.util.Map<Integer, String> overrides, boolean keepWalls, boolean keepPads) {
+                                       java.util.Map<Integer, String> overrides, boolean keepWalls, boolean keepPads, int[] customAt) {
         if (!on()) return closed();
         Claim c = claim(p.server, Claim.Kind.DEED, claimId);
         String no = mayBuild(p, c);
@@ -217,8 +227,8 @@ public final class Campus {
         boolean across = (front & 1) == 1;
         int w = across ? pre.d() : pre.w(), d = across ? pre.w() : pre.d();
         List<Claim> group = SiteLand.group(lv, c);
-        int[] at0 = SiteLand.place(new int[]{c.x0, c.z0, c.x1, c.z1}, SiteLand.boxes(group), w, d);
-        if (at0 == null && SiteLand.place(new int[]{c.x0, c.z0, c.x1, c.z1}, SiteLand.boxes(group), d, w) != null)
+        int[] at0 = customAt != null ? customAt : SiteLand.place(new int[]{c.x0, c.z0, c.x1, c.z1}, SiteLand.boxes(group), w, d);
+        if (customAt == null && at0 == null && SiteLand.place(new int[]{c.x0, c.z0, c.x1, c.z1}, SiteLand.boxes(group), d, w) != null)
             return Outcome.no("The " + pre.label() + " does not fit this way round. Turn the front to " + (across ? "south or north" : "east or west") + ": it fits your land that way.");
         if (at0 == null)
             return Outcome.no("The " + pre.label() + " needs " + w + " by " + d + " blocks and this land is " + (c.x1 - c.x0 + 1) + " by " + (c.z1 - c.z0 + 1)
@@ -227,8 +237,13 @@ public final class Campus {
         o.preset = preset;
         o.x0 = at0[0]; o.z0 = at0[1]; o.x1 = o.x0 + w - 1; o.z1 = o.z0 + d - 1;
         o.land = SiteLand.others(group, c, o.x0, o.z0, o.x1, o.z1);
-        no = mayBuildAll(p, o);
-        if (no != null) return Outcome.no(no);
+        if (customAt == null) {
+            no = mayBuildAll(p, o);
+            if (no != null) return Outcome.no(no);
+        } else {
+            String taken = spotTaken(lv, o.x0, o.z0, o.x1, o.z1);
+            if (taken != null) return Outcome.no(taken);
+        }
         if (fortPending(lv, o.x0, o.z0, o.x1, o.z1)) return Outcome.no(FORT_BUSY);
         o.slots.add(ground("clear", o.x0, o.z0, o.x1, o.z1));
         o.slots.add(ground("level", o.x0, o.z0, o.x1, o.z1));

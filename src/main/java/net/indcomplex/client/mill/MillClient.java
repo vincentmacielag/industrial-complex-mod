@@ -28,7 +28,7 @@ public final class MillClient {
 
     @SubscribeEvent static void setup(FMLClientSetupEvent e) {
         e.enqueueWork(() -> {
-            TabletApps.add(30, "mill", "Mill", 0xFF9A5B2E, () -> new ItemStack(Items.IRON_INGOT),
+            TabletApps.add(31, "mill", "Mill", 0xFF9A5B2E, () -> new ItemStack(Items.IRON_INGOT),
                     () -> PacketDistributor.sendToServer(new MillNet.Req("open", new CompoundTag())), () -> 0);
             MillNet.clientHandler = t -> {
                 Minecraft mc = Minecraft.getInstance();

@@ -48,7 +48,7 @@ public final class InsidePlan {
     /** From z0 at y0 up to z1 at y1. hatch = straight up. */
     public record Ladder(String id, boolean hatch, int a, int b, float x, float w, float z0, float y0, float z1, float y1, int dir, float[] well) {
         public float at(double z) { return (float) (y0 + (y1 - y0) * Math.max(0, Math.min(1, (z - z0) / (z1 - z0)))); }
-        public boolean over(double px, double pz) { return Math.abs(px - x) <= w / 2 + 0.12 && pz >= Math.min(z0, z1) && pz <= Math.max(z0, z1); }
+        public boolean over(double px, double pz) { return Math.abs(px - x) <= w / 2 + 0.12 && pz >= Math.min(z0, z1) - 0.06 && pz <= Math.max(z0, z1) + 0.06; }
     }
 
     public final String ship, mesh;

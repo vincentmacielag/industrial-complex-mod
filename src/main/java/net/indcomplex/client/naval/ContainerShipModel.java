@@ -42,31 +42,40 @@ public final class ContainerShipModel {
         r.sprite("steel_bare").box(x - w - 0.05f, y, z - l, x - w, y + 0.8f, z + l, 16).box(x + w, y, z - l, x + w + 0.05f, y + 0.8f, z + l, 32);
     }
 
-    private static void mesh(NpcShip b, RenderCtx r, Mesh m, boolean far, float time) {
-        MeshDraw.part(r, m, far, "body", b.hurtFlash > 0 ? 0xFFFFE6DE : 0xFFFFFFFF, false);
-        // stacks: the same heights as ShipGeo.npc, players climb on them
+    private static final float[] SLOT_Z = {-24.0f, -17.7f, -10.2f, -3.9f, 3.6f, 9.9f, 17.4f, 23.7f, 31.3f};
+    private static final float[] COL_X = {-4.2f, -1.4f, 1.4f, 4.2f};
+
+    private static void mesh(NpcShip b, RenderCtx r, Mesh m, boolean far, float time, float pt) {
+        int hullTint = b.hurtFlash > 0 ? 0xFFFFE6DE : 0xFFFFFFFF;
+        r.push().scale(2);
+        MeshDraw.part(r, m, far, "body", hullTint, false);
+        r.pop();
+        // True 1:1 metre 20ft ISO container stacks (matches ShipGeo.npc)
         int seed = b.getId() * 31 + 7;
         float load = b.looted() ? 0.55f : 1f;
-        for (int bay = 0; bay < 5; bay++) for (int col = 0; col < 4; col++) {
-            int hsh = (seed + bay * 13 + col * 7) * 2654435761L > 0 ? (seed + bay * 13 + col * 7) : -(seed + bay * 13 + col * 7);
+        for (int slot = 0; slot < SLOT_Z.length; slot++) for (int col = 0; col < COL_X.length; col++) {
+            int hsh = (seed + slot * 13 + col * 7) * 2654435761L > 0 ? (seed + slot * 13 + col * 7) : -(seed + slot * 13 + col * 7);
             int hgt = 2 + (Math.abs(hsh * 2654435) >> 4) % 3;
-            if (bay == 0) hgt = Math.min(hgt, 3);
+            if (slot == 0 || slot == SLOT_Z.length - 1) hgt = Math.min(hgt, 3);
             hgt = Math.max(1, Math.round(hgt * load));
             for (int lv = 0; lv < hgt; lv++) {
-                r.push().translate(-28.5f + col * 19f, DECK + lv * 13.9f + 0.3f, -68f + bay * 40f);
-                MeshDraw.part(r, m, far, "box", BOX[(seed + bay * 5 + col * 3 + lv * 2 + (Math.abs(hsh) % 5)) % BOX.length], false);
+                r.push();
+                r.pose.translate(COL_X[col], 7.50f + lv * 2.61f, SLOT_Z[slot]);
+                r.scale(2);
+                MeshDraw.part(r, m, far, "box", BOX[(seed + slot * 5 + col * 3 + lv * 2 + (Math.abs(hsh) % 5)) % BOX.length], false);
                 r.pop();
             }
         }
-        spin(r, m, far, "radar", DECK + 97f, -129f, time * 8f);
-        spin(r, m, far, "radar2", DECK + 83f, -126.5f, time * -15f);
+        spin(r, m, far, "radar", 26.75f, -35.8f, time * 8f);
+        spin(r, m, far, "radar2", 24.0f, -35.2f, time * -15f);
         r.noTint().glow(false);
+        net.indcomplex.client.naval.inside.InsideDraw.draw(b, r, pt);
     }
-    /** the ship is stretched along its length, so a turning bar is squeezed back first or it would change length */
     private static void spin(RenderCtx r, Mesh m, boolean far, String part, float y, float z, float deg) {
-        r.push().translate(0, y, z);
-        r.pose.scale(1f, 1f, (float) (NpcShip.KW / NpcShip.KL));
-        r.rotate(1, deg, 0, 0, 0);
+        r.push();
+        r.pose.translate(0, y, z);
+        r.pose.mulPose(com.mojang.math.Axis.YP.rotationDegrees(deg));
+        r.scale(2);
         MeshDraw.part(r, m, far, part);
         r.pop();
     }
@@ -74,7 +83,7 @@ public final class ContainerShipModel {
     public static void render(NpcShip b, RenderCtx r, float pt) {
         float time = b.tickCount + pt;
         Mesh mesh = MeshDraw.pick("ship_box");
-        if (mesh != null) { mesh(b, r, mesh, ShipRenderer.far(b, 50), time); return; }
+        if (mesh != null) { mesh(b, r, mesh, ShipRenderer.far(b, 50), time, pt); return; }
         ShipHull.F step = z -> z < -148 ? 4f : z < 72 ? Math.min(28f, 72 - z) : 5f;
         ShipHull.F half = ContainerShipModel::half;
         float Z0 = -160, Z1 = 160;

@@ -14,6 +14,7 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -50,7 +51,13 @@ public final class ChunkLook {
                     for (BlockPos q : chunk.getBlockEntitiesPos()) {
                         if (!inside(a, q.getX(), q.getZ()) || skip.test(q)) continue;
                         var be = chunk.getBlockEntity(q);
-                        if (be != null && counts(be.saveWithId(ow.registryAccess()), placed)) hits.add(q.immutable());
+                        if (be == null) continue;
+                        CompoundTag tag = be.saveWithId(ow.registryAccess());
+                        if (placed && !tag.getString("id").startsWith("indcomplex:")) {
+                            int surf = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, q.getX() & 15, q.getZ() & 15);
+                            if (q.getY() < surf - 10) continue;   // ignore deep underground vanilla caves/mineshafts/trial chambers
+                        }
+                        if (counts(tag, placed)) hits.add(q.immutable());
                     }
                     continue;
                 }
@@ -65,6 +72,7 @@ public final class ChunkLook {
                 for (Tag t : saved.get().getList("block_entities", Tag.TAG_COMPOUND)) {
                     CompoundTag be = (CompoundTag) t;
                     BlockPos q = new BlockPos(be.getInt("x"), be.getInt("y"), be.getInt("z"));
+                    if (placed && !be.getString("id").startsWith("indcomplex:") && q.getY() < 44) continue;
                     if (inside(a, q.getX(), q.getZ()) && !skip.test(q) && counts(be, placed)) hits.add(q);
                 }
             }

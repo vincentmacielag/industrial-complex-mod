@@ -48,9 +48,18 @@ public final class SortLine implements Line {
         boolean own = account.equals("p:" + p.getUUID());
         int wage = net.indcomplex.shop.ShopServer.wage("sorter");
         for (EstateData.Site s : sites(p, account)) {
-            String name = s.name.isEmpty() ? "Your plot" : s.name;
-            if (!own && s.name.isEmpty()) name = "Shared plot";
-            int crew = s.sorters.size(), buildings = Estate.buildings(ow, s).size();
+            var blds = Estate.buildings(ow, s);
+            int crew = s.sorters.size(), buildings = blds.size();
+            String name = s.name;
+            if (name.isEmpty()) {
+                String what = !blds.isEmpty() ? Estate.buildingName(blds.get(0)) + (blds.size() > 1 ? " +" + (blds.size() - 1) : "") : (own ? "Land" : "Shared land");
+                int bx = !blds.isEmpty() ? blds.get(0).cx : 0, bz = !blds.isEmpty() ? blds.get(0).cz : 0;
+                if (blds.isEmpty() && !s.claims.isEmpty()) {
+                    var areas = Estate.areas(ow, s);
+                    if (!areas.isEmpty()) { bx = areas.get(0).cx(); bz = areas.get(0).cz(); }
+                }
+                name = what + " · " + net.indcomplex.hq.my.Places.where(bx, bz);
+            }
             CompoundTag at = new CompoundTag();
             at.putInt("claim", s.claims.isEmpty() ? 0 : s.claims.iterator().next());
             List<Action> open = own ? List.of(new Action("client:site", "Open", at, false)) : List.of();
@@ -89,7 +98,14 @@ public final class SortLine implements Line {
         if (action.equals("fire")) {
             for (EstateData.Site s : sites(p, account)) for (UUID u : s.sorters) {
                 if (!u.toString().equals(args.getString("who"))) continue;
-                if (!(p.server.overworld().getEntity(u) instanceof IndustrialNpc n)) return Outcome.no("Go to the plot first: it isn't loaded.");
+                var ow = p.server.overworld();
+                if (!(ow.getEntity(u) instanceof IndustrialNpc)) {
+                    for (int cid : s.claims) {
+                        var cl = net.indcomplex.property.PropertyData.get(ow).find(net.indcomplex.property.Claim.Kind.DEED, cid);
+                        if (cl != null) { net.indcomplex.core.ChunkGate.loadBriefly(ow, new net.minecraft.core.BlockPos((cl.x0 + cl.x1) / 2, 64, (cl.z0 + cl.z1) / 2)); break; }
+                    }
+                }
+                if (!(ow.getEntity(u) instanceof IndustrialNpc n)) return Outcome.no("Go to the plot first: it isn't loaded.");
                 String who = n.npcName();
                 n.fire(p);
                 var seen = net.indcomplex.shop.ShopRegistry.get(p.server).last.get(p.getUUID());   // as the Shop floor app's Fire does

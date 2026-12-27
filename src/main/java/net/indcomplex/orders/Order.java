@@ -48,6 +48,8 @@ public final class Order {
     int seen, held;                    // what was in the crate at this order's turn; what the order claims of it
     boolean told;
 
+    public int done() { return state == State.DONE ? qty : Math.max(0, held - Math.max(0, skip)); }
+
     CompoundTag save() {
         CompoundTag t = new CompoundTag();
         t.putInt("id", id); t.putUUID("owner", owner); t.putInt("kind", kind); t.putInt("cid", contractId);

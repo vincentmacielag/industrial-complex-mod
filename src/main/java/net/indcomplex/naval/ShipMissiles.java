@@ -106,6 +106,10 @@ public final class ShipMissiles {
     public static String why(ServerLevel l, Vec3 from, ShipBase target) {
         return !on() ? "off" : target == null ? "noship" : !path(l, from, target.position()) ? "path" : live(l) >= MAX_LIVE ? "busy" : null;
     }
+    /** Why fireAtEntity() (land-attack / ground targets) would do nothing; null = it can. */
+    public static String whyEntity(ServerLevel l, Vec3 from, Entity target) {
+        return !on() ? "off" : target == null || !target.isAlive() ? "noship" : !path(l, from, target.position()) ? "path" : live(l) >= MAX_LIVE ? "busy" : null;
+    }
 
     /** One missile on its way, or null (see why()): then nothing was used up. */
     public static ShipMissileEntity fire(ServerLevel l, Vec3 from, Vec3 dir, String faction, java.util.UUID shooter, ShipBase own, ShipBase target) {
@@ -137,6 +141,34 @@ public final class ShipMissiles {
             m.setDoctrine(dmgMul, speedMul, evadeMul);
             m.setMaxLife(maxLife);
             if (stealth) m.addTag("indcomplex_stealth");
+        }
+        return m;
+    }
+
+    /** Land-attack / multi-target cruise missile launch against any ground vehicle or hostile entity. */
+    public static ShipMissileEntity fireAtEntity(ServerLevel l, Vec3 from, Vec3 dir, String faction, java.util.UUID shooter, ShipBase own, Entity target) {
+        if (whyEntity(l, from, target) != null) return null;
+        ShipMissileEntity m = Naval.SHIP_MISSILE.get().create(l);
+        if (m == null) return null;
+        m.faction = faction; m.shooter = shooter; m.fromShip = own == null ? null : own.getUUID();
+        m.launchEntity(from, dir, target, target.getBoundingBox().getCenter());
+        if (!l.addFreshEntity(m)) return null;
+        LIVE.add(m);
+        Vec3 b = from.subtract(dir.scale(2.6));
+        NavalWar.fx(l, ParticleTypes.CAMPFIRE_COSY_SMOKE, b.x, b.y, b.z, 14, 0.5, 0.4, 0.5, 0.05);
+        NavalWar.fx(l, ParticleTypes.FLAME, b.x, b.y, b.z, 16, 0.3, 0.3, 0.3, 0.1);
+        l.playSound(null, from.x, from.y, from.z, ModSounds.MISSILE_LAUNCH.get(), SoundSource.HOSTILE, 5f, 1.05f);
+        return m;
+    }
+
+    static ShipMissileEntity fireAtEntity(WarShip s, Entity target, java.util.UUID shooter) {
+        int n = s.missiles();
+        if (n <= 0 || !(s.level() instanceof ServerLevel l)) return null;
+        Vec3[] t = tube(s, n - 1);
+        ShipMissileEntity m = fireAtEntity(l, t[0], t[1], s.faction(), shooter, s, target);
+        if (m != null) {
+            if (s instanceof FleetShip) m.setDoctrine(s.cls().asmDmgMul(), s.cls().asmSpeedMul(), s.cls().asmEvadeMul());
+            s.setMissiles(n - 1);
         }
         return m;
     }
@@ -188,12 +220,13 @@ public final class ShipMissiles {
 
     // ---------------------------------------------------------------- a nation's ship
     static void npc(WarShip s, Entity tgt, double dist) {
-        if (s.missileCd > 0 || s.missiles() <= 0 || !(tgt instanceof ShipBase t) || dist < 45 || dist > RANGE || !on()) return;
+        if (s.missileCd > 0 || s.missiles() <= 0 || (!(tgt instanceof ShipBase) && !(tgt instanceof net.indcomplex.vehicles.VehicleBase)) || dist < 45 || dist > RANGE || !on()) return;
         s.missileCd = 60;                                        // look again soon if it could not fire
         int coming = 0;
-        for (ShipMissileEntity m : LIVE) if (!m.isRemoved() && t.getUUID().equals(m.targetId())) coming++;
+        for (ShipMissileEntity m : LIVE) if (!m.isRemoved() && tgt.getUUID().equals(m.targetId())) coming++;
         if (coming >= 2) return;
-        if (fire(s, t, null) != null) s.missileCd = 800 + s.getRandom().nextInt(500);
+        ShipMissileEntity fired = tgt instanceof ShipBase t ? fire(s, t, null) : fireAtEntity(s, tgt, null);
+        if (fired != null) s.missileCd = 800 + s.getRandom().nextInt(500);
     }
 
     static boolean closeInOff;   // only for the check

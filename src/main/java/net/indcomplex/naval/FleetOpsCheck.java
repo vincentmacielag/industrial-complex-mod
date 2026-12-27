@@ -27,7 +27,7 @@ import java.util.UUID;
 
 final class FleetOpsCheck {
     private FleetOpsCheck() {}
-    private static final int W = 76, Z0 = -190, Z1 = 230, DEEP = 7;
+    private static final int W = 76, Z0 = -190, Z1 = 440, DEEP = 7;
     private static final UUID A = UUID.nameUUIDFromBytes("fleetops-a".getBytes());
     private static final UUID B = UUID.nameUUIDFromBytes("fleetops-b".getBytes());
 
@@ -167,16 +167,17 @@ final class FleetOpsCheck {
                 slot0.state == ShipHangar.AIRBORNE && heli != null && heli.order() == ShipHangar.ORD_SCOUT);
 
         if (heli != null) {
-            // Place heli out at scout point and spawn a distant target beyond radar (or verify viaHeli relay)
-            // Temporarily shrink ship radar via sealed radar section to prove heli relays contacts beyond ship radar!
-            ffg.ops.dc.sections()[2].sealed = true; // radar factor = 0.35 -> ship radar = 140 blocks
-            heli.moveTo(at.getX() + 0.5, waterY + 26, at.getZ() + 190.5);
-            WarShip farRaider = NavalWar.spawn(lv, at.getX() + 0.5, waterY, at.getZ() + 205.5, ShipOps.RAIDER, WarClass.PATROL, 90);
+            // Place heli out beyond ship's degraded radar range and spawn a distant target there to prove heli relays contacts beyond ship radar!
+            ffg.ops.dc.sections()[2].sealed = true; // radar factor = 0.35
+            double farDist = Math.ceil(ffg.cls().radarRange() * ffg.ops.dc.radarFactor()) + 30.0;
+            double farZ = ffg.getZ() + farDist;
+            heli.moveTo(at.getX() + 0.5, waterY + 26, farZ - 15.0);
+            WarShip farRaider = NavalWar.spawn(lv, at.getX() + 0.5, waterY, farZ, ShipOps.RAIDER, WarClass.PATROL, 90);
             ffg.ops.scan();
             ShipOps.Contact spotted = farRaider != null ? ffg.ops.seen.get(farRaider.getId()) : null;
             r.check("airborne helicopter relays distant contact [viaHeli] beyond ship radar",
                     spotted != null && spotted.viaHeli && spotted.side == ShipOps.HOSTILE,
-                    spotted == null ? "not seen" : "viaHeli=" + spotted.viaHeli + " dist=" + spotted.dist);
+                    spotted == null ? "not seen (raider=" + (farRaider != null) + " farZ=" + farZ + ")" : "viaHeli=" + spotted.viaHeli + " dist=" + spotted.dist);
             if (farRaider != null) farRaider.discard();
             ffg.ops.dc.sections()[2].sealed = false;
 

@@ -44,9 +44,9 @@ import java.util.UUID;
  * Anything else takes little. It never loads a chunk (it ends where the world does not run) and is not saved.
  */
 public class ShipMissileEntity extends Entity {
-    public static final int LIFE = 400;
+    public static final int LIFE = 950;
     public static final float DAMAGE = 110f;
-    private static final double CRUISE = 1.35, LOW = 2.6;
+    private static final double CRUISE = 2.45, LOW = 2.6;
 
     public String faction = "";
     public UUID shooter, fromShip;       // shooter = the player who fired it, may be null
@@ -56,6 +56,7 @@ public class ShipMissileEntity extends Entity {
     private int maxLife = LIFE;
     private float dmgMul = 1.0f, evadeMul = 1.0f;
     private double speedMul = 1.0;
+    private boolean groundMode = false;
 
     public void setDoctrine(float dmgMul, double speedMul, float evadeMul) {
         this.dmgMul = dmgMul; this.speedMul = speedMul; this.evadeMul = evadeMul;
@@ -67,6 +68,16 @@ public class ShipMissileEntity extends Entity {
 
     void launch(Vec3 from, Vec3 dir, ShipBase t, Vec3 at) {
         target = t == null ? null : t.getUUID();
+        groundMode = false;
+        aim = at;
+        setPos(from);
+        face(dir.normalize().scale(0.55));
+        yRotO = getYRot(); xRotO = getXRot();
+    }
+
+    void launchEntity(Vec3 from, Vec3 dir, Entity t, Vec3 at) {
+        target = t == null ? null : t.getUUID();
+        groundMode = !(t instanceof ShipBase);
         aim = at;
         setPos(from);
         face(dir.normalize().scale(0.55));
@@ -86,7 +97,7 @@ public class ShipMissileEntity extends Entity {
     @Override public boolean isPickable() { return false; }
     @Override public boolean isAttackable() { return false; }
     @Override public boolean fireImmune() { return true; }
-    @Override public boolean shouldRenderAtSqrDistance(double d) { return d < 560 * 560; }
+    @Override public boolean shouldRenderAtSqrDistance(double d) { return d < 1200 * 1200; }
     @Override public AABB getBoundingBoxForCulling() { return getBoundingBox().inflate(fromTruck() ? 7 : 4); }
 
     private void face(Vec3 v) {
@@ -100,16 +111,19 @@ public class ShipMissileEntity extends Entity {
         if (level().isClientSide) { trail(); return; }
         ServerLevel sl = (ServerLevel) level();
         if (++life > maxLife) { splash(sl); return; }
-        ShipBase t = target != null && sl.getEntity(target) instanceof ShipBase s && ShipMissiles.afloat(s) ? s : null;
+        Entity raw = target != null ? sl.getEntity(target) : null;
+        ShipBase t = raw instanceof ShipBase s && ShipMissiles.afloat(s) ? s : null;
+        Entity gTgt = t == null && raw != null && raw.isAlive() && !raw.isRemoved() ? raw : null;
         if (t != null) aim = centre(t);
+        else if (gTgt != null) aim = gTgt.getBoundingBox().getCenter();
         else {
             target = null;
-            if (life > 20 && life % 10 == 0 && aim.distanceToSqr(position()) < 120 * 120) {   // the ship is gone: another enemy close to that place
+            if (!groundMode && life > 20 && life % 10 == 0 && aim.distanceToSqr(position()) < 120 * 120) {   // the ship is gone: another enemy close to that place
                 ShipBase n = ShipMissiles.nearest(sl, aim, 40, this::enemy);
                 if (n != null) { target = n.getUUID(); aim = centre(n); t = n; }
             }
         }
-        Vec3 pos = position(), v = steer(sl, pos, t != null), to = pos.add(v);
+        Vec3 pos = position(), v = steer(sl, pos, t != null || gTgt != null), to = pos.add(v);
         if (!ChunkGate.hasBlock(sl, Mth.floor(to.x), Mth.floor(to.z)) || !sl.isPositionEntityTicking(BlockPos.containing(to))) { discard(); return; }
         if (life > 5 && collide(sl, pos, to)) return;
         face(v);
@@ -126,18 +140,23 @@ public class ShipMissileEntity extends Entity {
     /** Next movement: straight out of the tube, then low over the water, at the end straight at the ship. */
     private Vec3 steer(ServerLevel sl, Vec3 pos, boolean locked) {
         Vec3 v = getDeltaMovement();
-        double speed = Math.min(CRUISE * speedMul, v.length() + 0.06 * speedMul);
+        double speed = Math.min(CRUISE * speedMul, v.length() + 0.14 * speedMul);
         Vec3 dir = v.normalize();
-        if (life <= 10) return dir.scale(speed);
+        if (life <= 8) return dir.scale(speed);
         Vec3 d = aim.subtract(pos);
         double hd = d.horizontalDistance();
         if (!locked && hd < 4) life = Math.max(life, maxLife - 8);   // nothing there: it falls into the sea
         Vec3 want;
-        if (hd < 24 || !locked && life > maxLife - 9) want = !locked && hd < 6 ? new Vec3(dir.x, -0.7, dir.z).normalize() : d.normalize();
+        if (hd < (groundMode ? 32 : 24) || !locked && life > maxLife - 9) want = !locked && hd < 6 ? new Vec3(dir.x, -0.7, dir.z).normalize() : d.normalize();
         else {
-            int ax = Mth.floor(pos.x + dir.x * 9), az = Mth.floor(pos.z + dir.z * 9);
-            double floor = ChunkGate.hasBlock(sl, ax, az) ? sl.getHeight(Heightmap.Types.MOTION_BLOCKING, ax, az) : pos.y - LOW;
-            double vy = Mth.clamp((floor + LOW - pos.y) * 0.09, -0.42, 0.34);
+            double cruiseAlt = groundMode ? 6.5 : LOW;
+            int ax = Mth.floor(pos.x + dir.x * 11), az = Mth.floor(pos.z + dir.z * 11);
+            double floor = ChunkGate.hasBlock(sl, ax, az) ? sl.getHeight(Heightmap.Types.MOTION_BLOCKING, ax, az) : pos.y - cruiseAlt;
+            if (groundMode) {
+                int ax2 = Mth.floor(pos.x + dir.x * 22), az2 = Mth.floor(pos.z + dir.z * 22);
+                if (ChunkGate.hasBlock(sl, ax2, az2)) floor = Math.max(floor, sl.getHeight(Heightmap.Types.MOTION_BLOCKING, ax2, az2));
+            }
+            double vy = Mth.clamp((floor + cruiseAlt - pos.y) * 0.11, -0.42, 0.46);
             want = new Vec3(d.x / hd, vy, d.z / hd).normalize();
         }
         double max = (life < 30 ? 10 : hd < 24 ? 9 : 5) * Mth.DEG_TO_RAD;   // turns to the side and up / down on their own, so a turn never dips it into the sea
@@ -153,9 +172,10 @@ public class ShipMissileEntity extends Entity {
     /** Ships it may hit: the one it was fired at, and enemies in the way. Own side, neutral ships and freighters are flown over. */
     boolean enemy(ShipBase s) {
         if (s instanceof NpcShip || s.getUUID().equals(fromShip)) return false;
+        if (s.getUUID().equals(target)) return true;
         String f = NavalWar.factionOf(s);
         if (f == null || f.equals(faction)) return false;
-        return s.getUUID().equals(target) || NavalWar.atWar(faction, f);
+        return NavalWar.atWar(faction, f);
     }
 
     private boolean collide(ServerLevel sl, Vec3 from, Vec3 to) {
@@ -171,6 +191,16 @@ public class ShipMissileEntity extends Entity {
                 else s.takeShellHit(dmg, faction, shooter);
                 discard();
                 return true;
+            }
+        }
+        if (groundMode) {
+            var grounds = sl.getEntities(this, new AABB(from, to).inflate(3.0), e -> e.isAlive() && (e instanceof net.indcomplex.vehicles.VehicleBase || e instanceof LivingEntity) && !(e instanceof ShipBase));
+            for (Entity ge : grounds) {
+                if (ge.getUUID().equals(shooter)) continue;
+                if (ge.getBoundingBox().inflate(1.2).clip(from, to).isPresent() || ge.position().distanceToSqr(to) < 6.25) {
+                    land(sl, ge.getBoundingBox().getCenter());
+                    return true;
+                }
             }
         }
         var fs = sl.getFluidState(BlockPos.containing(to));
@@ -202,13 +232,22 @@ public class ShipMissileEntity extends Entity {
         NavalWar.fx(sl, ParticleTypes.LAVA, p.x, p.y, p.z, 12, 0.8, 0.5, 0.8, 0.2);
         sl.playSound(null, p.x, p.y, p.z, ModSounds.EXPLOSION_BIG.get(), SoundSource.HOSTILE, 5f, 0.85f + random.nextFloat() * 0.1f);
         var owned = sl.dimension() == Level.OVERWORLD ? net.indcomplex.property.PropertyData.get(sl) : null;
-        for (LivingEntity le : sl.getEntitiesOfClass(LivingEntity.class, new AABB(p, p).inflate(4), LivingEntity::isAlive)) {
+        double blastR = groundMode ? 9.0 : 4.0;
+        for (net.indcomplex.vehicles.VehicleBase vb : sl.getEntitiesOfClass(net.indcomplex.vehicles.VehicleBase.class, new AABB(p, p).inflate(blastR), Entity::isAlive)) {
+            double d = vb.getBoundingBox().getCenter().distanceTo(p);
+            if (d < blastR) {
+                float vDmg = (float) (DAMAGE * dmgMul * (groundMode ? 0.85 : 0.45) * (1.0 - d / (blastR + 1.5)));
+                vb.hurt(sl.damageSources().explosion(null, shooter == null ? null : sl.getPlayerByUUID(shooter)), vDmg);
+            }
+        }
+        for (LivingEntity le : sl.getEntitiesOfClass(LivingEntity.class, new AABB(p, p).inflate(blastR), LivingEntity::isAlive)) {
             if (le.getUUID().equals(shooter) || le.getVehicle() instanceof ShipBase sb && faction.equals(NavalWar.factionOf(sb))) continue;
             // owned land: armour stands, pets and staff there stay unharmed
             if (!(le instanceof net.minecraft.world.entity.player.Player) && !(le instanceof net.minecraft.world.entity.monster.Enemy)
+                    && !(le instanceof net.indcomplex.factions.Soldier) && !le.getTags().contains("indc_raider")
                     && owned != null && net.indcomplex.property.Protection.protectedPos(owned, le.blockPosition())) continue;
             double d = le.position().add(0, le.getBbHeight() * 0.5, 0).distanceTo(p);
-            if (d < 4) le.hurt(sl.damageSources().explosion(null, shooter == null ? null : sl.getPlayerByUUID(shooter)), (float) (14 * (1 - d / 4)));
+            if (d < blastR) le.hurt(sl.damageSources().explosion(null, shooter == null ? null : sl.getPlayerByUUID(shooter)), (float) ((groundMode ? 36.0 * dmgMul : 14.0) * (1 - d / blastR)));
         }
     }
 

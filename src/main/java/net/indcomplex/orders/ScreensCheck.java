@@ -26,6 +26,7 @@ public final class ScreensCheck {
 
     public static void init() {
         Checks.add("share", ShareCheck::run);   // 043 share
+        Checks.add("vinny_e2e", net.indcomplex.hq.my.VinnyE2eCheck::run);   // 043 end-to-end multi-facility proof
         Checks.add("screens", r -> {
             var s = r.server;
             var lv = s.overworld();

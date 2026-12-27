@@ -28,6 +28,7 @@ import net.neoforged.neoforge.network.PacketDistributor;
 public final class NavalClient {
     private NavalClient() {}
     public static final KeyMapping HORN = new KeyMapping("key.indcomplex.ship_horn", InputConstants.KEY_H, "key.categories.indcomplex");
+    public static final KeyMapping DROP_SONOBUOY = new KeyMapping("key.indcomplex.drop_sonobuoy", InputConstants.KEY_B, "key.categories.indcomplex");
 
     /** Called from ShipBase on the client when a driver is aboard. */
     public static void startEngine(ShipBase ship) {
@@ -50,13 +51,24 @@ public final class NavalClient {
             e.registerEntityRenderer(Naval.NAVAL_HELI.get(), NavalHeliRenderer::new);   // 043 fleet ops
             e.registerEntityRenderer(Naval.RHIB.get(), SmallBoatModels::rhibRenderer);
             e.registerEntityRenderer(Naval.LIFE_RAFT.get(), SmallBoatModels::raftRenderer);
+            e.registerEntityRenderer(Naval.SONOBUOY.get(), SonobuoyRenderer::new);
         }
-        @SubscribeEvent public static void keys(RegisterKeyMappingsEvent e) { e.register(HORN); }
+        @SubscribeEvent public static void keys(RegisterKeyMappingsEvent e) { e.register(HORN); e.register(DROP_SONOBUOY); }
+        @SubscribeEvent public static void layers(net.neoforged.neoforge.client.event.RegisterGuiLayersEvent e) {
+            e.registerAboveAll(net.indcomplex.core.Reg.id("ship_inside_prompt"), net.indcomplex.client.naval.inside.InsideDraw::hudPrompt);
+        }
     }
 
     @EventBusSubscriber(modid = IndComplex.MODID, bus = EventBusSubscriber.Bus.GAME, value = Dist.CLIENT)
     public static final class GameEvents {
         private static int fireTimer;
+
+        @SubscribeEvent public static void blockOverlay(net.neoforged.neoforge.client.event.RenderBlockScreenEffectEvent e) {
+            if (e.getOverlayType() == net.neoforged.neoforge.client.event.RenderBlockScreenEffectEvent.OverlayType.WATER
+                    && net.indcomplex.client.naval.inside.InsideSight.cameraInside()) {
+                e.setCanceled(true);
+            }
+        }
 
         /** Pull the third-person camera back so the whole (real-size) ship is in view. */
         @SubscribeEvent public static void camDist(net.neoforged.neoforge.client.event.CalculateDetachedCameraDistanceEvent e) {
@@ -78,6 +90,11 @@ public final class NavalClient {
                 }
                 boolean fire = mc.screen == null && (mc.options.keyAttack.isDown() || net.indcomplex.client.vehicles.VehicleClient.MISSILE.isDown());
                 PacketDistributor.sendToServer(new NavalNet.HeliInput(up, fire));
+                if (mc.screen == null) {
+                    while (DROP_SONOBUOY.consumeClick()) {
+                        PacketDistributor.sendToServer(new net.indcomplex.naval.ShipOpsNet.Op(net.indcomplex.naval.ShipOpsNet.HELI_SONOBUOY, 0, 0, 0, 0, 0, 0));
+                    }
+                }
                 fireTimer = 0;
                 return;
             }
@@ -93,12 +110,22 @@ public final class NavalClient {
         /** The gunner's right click is the trigger, not "use item". */
         @SubscribeEvent public static void interact(InputEvent.InteractionKeyMappingTriggered e) {
             Minecraft mc = Minecraft.getInstance();
-            // 043: doors of the big ships, see FleetShip.partAt
-            if (e.isUseItem() && mc.player != null && mc.gameMode != null && !mc.player.isPassenger() && !mc.player.isSpectator() && (mc.hitResult == null || mc.hitResult.getType() == net.minecraft.world.phys.HitResult.Type.MISS))
-                for (var f : mc.level.getEntitiesOfClass(net.indcomplex.naval.FleetShip.class, mc.player.getBoundingBox().inflate(70))) {
-                    var part = f.looksAt(mc.player) == -1 || f.looksAt(mc.player) == net.indcomplex.naval.inside.Inside.NOTHING ? null : f.partAt(mc.player);
-                    if (part != null && e.getHand() == net.minecraft.world.InteractionHand.MAIN_HAND && mc.gameMode.interact(mc.player, part, e.getHand()).consumesAction()) { e.setCanceled(true); return; }
+            // 043: direct reliable interaction with doors, hatches, stations, and roller bays on big ships (even when world blocks/water/mobs sit behind a ship wall)
+            if (e.isUseItem() && mc.player != null && mc.level != null && !mc.player.isPassenger() && !mc.player.isSpectator()
+                    && !mc.player.isSecondaryUseActive() && e.getHand() == net.minecraft.world.InteractionHand.MAIN_HAND) {
+                for (var sb : mc.level.getEntitiesOfClass(ShipBase.class, mc.player.getBoundingBox().inflate(120))) {
+                    int at;
+                    if (sb instanceof net.indcomplex.naval.FleetShip f) at = f.looksAt(mc.player);
+                    else if (sb.inside() != null) at = sb.inside().looks(mc.player);
+                    else continue;
+                    if (at != -1 && at != net.indcomplex.naval.inside.Inside.NOTHING && at != net.indcomplex.naval.inside.Inside.PASS) {
+                        PacketDistributor.sendToServer(new net.indcomplex.naval.inside.InsideNet.Click(sb.getId()));
+                        e.setCanceled(true);
+                        e.setSwingHand(true);
+                        return;
+                    }
                 }
+            }
             if (e.isUseItem() && mc.player != null && ((mc.player.getVehicle() instanceof PatrolBoat pb && pb.isGunner(mc.player))
                     || (mc.player.getVehicle() instanceof net.indcomplex.naval.RhibEntity rh && rh.isGunner(mc.player))
                     || (mc.player.getVehicle() instanceof net.indcomplex.naval.WarShip ws && ws.isGunner(mc.player)))) {

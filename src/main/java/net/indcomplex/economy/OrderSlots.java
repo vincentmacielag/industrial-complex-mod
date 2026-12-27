@@ -34,9 +34,10 @@ public final class OrderSlots {
         Group(int want) { this.want = want; }
     }
 
-    private static final Set<String> SHIPS = Set.of("patrol_boat", "gunboat", "cargo_freighter");
-    private static final Set<String> AIRCRAFT = Set.of("helicopter", "attack_helicopter", "transport_helicopter", "heavy_lift_helicopter",
-            "fighter_jet", "stealth_jet", "business_jet", "airliner", "transport_aircraft");
+    private static final Set<String> SHIPS = Set.of("cargo_freighter", "harbor_tug", "car_ferry", "supply_vessel", "coastal_tanker");
+    private static final Set<String> AIRCRAFT = Set.of("helicopter", "attack_helicopter", "transport_helicopter",
+            "fighter_jet", "stealth_jet", "jet_light_w", "jet_strike_w", "jet_light_e", "jet_medium_e", "jet_stealth_e",
+            "business_jet", "airliner", "transport_aircraft");
 
     private static final Set<String> FAB = Set.of("silicon_wafer", "logic_chip", "memory_chip", "power_chip", "processor_chip", "ai_chip");
     private static final Set<String> POWER = new java.util.HashSet<>();

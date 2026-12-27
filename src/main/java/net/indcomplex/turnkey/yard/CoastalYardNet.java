@@ -100,7 +100,7 @@ public final class CoastalYardNet {
             }
             case "add_wing" -> {
                 CoastalYardBuilder.Wing wing = CoastalYardBuilder.Wing.of(d.getString("wing"));
-                CoastalYardBuilder.BuildOutcome out = CoastalYardBuilder.addWingForPlayer(p, target, wing, d.getLong("shown"));
+                CoastalYardBuilder.BuildOutcome out = CoastalYardBuilder.addWingForPlayer(p, target, wing, d.getLong("shown"), d.getInt("subBloc"));
                 say = out.message();
             }
             case "install_equip" -> {
@@ -183,10 +183,15 @@ public final class CoastalYardNet {
             y.putInt("pz", e.harborPos.getZ());
             y.putInt("cx", e.controlFacilityPos.getX());
             y.putInt("cz", e.controlFacilityPos.getZ());
+            y.putInt("nx", e.nuclearSubHallPos.getX());
+            y.putInt("nz", e.nuclearSubHallPos.getZ());
+            int effBloc = e.subBloc != 0 ? e.subBloc : (ds == null ? 0 : ds.subBloc);
+            y.putInt("subBloc", effBloc);
             y.putString("ship", ds == null || ds.ship.isEmpty() ? "Empty slip" : ds.ship + " (stage " + (ds.stage + 1) + "/5)");
             y.putBoolean("wingMfg", e.wingManufacturing);
             y.putBoolean("wingPort", e.wingNavalPort);
             y.putBoolean("wingCtrl", e.wingNavalControl);
+            y.putBoolean("wingNucSub", e.wingNuclearSub);
 
             // Wing catalog for this yard
             ListTag wings = new ListTag();
@@ -210,7 +215,8 @@ public final class CoastalYardNet {
                 et.putString("note", eq.note);
                 et.putLong("price", eq.price);
                 et.putBoolean("installed", e.installedEquip.contains(eq.id));
-                et.putBoolean("locked", eq.needsManufacturingWing && !e.wingManufacturing);
+                et.putBoolean("locked", !eq.unlocked(e));
+                et.putString("lockLabel", eq.lockLabel());
                 equip.add(et);
             }
             y.put("equip", equip);
@@ -239,7 +245,8 @@ public final class CoastalYardNet {
                 st.putInt("have", sr.current(e, ds));
                 st.putInt("max", sr.cap(def));
                 boolean locked = (sr == CoastalYardOps.StaffRole.HARBOR_CREW && !e.wingNavalPort)
-                        || (sr == CoastalYardOps.StaffRole.CONTROL_OP && !e.wingNavalControl);
+                        || (sr == CoastalYardOps.StaffRole.CONTROL_OP && !e.wingNavalControl)
+                        || ((sr == CoastalYardOps.StaffRole.NUCLEAR_ENG || sr == CoastalYardOps.StaffRole.ACOUSTIC_TECH) && !e.wingNuclearSub);
                 st.putBoolean("locked", locked);
                 staff.add(st);
             }

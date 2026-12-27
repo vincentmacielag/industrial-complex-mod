@@ -269,9 +269,7 @@ final class Defense {
             c.fill(bx - 1, 1, bz + 3, bx + 1, 3, bz + 4, B.CBK); c.fill(bx, 1, bz + 3, bx, 2, bz + 4, B.AIR);
             c.fill(bx - 3, 1, bz + 5, bx + 3, 2, bz + 5, B.SAND);
         }
-        // motor pool
-        for (int i = 0; i < 5; i++) truck(c, 8 + i * 6, 70, B.GREEN_TERRA, B.GRAY_PANE, i % 2 == 0);
-        for (int i = 0; i < 4; i++) truck(c, 10 + i * 6, 82, B.GREEN_TERRA, B.GRAY_PANE, i % 2 == 1);
+        // motor pool: clean open parking apron (no legacy block-built trucks)
         c.fill(6, 0, 66, 36, 0, 66, B.CY);
         // radar and fuel
         Kit.lattice(c, 90, 70, 3, 14, B.IRON, B.IRON_BARS);

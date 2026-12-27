@@ -39,11 +39,11 @@ import java.util.UUID;
 import java.util.function.BiPredicate;
 
 public final class OrderLine extends StaffLine {
-    private static final int MANAGED_AT_ONCE = 2, ROWS = 12;
+    private static final int MANAGED_AT_ONCE = 4, OPEN_OFFERS = 6;
     private final boolean medicine;
 
-    /** Can the robots fill a crate from their material? Replaced only by the self-check, which has no crate. */
-    public static BiPredicate<ServerPlayer, ContractBoard.Contract> ready = (p, c) -> OrderManager.get(p.server).robotsReach(p);
+    /** Can the robots or hired factory crew fill a crate from their material? Replaced only by the self-check, which has no crate. */
+    public static BiPredicate<ServerPlayer, ContractBoard.Contract> ready = (p, c) -> OrderManager.get(p.server).handsReach(p);
 
     public OrderLine(String id, String label, boolean medicine) { super(id, label); this.medicine = medicine; }
 
@@ -122,19 +122,51 @@ public final class OrderLine extends StaffLine {
     }
 
     /** 043 chain: an order for a contract also opens its supply chain. */
-    private static List<Action> chain(ServerPlayer p, Order o) {
-        List<Action> a = orderButtons(p, o);
+    private static List<Action> chain(ServerPlayer p, Order o, String account) {
+        List<Action> a = orderButtons(p, o, account);
         if (o.contractId >= 0) a.addAll(net.indcomplex.chain.ChainNet.button(p, ContractBoard.get(p.server).find(o.contractId)));
         return a;
     }
-    private static List<Action> orderButtons(ServerPlayer p, Order o) {
+    private static List<Action> orderButtons(ServerPlayer p, Order o, String account) {
         List<Action> a = new ArrayList<>();
+        if (o.state == Order.State.LOADING && o.contractId >= 0) {
+            a.add(button("ship", "Ship now", "id", o.id));
+        }
+        if (net.indcomplex.managerbuy.Supplies.heldReason(p.server, account, o.id).startsWith("h|")) {
+            a.add(button("sup_ok", "Buy anyway", "id", o.id));
+        }
         a.add(o.paused ? button("resume", "Resume", "oid", o.id) : button("pause", "Pause", "oid", o.id));
         a.add(net.indcomplex.managerbuy.PartsNow.on() ? button("buy", net.indcomplex.managerbuy.PartsNow.label(p, o.id), "oid", o.id)
                 : o.buyMissing ? button("nobuy", "Stop buying parts", "oid", o.id) : button("buy", "Buy missing parts", "oid", o.id));
-        a.add(sure("cancel", "Cancel order", "oid", o.id));
+        a.add(sure("cancel", "Cancel", "oid", o.id));
         return a;
     }
+
+    private static String statusTag(Order o) {
+        if (o.paused) return "[PAUSED]";
+        if (o.state == Order.State.LOADING) return "[READY TO SHIP]";
+        if (o.state == Order.State.SHIPPING || o.awaiting()) return "[IN TRANSIT]";
+        if (o.state == Order.State.BLOCKED) return "[STUCK]";
+        return "[MAKING]";
+    }
+
+    /** Strips verbose multi-sentence Share logistics notes so order cards stay scannable and show only concise blockers. */
+    private static String conciseNote(Order o) {
+        if (!o.shipProblem.isEmpty()) return clip(o.shipProblem, 120);
+        if (!o.noWay.isEmpty()) return clip(o.noWay, 120);
+        if (o.note == null || o.note.isEmpty()) return "";
+        List<String> kept = new ArrayList<>();
+        for (String part : o.note.split("(?<=\\.) ")) {
+            String s = part.trim();
+            if (s.isEmpty()) continue;
+            if (s.startsWith("Taken from ") || s.startsWith("Made ") || s.startsWith("To be made ")) continue;
+            kept.add(s);
+        }
+        String joined = kept.isEmpty() ? o.note : String.join(" ", kept);
+        return clip(joined, 120);
+    }
+
+    private static String clip(String s, int max) { return s.length() <= max ? s : s.substring(0, max - 3) + "..."; }
 
     private Row stuck(ServerPlayer p, ContractBoard.Contract c, Order o, String why) {
         String what = (o == null ? "" : "Order #" + o.id + ": ") + c.qty + "x " + Prices.nice(c.item), pay = "Pays " + Money.fmt(c.kind == ContractBoard.QUICK ? c.budget : c.winBid) + ". ";
@@ -151,17 +183,26 @@ public final class OrderLine extends StaffLine {
     @Override protected void jobs(ServerPlayer p, String account, List<Row> out) {
         ManageData d = ManageData.get(p.server);
         ContractBoard b = ContractBoard.get(p.server);
-        List<Row> all = new ArrayList<>();
+        List<Row> active = new ArrayList<>();
         Set<Integer> making = new java.util.HashSet<>();
         for (Order o : ordersOf(p, account)) {
             making.add(o.contractId);
             ContractBoard.Contract c = o.contractId < 0 ? null : b.find(o.contractId);
             String none = o.state == Order.State.BLOCKED ? cannot(p, o.owner, c) : "";
-            if (!none.isEmpty()) { all.add(stuck(p, c, o, none)); continue; }
-            String state = o.paused ? "paused" : o.state.name().toLowerCase(java.util.Locale.ROOT);
+            if (!none.isEmpty()) { active.add(stuck(p, c, o, none)); continue; }
+            String tag = statusTag(o);
             String pay = c == null ? "" : "Pays " + Money.fmt(c.kind == ContractBoard.QUICK ? c.budget : c.winBid) + ". ";
-            all.add(row("o" + o.id, "Order #" + o.id + ": " + o.qty + "x " + Prices.nice(o.item), pay + "Robots: " + state + (o.note.isEmpty() ? "" : " - " + o.note), "",
-                    chain(p, o)).asGoing(!o.paused && o.state != Order.State.BLOCKED));
+            long dl = o.deadline > 0 ? o.deadline : c != null ? c.deliverBy : 0;
+            String time = dl > 0 ? minutes(p, dl) + " left. " : "";
+            String note = conciseNote(o);
+            String held = net.indcomplex.managerbuy.Supplies.heldReason(p.server, account, o.id);
+            String heldText = held.length() > 2 && held.charAt(1) == '|' ? held.substring(2) : held;
+            String alert = !heldText.isEmpty() ? heldText : o.state == Order.State.BLOCKED && !o.paused ? note : "";
+            active.add(row("o" + o.id,
+                    "Order #" + o.id + ": " + o.done() + " / " + o.qty + " " + Prices.nice(o.item) + " " + tag,
+                    pay + time + note,
+                    alert,
+                    chain(p, o, account)).asGoing(!o.paused && o.state != Order.State.BLOCKED));
         }
         Set<UUID> people = people(p, account);
         for (ContractBoard.Contract c : b.contracts) {
@@ -169,32 +210,36 @@ public final class OrderLine extends StaffLine {
             String what = c.qty + "x " + Prices.nice(c.item);
             if (c.state == ContractBoard.S_AWARDED && c.winner != null && people.contains(c.winner) && owner(d, c.id, c.winner).equals(account)) {
                 String none = cannot(p, c.winner, c);
-                if (!none.isEmpty()) { all.add(0, stuck(p, c, null, none)); continue; }
-                List<Action> a = c.winner.equals(p.getUUID()) ? new ArrayList<>(List.of(button("robots", "Make with robots", "cid", c.id))) : new ArrayList<>();
+                if (!none.isEmpty()) { active.add(0, stuck(p, c, null, none)); continue; }
+                List<Action> a = c.winner.equals(p.getUUID()) ? new ArrayList<>(List.of(button("robots", "Auto-Make", "cid", c.id))) : new ArrayList<>();
                 a.addAll(net.indcomplex.chain.ChainNet.button(p, c));   // 043 chain
-                all.add(row("c" + c.id, what, "Won at " + Money.fmt(c.winBid) + ", deliver within " + minutes(p, c.deliverBy) + ".", "", a));
+                active.add(row("c" + c.id, what, "Won at " + Money.fmt(c.winBid) + ", deliver within " + minutes(p, c.deliverBy) + ".", "", a));
             } else if (c.state == ContractBoard.S_BIDDING) {
                 for (UUID u : people) {
                     Long bid = c.bids.get(u);
                     if (bid == null || !owner(d, c.id, u).equals(account)) continue;
-                    all.add(row("c" + c.id, what, "Bid " + Money.fmt(bid) + " placed, closes in " + minutes(p, c.closeAt) + ". The lowest bid wins.", "", List.of()));
+                    active.add(row("c" + c.id, what, "Bid " + Money.fmt(bid) + " placed, closes in " + minutes(p, c.closeAt) + ". The lowest bid wins.", "", List.of()));
                     break;
                 }
             }
-        }
-        for (ContractBoard.Contract c : open(p)) {
-            boolean quick = c.kind == ContractBoard.QUICK;
-            String detail = quick ? Money.fmt(c.budget) + " quick sale: no bidding, paid when it is delivered." : "Up to " + Money.fmt(c.budget) + ". The lowest bid wins.";
-            all.add(row("c" + c.id, c.qty + "x " + Prices.nice(c.item), detail + " " + minutes(p, c.closeAt) + " left. Taken for " + name(p, account) + ".", "",
-                    List.of(quick ? button("robots", "Make with robots", "cid", c.id) : button("accept", "Bid " + Money.fmt(c.budget * 9 / 10), "cid", c.id))));
         }
         if (medicine && Crew.person(account) != null) {
             var r = lab(p, account);
             if (r.machines() > 0) out.add(row("lab", "Medicine lab: " + r.machines() + " machines", r.clean() + " meet the clean rule where the area is loaded. "
                     + r.released() + " released lots. A lot is released when the QC lab machine has run its release job.", "", List.of()));
         }
-        out.addAll(all.subList(0, Math.min(ROWS, all.size())));
-        if (all.size() > ROWS) out.add(row("more", (all.size() - ROWS) + " more orders are not shown", "The Tablet app of the market lists them all.", "", List.of()));
+        // Always emit ALL active orders, won contracts, and active bids first; cap only open market offers so they never crowd out live work.
+        out.addAll(active);
+        List<ContractBoard.Contract> offers = open(p);
+        int shown = Math.min(OPEN_OFFERS, offers.size());
+        for (int i = 0; i < shown; i++) {
+            ContractBoard.Contract c = offers.get(i);
+            boolean quick = c.kind == ContractBoard.QUICK;
+            String detail = quick ? Money.fmt(c.budget) + " quick sale: no bidding, paid when it is delivered." : "Up to " + Money.fmt(c.budget) + ". The lowest bid wins.";
+            out.add(row("c" + c.id, c.qty + "x " + Prices.nice(c.item), detail + " " + minutes(p, c.closeAt) + " left. Taken for " + name(p, account) + ".", "",
+                    List.of(quick ? button("robots", "Auto-Make", "cid", c.id) : button("accept", "Bid " + Money.fmt(c.budget * 9 / 10), "cid", c.id))));
+        }
+        if (offers.size() > OPEN_OFFERS) out.add(row("more", (offers.size() - OPEN_OFFERS) + " more open market offers are not shown", "The Tablet Market app lists them all.", "", List.of()));
     }
 
     @Override protected void needs(ServerPlayer p, String account, List<Row> out) {
@@ -204,9 +249,11 @@ public final class OrderLine extends StaffLine {
             taken.add(o.contractId);
             String none = o.state != Order.State.BLOCKED || o.paused || o.contractId < 0 ? "" : cannot(p, o.owner, b.find(o.contractId));
             if (!none.isEmpty()) out.add(stuck(p, b.find(o.contractId), o, none));
-            else if (o.state == Order.State.BLOCKED && !o.paused)
-                out.add(row("o" + o.id, "Order #" + o.id + " waits: " + o.qty + "x " + Prices.nice(o.item), o.note,
-                        "An order is waiting: " + (o.note.isEmpty() ? "open it at a computer to see why." : o.note), chain(p, o)));
+            else if (o.state == Order.State.BLOCKED && !o.paused) {
+                String note = conciseNote(o);
+                out.add(row("o" + o.id, "Order #" + o.id + " waits: " + o.done() + " / " + o.qty + " " + Prices.nice(o.item), note,
+                        "An order is waiting: " + (note.isEmpty() ? "open it at a computer to see why." : note), chain(p, o, account)));
+            }
         }
         ManageData d = ManageData.get(p.server);
         Set<UUID> people = people(p, account);
@@ -220,11 +267,24 @@ public final class OrderLine extends StaffLine {
     @Override protected Outcome press(ServerPlayer p, String account, String action, CompoundTag args) {
         if (action.equals("chain")) return net.indcomplex.chain.ChainNet.open(p, args.getInt("cid"));   // 043 chain
         OrderManager m = OrderManager.get(p.server);
-        if (args.contains("oid")) {
+        int oid = args.contains("oid") ? args.getInt("oid") : args.contains("id") ? args.getInt("id") : args.contains("order") ? args.getInt("order") : -1;
+        if (action.equals("sup_ok") && oid >= 0) {
+            CompoundTag supArgs = new CompoundTag();
+            supArgs.putInt("order", oid);
+            return net.indcomplex.managerbuy.Supplies.press(p, account, "sup_ok", supArgs);
+        }
+        if (oid >= 0) {
             Order o = null;
-            for (Order x : ordersOf(p, account)) if (x.id == args.getInt("oid")) o = x;
+            for (Order x : ordersOf(p, account)) if (x.id == oid) o = x;
             if (o == null) return Outcome.no("That order is already finished.");
             switch (action) {
+                case "ship" -> {
+                    net.indcomplex.ship.ShipCrateBE box = net.indcomplex.ship.Ship.crateForOrder(p, o);
+                    if (box == null) return Outcome.no("No loaded Shipping Crate found for order #" + o.id + ".");
+                    String err = net.indcomplex.ship.AutoShip.book(p.server, o, box);
+                    if (err == null) { m.booked(o); return Outcome.yes("Shipment booked for order #" + o.id + "."); }
+                    return Outcome.no("Could not ship: " + err + ".");
+                }
                 case "pause" -> { m.setPaused(o.id, true); return Outcome.yes("Order " + o.id + " paused."); }
                 case "resume" -> { m.setPaused(o.id, false); return Outcome.yes("Order " + o.id + " running again."); }
                 case "buy" -> { String none = o.contractId < 0 ? "" : m.cannotMake(o.owner, o.item); if (!none.isEmpty()) return Outcome.no(none + ". Nothing was bought."); if (net.indcomplex.managerbuy.PartsNow.on()) { var said = net.indcomplex.managerbuy.PartsNow.press(p, o); return said.ok() ? Outcome.yes(said.text()) : Outcome.no(said.text()); } m.setBuyMissing(o.id, true); return Outcome.yes("Missing parts will be bought."); }
@@ -281,14 +341,15 @@ public final class OrderLine extends StaffLine {
                 || c.state == ContractBoard.S_AWARDED && (c.winner == null || Crew.role(boss.server, d.contracts.get(id), c.winner) < 0); });
         d.own.retainAll(d.contracts.keySet());
         long busy = d.contracts.entrySet().stream().filter(e -> account.equals(e.getValue()) && !d.own.contains(e.getKey())).count();
-        if (!m.hasRobot(boss.getUUID())) return false;
-        // won bids: hand them to the robots
+        if (!m.hasHands(boss.getUUID())) return false;
+        // won & accepted contracts: hand them to the robots or hired factory crew immediately
         for (ContractBoard.Contract c : b.contracts) {
-            if (c.kind != ContractBoard.BID || c.state != ContractBoard.S_AWARDED || !mine(c.item) || !boss.getUUID().equals(c.winner) || !account.equals(d.contracts.get(c.id)) || d.own.contains(c.id)) continue;
+            if ((c.kind != ContractBoard.BID && c.kind != ContractBoard.QUICK) || c.state != ContractBoard.S_AWARDED || !mine(c.item) || !boss.getUUID().equals(c.winner) || !account.equals(d.contracts.get(c.id))) continue;
             if (m.orders(boss.getUUID()).stream().anyMatch(o -> o.contractId == c.id && !o.state.over())) continue;
-            if (Crew.as(boss, account, () -> m.create(boss.getUUID(), Order.BID, c.id, c.item, c.qty)) != null) return true;
+            var created = Crew.as(boss, account, () -> m.create(boss.getUUID(), c.kind == ContractBoard.QUICK ? Order.QUICK : Order.BID, c.id, c.item, c.qty));
+            if (created != null) { m.setBuyMissing(created.id, true); return true; }
         }
-        if (busy >= MANAGED_AT_ONCE) return false;
+        if (!m.hasHands(boss.getUUID()) || busy >= MANAGED_AT_ONCE) return false;
         Boolean reach = null;   // one path test a round, not one per open order
         for (ContractBoard.Contract c : open(boss)) {
             if (d.contracts.containsKey(c.id)) continue;

@@ -108,22 +108,24 @@ public final class Where {
         List<Box> out = new ArrayList<>();
         if (from == null) return out;
         ServerPlayer who = lv.getServer().getPlayerList().getPlayer(owner);
+        Set<BlockPos> seen = new java.util.HashSet<>();
         for (int cx = (from.getX() - range) >> 4; cx <= (from.getX() + range) >> 4; cx++)
             for (int cz = (from.getZ() - range) >> 4; cz <= (from.getZ() + range) >> 4; cz++) {
                 if (!net.indcomplex.core.ChunkGate.hasChunk(lv, cx, cz)) continue;
                 for (BlockEntity be : List.copyOf(lv.getChunk(cx, cz).getBlockEntities().values())) {
                     BlockPos p = be.getBlockPos();
-                    if (be instanceof ProductionMachineBlockEntity || be instanceof MachinePartBlockEntity || be instanceof ShipCrateBE
-                            || be instanceof ExportDockBE || used.contains(p) || p.distSqr(from) > (double) range * range) continue;
+                    if (!OrderManager.storage(be) || be instanceof ShipCrateBE || be instanceof ExportDockBE || p.distSqr(from) > (double) range * range) continue;
+                    BlockPos unit = OrderManager.unit(lv, p);
+                    if (used.contains(unit) || !seen.add(unit)) continue;
                     if (!StorageBlock.floorCell(lv, p).equals(p) || !(who != null ? Hooks.canBuild.can(who, p) : mayOpen(lv, owner, p))) continue;
-                    var h = Links.handler(lv, p);
+                    var h = Links.handler(lv, unit);
                     if (h == null) continue;
                     Map<Item, Integer> held = new HashMap<>();
                     for (int i = 0; i < h.getSlots(); i++) {
                         ItemStack s = h.getStackInSlot(i);
                         if (!s.isEmpty()) held.merge(s.getItem(), s.getCount(), Integer::sum);
                     }
-                    if (!held.isEmpty()) out.add(new Box(p.immutable(), block(lv, p), held));
+                    if (!held.isEmpty()) out.add(new Box(unit.immutable(), block(lv, unit), held));
                 }
             }
         return out;

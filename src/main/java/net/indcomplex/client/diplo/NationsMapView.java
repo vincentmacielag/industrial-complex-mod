@@ -200,6 +200,7 @@ final class NationsMapView {
         String selKey = sel == null ? "" : sel.key();
         double s = scale();
         g.drawManaged(() -> drawMarks(g, x, y, marks, selKey, s));   // one batch: outside it every fill is a draw call of its own
+        drawNationBanners(g, font, x, y);
         labels(g, font, x, y, marks, selKey);
         var me = Minecraft.getInstance().player;
         if (me != null) {
@@ -259,6 +260,53 @@ final class NationsMapView {
         g.fill(0, -thick / 2, (int) Math.ceil(len), thick - thick / 2, color);
         g.pose().popPose();
     }
+    /** Bold country-name + alliance bloc banners drawn over each nation's territory so it's immediately clear which country is which. */
+    private void drawNationBanners(GuiGraphics g, Font font, int x, int y) {
+        if (nations == null || nations.isEmpty()) return;
+        // Anchor each country banner at its homeland capital so frontier islands don't drag it onto Spawn
+        Map<String, double[]> centers = new HashMap<>();
+        if (sites != null) {
+            for (Town t : sites) {
+                if (t.nation().isEmpty() || !t.kind().equals("capital")) continue;
+                centers.put(t.nation(), new double[]{t.x(), t.z(), 1.0});
+            }
+        }
+        for (int i = 0; i < nations.size(); i++) {
+            CompoundTag n = nations.getCompound(i);
+            String id = n.getString("id");
+            if (id.isEmpty() || id.equals("dust_reckoning")) continue;
+            double wx, wz;
+            double[] acc = centers.get(id);
+            if (acc != null && acc[2] > 0) { wx = acc[0] / acc[2]; wz = acc[1] / acc[2]; }
+            else if (n.contains("cx")) { wx = n.getInt("cx"); wz = n.getInt("cz"); }
+            else continue;
+            int px = (int) Math.round(sx(x, wx)), pz = (int) Math.round(sz(y, wz)) - 14;
+            if (px < x - 60 || px > x + viewW + 60 || pz < y - 16 || pz > y + viewH + 16) continue;
+            String name = n.getString("name").toUpperCase(Locale.ROOT);
+            String bloc = blocTag(id);
+            int blocCol = blocColor(id);
+            int natCol = n.getInt("color") | 0xFF000000;
+            String line = name + " [" + bloc + "]";
+            int tw = font.width(line);
+            int bx0 = px - tw / 2 - 4, by0 = pz - 2, bx1 = px + tw / 2 + 4, by1 = pz + 10;
+            g.fill(bx0, by0, bx1, by1, 0xCC0A1018);
+            g.fill(bx0, by0, bx0 + 3, by1, natCol);
+            g.renderOutline(bx0, by0, bx1 - bx0, by1 - by0, blocCol & 0x00FFFFFF | 0xAA000000);
+            int nw = font.width(name + " ");
+            g.drawString(font, name + " ", bx0 + 5, by0 + 2, 0xFFF8FAFC, true);
+            g.drawString(font, "[" + bloc + "]", bx0 + 5 + nw, by0 + 2, blocCol, true);
+        }
+    }
+    static String blocTag(String id) {
+        if ("valemont".equals(id)) return "WEST · US";
+        var b = net.indcomplex.factions.FactionDoctrine.of(id);
+        return switch (b) { case WESTERN -> "WEST"; case EASTERN -> "EAST"; case MIDDLE -> "MID"; };
+    }
+    static int blocColor(String id) {
+        var b = net.indcomplex.factions.FactionDoctrine.of(id);
+        return switch (b) { case WESTERN -> 0xFF38BDF8; case EASTERN -> 0xFFF87171; case MIDDLE -> 0xFFFBBF24; };
+    }
+
     /** Zoomed in enough for every symbol and name: 1,000 blocks are 45 pixels or more. */
     private static boolean near(double scale) { return scale * 1000 >= 45; }
     /** Names where there is room: the picked one first, then capitals and friends, then the rest once zoomed in. */

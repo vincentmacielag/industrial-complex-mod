@@ -61,7 +61,7 @@ public class MyScreen extends FitScreen {
     private static final String[] EMPTY = {
             "Nothing is stored or missing. Open a facility to inspect its stock.",
             "Nobody is hired yet. Open a facility, then its Staff tab, to hire.",
-            "No active orders yet. Open a facility's Staff tab to set production, or take a contract in Market.",
+            "No active orders yet. Open a facility's Production tab to set production, or take a contract in Market.",
             "No money history to show yet. Sales and transfers appear here."};
 
     private String place = "";
@@ -76,8 +76,9 @@ public class MyScreen extends FitScreen {
     private Action ask;
     private Row typeRow;
     private String typeDo, typed = "";
+    private CompoundTag typeArgs = new CompoundTag();
     private boolean picking;
-    private String filter = "", pick = "";
+    private String filter = "", pick = "", pageFilter = "";
     private int qty = 1;
     private final List<String[]> items = new ArrayList<>();
 
@@ -144,7 +145,7 @@ public class MyScreen extends FitScreen {
     }
 
     private void show(String toAccount, String toPage) {
-        account = toAccount; page = toPage; scroll.off = 0; say = ""; loaded = false; data = new CompoundTag(); ask = null; typeRow = null; picking = false;
+        account = toAccount; page = toPage; scroll.off = 0; say = ""; loaded = false; data = new CompoundTag(); ask = null; typeRow = null; typeArgs = new CompoundTag(); picking = false; pageFilter = "";
         ask();
     }
 
@@ -157,7 +158,7 @@ public class MyScreen extends FitScreen {
 
     private void press(Row row, Action a) {
         if (a.id().equals("client:open")) { go(a.args().getString("account"), "FACILITIES"); return; }
-        if (a.id().equals("client:rename")) { typeRow = row; typeDo = "rename"; typed = ""; return; }
+        if (a.id().equals("client:rename")) { typeRow = row; typeDo = "rename"; typeArgs = new CompoundTag(); typed = ""; return; }
         if (a.id().equals("client:place")) { goPlace(a.args().getString("key"), account, page); return; }
         if (a.id().equals("client:mine")) { net.indcomplex.client.minemgmt.MineClient.open(a.args().getString("pad"), where); return; }
         if (a.id().equals("client:site")) { net.indcomplex.client.estate.SiteClient.open(a.args().getInt("claim")); return; }
@@ -179,7 +180,7 @@ public class MyScreen extends FitScreen {
         if (a.id().equals("client:why")) { say = a.args().getString("why"); sayOk = false; return; }
         if (a.id().equals("client:page")) { goPlace(place, account, a.args().getString("page")); return; }
         if (a.id().equals("client:staff")) { goPlace(place, account, "STAFF"); return; }
-        if (a.id().equals("client:type")) { typeRow = row; typeDo = a.args().getString("do"); typed = ""; return; }
+        if (a.id().equals("client:type")) { typeRow = row; typeDo = a.args().getString("do"); typeArgs = a.args().copy(); typed = ""; return; }
         if (a.id().equals("client:parent")) { MyClient.back = where.copy(); send("parent", null); return; }
         if (a.id().equals("showme") && a.args().contains("x")) {
             CompoundTag p = a.args();
@@ -363,7 +364,7 @@ public class MyScreen extends FitScreen {
         // --- Quick Active Supply Chains Strip + Company Operations Control Bar ---
         ListTag chains = loaded && place.isEmpty() && !picking ? data.getList("chains", Tag.TAG_COMPOUND) : new ListTag();
         int chainBarH = !chains.isEmpty() ? 22 : 0;
-        boolean showOpsBar = !list && place.isEmpty() && loaded && !picking && data.getBoolean("canManage") && !page.equals("ADD");
+        boolean showOpsBar = !list && loaded && !picking && data.getBoolean("canManage") && !page.equals("ADD");
         int opsBarH = showOpsBar ? 22 : 0;
 
         boolean order = !list && place.isEmpty() && data.getBoolean("order") && !picking;
@@ -464,18 +465,25 @@ public class MyScreen extends FitScreen {
         return Money.fmt(v);
     }
 
+    private int chainPage = 0;
+
     /** Sleek 1-click bar at the top showing active contract supply chains so players never hunt across menus. */
     private void drawChainStrip(GuiGraphics g, ListTag chains, int x, int y, int w, int mx, int my) {
         g.fill(x, y, x + w, y + 20, CYAN_BG);
         g.renderOutline(x, y, w, 20, CYAN);
         int cx = x + 6;
-        g.drawString(font, "ACTIVE CHAINS:", cx, y + 6, CYAN, false);
-        cx += font.width("ACTIVE CHAINS:") + 6;
-        int avail = x + w - 4 - cx;
-        int shown = Math.min(chains.size(), 2);
-        int slotW = (avail - (shown - 1) * 4) / shown;
+        String hdr = chains.size() > 2 ? "CHAINS (" + chains.size() + "):" : "ACTIVE CHAINS:";
+        g.drawString(font, hdr, cx, y + 6, CYAN, false);
+        cx += font.width(hdr) + 6;
+        int pages = (chains.size() + 1) / 2;
+        if (chainPage >= pages) chainPage = 0;
+        int navW = pages > 1 ? 30 : 0;
+        int avail = x + w - 4 - navW - cx;
+        int start = chainPage * 2;
+        int shown = Math.min(2, chains.size() - start);
+        int slotW = (avail - (shown - 1) * 4) / Math.max(1, shown);
         for (int i = 0; i < shown; i++) {
-            CompoundTag ch = chains.getCompound(i);
+            CompoundTag ch = chains.getCompound(start + i);
             int cid = ch.getInt("cid");
             boolean on = ch.getBoolean("on");
             int stuck = ch.getInt("stuck");
@@ -487,6 +495,11 @@ public class MyScreen extends FitScreen {
             g.drawString(font, title, sx + 9, y + 6, TXT, false);
             int bw = 66;
             btn(g, sx + slotW - bw, y + 3, bw, 14, "Supply Chain", CYAN_BTN, CYAN_BTN_HI, CYAN, TXT, mx, my, 0, height, () -> openChain(cid));
+        }
+        if (pages > 1) {
+            int nx = x + w - navW - 2;
+            btn(g, nx, y + 3, 13, 14, "<", BTN, BTN_HI, CYAN, TXT, mx, my, 0, height, () -> chainPage = (chainPage + pages - 1) % pages);
+            btn(g, nx + 15, y + 3, 13, 14, ">", BTN, BTN_HI, CYAN, TXT, mx, my, 0, height, () -> chainPage = (chainPage + 1) % pages);
         }
     }
 
@@ -500,15 +513,17 @@ public class MyScreen extends FitScreen {
         g.fill(bx - 1, by - 1, bx + bw + 1, by + bh + 1, GOLD);
         g.fill(bx, by, bx + bw, by + bh, BG);
         boolean name = typeDo.equals("rename");
+        boolean isQty = typeArgs.getBoolean("qty");
         String prompt = name ? "Type new name, then Enter (empty = auto)."
+                : !typeArgs.getString("prompt").isEmpty() ? cut(typeArgs.getString("prompt"), bw - 20)
                 : typeDo.equals("money") ? cut(typeRow.title() + ": enter dollars, Enter.", bw - 20)
                 : "Enter amount in dollars, then Enter.";
         g.drawString(font, prompt, bx + 10, by + 10, TXT, false);
         g.fill(bx + 10, by + 24, bx + bw - 10, by + 40, PANEL_HI);
         g.renderOutline(bx + 10, by + 24, bw - 20, 16, GOLD);
-        g.drawString(font, (name ? "" : "$") + typed + "_", bx + 14, by + 28, TXT, false);
+        g.drawString(font, (name || isQty ? "" : "$") + typed + "_", bx + 14, by + 28, TXT, false);
         btn(g, bx + 32, by + 54, 90, 15, "Set", GREEN_BTN, GREEN_BTN_HI, GREEN, TXT, mx, my, 0, height, this::setAmount);
-        btn(g, bx + bw - 122, by + 54, 90, 15, "Cancel", BTN, BTN_HI, EDGE, TXT, mx, my, 0, height, () -> typeRow = null);
+        btn(g, bx + bw - 122, by + 54, 90, 15, "Cancel", BTN, BTN_HI, EDGE, TXT, mx, my, 0, height, () -> { typeRow = null; typeArgs = new CompoundTag(); });
         g.pose().popPose();
     }
 
@@ -518,22 +533,28 @@ public class MyScreen extends FitScreen {
             n.putString("key", place);
             n.putString("to", typed);
             typeRow = null;
+            typeArgs = new CompoundTag();
             send("rename", n);
             return;
         }
         if (typeRow == null || typed.isEmpty()) return;
+        long val;
+        try { val = Long.parseLong(typed); } catch (NumberFormatException ex) { return; }
         if (typeDo.equals("money")) {
             CompoundTag m = new CompoundTag();
             m.putString("to", typeRow.key().substring(3));
-            m.putLong("n", Long.parseLong(typed));
+            m.putLong("n", val);
             typeRow = null;
+            typeArgs = new CompoundTag();
             send("money", m);
             return;
         }
-        CompoundTag t = new CompoundTag();
-        t.putLong("value", Long.parseLong(typed));
+        CompoundTag t = typeArgs.copy();
+        if (typeArgs.getBoolean("qty")) t.putInt("qty", (int) Math.min(Integer.MAX_VALUE, val));
+        else t.putLong("value", val);
         Row row = typeRow;
         typeRow = null;
+        typeArgs = new CompoundTag();
         act(row, new Action(typeDo, "", t, false));
     }
 
@@ -695,20 +716,32 @@ public class MyScreen extends FitScreen {
     private static boolean isAuto(Row r) { return !r.actions().isEmpty() && r.actions().get(0).id().equals("auto"); }
     private record Item(String heading, Row row) {}
 
-    private List<Item> content() {
+    private List<Item> content(String query) {
+        String ql = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
         List<Item> autos = new ArrayList<>();
         Map<String, List<Row>> groups = new LinkedHashMap<>();
         for (Tag t : data.getList("rows", Tag.TAG_COMPOUND)) {
             CompoundTag c = (CompoundTag) t;
             Row r = Row.fromTag(c);
+            String line = c.getString("line");
+            if (!ql.isEmpty() && !r.title().toLowerCase(Locale.ROOT).contains(ql)
+                    && !r.detail().toLowerCase(Locale.ROOT).contains(ql)
+                    && !line.toLowerCase(Locale.ROOT).contains(ql)) continue;
             if (isAuto(r) && place.isEmpty()) autos.add(new Item("", r));
-            else groups.computeIfAbsent(c.getString("line"), k -> new ArrayList<>()).add(r);
+            else groups.computeIfAbsent(line, k -> new ArrayList<>()).add(r);
         }
         groups.forEach((label, rows) -> {
             autos.add(new Item(label, null));
             for (Row r : rows) autos.add(new Item("", r));
         });
         return autos;
+    }
+
+    private boolean canPageFilter() {
+        boolean list = account.isEmpty() && place.isEmpty();
+        boolean cards = !list && place.isEmpty() && page.equals("FACILITIES");
+        return !list && !cards && loaded && !picking && ask == null && typeRow == null
+                && data.getList("rows", Tag.TAG_COMPOUND).size() >= 10;
     }
 
     private String placeEmpty() {
@@ -721,8 +754,24 @@ public class MyScreen extends FitScreen {
     }
 
     private void companyPage(GuiGraphics g, int x, int y, int w, int h, int mx, int my) {
-        List<Item> all = content();
+        int rawCount = data.getList("rows", Tag.TAG_COMPOUND).size();
+        if (rawCount >= 10) {
+            g.fill(x, y, x + w, y + 15, CARD);
+            g.renderOutline(x, y, w, 15, pageFilter.isEmpty() ? EDGE : CYAN);
+            String hint = pageFilter.isEmpty() ? "Type to filter (" + rawCount + " items)..." : "Filter: " + pageFilter + "_";
+            g.drawString(font, cut(hint, w - (pageFilter.isEmpty() ? 10 : 48)), x + 5, y + 4, pageFilter.isEmpty() ? DIM : TXT, false);
+            if (!pageFilter.isEmpty()) {
+                btn(g, x + w - 40, y + 1, 39, 13, "Clear", BTN, BTN_HI, EDGE, TXT, mx, my, 0, height, () -> { pageFilter = ""; scroll.off = 0; });
+            }
+            y += 18;
+            h -= 18;
+        }
+        List<Item> all = content(rawCount >= 10 ? pageFilter : "");
         if (all.isEmpty()) {
+            if (!pageFilter.isEmpty() && rawCount >= 10) {
+                text(g, "No matches for \"" + pageFilter + "\". Press Esc to clear.", x + 6, y + 8, w - 12, DIM);
+                return;
+            }
             int at = 0;
             for (int i = 0; i < PAGES.length; i++) if (PAGES[i][0].equals(page)) at = i;
             text(g, page.equals("ADD") ? "Nothing available to add right now. Press Back." : place.isEmpty() ? EMPTY[at] : placeEmpty(), x + 6, y + 8, w - 12, DIM);
@@ -754,9 +803,39 @@ public class MyScreen extends FitScreen {
 
     private String warning(Row r) { return r.title().contains(r.alert()) || r.detail().contains(r.alert()) ? "" : r.alert(); }
 
+    private record Badge(String title, String label, int fg, int bg) {}
+
+    private static final String[][] STATUS_TAGS = {
+            {"[MAKING]", "MAKING"},
+            {"[STUCK]", "STUCK"},
+            {"[READY TO SHIP]", "READY TO SHIP"},
+            {"[PAUSED]", "PAUSED"},
+            {"[IN TRANSIT]", "IN TRANSIT"},
+            {"[ON]", "ON"}
+    };
+
+    private static Badge splitBadge(String title) {
+        for (String[] pair : STATUS_TAGS) {
+            if (title.endsWith(pair[0])) {
+                String clean = title.substring(0, title.length() - pair[0].length()).trim();
+                int fg, bg;
+                switch (pair[1]) {
+                    case "MAKING", "ON" -> { fg = GREEN; bg = GREEN_BG; }
+                    case "STUCK" -> { fg = RED; bg = RED_BG; }
+                    case "READY TO SHIP", "IN TRANSIT" -> { fg = CYAN; bg = CYAN_BG; }
+                    default -> { fg = AMBER; bg = AMBER_BG; }
+                }
+                return new Badge(clean, pair[1], fg, bg);
+            }
+        }
+        return null;
+    }
+
     private int height(Row r, int w) {
         int iw = w - 14;
-        int h = 7 + wrap(r.title(), iw).size() * 10 + (r.detail().isEmpty() ? 0 : wrap(r.detail(), iw).size() * 10);
+        Badge badge = splitBadge(r.title());
+        int titleW = badge == null ? iw : Math.max(40, iw - (font.width(badge.label()) + 14));
+        int h = 7 + wrap(badge == null ? r.title() : badge.title(), titleW).size() * 10 + (r.detail().isEmpty() ? 0 : wrap(r.detail(), iw).size() * 10);
         if (!warning(r).isEmpty()) h += wrap(warning(r), iw).size() * 10;
         if (!r.actions().isEmpty()) {
             int lines = 1, used = 0;
@@ -774,18 +853,30 @@ public class MyScreen extends FitScreen {
 
     private static int[] buttonPalette(Row r, Action a) {
         String id = a.id(), label = a.label().toLowerCase(Locale.ROOT);
-        if (id.equals("chain")) return new int[]{CYAN_BTN, CYAN_BTN_HI, CYAN, TXT};
         if (id.equals("client:why")) return new int[]{GREY_BG, GREY_BG, GREY, DIM};
-        if (id.equals("floor:fire") || id.equals("floor:cancel") || id.equals("fire") || id.equals("cancel") || id.equals("giveup") || id.equals("drop"))
+        if (id.equals("chain") || id.equals("client:page") || id.equals("client:staff") || id.equals("client:app")
+                || id.equals("client:place") || id.equals("client:mine") || id.equals("client:site")
+                || id.equals("client:equip") || id.equals("showme"))
+            return new int[]{CYAN_BTN, CYAN_BTN_HI, CYAN, TXT};
+        if (id.equals("floor:fire") || id.equals("floor:cancel") || id.equals("fire") || id.equals("cancel")
+                || id.equals("giveup") || id.equals("drop") || id.equals("desk:stop") || id.equals("refund")
+                || id.equals("desk:cancel") || id.equals("operator_fire"))
             return new int[]{RED_BTN, RED_BTN_HI, RED, TXT};
         if (id.equals("auto")) {
             boolean off = r.title().toLowerCase(Locale.ROOT).contains(": off");
             return off ? new int[]{GREY_BG, BTN_HI, GREY, DIM} : new int[]{GREEN_BTN, GREEN_BTN_HI, GREEN, TXT};
         }
-        if (id.equals("accept") || id.equals("sign") || id.equals("build") || id.equals("launch") || id.equals("welder") || id.equals("tradehire")
+        if (id.equals("desk:resume") || id.equals("floor:resume") || id.equals("resume") || id.equals("desk:parts")
+                || id.equals("buy") || id.equals("desk:ore") || id.equals("desk:crate") || id.equals("desk:sellall")
+                || id.equals("desk:sellticked") || id.equals("desk:tickall") || id.equals("desk:ship") || id.equals("ship")
+                || id.equals("desk:keep") || id.equals("floor:make") || id.equals("sup_ok") || id.equals("operator")
+                || id.equals("operator_all") || id.equals("site_hire") || id.equals("floor:hire") || id.equals("floor:all")
+                || id.equals("accept") || id.equals("sign") || id.equals("build") || id.equals("launch")
+                || id.equals("welder") || id.equals("tradehire")
                 || label.startsWith("accept") || label.startsWith("buy") || label.startsWith("hire") || label.startsWith("start"))
             return new int[]{GREEN_BTN, GREEN_BTN_HI, GREEN, TXT};
-        if (id.equals("staff") || id.equals("robots") || id.equals("myself"))
+        if (id.equals("desk:orderpause") || id.equals("floor:pause") || id.equals("pause") || id.equals("desk:who")
+                || id.equals("staff") || id.equals("robots") || id.equals("myself"))
             return new int[]{AMBER_BTN, AMBER_BTN_HI, AMBER, TXT};
         return new int[]{BTN, BTN_HI, EDGE, TXT};
     }
@@ -797,7 +888,14 @@ public class MyScreen extends FitScreen {
         g.fill(x, y, x + w, y + h, hasAlert ? 0xFF23191D : PANEL);
         g.fill(x, y, x + 3, y + h, hasAlert ? RED : r.going() ? GREEN : idle ? AMBER : EDGE);
         int in = x + 8, iw = w - 14, cy = y + 4;
-        cy = text(g, r.title(), in, cy, iw, hasAlert ? RED : TXT);
+        Badge badge = splitBadge(r.title());
+        if (badge != null) {
+            int pw = font.width(badge.label()) + 8;
+            pill(g, in + iw - pw, cy - 1, badge.label(), badge.fg(), badge.bg());
+            cy = text(g, badge.title(), in, cy, Math.max(40, iw - pw - 6), hasAlert ? RED : TXT);
+        } else {
+            cy = text(g, r.title(), in, cy, iw, hasAlert ? RED : TXT);
+        }
         if (!r.detail().isEmpty()) cy = text(g, r.detail(), in, cy, iw, DIM);
         if (!warning(r).isEmpty()) cy = text(g, warning(r), in, cy, iw, RED);
         cy += 3;
@@ -829,7 +927,9 @@ public class MyScreen extends FitScreen {
         cy += 10;
         Row row = askRow;
         Action a = ask;
-        boolean danger = a.id().equals("fire") || a.id().equals("cancel") || a.id().equals("giveup") || a.id().equals("drop");
+        boolean danger = a.id().equals("fire") || a.id().equals("cancel") || a.id().equals("giveup") || a.id().equals("drop")
+                || a.id().equals("desk:cancel") || a.id().equals("floor:cancel") || a.id().equals("floor:fire")
+                || a.id().equals("operator_fire") || a.id().equals("refund");
         btn(g, bx + 32, cy, 94, 15, "Confirm", danger ? RED_BTN : GREEN_BTN, danger ? RED_BTN_HI : GREEN_BTN_HI, danger ? RED : GREEN, TXT, mx, my, 0, height, () -> { ask = null; act(row, a); });
         btn(g, bx + bw - 126, cy, 94, 15, "Cancel", BTN, BTN_HI, EDGE, TXT, mx, my, 0, height, () -> ask = null);
         g.pose().popPose();
@@ -899,15 +999,24 @@ public class MyScreen extends FitScreen {
 
     @Override public boolean charTyped(char c, int mods) {
         if (typeRow != null) { if (typeDo.equals("rename") ? c >= ' ' && typed.length() < 28 : c >= '0' && c <= '9' && typed.length() < 9) typed += c; return true; }
-        if (!picking || filter.length() >= 24) return false;
-        filter += c;
-        scroll.off = 0;
-        return true;
+        if (ask != null) return false;
+        if (picking) {
+            if (filter.length() >= 24) return false;
+            filter += c;
+            scroll.off = 0;
+            return true;
+        }
+        if (canPageFilter() && c >= ' ' && pageFilter.length() < 28) {
+            pageFilter += c;
+            scroll.off = 0;
+            return true;
+        }
+        return false;
     }
 
     @Override public boolean keyPressed(int key, int scan, int mods) {
         if (typeRow != null) {
-            if (key == 256) typeRow = null;
+            if (key == 256) { typeRow = null; typeArgs = new CompoundTag(); }
             else if (key == 257 || key == 335) setAmount();
             else if (key == 259 && !typed.isEmpty()) typed = typed.substring(0, typed.length() - 1);
             return true;
@@ -915,6 +1024,8 @@ public class MyScreen extends FitScreen {
         if (picking && key == 259) { if (!filter.isEmpty()) filter = filter.substring(0, filter.length() - 1); return true; }
         if (key == 256 && picking) { picking = false; scroll.off = 0; return true; }
         if (key == 256 && ask != null) { ask = null; return true; }
+        if (ask == null && key == 259 && !pageFilter.isEmpty()) { pageFilter = pageFilter.substring(0, pageFilter.length() - 1); scroll.off = 0; return true; }
+        if (ask == null && key == 256 && !pageFilter.isEmpty()) { pageFilter = ""; scroll.off = 0; return true; }
         if (key == 256 && (!account.isEmpty() || !place.isEmpty())) { back(); return true; }
         return super.keyPressed(key, scan, mods);
     }

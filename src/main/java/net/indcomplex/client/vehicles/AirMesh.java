@@ -103,11 +103,8 @@ public final class AirMesh {
         r.pop();
     }
 
-    /** The see-through disc of a fast rotor: drawn after everything else. */
+    /** The see-through disc of a fast rotor: skipped because RenderCtx uses opaque cutout buffers (renders solid black under Iris shaders); 3D spinning blades render cleanly instead. */
     static void disc(RenderCtx r, float spool, float y, float z, float len) {
-        if (spool <= 0.5f) return;
-        r.sprite("glass").tint(((int) (Math.min(1, (spool - 0.5f) * 2f) * 64) << 24) | 0x20242C).cylinder(1, 0, y - 0.4f, z, len, 0.3f, 28);
-        r.noTint();
     }
 
     public static void tail(RenderCtx r, Mesh m, boolean far, float rot, float x, float y, float z, float len) {

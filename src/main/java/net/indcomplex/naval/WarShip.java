@@ -525,6 +525,22 @@ public class WarShip extends ShipBase {
             double d = o.distanceToSqr(this);
             if (d < best && d < 200 * 200) { best = d; bid = o.getId(); }
         }
+        for (net.indcomplex.vehicles.VehicleBase v : level().getEntitiesOfClass(net.indcomplex.vehicles.VehicleBase.class, box)) {
+            if (!v.isAlive() || v.isRemoved()) continue;
+            boolean legal = false;
+            String vf = v.faction();
+            if (vf != null && !vf.isEmpty()) legal = NavalWar.atWar(f, vf);
+            if (!legal) for (Entity pe : v.getIndirectPassengers()) if (pe instanceof ServerPlayer sp && NavalWar.hostileTo(sp, f, now)) { legal = true; break; }
+            if (!legal) continue;
+            double d = v.distanceToSqr(this);
+            if (d < best && d < 200 * 200) { best = d; bid = v.getId(); }
+        }
+        for (net.indcomplex.factions.Soldier sol : level().getEntitiesOfClass(net.indcomplex.factions.Soldier.class, box)) {
+            if (!sol.isAlive() || (!sol.armed() && !sol.raider())) continue;
+            if (!NavalWar.atWar(f, sol.nation())) continue;
+            double d = sol.distanceToSqr(this);
+            if (d < best && d < 180 * 180) { best = d; bid = sol.getId(); }
+        }
         for (Player p : level().players()) {
             if (!(p instanceof ServerPlayer sp) || p.getVehicle() instanceof ShipBase || !NavalWar.hostileTo(sp, f, now)) continue;
             double d = p.distanceToSqr(this);
@@ -617,6 +633,7 @@ public class WarShip extends ShipBase {
         if (random.nextFloat() < 0.35f) {
             if (tgt instanceof WarShip w) w.takeShellHit(1.6f, faction(), null);
             else if (tgt instanceof ShipBase sb) sb.hurt(level().damageSources().generic(), 1.6f);
+            else if (tgt instanceof net.indcomplex.vehicles.VehicleBase vb) vb.hurt(level().damageSources().generic(), 2.4f);
             else if (tgt instanceof LivingEntity le) { le.invulnerableTime = 0; le.hurt(DamageTypes.bullet(level(), null, null), 2.5f); }
         }
     }

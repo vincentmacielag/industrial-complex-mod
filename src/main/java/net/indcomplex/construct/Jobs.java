@@ -36,7 +36,7 @@ import java.util.*;
 
 public final class Jobs {
     private Jobs() {}
-    private static final int FLAGS = 2 | 16, MAX_PER_TICK = 400, MAX_WALL = 256;
+    private static final int FLAGS = 2 | 16, MAX_PER_TICK = 1200, MAX_WALL = 512;
     static final String[] SPECIALS = {"ammo_dump", "command_post", "barracks"};
 
     /** Result of an order: error is null when it went through. */
@@ -430,6 +430,8 @@ public final class Jobs {
             if (lv.getBlockState(q).hasBlockEntity() && !Halls.goes(s, q, lv.getBlockState(q)) && !fitting(lv, s.carry, q, lv.getBlockState(q))) continue;   // somebody put a chest there meanwhile
             if ((Halls.is(s.what) || s.care) && !Halls.stillClear(lv, s, q)) continue;
             lv.setBlock(q, s.state.get(s.next), FLAGS);
+            if (s.owner != null && lv.getBlockEntity(q) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity)
+                net.indcomplex.orders.Sites.put(lv, q, s.owner);
         }
     }
 

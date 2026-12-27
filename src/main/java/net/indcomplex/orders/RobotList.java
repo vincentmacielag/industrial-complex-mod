@@ -168,19 +168,20 @@ public final class RobotList extends SavedData {
         List<BlockPos> claimed = om.claimed(owner);
         // a blocked order gets a look too now and then: power, a busy machine or full output can clear by themselves
         boolean look = s.overworld().getGameTime() % LOOK_EVERY < LOOK_FOR;
-        boolean can = !robots.isEmpty() && (look || open.stream().anyMatch(o -> o.state != Order.State.BLOCKED
+        boolean can = (!robots.isEmpty() || om.hasHands(owner)) && (look || open.stream().anyMatch(o -> o.state != Order.State.BLOCKED
                 || net.indcomplex.managerbuy.Supplies.stopLine(s, o).startsWith("Your manager orders")));
         if (!can && claimed.isEmpty()) return List.of();
-        List<BlockPos> out = new ArrayList<>();
+        Set<BlockPos> out = new LinkedHashSet<>();
         for (Rec r : robots) {
             if (!r.dim.equals("minecraft:overworld")) continue;
             out.add(r.autoAt != null ? r.autoAt : r.pos);
             out.add(r.pos);
             for (BlockPos p : new BlockPos[]{r.dock, r.posA, r.posB}) if (p != null) out.add(p);
         }
+        if (can) out.addAll(net.indcomplex.chips.FabCrew.anchors(s, owner));
         out.addAll(claimed);
         for (long p : d.site(owner)) out.add(BlockPos.of(p));
-        return out;
+        return new ArrayList<>(out);
     }
 
     /** Sites whose orders are all blocked are held LOOK_FOR ticks in every LOOK_EVERY. */

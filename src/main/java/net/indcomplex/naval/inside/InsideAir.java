@@ -37,14 +37,18 @@ public final class InsideAir {
 
     static void mark(Inside s, InsideSolids g) {
         Map<Integer, In> m = map(s.ship);
-        if (s.ship.tickCount % 200 == 7) m.clear();
-        if (s.ship.tickCount % 5 != 0) { for (Entity e : s.ship.getPassengers()) one(s, g, m, e); return; }
-        double r = s.ship.fleet().length / 2 + 2;
-        for (Entity e : s.ship.level().getEntities(s.ship, new AABB(s.ship.getX() - r, s.ship.getY(), s.ship.getZ() - r, s.ship.getX() + r, s.ship.getY() + s.ship.fleet().height, s.ship.getZ() + r), e -> e instanceof LivingEntity || e instanceof ItemEntity)) one(s, g, m, e);
+        double r = s.ship.insideLength() / 2 + 4;
+        AABB box = new AABB(s.ship.getX() - r, s.ship.getY() - 2, s.ship.getZ() - r, s.ship.getX() + r, s.ship.getY() + s.ship.insideHeight() + 2, s.ship.getZ() + r);
+        // Always update players & passengers every tick so submarine/below-waterline interiors NEVER flicker wet!
+        for (Entity e : s.ship.getPassengers()) one(s, g, m, e);
+        for (var p : s.ship.level().players()) if (box.contains(p.position())) one(s, g, m, p);
+        if (s.ship.tickCount % 5 != 0) return;
+        for (Entity e : s.ship.level().getEntities(s.ship, box, e -> (e instanceof LivingEntity && !(e instanceof net.minecraft.world.entity.player.Player)) || e instanceof ItemEntity)) one(s, g, m, e);
     }
     private static void one(Inside s, InsideSolids g, Map<Integer, In> m, Entity e) {
         Vec3 l = DeckPhysics.local(s.ship, e.position());
         int r = g.plan.roomAt(l.x, l.y + 0.1, l.z);
+        if (r < 0) r = g.plan.roomAt(l.x, l.y + 0.8, l.z);
         if (r >= 0) m.put(e.getId(), new In(e.tickCount + 8, light(g.plan.rooms.get(r).kind))); else m.remove(e.getId());
     }
 

@@ -95,7 +95,17 @@ public final class AirSpots {
             case AirDef.STOLB -> AirTypes.Unit.STOLB; default -> AirTypes.Unit.BATTERY;
         };
     }
-    static String item(AirTypes.Unit u) { return u == AirTypes.Unit.STATION ? "radar_core" : ITEMS.get(u.ordinal()); }
+    static String item(AirTypes.Unit u) {
+        return switch (u) {
+            case DISH -> "radar_dish";
+            case ARRAY -> AirDef.ARRAY_RADAR;
+            case SAM -> "sam_launcher";
+            case BATTERY -> AirDef.BATTERY;
+            case STATION -> "radar_core";
+            case STOLB_RADAR -> AirDef.STOLB_RADAR;
+            case STOLB -> AirDef.STOLB;
+        };
+    }
     private static Block block(String item) { return BuiltInRegistries.BLOCK.get(ResourceLocation.fromNamespaceAndPath("indcomplex", item)); }
     public static String name(String item) { return block(item).getName().getString(); }
     static long list(String item) { return Prices.base("indcomplex:" + item); }

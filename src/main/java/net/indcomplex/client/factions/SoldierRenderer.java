@@ -24,6 +24,7 @@ public class SoldierRenderer extends MobRenderer<Soldier, PlayerModel<Soldier>> 
     public SoldierRenderer(EntityRendererProvider.Context ctx) {
         super(ctx, new net.indcomplex.client.arsenal.NpcGunPose.Model<>(ctx.bakeLayer(ModelLayers.PLAYER), false), 0.5f);
         addLayer(new GearLayer(this, ctx.getModelSet()));
+        addLayer(new net.minecraft.client.renderer.entity.layers.ItemInHandLayer<>(this, ctx.getItemInHandRenderer()));
     }
 
     @Override public ResourceLocation getTextureLocation(Soldier s) {

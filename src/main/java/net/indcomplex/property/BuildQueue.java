@@ -162,7 +162,7 @@ public final class BuildQueue {
             lot.built = true;
             refreshSigns(ow, lot);
             d.setDirty();
-        }));
+        }, lot.owner));
     }
 
     /** Wipe a sold-back lot (everything above ground), restore the yard and put the FOR SALE board back. */
@@ -347,10 +347,18 @@ public final class BuildQueue {
 
     /** Applies a blueprint: solid blocks first, then support-dependent / connecting blocks, then sign text. */
     static final class BlueprintTask implements Task {
-        final Blueprint bp; final Runnable done;
+        final Blueprint bp; final Runnable done; final UUID owner;
         int i = 0, phase = 0, li = 0;
         final List<Integer> late = new ArrayList<>();
-        BlueprintTask(Blueprint bp, Runnable done) { this.bp = bp; this.done = done; }
+        BlueprintTask(Blueprint bp, Runnable done) { this(bp, done, null); }
+        BlueprintTask(Blueprint bp, Runnable done, UUID owner) { this.bp = bp; this.done = done; this.owner = owner; }
+        private void ownContainer(ServerLevel lv, BlockPos pos, BlockState s) {
+            if (owner != null && lv.dimension() == net.minecraft.world.level.Level.OVERWORLD
+                    && lv.getBlockEntity(pos) instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity) {
+                if (!(s.getBlock() instanceof net.indcomplex.storage.StorageBlock sb) || sb.partOf(s) == 0)
+                    net.indcomplex.orders.Sites.put(lv, pos, owner);
+            }
+        }
         public boolean run(ServerLevel lv, int[] b) {
             if (!loaded(lv, bp.ox - bp.m, bp.oz - bp.m, bp.ox + bp.w - 1 + bp.m, bp.oz + bp.d - 1 + bp.m)) { b[0] = 0; return false; }
             if (phase == 0) {
@@ -362,7 +370,9 @@ public final class BuildQueue {
                         i++; if ((i & 15) == 0) b[0]--; continue;
                     }
                     if (delicate(s)) { late.add(i); i++; continue; }
-                    lv.setBlock(bp.posOfIndex(i), s, F);
+                    BlockPos pos = bp.posOfIndex(i);
+                    lv.setBlock(pos, s, F);
+                    ownContainer(lv, pos, s);
                     i++; b[0]--;
                 }
                 if (i < bp.total()) return false;
@@ -371,7 +381,10 @@ public final class BuildQueue {
             if (phase == 1) {
                 while (li < late.size() && b[0] > 0) {
                     int idx = late.get(li++);
-                    lv.setBlock(bp.posOfIndex(idx), bp.stateAt(idx), 2);
+                    BlockPos pos = bp.posOfIndex(idx);
+                    BlockState s = bp.stateAt(idx);
+                    lv.setBlock(pos, s, 2);
+                    ownContainer(lv, pos, s);
                     b[0] -= 2;
                 }
                 if (li < late.size()) return false;

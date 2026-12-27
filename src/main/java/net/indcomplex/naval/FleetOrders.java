@@ -202,13 +202,13 @@ public final class FleetOrders {
         double bestDist = 1e9;
         for (ShipOps.Contact c : s.ops.seen.values()) {
             if (c.side != ShipOps.HOSTILE || c.e.isRemoved()) continue;
-            if (c.kind != ShipOps.SEA) continue;
+            if (c.kind != ShipOps.SEA && c.kind != ShipOps.GROUND) continue;
             // Never shoot friends, neutrals, merchant ships, or player ships automatically
             if (c.e instanceof NpcShip) continue;
             if (c.e instanceof ShipBase && !(c.e instanceof WarShip w && !w.playerShip())) continue;
             if (roe == ROE_DEFEND) {
-                // Defend only: shoot raiders hunting our fleet or warships attacking within gun/defend range
-                double defRange = Math.max(170, s.cls().gunRange());
+                // Defend only: shoot raiders hunting our fleet, recent attackers, or hostiles within defend range
+                double defRange = Math.max(320, s.cls().gunRange() + 120);
                 boolean threat = (c.e instanceof WarShip w && w.hunts != null) || c.dist < defRange;
                 if (!threat) continue;
             }
@@ -216,16 +216,24 @@ public final class FleetOrders {
         }
         if (best == null) return;
         s.ops.target = best.id;
-        // Fire bow gun if gunners aboard & in range, or ASM if loaded & hostile warship
+        boolean hasCrew = s.ops.has(ShipOps.GUNNERS) || s.ops.has(ShipOps.OPERATOR) || s.ops.has(ShipOps.CAPTAIN);
+        if (!hasCrew) return;
+        // Fire bow gun if gunners aboard & in range, close-in deck guns if close, or ASM/cruise missile if loaded
         if (s.ops.has(ShipOps.GUNNERS) && s.ops.why(ShipOps.BOW, best).isEmpty()) {
             s.ops.salvo = 3;
             s.ops.salvoBy = s.owner();
             combatCd = 6;
-        } else if (best.dist >= ShipMissiles.MIN && best.dist <= s.cls().asmRange() && s.missiles() > 0 && s.missileCd <= 0 && s.ops.why(ShipOps.ASM, best).isEmpty()) {
-            if (ShipMissiles.fire(s, (ShipBase) best.e, s.owner()) != null) {
+        } else if (best.dist >= ShipMissiles.MIN && best.dist <= s.cls().asmRange() && s.ops.rounds(ShipOps.ASM) > 0 && s.missileCd <= 0 && s.ops.why(ShipOps.ASM, best).isEmpty()) {
+            ShipMissileEntity fired = best.e instanceof ShipBase sb
+                    ? ShipMissiles.fire(s, sb, s.owner())
+                    : ShipMissiles.fireAtEntity(s, best.e, s.owner());
+            if (fired != null) {
                 s.missileCd = 80;
                 combatCd = 8;
             }
+        } else if (best.dist <= s.cls().closeRange() && s.ops.why(ShipOps.CLOSE, best).isEmpty()) {
+            s.ops.fireCloseAuto(best.id);
+            combatCd = 4;
         }
     }
 

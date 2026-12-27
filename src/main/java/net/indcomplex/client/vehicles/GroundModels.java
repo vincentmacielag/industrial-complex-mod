@@ -368,48 +368,50 @@ final class GroundModels {
         float spin = Mth.lerp(pt, v.prevWheelAngle, v.wheelAngle), steer = Mth.lerp(pt, v.prevSteerVis, v.steerVis);
         float tyaw = Mth.lerp(pt, v.prevTurretYaw, v.turretYaw), gp = Mth.lerp(pt, v.prevGunPitch, v.gunPitch);
         float rec = Mth.lerp(pt, v.prevRecoil, v.recoil);
-        boolean east = net.indcomplex.factions.Sides.bloc(v.faction()) < 0;
-        Mesh fm = MeshDraw.pick(east ? "fleet_carrier_e" : "fleet_apc");
+        String mid = v.modelId();
+        boolean east = "carrier_e".equals(mid) || mid.endsWith("_e") || net.indcomplex.factions.Sides.bloc(v.faction()) < 0;
+        Mesh fm = !mid.isEmpty() ? MeshDraw.pick("fleet_" + mid) : null;
+        if (fm == null) fm = MeshDraw.pick(east ? "fleet_carrier_e" : "fleet_apc");
         if (fm != null) {
             boolean far = VehicleMeshes.far(r);
+            boolean tracked = "ifv_w".equals(mid) || "ifv_e".equals(mid) || "shorad_e".equals(mid);
+            boolean mrap = "mrap_w".equals(mid) || "mrap_e".equals(mid);
             r.push().scale(1f / v.modelScale());
             MeshDraw.part(r, fm, far, "body");
-            float[] ax = east ? new float[]{41f, 19.6f, -8f, -30f} : new float[]{34f, 14.5f, -11.5f, -31f};
-            float wx = east ? 18.4f : 18f, wy = east ? 9.6f : 9.4f;
-            for (int s = -1; s <= 1; s += 2) for (int i = 0; i < 4; i++) {
-                r.push().translate(s * wx, wy, ax[i]);
-                if (i < 2) r.rotate(1, steer * 0.8f, 0, 0, 0);
-                if (s < 0) r.rotate(1, 180f, 0, 0, 0);
-                r.rotate(0, s < 0 ? -spin : spin, 0, 0, 0);
-                MeshDraw.part(r, fm, far, "wheel");
-                r.pop();
+            if (tracked) {
+                float[] wz = {30f, 18f, 6f, -6f, -18f, -30f};
+                for (int s = -1; s <= 1; s += 2) {
+                    for (float z : wz) { r.push().translate(s * 19f, 7.5f, z).rotate(0, spin, 0, 0, 0); MeshDraw.part(r, fm, far, "road"); r.pop(); }
+                    r.push().translate(s * 19f, 11f, 38f).rotate(0, spin, 0, 0, 0); MeshDraw.part(r, fm, far, "sprocket"); r.pop();
+                    r.push().translate(s * 19f, 11f, -38f).rotate(0, spin, 0, 0, 0); MeshDraw.part(r, fm, far, "idler"); r.pop();
+                }
+            } else {
+                float[] ax = mrap ? new float[]{24f, -22f} : (east ? new float[]{41f, 19.6f, -8f, -30f} : new float[]{34f, 14.5f, -11.5f, -31f});
+                float wx = mrap ? 17f : (east ? 18.4f : 18f), wy = mrap ? 9.5f : (east ? 9.6f : 9.4f);
+                for (int s = -1; s <= 1; s += 2) for (int i = 0; i < ax.length; i++) {
+                    r.push().translate(s * wx, wy, ax[i]);
+                    if (i == 0 || (!mrap && i < 2)) r.rotate(1, steer * 0.8f, 0, 0, 0);
+                    if (s < 0) r.rotate(1, 180f, 0, 0, 0);
+                    r.rotate(0, s < 0 ? -spin : spin, 0, 0, 0);
+                    MeshDraw.part(r, fm, far, "wheel");
+                    r.pop();
+                }
             }
-            r.push().translate(east ? 0f : -4f, east ? 36f : 38.8f, east ? 11f : -17f).rotate(1, -tyaw, 0, 0, 0);
+            float ty = tracked ? 32f : mrap ? 36f : (east ? 36f : 38.8f);
+            float tz = tracked ? -4f : mrap ? -2f : (east ? 11f : -17f);
+            float tx = (!tracked && !mrap && !east && (mid.isEmpty() || "apc".equals(mid))) ? -4f : 0f;
+            r.push().translate(tx, ty, tz).rotate(1, -tyaw, 0, 0, 0);
             MeshDraw.part(r, fm, far, "turret");
-            r.push().translate(0f, east ? 4.6f : 8.8f, east ? 8f : 0f).rotate(0, gp, 0, 0, 0).translate(0, 0, -rec * 3f);
+            r.push().translate(0f, east ? 4.6f : 7.0f, east ? 6f : 2f).rotate(0, gp, 0, 0, 0).translate(0, 0, -rec * 3f);
             MeshDraw.part(r, fm, far, "gun");
+            MeshDraw.part(r, fm, far, "pod");
+            MeshDraw.part(r, fm, far, "missile");
+            MeshDraw.part(r, fm, far, "ram");
             r.pop();
             r.pop();
             r.pop();
             return;
         }
-        Mesh m = VehicleMeshes.trucks();
-        if (m != null) {
-            boolean far = VehicleMeshes.far(r), lit = v.level().isNight() && v.flag(VehicleBase.F_ENGINE);
-            VehicleMeshes.body(r, m, "apc", W, lit, false);
-            for (int s = -1; s <= 1; s += 2)
-                for (int i = 0; i < 4; i++) wheel(r, 22 * s, 7.5f, AXLES[i], 7.5f, 5.5f, spin, i < 2 ? steer * 0.8f : 0, s, W);
-            r.push().translate(0, 0, 3).rotate(1, -tyaw, 0, 0, 0);
-            MeshDraw.part(r, m, far, "apc_turret");
-            r.push().rotate(0, gp, 0, 40.5f, 9);
-            MeshDraw.moved(r, m, far, "apc_gun", 0, 0, -rec * 3f);
-            if (v.flag(VehicleBase.F_FIRE)) muzzle(r);
-            r.pop();
-            r.pop();
-            if (lit) { beam(r, -14.7f, 16.7f, 49.5f, 80, 14); beam(r, 14.7f, 16.7f, 49.5f, 80, 14); }
-            return;
-        }
-        // hull belly + axles
         box(r, DARK, W, -17, 7, -46, 17, 11, 46);
         for (float z : new float[]{37, 13, -13, -37}) cyl(r, STEEL, 0xFF505660, 0, 0, 7.5f, z, 1.6f, 38, 8);
         float[] zs = {37, 13, -13, -37};

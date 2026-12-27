@@ -64,29 +64,47 @@ public final class CoastalYardOps {
     // ------------------------------------------------------------------ Step 3: Predesigned Equipment Pads
 
     public enum EquipSlot {
-        YARD_GANTRY("yard_gantry", "Heavy Gantry Crane", MachineType.YARD_GANTRY, 850_000L, false,
+        YARD_GANTRY("yard_gantry", "Heavy Gantry Crane", MachineType.YARD_GANTRY, 850_000L, null,
                 "Drydock Apron Pad — required for all warship construction stages"),
-        SECTION_LINE("section_line", "Section Welding Line", MachineType.SECTION_LINE, 480_000L, false,
+        SECTION_LINE("section_line", "Section Welding Line", MachineType.SECTION_LINE, 480_000L, null,
                 "Hull Fabrication Bay 1 — welds warship hull sections (required for Stage 2)"),
-        WELD_CELL("weld_cell", "Robot Welding Cell", MachineType.WELD_CELL, 65_000L, false,
+        WELD_CELL("weld_cell", "Robot Welding Cell", MachineType.WELD_CELL, 65_000L, null,
                 "Hull Fabrication Bay 2 — high-speed automated frame & plate welding"),
-        FITTING_BAY("fitting_bay", "Weapons & Radar Fitting Bay", MachineType.FITTING_BAY, 1_250_000L, true,
+        FITTING_BAY("fitting_bay", "Weapons & Radar Fitting Bay", MachineType.FITTING_BAY, 1_250_000L, CoastalYardBuilder.Wing.MANUFACTURING,
                 "Manufacturing Wing Bay 1 — integrates Aegis radar, VLS cells & deck guns"),
-        SMT_LINE("smt_line", "Electronics Assembly Line", MachineType.SMT_LINE, 120_000L, true,
+        SMT_LINE("smt_line", "Electronics Assembly Line", MachineType.SMT_LINE, 120_000L, CoastalYardBuilder.Wing.MANUFACTURING,
                 "Manufacturing Wing Bay 2 — builds combat computers & radar processors"),
-        OPTICS_ROOM("optics_room", "Optics Clean Room", MachineType.OPTICS_CLEAN_ROOM, 160_000L, true,
+        OPTICS_ROOM("optics_room", "Optics Clean Room", MachineType.OPTICS_CLEAN_ROOM, 160_000L, CoastalYardBuilder.Wing.MANUFACTURING,
                 "Manufacturing Wing Bay 3 — builds naval fire-control optics & sensors"),
-        GUN_BARREL_LINE("gun_barrel_line", "Gun Barrel Line", MachineType.GUN_BARREL_LINE, 110_000L, true,
-                "Manufacturing Wing Bay 4 — precision barrels for deck guns & CIWS");
+        GUN_BARREL_LINE("gun_barrel_line", "Gun Barrel Line", MachineType.GUN_BARREL_LINE, 110_000L, CoastalYardBuilder.Wing.MANUFACTURING,
+                "Manufacturing Wing Bay 4 — precision barrels for deck guns & CIWS"),
+        MARINE_REACTOR_CELL("marine_reactor_cell", "Marine Reactor Assembly Bay", MachineType.MARINE_REACTOR_CELL, 3_200_000L, CoastalYardBuilder.Wing.NUCLEAR_SUB_HALL,
+                "Nuclear Sub Reactor Clean Room — builds Naval Pressurized-Water Reactor Cores"),
+        ANECHOIC_HULL_BAY("anechoic_hull_bay", "Anechoic Pressure Hull Bay", MachineType.ANECHOIC_HULL_BAY, 2_400_000L, CoastalYardBuilder.Wing.NUCLEAR_SUB_HALL,
+                "Nuclear Sub Autoclave Bay — builds HY-100 Pressure Hull Sections & Anechoic Tiles"),
+        PROPULSOR_MILL("propulsor_mill", "Pump-Jet Propulsor Mill", MachineType.PROPULSOR_MILL, 1_850_000L, CoastalYardBuilder.Wing.NUCLEAR_SUB_HALL,
+                "Nuclear Sub Propulsor & Sonar Lab — builds Pump-Jets, Bow Sonar & SLBM Tubes");
 
         public final String id, title, note;
         public final MachineType machine;
         public final long price;
+        public final @Nullable CoastalYardBuilder.Wing requiredWing;
         public final boolean needsManufacturingWing;
 
-        EquipSlot(String id, String title, MachineType machine, long price, boolean needsManufacturingWing, String note) {
+        EquipSlot(String id, String title, MachineType machine, long price, @Nullable CoastalYardBuilder.Wing requiredWing, String note) {
             this.id = id; this.title = title; this.machine = machine; this.price = price;
-            this.needsManufacturingWing = needsManufacturingWing; this.note = note;
+            this.requiredWing = requiredWing;
+            this.needsManufacturingWing = requiredWing == CoastalYardBuilder.Wing.MANUFACTURING;
+            this.note = note;
+        }
+
+        public boolean unlocked(CoastalYardData.Entry e) {
+            return requiredWing == null || requiredWing.has(e);
+        }
+
+        public String lockLabel() {
+            if (requiredWing == null) return "";
+            return requiredWing == CoastalYardBuilder.Wing.NUCLEAR_SUB_HALL ? "Needs Sub Complex" : "Needs Mfg Wing";
         }
 
         public static @Nullable EquipSlot of(String id) {
@@ -99,6 +117,8 @@ public final class CoastalYardOps {
             int hu0 = d.hallU0(), hv0 = d.hallV0();
             int[] wb = CoastalYardBuilder.weaponsHallBounds(d);
             int wu0 = wb[0], wv0 = wb[2];
+            int[] nb = CoastalYardBuilder.nuclearSubHallBounds(d);
+            int nu0 = nb[0], nv0 = nb[2];
             return switch (this) {
                 case YARD_GANTRY -> new int[]{-46, -34, d.hw + 3, d.hw + 12};
                 case SECTION_LINE -> new int[]{hu0 + 3, hu0 + 13, hv0 + 5, hv0 + 12};
@@ -107,6 +127,9 @@ public final class CoastalYardOps {
                 case SMT_LINE -> new int[]{wu0 + 3, wu0 + 11, wv0 + 14, wv0 + 19};
                 case OPTICS_ROOM -> new int[]{wu0 + 14, wu0 + 22, wv0 + 4, wv0 + 10};
                 case GUN_BARREL_LINE -> new int[]{wu0 + 14, wu0 + 24, wv0 + 14, wv0 + 19};
+                case MARINE_REACTOR_CELL -> new int[]{nu0 + 4, nu0 + 12, nv0 + 16, nv0 + 24};
+                case ANECHOIC_HULL_BAY -> new int[]{nu0 + 20, nu0 + 28, nv0 + 16, nv0 + 24};
+                case PROPULSOR_MILL -> new int[]{nu0 + 36, nu0 + 43, nv0 + 16, nv0 + 24};
             };
         }
     }
@@ -131,8 +154,8 @@ public final class CoastalYardOps {
     public static OpResult installEquipment(ServerPlayer p, CoastalYardData.Entry e, EquipSlot slot, long shownPrice) {
         if (e == null || slot == null) return new OpResult(false, "Unknown shipyard or machine.");
         if (!canManage(p, e)) return new OpResult(false, "Only the shipyard owner or company member can install equipment.");
-        if (slot.needsManufacturingWing && !e.wingManufacturing) {
-            return new OpResult(false, slot.title + " requires the Advanced Naval Manufacturing Wing first.");
+        if (!slot.unlocked(e)) {
+            return new OpResult(false, slot.title + " requires the " + (slot.requiredWing != null ? slot.requiredWing.title : "required wing") + " first.");
         }
         if (e.installedEquip.contains(slot.id)) {
             return new OpResult(false, slot.title + " is already installed in its designated bay.");
@@ -306,6 +329,8 @@ public final class CoastalYardOps {
         NAVAL_WELDER("naval_welder", "Warship Hull Welder", Warships.TRADE_HIRE, Warships.TRADE_MAX, "Required for warship stages 1-2 (keel & hull)"),
         NAVAL_FITTER("naval_fitter", "Weapons & Ordnance Fitter", Warships.TRADE_HIRE, Warships.TRADE_MAX, "Required for warship stages 3 & 5 (fitting & trials)"),
         NAVAL_TECH("naval_technician", "Radar & Combat Systems Tech", Warships.TRADE_HIRE, Warships.TRADE_MAX, "Required for warship stage 4 (radar & combat systems)"),
+        NUCLEAR_ENG("nuclear_eng", "Nuclear Reactor Engineer", 5_500L, Warships.TRADE_MAX, "Required for nuclear submarine Stage 3 (PWR reactor & propulsor)"),
+        ACOUSTIC_TECH("acoustic_tech", "Acoustic Hull Specialist", 4_000L, Warships.TRADE_MAX, "Required for nuclear submarine Stage 2 (HY-100 hull & anechoic cladding)"),
         HARBOR_CREW("harbor_crew", "Harbor Logistics Sailor", 2_000L, 6, "Staffs the Naval Port Pier for fleet refueling & rearming"),
         CONTROL_OP("control_op", "Naval Station Operator", 3_000L, 4, "Mans the Naval Station Control Facility CIC & bridge"),
         SEC_GUARD("sec_guard", "Facility Security Guard", 4_500L, 8, "Armed security guard patrolling & defending the shipyard");
@@ -330,7 +355,7 @@ public final class CoastalYardOps {
         public int current(CoastalYardData.Entry e, @Nullable DockData.State ds) {
             return switch (this) {
                 case SHIP_WELDER -> ds == null ? 0 : ds.welders;
-                case NAVAL_WELDER, NAVAL_FITTER, NAVAL_TECH -> ds == null ? 0 : ds.crew.getOrDefault(id, 0);
+                case NAVAL_WELDER, NAVAL_FITTER, NAVAL_TECH, NUCLEAR_ENG, ACOUSTIC_TECH -> ds == null ? 0 : ds.crew.getOrDefault(id, 0);
                 case HARBOR_CREW -> e.harborCrew;
                 case CONTROL_OP -> e.controlOperators;
                 case SEC_GUARD -> e.securityGuards;
@@ -346,6 +371,9 @@ public final class CoastalYardOps {
         }
         if (role == StaffRole.CONTROL_OP && !e.wingNavalControl) {
             return new OpResult(false, "Build the Naval Station Control Facility first to hire station operators.");
+        }
+        if ((role == StaffRole.NUCLEAR_ENG || role == StaffRole.ACOUSTIC_TECH) && !e.wingNuclearSub) {
+            return new OpResult(false, "Build the Nuclear Submarine Construction Complex first to hire " + role.title + "s.");
         }
 
         ServerLevel lv = p.serverLevel();
@@ -375,6 +403,16 @@ public final class CoastalYardOps {
                 ds.crew.merge(role.id, 1, Integer::sum);
                 ds.owner = p.getUUID().toString();
                 dd.setDirty();
+            }
+            case NUCLEAR_ENG, ACOUSTIC_TECH -> {
+                ds.crew.merge(role.id, 1, Integer::sum);
+                ds.owner = p.getUUID().toString();
+                dd.setDirty();
+                int[] nb = CoastalYardBuilder.nuclearSubHallBounds(d);
+                int cnt = ds.crew.getOrDefault(role.id, 1);
+                int uOff = role == StaffRole.NUCLEAR_ENG ? 6 + (cnt % 4) * 2 : 20 + (cnt % 4) * 2;
+                BlockPos at = d.at(nb[0] + uOff, nb[2] + 12, deckY + 1);
+                spawnYardNpc(lv, at, e.nation, role == StaffRole.NUCLEAR_ENG ? "officer" : "worker", "indc_yard_nuc_" + e.id);
             }
             case HARBOR_CREW -> {
                 e.harborCrew++;

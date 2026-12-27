@@ -8,10 +8,14 @@
  */
 package net.indcomplex.naval.inside;
 
+import net.indcomplex.naval.CargoFreighter;
 import net.indcomplex.naval.DeckPhysics;
 import net.indcomplex.naval.FleetGeo;
 import net.indcomplex.naval.FleetShip;
 import net.indcomplex.naval.InsideHook;
+import net.indcomplex.naval.NpcShip;
+import net.indcomplex.naval.PatrolBoat;
+import net.indcomplex.naval.ShipBase;
 import net.indcomplex.naval.ShipOps;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.particles.ParticleTypes;
@@ -44,7 +48,8 @@ import java.util.UUID;
 public final class InsideStations {
     private final Inside in;
     InsideStations(Inside i) { in = i; }
-    private FleetShip ship() { return in.ship; }
+    private ShipBase ship() { return in.ship; }
+    private FleetShip fleetShip() { return in.fleetShip(); }
 
     static void say(Player p, String key, Object... with) { p.displayClientMessage(Component.translatable("msg.indcomplex.inside." + key, with), true); }
 
@@ -91,27 +96,46 @@ public final class InsideStations {
     void use(ServerPlayer p, InsidePlan.Station s) {
         ItemStack held = p.getMainHandItem();
         switch (s.use()) {
-            case "helm", "map" -> page(p, ShipOps.HELM);
-            case "combat", "radar" -> page(p, ShipOps.COMBAT);
-            case "radio" -> page(p, ShipOps.PATROL);
-            case "crew" -> page(p, ShipOps.CREW);
-            case "engine" -> page(p, ShipOps.SUPPLY);
+            case "helm", "map" -> {
+                if (fleetShip() != null) page(p, ShipOps.HELM);
+                else if (ship() instanceof CargoFreighter || ship() instanceof PatrolBoat) p.startRiding(ship());
+            }
+            case "combat", "radar" -> { if (fleetShip() != null) page(p, ShipOps.COMBAT); }
+            case "radio" -> { if (fleetShip() != null) page(p, ShipOps.PATROL); }
+            case "crew" -> { if (fleetShip() != null) page(p, ShipOps.CREW); }
+            case "engine" -> { if (fleetShip() != null) page(p, ShipOps.SUPPLY); }
             case "cells", "gunammo" -> {
+                FleetShip f = fleetShip();
+                if (f == null) break;
                 boolean gun = s.use().equals("gunammo");
-                String got = InsideHook.load(ship(), store, gun ? ShipOps.BOW : ShipOps.ASM, gun ? ShipOps.CLOSE : ShipOps.LAUNCHER);
+                String got = InsideHook.load(f, store, gun ? ShipOps.BOW : ShipOps.ASM, gun ? ShipOps.CLOSE : ShipOps.LAUNCHER);
                 page(p, ShipOps.SUPPLY);
                 if (!got.isEmpty()) { say(p, "loaded", got); sound(p, SoundEvents.IRON_DOOR_CLOSE, 1.2f); }
             }
             case "repair" -> repair(p, held);
             case "damage" -> {
                 int[] n = in.shutAll();
-                say(p, n[1] > 0 ? "damage_left" : "damage", n[0], n[1], Math.round(ship().healthFrac() * 100), InsideHook.fires(ship()));
+                int fires = fleetShip() != null ? InsideHook.fires(fleetShip()) : 0;
+                say(p, n[1] > 0 ? "damage_left" : "damage", n[0], n[1], Math.round(ship().healthFrac() * 100), fires);
             }
             case "fire_gear" -> fireGear(p);
-            case "storage" -> p.openMenu(new SimpleMenuProvider((id, inv, q) -> ChestMenu.sixRows(id, inv, store), Component.translatable("screen.indcomplex.ship_storage")));
+            case "storage" -> {
+                if (ship() instanceof CargoFreighter cf) {
+                    p.openMenu(new SimpleMenuProvider((id, inv, q) -> ChestMenu.sixRows(id, inv, cf.hold),
+                            Component.translatableWithFallback("entity.indcomplex.cargo_freighter.hold", "Freighter Hold")));
+                } else if (ship() instanceof NpcShip ns) {
+                    ns.forceHold(p);
+                } else {
+                    p.openMenu(new SimpleMenuProvider((id, inv, q) -> ChestMenu.sixRows(id, inv, store), Component.translatable("screen.indcomplex.ship_storage")));
+                }
+            }
             case "workbench" -> p.openMenu(new SimpleMenuProvider((id, inv, q) -> new CraftingMenu(id, inv, ContainerLevelAccess.create(p.level(), p.blockPosition())) {
                 @Override public boolean stillValid(Player x) { return aboard(x); }
             }, Component.translatable("container.crafting")));
+            case "lathe" -> p.openMenu(new SimpleMenuProvider((id, inv, q) -> new net.minecraft.world.inventory.AnvilMenu(id, inv, ContainerLevelAccess.create(p.level(), p.blockPosition())) {
+                @Override public boolean stillValid(Player x) { return aboard(x); }
+            }, Component.translatable("screen.indcomplex.inside.lathe")));
+            case "welder" -> weld(p, held);
             case "food" -> food(p, held);
             case "med" -> treat(p, held);
             case "bed" -> lie(p, s, true);
@@ -121,9 +145,11 @@ public final class InsideStations {
         }
     }
     private void page(ServerPlayer p, int tab) {
-        Vec3 l = DeckPhysics.local(ship(), p.position());
+        FleetShip f = fleetShip();
+        if (f == null) return;
+        Vec3 l = DeckPhysics.local(f, p.position());
         in.stand(p, l);
-        InsideHook.open(ship(), p, tab);
+        InsideHook.open(f, p, tab);
     }
     private void sound(Player p, net.minecraft.sounds.SoundEvent e, float pitch) { p.level().playSound(null, p.getX(), p.getY(), p.getZ(), e, SoundSource.PLAYERS, 0.7f, pitch); }
 
@@ -141,11 +167,22 @@ public final class InsideStations {
         sound(p, SoundEvents.ANVIL_USE, 1.2f);
         say(p, "repair", Math.round(ship().healthFrac() * 100));
     }
+    /** Shipboard workshop welder: repairs damaged held tool/weapon/armor, or patches the ship hull with a Hull Plate. */
+    private void weld(ServerPlayer p, ItemStack held) {
+        if (!held.isEmpty() && held.isDamageableItem() && held.isDamaged()) {
+            held.setDamageValue(0);
+            sound(p, SoundEvents.ANVIL_USE, 1.4f);
+            p.displayClientMessage(Component.literal("Welded & restored " + held.getHoverName().getString() + " to full durability."), true);
+            return;
+        }
+        repair(p, held);
+    }
     private void fireGear(ServerPlayer p) {
         int n = 0;
         for (LivingEntity e : p.level().getEntitiesOfClass(LivingEntity.class, p.getBoundingBox().inflate(6))) if (e.isOnFire()) { e.clearFire(); n++; }
-        int fires = InsideHook.fires(ship());
-        if (fires > 0 && ship().tickCount >= fireWait) { InsideHook.lessFire(ship()); fireWait = ship().tickCount + 200; fires--; say(p, "fire_ship", fires); }
+        FleetShip f = fleetShip();
+        int fires = f != null ? InsideHook.fires(f) : 0;
+        if (f != null && fires > 0 && ship().tickCount >= fireWait) { InsideHook.lessFire(f); fireWait = ship().tickCount + 200; fires--; say(p, "fire_ship", fires); }
         else if (fires > 0) say(p, "fire_wait", (fireWait - ship().tickCount) / 20 + 1);
         else say(p, n > 0 ? "fire_out" : "fire_none");
         if (n > 0 || fires > 0) sound(p, SoundEvents.FIRE_EXTINGUISH, 1f);
@@ -183,7 +220,7 @@ public final class InsideStations {
             say(p, "med_kit");
             return;
         }
-        boolean medic = InsideHook.hasMedic(ship());
+        boolean medic = fleetShip() != null && InsideHook.hasMedic(fleetShip());
         patient(p, false, medic ? 30 : 60);
         say(p, "med");
     }
@@ -235,20 +272,22 @@ public final class InsideStations {
     void riseAll() { for (UUID u : lying.keySet().toArray(UUID[]::new)) rise(lying.get(u).who); lying.clear(); patients.clear(); }
 
     private void gear(ServerPlayer p, InsidePlan.Station s) {
+        FleetShip f = fleetShip();
+        if (f == null) return;
         InsidePlan plan = in.plan();
         int i = -1;
         for (InsidePlan.Door d : plan.doors) if (d.type().equals("big") && d.a() == s.room()) i = in.roller(d);
-        if (i < 0) for (int k = 0; k < ship().fleet().doors.size(); k++) { FleetGeo.Door d = ship().fleet().doors.get(k); if (d.name().startsWith("crane") || d.name().startsWith("boat")) i = k; }
+        if (i < 0) for (int k = 0; k < f.fleet().doors.size(); k++) { FleetGeo.Door d = f.fleet().doors.get(k); if (d.name().startsWith("crane") || d.name().startsWith("boat")) i = k; }
         if (i < 0) return;
-        InsideHook.stepDoor(ship(), i);
-        boolean open = ship().door(i) > 0;
+        InsideHook.stepDoor(f, i);
+        boolean open = f.door(i) > 0;
         sound(p, SoundEvents.PISTON_EXTEND, 0.6f);
         say(p, s.use().equals("hangar") ? open ? "hangar_open" : "hangar_shut" : open ? "boat_out" : "boat_in");
     }
 
     void tick() {
         int t = ship().tickCount;
-        boolean medic = InsideHook.hasMedic(ship());
+        boolean medic = fleetShip() != null && InsideHook.hasMedic(fleetShip());
         for (Iterator<Map.Entry<UUID, Patient>> it = patients.entrySet().iterator(); it.hasNext(); ) {
             var e = it.next();
             Patient a = e.getValue();
@@ -275,7 +314,7 @@ public final class InsideStations {
 
     /** Ship's Corpsman / Medic auto-heal pass for one friendly player aboard. Returns true if healed. */
     boolean medicHeal(ServerPlayer p, int t) {
-        if (!InsideHook.hasMedic(ship()) || !p.isAlive() || p.getHealth() >= p.getMaxHealth()) return false;
+        if (fleetShip() == null || !InsideHook.hasMedic(fleetShip()) || !p.isAlive() || p.getHealth() >= p.getMaxHealth()) return false;
         if (p.distanceToSqr(ship()) > 160 * 160 || !aboard(p) || !net.indcomplex.naval.NavyRules.mayUse(ship(), p)) return false;
         InsidePlan plan = in.plan();
         int room = in.roomOf(p);

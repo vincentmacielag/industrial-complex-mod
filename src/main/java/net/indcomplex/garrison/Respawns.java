@@ -145,8 +145,9 @@ public final class Respawns {
     /** One ticket for a site; true when it is used up. A first report is already paid; a replacement is paid here, by the owner online. */
     public static boolean report(ServerLevel ow, GarrisonData d, GarrisonData.Ticket t, ServerPlayer p) {
         if (d.roster.containsKey(t.id)) return true;   // already here
-        // a paid hire waiting for an unloaded site is left alone without a walk over every claim
-        if (t.paid > 0 && !ow.isPositionEntityTicking(t.anchor()) && GuardSites.owns(ow, t.anchor(), t.owner)) return false;
+        boolean ownerOnSite = p != null && p.level() == ow;
+        // a paid hire waiting for an unloaded site is left alone without a walk over every claim — unless the owner is online and may be standing elsewhere on the same large site
+        if (t.paid > 0 && !ow.isPositionEntityTicking(t.anchor()) && !ownerOnSite && GuardSites.owns(ow, t.anchor(), t.owner)) return false;
         GuardSites.Site site = GuardSites.at(ow.getServer(), t.owner, t.anchor());
         if (site == null) {
             if (p == null) return false;
@@ -154,12 +155,14 @@ public final class Respawns {
             tell(p, ChatFormatting.RED, t.name + " cannot report: that land is no longer yours." + (t.paid > 0 ? " The hire price is paid back." : ""));
             return true;
         }
+        boolean playerHere = ownerOnSite && site.contains(p.blockPosition());
         BlockPos home = t.paid > 0 ? null : GuardSites.barracksPos(ow, site);
-        BlockPos look = home != null ? home : GuardSites.entrance(site);
+        BlockPos look = home != null ? home : playerHere ? p.blockPosition() : GuardSites.entrance(site);
         if (!ow.isPositionEntityTicking(look)) return false;   // waits for the site to load
         if (t.paid == 0 && p == null) return false;            // the owner pays when online
         // outdoors also for a replacement: guards cannot open doors, so one put inside the Barracks would stay there
-        BlockPos at = GuardSites.spot(ow, site);
+        BlockPos at = playerHere ? Garrison.freeSpot(ow, p.blockPosition()) : GuardSites.spot(ow, site);
+        if (at == null || !site.contains(at)) at = GuardSites.spot(ow, site);
         if (at == null && home != null) at = Garrison.freeSpot(ow, home.above());
         if (at == null || !ow.isPositionEntityTicking(at)) return false;
         long fee = t.paid > 0 ? 0 : fee(t.kind, t.profile);

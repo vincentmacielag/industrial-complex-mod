@@ -11,6 +11,7 @@ package net.indcomplex.minemgmt;
 import net.indcomplex.cargo.CargoData;
 import net.indcomplex.cargo.Env;
 import net.indcomplex.economy.Money;
+import net.indcomplex.economy.Prices;
 import net.indcomplex.machine.ListPaid;
 import net.indcomplex.mining.MineBridge;
 import net.indcomplex.mining.MineSites;
@@ -145,28 +146,76 @@ public final class MineOps {
             }
             case "mode" -> {
                 cfg.mode = a.getInt("m") == MineBook.SELL ? MineBook.SELL : MineBook.KEEP;
-                cfg.owed.clear();
-                cfg.toMill.clear();
+                cfg.owed.keySet().removeIf(id -> cfg.mode(id) != MineBook.DELIVER);
+                cfg.toMill.keySet().removeIf(id -> cfg.mode(id) != MineBook.MILL);
                 cfg.note = cfg.problem = "";
                 yield Result.yes(cfg.mode == MineBook.SELL ? "Each new load is sold as it comes up." : "Each new load stays in the warehouse.");
             }
             case "target" -> {
                 long pos = a.getLong("pos");
+                String item = a.getString("item");
                 List<net.indcomplex.property.Claim> own = Ship.claims(ow);
                 if (Ship.target(ow, plot.account, own, pos) == null) yield Result.no("That container is not there any more.");
-                cfg.mode = MineBook.DELIVER;
-                cfg.toMill.clear();
-                cfg.hasTarget = true;
-                cfg.target = pos;
-                cfg.targetName = Ship.name(ow, plot.account, own, pos);   // never the packet's own words
+                String name = Ship.name(ow, plot.account, own, pos);   // never the packet's own words
+                if (item.isEmpty()) {
+                    cfg.mode = MineBook.DELIVER;
+                    cfg.toMill.keySet().removeIf(id -> cfg.mode(id) != MineBook.MILL);
+                    cfg.hasTarget = true;
+                    cfg.target = pos;
+                    cfg.targetName = name;
+                    cfg.note = "";
+                    yield Result.yes("Each new load goes to " + cfg.targetName + ".");
+                }
+                cfg.items.put(item, MineBook.DELIVER);
+                cfg.deliverRoutes.put(item, new MineBook.DeliverRoute(pos, name));
+                cfg.toMill.remove(item);
                 cfg.note = "";
-                yield Result.yes("Each new load goes to " + cfg.targetName + ".");
+                yield Result.yes(Prices.nice(item) + " goes to " + name + ".");
+            }
+            case "delivclear" -> {
+                String id = a.getString("id");
+                if (id.isEmpty()) yield Result.no("No material chosen.");
+                cfg.deliverRoutes.remove(id);
+                if (Integer.valueOf(MineBook.DELIVER).equals(cfg.items.get(id)) && !cfg.hasTarget) cfg.items.remove(id);
+                if (cfg.mode(id) != MineBook.DELIVER || cfg.deliverRoute(id) == null) cfg.owed.remove(id);
+                yield Result.yes(Prices.nice(id) + (cfg.hasTarget ? " now uses the plot's facility (" + cfg.targetName + ")." : " custom facility cleared."));
+            }
+            case "itemmode" -> {
+                String id = a.getString("id");
+                int m = a.getInt("m");
+                if (id.isEmpty() || m < MineBook.KEEP || m > MineBook.MILL) yield Result.no("Unknown choice.");
+                if (m == MineBook.DELIVER && cfg.deliverRoute(id) == null) yield Result.no("Pick a container for " + Prices.nice(id) + " first.");
+                if (m == MineBook.MILL) {
+                    if (!net.indcomplex.mill.Mill.on()) yield Result.no("The mill is closed on this server.");
+                    if (!MillShip.millable(id)) yield Result.no("The mill does not take " + Prices.nice(id) + ".");
+                    cfg.millBy = p.getUUID();
+                }
+                if (m == cfg.mode) cfg.items.remove(id); else cfg.items.put(id, m);
+                if (cfg.mode(id) != MineBook.DELIVER) cfg.owed.remove(id);
+                if (cfg.mode(id) != MineBook.MILL) cfg.toMill.remove(id);
+                String desc = switch (m) {
+                    case MineBook.SELL -> "sells each load.";
+                    case MineBook.DELIVER -> "delivers to " + cfg.deliverRoute(id).name + ".";
+                    case MineBook.MILL -> "goes to the mill.";
+                    default -> "stays in the warehouse.";
+                };
+                yield Result.yes(Prices.nice(id) + ": " + desc);
+            }
+            case "itemclear" -> {
+                String id = a.getString("id");
+                if (id.isEmpty()) yield Result.no("No material chosen.");
+                cfg.items.remove(id);
+                cfg.millRoutes.remove(id);
+                cfg.deliverRoutes.remove(id);
+                if (cfg.mode(id) != MineBook.DELIVER) cfg.owed.remove(id);
+                if (cfg.mode(id) != MineBook.MILL) cfg.toMill.remove(id);
+                yield Result.yes(Prices.nice(id) + " reset to plot default.");
             }
             case "item" -> {
                 String id = a.getString("id");
                 if (!cfg.items.containsKey(id) && !Ship.stock(env, plot.account, site).containsKey(id)) yield Result.no("None of that is in the warehouse.");
                 int now = cfg.items.getOrDefault(id, -1), next = now + 1;
-                if (next == MineBook.DELIVER && !cfg.hasTarget) next++;
+                if (next == MineBook.DELIVER && cfg.deliverRoute(id) == null) next++;
                 if (next == MineBook.MILL && !(net.indcomplex.mill.Mill.on() && MillShip.millable(id))) next++;
                 if (next > MineBook.MILL) cfg.items.remove(id); else cfg.items.put(id, next);
                 if (next == MineBook.MILL && cfg.millBy == null) cfg.millBy = p.getUUID();
@@ -176,6 +225,7 @@ public final class MineOps {
             }
             case "delivernow" -> {
                 Map<String, Integer> want = loose(env, cfg, plot.account, site);
+                if (cfg.hasTarget || !cfg.deliverRoutes.isEmpty()) want.keySet().removeIf(id -> cfg.deliverRoute(id) == null);
                 int had = want.values().stream().mapToInt(Integer::intValue).sum();
                 String said = Ship.deliver(env, ow, cfg, plot.account, p.getUUID(), site, want, Ship.claims(ow));
                 cfg.note = said;
@@ -190,40 +240,129 @@ public final class MineOps {
                 net.indcomplex.hq.my.PlaceBook.take(p.server, "mine:" + plot.pad, money);
                 yield money > 0 ? Result.yes("Sold for " + Money.fmt(money) + ".") : Result.no("Nothing in the warehouse can be sold.");
             }
+            case "milltoggle" -> {
+                if (!net.indcomplex.mill.Mill.on()) yield Result.no("The mill is closed on this server.");
+                String id = a.getString("id");
+                if (id.isEmpty() || !MillShip.millable(id)) yield Result.no("The mill does not take that.");
+                if (cfg.goesToMill(id)) {
+                    if (cfg.mode == MineBook.MILL) {
+                        cfg.items.put(id, MineBook.KEEP);
+                        List<String> known = MinePage.knownItems(env, cfg, plot.account, site, true);
+                        if (!known.isEmpty() && known.stream().noneMatch(cfg::goesToMill)) {
+                            cfg.mode = MineBook.KEEP;
+                            for (String k : known) if (Integer.valueOf(MineBook.KEEP).equals(cfg.items.get(k))) cfg.items.remove(k);
+                        }
+                    } else {
+                        cfg.items.remove(id);
+                    }
+                    cfg.toMill.remove(id);
+                    yield Result.yes(Prices.nice(id) + " removed from milling.");
+                } else {
+                    if (cfg.mode == MineBook.MILL) cfg.items.remove(id); else cfg.items.put(id, MineBook.MILL);
+                    cfg.millBy = p.getUUID();
+                    cfg.owed.remove(id);
+                    yield Result.yes(Prices.nice(id) + " will go to the mill.");
+                }
+            }
+            case "millall" -> {
+                if (!net.indcomplex.mill.Mill.on()) yield Result.no("The mill is closed on this server.");
+                List<String> known = MinePage.knownItems(env, cfg, plot.account, site, true);
+                for (String id : known) {
+                    if (cfg.mode == MineBook.MILL) cfg.items.remove(id); else cfg.items.put(id, MineBook.MILL);
+                    cfg.owed.remove(id);
+                }
+                if (known.isEmpty()) cfg.mode = MineBook.MILL;
+                cfg.millBy = p.getUUID();
+                cfg.note = cfg.problem = "";
+                yield Result.yes("All millable ores selected for the mill.");
+            }
+            case "milloff" -> {
+                if (cfg.mode == MineBook.MILL) cfg.mode = MineBook.KEEP;
+                cfg.items.values().removeIf(v -> v == MineBook.MILL);
+                cfg.toMill.clear();
+                cfg.note = cfg.problem = "";
+                yield Result.yes("Automatic milling switched off.");
+            }
+            case "millclear" -> {
+                String id = a.getString("id");
+                if (id.isEmpty()) yield Result.no("No material chosen.");
+                cfg.millRoutes.remove(id);
+                yield Result.yes(Prices.nice(id) + " now uses the plot's default mill route.");
+            }
             case "millingot" -> {
                 String id = a.getString("id");
+                String item = a.getString("item");
                 if (!id.isEmpty() && !net.indcomplex.mill.Mill.ingots(p.server, p.getUUID()).contains(id)) yield Result.no("The mill does not make that.");
-                cfg.millChoice = id;
                 cfg.millBy = p.getUUID();
-                yield Result.yes("Ingots: " + (id.isEmpty() ? "same metal as the ore." : net.indcomplex.mill.Mill.nice(id) + "."));
+                if (item.isEmpty()) {
+                    cfg.millChoice = id;
+                    yield Result.yes("Ingots: " + (id.isEmpty() ? "same metal as the ore." : net.indcomplex.mill.Mill.nice(id) + "."));
+                }
+                if (!MillShip.millable(item)) yield Result.no("The mill does not take that.");
+                MineBook.MillRoute mr = cfg.millRoutes.computeIfAbsent(item, k -> new MineBook.MillRoute(cfg.millChoice, cfg.millToMe, cfg.millPos, cfg.millName));
+                mr.choice = id;
+                if (!cfg.goesToMill(item)) {
+                    if (cfg.mode == MineBook.MILL) cfg.items.remove(item); else cfg.items.put(item, MineBook.MILL);
+                    cfg.owed.remove(item);
+                }
+                yield Result.yes(Prices.nice(item) + " ingots: " + (id.isEmpty() ? "same metal as the ore." : net.indcomplex.mill.Mill.nice(id) + "."));
             }
             case "millto" -> {
-                if (a.contains("pos")) {
-                    long pos = a.getLong("pos");
+                String item = a.getString("item");
+                boolean toMe = !a.contains("pos");
+                long pos = 0L;
+                String name = "";
+                if (!toMe) {
+                    pos = a.getLong("pos");
                     List<net.indcomplex.property.Claim> own = Ship.claims(ow);
                     if (Ship.target(ow, plot.account, own, pos) == null) yield Result.no("That container is not there any more.");
-                    cfg.millToMe = false;
-                    cfg.millPos = pos;
-                    cfg.millName = Ship.name(ow, plot.account, own, pos);
-                } else cfg.millToMe = true;
+                    name = Ship.name(ow, plot.account, own, pos);
+                }
                 cfg.millBy = p.getUUID();
-                yield Result.yes("Ingots go to " + MillShip.destText(cfg) + ".");
+                if (item.isEmpty()) {
+                    if (toMe) cfg.millToMe = true;
+                    else { cfg.millToMe = false; cfg.millPos = pos; cfg.millName = name; }
+                    yield Result.yes("Ingots go to " + MillShip.destText(cfg) + ".");
+                }
+                if (!MillShip.millable(item)) yield Result.no("The mill does not take that.");
+                MineBook.MillRoute mr = cfg.millRoutes.computeIfAbsent(item, k -> new MineBook.MillRoute(cfg.millChoice, cfg.millToMe, cfg.millPos, cfg.millName));
+                mr.toMe = toMe;
+                if (toMe) { mr.pos = 0L; mr.name = ""; } else { mr.pos = pos; mr.name = name; }
+                if (!cfg.goesToMill(item)) {
+                    if (cfg.mode == MineBook.MILL) cfg.items.remove(item); else cfg.items.put(item, MineBook.MILL);
+                    cfg.owed.remove(item);
+                }
+                yield Result.yes(Prices.nice(item) + " ingots go to " + MillShip.destText(mr) + ".");
             }
             case "millauto" -> {
                 if (!net.indcomplex.mill.Mill.on()) yield Result.no("The mill is closed on this server.");
                 cfg.mode = MineBook.MILL;
                 cfg.millBy = p.getUUID();
-                cfg.owed.clear();
+                cfg.owed.keySet().removeIf(id -> cfg.mode(id) != MineBook.DELIVER);
                 cfg.note = cfg.problem = "";
                 yield Result.yes("Each new load goes to the mill; ingots to " + MillShip.destText(cfg) + ". Stone, coal and gems stay here.");
             }
             case "millnow" -> {
                 cfg.millBy = p.getUUID();
-                Map<String, Integer> want = MillShip.accepted(loose(env, cfg, plot.account, site));
+                String item = a.getString("item");
+                Map<String, Integer> want;
+                if (!item.isEmpty()) {
+                    int have = Ship.stock(env, plot.account, site).getOrDefault(item, 0);
+                    want = new LinkedHashMap<>();
+                    if (have > 0 && MillShip.millable(item)) want.put(item, have);
+                } else {
+                    List<String> known = MinePage.knownItems(env, cfg, plot.account, site, true);
+                    want = MillShip.selectedStock(env, cfg, plot.account, site, known);
+                }
                 MillShip.Sent sent = MillShip.send(env, ow, cfg, plot.account, p.getUUID(), site, want, a.getLong("stamp"));
                 if (sent.ok()) {   // what the container did not take still waits for the next load
-                    cfg.toMill.clear();
-                    if (cfg.mode == MineBook.MILL) cfg.toMill.putAll(want);
+                    if (!item.isEmpty()) {
+                        cfg.toMill.remove(item);
+                        if (cfg.goesToMill(item) && want.containsKey(item)) cfg.toMill.put(item, want.get(item));
+                    } else {
+                        cfg.toMill.clear();
+                        want.forEach((k, v) -> { if (cfg.goesToMill(k) && v > 0) cfg.toMill.put(k, v); });
+                    }
                 }
                 cfg.note = sent.say();
                 yield new Result(sent.ok(), sent.say());

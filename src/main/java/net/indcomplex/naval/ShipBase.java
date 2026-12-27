@@ -70,6 +70,19 @@ public abstract class ShipBase extends Entity {
     /** walkable geometry in the ship frame, or null if this ship (right now) can't be walked on */
     public ShipGeo geo() { return null; }
     public boolean walkable() { return geo() != null; }
+    public net.indcomplex.naval.inside.Inside inside() { return null; }
+    public long inDoors() { return 0L; }
+    public void inDoors(long bits) {}
+    public boolean sinking() { return false; }
+    public boolean burning() { return false; }
+    public int crewVis() { return 0; }
+    public void crewVis(int bits) {}
+    public CompoundTag inSeats() { return new CompoundTag(); }
+    public void inSeats(CompoundTag t) {}
+    public int door(int i) { return 0; }
+    public float insideLength() { ShipGeo g = geo(); return g != null ? g.halfLen * 2f : (float) (halfLength() * 2.0); }
+    public float insideHeight() { ShipGeo g = geo(); return g != null ? g.maxY : 10f; }
+    public float healthFrac() { return maxHealth() > 0f ? health() / maxHealth() : 1f; }
     /** dock gangway: 0 none, +1 on the left flank, -1 on the right; deck height and quay height in the ship frame */
     public int gangSide() { return 0; }
     public float gangTop() { return 0; }

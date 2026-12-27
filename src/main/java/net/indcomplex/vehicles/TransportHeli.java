@@ -27,7 +27,14 @@ public class TransportHeli extends Helicopter {
     @Override public float armor() { return 0.6f; }
     @Override protected double speedMul() { return 1.0; }
     @Override public int maxSeats() { return 12; }
-    @Override public Item vehicleItem() { return Vehicles.TRANSPORT_HELI_ITEM.get(); }
+    @Override public Item vehicleItem() {
+        String m = modelId();
+        if (!m.isEmpty()) {
+            var it = net.indcomplex.defense.industry.DefenseItems.UNITS.get(m);
+            if (it != null) return it.get();
+        }
+        return Vehicles.TRANSPORT_HELI_ITEM.get();
+    }
     @Override public float modelScale() { return 1.8f; }
     @Override protected double[][] partSpec() { return new double[][]{{5.5, 2.0, 2.6}, {-4.5, 1.6, 1.8}, {-7.5, 1.0, 2.6}}; }
     @Override public double cullRadius() { return 12.0; }

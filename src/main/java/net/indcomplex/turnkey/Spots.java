@@ -45,6 +45,9 @@ public final class Spots {
             // medfix036: __look = the places for every look, where the standard building (inner walls) needs others
             if (own == null && !look.isEmpty()) own = read(piece + "__look");
             if (own == null) own = read(piece);
+            // 043: all 4 architectural looks (_a.._d) of estate plants/warehouses share one spot definition
+            if (own == null && piece.matches("estate_(warehouse|jet|aircraft)_[b-d]"))
+                own = read(piece.substring(0, piece.length() - 1) + "a");
             return own == null ? List.of() : own;
         });
     }

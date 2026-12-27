@@ -329,6 +329,158 @@ final class MineMgmtCheck {
         store.clear();
         mills.setDirty();
         MineOps.act(p, mine, null, "mode", new CompoundTag());
+
+        // 043 multi-material / multi-destination routing checks
+        multiRoute(r, server, ow, p, mine, pad, acc, u, site, at, env, econ, cargo);
+    }
+
+    /** 043: multi-select milling, per-material ingot/destination routing, NBT round-trip, and multi-chest raw delivery. */
+    private static void multiRoute(Checks.Report r, net.minecraft.server.MinecraftServer server, net.minecraft.server.level.ServerLevel ow,
+                                   net.minecraft.server.level.ServerPlayer p, Claim mine, String pad, String acc, UUID u,
+                                   MineSites.Site site, BlockPos at, Env env, EconData econ, CargoData cargo) {
+        String key = OreApi.key(site.id);
+        String iron = "minecraft:raw_iron", copper = "minecraft:raw_copper", gold = "minecraft:raw_gold", cob = "minecraft:cobblestone";
+        BlockPos at2 = at.east(2);
+        MillData mills = MillData.get(server);
+        List<Claim> claims = Ship.claims(ow);
+        try {
+            ow.setBlock(at, Blocks.CHEST.defaultBlockState(), 3);
+            ow.setBlock(at2, Blocks.CHEST.defaultBlockState(), 3);
+            ChestBlockEntity chest1 = (ChestBlockEntity) ow.getBlockEntity(at);
+            ChestBlockEntity chest2 = (ChestBlockEntity) ow.getBlockEntity(at2);
+            MineBook.Cfg c = MineBook.get(server).cfg(pad, acc);
+            c.items.clear();
+            c.millRoutes.clear();
+            c.deliverRoutes.clear();
+            c.hasTarget = false;
+            c.owed.clear();
+            c.toMill.clear();
+            MineOps.act(p, mine, null, "mode", new CompoundTag());
+
+            // 1. Multi-select: iron + copper on, gold -> SELL, cob -> KEEP (plot default)
+            CompoundTag tIron = new CompoundTag(); tIron.putString("id", iron);
+            CompoundTag tCopper = new CompoundTag(); tCopper.putString("id", copper);
+            r.check("milltoggle enables iron and copper", MineOps.act(p, mine, null, "milltoggle", tIron).ok()
+                    && MineOps.act(p, mine, null, "milltoggle", tCopper).ok()
+                    && c.goesToMill(iron) && c.goesToMill(copper) && !c.goesToMill(gold));
+
+            CompoundTag goldSell = new CompoundTag(); goldSell.putString("id", gold); goldSell.putInt("m", MineBook.SELL);
+            r.check("itemmode switches gold to SELL at 0 stock", MineOps.act(p, mine, null, "itemmode", goldSell).ok() && c.mode(gold) == MineBook.SELL);
+
+            // Route iron -> copper_ingot (different ingot) -> Chest 1, copper -> same metal -> Chest 2
+            CompoundTag ironIngot = new CompoundTag(); ironIngot.putString("item", iron); ironIngot.putString("id", "minecraft:copper_ingot");
+            CompoundTag ironDest = new CompoundTag(); ironDest.putString("item", iron); ironDest.putLong("pos", at.asLong());
+            CompoundTag copperIngot = new CompoundTag(); copperIngot.putString("item", copper); copperIngot.putString("id", "");
+            CompoundTag copperDest = new CompoundTag(); copperDest.putString("item", copper); copperDest.putLong("pos", at2.asLong());
+            r.check("per-material mill routes set cleanly",
+                    MineOps.act(p, mine, null, "millingot", ironIngot).ok()
+                            && MineOps.act(p, mine, null, "millto", ironDest).ok()
+                            && MineOps.act(p, mine, null, "millingot", copperIngot).ok()
+                            && MineOps.act(p, mine, null, "millto", copperDest).ok());
+
+            var store = cargo.store(acc, key);
+            store.clear();
+            store.add(new ItemStack(Items.RAW_IRON, 40));
+            store.add(new ItemStack(Items.RAW_COPPER, 40));
+            store.add(new ItemStack(Items.RAW_GOLD, 20));
+            store.add(new ItemStack(Items.COBBLESTONE, 15));
+            econ.add(u, 100_000 - econ.balance(u), "check", 0);
+            mills.orders.values().removeIf(o -> o.account.equals(acc));
+            mills.credit.remove(acc);
+
+            List<ItemStack> load = List.of(
+                    new ItemStack(Items.RAW_IRON, 40),
+                    new ItemStack(Items.RAW_COPPER, 40),
+                    new ItemStack(Items.RAW_GOLD, 20),
+                    new ItemStack(Items.COBBLESTONE, 15));
+            Ship.load(env, ow, c, acc, u, site, load, claims, false);
+            var myOrders = mills.orders.values().stream().filter(o -> o.account.equals(acc)).toList();
+            boolean hasIronOrder = myOrders.stream().anyMatch(o -> o.destKind.equals("chest") && o.destPos == at.asLong() && o.out.getOrDefault("minecraft:copper_ingot", 0) > 0);
+            boolean hasCopperOrder = myOrders.stream().anyMatch(o -> o.destKind.equals("chest") && o.destPos == at2.asLong() && Integer.valueOf(40).equals(o.out.get("minecraft:copper_ingot")));
+            var stAfter = Ship.stock(env, acc, site);
+            r.check("multi-route mill: 2 orders to 2 chests, gold sold, cobblestone kept",
+                    myOrders.size() == 2 && hasIronOrder && hasCopperOrder
+                            && !stAfter.containsKey(iron) && !stAfter.containsKey(copper) && !stAfter.containsKey(gold)
+                            && Integer.valueOf(15).equals(stAfter.get(cob)),
+                    "orders=" + myOrders.size() + " stock=" + stAfter + " note=" + c.note);
+
+            // Verify parameterized views render without errors
+            CompoundTag millView = MinePage.state(p, mine, "mill", "", true);
+            CompoundTag routeView = MinePage.state(p, mine, "millroute:" + iron, "", true);
+            CompoundTag pickView = MinePage.state(p, mine, "pick:" + iron, "", true);
+            r.check("multi-route views build cleanly",
+                    !millView.contains("no") && !routeView.contains("no") && !pickView.contains("no")
+                            && millView.toString().contains("milltoggle") && routeView.toString().contains("millingot") && pickView.toString().contains("target"));
+
+            // 2. NBT save/load round-trip of millRoutes & deliverRoutes
+            CompoundTag cobDeliv = new CompoundTag(); cobDeliv.putString("item", cob); cobDeliv.putLong("pos", at2.asLong());
+            MineOps.act(p, mine, null, "target", cobDeliv);
+            var reg = server.registryAccess();
+            MineBook reloaded = MineBook.load(MineBook.get(server).save(new CompoundTag(), reg), reg);
+            MineBook.Cfg rc = reloaded.plots.get(pad);
+            r.check("millRoutes and deliverRoutes survive save and load",
+                    rc != null
+                            && rc.millRoutes.containsKey(iron) && "minecraft:copper_ingot".equals(rc.millRoutes.get(iron).choice) && !rc.millRoutes.get(iron).toMe && rc.millRoutes.get(iron).pos == at.asLong()
+                            && rc.millRoutes.containsKey(copper) && rc.millRoutes.get(copper).choice.isEmpty() && !rc.millRoutes.get(copper).toMe && rc.millRoutes.get(copper).pos == at2.asLong()
+                            && rc.deliverRoutes.containsKey(cob) && rc.deliverRoutes.get(cob).pos == at2.asLong());
+
+            // 3. Deselect (milltoggle), millclear, milloff (preserving millRoutes memory)
+            MineOps.act(p, mine, null, "milltoggle", tIron);
+            MineOps.act(p, mine, null, "millclear", tCopper);
+            boolean afterToggleClear = !c.goesToMill(iron) && c.goesToMill(copper) && !c.millRoutes.containsKey(copper) && c.millRoutes.containsKey(iron);
+            MineOps.act(p, mine, null, "milloff", new CompoundTag());
+            r.check("milltoggle deselect, millclear, and milloff work while preserving route memory",
+                    afterToggleClear && !c.goesToMill(copper) && c.mode != MineBook.MILL && c.toMill.isEmpty() && c.millRoutes.containsKey(iron));
+
+            // 4. Per-material raw delivery to 2 different chests in one Ship.load
+            c.items.clear();
+            c.millRoutes.clear();
+            c.deliverRoutes.clear();
+            c.hasTarget = false;
+            c.owed.clear();
+            c.toMill.clear();
+            chest1.clearContent();
+            chest2.clearContent();
+            MineOps.act(p, mine, null, "mode", new CompoundTag());
+            CompoundTag dIron = new CompoundTag(); dIron.putString("item", iron); dIron.putLong("pos", at.asLong());
+            CompoundTag dCopper = new CompoundTag(); dCopper.putString("item", copper); dCopper.putLong("pos", at2.asLong());
+            r.check("per-material raw targets set", MineOps.act(p, mine, null, "target", dIron).ok() && MineOps.act(p, mine, null, "target", dCopper).ok());
+            store = cargo.store(acc, key);
+            store.clear();
+            store.add(new ItemStack(Items.RAW_IRON, 32));
+            store.add(new ItemStack(Items.RAW_COPPER, 24));
+            store.add(new ItemStack(Items.COBBLESTONE, 10));
+            econ.add(u, 100_000 - econ.balance(u), "check", 0);
+            Ship.load(env, ow, c, acc, u, site, List.of(
+                    new ItemStack(Items.RAW_IRON, 32),
+                    new ItemStack(Items.RAW_COPPER, 24),
+                    new ItemStack(Items.COBBLESTONE, 10)), claims, false);
+            r.check("per-material raw delivery: 2 chests filled independently, cobblestone kept",
+                    count(chest1, Items.RAW_IRON) == 32 && count(chest1, Items.RAW_COPPER) == 0
+                            && count(chest2, Items.RAW_COPPER) == 24 && count(chest2, Items.RAW_IRON) == 0
+                            && Integer.valueOf(10).equals(Ship.stock(env, acc, site).get(cob))
+                            && !Ship.stock(env, acc, site).containsKey(iron)
+                            && !Ship.stock(env, acc, site).containsKey(copper)
+                            && c.owed.isEmpty(),
+                    c.note);
+        } finally {
+            if (ow.getBlockEntity(at) instanceof ChestBlockEntity c1) c1.clearContent();
+            if (ow.getBlockEntity(at2) instanceof ChestBlockEntity c2) c2.clearContent();
+            ow.setBlock(at, Blocks.AIR.defaultBlockState(), 3);
+            ow.setBlock(at2, Blocks.AIR.defaultBlockState(), 3);
+            mills.orders.values().removeIf(o -> o.account.equals(acc));
+            mills.credit.remove(acc);
+            mills.setDirty();
+            MineBook.Cfg c = MineBook.get(server).cfg(pad, acc);
+            c.items.clear();
+            c.millRoutes.clear();
+            c.deliverRoutes.clear();
+            c.hasTarget = false;
+            c.owed.clear();
+            c.toMill.clear();
+            cargo.store(acc, key).clear();
+            MineOps.act(p, mine, null, "mode", new CompoundTag());
+        }
     }
 
     private static MineBook.Cfg delivery(BlockPos at) {

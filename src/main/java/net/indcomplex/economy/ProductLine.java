@@ -31,7 +31,8 @@ public final class ProductLine {
 
     /** Items that already had a list price in Shops.EXTRA before they got a job: the job must not replace it (Prices reads this). */
     public static final Set<String> KEEP_LIST_PRICE = Set.of("indcomplex:missile_launcher", "indcomplex:power_plant_kit", "indcomplex:bolt_cutters", "indcomplex:lockpick",
-            "indcomplex:breaching_charge", "indcomplex:wrench", "indcomplex:gps_unit", "indcomplex:trade_atlas", "indcomplex:jerrycan", "indcomplex:fuel_pump", "indcomplex:aviation_fuel_pump", "indcomplex:cruise_missile");
+            "indcomplex:breaching_charge", "indcomplex:wrench", "indcomplex:gps_unit", "indcomplex:trade_atlas", "indcomplex:jerrycan", "indcomplex:fuel_pump", "indcomplex:aviation_fuel_pump", "indcomplex:cruise_missile",
+            "indcomplex:marine_reactor_core", "indcomplex:pressure_hull_ring", "indcomplex:anechoic_cladding", "indcomplex:pumpjet_propulsor", "indcomplex:sonar_sphere_array", "indcomplex:slbm_launch_tube");
 
     private static Item item(String id) {
         ResourceLocation rl = ResourceLocation.parse(id.indexOf(':') >= 0 ? id : "indcomplex:" + id);
@@ -117,7 +118,7 @@ public final class ProductLine {
         job("aluminum_powder", GRIND, 2, 20f, 1, Metal.ALUMINUM, "aluminum_ingot", 18);
         job("titanium_powder", GRIND, 2, 28f, 1, Metal.TITANIUM, "titanium_ingot", 15);
         job("inconel_powder", GRIND, 2, 32f, 1, Metal.INCONEL, "inconel_ingot", 12);
-        job("marine_engine", ASSEMBLY, 1, 60f, 1, null, "vehicle_engine", 4, "engine_block", 2, "gearbox_housing", 1, "shaft", 2, "steel_plate", 6, "propeller", 1);
+        job("marine_engine", MARINE, 1, 60f, 1, null, "vehicle_engine", 4, "engine_block", 2, "gearbox_housing", 1, "shaft", 2, "steel_plate", 6, "propeller", 1);
         job("car_hatchback", VEHICLE, 2, 60f, 1, null, "vehicle_engine", 1, "frame_rail", 3, "body_panel", 8, "gear", 2, "circuit_board", 2, "battery_pack", 1, "wiring_harness", 2, "aluminum_plate", 7, "steel_plate", 6, "minecraft:glass_pane", 2);
         job("car_sedan", VEHICLE, 2, 90f, 1, null, "vehicle_engine", 3, "frame_rail", 10, "body_panel", 24, "gear", 6, "circuit_board", 7, "battery_pack", 4, "wiring_harness", 5, "aluminum_plate", 20, "steel_plate", 17, "minecraft:glass_pane", 8);
         job("car_pickup", VEHICLE, 2, 120f, 1, null, "vehicle_engine", 5, "frame_rail", 19, "body_panel", 45, "gear", 12, "circuit_board", 12, "battery_pack", 7, "wiring_harness", 9, "aluminum_plate", 38, "steel_plate", 32, "minecraft:glass_pane", 14);
@@ -134,14 +135,14 @@ public final class ProductLine {
         job("launcher_turntable", TURNING, 2, 50f, 1, Metal.STEEL, "bearing_ring", 2, "gear", 4, "steel_plate", 8);
         Sizing.job("launcher_turntable", PartSize.XL); Sizing.only("launcher_turntable", MachineType.VTL, MachineType.LATHE_15, MachineType.BIG_BORE_LATHE);
         Sizing.job("launch_canister", PartSize.L);
-        job("sam_launcher", ASSEMBLY, 1, 80f, 1, null, "launcher_turntable", 1, "launch_canister", 4, "radar_processor", 1, "guidance_housing", 2, "servo_pack", 2, "datalink_radio", 1, "circuit_board", 6, "wiring_harness", 4, "frame_rail", 6);
+        job("sam_launcher", VEHICLE, 2, 80f, 1, null, "launcher_turntable", 1, "launch_canister", 4, "radar_processor", 1, "guidance_housing", 2, "servo_pack", 2, "datalink_radio", 1, "circuit_board", 6, "wiring_harness", 4, "frame_rail", 6);
         job("radar_dish", ASSEMBLY, 1, 70f, 1, null, "antenna_panel", 4, "radar_processor", 1, "launcher_turntable", 1, "servo_pack", 2, "datalink_radio", 1, "frame_rail", 6, "wiring_harness", 4);
         job("array_radar", VEHICLE, 2, 360f, 1, null, "heavy_truck_chassis", 1, "gen_diesel", 1, "antenna_panel", 32, "radar_processor", 4, "launcher_turntable", 1, "servo_pack", 4, "datalink_radio", 2, "cooling_fin_stack", 4, "hull_plate", 12);
         job("missile_battery", VEHICLE, 2, 360f, 1, null, "heavy_truck_chassis", 1, "launcher_turntable", 1, "launch_canister", 8, "servo_pack", 6, "hydraulic_ram_rod", 4, "datalink_radio", 2, "radar_processor", 1, "circuit_board", 12, "hull_plate", 12, "wiring_harness", 12);
         // 043 milbases: Eastern Stolb long-range SAM battery & mast radar + full-size Shore Battery
         job("sam_radar_e", VEHICLE, 2, 240f, 1, null, "heavy_truck_chassis", 1, "gen_diesel", 1, "antenna_panel", 8, "radar_processor", 2, "launcher_turntable", 1, "servo_pack", 2, "datalink_radio", 1, "hull_plate", 6);
         job("sam_long_e", VEHICLE, 2, 240f, 1, null, "heavy_truck_chassis", 1, "launcher_turntable", 1, "launch_canister", 4, "servo_pack", 3, "hydraulic_ram_rod", 2, "datalink_radio", 1, "radar_processor", 1, "circuit_board", 6, "hull_plate", 8, "wiring_harness", 6);
-        job("shore_battery", ASSEMBLY, 2, 160f, 1, null, "launcher_turntable", 1, "hull_plate", 10, "steel_plate", 16, "servo_pack", 4, "hydraulic_ram_rod", 2, "datalink_radio", 1, "circuit_board", 6, "wiring_harness", 4);
+        job("shore_battery", MUNITIONS, 2, 160f, 1, null, "launcher_turntable", 1, "hull_plate", 10, "steel_plate", 16, "servo_pack", 4, "hydraulic_ram_rod", 2, "datalink_radio", 1, "circuit_board", 6, "wiring_harness", 4);
         // 043 coastal defense: Western LRASM coastal launcher, Eastern coastal ASM launcher & Heavy Phased-Array Naval Radar
         job("coastal_asm_launcher", VEHICLE, 3, 420f, 1, null, "heavy_truck_chassis", 1, "launch_canister", 4, "radar_processor", 4, "datalink_radio", 4, "servo_pack", 8, "hydraulic_ram_rod", 4, "hull_plate", 16, "wiring_harness", 12, "sensor_suite", 4);
         job("coastal_asm_launcher_e", VEHICLE, 3, 340f, 1, null, "heavy_truck_chassis", 1, "launch_canister", 4, "radar_processor", 2, "datalink_radio", 2, "servo_pack", 6, "hydraulic_ram_rod", 4, "hull_plate", 16, "wiring_harness", 10);
@@ -149,7 +150,7 @@ public final class ProductLine {
         job("interceptor_missile", MUNITIONS, 2, 40f, 1, null, "solid_rocket_motor", 2, "guidance_unit", 2, "warhead", 1, "fin_set", 2, "circuit_board", 4);
         job("ops_chair", ASSEMBLY, 1, 10f, 1, null, "plastic_housing", 2, "bracket", 2);
         job("ops_cabinet", ASSEMBLY, 1, 25f, 1, null, "electronics_enclosure", 2, "circuit_board", 6, "wiring_harness", 2);
-        job("missile_launcher", ASSEMBLY, 1, 90f, 1, null, "frame_rail", 8, "hull_plate", 6, "gear", 8, "motor_casing", 4, "circuit_board", 6, "wiring_harness", 4, "servo_pack", 2);
+        job("missile_launcher", VEHICLE, 3, 90f, 1, null, "frame_rail", 8, "hull_plate", 6, "gear", 8, "motor_casing", 4, "circuit_board", 6, "wiring_harness", 4, "servo_pack", 2);
         job("target_designator", ASSEMBLY, 1, 24f, 1, null, "camera_module", 1, "circuit_board", 2, "battery_pack", 1, "plastic_housing", 1, "bracket", 1);
         job("satellite_uplink", ASSEMBLY, 1, 36f, 1, null, "datalink_radio", 1, "circuit_board", 4, "battery_pack", 2, "solar_cell", 4, "body_panel", 2);
         job("engine_test_stand", ASSEMBLY, 1, 60f, 1, null, "steel_plate", 16, "frame_rail", 8, "gear", 4, "motor_casing", 2, "circuit_board", 4, "wiring_harness", 4, "sensor_suite", 1);
@@ -254,9 +255,13 @@ public final class ProductLine {
         Contracts.addPool("marine_engine", 1, 2, "port_authority", 2, -1);
         Contracts.addPool("datalink_radio", 1, 3, "ironvale_defense", 2, -1);
         Contracts.addPool("sensor_suite", 1, 2, "ironvale_defense", 3, -1);
-        Contracts.addPool("aa_gun", 1, 2, "ironvale_defense", 3, -1);
-        Contracts.addPool("sam_launcher", 1, 2, "fdpa", 3, -1);
-        Contracts.addPool("radar_dish", 1, 2, "fdpa", 3, -1);
+        Contracts.addPool("ifv_w", 1, 2, "ironvale_defense", 3, -1);
+        Contracts.addPool("mrap_w", 1, 3, "ironvale_defense", 2, -1);
+        Contracts.addPool("shorad_w", 1, 2, "fdpa", 3, -1);
+        Contracts.addPool("laser_w", 1, 1, "fdpa", 4, -1);
+        Contracts.addPool("coastal_asm_launcher", 1, 2, "fdpa", 3, -1);
+        Contracts.addPool("heavy_naval_radar", 1, 2, "fdpa", 3, -1);
+        Contracts.addPool("aegis_console", 1, 2, "fdpa", 3, -1);
         Contracts.addPool("car_hatchback", 1, 3, "ironvale_defense", 2, -1);
         Contracts.addPool("car_sedan", 1, 2, "ironvale_defense", 3, -1);
     }

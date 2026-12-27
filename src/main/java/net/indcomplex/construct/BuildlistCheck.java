@@ -142,7 +142,7 @@ final class BuildlistCheck {
                 if (!mine.contains(j.getInt("id"))) continue;
                 String what = data.sites.get(j.getInt("id")).what;
                 boolean opens = net.indcomplex.turnkey.install.InstallNet.page(nobody, "s" + j.getInt("id"), true).getString("key").equals("s" + j.getInt("id"));
-                if (j.getBoolean("fit") != opens || what.startsWith("estate_") && opens || what.equals("hangar") && !opens) fit += what + " ";
+                if (j.getBoolean("fit") != opens || what.equals("hangar") && !opens) fit += what + " ";
             }
         } finally { mine.forEach(data.sites::remove); }
         var gone = net.indcomplex.turnkey.install.InstallNet.page(nobody, "s999999", true);

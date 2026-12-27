@@ -323,6 +323,10 @@ final class Ingots {
 
     static Buy ask(ServerPlayer p, Desk d, Claim home, String item) {
         List<SmelterBlockEntity> all = furnaces(p.server, d, home);
+        if (all.isEmpty() && home != null) {
+            net.indcomplex.core.ChunkGate.loadBriefly(p.server.overworld(), home.center(64));
+            all = furnaces(p.server, d, home);
+        }
         List<Container> chests = chests(p.server.overworld(), home, all);
         if (all.isEmpty()) return new Buy(Map.of(), 0, "Go to the furnace first: it is not loaded.");
         if (chests.isEmpty()) return new Buy(Map.of(), 0, "Put a chest within " + REACH + " blocks of the furnace first.");

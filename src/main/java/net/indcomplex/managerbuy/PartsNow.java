@@ -52,8 +52,7 @@ public final class PartsNow {
         SupplyData data = SupplyData.get(s);
         String account = Supplies.accountOf(ManageData.get(s), data, o);
         if (Crew.role(s, account, p.getUUID()) < BizData.PARTNER) return Lot.no("Only the one who pays for this order (owner or partner) can buy its parts.");
-        Map<Item, Integer> coming = new HashMap<>();
-        for (SupplyData.Parcel x : data.parcels) if (x.owner.equals(o.owner)) coming.merge(Prices.item(x.item), x.count, Integer::sum);
+        Map<Item, Integer> coming = Supplies.coming(s, o.owner);
         Supplies.Needs needs = Supplies.needs(p, o.owner, coming, self);
         if (needs == null && OrderManager.get(s).crewStarting(o.owner)) return Lot.no("Your factory crew is just starting work. Nothing was bought. Try again in a few seconds.");
         if (needs == null) return Lot.no("Your robots, machines and chests can't be seen right now. Stand near them and press again.");
@@ -68,7 +67,7 @@ public final class PartsNow {
         java.util.List<String> not = new java.util.ArrayList<>();
         for (var e : lack.missing().entrySet()) {
             if (Prices.idOf(e.getKey()).equals(o.item)) continue;
-            Supplies.Offer f = Supplies.offer(p, o.owner, e.getKey(), e.getValue());
+            Supplies.Offer f = Supplies.offerFor(p, o.owner, o, e.getKey(), e.getValue());
             if (f == null) not.add(Supplies.source(s, e.getKey()));
             else { buy.put(e.getKey(), f); count.put(e.getKey(), e.getValue()); }
         }
@@ -104,9 +103,9 @@ public final class PartsNow {
         java.util.List<String> later = new java.util.ArrayList<>();
         long room = max;
         for (var e : l.buy.entrySet()) {
-            int want = l.count.get(e.getKey()), n = e.getValue().price() <= room ? want : Supplies.fits(p, o.owner, e.getKey(), want, room);
+            int want = l.count.get(e.getKey()), n = e.getValue().price() <= room ? want : Supplies.fitsFor(p, o.owner, o, e.getKey(), want, room);
             if (n > 0) {
-                Supplies.Offer f = n == want ? e.getValue() : Supplies.offer(p, o.owner, e.getKey(), n);
+                Supplies.Offer f = n == want ? e.getValue() : Supplies.offerFor(p, o.owner, o, e.getKey(), n);
                 buy.put(e.getKey(), f); count.put(e.getKey(), n);
                 room -= f.price();
             }
@@ -156,21 +155,35 @@ public final class PartsNow {
         SupplyData data = SupplyData.get(s);
         String account = l.account, what = l.what, cannot = l.cannot;
         long cost = l.cost, now = Bank.now(s);
+        net.indcomplex.economy.ContractBoard.Contract contract = o.contractId >= 0 ? net.indcomplex.economy.ContractBoard.get(s).find(o.contractId) : null;
+        for (var e : l.buy.entrySet()) {
+            if (e.getValue().sup().equals(Supplies.PARTS_DESK)) {
+                String id = Prices.idOf(e.getKey());
+                int need = l.count.get(e.getKey());
+                if (contract == null || net.indcomplex.defense.industry.PartsDesk.remaining(s, contract, id) < need) {
+                    return new Said(false, "Parts Desk quota changed for " + Prices.nice(id) + ". Press again for an updated quote.");
+                }
+            }
+        }
         if (!Crew.debit(s, account, cost, "Parts for order #" + o.id)) return new Said(false, "The account can't pay " + Money.fmt(cost) + ". Nothing was bought.");
         SupplyData.Account a = data.of(account);
         a.paid.merge(o.id, cost, Long::sum);
         for (var e : l.buy.entrySet()) {
             String id = Prices.idOf(e.getKey());
+            int qty = l.count.get(e.getKey());
+            boolean desk = e.getValue().sup().equals(Supplies.PARTS_DESK);
+            if (desk && contract != null) net.indcomplex.defense.industry.PartsDesk.consume(s, contract, id, qty);
             SupplyData.Parcel x = new SupplyData.Parcel();
-            x.account = account; x.owner = o.owner; x.item = id; x.count = l.count.get(e.getKey()); x.arrive = now + Supplies.LEAD;
+            x.account = account; x.owner = o.owner; x.item = id; x.count = qty; x.arrive = now + Supplies.LEAD;
             x.pos = l.lack.chest().asLong(); x.dim = l.sh.level().dimension().location().toString();
-            x.imported = e.getValue().sup().equals(Supplies.IMPORT);
+            x.imported = e.getValue().sup().equals(Supplies.IMPORT) || desk;
             data.parcels.add(x);
             SupplyData.Bought b = new SupplyData.Bought();
             b.item = id; b.shop = e.getValue().shop(); b.count = x.count; b.order = o.id; b.price = e.getValue().price(); b.arrive = x.arrive;
             SupplyData.add(a, b);
         }
         data.setDirty();
-        return new Said(true, "Bought " + what + " for " + Money.fmt(cost) + ". They reach your supply chest in about 2 minutes." + (cannot.isEmpty() ? "" : " Still open: " + cannot));
+        String eta = Supplies.LEAD < 1200 ? Math.max(5, Supplies.LEAD / 20) + " seconds." : ((Supplies.LEAD + 1199) / 1200) + " minutes.";
+        return new Said(true, "Bought " + what + " for " + Money.fmt(cost) + ". They reach your supply chest in about " + eta + (cannot.isEmpty() ? "" : " Still open: " + cannot));
     }
 }

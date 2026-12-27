@@ -67,7 +67,7 @@ final class ShipOpsCheck {
                     r.check("radar: the target ship is hostile, with distance", c != null && c.side == ShipOps.HOSTILE && c.kind == ShipOps.SEA && c.dist > 100, c == null ? "none" : c.name + " " + c.dist);
                     if (c == null) { r.after(1, () -> end(r, lv, at, area)); return; }
                     ship.ops.target = c.id;
-                    r.check("weapons: cells refuse a ship, with the reason", ship.ops.why(ShipOps.CELLS, c).startsWith("Only at aircraft"), ship.ops.why(ShipOps.CELLS, c));
+                    r.check("weapons: RAM launcher refuses a ship, with the reason", ship.ops.why(ShipOps.LAUNCHER, c).startsWith("Only at aircraft"), ship.ops.why(ShipOps.LAUNCHER, c));
                     r.check("no shot before the warning was read", ship.ops.engage(p, ShipOps.ASM, false).contains("warning"));
                     ship.ops.warned.add(A);
                     int m0 = ship.missiles(); float h0 = raider.health();
@@ -95,10 +95,10 @@ final class ShipOpsCheck {
                             ship.ops.way.clear(); ship.ops.fire = 0; p.startRiding(ship);
                             WarShip x = NavalWar.spawn(lv, at.getX() + 0.5, at.getY() + DEEP + 0.9, at.getZ() + 205.5, ShipOps.RAIDER, WarClass.PATROL, 90);
                             long b0 = Hooks.balance.balance(p); int cr = ship.ops.crew;
-                            if (x != null) { ship.ops.prey = x.getUUID(); ship.ops.preyFor = B; ship.ops.preyPay = 8000; ship.ops.preyUntil = ship.tickCount + 9000; x.takeShellHit(9999, "player", B); }
+                            if (x != null) { ship.ops.prey = x.getUUID(); ship.ops.preyFor = B; ship.ops.preyPay = ShipOps.PAY[0]; ship.ops.preyUntil = ship.tickCount + 9000; x.takeShellHit(9999, "player", B); }
                             r.after(30, () -> {
                                 r.check("raider: hunts nobody but her job ship", x != null && !NavalWar.hostileTo(p, ShipOps.RAIDER, lv.getGameTime()) && !x.hunted(ship) && hunts(x, ship));
-                                r.check("patrol: pay for a player who is away is kept for him", x != null && ship.ops.prey == null && ship.ops.owed.getOrDefault(B, 0L) == 8000L && Hooks.balance.balance(p) == b0, ship.ops.owed + " " + ship.ops.note);
+                                r.check("patrol: pay for a player who is away is kept for him", x != null && ship.ops.prey == null && ship.ops.owed.getOrDefault(B, 0L) == ShipOps.PAY[0] && Hooks.balance.balance(p) == b0, ship.ops.owed + " " + ship.ops.note);
                                 r.check("crew stays", ship.ops.crew == cr);
                                 if (x != null) x.discard();
                                 deckGuns(r, lv, at, area, ship, p);

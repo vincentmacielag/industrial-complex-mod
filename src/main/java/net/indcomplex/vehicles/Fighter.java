@@ -78,7 +78,14 @@ public class Fighter extends VehicleBase {
     @Override public float armor() { return 0.8f; }
     @Override public double maxSpeed() { return spec().burner(); }
     @Override public int maxSeats() { return 1; }
-    @Override public Item vehicleItem() { return Vehicles.JET_ITEM.get(); }
+    @Override public Item vehicleItem() {
+        String m = modelId();
+        if (!m.isEmpty()) {
+            var it = net.indcomplex.defense.industry.DefenseItems.UNITS.get(m);
+            if (it != null) return it.get();
+        }
+        return Vehicles.JET_ITEM.get();
+    }
     @Override public float engineSoundPitch() { return 0.9f; }
     @Override public float hornPitch() { return 1.5f; }
     @Override public float modelScale() { return 2.85f; }

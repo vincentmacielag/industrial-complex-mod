@@ -32,33 +32,60 @@ public final class PatrolModel {
         return y;
     }
 
-    private static void mesh(PatrolBoat b, RenderCtx r, Mesh m, boolean far, float time, float prop, float recoil, float gYaw, float gPitch, boolean hurt) {
+    private static void mesh(PatrolBoat b, RenderCtx r, Mesh m, boolean far, float time, float prop, float recoil, float gYaw, float gPitch, boolean hurt, float pt) {
         int col = hurt ? 0xFFFFE6DE : 0xFFFFFFFF;
+        r.push().scale(2);
         MeshDraw.part(r, m, far, "body", col, false);
+        r.pop();
         for (int s = -1; s <= 1; s += 2) {
-            r.push().translate(s * 9f, 0, 0);
+            r.push();
+            r.pose.translate(s * 1.15f, 0, 0);
+            r.push().scale(2);
             MeshDraw.part(r, m, far, "motor", col, false);
-            r.push().translate(0, -3f, -62.4f).rotate(2, prop * s, 0, 0, 0);
+            r.pop();
+            r.push();
+            r.pose.translate(0, 0.28f, -9.55f);
+            r.pose.mulPose(com.mojang.math.Axis.ZP.rotationDegrees(prop * s));
+            r.scale(2);
             MeshDraw.part(r, m, far, "screw");
-            r.pop().pop();
+            r.pop();
+            r.pop();
         }
-        r.push().translate(-4.8f, 24f, -14.4f).rotate(2, b.turnVis * -9f, 0, 0, 0);
+        r.push();
+        r.pose.translate(-0.50f, 3.22f, -0.15f);
+        r.pose.mulPose(com.mojang.math.Axis.ZP.rotationDegrees(b.turnVis * -9f));
+        r.scale(2);
         MeshDraw.part(r, m, far, "wheel");
         r.pop();
-        r.push().translate(0, 53f, -22f).rotate(1, time * 14f, 0, 0, 0);
+        r.push();
+        r.pose.translate(0, 6.55f, -2.75f);
+        r.pose.mulPose(com.mojang.math.Axis.YP.rotationDegrees(time * 14f));
+        r.scale(2);
         MeshDraw.part(r, m, far, "radar");
         r.pop();
-        // gun: turns at the pedestal top, tilts at the pivot 15 px over the deck, shield and ammunition box do not recoil
-        r.push().translate(0, top(36f) + 9.2f, 36f).rotate(1, -gYaw, 0, 0, 0);
+        // Bow gun turret in true 1:1 metres (civ_geo.json pivots)
+        r.push();
+        r.pose.translate(0, 3.565f, 5.60f);
+        r.pose.mulPose(com.mojang.math.Axis.YP.rotationDegrees(-gYaw));
+        r.push().scale(2);
         MeshDraw.part(r, m, far, "turret", col, false);
-        r.push().translate(0, 5.8f, 0).rotate(0, gPitch, 0, 0, 0);
+        r.pop();
+        r.push();
+        r.pose.translate(0, 0.62f, 0);
+        r.pose.mulPose(com.mojang.math.Axis.XP.rotationDegrees(gPitch));
+        r.push().scale(2);
         MeshDraw.part(r, m, far, "shield", col, false);
-        r.push().translate(0, 0, -recoil * 3.2f);
+        r.pop();
+        r.push();
+        r.pose.translate(0, 0, -recoil * 0.22f);
+        r.scale(2);
         MeshDraw.part(r, m, far, "gun", col, false);
         r.pop();
-        if (recoil > 0.35f) r.sprite("flame").glow(true).box(-1.8f, -1.1f, 42f, 1.8f, 2.5f, 48f).glow(false);
-        r.pop().pop();
+        if (recoil > 0.35f) r.sprite("flame").glow(true).box(-1.6f, -1.2f, 50f, 1.6f, 2.0f, 56f).glow(false);
+        r.pop();
+        r.pop();
         r.noTint().glow(false);
+        net.indcomplex.client.naval.inside.InsideDraw.draw(b, r, pt);
     }
 
     public static void render(PatrolBoat b, RenderCtx r, float pt) {
@@ -69,7 +96,7 @@ public final class PatrolModel {
         boolean hurt = b.hurtFlash > 0;
         int tintHull = hurt ? 0xFFFFE6DE : HULL;
         Mesh mesh = MeshDraw.pick("ship_patrol");
-        if (mesh != null) { mesh(b, r, mesh, ShipRenderer.far(b, 7), time, prop, recoil, gYaw, gPitch, hurt); return; }
+        if (mesh != null) { mesh(b, r, mesh, ShipRenderer.far(b, 9), time, prop, recoil, gYaw, gPitch, hurt, pt); return; }
 
         // ---- hull layers (antifouling red, waterline stripe, gray topsides)
         ShipHull.F step = z -> z < -50 ? 6f : z < 8 ? Math.min(14f, 8 - z) : z > 30 ? 2f : 4f;

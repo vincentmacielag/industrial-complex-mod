@@ -111,9 +111,10 @@ public final class ManageModule {
             crate(s, account, d);
             List<Line> lines = Lines.all();
             for (Line l : lines) if (l instanceof StaffLine x) x.timers(boss, account, ROUND);
-            if (a.auto) net.indcomplex.managerbuy.Supplies.round(boss, account);
+            // Start pending contracts and staff work BEFORE Supplies.round so newly created orders get supplies on the very same tick
             if (a.auto) net.indcomplex.chain.ChainNet.autoStartPending(boss, account);
             if (a.auto) for (Line l : lines) if (l instanceof StaffLine x && x.work(boss, account)) break;
+            if (a.auto) net.indcomplex.managerbuy.Supplies.round(boss, account);
         } catch (Exception e) { net.indcomplex.IndComplex.LOG.warn("manage: round failed for {}", account, e); }
     }
 
@@ -131,8 +132,10 @@ public final class ManageModule {
             List<Line> lines = Lines.all();
             Away.quietly(s, account, () -> {
                 for (Line l : lines) if (l instanceof StaffLine x && x.away()) x.timers(stand, account, ROUND);
-                if (a.auto) net.indcomplex.managerbuy.Supplies.round(stand, account);
+                if (a.auto) net.indcomplex.chain.ChainNet.autoStartPending(stand, account);
+                if (a.auto) net.indcomplex.chain.ChainRun.tickAway(s, stand, account);
                 if (a.auto) for (Line l : lines) if (l instanceof StaffLine x && x.away() && x.work(stand, account)) break;
+                if (a.auto) net.indcomplex.managerbuy.Supplies.round(stand, account);
             });
         } catch (Exception e) { net.indcomplex.IndComplex.LOG.warn("manage: away round failed for {}", account, e); }
         finally { Away.acting = false; }

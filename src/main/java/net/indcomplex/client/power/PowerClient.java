@@ -42,7 +42,7 @@ public final class PowerClient {
             MachineModels.register(MachineType.GEN_WIND, new GenModels.Wind());
             MachineModels.register(MachineType.GEN_STEAM, new GenModels.Steam());
             MachineModels.register(MachineType.GEN_GAS, new GenModels.Gas());
-            TabletApps.add(40, "power", "Town power", 0xFFF59E0B, () -> new ItemStack(Power.LIGHT_ITEMS.get(2).get()), PowerClient::openApp, () -> 0);
+            TabletApps.add(39, "power", "Town power", 0xFFF59E0B, () -> new ItemStack(Power.LIGHT_ITEMS.get(2).get()), PowerClient::openApp, () -> 0);
         });
     }
 

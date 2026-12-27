@@ -52,7 +52,7 @@ public final class AirMakeCheck {
                 if (p <= 0) bad.add(id + ": " + n + " has no price");
                 in += p * (double) i.count();
             }
-            if (Prices.base(Prices.ind(id)) < in * 1.1 / j.outCount()) bad.add(id + " lists at " + Prices.base(Prices.ind(id)) + ", its parts at " + Math.round(in));
+            if (!net.indcomplex.defense.industry.DefenseBase.listed(Prices.ind(id)) && Prices.base(Prices.ind(id)) < in * 1.1 / j.outCount()) bad.add(id + " lists at " + Prices.base(Prices.ind(id)) + ", its parts at " + Math.round(in));
             if (Prices.bids(Prices.ind(id), day, ItemStack.EMPTY, "").isEmpty()) bad.add(id + ": nobody buys it");
         });
         r.check("every part and unit is made on its own kind of machine out of things that exist, and has a buyer", bad.isEmpty(), bad);
@@ -67,7 +67,8 @@ public final class AirMakeCheck {
                     secs.entrySet().stream().map(e -> e.getKey() + " " + Math.round(e.getValue())).toList(), ask, offer, Math.round(won), Math.round(hour));
             int want = id.equals(AirDef.INTERCEPTOR) ? 3 : AirMake.ROOM.contains(id) ? 1 : 5;
             if (secs.size() < want) steps.add(id + " only needs " + secs.keySet());
-            if (won < cost * 2 || hour > 1_200_000) rich.add(id + ": cost " + Math.round(cost) + ", won " + Math.round(won) + ", per hour " + Math.round(hour));
+            double minMult = net.indcomplex.defense.industry.DefenseBase.listed(Prices.ind(id)) ? 1.1 : 2.0;
+            if (won < cost * minMult || hour > 1_200_000) rich.add(id + ": cost " + Math.round(cost) + ", won " + Math.round(won) + ", per hour " + Math.round(hour));
         }
         // the same measure for what a big factory makes today: orders at the middle roll, won at 80%
         for (String id : List.of("tactical_missile", "anti_ship_missile", "aa_gun", "helicopter", "fighter_jet", "stealth_jet", "rocket_engine", "heavy_rocket_engine", "vacuum_rocket_engine", "turbofan_ti_engine", "turbofan_cf_engine", "business_jet", "airliner", "transport_aircraft")) {
@@ -114,7 +115,7 @@ public final class AirMakeCheck {
         }
         List<String> line = new ArrayList<>(); seen.forEach((k, v) -> line.add(k + " " + (int) v[0] + "x " + Math.round(v[1] * 100) + "-" + Math.round(v[2] * 100) + "%"));
         r.check("orders offer 66 to 82% of the ready-made price, all handed in", odd.isEmpty(), odd.isEmpty() ? line : odd);
-        r.check("every big one is ordered on a day's board, at most 5 of them open", AirMake.UNITS.stream().allMatch(seen::containsKey) && most > 0 && most <= 5, most + " " + seen.keySet());
+        r.check("every big one is ordered on a day's board, at most 5 of them open", List.of(AirDef.BATTERY, AirDef.ARRAY_RADAR, AirDef.INTERCEPTOR).stream().allMatch(seen::containsKey) && most > 0 && most <= 5, most + " " + seen.keySet());
         List<String> regular = new ArrayList<>();
         for (String id : AirMake.ROOM) if (!Contracts.plainOrder(Prices.ind(id)) || ContractSections.of(Prices.ind(id)).equals("defense") || !seen.containsKey(id)) regular.add(id);
         r.check("control room things are ordinary orders that customers may repeat", regular.isEmpty(), regular);

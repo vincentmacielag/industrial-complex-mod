@@ -22,13 +22,26 @@ public class StealthJet extends Fighter {
     private LivingEntity queuedPilot;
 
     public StealthJet(EntityType<?> type, Level level) { super(type, level); addTag(STEALTH_TAG); }
-    @Override public net.indcomplex.aircombat.JetSpec spec() { return net.indcomplex.aircombat.JetSpec.STEALTH; }
+    @Override public net.indcomplex.aircombat.JetSpec spec() {
+        for (String tag : getTags()) if (tag.startsWith("indc_air:")) {
+            net.indcomplex.aircombat.JetSpec s = net.indcomplex.aircombat.JetSpec.FLEET.get(tag.substring(9));
+            if (s != null) return s;
+        }
+        return net.indcomplex.aircombat.JetSpec.STEALTH;
+    }
     @Override public float maxHealth() { return 90; }
     @Override public float armor() { return 0.7f; }
     @Override public float modelScale() { return 2.6f; }
     @Override protected double[][] partSpec() { return new double[][]{{7.5, 1.6, 1.6}, {3.5, 2.6, 1.8}, {-0.5, 9.5, 1.3}, {-4.5, 2.6, 1.8}, {-8, 3.4, 1.8}}; }
     @Override public double cullRadius() { return 14.0; }
-    @Override public Item vehicleItem() { return Vehicles.STEALTH_ITEM.get(); }
+    @Override public Item vehicleItem() {
+        String m = modelId();
+        if (!m.isEmpty()) {
+            var it = net.indcomplex.defense.industry.DefenseItems.UNITS.get(m);
+            if (it != null) return it.get();
+        }
+        return Vehicles.STEALTH_ITEM.get();
+    }
     @Override protected Vec3 seatOffset(int i) { return new Vec3(0, 0.22, 1.1); }
 
     @Override protected Vec3 missileOrigin(double side, Vec3 n) {

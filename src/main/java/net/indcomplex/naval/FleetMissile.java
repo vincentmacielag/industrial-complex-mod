@@ -62,7 +62,7 @@ public class FleetMissile extends Entity {
     @Override protected void addAdditionalSaveData(CompoundTag t) {}
     @Override public boolean isPickable() { return false; }
     @Override public boolean fireImmune() { return true; }
-    @Override public boolean shouldRenderAtSqrDistance(double d) { return d < 380 * 380; }
+    @Override public boolean shouldRenderAtSqrDistance(double d) { return d < 900 * 900; }
 
     @Override public void tick() {
         super.tick();
@@ -74,7 +74,7 @@ public class FleetMissile extends Entity {
         }
         Entity t = sl.getEntity(target);
         if (t != null && t.isRemoved()) t = null;
-        if (++life > 150 || t == null && life > 12) { pop(sl, position(), false); discard(); return; }
+        if (++life > 400 || t == null && life > 12) { pop(sl, position(), false); discard(); return; }
         Vec3 v = getDeltaMovement(), dir = v.normalize(), pos = position();
         double speed = Math.min(maxSpeed, v.length() + 0.18);
         if (t != null && life > (cells ? 8 : 2)) {
@@ -112,6 +112,8 @@ public class FleetMissile extends Entity {
         else if (t instanceof TargetDrone d) d.hit(sl, dmg);
         else if (ShipOps.missile(t)) { pop(sl, t.position(), true); t.discard(); }
         else if (t instanceof VehicleBase v) v.hurt(sl.damageSources().explosion(null, shooter == null ? null : sl.getPlayerByUUID(shooter)), dmg);
-        else if (t instanceof WarShip w) w.takeShellHit(Math.min(dmg, 4), "player", shooter);
+        else if (t instanceof net.minecraft.world.entity.LivingEntity le) { le.invulnerableTime = 0; le.hurt(sl.damageSources().explosion(null, shooter == null ? null : sl.getPlayerByUUID(shooter)), Math.max(6f, dmg * 1.4f)); }
+        else if (t instanceof FleetShip fs) fs.takeHitAt(Math.max(35f, dmg * 0.45f), fs.getBoundingBox().getCenter(), "player", shooter);
+        else if (t instanceof WarShip w) w.takeShellHit(Math.max(35f, dmg * 0.45f), "player", shooter);
     }
 }

@@ -103,7 +103,7 @@ public final class EconNet {
                 case "buy" -> r = doBuy(p, a);
                 case "sell" -> r = doSell(p, a);
                 case "sellall" -> r = doSellAll(p);
-                case "bid" -> r = doBid(p, a);
+                case "bid" -> r = doBid(p, a, true);
                 case "client_accept" -> { String e = net.indcomplex.clients.ClientOrders.accept(p.server, p, net.indcomplex.clients.ClientOrders.seller(p), p.getUUID(), p.getGameProfile().getName(), a.getString("customer")); r = e == null ? good("Order accepted. It is in your contracts.") : bad(e); }
                 case "client_cancel" -> { String e = net.indcomplex.clients.ClientOrders.cancel(p.server, p.getUUID(), a.getInt("cid")); r = e == null ? good("Order dropped.") : bad(e); }
                 case "deliver" -> r = doDeliver(p, a);
@@ -270,7 +270,7 @@ public final class EconNet {
         return good("Sold " + units + " items (" + stacks + " stacks) for " + Money.fmt(total) + ".");
     }
 
-    private static Res doBid(ServerPlayer p, CompoundTag a) {
+    private static Res doBid(ServerPlayer p, CompoundTag a, boolean own) {
         EconData d = EconData.get(p.server);
         ContractBoard b = ContractBoard.get(p.server);
         var k = b.find(a.getInt("cid"));
@@ -287,6 +287,14 @@ public final class EconNet {
         k.bids.put(p.getUUID(), amt);
         k.bidderNames.put(p.getUUID(), p.getGameProfile().getName());
         b.setDirty();
+        String payerBiz = net.indcomplex.business.Business.payerOf(p);
+        if (own && payerBiz != null && !payerBiz.isEmpty()) {
+            net.indcomplex.manage.ManageData md = net.indcomplex.manage.ManageData.get(p.server);
+            if (md.contracts.putIfAbsent(k.id, "b:" + payerBiz) == null) {
+                md.own.add(k.id);
+                md.setDirty();
+            }
+        }
         return good("Sealed bid of " + Money.fmt(amt) + " placed. Lowest bid wins at close.");
     }
 
@@ -295,7 +303,7 @@ public final class EconNet {
         CompoundTag a = new CompoundTag();
         a.putInt("cid", cid);
         a.putLong("amount", amount);
-        Res r = doBid(p, a);
+        Res r = doBid(p, a, false);
         return r.ok ? null : r.msg;
     }
 

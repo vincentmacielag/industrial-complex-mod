@@ -243,6 +243,7 @@ public final class Assign {
     private static ShopCounterBE counter(MinecraftServer s, Places.Place q) {
         BlockPos at = BlockPos.of(q.shop.pos);
         ServerLevel ow = s.overworld();
+        net.indcomplex.core.ChunkGate.loadBriefly(ow, at);
         return ow.isLoaded(at) && ow.getBlockEntity(at) instanceof ShopCounterBE be ? be : null;
     }
 

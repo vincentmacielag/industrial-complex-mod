@@ -18,6 +18,7 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.util.Set;
 
@@ -38,5 +39,9 @@ abstract class InsideDryMixin {
         if (!InsideAir.in((Entity) (Object) this)) return;
         wasEyeInWater = false;
         fluidOnEyes.clear();
+    }
+    @Inject(method = "isEyeInFluid", at = @At("HEAD"), cancellable = true)
+    private void indcomplex$notEyeInFluid(TagKey<Fluid> tag, CallbackInfoReturnable<Boolean> cir) {
+        if (InsideAir.in((Entity) (Object) this)) cir.setReturnValue(false);
     }
 }

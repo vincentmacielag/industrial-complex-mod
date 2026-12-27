@@ -111,6 +111,8 @@ public final class BvrRadar {
             case CORVETTE -> 450;
             case FMB_C -> 400;       // Type 022
             case PATROL, GUNBOAT -> 380;
+            case SUB_SEAWOLF, SUB_VIRGINIA, SUB_COLUMBIA -> 420;
+            case SUB_YASEN, SUB_093B, SUB_BOREI -> 320;
         };
     }
 
@@ -199,6 +201,12 @@ public final class BvrRadar {
             case CORVETTE -> "COR Corvette";
             case PATROL -> "PB Patrol";
             case GUNBOAT -> "PB Gunboat";
+            case SUB_VIRGINIA -> "SSN Virginia";
+            case SUB_SEAWOLF -> "SSN Seawolf";
+            case SUB_COLUMBIA -> "SSBN Columbia";
+            case SUB_YASEN -> "SSN Yasen-M";
+            case SUB_093B -> "SSN Type 093B";
+            case SUB_BOREI -> "SSBN Borei-A";
         };
     }
 

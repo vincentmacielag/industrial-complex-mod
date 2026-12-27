@@ -85,7 +85,9 @@ public final class GarrisonNet {
         }
         for (GarrisonData.Ticket k : d.tickets) if (me.equals(k.owner)) {
             CompoundTag s = new CompoundTag();
-            s.putString("kind", "wait"); s.putUUID("id", k.id); s.putString("line", k.paid > 0 ? k.name + " (" + GuardSites.title(k.kind, k.profile.getInt("tier")) + "): paid, waits for site. Dismiss = refund"   // sitesec
+            GuardSites.Site waitSite = GuardSites.on() ? GuardSites.at(p.server, me, k.anchor()) : null;
+            String siteName = waitSite != null ? waitSite.name() : "site";
+            s.putString("kind", "wait"); s.putUUID("id", k.id); s.putString("line", k.paid > 0 ? k.name + " (" + GuardSites.title(k.kind, k.profile.getInt("tier")) + "): paid, waits for " + siteName + " to load. Dismiss = refund"   // sitesec
                     : k.name + " (" + GuardSites.title(k.kind, k.profile.getInt("tier")) + "): back in " + Math.max(0, (k.readyAt - ow.getGameTime()) / 20) + " s, fee $" + Respawns.fee(k.kind, k.profile));
             staff.add(s);
         }
@@ -173,6 +175,10 @@ public final class GarrisonNet {
                 String name = "";
                 for (var e : targets) {
                     Entity en = ow.getEntity(e.getKey());
+                    if (en == null && e.getValue().contains("s")) {
+                        net.indcomplex.core.ChunkGate.loadBriefly(ow, BlockPos.of(e.getValue().getLong("s")));
+                        en = ow.getEntity(e.getKey());
+                    }
                     if (order && en == null) away++; else if (order && !(en instanceof HiredGuard)) other++;
                     if (what.equals("dismiss")) {
                         if (en instanceof Staff s) s.dismiss(); else { d.dismissed.add(e.getKey()); d.forget(e.getKey()); d.setDirty(); net.indcomplex.milbase.Posts.release(p.server, e.getKey()); }

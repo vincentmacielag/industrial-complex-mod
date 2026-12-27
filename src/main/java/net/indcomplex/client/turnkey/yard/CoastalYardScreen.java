@@ -85,6 +85,10 @@ final class CoastalYardScreen extends FitScreen {
         return null;
     }
 
+    @Override protected boolean click(double mx, double my, int b) {
+        return (b == 0 && ui.click(mx, my)) || super.click(mx, my, b);
+    }
+
     @Override protected boolean wheel(double mx, double my, double dx, double dy) {
         scroll = Math.max(0, scroll - (int) Math.signum(dy) * 28);
         return true;
@@ -145,7 +149,18 @@ final class CoastalYardScreen extends FitScreen {
             return y + 22;
         }
         String info = cur.getString("name") + " (" + cur.getString("size").toUpperCase() + ") | " + cur.getString("ship");
-        g.drawString(font, cut(font, info, W - 110), x + 12, y + 5, TXT, false);
+        int subBloc = cur.getInt("subBloc");
+        int rightReserve = yards.size() > 1 ? 100 : 12;
+        if (subBloc != 0) {
+            String badge = subBloc > 0 ? "WEST SUBS ONLY" : "EAST SUBS ONLY";
+            int bw = font.width(badge) + 10;
+            int bx = x + W - rightReserve - bw - 4;
+            g.fill(bx, y + 2, bx + bw, y + 16, subBloc > 0 ? 0xFF10314A : 0xFF45141C);
+            g.renderOutline(bx, y + 2, bw, 14, subBloc > 0 ? 0xFF38BDF8 : 0xFFEF4444);
+            g.drawString(font, badge, bx + 5, y + 5, subBloc > 0 ? 0xFF7DD3FC : 0xFFFCA5A5, false);
+            rightReserve += bw + 8;
+        }
+        g.drawString(font, cut(font, info, W - 20 - rightReserve), x + 12, y + 5, TXT, false);
         if (yards.size() > 1) {
             ui.button(g, font, x + W - 92, y + 2, 82, 14, "Next Yard (" + yards.size() + ")", true, ACC, mx, my, () -> {
                 for (int i = 0; i < yards.size(); i++) {
@@ -227,9 +242,11 @@ final class CoastalYardScreen extends FitScreen {
         if (cur == null) {
             g.drawString(font, "Owned Shipyards: 0  (Build your first coastal shipyard above)", x + 12, oy + 7, DIM, false);
         } else {
-            String wingsTxt = (cur.getBoolean("wingMfg") ? "[Mfg] " : "") + (cur.getBoolean("wingPort") ? "[Port] " : "") + (cur.getBoolean("wingCtrl") ? "[Naval Control]" : "");
+            int sb = cur.getInt("subBloc");
+            String subTag = cur.getBoolean("wingNucSub") ? (sb > 0 ? "[NucSub:WEST]" : sb < 0 ? "[NucSub:EAST]" : "[NucSub]") : "";
+            String wingsTxt = (cur.getBoolean("wingMfg") ? "[Mfg] " : "") + (cur.getBoolean("wingPort") ? "[Port] " : "") + (cur.getBoolean("wingCtrl") ? "[Ctrl] " : "") + subTag;
             if (wingsTxt.isEmpty()) wingsTxt = "Base Shipyard Only";
-            g.drawString(font, "Active Yard (" + yards.size() + "): " + cur.getString("name") + " — " + wingsTxt, x + 12, oy + 5, TXT, false);
+            g.drawString(font, cut(font, "Active Yard (" + yards.size() + "): " + cur.getString("name") + " — " + wingsTxt, W - 148), x + 12, oy + 5, TXT, false);
             g.drawString(font, "Drydock: " + cur.getInt("x") + ", " + cur.getInt("z") + " | " + cur.getString("ship"), x + 12, oy + 16, 0xFF93C5FD, false);
             ui.button(g, font, x + W - 134, oy + 6, 122, 15, "Manage & Upgrade >", true, ACC, mx, my, () -> { tab = "upgrades"; scroll = 0; });
         }
@@ -241,28 +258,81 @@ final class CoastalYardScreen extends FitScreen {
         if (cur == null) return;
         ListTag wings = cur.getList("wings", Tag.TAG_COMPOUND);
         long bal = st.getLong("balance");
-        int row = top;
+        int subBloc = cur.getInt("subBloc");
+        int listTop = top;
+        if (subBloc != 0) {
+            boolean west = subBloc > 0;
+            g.fill(x + 6, top, x + W - 6, top + 16, west ? 0xFF0E293D : 0xFF3E1219);
+            g.renderOutline(x + 6, top, W - 12, 16, west ? 0xFF38BDF8 : 0xFFEF4444);
+            String banner = west ? "SUBMARINE PROGRAM LOCKED: WESTERN (US/NATO) ONLY" : "SUBMARINE PROGRAM LOCKED: EASTERN (RUSSIA/PLAN) ONLY";
+            g.drawString(font, banner, x + 12, top + 4, west ? 0xFFFDE047 : 0xFFFCA5A5, false);
+            listTop = top + 20;
+        }
+
+        int totalH = 0;
+        for (int i = 0; i < wings.size(); i++) {
+            CompoundTag w = wings.getCompound(i);
+            boolean isSubWing = "nuclear_sub_hall".equals(w.getString("id"));
+            totalH += (isSubWing && !w.getBoolean("built") ? 68 : 52) + 5;
+        }
+        int viewH = bot - listTop;
+        scroll = Math.max(0, Math.min(scroll, Math.max(0, totalH - viewH)));
+
+        clip(g, x + 4, listTop, x + W - 4, bot);
+        ui.clip(listTop, bot);
+        int row = listTop - scroll;
         for (int i = 0; i < wings.size(); i++) {
             CompoundTag w = wings.getCompound(i);
             String id = w.getString("id");
             boolean built = w.getBoolean("built");
             long price = w.getLong("price");
-            int cardH = 52;
-            g.fill(x + 6, row, x + W - 6, row + cardH, built ? 0xFF13221C : 0xFF141C27);
-            g.renderOutline(x + 6, row, W - 12, cardH, built ? 0xFF285942 : 0xFF2A3B50);
-            g.drawString(font, w.getString("title"), x + 12, row + 6, built ? 0xFF4ADE80 : TXT, false);
-            text(g, font, w.getString("desc"), x + 12, row + 18, W - 132, 3, DIM);
+            boolean isSubWing = "nuclear_sub_hall".equals(id);
+            int cardH = (isSubWing && !built) ? 68 : 52;
+            int bg = built ? (isSubWing ? (subBloc > 0 ? 0xFF102838 : 0xFF35131B) : 0xFF13221C)
+                    : (isSubWing ? 0xFF1A1B2E : 0xFF141C27);
+            int outline = built ? (isSubWing ? (subBloc > 0 ? 0xFF38BDF8 : 0xFFEF4444) : 0xFF285942)
+                    : (isSubWing ? 0xFF6366F1 : 0xFF2A3B50);
+            g.fill(x + 6, row, x + W - 10, row + cardH, bg);
+            g.renderOutline(x + 6, row, W - 16, cardH, outline);
 
-            boolean can = !built && bal >= price;
-            String lbl = built ? "BUILT" : "Add " + Money.fmt(price);
-            ui.button(g, font, x + W - 114, row + 17, 102, 18, lbl, can, built ? 0xFF4ADE80 : can ? ACC : DIM, mx, my, () -> {
-                CompoundTag d = new CompoundTag();
-                d.putString("wing", id);
-                d.putLong("shown", price);
-                send("add_wing", d);
-            });
+            if (isSubWing && !built) {
+                g.drawString(font, w.getString("title") + "  (CHOOSE ONE SIDE — PERMANENT)", x + 12, row + 5, 0xFFFDE047, false);
+                text(g, font, w.getString("desc"), x + 12, row + 16, W - 28, 2, DIM);
+                int halfW = (W - 34) / 2;
+                boolean canWest = bal >= price && subBloc >= 0;
+                boolean canEast = bal >= price && subBloc <= 0;
+                ui.button(g, font, x + 12, row + 44, halfW, 18, "Build Western (US/NATO) ($14.5M)", canWest, canWest ? 0xFF38BDF8 : DIM, mx, my, () -> {
+                    CompoundTag d = new CompoundTag();
+                    d.putString("wing", id);
+                    d.putLong("shown", price);
+                    d.putInt("subBloc", 1);
+                    send("add_wing", d);
+                });
+                ui.button(g, font, x + 18 + halfW, row + 44, halfW, 18, "Build Eastern (Russia/PLAN) ($14.5M)", canEast, canEast ? 0xFFF87171 : DIM, mx, my, () -> {
+                    CompoundTag d = new CompoundTag();
+                    d.putString("wing", id);
+                    d.putLong("shown", price);
+                    d.putInt("subBloc", -1);
+                    send("add_wing", d);
+                });
+            } else {
+                g.drawString(font, w.getString("title"), x + 12, row + 6, built ? 0xFF4ADE80 : TXT, false);
+                text(g, font, w.getString("desc"), x + 12, row + 18, W - 136, 3, DIM);
+                boolean can = !built && bal >= price;
+                String lbl = built ? (isSubWing ? (subBloc > 0 ? "BUILT: WEST" : "BUILT: EAST") : "BUILT") : "Add " + Money.fmt(price);
+                int btnColor = built ? (isSubWing ? (subBloc > 0 ? 0xFF38BDF8 : 0xFFF87171) : 0xFF4ADE80) : can ? ACC : DIM;
+                ui.button(g, font, x + W - 118, row + 17, 102, 18, lbl, can, btnColor, mx, my, () -> {
+                    CompoundTag d = new CompoundTag();
+                    d.putString("wing", id);
+                    d.putLong("shown", price);
+                    send("add_wing", d);
+                });
+            }
             row += cardH + 5;
         }
+        g.disableScissor();
+        ui.clip(0, height);
+        drawScrollBar(g, x + W - 8, listTop, viewH, totalH);
     }
 
     // ------------------------------------------------------------------ Tab 3: Auto-Install Equipment
@@ -291,7 +361,9 @@ final class CoastalYardScreen extends FitScreen {
             g.drawString(font, cut(font, eq.getString("note"), W - 142), x + 12, row + 18, DIM, false);
 
             boolean can = !inst && !locked && bal >= price;
-            String lbl = inst ? "INSTALLED" : locked ? "Needs Mfg Wing" : "Install " + Money.fmt(price);
+            String lockLbl = eq.getString("lockLabel");
+            if (lockLbl.isEmpty()) lockLbl = "Needs Mfg Wing";
+            String lbl = inst ? "INSTALLED" : locked ? lockLbl : "Install " + Money.fmt(price);
             ui.button(g, font, x + W - 122, row + 9, 108, 16, lbl, can, inst ? 0xFF4ADE80 : locked ? WARN : can ? ACC : DIM, mx, my, () -> {
                 CompoundTag d = new CompoundTag();
                 d.putString("slot", id);

@@ -38,15 +38,39 @@ public final class InsideSolids {
         return s;
     }
 
+    /** Builds a walkable ShipGeo with rooms cut out of an arbitrary shell (used by DCS civilian ships). */
+    public static ShipGeo applyToShell(String mesh, ShipGeo shell) {
+        if (!Lanes.on(LANE) || shell == null) return shell;
+        InsidePlan p = InsidePlan.of(mesh);
+        if (p == null) return shell;
+        InsideSolids sol = new InsideSolids(shell, p);
+        ShipGeo g = new ShipGeo();
+        g.halfLen = shell.halfLen; g.maxY = shell.maxY; g.railTop = shell.railTop;
+        g.half = shell.half; g.top = shell.top; g.ladders = shell.ladders; g.ladderZ = shell.ladderZ; g.gangZ = shell.gangZ;
+        g.hits.addAll(shell.hits);
+        g.solids.addAll(sol.fixed);
+        g.inside = sol;
+        return g;
+    }
+
+    private InsideSolids(ShipGeo shell, InsidePlan p) {
+        fleet = null; plan = p;
+        buildFrom(shell.solids, p);
+    }
+
     private InsideSolids(FleetGeo f, InsidePlan p) {
         fleet = f; plan = p;
+        int all = (1 << f.doors.size()) - 1;
+        buildFrom(f.shell(all).solids, p);
+    }
+
+    private void buildFrom(List<float[]> shellSolids, InsidePlan p) {
         List<float[]> holes = new ArrayList<>();
         for (InsidePlan.Room r : p.rooms) holes.addAll(r.cells);
-        for (InsidePlan.Door d : p.doors) if (!d.type().equals("hatch")) holes.add(d.b() < 0 ? out(d) : d.hole());
+        for (InsidePlan.Door d : p.doors) if (!d.type().equals("hatch")) holes.add(d.b() < 0 ? out(p, d) : inner(p, d));
         for (InsidePlan.Ladder l : p.ladders) if (l.well().length == 4) holes.add(new float[]{l.well()[0], p.rooms.get(l.a()).box[4] - 0.01f, l.well()[1], l.well()[2], l.y1() + (l.hatch() ? 0.35f : 0.01f), l.well()[3]});
-        int all = (1 << f.doors.size()) - 1;
         List<float[]> outer = new ArrayList<>();
-        for (float[] b : f.shell(all).solids) cut(b, holes, outer);
+        for (float[] b : shellSolids) cut(b, holes, outer);
         fixed.addAll(outer);
         for (InsidePlan.Room r : p.rooms) {
             List<float[]> mine = new ArrayList<>();
@@ -60,10 +84,17 @@ public final class InsideSolids {
             for (float[] b : r.platforms) fixed.add(flag(b));
             for (InsidePlan.Fit t : r.fits) if (stands(t)) fixed.add(flag(t.box()));
         }
-        // the space under a steep ladder is closed where nobody can stand
-        for (InsidePlan.Ladder l : p.ladders) if (!l.hatch()) for (int i = 0; i < 8; i++) {
-            float za = l.z0() + (l.z1() - l.z0()) * i / 8, zb = l.z0() + (l.z1() - l.z0()) * (i + 1) / 8, top = l.at(za) - 0.75f;
-            if (top > l.y0() + 0.05f && l.at(za) - l.y0() < 2) fixed.add(new float[]{l.x() - l.w() / 2, l.y0(), Math.min(za, zb), l.x() + l.w() / 2, top, Math.max(za, zb), 0});
+        // the space under a steep ladder is closed where nobody can stand, and split-level step rooms get a solid upper landing to the doorway
+        for (InsidePlan.Ladder l : p.ladders) if (!l.hatch()) {
+            for (int i = 0; i < 8; i++) {
+                float za = l.z0() + (l.z1() - l.z0()) * i / 8, zb = l.z0() + (l.z1() - l.z0()) * (i + 1) / 8, top = l.at(za) - 0.75f;
+                if (top > l.y0() + 0.05f && l.at(za) - l.y0() < 2) fixed.add(new float[]{l.x() - l.w() / 2, l.y0(), Math.min(za, zb), l.x() + l.w() / 2, top, Math.max(za, zb), 0});
+            }
+            if (l.a() != l.b() && l.well().length == 0) {
+                float[] rb = p.rooms.get(l.a()).box;
+                float lz0 = l.dir() > 0 ? l.z1() : rb[2], lz1 = l.dir() > 0 ? rb[5] : l.z1();
+                if (lz1 - lz0 > 0.05f) fixed.add(new float[]{rb[0], l.y1() - 0.12f, lz0, rb[3], l.y1(), lz1, 0});
+            }
         }
         coalesce(fixed);
     }
@@ -92,7 +123,7 @@ public final class InsideSolids {
                         continue;
                     }
                 }
-                list.set(w++, cur);
+                list.set(w++, cur.clone());
             }
             if (w < list.size()) list.subList(w, list.size()).clear();
         }
@@ -101,11 +132,27 @@ public final class InsideSolids {
     private static boolean stands(InsidePlan.Fit t) { return !t.name().equals("helicopter") && !t.name().equals("boat"); }
     private static float[] flag(float[] b) { return new float[]{b[0], b[1], b[2], b[3], b[4], b[5], 0}; }
     private static boolean holds(float[] o, float[] b) { return o[0] <= b[0] && o[1] <= b[1] && o[2] <= b[2] && o[3] >= b[3] && o[4] >= b[4] && o[5] >= b[5]; }
-    /** A door to the open deck is cut half a block further: the outer boxes are coarse. */
-    private static float[] out(InsidePlan.Door d) {
+    /** A door to the open deck is cut half a block outward, 0.20m inward into its room (clearing any wall gap), and up to the room ceiling so raised weather decks never block a 1.8m player. */
+    private static float[] out(InsidePlan p, InsidePlan.Door d) {
         float[] h = d.hole().clone();
-        int i = (d.alongX() ? 0 : 2) + (d.side() > 0 ? 3 : 0);
-        h[i] += d.side() * 0.5f;
+        int outIdx = (d.alongX() ? 0 : 2) + (d.side() > 0 ? 3 : 0);
+        int inIdx = (d.alongX() ? 0 : 2) + (d.side() > 0 ? 0 : 3);
+        h[outIdx] += d.side() * 0.5f;
+        h[inIdx] -= d.side() * 0.20f;
+        if (!d.type().equals("big")) {
+            float[] room = p.rooms.get(d.a()).box;
+            h[4] = Math.max(h[4], Math.min(room[4], h[4] + 0.30f));
+        }
+        return h;
+    }
+    /** Interior doors keep their exact width and sill (so closed leaves seal cleanly); only lift ceiling if below 1.88m. */
+    private static float[] inner(InsidePlan p, InsidePlan.Door d) {
+        float[] h = d.hole().clone();
+        if (h[4] - h[1] < 1.88f) {
+            float[] a = p.rooms.get(d.a()).box, b = p.rooms.get(d.b()).box;
+            float ceil = Math.min(a[4], b[4]);
+            if (ceil > h[1] + 1.85f) h[4] = Math.max(h[4], Math.min(ceil, h[1] + 2.0f));
+        }
         return h;
     }
     /** box minus all holes. */
@@ -195,7 +242,7 @@ public final class InsideSolids {
         slide(boxes, a, hw, h, dx, dz);
         if ((Math.abs(a[0] - q[0] - dx) > 1e-7 || Math.abs(a[2] - q[2] - dz) > 1e-7) && (ground || (out & STAND) != 0) && dy <= 0.01) {
             double best = far(a, q);
-            for (double lift = 0.16; lift <= STEP + 1e-4; lift += 0.08) {
+            for (double lift : new double[]{0.16, 0.24, 0.32, 0.40, 0.48, 0.56, STEP}) {
                 double[] s = q.clone();
                 double up = go(boxes, s, hw, h, 1, lift);
                 s[1] += up;
@@ -205,24 +252,11 @@ public final class InsideSolids {
                 if (f > best + 1e-6) { a = s; best = f; out |= STAND; }
             }
         }
-        for (InsidePlan.Ladder l : plan.ladders) if (!l.hatch() && (l.over(a[0], a[2]) || l.over(q[0] + dx, q[2] + dz))) {
-            double tz = l.over(q[0] + dx, q[2] + dz) ? q[2] + dz : a[2];
-            double ry = l.at(tz), d = ry - q[1];
+        for (InsidePlan.Ladder l : plan.ladders) if (!l.hatch() && l.over(a[0], a[2])) {
+            double ry = l.at(a[2]), d = ry - a[1];
             if (d > 0.76 || d < -0.65 || d < 0 && (!(ground || (out & STAND) != 0) || vy > 0.1)) continue;
-            if (d > 0 && far(a, q) < Math.hypot(dx, dz) * Math.hypot(dx, dz) * 0.5) {
-                double[] s = q.clone();
-                double up = go(boxes, s, hw, h, 1, d);
-                if (up >= d - 0.02) {
-                    s[1] += up;
-                    slide(boxes, s, hw, h, dx, dz);
-                    if (far(s, q) > far(a, q) + 1e-6) { a = s; out |= STAND; continue; }
-                }
-            }
-            if (!l.over(a[0], a[2])) continue;
-            double d2 = l.at(a[2]) - a[1];
-            if (d2 > 0.76 || d2 < -0.65 || d2 < 0 && (!(ground || (out & STAND) != 0) || vy > 0.1)) continue;
-            double m = go(boxes, a, hw, h, 1, d2);
-            if (d2 > 0 && m < d2 - 0.02) { a[0] = q[0]; a[2] = q[2]; a[1] += Math.min(0, m); out |= STAND; }   // no room for the head: stay
+            double m = go(boxes, a, hw, h, 1, d);
+            if (d > 0 && m < d - 0.02) { a[0] = q[0]; a[2] = q[2]; a[1] += Math.min(0, m); out |= STAND; }   // no room for the head: stay
             else { a[1] += m; out |= STAND; }
         }
         p[0] = a[0]; p[1] = a[1]; p[2] = a[2];
@@ -239,6 +273,12 @@ public final class InsideSolids {
     /** Somebody who appears inside a box is put beside it, the shortest way; onto it when it is low. */
     static void settle(float[][] boxes, int n, double[] p, double hw, double h) {
         for (int pass = 0; pass < 4; pass++) {
+            double top = -1e9;
+            for (int i = 0; i < n; i++) {
+                float[] b = boxes[i];
+                if (hits(b, p[0], p[1], p[2], hw, h) && b[4] - p[1] <= STEP) top = Math.max(top, b[4]);
+            }
+            if (top > p[1] && free(boxes, p[0], top, p[2], hw, h)) { p[1] = top; return; }
             boolean any = false;
             for (int i = 0; i < n; i++) {
                 float[] b = boxes[i];

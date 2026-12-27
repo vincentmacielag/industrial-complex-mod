@@ -237,7 +237,7 @@ public final class AirDefServer {
 
     // ------------------------------------------------------------------ rounds and money
     static int max(Unit u) { return u == Unit.BATTERY ? AirDef.BATTERY_ROUNDS : u == Unit.STOLB ? AirDef.STOLB_ROUNDS : u == Unit.SAM ? AirDef.SAM_ROUNDS : 0; }
-    static String roundId(Unit u) { return Prices.ind(u.longRange() ? AirDef.INTERCEPTOR : AirDef.SAM_ROUND_ITEM); }
+    static String roundId(Unit u) { return Prices.ind(u == Unit.STOLB ? "interceptor_e" : u.longRange() ? AirDef.INTERCEPTOR : AirDef.SAM_ROUND_ITEM); }
     static Item round(Unit u) { return Prices.item(roundId(u)); }
     private static final Map<Unit, long[]> EACH = new HashMap<>();
     /**

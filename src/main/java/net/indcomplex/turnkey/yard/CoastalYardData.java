@@ -45,11 +45,16 @@ public final class CoastalYardData extends SavedData {
         public BlockPos weaponsHallPos = BlockPos.ZERO;
         public BlockPos pierPos = BlockPos.ZERO;
         public BlockPos controlFacilityPos = BlockPos.ZERO;
+        public BlockPos nuclearSubHallPos = BlockPos.ZERO;
 
         // Modular facility wing flags
         public boolean wingManufacturing;
         public boolean wingNavalPort;
         public boolean wingNavalControl;
+        public boolean wingNuclearSub;
+
+        /** Permanent nuclear submarine faction side-lock: 0 = NONE, 1 = WEST (US/NATO), -1 = EAST (Russia/PLAN). */
+        public int subBloc;
 
         // Pre-designed installed equipment & coastal defense pads
         public final Set<String> installedEquip = new LinkedHashSet<>();
@@ -116,11 +121,14 @@ public final class CoastalYardData extends SavedData {
             c.putLong("weaponsHall", e.weaponsHallPos.asLong());
             c.putLong("pier", e.pierPos.asLong());
             c.putLong("controlPos", e.controlFacilityPos.asLong());
+            c.putLong("nucSubPos", e.nuclearSubHallPos.asLong());
 
             c.putBoolean("modular", true);
             c.putBoolean("wingMfg", e.wingManufacturing);
             c.putBoolean("wingPort", e.wingNavalPort);
             c.putBoolean("wingCtrl", e.wingNavalControl);
+            c.putBoolean("wingNucSub", e.wingNuclearSub);
+            if (e.subBloc != 0) c.putInt("subBloc", e.subBloc);
 
             ListTag eq = new ListTag();
             for (String s : e.installedEquip) eq.add(StringTag.valueOf(s));
@@ -165,17 +173,21 @@ public final class CoastalYardData extends SavedData {
             e.weaponsHallPos = BlockPos.of(c.getLong("weaponsHall"));
             e.pierPos = BlockPos.of(c.getLong("pier"));
             e.controlFacilityPos = c.contains("controlPos") ? BlockPos.of(c.getLong("controlPos")) : BlockPos.ZERO;
+            e.nuclearSubHallPos = c.contains("nucSubPos") ? BlockPos.of(c.getLong("nucSubPos")) : BlockPos.ZERO;
 
             if (c.getBoolean("modular")) {
                 e.wingManufacturing = c.getBoolean("wingMfg");
                 e.wingNavalPort = c.getBoolean("wingPort");
                 e.wingNavalControl = c.getBoolean("wingCtrl");
+                e.wingNuclearSub = c.getBoolean("wingNucSub");
             } else {
                 // Save-safe migration for yards built before modular wings were added
                 e.wingManufacturing = true;
                 e.wingNavalPort = true;
                 e.wingNavalControl = false;
+                e.wingNuclearSub = false;
             }
+            e.subBloc = c.getInt("subBloc");
             for (Tag s : c.getList("equip", Tag.TAG_STRING)) e.installedEquip.add(s.getAsString());
             for (Tag s : c.getList("defenses", Tag.TAG_STRING)) e.installedDefenses.add(s.getAsString());
             e.harborCrew = c.getInt("harborCrew");

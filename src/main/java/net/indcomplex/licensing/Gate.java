@@ -45,7 +45,10 @@ public final class Gate {
             "cartridge_case", "pistol_ammo", "rifle_ammo", "shotgun_shells", "rail_slug", "magnum_ammo", "sniper_ammo",
             "primer_cup", "bullet_projectile", "primed_case", "military_ammo_crate",
             "bmg_ammo", "grenade_40mm", "ammo_belt", "ammo_can_50", "manpads_missile",
-            "short_missile_e"));
+            "short_missile_e", "tactical_missile", "anti_ship_missile", "anti_ship_missile_e",
+            "interceptor_missile", "interceptor_e", "air_missile_e", "tow_missile", "spike_missile", "atgm_missile_e",
+            "tank_shell", "ammo_762_box", "ammo_50bmg_can", "ammo_20mm_belt", "ammo_30mm_belt",
+            "ammo_50mm_flak_can", "ammo_5in_shell", "ammo_130mm_shell"));
     static {
         for (net.indcomplex.defense.GunType g : net.indcomplex.defense.GunType.values()) FIREARM_ITEMS.add(g.id);
     }

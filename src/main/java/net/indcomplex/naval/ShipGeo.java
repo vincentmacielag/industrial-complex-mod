@@ -102,81 +102,103 @@ public final class ShipGeo {
     public float[][] near(float[][] all, double lz) {
         if (all.length < 400) return all;
         if (cutOf != all) {
-            int n = (int) Math.ceil(halfLen / 2) * 2 + 2;
+            int n = (int) Math.ceil(halfLen) * 2 + 4;
             List<List<float[]>> l = new ArrayList<>();
             for (int i = 0; i < n; i++) l.add(new ArrayList<>());
-            for (float[] b : all) for (int i = cutAt(b[2] - 1, n); i <= cutAt(b[5] + 1, n); i++) l.get(i).add(b);
+            for (float[] b : all) for (int i = cutAt(b[2] - 0.5, n); i <= cutAt(b[5] + 0.5, n); i++) l.get(i).add(b);
             cuts = l.stream().map(x -> x.toArray(new float[0][])).toArray(float[][][]::new);
             cutOf = all;
         }
         return cuts[cutAt(lz, cuts.length)];
     }
-    private int cutAt(double z, int n) { return Math.max(0, Math.min(n - 1, (int) Math.floor((z + halfLen) / 2) + 1)); }
+    private int cutAt(double z, int n) { return Math.max(0, Math.min(n - 1, (int) Math.floor(z + halfLen) + 1)); }
 
-    // ---------------------------------------------------------------- Bluewater container ship (NPC)
-    private static final float PX = 0.175f, PZ = 0.3125f;
-    private static float smooth(float a, float b, float x) { float t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
-    private static float npcHalfPx(float z) {
-        if (z < -148) return lerp((z + 160f) / 12f, 38f, 46f);
-        if (z <= 72) return 46f;
-        float t = Math.min(1f, (z - 72) / 88f);
-        return Math.max(1.2f, 46f * (float) Math.pow(1 - Math.pow(t, 1.8), 0.55));
-    }
+    // ---------------------------------------------------------------- DCS civilian ships (true 1:1 metres + walkable Inside rooms)
+    private static float clamp01(float v) { return Math.max(0f, Math.min(1f, v)); }
+    private static float smooth(float a, float b, float x) { float t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); }
     private static float lerp(float t, float a, float b) { return a + (b - a) * t; }
+    private static F plan(float hb, float zb, float h2, float p, float e, float tip, float zs, float aft) {
+        return z -> {
+            if (z > zb) return Math.max(tip, hb * (float) Math.pow(Math.max(0.0, 1.0 - Math.pow(clamp01((z - zb) / (h2 - zb)), p)), e));
+            if (z < zs) return hb * lerp((float) Math.pow(clamp01((zs - z) / (zs + h2)), 1.5), 1f, aft);
+            return hb;
+        };
+    }
 
     public static ShipGeo npc(int shipId, boolean looted) {
         ShipGeo g = new ShipGeo();
-        g.halfLen = 160f * PZ;
-        g.half = z -> npcHalfPx(z / PZ) * PX;
-        g.top = z -> (36f + 8f * smooth(100f, 130f, z / PZ)) * PX;
-        g.hull(-160f * PZ, 160f * PZ, 8f, 0.985f);
-        float deck = 36f * PX;
-        // container stacks: same hash as ContainerShipModel
-        float[] bayZ = {-68f, -28f, 12f, 52f, 92f};
-        float[] colX = {-28.5f, -9.5f, 9.5f, 28.5f};
+        g.halfLen = 50.0f;
+        g.half = plan(8.0f, 24.0f, 50.0f, 2.1f, 0.58f, 0.18f, -38.0f, 0.85f);
+        g.top = z -> 6.3f + 2.0f * smooth(33.0f, 44.0f, z);
+        g.hull(-50.0f, 50.0f, 8f, 0.985f);
+        float deck = 6.3f;
+        // 5 cargo hatch coamings
+        for (float[] h : new float[][]{{-27.2f, -14.4f}, {-13.4f, -0.6f}, {0.4f, 13.2f}, {14.2f, 27.0f}, {28.0f, 34.6f}})
+            g.block(5.6f, deck, h[0], 7.50f, h[1]);
+        // 9x4 20ft ISO container stacks: exact match with ContainerShipModel
+        float[] slotZ = {-24.0f, -17.7f, -10.2f, -3.9f, 3.6f, 9.9f, 17.4f, 23.7f, 31.3f};
+        float[] colX = {-4.2f, -1.4f, 1.4f, 4.2f};
         int seed = shipId * 31 + 7;
         float load = looted ? 0.55f : 1f;
-        for (int bay = 0; bay < 5; bay++) for (int col = 0; col < 4; col++) {
-            int hsh = (seed + bay * 13 + col * 7) * 2654435761L > 0 ? (seed + bay * 13 + col * 7) : -(seed + bay * 13 + col * 7);
+        for (int slot = 0; slot < slotZ.length; slot++) for (int col = 0; col < colX.length; col++) {
+            int hsh = (seed + slot * 13 + col * 7) * 2654435761L > 0 ? (seed + slot * 13 + col * 7) : -(seed + slot * 13 + col * 7);
             int hgt = 2 + (Math.abs(hsh * 2654435) >> 4) % 3;
-            if (bay == 0) hgt = Math.min(hgt, 3);
+            if (slot == 0 || slot == slotZ.length - 1) hgt = Math.min(hgt, 3);
             hgt = Math.max(1, Math.round(hgt * load));
-            float y1 = deck + hgt * 13.9f * PX;
-            g.blockAt(colX[col] * PX, 9f * PX, deck, (bayZ[bay] - 19f) * PZ, y1, (bayZ[bay] + 19f) * PZ);
+            float y1 = 7.50f + hgt * 2.61f;
+            g.blockAt(colX[col], 1.22f, 7.50f, slotZ[slot] - 3.05f, y1, slotZ[slot] + 3.05f);
         }
-        // bridge block (three tiers) and stern deckhouse
-        g.block(40 * PX, deck, -152 * PZ, deck + 18 * PX, -112 * PZ);
-        g.block(36 * PX, deck + 18 * PX, -150 * PZ, deck + 36 * PX, -116 * PZ);
-        g.block(32 * PX, deck + 36 * PX, -148 * PZ, deck + 52 * PX, -120 * PZ);
-        g.ladderZ = new float[]{-20f, 22f};
-        g.gangZ = 4f;
-        return g;
+        // 5-tier stern accommodation superstructure + panoramic bridge wings (20 rooms cut out by InsideSolids)
+        g.block(6.6f, deck, -45.5f, deck + 2.8f, -29.5f);
+        g.block(6.2f, deck + 2.8f, -44.8f, deck + 5.6f, -30.5f);
+        g.block(5.8f, deck + 5.6f, -44.2f, deck + 8.4f, -31.5f);
+        g.block(5.4f, deck + 8.4f, -43.6f, deck + 11.2f, -32.2f);
+        g.block(8.85f, deck + 11.2f, -38.8f, deck + 14.2f, -33.6f);
+        g.block(5.4f, deck + 11.2f, -43.0f, deck + 14.2f, -38.8f);
+        g.ladderZ = new float[]{-26.5f, 27.5f};
+        g.gangZ = -26.5f;
+        return net.indcomplex.naval.inside.InsideSolids.applyToShell("ship_box", g);
     }
-    /** deck height and quay edge helpers for the gangway of the NPC ship */
-    public static final float NPC_DECK = 36f * PX;
+    /** deck height for the gangway of the NPC container ship */
+    public static final float NPC_DECK = 6.3f;
 
-    // ---------------------------------------------------------------- cargo freighter (player)
-    private static final float FK = 3.5f / 16f;
-    private static float frHalfPx(float z) {
-        if (z < -96) return lerp((z + 112f) / 16f, 24f, 32f);
-        if (z <= 58) return 32f;
-        float t = Math.min(1f, (z - 58) / 54f);
-        return Math.max(1.2f, 32f * (float) Math.pow(1 - Math.pow(t, 1.8), 0.55));
-    }
+    // ---------------------------------------------------------------- cargo freighter (player, 50m x 14m)
     public static ShipGeo freighter(int stacks) {
         ShipGeo g = new ShipGeo();
-        g.halfLen = 112f * FK;
-        g.half = z -> frHalfPx(z / FK) * FK;
-        g.top = z -> (28.8f + 9f * smooth(72f, 98f, z / FK)) * FK;
-        g.hull(-112f * FK, 112f * FK, 6f, 0.985f);
-        float deck = 28.8f * FK;
-        for (float[] h : new float[][]{{-60, -8}, {2, 54}}) g.block(24 * FK, deck, h[0] * FK, deck + 4.5f * FK, h[1] * FK);
-        float[][] pos = {{-11.5f, -34}, {11.5f, -34}, {-11.5f, 28}, {11.5f, 28}};
-        for (int i = 0; i < stacks && i < 4; i++) g.blockAt(pos[i][0] * FK, 9f * FK, deck + 4.5f * FK, (pos[i][1] - 20) * FK, deck + 47f * FK, (pos[i][1] + 20) * FK);
-        g.block(27 * FK, deck, -104 * FK, deck + 16 * FK, -64 * FK);
-        g.block(23 * FK, deck + 16 * FK, -102 * FK, deck + 46 * FK, -70 * FK);
-        g.ladderZ = new float[]{-9f, 9f};
-        return g;
+        g.halfLen = 25.0f;
+        g.half = plan(7.0f, 11.5f, 25.0f, 2.0f, 0.58f, 0.16f, -18.5f, 0.84f);
+        g.top = z -> 6.3f + 1.65f * smooth(16.2f, 22.8f, z);
+        g.hull(-25.0f, 25.0f, 6f, 0.985f);
+        float deck = 6.3f;
+        for (float[] h : new float[][]{{-9.2f, 1.8f}, {4.6f, 15.6f}}) g.block(5.05f, deck, h[0], 7.54f, h[1]);
+        float[][] pos = {{-2.0f, -3.7f}, {2.0f, -3.7f}, {-2.0f, 10.1f}, {2.0f, 10.1f}};
+        for (int i = 0; i < stacks && i < pos.length; i++)
+            g.blockAt(pos[i][0], 1.22f, 7.54f, pos[i][1] - 3.05f, 7.54f + 3 * 2.61f, pos[i][1] + 3.05f);
+        // 3-tier stern accommodation + panoramic bridge wings (12 rooms cut out by InsideSolids)
+        g.block(5.5f, deck, -23.0f, deck + 2.8f, -10.5f);
+        g.block(5.1f, deck + 2.8f, -22.2f, deck + 5.6f, -11.5f);
+        g.block(7.55f, deck + 5.6f, -15.8f, deck + 8.5f, -11.55f);
+        g.block(5.0f, deck + 5.6f, -18.8f, deck + 8.5f, -15.8f);
+        g.ladderZ = new float[]{-9.8f, 3.2f};
+        g.gangZ = -9.8f;
+        return net.indcomplex.naval.inside.InsideSolids.applyToShell("ship_freighter", g);
+    }
+
+    // ---------------------------------------------------------------- Coast Guard fast patrol cutter (17.5m x 5.2m)
+    private static ShipGeo PATROL_CACHE;
+    public static synchronized ShipGeo patrol() {
+        if (PATROL_CACHE != null) return PATROL_CACHE;
+        ShipGeo g = new ShipGeo();
+        g.halfLen = 8.75f;
+        g.half = plan(2.60f, 1.6f, 8.75f, 2.05f, 0.56f, 0.14f, -7.2f, 0.90f);
+        g.top = z -> 2.15f + 0.72f * smooth(3.4f, 8.75f, z);
+        g.hull(-8.75f, 8.75f, 4f, 0.985f);
+        g.block(1.82f, 2.15f, -4.60f, 4.92f, 1.10f);
+        g.block(0.68f, 2.40f, 4.92f, 3.56f, 6.28f);
+        g.ladderZ = new float[]{-6.2f};
+        g.gangZ = -6.2f;
+        PATROL_CACHE = net.indcomplex.naval.inside.InsideSolids.applyToShell("ship_patrol", g);
+        return PATROL_CACHE;
     }
 
     // ---------------------------------------------------------------- warships (all px figures are the WarshipModel ones)

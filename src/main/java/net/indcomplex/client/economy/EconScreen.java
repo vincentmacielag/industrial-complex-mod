@@ -621,9 +621,25 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
         String[][] f = {{"all", "All"}, {"open", "Open"}, {"mine", "Mine"}};
         for (int i = 0; i < f.length; i++) {
             final String k = f[i][0];
-            chip(g, mx, my, x + i * 36, y, 34, f[i][1], ContractView.filter.equals(k), () -> { ContractView.filter = k; conChanged(); });
+            chip(g, mx, my, x + i * 36, y, 34, f[i][1], ContractView.filter.equals(k), () -> {
+                ContractView.filter = k;
+                if (k.equals("mine")) ContractView.canOnly = false;
+                conChanged();
+            });
         }
-        chip(g, mx, my, x + 112, y, lw - 112, "Can make now", ContractView.canOnly, () -> { ContractView.canOnly = !ContractView.canOnly; conChanged(); });
+        {
+            int cxp = x + 112, cw = lw - 112;
+            boolean on = ContractView.canOnly, hov = in(mx, my, cxp, y, cw, 12);
+            g.fill(cxp, y, cxp + cw, y + 12, on ? (hov ? BTN_GO_HI : BTN_GO) : (hov ? 0xFF253244 : 0xFF161C26));
+            if (on) g.renderOutline(cxp, y, cw, 12, GREEN);
+            txtC(g, clip(on ? "* Can make now" : "Can make now", cw - 2), cxp + cw / 2, y + 2, on ? TEXT : DIM);
+            Runnable r = () -> {
+                ContractView.canOnly = !ContractView.canOnly;
+                if (ContractView.canOnly && ContractView.filter.equals("mine")) ContractView.filter = "open";
+                conChanged();
+            };
+            zone(cxp, y, cw, 12, r); named.put("Can make now", r);
+        }
         boolean sectioned = ContractView.sectioned(allContracts());
         dropBox(g, mx, my, x, y + 14, 112, "sec", "Section", sectioned && ContractView.section.equals("electronics") ? "Electronics" : ContractView.sectionLabel(sectioned ? ContractView.section : "all"), sectioned && !ContractView.section.equals("all"), sectioned);
         dropBox(g, mx, my, x + 114, y + 14, lw - 114, "sort", "Sort", ContractView.SORTS_SHORT[ContractView.sort], ContractView.sort != 0, true);
@@ -850,7 +866,7 @@ public class EconScreen extends net.indcomplex.client.news.FitScreen {
             var link = minecraft.getConnection();
             if (link != null && link.hasChannel(net.indcomplex.computer.ComputerNet.Req.TYPE)) {   // a server with the Shop computer
                 ly += 19;
-                button(g, mx, my, rx, ly, 120, 16, "Have robots make it", true, eligible, () -> {
+                button(g, mx, my, rx, ly, 120, 16, "Auto-Make", true, eligible, () -> {
                     CompoundTag d = new CompoundTag(); d.putInt("cid", cid);
                     PacketDistributor.sendToServer(new net.indcomplex.computer.ComputerNet.Req(net.minecraft.core.BlockPos.ZERO, "make", d));
                 });

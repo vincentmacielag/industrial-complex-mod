@@ -45,10 +45,15 @@ public class NpcShip extends ShipBase {
     public static final int ARRIVE = 0, MOOR = 1, DOCKED = 2, UNMOOR = 3, DEPART = 4;
     public static final int DOCK_TICKS = 3600;
 
-    /** Real size: model is 20 x 6 blocks; scaled to a ~100 x 16 feeder (width/height x2.8, length x5). */
-    public static final double KW = 2.8, KL = 5.0, DRAFT = 1.1 * 2.8;
+    /** True 1:1 metre DCS container ship (100m x 16m, draft 3.0m, deck 6.3m). */
+    public static final double KW = 1.0, KL = 1.0, DRAFT = 3.0;
     private static final EntityDataAccessor<Integer> GANG = SynchedEntityData.defineId(NpcShip.class, EntityDataSerializers.INT);
     private static final EntityDataAccessor<Boolean> LOOTED = SynchedEntityData.defineId(NpcShip.class, EntityDataSerializers.BOOLEAN);
+    private static final EntityDataAccessor<Long> IN_DOORS = SynchedEntityData.defineId(NpcShip.class, EntityDataSerializers.LONG);
+    public final net.indcomplex.naval.inside.Inside inside = new net.indcomplex.naval.inside.Inside(this);
+    @Override public net.indcomplex.naval.inside.Inside inside() { return inside; }
+    @Override public long inDoors() { return entityData.get(IN_DOORS); }
+    @Override public void inDoors(long bits) { entityData.set(IN_DOORS, bits); }
     public static final String[] PHASE_NAME = {"ARRIVE", "MOOR", "DOCKED", "UNMOOR", "DEPART"};
     /** admin: ticks a ship stays docked (default {@link #DOCK_TICKS}); set with /naval ship docktime */
     public static volatile int dockTicksOverride = -1;
@@ -92,7 +97,7 @@ public class NpcShip extends ShipBase {
     }
     /** admin: change the remaining dock time of this visit */
     public void setDockTimer(int ticks) { timer = ticks; LOG.info("NPCSHIP #{} dock timer set to {} ticks (phase {})", getId(), ticks, PHASE_NAME[phase]); }
-    @Override protected void defineSynchedData(SynchedEntityData.Builder b) { super.defineSynchedData(b); b.define(GANG, 0).define(LOOTED, false); }
+    @Override protected void defineSynchedData(SynchedEntityData.Builder b) { super.defineSynchedData(b); b.define(GANG, 0).define(LOOTED, false).define(IN_DOORS, 0L); }
     @Override protected int partPool() { return 48; }
     @Override public ShipGeo geo() {
         int key = getId() * 2 + (looted() ? 1 : 0);
@@ -152,12 +157,18 @@ public class NpcShip extends ShipBase {
         super.addAdditionalSaveData(t);
         t.putInt("Phase", phase); t.putDouble("PathT", pathT); t.putInt("Timer", timer); t.putInt("Life", life); t.putDouble("DockX", dockX); t.putDouble("DockZ", dockZ);
         t.putInt("Sea", seaDir); t.putBoolean("Looted", looted); t.putBoolean("Crew", crewSpawned);
+        inside.save(t);
     }
     @Override protected void readAdditionalSaveData(CompoundTag t) {
         super.readAdditionalSaveData(t);
         phase = t.getInt("Phase"); pathT = t.getDouble("PathT"); timer = t.getInt("Timer"); life = t.getInt("Life"); dockX = t.getDouble("DockX"); dockZ = t.getDouble("DockZ");
         seaDir = t.getInt("Sea"); looted = t.getBoolean("Looted"); crewSpawned = t.getBoolean("Crew");
         entityData.set(LOOTED, looted); entityData.set(GANG, phase == DOCKED ? gangSideFor() : 0);
+        inside.load(t);
+    }
+    @Override public void tick() {
+        super.tick();
+        inside.tick();
     }
 
     // ---------------------------------------------------------------- the visit
@@ -197,8 +208,8 @@ public class NpcShip extends ShipBase {
         double lx = lat.getStepX(), lz = lat.getStepZ();
         switch (phase) {
             case ARRIVE: {
-                // scripted S-curve: start (70 seaward, 120 along-shore before) -> on the berth line, 45 before the berth, heading along the quay
-                double[] S = {70, -120}, P1 = {70, -62}, P2 = {0, -95}, E = {0, -45};
+                // scripted S-curve kept well seaward of coastal peninsulas
+                double[] S = {92, -130}, P1 = {88, -58}, P2 = {18, -82}, E = {2, -45};
                 double tt = pathT;
                 double sp = 0.34 * (tt > 0.75 ? Mth.clamp((1 - tt) * 4, 0.35, 1) : 1);
                 pathT = Math.min(1.0, pathT + sp / 160.0);
@@ -236,7 +247,7 @@ public class NpcShip extends ShipBase {
             }
             case UNMOOR: {
                 double dist = Math.hypot(getX() - dockX, getZ() - dockZ);
-                setDeltaMovement(lx * 0.3, waterDy(), lz * 0.3);
+                setDeltaMovement(lx * 0.24 + sx * 0.18, waterDy(), lz * 0.24 + sz * 0.18);
                 if (dist > 70) setPhase(DEPART);
                 tickForcing();
                 break;
@@ -323,10 +334,18 @@ public class NpcShip extends ShipBase {
         return false;
     }
 
-    // ---------------------------------------------------------------- forcing the hold
+    // ---------------------------------------------------------------- forcing the hold & walkable interior doors
     @Override public InteractionResult interact(Player player, InteractionHand hand) {
+        if (hand == InteractionHand.MAIN_HAND && !player.isSecondaryUseActive()) {
+            int at = inside.looks(player);
+            if (at <= net.indcomplex.naval.inside.Inside.NOTHING) return inside.use(player, hand, at);
+        }
         if (level().isClientSide) return InteractionResult.SUCCESS;
-        if (!(player instanceof ServerPlayer sp) || !(level() instanceof ServerLevel sl)) return InteractionResult.PASS;
+        if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
+        return forceHold(sp);
+    }
+    public InteractionResult forceHold(ServerPlayer sp) {
+        if (!(level() instanceof ServerLevel sl)) return InteractionResult.PASS;
         if (looted) { sp.displayClientMessage(Component.translatableWithFallback("msg.indcomplex.hold_empty", "The hold has already been cleaned out."), true); return InteractionResult.CONSUME; }
         if (forcing.containsKey(sp.getUUID())) return InteractionResult.CONSUME;
         forcing.put(sp.getUUID(), 100);

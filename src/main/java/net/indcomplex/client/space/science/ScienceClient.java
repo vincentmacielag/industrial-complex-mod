@@ -40,7 +40,7 @@ public final class ScienceClient {
             if (mc.screen instanceof MissionScreen s) s.got(data);
         });
         e.enqueueWork(() -> {
-            TabletApps.add(44, "moonjobs", "Moon", 0xFF4A5A78, () -> new ItemStack(Samples.item(Samples.ROCK_ID)),
+            TabletApps.add(52, "moonjobs", "Moon", 0xFF4A5A78, () -> new ItemStack(Samples.item(Samples.ROCK_ID)),
                     () -> Minecraft.getInstance().setScreen(new MissionScreen()), () -> 0);
             ConsoleViews.register("moonjobs", new Tab());
         });

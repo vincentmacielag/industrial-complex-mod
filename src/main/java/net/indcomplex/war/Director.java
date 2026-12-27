@@ -45,6 +45,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.Container;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
@@ -296,7 +298,7 @@ public final class Director {
             return;
         }
         force(r.level, d, r.center, from); data.setDirty();
-        r.units.clear(); r.down.clear(); r.lastPos.clear(); r.stalled.clear();
+        r.units.clear(); r.down.clear(); r.lastPos.clear(); r.stalled.clear(); r.missing.clear(); r.stuckFar.clear();
         r.kills = 0; r.dropped = 0; r.salvageDropped = 0; r.breaches = 0; r.hold = 0;
         r.waveNo = 1; r.phase = Raid.WAVE; r.waveStart = now;
         boolean crime = r.kind.equals("crime");
@@ -402,28 +404,66 @@ public final class Director {
         }
         if (r.site != null && !r.allied && now - r.waveStart >= 600) allies(r, p);
         int alive = 0; boolean onObjective = false;
+        Entity nearestRaider = null; double nearestDistSq = Double.MAX_VALUE;
         for (UUID id : r.units) {
             if (r.down.contains(id)) continue;
             Entity e = r.level.getEntity(id);
+            if (e == null) {
+                // Missing/despawned/voided entity: give forced chunks 5 seconds to load, then retire so waves never stall on ghosts
+                int miss = r.missing.merge(id, 10, Integer::sum);
+                if (miss >= 100) {
+                    r.down.add(id); r.kills++; r.missing.remove(id);
+                } else {
+                    alive++;
+                }
+                continue;
+            }
+            r.missing.remove(id);
+            if (!e.isAlive() || e.isRemoved()) {
+                r.down.add(id); r.kills++;
+                continue;
+            }
             if (e instanceof TankEntity t && t.isWrecked()) {
                 r.down.add(id); r.kills++;
                 if (r.salvageDropped++ < 4) t.spawnAtLocation(new ItemStack(War.SALVAGE.get(), 8));
                 continue;
             }
             alive++;
-            if (e == null || e instanceof VehicleBase v && (v.getControllingPassenger() != null || v.isStolen() || net.indcomplex.military.Gear.isAircraft(v))) continue;
+            double pDistSq = e.distanceToSqr(p);
+            if (pDistSq < nearestDistSq) { nearestDistSq = pDistSq; nearestRaider = e; }
+            if (e instanceof VehicleBase v && (v.getControllingPassenger() != null || v.isStolen() || net.indcomplex.military.Gear.isAircraft(v))) continue;
             double dx = e.getX() - r.objective.getX() - 0.5, dz = e.getZ() - r.objective.getZ() - 0.5;
             double reach = e instanceof VehicleBase ? 20 : 7;
             if (r.site != null && e instanceof VehicleBase) continue;
             if (dx * dx + dz * dz < reach * reach && Math.abs(e.getY() - r.objective.getY()) < 8 && (r.site == null || clear(r, e))) onObjective = true;
-            else if (now % 100 == 0 && e instanceof Soldier so && so.getTarget() == null) breach(r, so);
+            else if (now % 100 == 0 && e instanceof Soldier so && so.getTarget() == null) {
+                breach(r, so);
+                if (dx * dx + dz * dz > 40 * 40) rescueFarStraggler(r, so);
+            }
+        }
+        // Highlight remaining stragglers with Glowing so players can always find the last raiders
+        if (alive > 0 && (alive <= 8 || now - r.waveStart >= 900) && now % 40 == 0) {
+            for (UUID id : r.units) {
+                if (r.down.contains(id)) continue;
+                Entity e = r.level.getEntity(id);
+                if (e instanceof LivingEntity le && le.isAlive()) {
+                    le.addEffect(new MobEffectInstance(MobEffects.GLOWING, 80, 0, false, false));
+                }
+            }
         }
         if (onObjective && !r.level.getEntitiesOfClass(LivingEntity.class, new net.minecraft.world.phys.AABB(r.objective).inflate(7, 6, 7), e -> e.isAlive() && defender(r.owner, e)).isEmpty())
             onObjective = false;   // contested: a defender on the objective (player or hired guard) stops the clock
         r.hold = onObjective ? r.hold + 10 : Math.max(0, r.hold - 10);
         if (r.hold >= WarConfig.holdTicks()) { lose(r, p, "They held your objective."); return; }
-        if (now % 40 == 0) p.displayClientMessage(Component.literal(r.name + " wave " + r.waveNo + " (stage " + r.stage + "): " + alive + " left"
-                + (r.hold > 0 ? "  |  OBJECTIVE " + r.hold / 20 + "/" + WarConfig.holdTicks() / 20 + " s" : "")).withStyle(r.hold > 0 ? ChatFormatting.RED : ChatFormatting.YELLOW), true);
+        if (now % 40 == 0) {
+            String hint = "";
+            if (nearestRaider != null) {
+                int dist = (int) Math.round(Math.sqrt(nearestDistSq));
+                hint = " · nearest " + compass(p.blockPosition(), nearestRaider.blockPosition()) + " " + dist + "m";
+            }
+            p.displayClientMessage(Component.literal(r.name + " wave " + r.waveNo + " (stage " + r.stage + "): " + alive + " left" + hint
+                    + (r.hold > 0 ? "  |  OBJECTIVE " + r.hold / 20 + "/" + WarConfig.holdTicks() / 20 + " s" : "")).withStyle(r.hold > 0 ? ChatFormatting.RED : ChatFormatting.YELLOW), true);
+        }
         if (alive == 0 || now - r.waveStart >= WarConfig.waveTicks()) waveOver(r, p, now, alive == 0 || r.kills * 2 >= r.units.size());
     }
 
@@ -435,6 +475,31 @@ public final class Director {
             if (!at.equals(r.objective) && r.level.getBlockState(at).is(Compounds.FORTIFICATION)) return false;
         }
         return true;
+    }
+
+    /** Relocates a distant raider trapped in trees/caves/water >40m out onto clean ground along its approach angle. */
+    private static void rescueFarStraggler(Raid r, Soldier so) {
+        int ticks = r.stuckFar.merge(so.getUUID(), 1, Integer::sum);
+        if (ticks < 3) return;
+        Vec3 last = r.lastPos.get(so.getUUID());
+        if (last != null && last.distanceToSqr(so.position()) > 9.0) {
+            r.stuckFar.remove(so.getUUID());
+            return;
+        }
+        double ang = Math.atan2(so.getZ() - r.objective.getZ(), so.getX() - r.objective.getX());
+        for (int tries = 0; tries < 6; tries++) {
+            double a = ang + (tries - 2.5) * 0.25;
+            int x = r.objective.getX() + (int) Math.round(Math.cos(a) * 42.0);
+            int z = r.objective.getZ() + (int) Math.round(Math.sin(a) * 42.0);
+            if (!r.level.hasChunk(x >> 4, z >> 4)) continue;
+            int y = r.level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+            BlockPos p = new BlockPos(x, y, z);
+            if (!r.level.getFluidState(p).isEmpty() || !r.level.getFluidState(p.below()).isEmpty()) continue;
+            if (!r.level.getBlockState(p.below()).isSolid() || !r.level.getBlockState(p).canBeReplaced() || !r.level.getBlockState(p.above()).canBeReplaced()) continue;
+            so.teleportTo(x + 0.5, y + 0.1, z + 0.5);
+            r.stuckFar.remove(so.getUUID());
+            return;
+        }
     }
 
     private static void breach(Raid r, Soldier so) {
@@ -503,7 +568,7 @@ public final class Director {
         if (from == null) { r.phaseEnd = now + 100; return; }   // water or cliffs that way: try another direction shortly
         WarData data = WarData.get(r.level.getServer()); WarData.P d = data.of(r.owner);
         force(r.level, d, r.center, from); data.setDirty();
-        r.units.clear(); r.down.clear(); r.lastPos.clear(); r.stalled.clear();
+        r.units.clear(); r.down.clear(); r.lastPos.clear(); r.stalled.clear(); r.missing.clear(); r.stuckFar.clear();
         r.kills = 0; r.dropped = 0; r.salvageDropped = 0; r.breaches = 0; r.hold = 0;
         r.waveNo++; r.phase = Raid.WAVE; r.waveStart = now;
         boolean crime = r.kind.equals("crime");
@@ -557,6 +622,25 @@ public final class Director {
     private static void vehicle(Raid r, EntityType<? extends VehicleBase> type, String nation, BlockPos from, int height, Random rnd) {
         VehicleBase v = type.create(r.level);
         if (v == null) return;
+        if (!r.kind.equals("crime")) {
+            boolean east = net.indcomplex.factions.Sides.defaultBloc(nation) < 0;
+            String mid = "";
+            if (type == Vehicles.APC.get()) {
+                int roll = rnd.nextInt(3);
+                mid = east ? (roll == 0 ? "ifv_e" : roll == 1 ? "mrap_e" : "carrier_e")
+                           : (roll == 0 ? "ifv_w" : roll == 1 ? "mrap_w" : "shorad_w");
+            } else if (type == Vehicles.JET.get()) {
+                mid = east ? (rnd.nextBoolean() ? "jet_medium_e" : "jet_light_e") : "jet_light_w";
+            } else if (type == Vehicles.ATTACK_HELI.get() && east) {
+                mid = "heli_attack_e";
+            } else if (type == Vehicles.TRANSPORT_HELI.get() && east) {
+                mid = "heli_transport_e";
+            }
+            if (!mid.isEmpty()) {
+                v.addTag((type == Vehicles.APC.get() ? "indc_ground:" : "indc_air:") + mid);
+                v.setModelId(mid);
+            }
+        }
         BlockPos at = near(r.level, from, rnd, 8).above(height);
         float yaw = (float) Math.toDegrees(Math.atan2(-(r.center.getX() - at.getX()), r.center.getZ() - at.getZ()));
         v.moveTo(at.getX() + 0.5, at.getY() + 0.2, at.getZ() + 0.5, yaw, 0);
@@ -570,6 +654,10 @@ public final class Director {
     private static void tank(Raid r, String nation, BlockPos from, Random rnd) {
         TankEntity t = Tank.TANK.get().create(r.level);
         if (t == null) return;
+        if (!r.kind.equals("crime") && net.indcomplex.factions.Sides.defaultBloc(nation) < 0) {
+            t.addTag("indc_ground:tank_e");
+            t.setModelId("tank_e");
+        }
         BlockPos at = near(r.level, from, rnd, 8);
         t.moveTo(at.getX() + 0.5, at.getY() + 0.2, at.getZ() + 0.5, 0, 0);
         t.makeNpc(nation, true, r.objective);

@@ -176,6 +176,7 @@ final class LandScreen extends FitScreen {
             if (Math.abs(vx) <= span && Math.abs(vz) <= span) names.add(new net.indcomplex.map.MapPaint.Name(gx(0), gz(0), "Spawn", 1));
             for (var n : net.indcomplex.map.MapPaint.names(names, font::width, ox, oy, ox + VIEW, oy + VIEW))
                 g.drawString(font, n.line(), n.x(), n.y(), 0xFFFFFFFF, true);
+            drawCountryBanners(g, ox, oy);
         }
         for (Tag t : state.getList("mine", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), 0x6622C55E, 0xFF22C55E);
         if (quote != null) for (Tag t : quote.getList("near", Tag.TAG_COMPOUND)) box(g, Area.fromTag((CompoundTag) t), 0x66EF4444, 0xFFEF4444);
@@ -197,6 +198,9 @@ final class LandScreen extends FitScreen {
         var said = say.isEmpty() ? java.util.List.<net.minecraft.util.FormattedCharSequence>of() : font.split(Component.literal(say), PW);
         int end = y + (more ? LandLayout.BOTTOM : LandLayout.SAID), limit = said.isEmpty() ? end : end - said.size() * 9 - 3;
         ty = text(g, size.side + " x " + size.side + " at " + sq.x0() + ", " + sq.z0(), tx, ty, 0xFFCBD5E1, limit);
+        String natId = map != null && !state.getBoolean("nomap") ? map.nationAt(sx, sz) : "";
+        String natLine = countryBanner(natId, quote != null ? quote.getString("country") : "");
+        ty = text(g, "Country: " + natLine, tx, ty, countryColor(natId), limit);
         if (quote != null && more) {
             ty = text(g, quote.getString("fits"), tx, ty, 0xFF86EFAC, limit);
             ty = text(g, quote.getString("kinds"), tx, ty, 0xFFCBD5E1, limit);
@@ -227,6 +231,52 @@ final class LandScreen extends FitScreen {
         if (y + lines.size() * 9 > limit) return y;
         for (var l : lines) { g.drawString(font, l, x, y, color, false); y += 9; }
         return y + 3;
+    }
+
+    private void drawCountryBanners(GuiGraphics g, int ox, int oy) {
+        if (map == null || map.sites == null) return;
+        java.util.Map<String, double[]> centers = new java.util.HashMap<>();
+        for (var s : map.sites) {
+            if (s.nation() == null || s.nation().isEmpty() || s.nation().equals("dust_reckoning")) continue;
+            if (!s.kind().equals("capital")) continue;
+            centers.put(s.nation(), new double[]{s.x(), s.z(), 1.0});
+        }
+        for (var e : centers.entrySet()) {
+            String id = e.getKey(); double[] acc = e.getValue();
+            int px = gx(acc[0] / acc[2]), pz = gz(acc[1] / acc[2]) - 10;
+            if (px < ox - 50 || px > ox + VIEW + 50 || pz < oy - 12 || pz > oy + VIEW + 12) continue;
+            String label = shortCountry(id) + " [" + blocShort(id) + "]";
+            int tw = font.width(label);
+            int col = countryColor(id);
+            g.fill(px - tw / 2 - 3, pz - 1, px + tw / 2 + 3, pz + 9, 0xCC0A1018);
+            g.renderOutline(px - tw / 2 - 3, pz - 1, tw + 6, 10, (col & 0x00FFFFFF) | 0xAA000000);
+            g.drawString(font, label, px - tw / 2, pz, col, true);
+        }
+    }
+    private static String shortCountry(String id) {
+        var n = net.indcomplex.factions.Nation.get(id);
+        if (n != null && n.name() != null && !n.name().isEmpty()) return n.name().toUpperCase(java.util.Locale.ROOT);
+        return id.replace('_', ' ').toUpperCase(java.util.Locale.ROOT);
+    }
+    private static String blocShort(String id) {
+        if ("valemont".equals(id)) return "WEST · US";
+        return switch (net.indcomplex.factions.FactionDoctrine.of(id)) {
+            case WESTERN -> "WEST"; case EASTERN -> "EAST"; case MIDDLE -> "MID";
+        };
+    }
+    private static String countryBanner(String id, String fallback) {
+        if (id != null && !id.isEmpty()) {
+            var n = net.indcomplex.factions.Nation.get(id);
+            String name = n != null && n.name() != null && !n.name().isEmpty() ? n.name() : id.replace('_', ' ');
+            return name + " [" + blocShort(id) + "]";
+        }
+        return fallback != null && !fallback.isEmpty() ? fallback : "International / Open Territory";
+    }
+    private static int countryColor(String id) {
+        if (id == null || id.isEmpty()) return 0xFF94A3B8;
+        return switch (net.indcomplex.factions.FactionDoctrine.of(id)) {
+            case WESTERN -> 0xFF38BDF8; case EASTERN -> 0xFFF87171; case MIDDLE -> 0xFFFBBF24;
+        };
     }
 
     private boolean onMap(double mx, double my) { return mx >= left() + MX && my >= top() + MY && mx < left() + MX + VIEW && my < top() + MY + VIEW; }

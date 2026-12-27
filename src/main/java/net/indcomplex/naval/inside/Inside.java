@@ -12,6 +12,7 @@ import net.indcomplex.naval.DeckPhysics;
 import net.indcomplex.naval.FleetGeo;
 import net.indcomplex.naval.FleetShip;
 import net.indcomplex.naval.InsideHook;
+import net.indcomplex.naval.ShipBase;
 import net.indcomplex.naval.ShipGeo;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -36,10 +37,11 @@ import java.util.Map;
 public final class Inside {
     /** Answers of {@link #looks}: not our business / nothing to use here / door bit n = DOOR - n / station n = STATION - n. */
     public static final int PASS = Integer.MIN_VALUE, NOTHING = -99, DOOR = -100, STATION = -200;
-    private static final double REACH = 4.5;
+    private static final double REACH = 5.0;
     static final int OPEN_TICKS = 100;
 
-    public final FleetShip ship;
+    public final ShipBase ship;
+    public FleetShip fleetShip() { return ship instanceof FleetShip f ? f : null; }
     public final InsideStations stations = new InsideStations(this);
     private final int[] shutIn = new int[64];
     /** Client: how far each door stands open, 0..1, now and one tick ago. */
@@ -51,10 +53,15 @@ public final class Inside {
     private static final class Spot { double x, y, z; boolean ground; int tick; }
     private final Map<Integer, Spot> last = new HashMap<>();
 
-    public Inside(FleetShip s) { ship = s; }
+    public Inside(ShipBase s) { ship = s; }
 
     /** The room plan with its boxes, or null when there are no rooms (now). */
-    public InsideSolids solids() { return InsideSolids.of(ship.fleet()); }
+    public InsideSolids solids() {
+        FleetShip f = fleetShip();
+        if (f != null) return InsideSolids.of(f.fleet());
+        ShipGeo g = ship.geo();
+        return g == null ? null : g.inside;
+    }
     public boolean on() { return solids() != null; }
     public InsidePlan plan() { InsideSolids s = solids(); return s == null ? null : s.plan; }
 
@@ -65,7 +72,9 @@ public final class Inside {
     }
     /** The roller door or bay of the ship's own data that fills this opening, -1 = none. */
     public int roller(InsidePlan.Door d) {
-        List<FleetGeo.Door> l = ship.fleet().doors;
+        FleetShip f = fleetShip();
+        if (f == null) return -1;
+        List<FleetGeo.Door> l = f.fleet().doors;
         for (int i = 0; i < l.size(); i++) if (InsideSolids.meets(d.hole(), l.get(i).box())) return i;
         return -1;
     }
@@ -112,6 +121,8 @@ public final class Inside {
         put(e, p, (r & InsideSolids.STAND) != 0);
         return (r & InsideSolids.STAND) != 0;
     }
+    /** Clears cached motion history for an entity (used on teleport/test placement). */
+    void forget(Entity e) { last.remove(e.getId()); }
     public void put(Entity e, double[] p, boolean ground) {
         Spot a = last.computeIfAbsent(e.getId(), k -> new Spot());
         a.x = p[0]; a.y = p[1]; a.z = p[2]; a.ground = ground; a.tick = ship.tickCount;
@@ -155,19 +166,19 @@ public final class Inside {
         Vec3 ea = DeckPhysics.local(ship, pl.getEyePosition()), eb = DeckPhysics.local(ship, pl.getEyePosition().add(pl.getViewVector(1).scale(REACH)));
         double[] a = {ea.x, ea.y, ea.z}, b = {eb.x, eb.y, eb.z};
         boolean in = pl.getVehicle() != ship && s.plan.roomAt(a[0], a[1], a[2]) >= 0;
-        if (Math.abs(a[2]) > ship.fleet().length / 2 + 6) return PASS;
+        if (Math.abs(a[2]) > ship.insideLength() / 2 + 6) return PASS;
         double wall = InsideSolids.ray(near(s, a[2]), a, b), best = 2;
         int hit = in ? NOTHING : PASS;
         for (InsidePlan.Door d : s.plan.closing) {
-            double t = InsideSolids.ray(grown(d.hole(), 0.08f), a, b);
+            double t = InsideSolids.ray(grown(d.hole(), 0.14f), a, b);
             if (t < 0 && open(d)) t = InsideSolids.ray(leaf(s.plan, d), a, b);
-            if (t >= 0 && t < best && t <= wall + 0.05) { best = t; hit = DOOR - d.bit(); }
+            if (t >= 0 && t < best && t <= wall + 0.08) { best = t; hit = DOOR - d.bit(); }
         }
         for (InsidePlan.Station q : s.plan.stations) {
             if (q.room() < 0 == in) continue;
-            float r = 0.4f;
+            float r = 0.55f;
             double t = InsideSolids.ray(new float[]{q.x() - r, q.y() - r, q.z() - r, q.x() + r, q.y() + r, q.z() + r}, a, b);
-            if (t >= 0 && t < best && t <= wall + 0.16) { best = t; hit = STATION - q.index(); }
+            if (t >= 0 && t < best && t <= wall + 0.22) { best = t; hit = STATION - q.index(); }
         }
         if (in) for (InsidePlan.Door d : s.plan.doors) if (d.type().equals("big") && roller(d) >= 0) {
             double t = InsideSolids.ray(grown(d.hole(), 0.1f), a, b);
@@ -241,11 +252,12 @@ public final class Inside {
             long open = ship.inDoors();
             if (!held) for (InsidePlan.Door d : s.plan.closing) if ((open >> d.bit() & 1) == 1 && --shutIn[d.bit()] <= 0) set(d, false);
             stations.tick();
-            if (ship.tickCount % 20 == 0) {
-                int bits = InsideHook.crew(ship);
-                if (ship.crewVis() != bits) ship.crewVis(bits);
-                long crew = (long) (bits & 15) << InsidePlan.CREW, now = ship.inDoors();
-                if ((now & 15L << InsidePlan.CREW) != crew) ship.inDoors(now & ~(15L << InsidePlan.CREW) | crew);
+            if (ship.tickCount % 20 == 0 && fleetShip() != null) {
+                FleetShip f = fleetShip();
+                int bits = InsideHook.crew(f);
+                if (f.crewVis() != bits) f.crewVis(bits);
+                long crew = (long) (bits & 15) << InsidePlan.CREW, now = f.inDoors();
+                if ((now & 15L << InsidePlan.CREW) != crew) f.inDoors(now & ~(15L << InsidePlan.CREW) | crew);
                 InsidePeople.aboard(this);
             }
         }

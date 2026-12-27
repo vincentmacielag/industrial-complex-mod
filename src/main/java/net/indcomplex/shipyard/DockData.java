@@ -45,6 +45,8 @@ public class DockData extends SavedData {
         // 043 yard: below
         /** the country's order this ship is built for (contract id), 0 = none */
         public int deal;
+        /** permanent nuclear submarine faction lock: 0 = NONE, 1 = WEST (US/NATO), -1 = EAST (Russia/PLAN) */
+        public int subBloc;
         /** yard people only warships need: trade id -> count */
         public final Map<String, Integer> crew = new LinkedHashMap<>();
         public int shape;                     // ShipModel shape the project was started with; 0 = from before the number
@@ -120,6 +122,7 @@ public class DockData extends SavedData {
             CompoundTag x = new CompoundTag(); for (var q : s.extras.entrySet()) x.putInt(q.getKey(), q.getValue()); c.put("extras", x);
             c.put("paid", write(s.paid)); c.put("back", write(s.back));
             if (s.deal != 0) c.putInt("deal", s.deal);
+            if (s.subBloc != 0) c.putInt("subBloc", s.subBloc);
             if (!s.crew.isEmpty()) { CompoundTag cr = new CompoundTag(); s.crew.forEach(cr::putInt); c.put("crew", cr); }
             l.add(c);
         }
@@ -140,6 +143,7 @@ public class DockData extends SavedData {
             if (c.contains("paid")) read(c.getCompound("paid"), s.paid); else rebuildPaid(s);
             read(c.getCompound("back"), s.back);
             s.deal = c.getInt("deal");
+            s.subBloc = c.getInt("subBloc");
             CompoundTag cr = c.getCompound("crew"); for (String k : cr.getAllKeys()) s.crew.put(k, cr.getInt(k));
             d.docks.put(c.getString("id"), s);
         }

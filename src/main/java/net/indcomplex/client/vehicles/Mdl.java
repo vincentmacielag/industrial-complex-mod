@@ -158,10 +158,6 @@ final class Mdl {
             r.pop();
         }
         r.pop();
-        if (spool > 0.5f) {
-            r.sprite(GLASS).tint(((int) (Math.min(1, (spool - 0.5f) * 2f) * 64) << 24) | 0x20242C).cylinder(1, 0, y - 0.4f, z, len, 0.3f, 28);
-            r.noTint();
-        }
     }
     static void tailRotor(RenderCtx r, float rot, float x, float y, float z, float len) {
         if (cur != null && cur.hasDmg(net.indcomplex.vehicles2.V2.TAIL)) {

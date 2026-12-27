@@ -29,6 +29,8 @@ final class Raid {
     final Set<UUID> down = new HashSet<>();
     final Map<UUID, Vec3> lastPos = new HashMap<>();
     final Map<UUID, Integer> stalled = new HashMap<>();
+    final Map<UUID, Integer> missing = new HashMap<>();
+    final Map<UUID, Integer> stuckFar = new HashMap<>();
     int kills, salvageDropped, breaches, dropped;
     Facilities.Facility site;
     int strength, spawnFails;
