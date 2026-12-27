@@ -1,0 +1,124 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The player's side of the desktop CNC machines and the display stands: it cuts along with the server and draws them.
+
+/// Chips fly this far away at most, in blocks.
+const CHIP_REACH: f64 = 24.0
+/// How long the sound of a turning spindle lasts.
+const SPINDLE_SECONDS: f64 = 2.5
+
+fn bench_color(material: str) -> u32 { (ic_work.material_color(material).to_u32() << 8) | 0xFF }
+
+/// Length and diameter of a turned piece, or the three sides of a milled one.
+fn piece_size(b: ic_lab.Bench) -> [f32; 3] {
+    match b.piece {
+        .Turned { shape } => {
+            if b.seen.what != ic_lab.IS_STAND { return [shape.l.to_f32(), shape.d.to_f32(), 0.0f32] }
+            let widest: f64 = 0.5
+            for i in 0..shape.piece_slices() { if shape.outer[i] - shape.inner[i] > 0.01 { widest = std.num.max(widest, shape.outer[i]) } }
+            let long = if shape.parted() { shape.cutoff_at } else { shape.l }
+            [std.num.max(0.5, long).to_f32(), (widest * 2.0).to_f32(), 0.0f32]
+        },
+        .Milled { shape } => [shape.sx.to_f32(), shape.sy.to_f32(), shape.sz.to_f32()],
+        .None => if b.seen.what == ic_lab.IS_MILL { [80.0f32, 50.0f32, 10.0f32] } else { [60.0f32, 30.0f32, 0.0f32] },
+    }
+}
+
+fn turned_shape(p: ic_work.LatheProfile, slices: u64, s: f32) -> ic_mesh.Geometry { ic_mesh.turned_piece(p.outer, p.inner, p.l, slices, s) }
+
+/// The shape of the piece as it is now, as large as it is drawn there.
+fn shape_of(b: ic_lab.Bench) -> Option<ic_mesh.Geometry> {
+    if b.sim is .Some(sim) {
+        if sim.kind == ic_work.CNC_LATHE { return .Some(turned_shape(sim.lathe, 96, ic_mesh.lathe_scale(sim.lathe.l.to_f32(), sim.lathe.d.to_f32()))) }
+        let size: [f32; 3] = [sim.mill.sx.to_f32(), sim.mill.sy.to_f32(), sim.mill.sz.to_f32()]
+        let s = ic_mesh.mill_scale(size)
+        return .Some(ic_mesh.milled(sim.mill.top, size, s, ic_mesh.mill_height_scale(size[2], s)))
+    }
+    let size = piece_size(b)
+    let stand = b.seen.what == ic_lab.IS_STAND
+    match b.piece {
+        .Turned { shape } => .Some(if stand { turned_shape(shape, shape.piece_slices(), ic_mesh.stand_scale(size)) } else { turned_shape(shape, 96, ic_mesh.lathe_scale(size[0], size[1])) }),
+        .Milled { shape } => {
+            let s = if stand { ic_mesh.stand_scale(size) } else { ic_mesh.mill_scale(size) }
+            .Some(ic_mesh.milled(shape.top, size, s, if stand { ic_mesh.stand_height_scale(size) } else { ic_mesh.mill_height_scale(size[2], s) }))
+        },
+        .None => .None,
+    }
+}
+
+fn bench_look(b: ic_lab.Bench, now: f64) -> ic_mesh.Bench {
+    let kind: ic_mesh.BenchKind = match b.seen.what { 0 => .Lathe, 1 => .Mill, _ => .Stand }
+    let out = ic_mesh.Bench { kind: kind, x: b.seen.x, y: b.seen.y, z: b.seen.z, face: b.seen.face, size: piece_size(b), tool: .None, tool_radius: 0.0f32,
+        spinning: false, piece: b.mesh, tint: bench_color(b.seen.material), now: now }
+    if b.sim is .Some(sim) {
+        out.size = if sim.kind == ic_work.CNC_LATHE { [sim.lathe.l.to_f32(), sim.lathe.d.to_f32(), 0.0f32] } else { [sim.mill.sx.to_f32(), sim.mill.sy.to_f32(), sim.mill.sz.to_f32()] }
+        out.tool = .Some([sim.cx.to_f32(), sim.cy.to_f32(), sim.cz.to_f32()])
+        out.tool_radius = sim.tool_radius().to_f32()
+        out.spinning = sim.last_spindle
+    }
+    out
+}
+
+/// Draws all of them, with the words on their screens and name plates.
+fn draw_benches(mut c: Client, mut draw: ic_mesh.Draw, now: f64) needs { marrow.Gpu, marrow.WorldRead } {
+    if c.benches.list.len() == 0 { return }
+    let all: Vec<ic_mesh.Bench> = []
+    for i in 0..c.benches.list.len() {
+        c.benches.list[i].run(now)
+        if c.benches.list[i].stale && draw.has_benches() {
+            c.benches.list[i].stale = false
+            match shape_of(c.benches.list[i]) {
+                .Some(shape) => c.benches.list[i].mesh = draw.piece(c.benches.list[i].id, shape),
+                .None => c.benches.list[i].mesh = 0,
+            }
+        }
+        all.push(bench_look(c.benches.list[i], now))
+    }
+    draw.benches(all)
+    for i in 0..all.len() {
+        let b = c.benches.list[i]
+        if b.seen.what == ic_lab.IS_STAND {
+            if b.seen.name.len() == 0 { continue }
+            let wide = std.num.max(1.0f32, ic_host.world_text_width(b.seen.name))
+            let size = std.num.min(0.0045f32, 0.5f32 / wide)
+            ic_host.world_text(b.seen.name, all[i].in_world([8.0f32, 2.3f32, 14.45f32]), all[i].front(), size, 0x202428FF, true, false)
+        } else {
+            let (first, second) = b.screen()
+            ic_host.world_text(first, all[i].in_world([9.6f32, 2.3f32, 16.12f32]), all[i].front(), 0.0043f32, 0xB0FFC8FF, false, true)
+            ic_host.world_text(second, all[i].in_world([9.6f32, 1.5f32, 16.12f32]), all[i].front(), 0.0043f32, 0x70D0F0FF, false, true)
+        }
+    }
+}
+
+/// Chips where a tool cuts, each tick.
+fn bench_chips(c: Client, now: f64, eye: (f64, f64, f64)) needs { marrow.Gpu } {
+    for i in 0..c.benches.list.len() {
+        let b = c.benches.list[i]
+        let .Some(sim) = b.sim else { continue }
+        if !sim.last_cutting || !sim.last_spindle { continue }
+        let look = bench_look(b, now)
+        let (x, y, z) = look.in_world(look.tip())
+        if (x - eye.0) * (x - eye.0) + (y - eye.1) * (y - eye.1) + (z - eye.2) * (z - eye.2) > CHIP_REACH * CHIP_REACH { continue }
+        let item = if b.seen.material == "copper" || b.seen.material == "iron" { "minecraft:${b.seen.material}_ingot" } else { "indcomplex:${b.seen.material}_ingot" }
+        // Any quick numbers will do for the way they fly.
+        let turn = now * 37.0 + i.to_f64()
+        for k in 0..2 { ic_host.item_chip(item, x, y, z, std.f64.sin(turn + k.to_f64() * 2.4) * 0.06, 0.05 + 0.05 * std.f64.sin(turn * 1.7), std.f64.cos(turn + k.to_f64() * 2.4) * 0.06) }
+        if (now * 20.0).to_i64() % 4 == 0 { ic_host.spark(x, y, z, std.f64.sin(turn) * 0.1, 0.05, std.f64.cos(turn) * 0.1) }
+    }
+}
+
+/// Whether a spindle turns near enough to be heard, and where the nearest one is.
+fn spindle_near(c: Client, eye: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+    let best: Option<(f64, f64, f64)> = .None
+    let least: f64 = 16.0 * 16.0
+    for b in c.benches.list {
+        if b.sim is .None { continue }
+        let at = (b.seen.x.to_f64() + 0.5, b.seen.y.to_f64() + 0.5, b.seen.z.to_f64() + 0.5)
+        let far = (at.0 - eye.0) * (at.0 - eye.0) + (at.1 - eye.1) * (at.1 - eye.1) + (at.2 - eye.2) * (at.2 - eye.2)
+        if far < least {
+            least = far
+            best = .Some(at)
+        }
+    }
+    best
+}

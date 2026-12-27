@@ -1,0 +1,188 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// New railway lines: a way is looked for over the land, then both stations and the line are built, one line after the other.
+
+/// How long a tick may look at land for a line or a highway. A look at land nobody has been to takes milliseconds, so a tick
+/// stops after the look that uses up its time, and the next one goes on from there.
+const LAND_NS: u64 = 3000000
+/// No tick looks more often than this, however quick it goes.
+const LAND_LOOKS: u64 = 256
+/// A tick has done enough at a line or station after so many looks at the world and changes in it: 1.2 to 1.4 thousandths of a
+/// millisecond each.
+const WORK_ROOM: u64 = 1000
+/// So many blocks are asked for by their names in a tick, before the work begins.
+const NAMES_AT_ONCE: u64 = 8
+/// Two stations and their level ends need this much.
+const SHORTEST_LINE: f64 = 600.0
+/// Lines stay this far from the middle of a town.
+const TOWN_ROOM: i64 = 84
+/// And from the ground of a place in an ordinary world.
+const TWIN_ROOM: i64 = 4
+const ROAD_BLOCKS: [str; 7] = ["minecraft:cobblestone", "minecraft:stone_bricks", "minecraft:mossy_cobblestone", "minecraft:dirt_path", "minecraft:coarse_dirt",
+    "minecraft:cobblestone_slab", "minecraft:stone_brick_slab"]
+
+/// Neither look loads a chunk: land nobody is near is asked of the rule that makes it.
+layer Terrain.World: ic_rail.Terrain needs { marrow.WorldRead } {
+    fn height(x: i64, z: i64) -> i64 { ic_host.land_height(0, x.to_i32(), z.to_i32()).to_i64() }
+}
+
+layer Plot.World: ic_rail.Plot needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    fn column(x: i64, low: i64, z: i64) -> Vec<u32> {
+        let out = Vec.filled<u32>(32, 0)
+        let _ = ic_host.get_blocks(0, x.to_i32(), low.to_i32(), z.to_i32(), 1, 32, mut out.view_of_mut())
+        out
+    }
+    fn put(x: i64, y: i64, z: i64, state: u32) -> () { ic_host.put_state(0, x.to_i32(), y.to_i32(), z.to_i32(), state) }
+    fn floor(x: i64, z: i64) -> i64 { ic_host.land_height(0, x.to_i32(), z.to_i32()).to_i64() - 1 }
+    fn matter(state: u32) -> ic_rail.Matter { rail_matter(state) }
+    fn number(name: str) -> u32 { ic_host.state_like(name) ?? 0 }
+}
+
+fn rail_matter(state: u32) -> ic_rail.Matter needs { marrow.Data, marrow.WorldRead } {
+    let m = ic_host.matter(state)
+    if m.air { return .Air }
+    let block = bare_block(ic_host.state_name(state))
+    if ic_host.has_tag(block, "minecraft:leaves") || ic_host.has_tag(block, "minecraft:logs") { return .Tree }
+    if m.loose { return .Loose }
+    for road in ROAD_BLOCKS { if block == road { return .Road } }
+    .Other
+}
+
+/// Starts to plan a line between two places; says what comes of it.
+fn plan_line(mut g: Game, from: ic_rail.Stop, to: ic_rail.Stop) -> str needs { marrow.WorldRead } {
+    if g.rails.plan is .Some(_) || g.rails.net.lines.any({ l => !l.runs() }) { return "Another line is still being built." }
+    if ic_core.hypot((to.x - from.x).to_f64(), (to.z - from.z).to_f64()) < SHORTEST_LINE { return "A line needs at least ${nearest(SHORTEST_LINE)} metres." }
+    begin_line(mut g, from, to)
+    g.rails.said.clone()
+}
+
+/// Lets a way be looked for that keeps off everything that stands or belongs to somebody.
+fn begin_line(mut g: Game, from: ic_rail.Stop, to: ic_rail.Stop) needs { marrow.WorldRead } {
+    let kept: Vec<ic_rail.Tract> = []
+    if g.realty.open { for s in g.realty.map.sites { kept.push(ic_rail.Tract.around(s.x, s.z, TOWN_ROOM)) } }
+    // a station stands on such land itself, and its line leaves it
+    for t in g.built.twins { for b in t.boxes { if !b.has(from.x, from.z) && !b.has(to.x, to.z) { kept.push(tract_of(b.grow(TWIN_ROOM))) } } }
+    for d in g.realty.land.deeds { kept.push(tract_of(d.area)) }
+    for j in g.build.firms.jobs { kept.push(tract_of(j.area)) }
+    let name = "${from.name} - ${to.name}"
+    g.rails.plan = .Some(ic_rail.Plan.new(mut g.rails.net, name, from, to, ic_host.sea_level(0).to_i64(), move kept))
+    g.rails.toil = Toil {}
+    g.rails.said = "A way for $name is being looked for."
+}
+
+fn tract_of(a: ic_site.Area) -> ic_rail.Tract { ic_rail.Tract { x0: a.x0, z0: a.z0, x1: a.x1, z1: a.z1 } }
+
+/// What planning a line took: its ticks and steps, and in nanoseconds all of it, the longest tick and the longest step.
+struct Toil { ticks: u64 = 0, steps: u64 = 0, all: u64 = 0, tick: u64 = 0, step: u64 = 0 }
+
+fn Toil.told(t: Toil) -> str { "${t.ticks} ticks, ${t.steps} steps, ${t.all / 1000} us, longest tick ${t.tick / 1000} us, longest step ${t.step / 1000} us" }
+
+/// Goes on with a plan until this tick's time is used up.
+fn find_way(mut g: Game, move plan: ic_rail.Plan) needs { marrow.Core, marrow.WorldRead } {
+    let begun = ic_host.clock_ns()
+    let last = begun
+    g.rails.toil.ticks += 1
+    let come: ic_rail.Planned = .Going
+    for _ in 0..LAND_LOOKS {
+        come = provide { Terrain.World } { plan.step(mut g.rails.net, 1) }
+        let now = ic_host.clock_ns()
+        g.rails.toil.steps += 1
+        g.rails.toil.step = std.num.max(g.rails.toil.step, now - last)
+        last = now
+        if !(come is .Going) || now - begun >= LAND_NS { break }
+    }
+    g.rails.toil.all += last - begun
+    g.rails.toil.tick = std.num.max(g.rails.toil.tick, last - begun)
+    if !(come is .Going) { ic_host.log("rail: ${plan.name} planned in ${g.rails.toil.told()}") }
+    match come {
+        .Going => g.rails.plan = .Some(plan),
+        .Failed(why) => {
+            g.rails.said = "${plan.name} is not built: $why."
+            if std.mem.take(mut g.rails.link) is .Some(link) { g.rails.tried.push(link.0) }
+        },
+        .Ready(line) => {
+            // what came to stand there meanwhile was not known to the plan, so it is made again
+            if std.mem.take(mut g.rails.link) is .Some(link) && g.built.twins[link.1..].any({ t => t.boxes.any({ b => passes(line.track, b) }) }) { return }
+            g.rails.said = "${plan.name} is being built."
+            g.rails.net.stations.push(plan.a.clone())
+            g.rails.net.stations.push(plan.b.clone())
+            g.rails.net.lines.push(line)
+            g.rails.hands = .None
+            g.rails.laying = ic_rail.Laying.new()
+            g.rails.pad = (0, 0)
+        },
+    }
+}
+
+/// Goes on with the line that is being planned or built.
+fn works_tick(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % NEXT_LINE_TICKS == 7 { next_line(mut g) }
+    // a place in the wild has to be decided on before its land is made, so it comes first
+    if g.rails.plan is .Some(_) && (!g.towns.wild.tries.is_empty() || !g.land_turn()) { return }
+    if std.mem.take(mut g.rails.plan) is .Some(plan) {
+        find_way(mut g, plan)
+        return
+    }
+    let .Some(i) = g.rails.net.lines.find_index({ l => !l.runs() }) else { return }
+    let hands = match std.mem.take(mut g.rails.hands) {
+        .Some(h) => h,
+        .None => {
+            let laying = std.mem.replace(mut g.rails.laying, ic_rail.Laying.new())
+            ic_rail.Works.new(g.rails.net, ic_host.sea_level(0).to_i64(), move laying)
+        },
+    }
+    if provide { Plot.World } { hands.learn(NAMES_AT_ONCE) } && stations_stand(mut g, i, mut hands) { lay_line(mut g, i, mut hands) }
+    if g.rails.net.lines[i].runs() { line_opens(mut g, i) } else { g.rails.hands = .Some(hands) }
+    if g.rails.track != 0 && g.clock % 20 == 0 {
+        let v = g.rails.view(g.rails.net.lines[i].id)
+        g.rails.lay_track(mut g.scene, crowd, i, v)
+    }
+}
+
+/// Builds the two stations of a line, some of it each tick, and then settles one clerk a tick; true once all that is done.
+fn stations_stand(mut g: Game, i: u64, mut hands: ic_rail.Works) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let ends = [g.rails.net.lines[i].a, g.rails.net.lines[i].b]
+    if g.rails.pad.0 >= 4 { return true }
+    if g.rails.pad.0 < 2 {
+        let .Some(k) = g.rails.net.station(ends[g.rails.pad.0]) else { return false }
+        let s = g.rails.net.stations[k].clone()
+        if !g.campus.hold(rail_area(s.pad().grow(2)), g.clock) { return false }
+        if provide { Plot.World } { hands.station(s, g.rails.pad.1, WORK_ROOM) } is .Some(done) {
+            g.rails.pad.1 = done
+            return false
+        }
+        for (x, y, z) in s.lamps() { g.realty.lights.add(SetLight { dim: 0, x: x.to_i32(), y: y.to_i32(), z: z.to_i32() }) }
+        if s.nation != ic_rail.SPAWN {
+            let (x, y, z) = s.sign()
+            ic_host.write_sign(0, x.to_i32(), y.to_i32(), z.to_i32(), ["--- STATION ---", s.name.clone(), if s.nation == "" { "" } else { "(${s.nation})" }, ""])
+        }
+        g.rails.pad = (g.rails.pad.0 + 1, 0)
+        return false
+    }
+    let end = g.rails.net.station(ends[g.rails.pad.0 - 2])
+    g.rails.pad.0 += 1
+    // the spawn town has its clerk
+    if end is .Some(k) && g.rails.net.stations[k].nation != ic_rail.SPAWN {
+        let (x, y, z) = g.rails.net.stations[k].office()
+        let _ = g.folk.settle(ic_people.SpawnSpec { x: x, y: y, z: z, role: "clerk", group: "", nation: g.rails.net.stations[k].nation.clone(), custom_name: "", custom_skin: "",
+            has_home: false, home_x: 0, home_y: 0, home_z: 0, plot: false })
+    }
+    false
+}
+
+fn rail_area(p: ic_rail.Tract) -> ic_site.Area { ic_site.Area { x0: p.x0, z0: p.z0, x1: p.x1, z1: p.z1 } }
+
+fn lay_line(mut g: Game, i: u64, mut hands: ic_rail.Works) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let _ = g.campus.hold(rail_area(g.rails.net.lines[i].next_land(true)), g.clock)
+    if g.campus.hold(rail_area(g.rails.net.lines[i].next_land(false)), g.clock) { provide { Plot.World } { hands.lay(mut g.rails.net.lines[i], WORK_ROOM) } }
+}
+
+fn line_opens(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let name = g.rails.net.lines[i].name.clone()
+    let long = g.rails.net.lines[i].track.len().to_f64() / 1000.0
+    g.rails.said = "$name is open."
+    let .Some(k) = g.rails.net.station(g.rails.net.lines[i].a) else { return }
+    let s = g.rails.net.stations[k].clone()
+    if s.nation == ic_rail.SPAWN { tell_all("§6The first train runs: $name. The station is at the south end of the main street. Buy a ticket at the desk inside.") }
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "rail", headline: "New rail link opens: $name ($long km)", nation: s.nation, flags: 2, x: s.x, y: s.y, z: s.z }, g.trade.market.now)
+}

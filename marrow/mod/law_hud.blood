@@ -1,0 +1,223 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The law and the news on a player's screen: wanted stars, BUSTED, the time in custody, and big stories as they break.
+// The server sends each piece when it changes; the client counts the seconds down by itself.
+
+pub const CH_LAW: str = "indcomplex:law"
+
+@derive(Eq)
+pub enum LawNews {
+    /// Seconds until a star fades, and until the alarm this player set off is over; below how many rows of effect icons.
+    Stars { stars: u8, fade: u16, alarm: u16, rows: u8 }
+    Busted { stars: u8, station: str }
+    /// 0 seconds: a free person.
+    Jail { secs: u16, bail: u32 }
+    Breaking { label: str, headline: str, color: u32 }
+    /// The whole screen goes black and comes back, with a line in the middle.
+    Fade { ticks: u32, text: str }
+}
+
+pub fn law_pack(n: LawNews) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match n {
+        .Stars { stars, fade, alarm, rows } => {
+            out = [0, stars | rows << 4]
+            pack_number(mut out, fade.to_u32())
+            pack_number(mut out, alarm.to_u32())
+        },
+        .Busted { stars, station } => {
+            out = [1, stars]
+            pack_text(mut out, station)
+        },
+        .Jail { secs, bail } => {
+            out = [2, 0]
+            pack_number(mut out, secs.to_u32())
+            pack_number(mut out, bail)
+        },
+        .Breaking { label, headline, color } => {
+            out = [3, 0]
+            pack_number(mut out, color)
+            pack_text(mut out, label)
+            pack_text(mut out, headline)
+        },
+        .Fade { ticks, text } => {
+            out = [4, 0]
+            pack_number(mut out, ticks)
+            pack_text(mut out, text)
+        },
+    }
+    out
+}
+
+fn pack_number(mut out: Vec<u8>, n: u32) { for k in 0..4u32 { out.push((n >> (k * 8) & 255).to_u8()) } }
+
+/// `.None` when the packet makes no sense.
+pub fn law_unpack(raw: [u8]) -> Option<LawNews> {
+    if raw.len() < 3 { return .None }
+    if raw[0] == 1 { return .Some(.Busted { stars: raw[1], station: unpack_text(raw, 2)? }) }
+    if raw.len() < 6 { return .None }
+    let first = std.bytes.load_u32_le(raw, 2)
+    if raw[0] == 3 {
+        let label = unpack_text(raw, 6)?
+        return .Some(.Breaking { label: label, headline: unpack_text(raw, 7 + raw[6].to_u64())?, color: first })
+    }
+    if raw[0] == 4 { return .Some(.Fade { ticks: first, text: unpack_text(raw, 6)? }) }
+    if raw[0] > 4 || raw.len() != 10 || first > 65535 { return .None }
+    let second = std.bytes.load_u32_le(raw, 6)
+    if raw[0] == 2 { return .Some(.Jail { secs: first.to_u16(), bail: second }) }
+    if second > 65535 { return .None }
+    .Some(.Stars { stars: raw[1] & 15, fade: first.to_u16(), alarm: second.to_u16(), rows: raw[1] >> 4 })
+}
+
+// ---- the client's side ----
+
+const BUSTED_SECS: f64 = 7.0
+const STORY_SECS: f64 = 6.5
+const SLIDE_SECS: f64 = 0.35
+const MAX_STORIES: u64 = 4
+/// A row of the game's effect icons.
+const ICON_ROW: f32 = 26.0
+
+/// `start` is 0 until it is on the screen.
+struct Toast { label: str, headline: str, color: u32, start: f64 }
+
+/// Times are seconds of the client's clock.
+pub struct LawView {
+    stars: u8, fade_at: f64, alarm_at: f64, rows: u8
+    busted: u8, busted_until: f64, station: str
+    jailed: bool, free_at: f64, bail: u32
+    stories: Vec<Toast>, rings: bool
+    dark_at: f64 = 0.0, dark: f64 = 0.0, dark_text: str = ""
+}
+
+pub fn LawView.new() -> LawView {
+    LawView { stars: 0, fade_at: 0.0, alarm_at: 0.0, rows: 0, busted: 0, busted_until: 0.0, station: "", jailed: false, free_at: 0.0, bail: 0, stories: [], rings: false }
+}
+
+pub fn LawView.hear(mut v: LawView, n: LawNews, now: f64) {
+    match n {
+        .Stars { stars, fade, alarm, rows } => {
+            v.stars = stars
+            v.rows = rows
+            v.fade_at = now + fade.to_f64()
+            v.alarm_at = now + alarm.to_f64()
+        },
+        .Busted { stars, station } => {
+            v.busted = stars
+            v.station = station.clone()
+            v.busted_until = now + BUSTED_SECS
+        },
+        .Jail { secs, bail } => {
+            v.jailed = secs > 0
+            v.free_at = now + secs.to_f64()
+            v.bail = bail
+        },
+        .Breaking { label, headline, color } => {
+            if v.stories.len() >= MAX_STORIES { return }
+            v.stories.push(Toast { label: label.clone(), headline: headline.clone(), color: color, start: 0.0 })
+            v.rings = true
+        },
+        .Fade { ticks, text } => {
+            v.dark_at = now
+            v.dark = ticks.to_f64() / 20.0
+            v.dark_text = text.clone()
+        },
+    }
+}
+
+fn faded(rgb: u32, a: f32) -> u32 { rgb << 8 | (a * 255.0).to_u32() }
+fn blinks(now: f64, secs: f64) -> bool { (now / secs).to_u64() % 2 == 0 }
+fn centred(text: str, x: f32, y: f32, rgba: u32) needs { marrow.Ui } { ic_host.glyph("", text, x - ic_host.measure(text) / 2.0, y, rgba) }
+
+pub fn LawView.draw(mut v: LawView, now: f64) needs { marrow.Ui } {
+    let (w, h) = ic_host.viewport()
+    if v.stars > 0 { v.draw_stars(w, now) }
+    v.draw_story(w, now)
+    if now < v.busted_until { v.draw_busted(w, h, now) }
+    if v.jailed {
+        let left = std.num.max(v.free_at - now, 0.0).to_u64()
+        let text = "IN CUSTODY  ${left / 60}:${if left % 60 < 10 { "0" } else { "" }}${left % 60}"
+        let half = ic_host.measure(text) / 2.0 + 8.0
+        ic_host.fill(ic_host.box(w / 2.0 - half, 6.0, half * 2.0, 34.0), 0x000000A0)
+        ic_host.fill(ic_host.box(w / 2.0 - half, 6.0, half * 2.0, 2.0), 0xE03040FF)
+        centred(text, w / 2.0, 12.0, 0xFFFFFFFF)
+        centred("Bail $$${v.bail} at the cell intercom - or find another way out", w / 2.0, 25.0, 0xFFD060FF)
+    }
+    let a = v.darkness(now)
+    if a <= 0.0 { return }
+    ic_host.fill(ic_host.box(0.0, 0.0, w, h), faded(0, a))
+    if a > 0.5 { centred(v.dark_text, w / 2.0, std.f32.floor(h / 2.0) - 4.0, faded(0xC8C8C8, (a - 0.5) * 2.0)) }
+}
+
+/// How black the screen is, 0 to 1: a quarter of the time to get there and a quarter to come back.
+fn LawView.darkness(v: LawView, now: f64) -> f32 {
+    if now < v.dark_at || now >= v.dark_at + v.dark { return 0.0 }
+    let t = (now - v.dark_at) / v.dark
+    std.num.min(std.num.min(t, 1.0 - t) * 4.0, 1.0).to_f32()
+}
+
+fn LawView.draw_stars(v: LawView, w: f32, now: f64) needs { marrow.Ui } {
+    let alarm = now < v.alarm_at
+    let flash = alarm && blinks(now, 0.35)
+    let (x, y) = (w - 71.0, 6.0 + v.rows.to_f32() * ICON_ROW)
+    ic_host.fill(ic_host.box(x - 4.0, y - 3.0, 73.0, 28.0), 0x00000099)
+    ic_host.fill(ic_host.box(x - 4.0, y - 3.0, 73.0, 1.0), if flash { 0xFF3030FF } else { 0x6A1A1AFF })
+    ic_host.glyph("", "WANTED", x, y + 14.0, if flash { 0xFF5555FF } else { 0xE8C040FF })
+    for i in 0..5u8 {
+        let on = i < v.stars
+        let key = std.hash.xxh64(if on { "indcomplex:textures/gui/wanted_star.png" } else { "indcomplex:textures/gui/wanted_star_off.png" }, 0)
+        ic_host.tinted(key, 11.0, 11.0, ic_host.box(x + i.to_f32() * 13.0, y, 11.0, 11.0), if on && alarm && !flash { 0xFF8C73FF } else { 0xFFFFFFFF })
+    }
+    if v.fade_at > now {
+        let secs = "${(v.fade_at - now).to_u64()}s"
+        ic_host.glyph("", secs, w - 8.0 - ic_host.measure(secs), y + 14.0, 0xB0B0B0FF)
+    }
+}
+
+fn LawView.draw_busted(v: LawView, w: f32, h: f32, now: f64) needs { marrow.Ui } {
+    let a = std.num.min((v.busted_until - now) / 1.5, 1.0).to_f32()
+    let mid = std.f32.floor(h / 2.0)
+    ic_host.fill(ic_host.box(0.0, 0.0, w, h), faded(0x100008, a * 0.784))
+    ic_host.fill(ic_host.box(0.0, mid - 34.0, w, 68.0), faded(0x701018, a * 0.9))
+    ic_host.fill(ic_host.box(0.0, mid - 36.0, w, 2.0), faded(0xE02030, a))
+    ic_host.fill(ic_host.box(0.0, mid + 34.0, w, 2.0), faded(0x2060F0, a))
+    ic_host.glyph_big("BUSTED", w / 2.0 - ic_host.measure("BUSTED") * 2.0, mid - 22.0, 4.0, faded(0xFFFFFF, a))
+    centred("Wanted level ${v.busted} - loot and stolen goods confiscated", w / 2.0, mid + 12.0, faded(0xFFE0E0, a))
+    centred("Held at ${v.station}", w / 2.0, mid + 24.0, faded(0xC0C8FF, a))
+}
+
+/// The first two lines of a text, broken between words.
+fn two_lines(text: str, wide: f32, long: (str) -> f32) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for word in text.split(" ") {
+        let last = out.len() - 1
+        let more = if out[last] == "" { word.clone() } else { "${out[last]} $word" }
+        if out[last] == "" || long(more) <= wide { out[last] = more } else if out.len() == 2 { return out } else { out.push(word.clone()) }
+    }
+    out
+}
+
+fn LawView.draw_story(mut v: LawView, w: f32, now: f64) needs { marrow.Ui } {
+    if v.rings {
+        v.rings = false
+        ic_host.ring("minecraft:block.note_block.bell", 0.8)
+        ic_host.ring("minecraft:block.note_block.chime", 1.2)
+    }
+    if v.stories.len() > 0 && v.stories[0].start > 0.0 && now - v.stories[0].start > STORY_SECS { let _ = v.stories.try_remove(0) }
+    if v.stories.len() == 0 { return }
+    if v.stories[0].start == 0.0 { v.stories[0].start = now }
+    let age = now - v.stories[0].start
+    let wide = std.num.min(w - 20.0, 300.0)
+    let lines = two_lines(v.stories[0].headline, wide - 16.0, { t => ic_host.measure(t) })
+    let high = 20.0 + lines.len().to_f32() * 10.0
+    let away = 1.0 - std.num.clamp(std.num.min(age, STORY_SECS - age) / SLIDE_SECS, 0.0, 1.0).to_f32()
+    let x = std.f32.floor((w - wide) / 2.0)
+    let y = 26.0 - std.f32.floor(away * away * (high + 30.0))
+    ic_host.fill(ic_host.box(x - 1.0, y - 1.0, wide + 2.0, high + 2.0), 0x000000FF)
+    ic_host.fill(ic_host.box(x, y, wide, high), 0x141922F0)
+    ic_host.fill(ic_host.box(x, y, wide, 11.0), if blinks(now, 0.3) { 0xC81E1EFF } else { 0x9B1717FF })
+    ic_host.glyph("", "BREAKING", x + 5.0, y + 2.0, 0xFFFFFFFF)
+    ic_host.glyph("", v.stories[0].label, x + wide - 5.0 - ic_host.measure(v.stories[0].label), y + 2.0, 0xFFE0E0FF)
+    for i in 0..lines.len() { ic_host.glyph("", lines[i], x + 8.0, y + 15.0 + i.to_f32() * 10.0, 0xE6EAF0FF) }
+    ic_host.fill(ic_host.box(x, y + high - 2.0, wide, 2.0), v.stories[0].color)
+}

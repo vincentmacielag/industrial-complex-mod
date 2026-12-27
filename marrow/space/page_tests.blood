@@ -1,0 +1,266 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn visitor(owner: str, pos: Pos, tab: u32, now: i64) -> Viewer {
+    Viewer {
+        player: 1, person: "p:1", owner: owner.clone(), owner_name: "Orbital", pos, tab, place: .Earth,
+        world: Conditions { now, seed: 5 }, day: now / 24000, now_ms: now * 50,
+    }
+}
+
+/// Presses the button whose words start like this, as a player would: only when it is there and not grey.
+priv fn click(mut space: Space, catalog: Catalog, screen: Screen, who: Viewer, words: str, mut deal: Deal) -> str {
+    for widget in space.page(catalog, screen, who).widgets {
+        if widget is .Button { verb, a, b, label, why, .. } && label.starts_with(words) {
+            if why != "" { return "grey: $why" }
+            return space.act(catalog, screen, who, ic_ui.Action { screen: 1, verb, a, b }, mut deal)
+        }
+    }
+    "no button"
+}
+
+priv fn shows(page: ic_ui.Page, words: str) -> bool {
+    for widget in page.widgets {
+        match widget {
+            .Text { text, .. } => if text.starts_with(words) { return true },
+            .Heading { text } => if text.starts_with(words) { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+test "a Heron is delivered, ordered, built, fuelled, fired, launched and serviced with nothing but the buttons on the screens" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let happened: Vec<(u64, u64)> = []
+        let space = heron_site(catalog, MINE)
+        space.rockets.clear()
+        let stock = whole(catalog.kit(.Heron, .Body))
+        for part in whole(catalog.kit(.Heron, .Upper)) { stock.push(part.clone()) }
+        // every engine is left to Atlas
+        for part in mut stock { if part.item == "rocket_engine" { part.count = 0 } }
+        for item in ["liquid_oxygen", "jet_fuel_barrel"] {
+            stock.push(Part { item: item.clone(), count: 20, grade: .None, bought: false })
+        }
+        for part in whole(catalog.kit(.Heron, .Service)) { stock.push(part.clone()) }
+        let deal = Deal { now: 0, stock, money: 50_000_000, person: .Some(1) }
+        assert space.page(catalog, .Mount, visitor(MINE, HERE, 1, 0)).tabs.len() == 3
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 1, 0), "LAUNCH", mut deal) == "no button"
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 1, 0), "Deliver", mut deal).starts_with("Delivered")
+        // the mount now knows its rocket, whatever tab a click carries
+        assert space.page(catalog, .Mount, visitor(MINE, HERE, 0, 0)).tabs.is_empty()
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 0), "LAUNCH", mut deal).starts_with("grey:")
+        while click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 0), "Order", mut deal) != "no button" {}
+        assert deal.cost > 0
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 0), "Build", mut deal) != "no button"
+        assert space.finish_due(catalog, 10_000).len() == 1
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 10_000), "Load", mut deal).starts_with("Loaded 9")
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 10_000), "Static fire", mut deal) == catalog.say("fire_started", [])
+        fly_out(mut space, catalog, 10_000)
+        assert space.rockets[0].fired
+        // The console says what is at stake and how the last flight went, at each mount.
+        let console = space.page(catalog, .Console, visitor(MINE, HERE, 0, 20_000))
+        assert shows(console, "At stake: booster") && shows(console, "No government job accepted") && shows(console, "Last time: ")
+        assert click(mut space, catalog, .Console, visitor(MINE, HERE, 0, 20_000), "Launch", mut deal) == catalog.say("go_started", [])
+        assert shows(space.page(catalog, .Mount, visitor(MINE, HERE, 0, 20_000)), "T-10 s")
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 20_020), "ABORT", mut deal) == catalog.say("go_stopped", [])
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 30_000), "LAUNCH", mut deal) == catalog.say("go_started", [])
+        let at = space.flights.len() - 1
+        space.flights[at].fault = Fault {}
+        for i in 0..2000 { let _ = space.fly(catalog, 30_000 + i.to_i64(), { _ => false }, { _ => true }, { _ => .Offline }, mut happened) }
+        let live = space.page(catalog, .Console, visitor(MINE, HERE, 0, 32_000))
+        assert shows(live, "T+") && shows(live, "Stage separation")
+        fly_out(mut space, catalog, 32_000)
+        assert click(mut space, catalog, .Mount, visitor(MINE, HERE, 0, 40_000), "Service", mut deal) != "no button"
+        assert space.rockets[0].ready_at > 0
+    }
+}
+
+/// A line of a list or a row whose first words end like this and whose last contain that.
+priv fn lists(page: ic_ui.Page, first: str, last: str) -> bool {
+    for widget in page.widgets {
+        match widget {
+            .List { lines, .. } => for line in lines { if line.cells[0].ends_with(first) && line.cells[1].contains(last) { return true } },
+            .Row { key, value, .. } => if key.ends_with(first) && value.contains(last) { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+test "the screens say what service and repair need, what is loaded and stored, and that a ship called home cannot be stopped" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let owner = "b:orbital"
+        let space = argosy_site(catalog, owner)
+        // The gantry: slots used in the hold, and what the station pays.
+        space.gantries[0].hold.push(Cargo { item: "bread", count: 16 })
+        space.stations.push(Station { owner: owner.clone(), modules: 2 })
+        let gantry = space.page(catalog, .Gantry, visitor(owner, PAD_SITE, 0, 0))
+        assert shows(gantry, "Cargo hold: 1 of 54 slots used.") && shows(gantry, "Station: 2 of 4 modules in orbit, each pays $3,000 a game day with a member online.")
+        assert !shows(gantry, "Station: 2 of 4 modules in orbit, each pays $3,000 a game day with a member online. One module")
+        space.gantries[0].station = true
+        assert shows(space.page(catalog, .Gantry, visitor(owner, PAD_SITE, 0, 0)), "Station: 2 of 4 modules in orbit, each pays $3,000 a game day with a member online. One module is loaded")
+        let deal = no_stock(0)
+        assert space.press_gantry(catalog, 0, 1, .LoadStation, false, mut deal).starts_with("A module is already loaded")
+        // The mount: parts from the player's own hands, and the roof.
+        let carries: Vec<Part> = [Part { item: "valve_stem", count: 3, grade: .None, bought: false }, Part { item: "hydraulic_ram_rod", count: 5, grade: .None, bought: false }]
+        let me = Viewer { carries: carries, ..visitor(owner, HERE, 2, 0) }
+        let whole_site = space.page(catalog, .Mount, me)
+        assert !lists(whole_site, "(service)", "") && !lists(whole_site, "(repair)", "") && !shows(whole_site, "Warning: there is a roof")
+        space.rockets[0].state = .NeedsService
+        assert space.site.bend(Pos { x: HERE.x + 9, ..HERE }, owner)
+        let worn = space.page(catalog, .Mount, Viewer { roof: true, ..me.clone() })
+        assert lists(worn, "(service)", "3/4") && lists(worn, "(repair)", "5/8") && shows(worn, "Warning: there is a roof over the mount.")
+        // With the research the service costs no parts.
+        assert !lists(space.page(catalog, .Mount, Viewer { free_service: true, ..me.clone() }), "(service)", "")
+        // A ship in orbit: what is at stake, before it is called.
+        let no_stop = "The flight home takes about 2 minutes and cannot be stopped."
+        assert !shows(worn, no_stop)
+        space.rockets[1].state = .Flying
+        space.rockets[1].in_orbit = true
+        for screen in [Screen.Mount, Screen.Console] {
+            let page = space.page(catalog, screen, visitor(owner, HERE, 0, 0))
+            assert shows(page, no_stop) && shows(page, "At stake: Argosy ${ic_core.money(catalog.rocket(.Argosy).value)} with its assembly (lost if it breaks up or misses).")
+            assert shows(page, "Ship catch chance: ") && shows(page, "Argosy in orbit. The catch arms were bent")
+        }
+        // With nothing in its way both screens say which button brings it home.
+        let ready = argosy_site(catalog, owner)
+        ready.rockets[1].state = .Flying
+        ready.rockets[1].in_orbit = true
+        for screen in [Screen.Mount, Screen.Console] {
+            assert shows(ready.page(catalog, screen, visitor(owner, HERE, 0, 0)), "Argosy in orbit: right-click the Launch Mount and press BRING SHIP HOME.")
+        }
+        // The base from the Earth: its store, and a crew that builds only once it is paid.
+        let at = space.base(catalog, owner)
+        space.bases[at].store.push(Cargo { item: "bread", count: 5 })
+        space.bases[at].crew = 2
+        space.bases[at].kits[0] = 1
+        let _ = space.bases[at].build(catalog, 0)
+        let base = space.page(catalog, .Base, visitor(owner, HERE, 0, 0))
+        assert lists(base, "Base store", "5 x ") && lists(base, "Crew", "(waiting for pay)")
+        space.bases[at].paid = 100
+        assert !lists(space.page(catalog, .Base, visitor(owner, HERE, 0, 0)), "Crew", "(waiting for pay)")
+        // "Go home" on the Moon leads to the player's bed, and leaves the ship they came with in orbit.
+        space.away.push(Traveller { player: 1, phase: .Moon, gantry: PAD_SITE, home: HERE, flight: 0, ship: .Some(space.rockets[1].id) })
+        space.notices.clear()
+        assert click(mut space, catalog, .Base, Viewer { place: .Moon, ..visitor(owner, HERE, 0, 0) }, "Go home", mut deal) == ""
+        assert space.away.is_empty() && space.rockets[1].in_orbit && space.flights.is_empty()
+        assert space.notices.any({ n => n is .Go(1, .Bed, words) && words == "Coming home." })
+    }
+}
+
+test "a site saved in the middle of a flight goes on exactly like one that never stopped" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let happened: Vec<(u64, u64)> = []
+        let space = argosy_site(catalog, "b:orbital")
+        let deal = no_stock(0)
+        let _ = space.press_gantry(catalog, 0, 1, .Board, false, mut deal)
+        space.gantries[0].hold.push(Cargo { item: "bread", count: 16, data: "x" })
+        space.ledger.add("b:orbital", 77)
+        let _ = space.take_sample(Pos { x: -20, y: 60, z: 40 })
+        let _ = space.base(catalog, "b:orbital")
+        let _ = space.launch(catalog, HERE, "b:orbital", 1, Conditions { now: 0, seed: 5 })
+        space.flights[0].fault = Fault { kind: .Miss, at: 2300, engine: 3, engine_at: 400 }
+        for i in 0..2700 { let _ = space.fly(catalog, i.to_i64(), { _ => false }, { _ => true }, { _ => .Beside(PAD_SITE) }, mut happened) }
+        let again = match try Space.load(catalog, space.save()) { .Ok { value } => value, .Err { .. } => Space.new() }
+        assert again.save() == space.save() && again.away.len() == 1
+        for i in 2700..4400 {
+            let _ = space.fly(catalog, i.to_i64(), { _ => false }, { _ => true }, { _ => .Beside(PAD_SITE) }, mut happened)
+            let _ = again.fly(catalog, i.to_i64(), { _ => false }, { _ => true }, { _ => .Beside(PAD_SITE) }, mut happened)
+        }
+        assert again.save() == space.save() && !space.flights[0].active()
+        let cut = space.save()
+        let _ = cut.pop() ?? 0
+        let bad = match try Space.load(catalog, cut) { .Ok { .. } => false, .Err { .. } => true }
+        assert bad
+    }
+}
+
+test "every screen of a busy site fits what a player's client takes" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let happened: Vec<(u64, u64)> = []
+        let space = argosy_site(catalog, "b:orbital")
+        let nations: Vec<Nation> = [Nation { id: "tarn", name: "Tarn" }]
+        let _ = space.list_jobs(catalog, "b:orbital", 0, nations, Means { capsule: true, lander: true, cabin: true, moon_base: true })
+        let at = space.base(catalog, "b:orbital")
+        for kind in 0..catalog.modules.len() {
+            space.bases[at].kits[kind] = 2
+            let _ = space.bases[at].build(catalog, kind)
+        }
+        for i in 0..12 { let _ = space.bases[at].load(Cargo { item: "bread", count: 16 }) }
+        for turn in 0..8 {
+            let start: i64 = turn.to_i64() * 5000
+            let _ = space.launch(catalog, HERE, "b:orbital", 1, Conditions { now: start, seed: turn.to_i64() })
+            for t in 0..4200 { let _ = space.fly(catalog, start + t.to_i64(), { _ => false }, { _ => true }, { _ => .Offline }, mut happened) }
+        }
+        for screen in SCREENS {
+            for tab in 0..6 {
+                for place in [World.Earth, World.Orbit, World.Moon] {
+                    let who = Viewer { place, hired: Hired { directors: 1, pad: 2, controllers: 1, manager: true }, ..visitor("b:orbital", if screen is .Gantry { PAD_SITE } else { HERE }, tab.to_u32(), 41_000) }
+                    let page = space.page(catalog, screen, who)
+                    let raw = ic_ui.encode_frame(ic_ui.Frame { screen: 1, rev: 1, page: .Some(page) })
+                    assert ic_ui.part_count(raw.len()) <= 2 && ic_ui.decode_frame(raw).is_some()
+                }
+            }
+        }
+    }
+}
+
+test "a server's settings change prices, fees, offers and the pay limit at once, and switched off nothing new flies" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let settings = ic_core.Settings.new()
+        let price = catalog.atlas_price("rocket_engine")
+        let list = catalog.list_price("rocket_engine")
+        let value = catalog.rocket(.Anvil).value
+        assert price > 0 && catalog.supply_price("rocket_engine") == list * 2 && catalog.job("weather").fee == 180_000
+        assert catalog.rocket(.Anvil).assembly == 1_400_000 && catalog.rocket(.Argosy).assembly == 500_000
+        for row in [("atlasMarkup", "2"), ("feeWeather", "7"), ("assemblyBooster", "1000000"), ("offersPerDay", "5"), ("npcLaunchMinMinutes", "50"), ("npcLaunchChat", "off")] {
+            assert settings.set("space.${row.0}", row.1).0
+        }
+        catalog.set(settings)
+        assert catalog.atlas_price("rocket_engine") == list * 2 && catalog.supply_price("rocket_engine") == (list * 5 + 1) / 2
+        assert catalog.job("weather").fee == 7 && catalog.rocket(.Anvil).value == value - 400_000
+        let space = heron_site(catalog, MINE)
+        assert space.list_jobs(catalog, MINE, 3, [Nation { id: "valemont", name: "Valemont" }], Means {})
+        let offers = [offer.id for offer in space.jobs.boards[0].offers if offer.kind != "own" && offer.nation != ""]
+        assert offers.len() == 5
+        // At least fifty minutes, though the most says thirty; and nobody hears of a launch.
+        let site = CompanySite { company: "Orbital", mount: HERE, pad: Pos { x: 60, ..HERE } }
+        let rng = ic_core.Rng.new(4)
+        let starts: Vec<i64> = []
+        for i in 0..20_000 {
+            assert !site.step(catalog, 1, i.to_i64() * 20, true, mut rng)
+            if site.flown.to_u64() > starts.len() { starts.push(site.next) }
+        }
+        assert starts.len() > 3 && starts[2] - starts[1] == 60_000
+        // Switched off: nothing is ordered, taken, tested or launched, and no time runs against a job in hand.
+        let deal = Deal { now: 0, stock: [], money: 50_000_000, person: .Some(1) }
+        let me = visitor(MINE, HERE, 0, 72_000)
+        assert space.act(catalog, .Console, me, ic_ui.Action { screen: 1, verb: DO_ACCEPT, a: offers[0].to_i64() }, mut deal) != catalog.say("jobs_off", [])
+        assert space.jobs.accepted(MINE).is_some()
+        assert settings.set("space.enabled", "off").0
+        catalog.set(settings)
+        let off = catalog.say("space_off", [])
+        assert space.act(catalog, .Mount, me, ic_ui.Action { screen: 1, verb: DO_ORDER }, mut deal) == off && space.act(catalog, .Mount, me, ic_ui.Action { screen: 1, verb: DO_GO }, mut deal) == off
+        assert space.act(catalog, .Mount, me, ic_ui.Action { screen: 1, verb: DO_TEST }, mut deal) == off
+        assert space.act(catalog, .Console, me, ic_ui.Action { screen: 1, verb: DO_ACCEPT, a: offers[1].to_i64() }, mut deal) == catalog.say("jobs_off", [])
+        space.expire_jobs(catalog, 24_000 * 90)
+        assert space.jobs.accepted(MINE).is_some()
+        let flown = site.flown
+        site.phase = .Standing
+        site.flight.clear()
+        for i in 20_000..30_000 { assert !site.step(catalog, 1, i.to_i64() * 20, true, mut rng) }
+        assert site.flown == flown
+        // On again, the job has its three days from then on.
+        assert settings.set("space.enabled", "default").0
+        catalog.set(settings)
+        space.expire_jobs(catalog, 24_000 * 92)
+        assert space.jobs.accepted(MINE).is_some()
+        space.expire_jobs(catalog, 24_000 * 93)
+        assert space.jobs.accepted(MINE) is .None
+    }
+}

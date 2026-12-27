@@ -1,0 +1,220 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A click of player 1 on a block of ours at x.
+fn cr_at(id: str, x: i32, sneaking: bool) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: 1, dim: 0, block_hash: content.id_hash("indcomplex", id), x: x, y: 64, z: 0, flags: if sneaking { ic_host.FLAG_SNEAKING } else { 0 }, ..ic_host.event() }
+}
+
+test "a robot, a welder hired from the page and one hired twice speed a welding cell up" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        g.place(cr_at("robot_weld_cell", 0, false))
+        g.place(cr_at("welding_robot", 6, false))
+        pt_run(sim, mut g, 60)
+        assert g.work.machines[0].crew > 1.29 && g.work.machines[0].crew < 1.31
+        assert g.use_block(cr_at("welding_robot", 6, false)) && gt_chat_has(sim, "working on the machine at 0, 64, 0 (+30% speed). Auto-start ON")
+
+        // A stranger cannot hire for it, the owner pays the fee of a day.
+        let key = g.trade.account(1)
+        g.trade.market.pay(key, 100_000, "test", 0)
+        let had = g.trade.market.balance(key)
+        assert g.use_block(cr_at("robot_weld_cell", 0, false))
+        assert gt_do(mut g, 1, ic_work.DO_HIRE_CREW, ic_work.WELDER.to_i64(), 0)
+        assert g.trade.market.balance(key) == had - ic_people.worker_wage(g.folk.people.t, "welder") && pt_worker(g).role == "welder"
+        let _ = gt_do(mut g, 1, ic_work.DO_HIRE_CREW, ic_work.WELDER.to_i64(), 0)
+        assert g.folk.people.workers.workers[0].len() == 1
+        pt_run(sim, mut g, 400)
+        assert g.work.machines[0].crew > 1.75 && g.work.machines[0].crew < 1.76
+        assert work_break(mut g, 0, gt_at(6))
+        pt_run(sim, mut g, 200)
+        assert g.work.machines[0].crew > 1.34 && g.work.machines[0].crew < 1.36
+    }
+}
+
+test "a robot starts the idle machine again, unless it was told not to" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let m = gt_put(mut g, "robot_weld_cell", 0, 0)
+        g.place(cr_at("welding_robot", 6, false))
+        g.work.machines[m].job = g.work.t.job("welded_frame") + 1
+        // The tablet that a new player gets is in the hand; sneaking needs it empty.
+        let _ = take_stack(1, 0, 1)
+        assert g.use_block(cr_at("welding_robot", 6, true)) && gt_chat_has(sim, "Auto-start OFF")
+        pt_run(sim, mut g, 60)
+        assert !g.work.machines[m].running
+        assert g.use_block(cr_at("welding_robot", 6, true))
+        pt_run(sim, mut g, 60)
+        assert g.work.machines[m].running && g.work.machines[m].repeat
+    }
+}
+
+test "an aerospace machine works only on a lot of its size or in a finished plant" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let kind: u64 = 0
+        for i in 0..g.work.t.machines.len() { if g.work.t.machines[i].lot_rank > 1 && g.work.t.machines[i].id != "static_fire_stand" { kind = i } }
+        let need = g.work.t.machines[kind].lot_rank.to_i64()
+        let id = g.work.t.machines[kind].id.clone()
+        let m = gt_put(mut g, id, 0, 0)
+        for (tier, enough) in [(need - 1, false), (need, true)] {
+            g.realty.land.lots = [ic_site.Lot { key: "t", name: "T", nation: "", kind: "factory", area: ic_site.Area { x0: -20, z0: -20, x1: 20, z1: 20 }, y: 64, price: 1, bare: true, tier: tier, w: 0, d: 0, board: (0, 64, 0) }]
+            pt_run(sim, mut g, 50)
+            assert (g.work.machines[m].lot_rank.to_i64() >= need) == enough
+        }
+        g.realty.land.lots = []
+        pt_run(sim, mut g, 50)
+        assert g.work.machines[m].lot_rank == 0
+        let floor = g.work.machines[m].pos.y
+        for (what, done, enough) in [("estate_warehouse_a", true, false), ("estate_aircraft_a", false, false), ("estate_aircraft_a", true, true)] {
+            g.build.firms.jobs = [ic_build.Job { what: what.clone(), done: done, paused: true, floor: floor, ..es_hall(9, ic_site.Area { x0: -20, z0: -20, x1: 20, z1: 20 }) }]
+            pt_run(sim, mut g, 50)
+            assert (g.work.machines[m].lot_rank.to_i64() >= need) == enough
+        }
+    }
+}
+
+test "a machine built on the bench keeps its parts on the item, in the hall and when it is taken up" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        g.place(cr_at("machine_build_bench", 0, false))
+        assert g.use_block(cr_at("machine_build_bench", 0, false))
+        let _ = gt_do(mut g, 1, ic_work.DO_ASSEMBLE, 0, 0)
+        assert tt_count(g, 1, "toolroom_lathe") == 0
+        let bench = g.work.cell_at(0, gt_at(0)) ?? ic_work.Cell { role: .Machine, idx: 0 }
+        let parts = ["cast_machine_base", "linear_rail_set", "ground_ball_screw_set", "highspeed_spindle", "servo_drive_kit", "control_cabinet"]
+        let spec = "cast_machine_base,linear_rail_set,ground_ball_screw_set,highspeed_spindle,servo_drive_kit,control_cabinet"
+        for s in 0..parts.len() {
+            let one = ic_work.Stack.of(g.work.t.item(parts[s]), 1)
+            assert g.work.slot_room(bench, s, one) == 1 && g.work.slot_room(bench, 6, one) == 0
+            g.work.set_slot(bench, s, one)
+        }
+        // With parts in it, the class of machine stays.
+        let _ = gt_do(mut g, 1, ic_work.DO_FRAME, 1, 0)
+        assert g.work.nodes[bench.idx].frame == 0
+        let _ = gt_do(mut g, 1, ic_work.DO_ASSEMBLE, 0, 0)
+        assert g.work.slot(bench, 0).is_empty()
+        let got = ic_host.StackInfo {}
+        for s in 0..36u16 { if ic_host.marks_read(ic_host.player_stack_get(1, s).meta).0.build != 0 { got = ic_host.player_stack_get(1, s) } }
+        let marks = ic_host.marks_read(got.meta).0
+        assert got.count == 1 && marks.paid > 1 && ic_work.build_spec(g.work.t, marks.build) == spec
+
+        assert ic_host.set_player_stack_meta(1, ic_host.selected_slot(1), got.bits, 1, got.meta)
+        g.place(cr_at("toolroom_lathe", 6, false))
+        assert g.work.machines[0].build == spec && g.work.machines[0].build_speed > 1.1 && g.work.machines[0].build_better > 0.1
+        let back = machine_back(mut g, cr_at("toolroom_lathe", 6, false))
+        assert ic_host.marks_read(back.meta).0 == marks
+    }
+}
+
+test "the workbench crafts from its places, refills them from the storage, and gives back what is left" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, std.hash.xxh64("minecraft:item", 0), ["minecraft:oak_log", "minecraft:oak_planks", "indcomplex:steel_plate"])
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        g.place(cr_at("storage_workbench", 0, false))
+        pt_run(sim, mut g, 1)
+        let log = g.work.t.item("minecraft:oak_log")
+        let planks = g.work.t.item("minecraft:oak_planks")
+        assert log > 0 && planks > 0 && g.work.t.items.name(log) == "Oak Log"
+        let grid: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+        grid[4] = marrow.StackHandle { key: resource.key_from_bits(g.work.t.items.hashes[log.to_u64()]), amount: 1, aux_val: 0 }
+        let made = marrow.StackHandle { key: resource.key_from_bits(g.work.t.items.hashes[planks.to_u64()]), amount: 4, aux_val: 0 }
+        marrow.sim_add_crafting_recipe(sim, 3, 3, grid, made, [marrow.stack_handle_empty(); 9])
+
+        assert g.use_block(cr_at("storage_workbench", 0, false))
+        let bin = (g.work.cell_at(0, gt_at(0)) ?? ic_work.Cell { role: .Store, idx: 9 }).idx
+        g.work.containers[bin].items[3] = ic_work.Stack.of(log, 5)
+        // A log from the hand into the middle; the storage itself takes any item.
+        assert ic_host.set_carried(1, ic_host.StackInfo { bits: g.work.t.items.hashes[log.to_u64()], count: 2, meta: 0 })
+        assert gt_do(mut g, 1, ic_ui.VERB_SLOT, 54 + 4, 1) && in_place(g, bin, 4).count == 2
+        assert gt_do(mut g, 1, ic_ui.VERB_SLOT, 63, 1)
+        assert ic_host.player_stack_get(1, CARRIED.to_u16()).count == 4 && in_place(g, bin, 4).count == 1 && g.work.containers[bin].items[3].count == 5
+        assert gt_do(mut g, 1, ic_ui.VERB_SLOT, 63, 1)
+        assert in_place(g, bin, 4).count == 1 && g.work.containers[bin].items[3].count == 4
+        // All at once: the last five logs give twenty planks, beside the eight on the cursor.
+        assert gt_do(mut g, 1, ic_ui.VERB_SLOT, 63, ic_host.CLICK_MOVE.to_i64())
+        assert in_place(g, bin, 4).is_empty() && g.work.containers[bin].items[3].is_empty()
+        set_place(mut g, bin, 0, ic_work.Stack.of(log, 3))
+        g.close(g.session(1))
+        assert in_place(g, bin, 0).is_empty()
+        let (logs, boards): (u32, u32) = (0, 0)
+        for s in 0..36u16 {
+            let st = stack_of(g, ic_host.player_stack_get(1, s))
+            if st.id == log { logs += st.count }
+            if st.id == planks { boards += st.count }
+        }
+        assert logs == 3 && boards == 28
+    }
+}
+
+test "the hundred and first place of a big rack is the rack's, not the player's" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        g.place(cr_at("steel_shelving", 0, false))
+        assert g.use_block(cr_at("steel_shelving", 0, false))
+        g.work.containers[0].items[102] = ic_work.Stack.of(g.work.t.item("steel_ingot"), 7)
+        assert gt_do(mut g, 1, ic_ui.VERB_SLOT, 102, 1)
+        assert g.work.containers[0].items[102].is_empty() && ic_host.player_stack_get(1, CARRIED.to_u16()).count == 7
+    }
+}
+
+test "an owner runs two humanoid robots and no more" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "humanoid_robot", 1)
+        for x in [3i32, 5, 7] {
+            gt_give(g, 1, 0, "humanoid_robot", 1)
+            assert g.use_block(ic_host.Event { player_id: 1, dim: 0, x: x, y: 63, z: 3, face: 1, block_hash: 0, item_hash: 0, ..ic_host.event() })
+        }
+        assert g.work.bots.len() == 2 && gt_chat_has(sim, "You already run 2 humanoid robots") && ic_host.player_stack_get(1, 0).count == 1
+        assert g.work.bot_def(0).carry_slots == 9 && g.work.bots[0].carry.len() == 9
+    }
+}
+
+test "machines of the map: a pumpjack turns for its operator, a company's stay shut, a free one is worked at by who comes" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let (pump, press, lathe) = (cr_prop(0), cr_prop(20), cr_prop(40))
+    provide { marrow.SimHost(sim) } {
+        assert show_machine(mut g, 0, 0, 64, 0, "indcomplex:oil_pumpjack[company=false,facing=south]")
+        assert show_machine(mut g, 0, 20, 64, 0, "indcomplex:forging_press[company=true,facing=north]")
+        assert show_machine(mut g, 0, 40, 64, 0, "indcomplex:manual_lathe[company=false,facing=north]")
+        assert show_machine(mut g, 0, 40, 64, 0, "indcomplex:manual_lathe[company=false,facing=north]") && g.map_machines.len() == 3
+        assert !show_machine(mut g, 0, 50, 64, 0, "minecraft:stone") && !show_machine(mut g, 0, 50, 64, 0, "indcomplex:conveyor_belt[facing=east]")
+        assert g.scene.get(pump) is .Some(p) && p.flags == 1 && p.spin > 0.19 && p.yaw == 0.5
+        assert g.scene.get(press) is .Some(q) && q.flags == 1 && q.spin > 0.049 && q.spin < 0.051
+        assert g.work.machines.is_empty() && g.work.pumps.is_empty()
+        assert g.use_block(cr_at("oil_pumpjack", 0, false)) && gt_chat_has(sim, "This well belongs to the field operator.")
+        // Its parts answer for it.
+        assert g.use_block(ic_host.Event { y: 65, ..cr_at("machine_part", 0, false) }) && g.work.pumps.is_empty()
+        assert g.use_block(cr_at("forging_press", 20, false)) && gt_chat_has(sim, "Company property: it is not yours to use or take.")
+        assert g.break_block(cr_at("forging_press", 20, false)) && g.scene.get(press) is .Some(_)
+        assert g.break_block(cr_at("oil_pumpjack", 0, false)) && g.scene.get(pump) is .None && g.map_machines.len() == 2
+        assert g.use_block(cr_at("manual_lathe", 40, false)) && g.work.machines.len() == 1 && g.work.machines[0].face == 0 && g.map_machines.len() == 1
+        assert show_machine(mut g, 0, 40, 64, 0, "indcomplex:manual_lathe[company=false,facing=north]") && g.map_machines.len() == 1
+        g.tick()
+        assert g.scene.get(lathe) is .Some(_)
+        assert g.break_block(cr_at("manual_lathe", 40, false)) && g.work.machines.is_empty() && g.scene.get(lathe) is .None
+        // That its block is gone is told once more afterwards, and nothing is built of it again.
+        let ver = g.work.floor_ver
+        assert !g.break_block(ic_host.Event { player_id: 0, flags: ic_host.FLAG_GONE, ..cr_at("manual_lathe", 40, false) }) && g.work.floor_ver == ver
+        // A company's machine that was blown up is gone as a whole.
+        assert g.break_block(ic_host.Event { player_id: 0, flags: ic_host.FLAG_GONE, ..cr_at("forging_press", 20, false) }) && g.scene.get(press) is .None
+    }
+}
+
+fn cr_prop(x: i64) -> u64 { work_prop_id(ic_work.Place { kind: 0, pos: gt_at(x), face: 0, dim: 0 }) }

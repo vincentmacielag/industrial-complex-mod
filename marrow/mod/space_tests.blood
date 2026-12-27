@@ -1,0 +1,497 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Ticks of a game whose own clock runs on with them.
+fn st_run(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, ticks: i64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let info = marrow.WorldRead.world_info(0) ?? marrow.world_info_empty()
+    for _i in 0..ticks {
+        info.game_time += 1
+        marrow.sim_set_world_info(sim, 0, info)
+        g.wall_ms += 50
+        g.tick()
+    }
+}
+
+fn st_block(player: u32, id: str, x: i32, y: i32, z: i32) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: player, block_hash: content.id_hash("indcomplex", id), x: x, y: y, z: z, ..ic_host.event() }
+}
+
+fn st_give(g: Game, player: u32, item: str, count: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.trade.give(player, ic_market.Gift { item: item.clone(), count: count, piece: ic_market.Piece { grade: 0 } })
+}
+
+fn st_kit(g: Game, player: u32, kind: ic_space.Kind) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for part in [ic_space.KitPart.Body, ic_space.KitPart.Upper] {
+        for need in g.cosmos.catalog.kit(kind, part) { st_give(g, player, need.item, need.count) }
+    }
+}
+
+/// Presses the first button of the page with this verb.
+fn st_press(mut g: Game, player: u32, verb: u32) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (a, b) = tt_button(gt_seen(g, player), verb)
+    tt_click(mut g, player, verb, a, b, "")
+}
+
+fn st_clamps(g: Game, mount: ic_space.Pos) -> (u32, f64) {
+    clamps(g.cosmos.space, g.cosmos.space.flights, mount, standing_on(g.cosmos.space, mount), g.cosmos.now)
+}
+
+fn st_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = gt_sim()
+    assert marrow.sim_set_dimension_name(sim, 5, "indcomplex:moon") && marrow.sim_set_dimension_name(sim, 6, "indcomplex:orbit")
+    sim
+}
+
+test "a Cricket is built from real parts, hops, and is seen all the way" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let mount = st_block(1, "launch_mount", 2, 64, 2)
+        g.place(mount)
+        g.place(st_block(1, "landing_pad", 32, 64, 2))
+        st_kit(g, 1, .Cricket)
+        assert g.use_block(mount) && gt_seen(g, 1).title.contains("Launch")
+        let engines = tt_count(g, 1, "frame_rail")
+        assert engines > 0
+        assert st_press(mut g, 1, ic_space.DO_DELIVER).starts_with("Delivered")
+        assert tt_count(g, 1, "frame_rail") == 0
+        let _ = st_press(mut g, 1, ic_space.DO_BUILD)
+        // A mount with a rocket on it stays, and the player is told why.
+        assert g.break_block(mount) && marrow.sim_event_cancelled(sim) && gt_chat_has(sim, "holds a rocket")
+        // No blast takes it either.
+        assert blast_proof(g, [2, 64, 2]) && !blast_proof(g, [32, 64, 2]) && !blast_proof(g, [2, 65, 2])
+        st_run(sim, mut g, 440)
+        assert gt_chat_has(sim, "Your Cricket is ready on its mount.")
+        // The rocket, its mount with the clamps closed around it, and the pad.
+        assert g.cosmos.shown.len() == 3 && g.scene.len() == 3
+        let stand = ic_space.Pos { x: 2, y: 64, z: 2 }
+        assert st_clamps(g, stand) == (HOLDS_CRICKET, 0.0)
+        assert st_clamps(g, ic_space.Pos { x: 9, y: 64, z: 2 }) == (0, 0.25)
+        assert g.cosmos.space.bodies(g.cosmos.catalog, g.cosmos.now)[0].model == "cricket"
+        st_give(g, 1, "liquid_oxygen", 2)
+        st_give(g, 1, "jet_fuel_barrel", 1)
+        assert st_press(mut g, 1, ic_space.DO_FUEL).starts_with("Loaded 2")
+        let _ = st_press(mut g, 1, ic_space.DO_GO)
+        assert g.cosmos.space.flights.len() == 1 && st_clamps(g, stand) == (HOLDS_CRICKET, 0.0)
+        // Its phases come one after the other, and it climbs.
+        let top: f64 = 0.0
+        let burning: i64 = 0
+        for _i in 0..2400 {
+            st_run(sim, mut g, 1)
+            for body in g.cosmos.space.bodies(g.cosmos.catalog, g.cosmos.now) {
+                if body.pose.y > top { top = body.pose.y }
+                if body.pose.lit > 0 { burning += 1 }
+            }
+            if top > 70.0 && g.cosmos.space.flights[0].active() { assert st_clamps(g, stand).1 == 0.25 }
+        }
+        assert top > 90.0 && burning > 100
+        assert !g.cosmos.space.flights[0].active()
+        let data = area_save(g, .Space)
+        let back = Game.new()
+        assert (try area_load(mut back, .Space, data.clone())) is .Ok(_)
+        assert area_save(back, .Space) == data
+        assert (try area_load(mut back, .Space, data[0..data.len() - 2].to_vec())) is .Err(_)
+        // A launch tower holds against blasts while a big rocket flies from it, and only then; another column does not.
+        let column: Vec<(str, i32, i32)> = [("tower_section", 20, 64), ("tower_section", 20, 71), ("catch_arm", 21, 71), ("tower_section", 24, 64)]
+        for piece in column { g.place(st_block(1, piece.0, piece.1, piece.2, 2)) }
+        assert !blast_proof(g, [20, 64, 2]) && !blast_proof(g, [21, 71, 2])
+        g.cosmos.space.flights[0].plan = .Ascent
+        g.cosmos.space.flights[0].phase = .Ascent
+        g.cosmos.space.flights[0].pad = spot(20, 64, 2)
+        assert blast_proof(g, [20, 64, 2]) && blast_proof(g, [20, 71, 2]) && blast_proof(g, [21, 71, 2]) && !blast_proof(g, [24, 64, 2])
+        // The clamps close again once the tower has set the booster down.
+        for (past, open) in [(3039i64, 0.25f64), (3040, 0.0)] {
+            g.cosmos.space.flights[0].start = g.cosmos.now - past
+            assert st_clamps(g, stand) == (HOLDS_BIG, open)
+        }
+        g.cosmos.space.flights[0].phase = .Done
+        assert !blast_proof(g, [20, 64, 2]) && !blast_proof(g, [21, 71, 2])
+    }
+}
+
+test "all 33 engines of an Anvil fit into its prop" {
+    let body = ic_space.Body { key: 1, model: "anvil_booster", pose: ic_space.Pose { x: 0.0, y: 64.0, z: 0.0, lit: 0x1_FFFF_FFFF }, flown: 40, stage: 3 }
+    let prop = body_prop(body, 0)
+    assert prop.look == 0xFFFF_FFFF && prop.flags == 0x1F3
+}
+
+fn st_liked(mut g: Game, value: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(1)
+    for i in 0..g.cosmos.nations.len() {
+        let nation = g.cosmos.nations.text(i, 0).to_owned()
+        let _ = g.lands.realm.set_standing(key, nation, value)
+    }
+}
+
+fn st_offers(g: Game, key: u64) -> Vec<ic_space.Offer> {
+    for board in g.cosmos.space.jobs.boards { if board.owner == "p:$key" { return [offer.clone() for offer in board.offers if offer.nation != ""] } }
+    []
+}
+
+test "nations that dislike a player have no jobs for them, and a job given up costs standing" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        let console = st_block(1, "flight_console", 2, 64, 2)
+        g.place(console)
+        st_liked(mut g, -21)
+        assert g.use_block(console) && st_offers(g, key).is_empty()
+        st_liked(mut g, -20)
+        assert g.use_block(console)
+        let offers = st_offers(g, key)
+        assert offers.len() == 3
+        let job = offers[0].clone()
+        // Fell out with them since the list was made.
+        st_liked(mut g, -21)
+        let _ = gt_do(mut g, 1, ic_space.DO_ACCEPT, job.id.to_i64(), 0)
+        assert g.cosmos.space.jobs.accepted("p:$key") is .None
+        st_liked(mut g, 10)
+        let _ = gt_do(mut g, 1, ic_space.DO_ACCEPT, job.id.to_i64(), 0)
+        assert g.cosmos.space.jobs.accepted("p:$key").is_some()
+        let _ = gt_do(mut g, 1, ic_space.DO_DROP, 0, 0)
+        st_run(sim, mut g, 2)
+        assert g.cosmos.space.jobs.accepted("p:$key") is .None && g.lands.realm.standing(g.lands.t, key, job.nation) == 8
+        assert gt_chat_has(sim, "(space job given up)")
+    }
+}
+
+/// How many slots a crew finds by this mount.
+fn st_shelves(g: Game, mount: ic_space.Pos) -> u64 needs { marrow.WorldRead } { match stores_at(g, mount) { .Some(found) => found.shelves.len(), .None => 999 } }
+
+fn st_deed(id: u64, key: u64, x0: i64, x1: i64) -> ic_site.Deed {
+    ic_site.Deed { id: id, what: .Chunk, area: ic_site.Area { x0: x0, z0: -8, x1: x1, z1: 8 }, owner: ic_site.Person { key: key, name: "Test" }, company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" }
+}
+
+test "a hired launch crew flies a job with parts from a real chest and money from the account, within the day's limit" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -4, -4, 4, 4, true)
+    marrow.sim_add_storage_port(sim, 0, 5, 64, 0, 63, 255, 27, 64)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        let owner = "p:$key"
+        let pieces: Vec<(str, i32)> = [("launch_mount", 2), ("landing_pad", 40), ("flight_console", 10), ("tracking_dish", 12), ("propellant_tank", 14)]
+        for piece in pieces { g.place(st_block(1, piece.0, piece.1, 64, 2)) }
+        assert g.cosmos.space.site.pieces.len() == 5
+        // All of a Heron but one avionics bay lies in the chest.
+        let left_out = false
+        for part in [ic_space.KitPart.Body, ic_space.KitPart.Upper] {
+            for need in g.cosmos.catalog.kit(.Heron, part) {
+                let count = need.count
+                if need.item == "avionics_bay" && !left_out {
+                    left_out = true
+                    count -= 1
+                }
+                if count > 0 { assert ic_host.storage_put(0, 5, 64, 0, ic_host.StackInfo { bits: item_bits(need.item)[0], count: count.to_u32() }, false) == count.to_u32() }
+            }
+        }
+        assert left_out
+        g.trade.market.deposit(key, 5_000_000, "Test", 0, "")
+        let crew = g.work.crew_of(owner)
+        for role in [ic_work.LAUNCH_DIRECTOR, ic_work.PAD_CREW, ic_work.PAD_CREW, ic_work.FLIGHT_CONTROLLER] {
+            g.work.office.crews[crew].staff.push(ic_work.Hire { id: 100 + g.work.office.crews[crew].staff.len().to_u32(), role: role, name: "Test", last_day: 0 })
+        }
+        let had = g.trade.purse(owner, 0)
+        // There is no chest yet, and a day's limit of a few dollars buys nothing.
+        g.work.office.crews[crew].limit = 5
+        st_run(sim, mut g, 420)
+        assert g.cosmos.space.jobs.accepted(owner) is .None && g.cosmos.space.rockets.is_empty()
+        g.work.office.crews[crew].limit = 4_000_000
+        // Nobody has to open the chest first.
+        marrow.sim_register_block_state(sim, 900, "minecraft:chest[facing=north,type=single,waterlogged=false]", true, marrow.BLOCK_ENTITY, 2.5, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])
+        ic_host.set_block(0, 5, 64, 0, 900)
+        // It counts on the same holder's ground only: not beside the site, not on a neighbour's.
+        let mount = spot(2, 64, 2)
+        assert st_shelves(g, mount) == 27
+        g.realty.land.deeds.push(st_deed(1, key, 2, 4))
+        assert st_shelves(g, mount) == 0
+        g.realty.land.deeds.push(st_deed(2, key + 1, 5, 9))
+        assert st_shelves(g, mount) == 0
+        g.realty.land.deeds[1].owner.key = key
+        assert st_shelves(g, mount) == 27
+        g.realty.land.deeds = []
+        for _i in 0..60 {
+            if g.cosmos.space.flights.len() > 0 && g.cosmos.space.flights[g.cosmos.space.flights.len() - 1].plan is .Orbit { break }
+            st_run(sim, mut g, 200)
+        }
+        let n = g.cosmos.space.flights.len()
+        assert n > 0 && g.cosmos.space.flights[n - 1].plan is .Orbit && g.cosmos.space.flights[n - 1].crewed
+        assert g.cosmos.space.flights[n - 1].launcher == key
+        assert g.cosmos.space.jobs.accepted(owner).is_some()
+        // The engines came out of the chest, and what was bought is booked once on both sides.
+        let engines: u32 = 0
+        for slot in 0..27u16 {
+            let h = ic_host.storage_get(0, 5, 64, 0, slot)
+            if h.count > 0 && g.trade.name_of(h.bits) == "rocket_engine" { engines += h.count }
+        }
+        assert engines == 0
+        let spent = g.work.office.crews[crew].spent
+        assert spent > 0 && spent <= 4_000_000 && had - g.trade.purse(owner, 0) == spent
+        // All four are to be seen by the mount, and gone once they are let go.
+        let crew_seen = [m.name.clone() for m in g.folk.cast.members if m.area == Area.Space.number()]
+        assert crew_seen.len() == 4 && crew_seen[0] == "Launch Director Test" && crew_seen.contains("Flight Controller Test")
+        g.work.office.crews[crew].staff = []
+        st_run(sim, mut g, 41)
+        assert [m.key for m in g.folk.cast.members if m.area == Area.Space.number()].is_empty()
+    }
+}
+
+fn st_buys(c: Chore) -> Option<MountBuy> {
+    for x in c.does { if x is .Buy(b) { return .Some(b.clone()) } }
+    .None
+}
+
+test "what a launch mount lacks is bought from my businesses: at the price shown, once, by a partner, into the chest" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -4, -4, 4, 4, true)
+    marrow.sim_add_storage_port(sim, 0, 5, 64, 0, 63, 255, 27, 64)
+    marrow.sim_register_block_state(sim, 900, "minecraft:chest[facing=north,type=single,waterlogged=false]", true, marrow.BLOCK_ENTITY, 2.5, [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32])
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        let owner = "p:$key"
+        let console = st_block(1, "flight_console", 6, 64, 2)
+        for piece in [("launch_mount", 2i32), ("landing_pad", 40), ("tracking_dish", 12), ("propellant_tank", 14)] { g.place(st_block(1, piece.0, piece.1, 64, 2)) }
+        g.place(console)
+        ic_host.set_block(0, 5, 64, 0, 900)
+        let rows: Vec<Chore> = []
+        space_duties(g, key, owner, mut rows)
+        // Without a job nothing is missing but the crew.
+        assert rows.count({ r => st_buys(r) is .Some(_) }) == 0
+        let .Some(short) = rows.find_index({ r => r.duty.title == "2 Pad Crew" }) else { assert false; return }
+        // One press hires one of them, and only for whoever decides.
+        std.test.assert_eq("a stranger", press_row(mut g, 2, rows[short].does[0]), "Only the owner or a partner can do that.")
+        // Money for one day's wage and no more.
+        let has = g.trade.purse(owner, 0)
+        g.trade.market.add_personal(key, 350 - has, "Test", 0)
+        std.test.assert_eq("hired", press_row(mut g, 1, rows[short].does[0]), "Pad Crew hired. $350 per game day.")
+        assert g.trade.purse(owner, 0) == 0 && g.work.staff_count(owner, ic_work.PAD_CREW) == 1
+        std.test.assert_eq("no money", press_row(mut g, 1, rows[short].does[0]), "You need $350 for the first day's wage.")
+        assert g.trade.purse(owner, 0) == 0 && g.work.staff_count(owner, ic_work.PAD_CREW) == 1
+        g.work.office.crews[g.work.crew_of(owner)].staff = []
+        st_liked(mut g, 10)
+        assert g.use_block(console)
+        let offers = st_offers(g, key)
+        let .Some(n) = offers.find_index({ o => g.cosmos.catalog.job(o.kind).flown_by is .Heron }) else { assert false; return }
+        assert gt_do(mut g, 1, ic_space.DO_ACCEPT, offers[n].id.to_i64(), 0) && g.cosmos.space.jobs.accepted(owner).is_some()
+        // Two of the pad crew know suppliers, and without the others nobody works by himself.
+        let crew = g.work.crew_of(owner)
+        for id in [101u32, 102] { g.work.office.crews[crew].staff.push(ic_work.Hire { id: id, role: ic_work.PAD_CREW, name: "Test", last_day: 0 }) }
+        rows.clear()
+        space_duties(g, key, owner, mut rows)
+        let dear: Option<MountBuy> = .None
+        for r in rows { if st_buys(r) is .Some(b) && (if dear is .Some(d) { b.price > d.price } else { true }) { dear = .Some(b) } }
+        let .Some(b) = dear else { assert false; return }
+        assert b.price > 1000 && g.trade.purse(owner, 0) < b.price
+        std.test.assert_eq("poor", launch_buy(mut g, key, b), "You can't afford it.")
+        g.trade.market.deposit(key, 5_000_000, "Test", 0, "")
+        let had = g.trade.purse(owner, 0)
+        std.test.assert_eq("stranger", launch_buy(mut g, g.trade.account(2), b), "Only the owner or a partner can do that.")
+        std.test.assert_eq("another price", launch_buy(mut g, key, MountBuy { price: b.price - 1, ..b.clone() }), "That is no longer needed at this price.")
+        assert g.trade.purse(owner, 0) == had
+        // The staff may spend nothing today; the owner may.
+        g.work.office.crews[crew].limit = 0
+        std.test.assert_eq("bought", launch_buy(mut g, key, b), "Bought into the chests: ${b.title}.")
+        assert had - g.trade.purse(owner, 0) == b.price && g.work.office.crews[crew].spent == 0
+        let lies: str = ""
+        for slot in 0..27u16 {
+            let h = ic_host.storage_get(0, 5, 64, 0, slot)
+            if h.count > 0 { lies.push("${h.count} ${g.cosmos.catalog.item_name(g.trade.name_of(h.bits))}") }
+        }
+        assert lies == b.title
+        std.test.assert_eq("again", launch_buy(mut g, key, b), "That is no longer needed at this price.")
+        rows.clear()
+        space_duties(g, key, owner, mut rows)
+        assert !rows.any({ r => r.duty.title == b.title }) && rows.any({ r => st_buys(r) is .Some(_) }) && had - g.trade.purse(owner, 0) == b.price
+        // The same from the list itself.
+        assert g.use_item(tt_use(1, "tablet"))
+        tb_app(mut g, 1, "My Businesses")
+        let _ = tt_click(mut g, 1, DO_FIRM, 0, 0, "")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, ic_ui.OF_NEEDS.to_i64(), 0, "")
+        let .Some(next) = rows.find_index({ r => st_buys(r) is .Some(_) }) else { assert false; return }
+        let _ = tt_click(mut g, 1, DO_ROW, ot_row(g, 1, rows[next].duty.title), 0, "")
+        assert tt_click(mut g, 1, DO_OPEN, 4, 0, "").starts_with("Waypoint set")
+        let (n, price) = tt_button(gt_seen(g, 1), DO_PRESS)
+        assert tt_click(mut g, 1, DO_PRESS, n, price - 1, "") == "That has changed. Look again." && had - g.trade.purse(owner, 0) == b.price
+        assert tt_click(mut g, 1, DO_PRESS, n, price, "").starts_with("Bought into the chests: ") && had - g.trade.purse(owner, 0) == b.price + price
+    }
+}
+
+/// Lets `ticks` pass at once for whatever waits for a time.
+fn st_skip(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, ticks: i64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let info = marrow.WorldRead.world_info(0) ?? marrow.world_info_empty()
+    info.game_time += ticks
+    marrow.sim_set_world_info(sim, 0, info)
+    st_run(sim, mut g, 21)
+}
+
+test "a launch site is whose land it stands on, goes with it when it is sold or the company closes, and partners may use it" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let (key, other) = (g.trade.account(1), g.trade.account(2))
+        let members: Vec<ic_market.Member> = [ic_market.Member { u: key, name: "Ada", role: ic_market.OWNER }, ic_market.Member { u: other, name: "Bo", role: ic_market.EMPLOYEE }]
+        g.trade.market.biz.list.push(ic_market.Biz { id: "acme", name: "Acme", color: 0, members: members })
+        g.realty.asked = true
+        g.realty.land.deeds.push(ic_site.Deed { company: "acme", ..st_deed(1, key, -8, 8) })
+        let mount = st_block(1, "launch_mount", -2, 64, -2)
+        let gantry = st_block(1, "crew_gantry", 6, 64, 2)
+        g.place(mount)
+        g.place(gantry)
+        // Ada pays for herself, but the land is the company's.
+        assert g.cosmos.space.site.pieces[0].owner == "b:acme" && g.cosmos.space.gantries[0].owner == "b:acme"
+        // So is a flag there, and it says so to whoever clicks it.
+        let flag = st_block(1, "company_flag", 0, 64, 4)
+        g.place(flag)
+        let _ = g.use_block(flag)
+        assert gt_chat_has(sim, "You planted the flag of Acme.") && gt_chat_has(sim, "The flag of Acme.")
+        // One that nobody planted says so. On nobody's land it is the player's own, though the company pays.
+        let _ = g.use_block(st_block(1, "company_flag", 0, 64, 3))
+        assert gt_chat_has(sim, "A company flag.")
+        g.trade.market.biz.pay_as.push(ic_market.Link { u: key, biz: "acme" })
+        g.place(st_block(1, "company_flag", 0, 64, -9))
+        g.trade.market.biz.pay_as = []
+        assert g.cosmos.space.mark_at(.Earth, spot(0, 64, -9)) is .Some(own) && g.cosmos.space.marks[own].owner == "p:$key" && g.cosmos.space.marks[own].name == g.trade.market.player_name(key)
+        g.realty.land.deeds = [st_deed(1, key, -8, 8)]
+        st_run(sim, mut g, 200)
+        assert g.cosmos.space.site.pieces[0].owner == "p:$key" && g.cosmos.space.gantries[0].owner == "p:$key"
+        // Her own site is also open to who is in a company with her; her money stays hers.
+        assert belongs(g.trade.market, "p:$key", other) && belongs(g.trade.market, "p:$key", key) && !belongs(g.trade.market, "p:$key", other + 9)
+        g.cosmos.space.ledger.add("p:$other", 500)
+        let had = g.trade.market.balance(other)
+        st_run(sim, mut g, 100)
+        assert g.trade.market.balance(other) == had + 500
+        // The company closes: its rockets are hers.
+        g.cosmos.space.ledger.add("b:gone", 40)
+        g.cosmos.space.heirs.insert("gone", key)
+        settle_owners(mut g)
+        assert g.cosmos.space.ledger.waiting("p:$key") == 40
+        // Sold to somebody who has nothing to do with her: not hers to use any more.
+        g.trade.market.biz.list = []
+        g.realty.land.deeds = [st_deed(1, other, -8, 8)]
+        settle_owners(mut g)
+        assert g.cosmos.space.site.pieces[0].owner == "p:$other" && !belongs(g.trade.market, "p:$other", key)
+        // As a stranger she can't plant a flag there. As a partner in the land she can, and it still names her.
+        g.place(flag)
+        assert !g.cosmos.space.marks.any({ mark => mark.pos == spot(0, 64, 4) && mark.owner == "p:$key" })
+        g.realty.land.deeds[0].partners.push(ic_site.Person { key: key, name: "Ada" })
+        g.place(flag)
+        assert g.cosmos.space.mark_at(.Earth, spot(0, 64, 4)) is .Some(hers) && g.cosmos.space.marks[hers].owner == "p:$key"
+    }
+}
+
+test "an own satellite flown from the pad to orbit, over a restart, counts for whoever pressed the button, with their research" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, 910, "minecraft:stone", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+    marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 3, 1, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        let owner = "p:$key"
+        let mount = st_block(1, "launch_mount", 2, 64, 2)
+        let console = st_block(1, "flight_console", -3, 64, 2)
+        g.place(mount)
+        g.place(console)
+        let pieces: Vec<(str, i32)> = [("landing_pad", 40), ("tracking_dish", 12), ("propellant_tank", 14)]
+        for piece in pieces { g.place(st_block(1, piece.0, piece.1, 64, 2)) }
+        // The pad is dug in: with stone on both sides of it its ring lies on top.
+        let ring = piece_id(0, spot(40, 64, 2))
+        st_run(sim, mut g, 1)
+        assert g.scene.get(ring) is .Some(above) && above.y == 64.0
+        ic_host.set_block(0, 41, 64, 2, 910)
+        ic_host.set_block(0, 39, 64, 2, 910)
+        st_run(sim, mut g, 1)
+        assert g.scene.get(ring) is .Some(flush) && flush.y == 65.0
+        for node in ["r2", "r3", "r4b", "l4", "l4c"] { g.trade.market.fact_add(key, "node_$node", 1) }
+        // What waits for a satellite: an order that was won, and the last stage of the station.
+        g.trade.market.board.contracts.push(ic_market.Contract { id: 9001, kind: 2, state: 1, qty: 1, min_grade: -1, tier: 4, item: "comms_satellite", issuer: "orbital_launch_services", winner: key, win_bid: 400000, deliver_by: 90000000 })
+        g.trade.market.bigs.push(ic_market.Big { id: 8, kind: ic_market.BIG_STATION, owner: key, x: 900, y: 60, z: 0, board: ic_market.Plot { x: 900, y: 61, z: 0 }, value: 100, stage: 3, built: 5 })
+        assert g.use_block(console)
+        let own: i64 = -1
+        for board in g.cosmos.space.jobs.boards { for offer in board.offers { if board.owner == owner && offer.kind == "own" && offer.satellite == "comms_satellite" { own = offer.id.to_i64() } } }
+        assert own >= 0 && gt_do(mut g, 1, ic_space.DO_ACCEPT, own, 0)
+        assert g.cosmos.space.jobs.accepted(owner).is_some()
+        assert g.use_block(mount)
+        // A real roof over the mount is found, and no longer when it is gone.
+        for (roof, warned) in [(910u32, true), (0, false)] {
+            ic_host.set_block(0, 2, 70, 2, roof)
+            st_run(sim, mut g, 8)
+            assert gt_seen(g, 1).widgets.any({ w => w is .Text { text, .. } && text == "Warning: there is a roof over the mount." }) == warned
+        }
+        let i = g.session(1)
+        let v = g.sessions[i].view ?? View { area: .Space }
+        g.sessions[i].view = .Some(View { tab: 1, ..v })
+        for part in [ic_space.KitPart.Body, ic_space.KitPart.Upper] {
+            for need in g.cosmos.catalog.kit(.Heron, part) { st_give(g, 1, need.item, need.count) }
+            if part is .Upper { st_give(g, 1, "comms_satellite", 1) }
+            let _ = tt_click(mut g, 1, ic_space.DO_DELIVER, 0, 0, "")
+        }
+        assert g.cosmos.space.rockets.len() == 1 && g.cosmos.space.rockets[0].kind == .Heron && tt_count(g, 1, "comms_satellite") == 0
+        let _ = tt_click(mut g, 1, ic_space.DO_BUILD, 0, 0, "")
+        st_skip(sim, mut g, 9000)
+        assert g.cosmos.space.rockets[0].state is .Ready
+        st_give(g, 1, "liquid_oxygen", 9)
+        st_give(g, 1, "jet_fuel_barrel", 4)
+        assert g.use_block(mount) && tt_click(mut g, 1, ic_space.DO_FUEL, 0, 0, "").starts_with("Loaded")
+        let _ = tt_click(mut g, 1, ic_space.DO_GO, 0, 0, "")
+        assert g.cosmos.space.flights.len() == 1
+        let odds = g.cosmos.space.flights[0].odds
+        assert odds.throttle && odds.legs && !odds.shield
+        // The draw is not what this is about: this one goes well.
+        g.cosmos.space.flights[0].fault = ic_space.Fault {}
+        g.cosmos.space.flights[0].seen = ic_space.Fault {}
+        g.cosmos.space.flights[0].prepare(g.cosmos.catalog)
+        st_run(sim, mut g, 1000)
+        let data = area_save(g, .Space)
+        assert (try area_load(mut g, .Space, data)) is .Ok(_)
+        assert g.cosmos.space.flights[0].launcher == key && g.cosmos.space.flights[0].active() && g.cosmos.space.flights[0].pad_top == 1.0
+        let before = tt_money(g, 1)
+        for _i in 0..5000 { if g.cosmos.space.flights[0].active() { st_run(sim, mut g, 1) } }
+        let name = g.trade.market.player_name(key)
+        assert [n.id for n in g.trade.market.news.stories if n.headline == "$name puts a Comms Satellite into orbit"].len() == 1
+        assert g.trade.market.board.contracts[g.trade.market.contract_at(9001).to_u64()].state == 3 && tt_money(g, 1) - before >= 400000
+        // The order's pay is space pay: it uses up the hour's limit, and says so.
+        let used = g.cosmos.space.ledger.used(owner, g.wall_ms)
+        assert used >= 400000 && gt_chat_has(sim, "(counts toward the hourly satellite pay limit)")
+        // So does My Businesses.
+        let rows: Vec<Chore> = []
+        space_duties(g, key, owner, mut rows)
+        assert rows.any({ r => r.duty.title.starts_with("Satellite pay in the last hour: ${ic_core.money(used)} of ") })
+        assert g.trade.market.bigs[0].events == 1
+        // Its bonus is on, told once, and saved; a second one of the kind says nothing.
+        assert g.combat.rules.perk_list(key) == ["comms"] && gt_chat_has(sim, "Perk unlocked: comms.")
+        unlock_perk(mut g, owner, key, "comms_satellite")
+        assert [m.player_id for m in marrow.sim_player_messages(sim) if m.text.contains("Perk unlocked")].len() == 1
+        let fresh = Game.new()
+        assert (try area_load(mut fresh, .Fight, area_save(g, .Fight))) is .Ok(_)
+        assert fresh.combat.rules.perk_has(key, "comms") && !fresh.combat.rules.perk_has(key, "gps")
+        // Down on the pad, level with the ground, and with "Full reuse" still tested.
+        let rocket = g.cosmos.space.rockets[0]
+        assert rocket.state is .NeedsService && rocket.fired && rocket.rest_top == 1.0
+        assert g.cosmos.space.bodies(g.cosmos.catalog, g.cosmos.now)[0].pose.y == 65.0
+        // Its mount counts what the player carries for the service.
+        st_give(g, 1, "valve_stem", 2)
+        assert g.use_block(mount) && ot_lines(g, 1, 0).any({ l => l.cells[0].ends_with("(service)") && l.cells[1] == "2/4" })
+        // Air: one second in three is saved, for them only.
+        let saved: i64 = 0
+        for t in 0..9u64 {
+            g.clock = t * 20
+            if suit_breath(g, key) is .Saved { saved += 1 }
+            assert suit_breath(g, key + 1) is .Suit
+        }
+        assert saved == 3
+        assert space_viewer(g, 1, space_view(console, .Console, 0)) is .Some(who) && who.fast_cargo && !who.saver
+    }
+}

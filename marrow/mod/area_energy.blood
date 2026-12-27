@@ -1,0 +1,519 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Power plants and town power. The rules and the screens are ic_energy's, generators and lamps of players ic_work's;
+// here countries go dark when their plants are down, the towns' own lamps follow, plants have their people, and money moves.
+
+const PLANT_PAGES: u32 = 0
+const TOWN_POWER: u32 = 1
+
+/// Chunks of town lamps looked at in one tick.
+const LAMP_CHUNKS: u64 = 2
+/// Chunks passed over in one tick on the way to those, because they are gone.
+const LAMP_LOOKS: u64 = 32
+/// Chunks that just loaded and are asked for town lamps in one tick.
+const LAMP_NEWS: u64 = 256
+/// All town lamps that are loaded are looked at again this often.
+const LAMP_TICKS: u64 = 400
+const ORDER_TICKS: u64 = 200
+/// Plants this near to a player have their people out.
+const FUEL_TICKS: u64 = 400
+/// The company of the clerks at the plants' trade desks, see data/people/towns.tsv.
+const PLANT_DESK: str = "plant_desk"
+const PLANT_STAFF: str = "plant_staff"
+const CREW_BLOCKS: i64 = 160
+/// Land without a building on it pays town power for this much.
+const EMPTY_PARCEL: i64 = 256
+const STREET_POLE: i32 = 6
+/// A nation with less good will than this does not trade.
+const LEAST_STANDING: i64 = -40
+
+/// What a block state means for a town lamp: the state to put when it is to burn, and when not.
+@derive(Copy)
+struct LampState { street: bool, on: u32, off: u32 }
+
+pub struct PowerGrid {
+    pub energy: ic_energy.Energy
+    pub mines: ic_energy.Mines
+    pub mill: ic_energy.Mill
+    regrow: ic_energy.Regrow
+    gear: MiningGear
+    sheds: Sheds
+    mill_looks: Vec<(u32, ic_energy.MillLook)>
+    /// Players who are shown how far a generator reaches.
+    shown: Vec<RangeShown>
+    /// Containers somebody put up, or opened on land of theirs.
+    depots: Vec<ic_energy.Depot>
+    /// Models of real parts players put up, and whether the scene has them.
+    shows: Vec<ic_energy.Showpiece>
+    shows_out: bool
+    /// Pumpjacks to look at, of the map and put down.
+    jacks: Vec<Jack>
+    /// Which plants turned when their rotors were last put on the scene.
+    turning: Vec<bool>
+    /// The day the mill's prices are of, and how many of its metals have them.
+    mill_day: i64
+    mill_priced: u64
+    /// Best bids for ores, asked a moment ago.
+    bids: Map<str, OreBid>
+    lamps: ic_energy.Lamps
+    /// The world is known, and its plants and substations are in place.
+    ready: bool
+    looks: Vec<(u32, ic_energy.PlantLook)>
+    /// Chunks that stand since the last tick, told by `chunk_stands`.
+    fresh: Vec<(i32, i32)>
+    /// Those of them with town lamps, to be looked at first.
+    due: Vec<(i32, i32)>
+    /// Every loaded chunk with town lamps, once. One that is gone is struck off when its turn comes.
+    lamped: Vec<(i32, i32)>
+    known: Set<(i32, i32)>
+    /// Whose turn it was, and how many turns this round still has.
+    turn: u64
+    left: u64
+    states: Map<u32, Option<LampState>>
+    /// What the lamps were last worked out for.
+    seen: (bool, u32, u32)
+    chunk: Vec<ic_work.Pos>
+    /// People of plants or mines are out.
+    staffed: bool
+    /// The page of a mine's warehouse each player looked at last.
+    shelf: Map<u32, u32>
+}
+
+pub fn PowerGrid.new() -> PowerGrid {
+    PowerGrid { energy: ic_energy.Energy.new(ic_energy.Tables.load_text(energy_table)), mines: ic_energy.Mines.new(ic_energy.MineTables.load_text(energy_table)), mill: ic_energy.Mill.load_text(energy_table), regrow: ic_energy.Regrow.new(), gear: MiningGear.new(), sheds: Sheds.new(), mill_looks: [], shown: [], depots: [], shows: [], shows_out: false, jacks: [], turning: [], mill_day: -1, mill_priced: 0, bids: Map.new(), lamps: ic_energy.Lamps.none(), ready: false, looks: [], fresh: [], due: [], lamped: [], known: Set.new(), turn: 0, left: 0,
+        states: Map.new(), seen: (false, 0, 0), chunk: [], staffed: false, shelf: Map.new() }
+}
+
+/// Reads the towns' lamps and the mines' warehouses out of the mod's own files.
+fn PowerGrid.open_files(mut r: PowerGrid) needs { marrow.Core, marrow.Assets } {
+    r.sheds.pack = ic_site.Pack.parse(read_asset_file(SHED_FILE) ?? [])
+    let .Some(data) = read_asset_file(ic_energy.LAMPS_FILE) else {
+        ic_host.warn("the list of town lamps is missing: they do not follow the power")
+        return
+    }
+    r.lamps = ic_energy.Lamps.load(data)
+}
+
+// ---- countries ----
+
+/// The first time a world made from the nation map is met: its plants run and its substations stand.
+fn grid_open(mut g: Game) {
+    if g.grid.ready || !g.realty.open { return }
+    g.grid.ready = true
+    g.grid.energy.open()
+    for s in g.grid.energy.t.substations { g.work.map_substation(s.panel, s.nation) }
+}
+
+/// Tells the machines which country they stand in, and which countries have power.
+fn grid_nations(mut g: Game) {
+    if g.work.nation_asks.len() > 0 {
+        for (cx, cz) in std.mem.replace(mut g.work.nation_asks, []) {
+            let nation = g.power_nation(cx * 16 + 8, cz * 16 + 8)
+            g.work.set_nation((cx, cz), nation)
+        }
+    }
+    for i in 0..g.grid.energy.t.sites.len() {
+        let nation = g.grid.energy.t.sites[i].nation.clone()
+        if g.grid.ready { g.work.set_nation_power(nation, g.grid.energy.nation_has_power(nation)) }
+    }
+}
+
+// ---- properties ----
+
+/// Land whose owner builds on it as they like pays for the chunks they light.
+fn billed(g: Game, d: ic_site.Deed) -> i64 {
+    if d.what is .Lot { .. } { return 0 }
+    let lit: Vec<(i64, i64)> = []
+    for l in g.work.lights {
+        let c = (l.at.pos.x >> 4, l.at.pos.z >> 4)
+        if l.at.dim == 0 && d.area.has(l.at.pos.x, l.at.pos.z) && !lit.contains(c) { lit.push(c) }
+    }
+    std.num.max(EMPTY_PARCEL, EMPTY_PARCEL * lit.len().to_i64())
+}
+
+/// Others use this deed with its owner: the people of the company that holds it, or for one of their own those of any company of theirs.
+fn in_company(m: ic_market.Market, key: u64, company: str) -> bool {
+    m.biz.list.any({ b => b.members.len() > 1 && (if company == "" { b.members.any({ x => x.u == key }) } else { b.id == company }) })
+}
+
+/// Every piece of land with who holds it and what it pays for power. `know_land` alone calls this, or a property would have two accounts.
+fn grid_claims(mut g: Game) {
+    let claims: Vec<ic_work.Claim> = []
+    for d in g.realty.land.deeds {
+        let person = "p:${d.owner.key}"
+        let owner = if d.company == "" { person.clone() } else { "b:${d.company}" }
+        if !g.work.balances.contains(owner) { g.work.balances.insert(owner.clone(), g.trade.purse(owner, 0)) }
+        claims.push(ic_work.Claim { key: "${d.id}", owner: owner, holder: person, x0: d.area.x0, z0: d.area.z0, x1: d.area.x1, z1: d.area.z1,
+            partners: d.partners.map({ p => p.key }), shared: !d.partners.is_empty() || in_company(g.trade.market, d.owner.key, d.company),
+            name: g.realty.land.title(d), billed: billed(g, d) })
+    }
+    g.work.claims = claims
+}
+
+fn town_accounts(mut w: ic_work.Work, t: Trade) { ic_work.town_power_tick(mut w, { who => t.boss(who) != 0 }) }
+
+fn properties(g: Game, key: u64) -> Vec<ic_energy.Property> {
+    let out: Vec<ic_energy.Property> = []
+    // One line for all the land of a site.
+    let told: Map<u64, str> = Map.new()
+    for i in 0..g.work.claims.len() {
+        let c = g.work.claims[i]
+        if g.trade.rank(c.owner, key) < ic_market.PARTNER { continue }
+        let power = g.work.town_power(c.key)
+        let grid = g.work.grids.find_index({ o => o.lands.contains(i) })
+        if grid is .Some(o) && !told.contains(o) { told.insert(o, g.work.grid_line(g.work.grids[o])) }
+        out.push(ic_energy.Property { key: c.key.clone(), name: c.name.clone(), size: (c.x1 - c.x0 + 1) * (c.z1 - c.z0 + 1), fee: g.work.grid_fee(i), power: power,
+            own: !power.on && grid is .Some(o) && g.work.grids[o].covers(), site: match grid { .Some(o) => told.lookup(o) ?? "", .None => "" } })
+    }
+    out
+}
+
+// ---- town lamps ----
+
+/// The country whose plants give power here.
+fn Game.power_nation(mut g: Game, x: i64, z: i64) -> str { if g.realty.open { g.realty.map.nation(x, z) } else { nation_at(mut g, 0, x, z) } }
+
+/// The chunk of the map whose lamps hang in this one, and the copied place they belong to.
+fn Game.lamp_chunk(g: Game, cx: i32, cz: i32) -> Option<((i32, i32), Option<u64>)> {
+    if g.realty.open { return .Some(((cx, cz), .None)) }
+    let i = g.built.twin_at(cx, cz)?
+    .Some((g.built.twins[i].source(cx, cz), .Some(i)))
+}
+
+/// The substations of a place that stands here.
+fn settle_substations(mut g: Game, t: ic_site.Twin) {
+    for s in g.grid.energy.t.substations.clone() {
+        let (x, y, z) = t.here(s.panel.x, s.panel.y, s.panel.z)
+        if !t.has(x, z) { continue }
+        let nation = g.power_nation(x, z)
+        g.work.map_substation(ic_work.Pos.new(x, y, z), nation)
+    }
+}
+
+/// The town's lamp this state is, `.None` for any other block and for a lamp somebody switched off.
+fn PowerGrid.lamp(mut r: PowerGrid, state: u32) -> Option<LampState> needs { marrow.WorldRead } {
+    if r.states.lookup(state) is .Some(known) { return known }
+    let name = ic_host.state_name(state)
+    let found: Option<LampState> = .None
+    let ours = name.starts_with("indcomplex:light_") || name.starts_with("indcomplex:street_light")
+    if ours && !name.contains("off=true") {
+        let on = marrow.WorldRead.block_state_with(state, "lit", "true")
+        let off = marrow.WorldRead.block_state_with(state, "lit", "false")
+        if on is .Some(a) && off is .Some(b) { found = .Some(LampState { street: name.starts_with("indcomplex:street_light"), on: a, off: b }) }
+    }
+    r.states.insert(state, found)
+    found
+}
+
+/// Looks at a few chunks with town lamps: those that just loaded, then all in turn when the power changed or it is time again.
+/// It never asks for all that is loaded, which took 9 ms with many chunks.
+fn grid_sweep(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for _i in 0..LAMP_NEWS {
+        let .Some((cx, cz)) = g.grid.fresh.try_pop() else { break }
+        let .Some((from, _)) = g.lamp_chunk(cx, cz) else { continue }
+        if !g.grid.lamps.any(from.0, from.1) { continue }
+        if g.grid.known.insert((cx, cz)) { g.grid.lamped.push((cx, cz)) }
+        g.grid.due.push((cx, cz))
+    }
+    let now = (g.work.is_night(), g.work.town_ver, g.work.power_ver)
+    if now != g.grid.seen || g.grid.left == 0 && g.clock % LAMP_TICKS == 3 {
+        g.grid.seen = now
+        g.grid.left = g.grid.lamped.len()
+    }
+    let looked: u64 = 0
+    for _i in 0..LAMP_LOOKS {
+        if looked == LAMP_CHUNKS { return }
+        if g.grid.due.try_pop() is .Some((cx, cz)) {
+            grid_chunk(mut g, cx, cz)
+            looked += 1
+            continue
+        }
+        g.grid.left = std.num.min(g.grid.left, g.grid.lamped.len())
+        if g.grid.left == 0 { return }
+        if g.grid.turn == 0 || g.grid.turn > g.grid.lamped.len() { g.grid.turn = g.grid.lamped.len() }
+        g.grid.turn -= 1
+        let (cx, cz) = g.grid.lamped[g.grid.turn]
+        if !marrow.WorldRead.is_loaded(0, cx, cz) {
+            let _ = g.grid.lamped.swap_remove(g.grid.turn) ?? return
+            let _ = g.grid.known.remove((cx, cz))
+            // The last one lies here now and may not have had its turn.
+            if g.grid.turn < g.grid.lamped.len() { g.grid.turn += 1 }
+            continue
+        }
+        g.grid.left -= 1
+        grid_chunk(mut g, cx, cz)
+        looked += 1
+    }
+}
+
+/// Lights or darkens the town lamps of a chunk. A lamp a player put up belongs to ic_work.
+fn grid_chunk(mut g: Game, cx: i32, cz: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !marrow.WorldRead.is_loaded(0, cx, cz) { return }
+    let .Some((from, copy)) = g.lamp_chunk(cx, cz) else { return }
+    let nation = g.power_nation(cx.to_i64() * 16 + 8, cz.to_i64() * 16 + 8)
+    let night = g.work.is_night()
+    g.grid.lamps.of(from.0, from.1, mut g.grid.chunk)
+    for i in 0..g.grid.chunk.len() {
+        let at = g.grid.chunk[i]
+        if copy is .Some(k) {
+            let (hx, hy, hz) = g.built.twins[k].here(at.x, at.y, at.z)
+            if !g.built.twins[k].has(hx, hz) { continue }
+            at = ic_work.Pos.new(hx, hy, hz)
+        }
+        let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+        let state = marrow.WorldRead.get_block(0, x, y, z)
+        let .Some(lamp) = g.grid.lamp(state) else { continue }
+        if g.work.cell_at(0, at) is .Some(_) { continue }
+        let burns = (!lamp.street || night) && (ic_work.town_grid_on(g.work, at, nation) || g.work.is_self_powered(0, at) || ic_work.generator_for(g.work, 0, at) >= 0)
+        if state == if burns { lamp.on } else { lamp.off } { continue }
+        marrow.WorldWrite.set_block(0, x, y, z, if burns { lamp.on } else { lamp.off })
+        if !lamp.street { continue }
+        for down in 1..STREET_POLE + 1 {
+            let below = marrow.WorldRead.get_block(0, x, y - down, z)
+            let .Some(part) = g.grid.lamp(below) else { break }
+            if !part.street { break }
+            marrow.WorldWrite.set_block(0, x, y - down, z, if burns { part.on } else { part.off })
+        }
+    }
+}
+
+// ---- plants ----
+
+/// The crews of mines and refineries somebody is near to.
+fn grid_staff(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let wanted: Vec<ic_people.Part> = []
+    mine_crews(g, c, mut wanted)
+    oil_people(g, c, mut wanted)
+    if wanted.is_empty() && !g.grid.staffed { return }
+    g.grid.staffed = !wanted.is_empty()
+    g.folk.show(.Energy, wanted)
+}
+
+/// Somebody was clicked: a plant's people open its trade desk, whether they stand at it or not.
+fn energy_click(g: Game, m: u64) -> Option<View> {
+    let one = g.folk.cast.members[m]
+    if one.area != Area.People.number() { return .None }
+    if g.folk.people.t.towns.rows[one.key].company != PLANT_DESK && g.folk.people.t.towns.rows[one.key].company != PLANT_STAFF { return .None }
+    let at = g.folk.people.t.towns.rows[one.key].at
+    let p = g.grid.energy.plant_near(at.x.to_i64(), at.z.to_i64(), CREW_BLOCKS)?
+    let desk = g.grid.energy.t.sites[p].desk
+    .Some(View { area: .Energy, kind: PLANT_PAGES, id: p.to_i64() + 1, x: desk.x.to_i32(), y: desk.y.to_i32(), z: desk.z.to_i32() })
+}
+
+/// Something blew up: a plant it stands in shuts down, and a substation within six blocks cuts its town off, however weak it
+/// was. Every blast comes through here, this mod's own and the game's.
+pub fn plant_shaken(mut g: Game, dim: i32, x: f64, y: f64, z: f64, _power: f32) {
+    let shaken: Vec<ic_work.Pos> = []
+    for s in g.work.subs {
+        let (dx, dy, dz) = (s.at.pos.x.to_f64() + 0.5 - x, s.at.pos.y.to_f64() + 0.5 - y, s.at.pos.z.to_f64() + 0.5 - z)
+        if s.at.dim == dim && dx * dx + dy * dy + dz * dz < 36.0 { shaken.push(s.at.pos) }
+    }
+    for at in shaken { let _ = ic_work.blackout(mut g.work, at, dim, "the substation was blown up") }
+    if dim == 0 && g.grid.ready { g.grid.energy.blast(ic_work.Pos.new(std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64(), std.f64.floor(z).to_i64()), g.trade.market.now) }
+}
+
+/// Somebody cut a town's power with their own hands: a crime, with an alarm and a line in the papers.
+fn town_cut(mut g: Game, c: Crowd, s: ic_work.Sab) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = ic_fight.Spot { dim: s.dim, x: s.panel.x.to_i32(), y: s.panel.y.to_i32(), z: s.panel.z.to_i32() }
+    for i in 0..c.count {
+        if "${c.ids[i]}" != s.player { continue }
+        if g.lands.realm.raise_stars(g.trade.account(c.ids[i]), 2, 1) is .Some(line) { let _ = ic_host.hint(c.ids[i], line) }
+        raise_alarm(mut g, at, c.ids[i], 40, true, 2)
+    }
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "crime", headline: "Substation sabotaged: blackout", flags: 2, x: s.panel.x, y: s.panel.y, z: s.panel.z }, g.trade.market.now)
+}
+
+fn grid_news(mut g: Game, c: Crowd) needs { marrow.WorldWrite } {
+    if g.grid.energy.news.len() == 0 { return }
+    for (p, line) in std.mem.replace(mut g.grid.energy.news, []) {
+        let m = g.grid.energy.t.sites[p].middle
+        for i in 0..c.count {
+            let (dx, dz) = (c.xs[i] - m.x, c.zs[i] - m.z)
+            if c.dims[i] == 0 && dx * dx + dz * dz <= ic_energy.NEWS_BLOCKS * ic_energy.NEWS_BLOCKS { let _ = ic_host.tell(c.ids[i], line) }
+        }
+    }
+}
+
+/// How much more or less a plant pays for the grade of a piece.
+fn grade_worth(p: ic_market.Piece) -> f64 { if p.grade < 0 { 1.0 } else if !p.inspected { 0.9 } else if p.grade == 0 { 1.3 } else if p.grade == 1 { 1.0 } else { 0.75 } }
+
+fn carried(g: Game, player: u32) -> Vec<ic_energy.Carried> needs { marrow.WorldRead } {
+    let out: Vec<ic_energy.Carried> = []
+    for h in g.trade.held(player) {
+        if g.grid.energy.t.part(h.item) is .None { continue }
+        out.push(ic_energy.Carried { slot: h.slot, item: h.item.clone(), count: h.count, quality: grade_worth(h.piece), certified: h.piece.inspected && (h.piece.grade == 0 || h.piece.grade == 1) })
+    }
+    out
+}
+
+/// Sells one stack out of the player's hands at a plant.
+fn plant_sale(mut g: Game, player: u32, p: u64, slot: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let nation = g.grid.energy.t.sites[p].nation.clone()
+    let why = g.lands.realm.sanctioned(g.lands.t, key, nation)
+    if why != "" { return why }
+    if g.lands.realm.standing(g.lands.t, key, nation) < LEAST_STANDING { return "${ic_site.nation_name(nation)} does not trade with you." }
+    for h in carried(g, player) {
+        if h.slot.to_i64() != slot { continue }
+        let sale = g.grid.energy.sell(p, key, h.item, h.count, h.quality, h.certified, g.trade.market.now)
+        if sale.taken == 0 || !take_stack(player, h.slot, sale.taken) { return sale.said }
+        let day = market_day(g)
+        g.trade.post(g.trade.pays_with(key), key, sale.money, "Parts for ${g.grid.energy.t.sites[p].name}", false)
+        g.trade.market.chime(key, false)
+        for b in sale.bonuses {
+            g.trade.market.pay(b.to, b.amount, b.why, day)
+            g.trade.market.tell(b.to, b.tell)
+        }
+        if sale.standing > 0 { let _ = g.lands.realm.add_standing(g.lands.t, key, nation, sale.standing, "Power plant parts", day) }
+        return sale.said
+    }
+    "You no longer carry that."
+}
+
+// ---- screens ----
+
+fn energy_apps(mut out: Vec<App>) {
+    out.push(App { order: 30, label: "Mill", item: "indcomplex:steel_ingot", color: 0x64748BFF, badge: 0, view: View { area: .Energy, kind: MILL, anchored: false } })
+    out.push(App { order: 40, label: "Power Plants", item: "indcomplex:steam_blade_set_m", color: 0xCA8A04FF, badge: 0, view: View { area: .Energy, kind: PLANT_PAGES, anchored: false } })
+    out.push(App { order: 40, label: "Town power", item: "indcomplex:light_highbay", color: 0xF59E0BFF, badge: 0, view: View { area: .Energy, kind: TOWN_POWER, anchored: false } })
+    out.push(App { order: 44, label: "Refinery", item: "indcomplex:fuel_barrel", color: 0x7A4B1FFF, badge: 0, view: View { area: .Work, kind: APP_OIL, anchored: false } })
+    out.push(App { order: 47, label: "Services", item: "indcomplex:service_kit_s", color: 0x0E7490FF, badge: 0, view: View { area: .Energy, kind: SERVICES, anchored: false } })
+    out.push(App { order: 48, label: "Mines", item: "indcomplex:mining_robot", color: 0x78716CFF, badge: 0, view: View { area: .Energy, kind: MINES, anchored: false } })
+}
+
+fn PowerGrid.look(mut r: PowerGrid, player: u32, here: (i64, i64)) -> u64 {
+    for i in 0..r.looks.len() { if r.looks[i].0 == player { return i } }
+    let near = r.energy.plant_near(here.0, here.1, 1_000_000) ?? 0
+    r.looks.push((player, ic_energy.PlantLook { plant: near, group: 0, here: here, at_desk: false }))
+    r.looks.len() - 1
+}
+
+fn energy_enter(mut g: Game, player: u32, v: View) -> View {
+    if v.kind == PLANT_PAGES { g.grid.looks.retain({ l => l.0 != player }) }
+    v
+}
+
+fn energy_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == SERVICES { return services_page(mut g, player) }
+    if v.kind == TOWN_POWER { return .Some(ic_energy.page_town(g.work.t, properties(g, g.trade.account(player)))) }
+    let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return .None }
+    let here = (whole(x), whole(z))
+    if v.kind == STORE { return store_page(g, player, v) }
+    if v.kind == MINES || v.kind == PLOT { return mines_page(mut g, player, v, here) }
+    if v.kind == MILL { return .Some(mill_page(mut g, player, here)) }
+    let i = g.grid.look(player, here)
+    g.grid.looks[i].1.here = here
+    g.grid.looks[i].1.at_desk = v.id > 0
+    if v.id > 0 { g.grid.looks[i].1.plant = v.id.to_u64() - 1 }
+    .Some(g.grid.energy.page_plants(v.tab, g.grid.looks[i].1, carried(g, player), g.trade.market.now))
+}
+
+fn energy_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == SERVICES { return services_act(mut g, player, act) }
+    if v.kind == TOWN_POWER {
+        let key = g.trade.account(player)
+        let list = properties(g, key)
+        if act.verb != ic_energy.SUBSCRIBE || act.a < 0 || act.a.to_u64() >= list.len() { return "" }
+        let said = ic_work.set_subscribed(mut g.work, list[act.a.to_u64()].key, act.b == 1)
+        work_books(mut g, key)
+        return said
+    }
+    if v.kind == STORE { return store_act(mut g, player, v, act) }
+    if v.kind == MINES || v.kind == PLOT || v.kind == MILL {
+        let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+        if v.kind == MILL { return mill_act(mut g, player, act, (whole(x), whole(z))) }
+        return mines_act(mut g, player, v, act, (whole(x), whole(z)))
+    }
+    if act.a < 0 || !g.grid.ready { return "" }
+    let i = g.grid.look(player, (0, 0))
+    match act.verb {
+        ic_energy.PICK_PLANT => { if act.a.to_u64() < g.grid.energy.plants.len() && v.id == 0 { g.grid.looks[i].1.plant = act.a.to_u64() } },
+        ic_energy.PICK_GROUP => { g.grid.looks[i].1.group = act.a.to_u64() },
+        ic_energy.SELL_STACK => { if v.id > 0 && v.id.to_u64() <= g.grid.energy.plants.len() { return plant_sale(mut g, player, v.id.to_u64() - 1, act.a) } },
+        _ => {},
+    }
+    ""
+}
+
+// ---- time and saves ----
+
+/// Wars and oil shocks move the price of fuel, in the shops too; the papers write of it when it moves much.
+fn fuel_news(mut g: Game) {
+    let wars = g.lands.realm.wars()
+    let fighting: Vec<str> = []
+    if g.lands.realm.at_war() { fighting = [g.lands.realm.war_a.clone(), g.lands.realm.war_b.clone()] }
+    g.trade.market.set_war(move fighting, ic_core.war_fuel_factor(wars))
+    if ic_work.fuel_tick(mut g.work, wars.to_u32()) is .Some(line) { let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "oil", headline: line }, g.trade.market.now) }
+}
+
+fn energy_tick(mut g: Game, c: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    grid_open(mut g)
+    gear_tick(mut g, c)
+    range_tick(mut g)
+    jacks_tick(mut g)
+    if g.grid.ready {
+        mines_tick(mut g)
+        if g.clock % 10 == 7 { mine_managers(mut g) }
+        sheds_tick(mut g, c)
+    }
+    if g.clock % FUEL_TICKS == 11 { fuel_news(mut g) }
+    if g.clock % ic_energy.REGROW_STEP == 7 { mines_regrow(mut g, c) }
+    if g.clock % PLUME_TICKS == 9 { plants_seen(mut g, c) }
+    if g.clock % 10 == 5 && g.grid.staffed { crews_dig(g) }
+    if g.clock % 20 == 5 {
+        g.grid.energy.repair_step(g.trade.market.now)
+        grid_nations(mut g)
+        grid_staff(mut g, c)
+        grid_news(mut g, c)
+        mill_arrivals(mut g, c)
+        mill_unload(mut g)
+        grid_notes(mut g, c)
+    }
+    town_accounts(mut g.work, g.trade)
+    work_books(mut g, 0)
+    let _ = mill_price(mut g)
+    if !g.has_towns() { return }
+    if g.grid.ready && g.clock % ORDER_TICKS == 2 { g.grid.energy.order_step(g.trade.market.now) }
+    grid_sweep(mut g)
+}
+
+fn energy_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(ic_energy.SAVE_VERSION).finish()
+    // Room for busy mines at once: growing step by step copies all of it again and again.
+    out.reserve(100_000 + g.grid.regrow.cells.len() * 16)
+    g.grid.energy.save(mut out)
+    g.grid.mines.save(mut out)
+    g.grid.mill.save(mut out)
+    g.grid.regrow.save(mut out)
+    bind.Pack.pack(g.grid.gear.kept, mut out.items)
+    bind.Pack.pack(g.grid.depots, mut out.items)
+    bind.Pack.pack(g.grid.shows, mut out.items)
+    bind.Pack.pack(g.grid.jacks.filter({ j => j.own }), mut out.items)
+    out
+}
+
+fn energy_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let saved = ic_core.SaveReader.new(move data, ic_energy.SAVE_VERSION)?
+    let raw = saved.rest()
+    let bytes: [u8] = raw
+    try {
+        let r = bind.reader(bytes)?
+        g.grid.energy.load(bytes, mut r)?
+        g.grid.mines.load(bytes, mut r)?
+        g.grid.mill.load(bytes, mut r)?
+        g.grid.regrow.load(bytes, mut r)?
+        g.grid.gear.kept = bind.Pack.unpack(bytes, mut r)?
+        g.grid.depots = bind.Pack.unpack(bytes, mut r)?
+        g.grid.shows = bind.Pack.unpack(bytes, mut r)?
+        g.grid.jacks = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+    } catch {
+        _ => fail .Short
+    }
+    g.grid.shows_out = false
+}
+fn energy_leave(mut g: Game, player: u32) {
+    g.grid.looks.retain({ l => l.0 != player })
+    g.grid.mill_looks.retain({ l => l.0 != player })
+    let _ = g.grid.shelf.remove(player)
+}

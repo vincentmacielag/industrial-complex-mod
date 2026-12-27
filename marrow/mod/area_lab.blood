@@ -1,0 +1,490 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The lab: desktop CNC machines as players see them, display stands, measuring and truing up, and the clean rooms.
+
+pub const CH_BENCH: str = "indcomplex:bench"
+
+const READING: u32 = 1
+const SETUP: u32 = 2
+const CARD: u32 = 3
+const FILES: u32 = 4
+
+const DO_JAW: u32 = 10
+const DO_LOCK: u32 = 11
+
+/// Machines and stands are shown this far, in blocks, and looked at this often, in ticks.
+const BENCH_NEAR: i64 = 40
+const BENCH_TICKS: u64 = 5
+
+/// What a player has been told of, and what they are doing with a gauge or an indicator.
+pub struct Bencher {
+    pub player: u32
+    /// The id and the version of everything their side of the game shows.
+    told: Vec<(u64, u64)>
+    started: bool
+    reading: Option<ic_lab.Reading>
+    setup: Option<ic_lab.Setup>
+    /// The job the machine had when its setup was begun.
+    job: u32
+    /// The program card they write on.
+    card: Option<ic_work.CardEditor>
+    /// The program files on their own PC, as they were listed last.
+    files: Vec<str>
+}
+
+pub struct Labs { pub lab: ic_lab.Lab, pub benchers: Vec<Bencher>, pub taking: Vec<Taking>, pub cutting: Vec<Cutting>, pub rng: ic_core.Rng }
+
+pub fn Labs.new() -> Labs { Labs { lab: ic_lab.Lab.new(), benchers: [], taking: [], cutting: [], rng: ic_core.Rng.new(1) } }
+
+fn Labs.of(mut l: Labs, player: u32) -> u64 {
+    for i in 0..l.benchers.len() { if l.benchers[i].player == player { return i } }
+    l.benchers.push(Bencher { player: player, told: [], started: false, reading: .None, setup: .None, job: 0, card: .None, files: [] })
+    l.benchers.len() - 1
+}
+
+pub fn lab_leave(mut g: Game, player: u32) {
+    for i in 0..g.labs.benchers.len() {
+        if g.labs.benchers[i].player == player {
+            let _ = g.labs.benchers.swap_remove(i) ?? return
+            return
+        }
+    }
+}
+
+// ---- what players see ----
+
+fn bench_id(dim: i32, x: i64, y: i64, z: i64) -> u64 { ic_scene.block_prop_id(Area.Lab.number(), dim, x, y, z) }
+
+fn tell_bench(player: u32, news: ic_lab.News) -> bool needs { marrow.Net } {
+    let raw = ic_ui.pack(news)
+    let channel = ic_host.channel_hash(CH_BENCH)
+    for k in 0..ic_ui.part_count(raw.len()) { if !ic_host.send_player(player, channel, ic_ui.part(raw, k)) { return false } }
+    true
+}
+
+fn close_by(c: Crowd, i: u64, dim: i32, x: i64, y: i64, z: i64) -> bool {
+    let (dx, dy, dz) = (x - c.xs[i], y - c.ys[i], z - c.zs[i])
+    c.dims[i] == dim && dx * dx + dy * dy + dz * dz <= BENCH_NEAR * BENCH_NEAR
+}
+
+/// Whether the player still has to be told this version; remembers it.
+fn Bencher.news(mut b: Bencher, id: u64, version: u64) -> bool {
+    for i in 0..b.told.len() {
+        if b.told[i].0 == id {
+            if b.told[i].1 == version { return false }
+            b.told[i] = (id, version)
+            return true
+        }
+    }
+    b.told.push((id, version))
+    true
+}
+
+/// Tells one player what appeared, changed or went. Costs nothing on the wire while nothing changes.
+fn show_benches(mut g: Game, c: Crowd, i: u64) needs { marrow.Net } {
+    let at = g.labs.of(c.ids[i])
+    let sent = true
+    if !g.labs.benchers[at].started {
+        g.labs.benchers[at].started = true
+        sent = tell_bench(c.ids[i], .Start)
+    }
+    let near: u64 = 0
+    for k in 0..g.work.cncs.len() {
+        let p = g.work.cncs[k].at
+        if !close_by(c, i, p.dim, p.pos.x, p.pos.y, p.pos.z) { continue }
+        near += 1
+        let id = bench_id(p.dim, p.pos.x, p.pos.y, p.pos.z)
+        if g.labs.benchers[at].news(id, ic_lab.cnc_version(g.work.cncs[k])) {
+            sent = tell_bench(c.ids[i], .Shown { id: id, seen: ic_lab.see_cnc(g.work.cncs[k]) }) && sent
+        }
+    }
+    for k in 0..g.labs.lab.stands.len() {
+        let s = g.labs.lab.stands[k]
+        if !close_by(c, i, s.dim, s.x.to_i64(), s.y.to_i64(), s.z.to_i64()) { continue }
+        near += 1
+        let id = bench_id(s.dim, s.x.to_i64(), s.y.to_i64(), s.z.to_i64())
+        if g.labs.benchers[at].news(id, ic_lab.stand_version(s)) {
+            sent = tell_bench(c.ids[i], .Shown { id: id, seen: ic_lab.see_stand(s, g.work.parts) }) && sent
+        }
+    }
+    if g.labs.benchers[at].told.len() > near { sent = forget_far(mut g, c, i, at) && sent }
+    // A packet that was lost: begin anew.
+    if !sent {
+        g.labs.benchers[at].told = []
+        g.labs.benchers[at].started = false
+    }
+}
+
+/// More was told than there is near: takes away what is gone or too far by now.
+fn forget_far(mut g: Game, c: Crowd, i: u64, at: u64) -> bool needs { marrow.Net } {
+    let here: Vec<u64> = []
+    for k in 0..g.work.cncs.len() {
+        let p = g.work.cncs[k].at
+        if close_by(c, i, p.dim, p.pos.x, p.pos.y, p.pos.z) { here.push(bench_id(p.dim, p.pos.x, p.pos.y, p.pos.z)) }
+    }
+    for s in g.labs.lab.stands { if close_by(c, i, s.dim, s.x.to_i64(), s.y.to_i64(), s.z.to_i64()) { here.push(bench_id(s.dim, s.x.to_i64(), s.y.to_i64(), s.z.to_i64())) } }
+    let sent = true
+    let k: u64 = 0
+    while k < g.labs.benchers[at].told.len() {
+        let id = g.labs.benchers[at].told[k].0
+        if here.contains(id) {
+            k += 1
+            continue
+        }
+        let _ = g.labs.benchers[at].told.swap_remove(k) ?? return sent
+        sent = tell_bench(c.ids[i], .Gone { id: id }) && sent
+    }
+    sent
+}
+
+fn lab_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    keep_lots(mut g)
+    meds_tick(mut g, c)
+    pharma_tick(mut g)
+    for i in 0..g.labs.benchers.len() {
+        let .Some(card) = g.labs.benchers[i].card.take() else { continue }
+        // A closed editor is forgotten, as in the original: only what was saved is on the card.
+        let s = g.session(g.labs.benchers[i].player)
+        let open = match g.sessions[s].view { .Some(v) => v.area == .Lab && (v.kind == CARD || (v.kind == FILES && !v.anchored)), .None => false }
+        if !open { continue }
+        card.step(g.work.t)
+        g.labs.benchers[i].card = .Some(card)
+    }
+    for i in 0..c.count { if (g.clock + i) % BENCH_TICKS == 0 { show_benches(mut g, c, i) } }
+}
+
+// ---- display stands ----
+
+const STAND: str = "display_stand"
+
+fn lab_blocks() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in [STAND, "pharmacy_counter", "pharma_desk", DEALER] { out.push(content.id_hash("indcomplex", b)) }
+    for b in CABINETS { out.push(content.id_hash("indcomplex", b)) }
+    out
+}
+
+fn is_stand(ev: ic_host.Event) -> bool { ev.block_hash == content.id_hash("indcomplex", STAND) }
+
+const FACINGS: [str; 4] = ["south", "west", "north", "east"]
+
+fn lab_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead } {
+    if ev.block_hash == content.id_hash("indcomplex", "data_safe") && ev.dim == 0 { g.camp.war.book.safes.push(war_spot(ev)) }
+    if !is_stand(ev) || g.labs.lab.stand_at(ev.dim, ev.x, ev.y, ev.z) is .Some(_) { return }
+    g.labs.lab.stands.push(ic_lab.Stand { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, face: face_of(ev.player_id), part: 0 })
+}
+
+fn part_stack(g: Game, part: u16) -> ic_work.Stack { ic_work.Stack { wear: part, ..ic_work.Stack.of(g.work.t.item("machined_part"), 1) } }
+
+/// The part goes to the ground; the block itself breaks as any other.
+fn lab_break(mut g: Game, ev: ic_host.Event) needs { marrow.WorldWrite } {
+    if ev.dim == 0 { g.camp.war.book.safes.retain { s => s != war_spot(ev) } }
+    let .Some(i) = g.labs.lab.stand_at(ev.dim, ev.x, ev.y, ev.z) else { return }
+    let s = g.labs.lab.stands.swap_remove(i) ?? return
+    if s.part > 0 { drop_held(ev.dim, ev.x, ev.y, ev.z, held_of(g, part_stack(g, s.part))) }
+}
+
+fn held_by(g: Game, player: u32) -> ic_work.Stack needs { marrow.WorldRead } {
+    stack_of(g, ic_host.player_stack_get(player, ic_host.selected_slot(player)))
+}
+
+/// What the program cards and cut parts on a page say of themselves; the client only knows their numbers.
+fn labels_of(g: Game, p: ic_ui.Page) -> Vec<ic_ui.Label> {
+    let out: Vec<ic_ui.Label> = []
+    for s in p.numbered([content.id_hash("indcomplex", "machined_part"), content.id_hash("indcomplex", "program_card")]) {
+        let .Some(id) = g.item_of.lookup(s.item) else { continue }
+        let about = g.work.about(ic_work.Stack { wear: s.wear, ..ic_work.Stack.of(id, 1) })
+        if about.len() > 0 { out.push(ic_ui.Label { item: s.item, wear: s.wear, lines: about }) }
+    }
+    out
+}
+
+fn is_cut_part(g: Game, st: ic_work.Stack) -> bool { !st.is_empty() && st.id == g.work.t.item("machined_part") && st.wear > 0 }
+
+fn lab_use(mut g: Game, ev: ic_host.Event) -> (bool, Option<View>) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if !is_stand(ev) { return (pharma_use(mut g, ev), .None) }
+    lab_place(mut g, ev)
+    let .Some(i) = g.labs.lab.stand_at(ev.dim, ev.x, ev.y, ev.z) else { return (false, .None) }
+    let held = held_by(g, ev.player_id)
+    let (x, y, z) = (ev.x.to_f64() + 0.5, ev.y.to_f64() + 0.5, ev.z.to_f64() + 0.5)
+    if is_cut_part(g, held) {
+        if g.labs.lab.stands[i].part == 0 && use_up(g, ev) {
+            g.labs.lab.stands[i].part = held.wear
+            ic_host.noise("minecraft:block.metal.place", ev.dim, x, y, z, 1.0, 1.2)
+        }
+        return (true, .None)
+    }
+    if g.labs.lab.stands[i].part == 0 || (!held.is_empty() && ev.flags & ic_host.FLAG_SNEAKING != 0) { return (false, .None) }
+    let part = g.labs.lab.stands[i].part
+    g.labs.lab.stands[i].part = 0
+    hand_over(mut g, ev.player_id, held_of(g, part_stack(g, part)))
+    ic_host.noise("minecraft:block.metal.hit", ev.dim, x, y, z, 1.0, 1.4)
+    (true, .None)
+}
+
+/// A cut part used on a block: a stand with the part on it, if there is room.
+fn stand_up(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let held = held_by(g, ev.player_id)
+    if !is_cut_part(g, held) || g.block_area.lookup(ev.block_hash) is .Some(_) { return false }
+    let (x, y, z) = (ev.x, ev.y, ev.z)
+    if !ic_host.is_open(ev.dim, x, y, z) {
+        if ev.face == 0 { return false }
+        let (dx, dy, dz) = SIDE_STEPS[std.num.min(ev.face, 5).to_u64()]
+        x += dx.to_i32()
+        y += dy.to_i32()
+        z += dz.to_i32()
+    }
+    if !ic_host.is_free(ev.dim, x, y, z) { return true }
+    let face = face_of(ev.player_id)
+    if !ic_host.set_named_block(ev.dim, x, y, z, "indcomplex:display_stand[facing=${FACINGS[(face.to_u64() + 2) % 4]}]") { return true }
+    if !use_up(g, ev) {
+        ic_host.set_block(ev.dim, x, y, z, 0)
+        return true
+    }
+    g.labs.lab.stands.push(ic_lab.Stand { dim: ev.dim, x: x, y: y, z: z, face: face, part: held.wear })
+    ic_host.noise("minecraft:block.metal.place", ev.dim, x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, 1.0, 1.2)
+    true
+}
+
+// ---- measuring and truing up ----
+
+/// The gauge in one of the hands and what is in the other one.
+fn gauge_in_hand(g: Game, player: u32) -> Option<(ic_lab.Gauge, ic_work.Stack)> needs { marrow.WorldRead } {
+    let main = held_by(g, player)
+    let off = stack_of(g, ic_host.player_stack_get(player, OFF_HAND))
+    if !main.is_empty() && ic_lab.gauge_of(g.work.t.items.ids[main.id.to_u64()]) is .Some(it) { return .Some((it, off)) }
+    if !off.is_empty() && ic_lab.gauge_of(g.work.t.items.ids[off.id.to_u64()]) is .Some(it) { return .Some((it, main)) }
+    .None
+}
+
+fn read_gauge(mut g: Game, player: u32, gauge: ic_lab.Gauge, piece: ic_work.Stack) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(r) = ic_lab.measure(g.work, gauge, piece, g.work.seed, g.trade.account(player).to_i64()) else { return false }
+    let tone = match r.verdict { .Pass => "minecraft:block.amethyst_block.chime", .Fail => "minecraft:block.note_block.bass", _ => "minecraft:ui.button.click" }
+    ic_host.sound_to(player, tone, 0.8, 1.0)
+    let at = g.labs.of(player)
+    g.labs.benchers[at].reading = .Some(r)
+    g.open(player, View { area: .Lab, kind: READING, anchored: false })
+}
+
+fn carries_item(g: Game, player: u32, item: str) -> bool needs { marrow.WorldRead } {
+    let id = g.work.t.item(item)
+    for s in 0..41u16 { if stack_of(g, ic_host.player_stack_get(player, s)).id == id { return true } }
+    false
+}
+
+/// The dial indicator in a hand used on a lathe or a mill.
+fn true_up(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let indicator = g.work.t.item("dial_indicator")
+    if held_by(g, ev.player_id).id != indicator && stack_of(g, ic_host.player_stack_get(ev.player_id, OFF_HAND)).id != indicator { return false }
+    let .Some(c) = g.work.cell_at(ev.dim, ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())) else { return false }
+    if c.role != .Machine { return false }
+    if !g.work.machines[c.idx].can_be_trued(g.work.t) || g.work.machines[c.idx].indicated() >= 2 { return false }
+    let lathe = g.work.t.machines[g.work.machines[c.idx].kind.to_u64()].family == "LATHE"
+    if !carries_item(g, ev.player_id, "magnetic_base") {
+        ic_host.say_bar(ev.player_id, "Needs a magnetic base.")
+        return true
+    }
+    let at = g.labs.of(ev.player_id)
+    g.labs.benchers[at].setup = .Some(ic_lab.Setup.new(lathe, g.lands.rng.next_long()))
+    g.labs.benchers[at].job = g.work.machines[c.idx].job
+    let p = g.work.machines[c.idx].pos
+    g.open(ev.player_id, View { area: .Lab, kind: SETUP, dim: ev.dim, x: p.x.to_i32(), y: p.y.to_i32(), z: p.z.to_i32() })
+}
+
+/// A machinist trues up a machine with the dial indicator and the magnetic base in a chest beside it, not as well as a player.
+fn crew_trues_up(mut g: Game, i: u64, chest: ic_people.Block) needs { marrow.WorldRead } {
+    if g.work.machines[i].trued() > 0 || !g.work.machines[i].can_be_trued(g.work.t) { return }
+    let (dial, foot) = (g.work.t.item("dial_indicator"), g.work.t.item("magnetic_base"))
+    let has_dial = false
+    let has_foot = false
+    for s in 0..STORAGE_SLOTS {
+        let st = stack_of(g, ic_host.storage_get(chest.dim, chest.x, chest.y, chest.z, s))
+        if st.is_empty() { continue }
+        if st.id == dial { has_dial = true }
+        if st.id == foot { has_foot = true }
+    }
+    if has_dial && has_foot { g.work.machines[i].set_indicated(1) }
+}
+
+/// A click on a block that is about what is in the hands and not about the block.
+fn lab_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if gauge_in_hand(g, ev.player_id) is .Some((gauge, other)) && g.labs.lab.stand_at(ev.dim, ev.x, ev.y, ev.z) is .Some(i) {
+        let part = g.labs.lab.stands[i].part
+        return read_gauge(mut g, ev.player_id, gauge, if part > 0 { part_stack(g, part) } else { other })
+    }
+    true_up(mut g, ev) || stand_up(mut g, ev)
+}
+
+fn lab_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if gauge_in_hand(g, ev.player_id) is .Some((gauge, other)) && read_gauge(mut g, ev.player_id, gauge, other) { return true }
+    // The game asks for the other hand when the first has nothing to do.
+    let held = if ev.flags & ic_host.FLAG_OFFHAND != 0 { stack_of(g, ic_host.player_stack_get(ev.player_id, OFF_HAND)) } else { held_by(g, ev.player_id) }
+    if !is_card(g, held) { return med_used(mut g, ev) }
+    let at = g.labs.of(ev.player_id)
+    g.labs.benchers[at].card = .Some(ic_work.CardEditor.new(g.work.program_on(held), (g.clock & 0x7FFFFFFF).to_u32()))
+    g.open(ev.player_id, View { area: .Lab, kind: CARD, anchored: false })
+}
+
+fn is_card(g: Game, st: ic_work.Stack) -> bool { !st.is_empty() && st.id == g.work.t.item("program_card") }
+
+/// The hand with a program card in it, the main hand first.
+fn card_hand(g: Game, player: u32) -> Option<u16> needs { marrow.WorldRead } {
+    for slot in [ic_host.selected_slot(player), OFF_HAND] { if is_card(g, stack_of(g, ic_host.player_stack_get(player, slot))) { return .Some(slot) } }
+    .None
+}
+
+/// The text of the first book a player carries, looked for in the hands first.
+fn carried_book(player: u32) -> Option<str> needs { marrow.WorldRead } {
+    for slot in [ic_host.selected_slot(player), OFF_HAND] { if ic_host.book_text(player, slot) is .Some(text) { return .Some(text) } }
+    for slot in 0..36u16 { if ic_host.book_text(player, slot) is .Some(text) { return .Some(text) } }
+    .None
+}
+
+const NO_BOOK: str = "No Book & Quill in your inventory"
+
+/// What is written goes onto the card in the hand.
+fn act_card(mut g: Game, player: u32, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = g.labs.of(player)
+    let .Some(editor) = g.labs.benchers[at].card.take() else { return "" }
+    let said = if act.verb == ic_work.DO_BOOK { match carried_book(player) { .Some(text) => editor.write("", text), .None => NO_BOOK } } else { editor.act(g.work.t, act) }
+    if ic_work.is_generate(act) {
+        // Back to the program that was written.
+        let s = g.session(player)
+        if g.sessions[s].view is .Some(v) { g.sessions[s].view = .Some(View { tab: 0, ..v }) }
+    } else if act.verb == ic_work.DO_SAVE {
+        said = "Hold the program card to save"
+        if card_hand(g, player) is .Some(slot) {
+            said = "No more programs fit into this world"
+            if g.work.write_card(editor.named(act.text)) is .Some(card) {
+                let h = held_of(g, card)
+                let _ = ic_host.set_player_stack_meta(player, slot, h.bits, h.count, h.meta)
+                said = "Saved to card"
+            }
+        }
+    }
+    g.labs.benchers[at].card = .Some(editor)
+    said
+}
+
+fn verdict_tone(v: ic_lab.Verdict) -> ic_ui.Tone { match v { .Pass => .Good, .Fail => .Bad, .None => .Plain, _ => .Warn } }
+
+fn page_reading(r: ic_lab.Reading) -> ic_ui.Page {
+    let p = ic_ui.Page.new(r.tool)
+    p.row(r.item, r.sure, .Accent)
+    if r.display.len() > 0 { p.heading("${r.display} mm") }
+    for i in 0..r.lines.len() { p.text(r.lines[i], if i + 1 == r.lines.len() { verdict_tone(r.verdict) } else { .Plain }) }
+    p
+}
+
+/// Hundredths of a millimetre with their sign.
+fn off_line(hundredths: i64) -> str { "${if hundredths < 0 { "" } else { "+" }}${ic_lab.mm(hundredths * 10, 2)}" }
+
+fn page_setup(s: ic_lab.Setup) -> ic_ui.Page {
+    let p = ic_ui.Page.new(if s.lathe { "Indicate the work (4-jaw)" } else { "Tram the vise" })
+    p.text(if s.lathe { "Tighten the jaw that reads higher, by half." } else { "Bring the right end to zero." }, .Muted)
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.widgets.push(.Dial { hundredths: if s.lathe { -2 * s.x } else { s.x } })
+    if s.lathe {
+        p.row("1: 0.00", "3: ${off_line(-2 * s.x)}", .Plain)
+        p.row("2: 0.00", "4: ${off_line(-2 * s.y)}", .Plain)
+    } else { p.row("Left: 0.00", "Right: ${off_line(s.x)}", .Plain) }
+    p.text("Lock at 0.02 or less", .Muted)
+    p.widgets.push(.Next)
+    let names: Vec<(i64, str)> = if s.lathe { [(1, "Jaw 1"), (2, "Jaw 2"), (3, "Jaw 3"), (4, "Jaw 4")] } else { [(1, "Tap away"), (3, "Tap toward")] }
+    for (jaw, name) in names {
+        p.widgets.push(.Split { shares: [2, 1] })
+        p.button(DO_JAW, jaw, 5, "${name} .05")
+        p.widgets.push(.Next)
+        p.button(DO_JAW, jaw, 1, ".01")
+        p.widgets.push(.End)
+    }
+    p.button_if(DO_LOCK, 0, 0, "Lock it down", if s.within() { "" } else { "Lock at 0.02 or less" })
+    p.widgets.push(.End)
+    p
+}
+
+/// The machine being trued up, `.None` when it is gone or makes something else by now.
+fn setup_machine(g: Game, at: u64, v: View) -> Option<u64> {
+    let .Some(c) = g.work.cell_at(v.dim, ic_work.Pos.new(v.x.to_i64(), v.y.to_i64(), v.z.to_i64())) else { return .None }
+    if c.role != .Machine || g.work.machines[c.idx].job != g.labs.benchers[at].job { return .None }
+    .Some(c.idx)
+}
+
+fn lab_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> {
+    let at = g.labs.of(player)
+    if v.kind == READING { return match g.labs.benchers[at].reading { .Some(r) => .Some(page_reading(r)), .None => .None } }
+    if v.kind == CARD { return match g.labs.benchers[at].card { .Some(c) => .Some(c.page(g.work.t, v.tab)), .None => .None } }
+    if v.kind == FILES { return .Some(page_files(g.labs.benchers[at].files)) }
+    let .Some(s) = g.labs.benchers[at].setup else { return .None }
+    let .Some(i) = setup_machine(g, at, v) else { return .None }
+    // A spindle that turns cannot be indicated: it waits while the screen is open.
+    g.work.machines[i].setup_until = g.work.time + 30
+    .Some(page_setup(s))
+}
+
+fn lab_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == FILES { return act_files(mut g, player, v, act) }
+    if v.kind == CARD { return files_act(mut g, player, v, act) ?? act_card(mut g, player, act) }
+    let at = g.labs.of(player)
+    let .Some(s) = g.labs.benchers[at].setup else { return "" }
+    let .Some(i) = setup_machine(g, at, v) else { return "" }
+    if act.verb == DO_JAW {
+        s.adjust(act.a, act.b)
+        g.labs.benchers[at].setup = .Some(s)
+    } else if act.verb == DO_LOCK && s.within() && carries_item(g, player, "dial_indicator") && carries_item(g, player, "magnetic_base") {
+        g.work.machines[i].set_indicated(2)
+        g.work.machines[i].setup_until = 0
+        // The page of a setup that is over is closed.
+        g.labs.benchers[at].setup = .None
+        ic_host.sound_to(player, "minecraft:block.amethyst_block.chime", 1.0, 1.2)
+        ic_host.say_bar(player, "Indicated. It holds until the job changes or the machine moves.")
+    }
+    ""
+}
+
+// ---- save ----
+
+fn lab_save(g: Game) -> Vec<u8> { g.labs.lab.save() }
+
+fn lab_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } { g.labs.lab = ic_lab.Lab.load(move data)? }
+
+// ---- clean rooms ----
+const AIR_UNIT: str = "gmp_air_unit"
+/// The blocks around a machine are read in pieces of this size.
+const SLICE: i64 = 5
+const AROUND: i64 = 25
+
+/// Whether a machine from its controller `at` to its furthest cell `far` stands in a clean room: a roof above it, and a GMP Air
+/// Unit (block `unit`) near any of its blocks.
+fn clean_room(dim: i32, at: ic_work.Pos, far: ic_work.Pos, unit: u32) -> bool needs { marrow.WorldRead } { has_roof(dim, at, far) && has_air_unit(dim, at, far, unit) }
+
+/// What is missing for a clean room, "" when nothing is.
+fn clean_problem(dim: i32, at: ic_work.Pos, far: ic_work.Pos, unit: u32) -> str needs { marrow.WorldRead } {
+    ic_work.clean_problem(has_roof(dim, at, far), has_air_unit(dim, at, far, unit))
+}
+
+fn has_roof(dim: i32, at: ic_work.Pos, far: ic_work.Pos) -> bool needs { marrow.WorldRead } {
+    match ic_host.top_block(dim, at.x, at.z) { .Some(top) => top > far.y, .None => false }
+}
+
+fn has_air_unit(dim: i32, at: ic_work.Pos, far: ic_work.Pos, unit: u32) -> bool needs { marrow.WorldRead } {
+    let seen: [u32; 3125] = [0u32; 3125]
+    let r = ic_work.CLEAN_RANGE
+    let (x1, y1, z1) = (std.num.max(at.x, far.x) + r, far.y + r, std.num.max(at.z, far.z) + r)
+    let y = at.y - r
+    while y <= y1 {
+        let z = std.num.min(at.z, far.z) - r
+        while z <= z1 {
+            let x = std.num.min(at.x, far.x) - r
+            while x <= x1 {
+                let (wide, tall, deep) = (std.num.min(AROUND, x1 - x + 1).to_u64(), std.num.min(SLICE, y1 - y + 1).to_u64(), std.num.min(AROUND, z1 - z + 1).to_u64())
+                let _ = ic_host.blocks(dim, x, y, z, wide, tall, deep, mut seen)
+                for i in 0..wide * tall * deep { if seen[i] == unit { return true } }
+                x += AROUND
+            }
+            z += AROUND
+        }
+        y += SLICE
+    }
+    false
+}

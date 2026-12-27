@@ -1,0 +1,294 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn ct_layouts() -> Vec<Layout> needs { std.sys.Fs } { read_layouts(std.text.from_utf8(jt_file("data/building/campuses.tsv")) ?? "") }
+
+fn ct_layout(id: str) -> Layout needs { std.sys.Fs } {
+    let all = ct_layouts()
+    all[index_by(all, { l => l.id == id }) ?? 999].clone()
+}
+
+fn ct_wish(side: i64, front: i64, look: i64) -> Wish {
+    Wish { id: 7, owner: 1, firm: 0, deed: 3, land: ic_site.Area { x0: 1000, z0: -2000, x1: 1000 + side - 1, z1: -2000 + side - 1 }, front: front, look: look }
+}
+
+fn ct_order(b: Book, id: str, front: i64) -> Order needs { std.sys.Fs } {
+    match b.layout_order(ct_layout(id), ct_wish(304, front, 0), "neutral", { _ => .Some(100) }, { _ => false }) {
+        .Ok(o) => o.clone(),
+        .Err(why) => {
+            assert why == ""
+            Order.blank(0, 0, "", "", 0, 0, ic_site.Area { x0: 0, z0: 0, x1: 0, z1: 0 })
+        },
+    }
+}
+
+test "a site costs what its ground and its buildings cost, a fifth of it first" {
+    provide { std.sys.SystemFs } {
+        let b = jt_book()
+        assert ct_layouts().len() == 10
+        // 96 x 96 blocks at 3 dollars and Ironbridge's 1.4 are 38,707.20: 35, 30, 20 and 15 of 100, the paving by its area
+        let l = ct_layout("headquarters_site")
+        let .Ok(o) = b.layout_order(l, ct_wish(96, 0, 0), "neutral", { _ => .None }, { _ => false }) else {
+            assert false
+            return
+        }
+        assert o.slots.map({ s => s.price }) == [13550, 11610, 2210, 4030, 1500, 3780, 34020, 5810]
+        assert o.total == 76510 && o.deposit() == 15302 && o.still_needed() == 76510 && o.note == ""
+        assert o.slots[5].x == 1048 && o.slots[5].z == -1964 && o.slots[7].area == (ic_site.Area { x0: 1008, z0: -1992, x1: 1087, z1: -1913 })
+        // too small a piece of land says so
+        assert b.layout_order(l, ct_wish(95, 0, 0), "neutral", { _ => .None }, { _ => false }) is .Err(_)
+        // to the west everything has moved with the front
+        let .Ok(w) = b.layout_order(l, ct_wish(96, 1, 101), "neutral", { _ => .None }, { _ => false }) else {
+            assert false
+            return
+        }
+        assert w.slots[2].area == (ic_site.Area { x0: 1000, z0: -1955, x1: 1047, z1: -1950 }) && w.slots[5].x == 1059 && w.slots[5].z == -1952
+        assert w.slots[5].rot == 1 && w.slots[7].rot == 1 && w.slots[5].look == 101 && w.total == o.total
+    }
+}
+
+test "what cannot be had or has no room is left out with a sentence" {
+    provide { std.sys.SystemFs } {
+        let b = jt_book()
+        let l = ct_layout("port")
+        let first = b.layout_order(l, ct_wish(192, 0, 0), "neutral", { p => if p == "indcomplex:cargo_pier" { .None } else { .Some(100) } }, { a => a.has(1140, -1860) })
+        let .Ok(o) = first else {
+            assert false
+            return
+        }
+        assert o.note == "The hq medium is left out: something is already built on its spot. The Cargo Pier is left out: it is not on this server."
+        assert o.slots.filter({ s => s.step == .Block }).len() == 4 && o.slots.filter({ s => s.step == .Building }).len() == 1
+        let none = b.layout_order(l, ct_wish(192, 0, 0), "neutral", { _ => .None }, { _ => true })
+        assert none is .Err(why) && why.starts_with("Nothing of this layout can be built here.")
+    }
+}
+
+test "stages are paid one by one, and skipping or cancelling gives nine tenths of the undone part back" {
+    provide { std.sys.SystemFs } {
+        let o = ct_order(jt_book(), "headquarters_site", 0)
+        o.phase = .Review
+        o.confirm("", false)
+        // the deposit pays for the ground step by step; the first piece it cannot pay is the building at 34,020
+        assert o.account == 15302 && o.next_needed() == 18718 && o.still_needed() == 61208
+        assert o.ready_slots() == [0] && o.afford(0) == ""
+        o.begin(0, 100)
+        assert o.account == 1752 && o.spent == 13550 && o.next_needed() == 9858
+        // half of the clearing is worth 6,097.50 more
+        o.slots[0].cursor = 50
+        assert o.refundable() == 1752 + 6098
+        // ten columns the crew passed over are not done: 13,550 x 0.6 x 0.9
+        o.slots[0].left = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert o.refundable() == 1752 + 7317
+        o.slots[0].left = []
+        o.slots[0].state = .Done
+        assert o.ready_slots() == [1] && o.afford(1) == "Waiting: stage 2 (levelling) needs $11,610 and the site account has $1,752."
+        o.account += 58000
+        o.begin(1, 100)
+        o.slots[1].state = .Done
+        assert o.ready_slots() == [2, 3, 4, 5, 7]
+        // a building waits for its foundation, and both are left out together
+        o.begin(5, 200)
+        o.slots[5].cursor = 100
+        assert !o.ready_slots().contains(6)
+        let (account, spent) = (o.account, o.spent)
+        assert o.skip(6) == 1701 && o.slots[5].state == .Skipped && o.slots[6].state == .Skipped
+        assert o.account == account && o.spent == spent - 1701 && o.refunded == 1701
+        let ended = o.clone()
+        let _ = ended.finish()
+        assert ended.status() == "Closed: nothing was built, 1 part was skipped. The money for skipped parts went back."
+        assert o.cancel() == account && o.account == 0 && o.phase == .Cancelled && o.refunded == 1701 + account
+        // all that was paid in was used or came back
+        assert o.spent + o.refunded == 15302 + 58000
+    }
+}
+
+// ---- a hill with a tree, a hut and a heap of dirt on it ----
+
+const ct_air: u32 = 0
+const ct_stone: u32 = 1
+const ct_dirt: u32 = 2
+const ct_grass: u32 = 3
+const ct_planks: u32 = 4
+const ct_log: u32 = 5
+const ct_leaves: u32 = 6
+const ct_fern: u32 = 7
+const ct_names: [str; 8] = ["minecraft:air", "minecraft:stone", "minecraft:dirt", "minecraft:grass_block", "minecraft:oak_planks", "minecraft:oak_log", "minecraft:oak_leaves", "minecraft:fern"]
+
+fn ct_hill(x: i64, z: i64) -> i64 { 62 + x / 8 + z / 16 }
+
+fn ct_state(p: Place) -> u32 {
+    let up = p.y - ct_hill(p.x, p.z)
+    if up <= 0 { return if up == 0 { ct_grass } else if up > -4 { ct_dirt } else { ct_stone } }
+    if p.x == 20 && p.z == 20 && up == 1 { return ct_planks }
+    if p.x == 40 && p.z == 12 && up <= 2 { return ct_dirt }
+    // a tree, and a post of logs without leaves
+    if p.x == 30 && p.z == 30 && up <= 5 { return ct_log }
+    if std.i64.abs(p.x - 30) <= 1 && std.i64.abs(p.z - 30) <= 1 && (up == 5 || up == 6) { return ct_leaves }
+    if p.x == 10 && p.z == 40 && up <= 3 { return ct_log }
+    if p.x == 25 && p.z == 10 && up == 1 { return ct_fern }
+    ct_air
+}
+
+layer Ground.Hill: Ground {
+    fn state(at: Place) -> u32 { ct_state(at) }
+    fn states(low: Place, wide: i64, tall: i64, deep: i64) -> Vec<u32> {
+        let out: Vec<u32> = []
+        for y in low.y..low.y + tall { for z in low.z..low.z + deep { for x in low.x..low.x + wide { out.push(ct_state(Place { x: x, y: y, z: z })) } } }
+        out
+    }
+    fn bits(state: u32) -> u32 {
+        match state {
+            0 => AIR | LOOSE | SOFT,
+            1 => ROCK | EARTH,
+            2 => SOIL | EARTH,
+            3 => SOIL | EARTH,
+            5 => LOG | WILD_LOG,
+            6 => WILD_LEAVES | SOFT,
+            7 => LOOSE | SOFT,
+            _ => 0,
+        }
+    }
+    fn number(_name: str) -> u32 { 0 }
+    fn top(x: i64, z: i64) -> i64 {
+        let y = ct_hill(x, z) + 8
+        while ct_state(Place { x: x, y: y, z: z }) == ct_air { y -= 1 }
+        y
+    }
+    fn label(state: u32) -> str { ct_names[state.to_u64()].clone() }
+    fn block(state: u32) -> str { ct_names[state.to_u64()].clone() }
+}
+
+/// An order on the hill, surveyed.
+fn ct_surveyed(mut logs: Set<u64>, mut sense: Sense) -> Order needs { Ground } {
+    let o = Order.blank(1, 1, "", "some_layout", 1, 0, ic_site.Area { x0: 0, z0: 0, x1: 47, z1: 47 })
+    while o.cursor < o.area.size() {
+        let heights: Vec<i64> = []
+        for n in o.cursor..std.num.min(o.area.size(), o.cursor + 500) {
+            let (x, z) = o.spot(n)
+            heights.push(ct_hill(x, z))
+        }
+        o.measure(heights, 63, .None)
+    }
+    let chunks: u64 = 0
+    while o.next_chunk() is .Some(a) {
+        chunks += 1
+        if o.survey(a, false, 63, [], mut logs, mut sense, { _, _ => false }) { break }
+    }
+    assert chunks == 9
+    o
+}
+
+test "the survey lists wild growth and leaves alone what somebody built" {
+    let logs: Set<u64> = Set.new()
+    let sense = Sense { bits: Map.new() }
+    provide { Ground.Hill } {
+        let o = ct_surveyed(mut logs, mut sense)
+        assert o.phase == .Review && o.floor == 66
+        assert o.keeps(20, 20) && o.keeps(10, 40) && o.keeps(40, 12) && !o.keeps(30, 30) && !o.keeps(25, 10)
+        assert o.note == "2 spots of ground have something of yours, a building or deep water on it and is left as it is, the first at 20, 20."
+        assert o.removals.any({ r => r.block == "minecraft:oak_log" && r.count == 5 && !r.tall }) && o.removals.any({ r => r.block == "minecraft:oak_leaves" && r.count == 17 })
+        assert o.removals.any({ r => r.block == "minecraft:dirt" && r.tall && r.count == 2 }) && o.removals.any({ r => r.block == "minecraft:fern" && r.count == 1 })
+        // only the owner's word moves the heap
+        o.remove_tall = true
+        assert !o.keeps(40, 12) && o.keeps(20, 20)
+    }
+}
+
+test "levelling brings every column to the floor and slopes back at the rim" {
+    let logs: Set<u64> = Set.new()
+    let sense = Sense { bits: Map.new() }
+    provide { Ground.Hill } {
+        let o = ct_surveyed(mut logs, mut sense)
+        let columns = o.slots[1].columns()
+        assert columns.len() == 2304 && columns[0] == (0, 0) && columns[17] == (1, 1) && columns[256] == (0, 16)
+        for (x, z) in columns {
+            let now: Map<u64, u32> = Map.new()
+            for c in o.column(1, x, z, logs, mut sense) { now.insert(place_key(c.at), c.stuff) }
+            if x == 20 && z == 20 || x == 10 && z == 40 || x == 40 && z == 12 {
+                assert now.len() == 0
+                continue
+            }
+            let target = o.target(x, z)
+            if x >= 8 && x < 40 && z >= 8 && z < 40 { assert target == 66 }
+            if x == 0 || z == 0 || x == 47 || z == 47 { assert target == ct_hill(x, z) }
+            for y in target - 3..target + 14 {
+                let at = Place { x: x, y: y, z: z }
+                let air = if now.lookup(place_key(at)) is .Some(stuff) { stuff == AIR_STUFF } else { ct_state(at) == ct_air }
+                assert air == (y > target)
+            }
+        }
+    }
+}
+
+// ---- a dock: its deck at 65 over water, one block of it somebody's ----
+
+const ct_deck: u32 = 8
+const ct_edge: u32 = 9
+const ct_theirs: Place = Place { x: 1050, y: 65, z: -1950 }
+
+fn ct_dock(at: Place) -> u32 { if at.y != 65 { ct_air } else if at == ct_theirs { ct_planks } else if at.x % 2 == 0 { ct_deck } else { ct_edge } }
+
+layer Ground.Dock: Ground {
+    fn state(at: Place) -> u32 { ct_dock(at) }
+    fn states(low: Place, wide: i64, tall: i64, deep: i64) -> Vec<u32> {
+        let out: Vec<u32> = []
+        for y in low.y..low.y + tall { for z in low.z..low.z + deep { for x in low.x..low.x + wide { out.push(ct_dock(Place { x: x, y: y, z: z })) } } }
+        out
+    }
+    fn bits(state: u32) -> u32 { if state == ct_air { AIR | LOOSE | SOFT } else if state == ct_deck { LAID } else if state == ct_edge { DECK } else { 0 } }
+    fn number(_name: str) -> u32 { 99 }
+    fn top(_x: i64, _z: i64) -> i64 { 65 }
+    fn label(_state: u32) -> str { "" }
+    fn block(state: u32) -> str { if state == ct_planks { "minecraft:oak_planks" } else { "minecraft:smooth_stone" } }
+}
+
+test "a headquarters on a dock takes up the deck where its floor goes, but nothing of the owner's, and no earth goes below" {
+    let logs: Set<u64> = Set.new()
+    let sense = Sense { bits: Map.new() }
+    provide { std.sys.SystemFs, Ground.Dock } {
+        let b = jt_book()
+        let wish = ct_wish(100, 0, 0)
+        wish.dock = true
+        let .Ok(o) = b.single_order("hq_small", wish, 1050, -1950, "neutral", { _ => false }) else {
+            assert false
+            return
+        }
+        // the building alone, at Ironbridge's price
+        assert o.slots.len() == 2 && o.total == b.firms[0].price(b.pieces[b.piece("hq_small") ?? 999], 0)
+        let heights: Vec<i64> = []
+        for _ in 0..o.area.size() { heights.push(40) }
+        o.measure(heights, 63, .Some(65))
+        while o.next_chunk() is .Some(a) { if o.survey(a, false, 63, [], mut logs, mut sense, { _, _ => false }) { break } }
+        assert o.phase == .Review && o.floor == 65 && o.note == ""
+        let .Some(p) = b.building("hq_small", 0, o.slots[0].look, o.slots[0].rot, o.slots[0].x, o.slots[0].z, .Some(65), { _, _ => 65 }) else {
+            assert "no plan" == ""
+            return
+        }
+        let j = o.job(0, 1)
+        let s = Survey.new(o.slots[0].sketch(65), [], j, -64)
+        let room = Budget.new(u64.MAX)
+        assert s.load(b, mut room) && s.step(mut room)
+        s.give(mut j)
+        assert j.cells.len() > 0
+        let t = Sifting.new()
+        assert o.sift(0, b, s, mut j, logs, mut sense, mut t, mut room) == .Some("")
+        let spots: Vec<Place> = []
+        for n in 0..j.cells.len() { spots.push(j.place(n)) }
+        // its own footing of three layers goes in, as in the original
+        assert spots.len() == 17 * 13 * 4 - 1 && !spots.contains(ct_theirs) && spots.all({ at => at.y <= 65 && p.at(at) != NOTHING })
+        assert spots.any({ at => at.x % 2 == 0 }) && spots.any({ at => at.x % 2 != 0 })
+    }
+}
+
+test "a fence has a gate where the road crosses, posts every six blocks and a lamp on every other" {
+    provide { std.sys.SystemFs } {
+        let o = ct_order(jt_book(), "headquarters_site", 0)
+        let i = index_by(o.slots, { s => s.step == .Fence }) ?? 99
+        let a = o.slots[i].area
+        let ring = o.slots[i].columns()
+        assert ring.len() == 4 * 79
+        // the road is six blocks wide
+        assert ring.filter({ c => o.is_gate(i, c.0, c.1) }).len() == 6
+        assert o.pieces(i, a.x0, a.z0).len() == 4 && o.pieces(i, a.x0 + 6, a.z0).len() == 3 && o.pieces(i, a.x0 + 1, a.z0).len() == 2
+        assert columns_due(9216) == 15 && columns_due(100) == 4 && columns_due(92416) == 64
+    }
+}

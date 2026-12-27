@@ -1,0 +1,192 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Warships on the nations map: a war between two nations with a coast, and one player who watches it.
+
+fn nt_has(g: Game, nation: str) -> bool {
+    for s in g.waters.navy.fleet.ships { if g.waters.navy.fleet.nations[s.side.to_u64()] == nation { return true } }
+    false
+}
+
+/// A place at sea, and the game with a war of Valemont and Ironhaven on and the player there.
+fn nt_game(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (Game, i64, i64) needs { std.sys.Fs, marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let g = st_game()
+    let (x, z): (i64, i64) = (0, 0)
+    // Far out, so that there is sea on all sides.
+    for k in 0..200i64 {
+        x = 700 + k * 40
+        if open_sea(mut g.realty.map, x, 40) && open_sea(mut g.realty.map, x + 200, 40) && open_sea(mut g.realty.map, x - 200, 40) && open_sea(mut g.realty.map, x, 240) && open_sea(mut g.realty.map, x, -160) { break }
+        z = k
+    }
+    assert z < 199
+    assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: x.to_f64(), y: 70.0, z: 40.0 }, 0.0, 0.0)
+    assert marrow.WorldWrite.player_teleport(2, 0, marrow.Vec3d { x: x.to_f64(), y: 70.0, z: 42.0 }, 0.0, 0.0)
+    for id in [1u32, 2] { wt_alive(sim, id) }
+    wt_time(sim, 1000)
+    wt_ticks(mut g, 45)
+    g.lands.realm.war_a = "valemont"
+    g.lands.realm.war_b = "ironhaven"
+    // Else it is over at the next look.
+    g.lands.realm.war_end = 1000000
+    (g, x, 40)
+}
+
+fn nt_launch(mut g: Game, class: u64, nation: str, x: i64, z: i64) -> u64 { g.waters.navy.fleet.launch(class, nation, x.to_f64(), SEA_TOP, z.to_f64(), 0.0f32) }
+
+fn nt_crowd(x: i64, z: i64) -> Crowd {
+    let c = mt_crowd()
+    c.ids[0] = 1
+    c.xs[0] = x
+    c.zs[0] = z
+    c
+}
+
+fn nt_ship(g: Game, id: u64) -> bool { g.waters.navy.fleet.ships.any { s => s.id == id } }
+
+test "two nations at war send fleets to sea near a player, and call them home when the war is over" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let props = g.scene.len()
+        naval_battle(mut g, nt_crowd(x, z), true)
+        let n = g.waters.navy.coming.len()
+        assert n >= 4 && n <= 8 && gt_chat_has(sim, "Naval battle off the coast: ")
+        wt_ticks(mut g, 10)
+        assert g.waters.navy.coming.is_empty() && g.waters.navy.fleet.ships.len() >= 2
+        assert nt_has(g, "valemont") && nt_has(g, "ironhaven")
+        g.lands.realm.war_a = ""
+        g.lands.realm.war_b = ""
+        wt_ticks(mut g, 201)
+        assert g.waters.navy.fleet.ships.is_empty()
+        for _k in 0..400 { if g.waters.navy.fleet.shells.is_empty() { break }; g.tick() }
+        assert g.scene.len() == props
+        // In peace nothing is sent out.
+        naval_battle(mut g, nt_crowd(x, z), true)
+        assert g.waters.navy.coming.is_empty()
+        // Nor while one side has less than a fifth of its supply, though the next battle is due.
+        g.lands.realm.war_a = "valemont"
+        g.lands.realm.war_b = "ironhaven"
+        g.streets.fronts.supply.set_supply("valemont", 1.0)
+        g.streets.fronts.supply.set_supply("ironhaven", 0.19)
+        g.waters.navy.battle_at = 1
+        naval_battle(mut g, nt_crowd(x, z), false)
+        assert g.waters.navy.coming.is_empty() && g.waters.navy.battle_at == 1
+        g.streets.fronts.supply.set_supply("ironhaven", 0.2)
+        naval_battle(mut g, nt_crowd(x, z), false)
+        assert g.waters.navy.battle_at == g.clock + BATTLE_EVERY
+    }
+}
+
+test "a player who sinks a warship is hated for it, and what it carried floats up" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let key = g.trade.account(1)
+        let props = g.scene.len()
+        let ship = nt_launch(mut g, 0, "ironhaven", x + 60, z)
+        wt_ticks(mut g, 3)
+        // The ship, and its machine gun as a prop of its own on it.
+        let armed = g.waters.navy.fleet.classes[g.waters.navy.fleet.ships[0].class].armed
+        assert armed > 0 && g.scene.len() == props + 1 + armed
+        assert g.scene.get(warship_prop(ship)) is .Some(hull) && hull.flags & NO_WEAPONS != 0 && g.scene.get(weapon_prop(ship, 0)) is .Some(gun) && gun.y > hull.y
+        let before = g.lands.realm.standing(g.lands.t, key, "ironhaven")
+        g.waters.navy.fleet.damage(0, 1000.0, key, g.trade.market.now)
+        wt_ticks(mut g, 100)
+        assert nt_ship(g, ship) && g.waters.navy.fleet.ships[0].y < SEA_TOP - 1.0
+        assert g.scene.get(weapon_prop(ship, 0)) is .None && g.scene.get(warship_prop(ship)) is .Some(sinks) && sinks.flags & NO_WEAPONS == 0
+        wt_ticks(mut g, 400)
+        assert !nt_ship(g, ship) && g.scene.len() == props
+        assert g.lands.realm.standing(g.lands.t, key, "ironhaven") == before - 4
+        // Its nation's next ship comes for them.
+        let _ = nt_launch(mut g, 1, "ironhaven", x + 60, z)
+        wt_ticks(mut g, 45)
+        assert g.waters.navy.fleet.ships[0].aim == .Mark { who: 1 }
+        // The other player only stands badly with a nation that hates everybody.
+        let side = g.waters.navy.fleet.ships[0].side
+        assert g.waters.navy.moods.any { m => m.0 == 1 && m.1 >> side & 1 == 1 }
+        assert !g.waters.navy.moods.any { m => m.0 == 2 && m.1 >> side & 1 == 1 }
+    }
+}
+
+test "bullets and blasts of a player meet a warship, and its nation takes it ill" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let key = g.trade.account(1)
+        let _ = nt_launch(mut g, 0, "ironhaven", x, z + 30)
+        wt_ticks(mut g, 3)
+        let s = g.waters.navy.fleet.ships[0]
+        assert g.combat.hulls.len() == g.waters.navy.fleet.box_count(0) && s.hp == 70.0
+        ft_armed(mut g.combat, sim, "assault_rifle", 30)
+        // Looks south, at its stern.
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: s.x, y: s.y + 0.5, z: s.z - 25.0 }, 0.0, 0.0)
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED | TRIGGER_AIM)
+        wt_ticks(mut g, 2)
+        g.combat.trigger(1, 0)
+        let shot = g.waters.navy.fleet.ships[0].hp
+        assert shot < 70.0 && g.waters.navy.fleet.resents(key, g.waters.navy.fleet.ships[0].side.to_u64(), g.trade.market.now)
+        // A blast beside the hull counts once, however many pieces of it are near.
+        let at = g.waters.navy.fleet.ships[0]
+        g.combat.blast(g.clock, 0, ic_fight.vec3(at.x + 3.5, at.y + 1.0, at.z), 2.0, false, 1, false)
+        assert g.combat.hull_hits.len() == 1 && g.combat.hull_hits[0].1 > 4.0f32
+        wt_ticks(mut g, 1)
+        assert g.combat.hull_hits.is_empty() && g.waters.navy.fleet.ships[0].hp < shot
+        // A shell between two players hurts the other one only, and the blow has the name of who fired it. Nobody did: both.
+        let (px, pz) = (x.to_f64(), z.to_f64())
+        for (id, along) in [(1u32, 0.0f64), (2, 2.0)] {
+            assert marrow.WorldWrite.player_teleport(id, 0, marrow.Vec3d { x: px, y: 70.0, z: pz + along }, 0.0, 0.0) && marrow.WorldWrite.entity_set_pose(marrow.player_entity(id), px, 70.0, pz + along, 0.0, 0.0)
+        }
+        for shooter in [key, 0] {
+            g.waters.navy.fleet.bangs.clear()
+            g.combat.blows.clear()
+            g.waters.navy.fleet.bangs.push(.Burst { x: px, y: 71.0, z: pz + 1.0, reach: 4.0, damage: 20.0, side: 0, shooter: shooter })
+            show_bangs(mut g)
+            if shooter == 0 {
+                assert g.combat.blows.len() == 2 && g.combat.blows.all({ b => b.by == 0 && b.kind == "minecraft:explosion" })
+            } else {
+                assert g.combat.blows.len() == 1 && g.combat.blows[0].player == 2 && g.combat.blows[0].by == 1 && g.combat.blows[0].kind == "minecraft:player_explosion"
+            }
+        }
+    }
+}
+
+test "a warship turns away from the coast and never sails up it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        // West of here lies land.
+        let shore = x
+        while !on_land(mut g.realty.map, shore.to_f64(), z.to_f64()) { shore -= 8 }
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: shore.to_f64() + 90.0, y: 70.0, z: z.to_f64() }, 0.0, 0.0)
+        let _ = nt_launch(mut g, 0, "ironhaven", shore + 60, z)
+        g.waters.navy.fleet.ships[0].yaw = 90.0f32
+        for _t in 0..1200 {
+            g.tick()
+            let s = g.waters.navy.fleet.ships[0]
+            assert !on_land(mut g.realty.map, s.x, s.z)
+        }
+    }
+}
+
+test "ships nobody is near lie still, and are gone when nobody is left" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let _ = nt_launch(mut g, 0, "ironhaven", x, z + 100)
+        let start = g.waters.navy.fleet.ships[0].z
+        wt_ticks(mut g, 40)
+        assert g.waters.navy.fleet.ships[0].z != start
+        for p in [1u32, 2u32] { assert marrow.WorldWrite.player_teleport(p, 0, marrow.Vec3d { x: x.to_f64() + 700.0, y: 70.0, z: z.to_f64() }, 0.0, 0.0) }
+        g.tick()
+        let left = g.waters.navy.fleet.ships[0].z
+        wt_ticks(mut g, 210)
+        assert g.waters.navy.fleet.ships.len() == 1 && g.waters.navy.fleet.ships[0].z == left
+        for p in [1u32, 2u32] { assert marrow.WorldWrite.player_teleport(p, 0, marrow.Vec3d { x: x.to_f64() + 2000.0, y: 70.0, z: z.to_f64() }, 0.0, 0.0) }
+        wt_ticks(mut g, 201)
+        assert g.waters.navy.fleet.ships.is_empty()
+    }
+}

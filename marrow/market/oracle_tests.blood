@@ -1,0 +1,422 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn oracle_table(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("ic/data/oracle/$name") ?? ""
+    let fallback = if text.len() > 0 { text } else { std.sys.Fs.read_text("../../../ic/data/oracle/$name") ?? "" }
+    ic_core.Table.parse(fallback)
+}
+
+/// The original wrote every double as its raw bits, so equal means the same number, not a close one.
+priv fn same_bits(got: f64, table: ic_core.Table, row: u64, column: u64) -> bool {
+    std.f64.to_bits(got) == table.int(row, column).to_u64()
+}
+
+/// The rows are of 0.3.8, where a 40 mm grenade was $10.
+priv fn old_market() -> Market needs { std.sys.Fs } {
+    let market = new_market()
+    let at = market.good("grenade_40mm") ?? 0
+    market.p.goods[at].base = 10
+    market
+}
+
+priv fn check_bids(market: Market, actual: Vec<Bid>, cell: str) -> bool {
+    if cell == "" { return actual.len() == 0 }
+    let wanted = cell.split("|")
+    if actual.len() != wanted.len() { return false }
+    for index in 0..wanted.len() {
+        let fields = wanted[index].split(":")
+        let bid = actual[index]
+        if market.p.co_id[bid.co] != fields[0] || bid.unit != parse_i(fields[1])
+        || std.f64.to_bits(bid.exact) != parse_i(fields[2]).to_u64() { return false }
+    }
+    true
+}
+test "oracle every price, markup, quote, fluct, bulk and sample row matches the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        let table = oracle_table("market_base.tsv")
+        assert table.len() > 1600
+        for row_index in 0..table.len() {
+            let item = table.text(row_index, 0).to_owned()
+            assert market.base(item) == table.int(row_index, 1)
+            assert market.category(item) == table.text(row_index, 2)
+            assert market.metal(item) == table.text(row_index, 3)
+            assert same_bits(market.p.goods[market.good(item) ?? 0].vanilla, table, row_index, 4)
+        }
+        let table = oracle_table("market_markup.tsv")
+        assert table.len() > 100000
+        for row_index in 0..table.len() {
+            assert same_bits(market.markup(table.text(row_index, 1), table.text(row_index, 0), table.int(row_index, 2)), table, row_index, 3)
+        }
+        let table = oracle_table("market_markup_more.tsv")
+        assert table.len() > 3000
+        for row_index in 0..table.len() {
+            assert same_bits(market.markup(table.text(row_index, 1), table.text(row_index, 0), table.int(row_index, 2)), table, row_index, 3)
+        }
+        let table = oracle_table("market_quotes.tsv")
+        assert table.len() > 16000
+        for row_index in 0..table.len() {
+            let item = table.text(row_index, 0).to_owned()
+            let supplier = table.text(row_index, 1).to_owned()
+            let day = table.int(row_index, 2)
+            assert same_bits(market.markup(supplier, item, day), table, row_index, 4)
+            assert market.unit(supplier, item, day, table.int(row_index, 3)) == table.int(row_index,
+                5)
+        }
+        let table = oracle_table("market_fluct.tsv")
+        assert table.len() > 6000
+        for row_index in 0..table.len() {
+            let item = table.text(row_index, 0).to_owned()
+            let day = table.int(row_index, 1)
+            let supplier = table.text(row_index, 2).to_owned()
+            assert same_bits(rnd(day, supplier, item_key(item)), table, row_index, 3)
+            assert same_bits(fluct(day, supplier, item), table, row_index, 4)
+        }
+        let table = oracle_table("market_bulk.tsv")
+        assert table.len() > 100
+        for row_index in 0..table.len() {
+            assert same_bits(bulk(table.int(row_index, 0)), table, row_index, 1)
+        }
+        let table = oracle_table("market_samples.tsv")
+        assert table.len() > 500
+        for row_index in 0..table.len() {
+            assert market.unit(table.text(row_index, 0).to_owned(), table.text(row_index, 1).to_owned(),
+                table.int(row_index, 2), table.int(row_index, 3)) == table.int(row_index, 4)
+        }
+    }
+}
+
+test "oracle every buyer bid row matches the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        let table = oracle_table("market_bids.tsv")
+        assert table.len() > 1000
+        for row_index in 0..table.len() {
+            let item = table.text(row_index, 0).to_owned()
+            let day = table.int(row_index, 1)
+            assert same_bits(market.top_bid(item, day), table, row_index, 2)
+            assert check_bids(market, market.bids(item, day, Piece { paid: ANY }, ""), table.text(row_index, 3))
+        }
+    }
+}
+
+test "oracle every price of the town traders, and what the desert's fence and arms dealer pay, matches the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        let traders = oracle_table("region_traders.tsv")
+        let sold: u64 = 0
+        let bought: u64 = 0
+        for row in 0..traders.len() {
+            let shop = traders.text(row, 0).to_owned()
+            for column in 4u64..6 {
+                // "0.6:sand|glass|0.7:sugar": a factor holds until the next one
+                let factor: f64 = 0.0
+                for token in traders.text(row, column).to_owned().split("|") {
+                    let head = token.split(":")[0]
+                    let next = std.num.parse_f64(head) ?? 0.0
+                    if next > 0.0 { factor = next }
+                    let item = token[(if next > 0.0 { head.len() + 1 } else { 0 })..token.len()]
+                    if column == 5 {
+                        assert market.buy_factor(market.co_index(shop).to_u64(), item, 3) == factor
+                        bought += 1
+                    } else if market.good(item) is .Some(_) {
+                        assert market.markup(shop, item, 3) == factor
+                        sold += 1
+                    }
+                }
+            }
+        }
+        // one trader has wheat on his list twice
+        assert sold == 499 && bought == 99
+        let desert = oracle_table("realm_desert_factors.tsv")
+        let paid: u64 = 0
+        for row in 0..desert.len() {
+            if desert.text(row, 0) != "buyer" { continue }
+            let factor = market.buy_factor(market.co_index(desert.text(row, 1)).to_u64(), desert.text(row, 2).to_owned().replace("indcomplex:", ""), desert.int(row, 3))
+            assert factor == desert.num(row, 6)
+            if factor > 0.0 { paid += 1 }
+        }
+        assert paid == 35
+    }
+}
+
+test "oracle every cheapest shop price, item value, counter pay and price drop matches the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        let table = oracle_table("market_shop.tsv")
+        assert table.len() > 4000
+        for row in 0..table.len() {
+            let item = table.text(row, 0).to_owned()
+            let day = table.int(row, 1)
+            assert market.cheapest(item, day) == table.int(row, 2)
+            let good = market.p.goods[market.good(item) ?? 0]
+            assert good.value() == table.int(row, 3)
+            assert good.shop_sells == (table.text(row, 4) == "true")
+            if day == 0 { assert market.counter_pays(item, Piece {}, 2 * good.base, 0) == table.int(row, 5) }
+        }
+        let table = oracle_table("market_drop.tsv")
+        assert table.len() > 30
+        for row in 0..table.len() { assert same_bits(sat_drop(table.int(row, 0)), table, row, 1) }
+    }
+}
+
+test "oracle every worn, graded, branded, repriced and used stack is worth and bid as in the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        let table = oracle_table("market_stacks.tsv")
+        assert table.len() > 1000
+        for row in 0..table.len() {
+            let item = table.text(row, 0).to_owned()
+            let piece = Piece {
+                damage: table.int(row, 1), grade: table.int(row, 2), inspected: table.text(row, 3) == "true",
+                brand: table.text(row, 4).to_owned(), paid: table.int(row, 5), used: table.text(row, 6) == "true",
+                army: table.text(row, 7) == "true",
+            }
+            assert market.piece_value(item, piece) == table.int(row, 8)
+            assert market.counter_pays(item, piece, 2 * market.base(item), 0) == table.int(row, 9)
+            assert check_bids(market, market.bids(item, 0, piece, ""), table.text(row, 10))
+        }
+    }
+}
+test "oracle every wear, event, stock, licence, wage and freight row matches the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        assert market.base("steel_ingot") == 12
+        assert market.p.co_id.len() > 100
+        let table = oracle_table("market_wear.tsv")
+        assert table.len() > 100
+        for row_index in 0..table.len() {
+            let damage = table.int(row_index, 2)
+            let max_damage = table.int(row_index, 1)
+            assert same_bits(wear_factor(damage, max_damage), table, row_index, 3)
+            assert market.p.goods[market.good(table.text(row_index, 0)) ?? 0].durability == max_damage
+        }
+        let table = oracle_table("market_events.tsv")
+        assert table.len() > 50
+        for row_index in 0..table.len() {
+            let day = table.int(row_index, 0)
+            let event_type = table.int(row_index, 1)
+            let found = starting_on(market.p, day)
+            if event_type < 0 { assert found.is_none() } else {
+                let event_value = found ?? Event { typ: 0, arg: "" }
+                assert event_value.typ == event_type.to_u64()
+                assert event_value.arg == table.text(row_index, 2)
+                assert event_title_for(market, event_value) == table.text(row_index, 3)
+                assert event_active(market, day, event_value.typ)
+                assert event_active(market, day + 1, event_value.typ)
+            }
+        }
+        let table = oracle_table("market_stocks.tsv")
+        assert table.len() > 100
+        let market_state = old_market()
+        let current = -1
+        for row_index in 0..table.len() {
+            let day = table.int(row_index, 0)
+            if day != current {
+                market_state.stock_new_day(day)
+                current = day
+            }
+            assert same_bits(market_state.stock_price(table.text(row_index, 1)), table, row_index, 2)
+        }
+        let table = oracle_table("market_licences.tsv")
+        assert table.len() > 10
+        for row_index in 0..table.len() {
+            let nation = table.text(row_index, 0).to_owned()
+            let kind = table.text(row_index, 1).to_owned()
+            assert market.licence_name(kind) == table.text(row_index, 2)
+            assert market.licence_price(kind, nation, false) == table.int(row_index, 3)
+            assert market.licence_price(kind, nation,
+                true) == table.int(row_index, 4)
+        }
+        let table = oracle_table("market_freight.tsv")
+        assert table.len() > 50
+        for row_index in 0..table.len() {
+            let method = table.text(row_index, 0).to_owned()
+            let quote_result = market.freight_quote(method, table.int(row_index, 1), table.int(row_index, 2), 0,
+                table.text(row_index, 6) == "true")
+            assert quote_result.fee == table.int(row_index, 3)
+            assert quote_result.seconds == table.int(row_index, 4)
+            assert same_bits(quote_result.early_bonus, table, row_index, 5)
+        }
+    }
+}
+
+/// One order as the original draws it from this seed.
+fn contract_quote(mut market: Market, item: str, min_qty: i64, max_qty: i64, issuer: str, tier: i64,
+    min_grade: i64,
+    kind: i64,
+    seed: i64, now: i64) -> Contract {
+    let rng = ic_core.Rng.new(seed)
+    let pool_row = PoolRow {
+        pool: if kind == 3 { 2 } else if kind == 1 { 1 } else { 0 }, item: item.clone(), lo: min_qty, hi: max_qty,
+        issuer: issuer.clone(), tier: tier, min_grade: min_grade,
+    }
+    if kind == 3 { return make_export(mut market, pool_row, now, now / 24000, mut rng) }
+    make_contract(mut market, pool_row, kind.to_u64(), now, mut rng)
+}
+
+test "oracle every contract pay and deadline row matches the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        let table = oracle_table("market_contracts.tsv")
+        assert table.len() > 1000
+        for row_index in 0..table.len() {
+            let item = table.text(row_index, 1).to_owned()
+            let tier = table.int(row_index, 5)
+            let kind = table.int(row_index, 7)
+            let seed = table.int(row_index, 8)
+            let now = table.int(row_index, 9) * 24000
+            let contract = contract_quote(mut market, item, table.int(row_index, 2), table.int(row_index, 3),
+                table.text(row_index, 4).to_owned(), tier, table.int(row_index, 6), kind,
+                seed, now)
+            assert contract.kind == table.int(row_index, 10).to_u64()
+            assert contract.tier == table.int(row_index, 11)
+            assert contract.min_grade == table.int(row_index, 12)
+            assert contract.qty == table.int(row_index, 13)
+            assert contract.budget == table.int(row_index, 14)
+            assert contract.close_at - now == table.int(row_index, 15)
+            assert contract.deliver_by - now == table.int(row_index, 16)
+            assert contract.rush == (table.text(row_index, 17) == "true")
+            assert contract.launch_only == (table.text(row_index, 18) == "true")
+        }
+    }
+}
+
+test "oracle every generated contract row matches the original" {
+    provide { std.sys.SystemFs } {
+        let table = oracle_table("market_contracts_gen.tsv")
+        assert table.len() >= 2000
+        let market = old_market()
+        let current = ""
+        let index: u64 = 0
+        for row_index in 0..table.len() {
+            let world_seed = table.int(row_index, 0)
+            let day = table.int(row_index, 1)
+            let start = table.int(row_index, 2)
+            let now = table.int(row_index, 3)
+            let group_key = "$world_seed|$day|$start|$now"
+            if group_key != current {
+                if current != "" { assert index == market.board.contracts.len() }
+                current = group_key
+                market = old_market()
+                market.board.next_id = start.to_u64()
+                let _ = market.fill_board_at(world_seed, day, now, 1000000)
+                index = 0
+            }
+            assert index < market.board.contracts.len()
+            let contract = market.board.contracts[index]
+            assert contract.id == table.int(row_index, 4).to_u64()
+            assert contract.kind == table.int(row_index, 5).to_u64()
+            assert contract.state == table.int(row_index, 6).to_u64()
+            assert contract.qty == table.int(row_index, 7)
+            assert contract.min_grade == table.int(row_index, 8)
+            assert contract.tier == table.int(row_index, 9)
+            assert contract.issuer == table.text(row_index, 10)
+            assert contract.item == table.text(row_index, 11)
+            assert contract.budget == table.int(row_index, 12)
+            assert contract.close_at - now == table.int(row_index, 13)
+            assert contract.deliver_by - now == table.int(row_index, 14)
+            assert contract.rush == (table.text(row_index, 15) == "true")
+            assert contract.launch_only == (table.text(row_index, 16) == "true")
+            assert market.order_bonus(contract.item) == table.int(row_index, 17)
+            index += 1
+        }
+        assert index == market.board.contracts.len()
+    }
+}
+
+test "oracle every item rule, faction factor, cost floor and machined row matches the original" {
+    provide { std.sys.SystemFs } {
+        let market = old_market()
+        let table = oracle_table("market_item_rules.tsv")
+        assert table.len() > 1600
+        for row_index in 0..table.len() {
+            let item = table.text(row_index, 0).to_owned()
+            let group = table.text(row_index, 1).to_owned()
+            assert market.order_group(item) == group
+            assert market.order_special(item) == (table.text(row_index, 4) == "true")
+            assert market.p.goods[market.good(item) ?? 0].ship == (table.text(row_index, 5) != "")
+            assert market.ship_floor(item, 1) == table.int(row_index, 7)
+            assert market.order_bonus(item) == table.int(row_index, 10)
+            assert same_bits(market.order_bonus(item).to_f64(), table, row_index, 11)
+            assert market.p.goods[market.good(item) ?? 0].sold == (table.int(row_index, 12) > 0)
+            if group != "" { assert slot_deliverable(market.p.goods[market.good(item) ?? 0]) == (table.text(row_index, 13) == "true") }
+        }
+        let table = oracle_table("market_faction_samples.tsv")
+        assert table.len() > 40000
+        for row_index in 0..table.len() {
+            let company = table.text(row_index, 0).to_owned()
+            let item = table.text(row_index, 1).to_owned()
+            let day = table.int(row_index, 2)
+            assert same_bits(faction_sell_value(market, company, item, day), table, row_index, 3)
+            let company_index = market.p.co_idx.get(company) ?? 0
+            assert same_bits(market.buy_factor(company_index, item, day), table, row_index, 4)
+        }
+        let table = oracle_table("market_costfloor.tsv")
+        assert table.len() > 2000
+        for row_index in 0..table.len() {
+            assert same_bits(market.cost_floor(table.text(row_index, 1).to_owned(), table.int(row_index, 0)), table, row_index, 2)
+        }
+        let table = oracle_table("market_machined.tsv")
+        assert table.len() > 500
+        for row_index in 0..table.len() { assert market.p.goods[market.good(table.text(row_index, 0)) ?? 0].made }
+    }
+}
+
+test "oracle: shipping quotes and their deadlines match the original" {
+    provide { std.sys.SystemFs } {
+        let input = oracle_table("transport_shipping_options_input.tsv")
+        let output = oracle_table("transport_shipping_options.tsv")
+        assert input.len() == 10
+        assert output.len() == 70
+        for i in 0..input.len() {
+            let (n, d) = (input.int(i, 1), input.int(i, 2))
+            let won = input.int(i, 3) != 0
+            let market = old_market()
+            if input.int(i, 10) != 0 { market.know_stop(Stop { kind: "station", name: "A", x: 0, z: 0 }) }
+            if input.int(i, 11) != 0 { market.know_stop(Stop { kind: "station", name: "B", x: d, z: 0 }) }
+            // Harbours further apart than the road is long cannot be laid out so: their quote is asked for below.
+            // Nor can a harbour here that is no harbour for the other end, when that is within 2500 blocks.
+            let shared = input.int(i, 17) != 0 && input.int(i, 18) == 0 && d <= 2500
+            let odd = input.int(i, 19) != d || shared
+            if input.int(i, 17) != 0 { market.know_stop(Stop { kind: "harbour", name: "A", x: 0, z: 0 }) }
+            if input.int(i, 18) != 0 { market.know_stop(Stop { kind: "harbour", name: "B", x: d, z: 0 }) }
+            let spot = Spot { land: 1, pad: if input.int(i, 15) != 0 { .Some((0, 0, 0)) } else { .None }, drone: input.int(i, 7).to_u64() }
+            // The next train leaves at 500, as long after now as was recorded.
+            let wait = input.int(i, 13) / 20
+            let now = if wait == 0 { 490 } else { 500 - 20 * wait }
+            let left = input.int(i, 4) * input.int(i, 5)
+            let quotes = market.ship_quotes(spot, d, 0, if input.int(i, 6) != 0 { 1 } else { 2 }, n, if won { 1000000 } else { 0 }, left, now)
+            for way in 0..WAY_KEYS.len() {
+                let row = i * 7 + way
+                let where = "$i ${WAY_KEYS[way]}"
+                let q = quotes[way].clone()
+                if way == BOAT && odd {
+                    let f = market.freight_quote("ship", n, input.int(i, 19), 0, true)
+                    q.fee = f.fee
+                    q.secs = f.seconds
+                }
+                assert "$where ${q.fee} ${q.secs}" == "$where ${output.int(row, 3)} ${output.int(row, 4)}"
+                if !same_bits(q.bonus, output, row, 5) { assert "$where bonus ${q.bonus}" == "as recorded" }
+                // A pad was recorded as too far at any distance.
+                if way == HELI && input.int(i, 16) != 0 || way == BOAT && shared { continue }
+                assert "$where ${q.why == ""} ${q.why}" == "$where ${output.int(row, 6) != 0} ${q.why}"
+            }
+        }
+        let opts = oracle_table("transport_shipping_opt.tsv")
+        assert opts.len() == 224
+        for row in 0..opts.len() {
+            for way in 0..WAY_KEYS.len() {
+                if WAY_KEYS[way] != opts.text(row, 0) { continue }
+                let early = new_early(way)
+                let (bonus, why) = ship_timed(way, opts.int(row, 2), early, opts.int(row, 3) != 0, opts.int(row, 7) * opts.int(row, 8), if opts.int(row, 4) != 0 { "" } else { "why text" })
+                if !same_bits(bonus, opts, row, 9) { assert "$row bonus $bonus" == "as recorded" }
+                // The original runs "self" past this rule; the recording does not.
+                if way != SELF { assert "$row ${why == ""}" == "$row ${opts.int(row, 10) != 0}" }
+            }
+        }
+    }
+}
+
+/// The share of the pay an early arrival earns, as the table has it.
+priv fn new_early(way: u64) -> f64 needs { std.sys.Fs } { old_market().freight_quote(WAY_KEYS[way], 1, 1, 0, true).early_bonus }

@@ -1,0 +1,369 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A player breaks the block there with their own hands.
+fn kt_break(x: i32, y: i32, z: i32, name: str) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { hook: 1, flags: 0, player_id: 1, ..ic_host.broken_event(0, [x.to_i64(), y.to_i64(), z.to_i64()], name, 1) }
+}
+
+fn kt_block(x: i32, y: i32, z: i32) -> u32 needs { marrow.WorldRead } { ic_host.get_block(0, x, y, z) }
+
+/// Puts player 1 there with their body, which the simulator leaves behind.
+fn kt_go(x: f64, z: f64) needs { marrow.WorldWrite } {
+    assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: x, y: 64.0, z: z }, 0.0, 0.0)
+    assert marrow.WorldWrite.entity_set_pose(marrow.player_entity(1), x, 64.0, z, 0.0, 0.0)
+}
+
+fn kt_wide(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    wt_ground(sim)
+    marrow.sim_set_chunks_loaded(sim, 0, 116, -9, 134, 8, true)
+    for x in (GT_X - 130)..(GT_X + 131) { for z in (-130i32)..131i32 {
+        marrow.WorldWrite.set_block(0, x, 63, z, 1)
+        marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z, 63)
+    } }
+}
+
+test "no guard takes a dead one's place while somebody who set off an alarm is near" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        g.realty.asked = true
+        g.realty.open = true
+        for _t in 0..5 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        let row = 0u64
+        while !g.folk.people.t.towns.rows[row].guard { row += 1 }
+        let post = g.folk.people.t.towns.rows[row].at
+        for (far, until, waits) in [(60i64, 100000i64, true), (70i64, 100000i64, false), (60i64, 0i64, false)] {
+            g.folk.people.lost = [(row.to_u32(), 0i64)]
+            g.combat.fixtures.security.alerts = [(me, until)]
+            kt_go((post.x.to_i64() + far).to_f64(), post.z.to_f64())
+            for _t in 0..25 { kt_tick(mut g) }
+            assert g.lands.realm.stars(me) == 0
+            assert g.folk.people.lost.is_empty() != waits
+        }
+    }
+}
+
+test "what is broken in a town drops nothing and comes back, but not where a player built" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        ft_state(sim, 5, "minecraft:bricks")
+        for _t in 0..5 { kt_tick(mut g) }
+        g.combat.towns = [ic_realm.Zone.around(GT_X.to_i64(), 64, 0, 30, 40)]
+        let (x, z) = (GT_X + 3, 5i32)
+        marrow.WorldWrite.set_block(0, x, 64, z, 5)
+        assert town_broken(mut g, kt_break(x, 64, z, "minecraft:bricks"))
+        assert kt_block(x, 64, z) == 0 && g.lands.realm.rules.mending.len() == 1 && gt_chat_has(sim, "Town property: it drops nothing")
+        for _t in 0..40 { kt_tick(mut g) }
+        assert kt_block(x, 64, z) == 0
+        // whoever stands in the gap is lifted on top of it
+        kt_go(x.to_f64() + 0.5, z.to_f64() + 0.5)
+        g.lands.realm.rules.mending.hurry(g.lands.realm.now)
+        for _t in 0..12 { kt_tick(mut g) }
+        assert kt_block(x, 64, z) == 5 && g.lands.realm.rules.mending.len() == 0
+        assert (ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)).2 >= 65.0
+        // a blast takes it as well
+        g.combat.rubble.push(Rubble { dim: 0, at: [x.to_i64(), 64, z.to_i64()], state: 5, drops: true, by: 1 })
+        towns_fall(mut g)
+        assert kt_block(x, 64, z) == 0 && g.lands.realm.rules.mending.len() == 1
+        // somebody builds in the gap: it is theirs, and breaks like anywhere else
+        town_built(mut g, kt_break(x, 64, z, "minecraft:bricks"))
+        marrow.WorldWrite.set_block(0, x, 64, z, 5)
+        assert g.lands.realm.rules.mending.len() == 0 && !town_broken(mut g, kt_break(x, 64, z, "minecraft:bricks")) && kt_block(x, 64, z) == 5
+        // what a jackhammer takes along comes from no hook, and is the town's just the same
+        marrow.WorldWrite.set_block(0, x + 1, 64, z, 5)
+        assert g.break_block(ic_host.broken_event(0, [x.to_i64() + 1, 64, z.to_i64()], "minecraft:bricks", 1))
+        assert kt_block(x + 1, 64, z) == 0 && g.lands.realm.rules.mending.len() == 1
+        // outside of a town nothing is asked
+        marrow.WorldWrite.set_block(0, GT_X + 35, 64, z, 5)
+        assert !town_broken(mut g, kt_break(GT_X + 35, 64, z, "minecraft:bricks"))
+    }
+}
+
+test "a display case sells with the second click, not to the wanted, and gives its goods away marked when it is smashed" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        ft_state(sim, 20, "indcomplex:jewel_case[broken=false,kind_gem=ring]")
+        ft_state(sim, 21, "indcomplex:jewel_case[broken=true,kind_gem=ring]")
+        for _t in 0..5 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        g.trade.market.add_personal(me, 5000 - tt_money(g, 1), "Test", 0)
+        let x = GT_X + 2
+        marrow.WorldWrite.set_block(0, x, 64, 2, 20)
+        let click = ic_host.Event { y: 64, ..rt_block(1, "jewel_case", x, 2) }
+        assert shop_use(mut g, click, me) == .Some(.None) && tt_money(g, 1) == 5000 && gt_chat_has(sim, "(right-click again to buy)")
+        assert shop_use(mut g, click, me) == .Some(.None) && tt_money(g, 1) == 3200 && tt_count(g, 1, "jewel_ring") == 1
+        // the offer is gone again, and one that ran out is not taken
+        let _ = shop_use(mut g, click, me)
+        g.lands.realm.now += ic_realm.OFFER_TICKS
+        let _ = shop_use(mut g, click, me)
+        assert tt_money(g, 1) == 3200
+        // an honest ring goes for half at the counter
+        let ring = tt_slot(g, 1, "jewel_ring").to_u64()
+        assert ic_realm.buyer_deal(g.lands.t, g.trade.held_at(1, ring) ?? ic_market.Held { slot: 0, item: "", count: 0, piece: ic_market.Piece {}, plain: true }, false) == .Pays { sum: 900 }
+        assert case_broken(mut g, kt_break(x, 64, 2, "indcomplex:jewel_case"))
+        assert kt_block(x, 64, 2) == 21 && g.lands.realm.stars(me) >= 2
+        assert g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].headline.starts_with("Jewelry store smash-and-grab: ")
+        assert !case_broken(mut g, kt_break(x, 64, 2, "indcomplex:jewel_case"))
+        marrow.WorldWrite.set_block(0, x, 64, 2, 20)
+        let _ = shop_use(mut g, click, me)
+        assert gt_chat_has(sim, "The clerk won't sell to someone the police are looking for.")
+    }
+}
+
+test "the till of a town's shop opens with a cutter, once in ten minutes" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        ft_state(sim, 22, "indcomplex:cash_register[facing=north]")
+        for _t in 0..5 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        let x = GT_X + 2
+        marrow.WorldWrite.set_block(0, x, 64, 2, 22)
+        let click = ic_host.Event { y: 64, ..rt_block(1, "cash_register", x, 2) }
+        ft_pilot(sim, "bolt_cutters", 0.0, 0.0)
+        // one of a player's own, outside of any town
+        let _ = shop_use(mut g, click, me)
+        assert tt_count(g, 1, "cash_bundle") == 0
+        g.combat.towns = [ic_realm.Zone.around(GT_X.to_i64(), 64, 0, 30, 40)]
+        // on a market stall
+        let _ = shop_use(mut g, click, me)
+        assert tt_count(g, 1, "cash_bundle") == 0
+        g.desk.stores = [Store { what: "a bakery", clerk: table_spot(x, 64, 3), out: (0, 1) }]
+        ft_pilot(sim, "wrench", 0.0, 0.0)
+        let _ = shop_use(mut g, click, me)
+        assert tt_count(g, 1, "cash_bundle") == 0 && gt_chat_has(sim, "The register is locked (use bolt cutters or a lockpick).")
+        ft_pilot(sim, "bolt_cutters", 0.0, 0.0)
+        let _ = shop_use(mut g, click, me)
+        assert tt_count(g, 1, "cash_bundle") == 1 && g.lands.realm.stars(me) >= 1 && gt_chat_has(sim, "You grab the cash. Run!") && gt_chat_has(sim, "Robbed the till: cash bundle worth")
+        assert g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].headline == "Robbery at a bakery: the till was emptied"
+        let _ = shop_use(mut g, click, me)
+        assert tt_count(g, 1, "cash_bundle") == 1 && gt_chat_has(sim, "The register is empty.")
+        g.lands.realm.now += ic_realm.REGISTER_MINUTES * 1200
+        let _ = shop_use(mut g, click, me)
+        assert tt_count(g, 1, "cash_bundle") == 2
+    }
+}
+
+test "a store's door is iron at night and its own again in the morning" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        let rest = "facing=south,half=lower,hinge=left,open=false,powered=false"
+        for (i, wood) in [(30u32, "oak"), (32u32, "iron")] {
+            ft_state(sim, i, "minecraft:${wood}_door[$rest]")
+            ft_state(sim, i + 1, "minecraft:${wood}_door[${rest.replace("lower", "upper")}]")
+        }
+        for _t in 0..5 { kt_tick(mut g) }
+        // the clerk looks south, the door is eight blocks on and one to the side
+        g.desk.stores = [Store { what: "a bakery", clerk: table_spot(GT_X, 64, 2), out: (0, 1) }]
+        let x = GT_X + 1
+        marrow.WorldWrite.set_block(0, x, 64, 10, 30)
+        marrow.WorldWrite.set_block(0, x, 65, 10, 31)
+        g.lands.realm.now = 161
+        g.folk.town.day_time = 6000
+        doors_at_night(mut g)
+        assert kt_block(x, 64, 10) == 30
+        g.folk.town.day_time = 18000
+        doors_at_night(mut g)
+        assert kt_block(x, 64, 10) == 32 && kt_block(x, 65, 10) == 33 && g.lands.realm.rules.locked.len() == 1
+        doors_at_night(mut g)
+        assert g.lands.realm.rules.locked.len() == 1
+        g.folk.town.day_time = 30000
+        doors_at_night(mut g)
+        assert kt_block(x, 64, 10) == 30 && kt_block(x, 65, 10) == 31 && g.lands.realm.rules.locked.is_empty()
+    }
+}
+
+test "the stores, shops and casino posts of the map's towns are only in its own world" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for here in [false, true] {
+            let g = Game.new()
+            let post = 0u64
+            while g.folk.people.t.towns.rows[post].company != CASINO_FIRM { post += 1 }
+            let man = g.folk.people.t.towns.rows[post].clone()
+            g.realty.asked = true
+            g.realty.open = here
+            for _t in 0..5 { kt_tick(mut g) }
+            g.desk.stores = []
+            g.lands.realm.now = 161
+            doors_at_night(mut g)
+            assert g.desk.stores.is_empty() != here
+            assert g.lands.realm.shop_to_hit(g.lands.t, here, -14.0, -113.0, 60.0, 0, { _at => true }).is_some() == here
+            assert town_staffs(g, man.role, man.at) == here
+        }
+    }
+}
+
+test "raiders on the road shoot, and whoever ends it gets the bounty; then everything is gone" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        kt_wide(sim)
+        ft_state(sim, 40, "minecraft:chest")
+        for _t in 0..5 { kt_tick(mut g) }
+        assert event_start(mut g, [1], "ambush") && gt_chat_has(sim, "CRIME ALERT: The Dust Reckoning is raiding the road")
+        let .Some(e) = g.lands.realm.crime.event.clone() else {
+            assert false
+            return
+        }
+        let far = std.f64.sqrt(((e.at.x - 2000) * (e.at.x - 2000) + e.at.z * e.at.z).to_f64())
+        assert e.crooks.len() == 4 && far >= 58.0 && far <= 111.0 && kt_block(e.at.x.to_i32(), 64, e.at.z.to_i32()) == 40
+        assert (g.command(1, "indc crime", 2) ?? "").contains("0/4 down") && g.command(1, "indc crime ambush", 2) == .Some("One is going on already.")
+        // twenty blocks from them they open fire
+        kt_go(e.at.x.to_f64() + 0.5, e.at.z.to_f64() + 20.5)
+        let full = ft_health(ic_host.player_body(1))
+        for _t in 0..200 { kt_tick(mut g) }
+        assert ft_health(ic_host.player_body(1)) < full && g.desk.crooks.fighters.len() == 4
+        let had = tt_money(g, 1)
+        for c in e.crooks {
+            let id = g.folk.cast.id_of(CRIME_CAST, c.key) ?? 0
+            fighter_struck(mut g, g.folk.cast.find(id) ?? 0, 1, true)
+            g.folk.cast.died(mut g.folk.crowd, id)
+        }
+        assert tt_money(g, 1) == had + 400
+        for _t in 0..21 { kt_tick(mut g) }
+        assert tt_money(g, 1) == had + 2800 && gt_chat_has(sim, "Crime stopped. Bounty $$2,400.")
+        for _t in 0..1240 { kt_tick(mut g) }
+        assert g.lands.realm.crime.event is .None && kt_block(e.at.x.to_i32(), 64, e.at.z.to_i32()) == 0 && tt_money(g, 1) == had + 2800
+    }
+}
+
+test "a crew empties the cases of a shop, runs when the truck is wrecked, and drops the goods marked as stolen" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        kt_wide(sim)
+        ft_state(sim, 20, "indcomplex:jewel_case[broken=false,kind_gem=ring]")
+        ft_state(sim, 21, "indcomplex:jewel_case[broken=true,kind_gem=ring]")
+        for _t in 0..5 { kt_tick(mut g) }
+        // nobody robs where there is no shop
+        assert !event_start(mut g, [1], "robbery")
+        for x in 4i32..7 { marrow.WorldWrite.set_block(0, GT_X + x, 64, 20, 20) }
+        kt_go(GT_X.to_f64() + 5.5, 25.5)
+        assert (g.command(1, "indc crime jewelry", 2) ?? "").starts_with("The front of a shop (jewelry)")
+        kt_go(GT_X.to_f64() + 0.5, -80.5)
+        // The sirens within 50 blocks of the shop go off, no others.
+        for z in [24i32, 90] { g.combat.fixtures.security.sirens.push(ic_fight.Siren { at: ic_fight.Spot { dim: 0, x: GT_X + 5, y: 64, z: z }, until: 0, active: false }) }
+        assert event_start(mut g, [1], "robbery") && gt_chat_has(sim, "Syndicate crew is robbing a jewelry store (3 cases smashed). Police are on the way")
+        assert kt_block(GT_X + 4, 64, 20) == 21 && g.desk.crooks.truck is .Some(_)
+        assert g.combat.fixtures.security.sirens[0].active && !g.combat.fixtures.security.sirens[1].active
+        for _t in 0..30 { kt_tick(mut g) }
+        let .Some(e) = g.lands.realm.crime.event.clone() else {
+            assert false
+            return
+        }
+        let first = e.crooks[0].key
+        assert e.crooks.len() == 3 && e.loot.len() == 3 && g.folk.cast.id_of(CRIME_CAST, first) is .Some(_)
+        for _t in 0..900 { kt_tick(mut g) }
+        assert g.desk.crooks.aboard && g.folk.cast.id_of(CRIME_CAST, first) is .None
+        crew_out(mut g, ic_fight.vec3(GT_X.to_f64() + 0.5, 64.0, 40.5))
+        g.desk.crooks.truck = .None
+        for _t in 0..25 { kt_tick(mut g) }
+        let id = g.folk.cast.id_of(CRIME_CAST, first) ?? 0
+        assert id != 0
+        fighter_struck(mut g, g.folk.cast.find(id) ?? 0, 1, true)
+        assert (g.lands.realm.crime.event.clone() ?? e).loot.len() == 2
+        // the same shop has a day of peace
+        event_over(mut g)
+        assert !event_start(mut g, [1], "shakedown")
+    }
+}
+
+test "a checkpoint takes its toll in peace, and is gone after six minutes" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        kt_wide(sim)
+        ft_state(sim, 41, "minecraft:barrel")
+        for _t in 0..5 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        g.trade.market.add_personal(me, 1000 - tt_money(g, 1), "Test", 0)
+        assert event_start(mut g, [1], "checkpoint")
+        for _t in 0..25 { kt_tick(mut g) }
+        let .Some(e) = g.lands.realm.crime.event.clone() else {
+            assert false
+            return
+        }
+        assert e.crooks.len() == 4 && e.crooks[0].role == "toll" && e.blocks.len() == 2
+        let id = g.folk.cast.id_of(CRIME_CAST, e.crooks[0].key) ?? 0
+        assert people_click(mut g, 1, 0, id) is .None && tt_money(g, 1) == 800 && gt_chat_has(sim, "Safe travels.")
+        assert people_click(mut g, 1, 0, id) is .None && tt_money(g, 1) == 800
+        for _t in 0..7210 { kt_tick(mut g) }
+        assert g.lands.realm.crime.event is .None && g.folk.cast.id_of(CRIME_CAST, e.crooks[0].key) is .None
+        assert kt_block(e.blocks[0].at.x.to_i32(), e.blocks[0].at.y.to_i32(), e.blocks[0].at.z.to_i32()) == 0
+        assert g.lands.realm.crime.next_event_at > g.lands.realm.now
+    }
+}
+
+test "an officer nearby finds stolen goods in a bag and nothing else" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _t in 0..5 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        g.trade.give(1, ic_market.Gift { item: "jewel_ring", count: 2, piece: ic_realm.stolen_piece() })
+        g.trade.give(1, ic_market.Gift { item: "jewel_watch", count: 1, piece: ic_market.Piece {} })
+        for _i in 0..60 {
+            g.lands.realm.frisk_next.clear()
+            bag_searched(mut g, 1, me)
+        }
+        assert tt_count(g, 1, "jewel_ring") == 2
+        // the police of the land, not of the wilderness
+        g.lands.realm.sites.push(ic_realm.Site { nation: "ostrand", capital: true, x: 2000, y: 64, z: 0, name: "Ostrand" })
+        let _ = g.combat.police.add_cop(.Patrol, ic_fight.vec3(GT_X.to_f64() + 4.5, 64.0, 0.5))
+        show_fighters(mut g)
+        for _i in 0..200 {
+            g.lands.realm.frisk_next.clear()
+            bag_searched(mut g, 1, me)
+        }
+        assert tt_count(g, 1, "jewel_ring") == 0 && tt_count(g, 1, "jewel_watch") == 1 && g.lands.realm.stars(me) >= 1
+        assert gt_chat_has(sim, "An officer searches your bag and finds contraband.")
+    }
+}
+
+test "police cars and helicopters look into bags too, from hull to hull, but not through a wall" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _t in 0..5 { kt_tick(mut g) }
+        marrow.sim_set_chunks_loaded(sim, 0, -3, -4, -1, -1, true)
+        kt_go(-20.5, -30.5)
+        assert !law_watches(g, 1)
+        for (far, high, sees) in [(8.3f64, 0.0f64, true), (8.4, 0.0, false), (0.0, 7.1, true), (0.0, 9.0, false)] {
+            g.combat.police.cars = [Patrol { id: 1, c: ic_fight.Cruiser.new(false, .Parked, ic_fight.vec3(-20.5 - far, 64.0 + high, -30.5), 0.0) }]
+            assert law_watches(g, 1) == sees
+        }
+        g.combat.police.cars = []
+        for (far, sees) in [(8.7f64, true), (8.9, false)] {
+            g.combat.police.copters = [Copter { id: 2, h: ic_fight.Chopper.new(ic_fight.vec3(-20.5, 64.0, -30.5 - far), 0.0, true) }]
+            assert law_watches(g, 1) == sees
+        }
+        g.combat.police.copters = [Copter { id: 2, h: ic_fight.Chopper.new(ic_fight.vec3(-20.5, 64.0, -36.5), 0.0, true) }]
+        assert law_watches(g, 1)
+        marrow.WorldWrite.fill_box(0, -24, 64, -34, -17, 69, -34, 1)
+        assert !law_watches(g, 1)
+    }
+}

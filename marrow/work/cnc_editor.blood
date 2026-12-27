@@ -1,0 +1,432 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The program editor of a desktop CNC. The program is checked and cut in a preview here, a little each tick, so that the
+// longest program never holds up the game.
+
+/// Both pictures are this many cells wide and high.
+const SHOT_W: u64 = 200
+const SHOT_H: u64 = 60
+/// So much of the tool path is cut in a preview each tick, in mm.
+const PREVIEW_STEP: f64 = 1500.0
+const SHADES: u64 = 12
+
+const SHOT_RAPID: u8 = 1
+const SHOT_CUT: u8 = 2
+const SHOT_AXIS: u8 = 3
+const SHOT_HOLE: u8 = 4
+const SHOT_METAL: u8 = 5
+
+/// What the editor shows of the program on it.
+pub struct Preview {
+    /// The program changed since this was made.
+    stale: bool
+    stamp: u32
+    kind: u8
+    /// Still cutting; taken away when the program is through.
+    sim: Option<Sim>
+    busy: bool
+    path: Vec<u8>
+    result: Vec<u8>
+    note: str
+    marks: Vec<ic_ui.Mark>
+}
+
+pub fn Preview.new() -> Preview {
+    Preview { stale: true, stamp: 0, kind: 0, sim: .None, busy: false, path: [], result: [], note: "", marks: [] }
+}
+
+// The program on the screen: the one being written, else the card's, else the one it ran last.
+fn Work.draft(w: Work, i: u64) -> Program {
+    let cnc = w.cncs[i]
+    if cnc.draft.name.len() > 0 { return cnc.draft.clone() }
+    let from = w.program_on(cnc.slots[1]) ?? Program { kind: cnc.kind, name: cnc.prog_name.clone(), text: cnc.program.clone() }
+    if from.name.len() == 0 { from.name = "program" }
+    from
+}
+
+/// Tells one program put on the screen from another; writing in it changes nothing here.
+fn Work.stamp(w: Work, i: u64) -> u32 {
+    let cnc = w.cncs[i]
+    if cnc.draft.name.len() > 0 { return cnc.stamp }
+    let card = cnc.slots[1].wear.to_u32()
+    0x80000000 | (if card > 0 { card } else { 0x10000 + (cnc.program.len() & 0xFFFFFF).to_u32() })
+}
+
+/// Puts another program on the screen.
+fn Work.show_program(mut w: Work, i: u64, move p: Program) {
+    w.cncs[i].draft = p
+    w.cncs[i].stamp = (w.cncs[i].stamp + 1) & 0x7FFFFFFF
+    w.previews[i].stale = true
+}
+
+/// A text from elsewhere, with any kind of line ends.
+fn plain_lines(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Puts a program from a file on the screen of a desktop CNC, or one from a book, which has no `name`.
+pub fn Work.write_program(mut w: Work, i: u64, name: str, text: str) -> str {
+    if text.len() > MAX_PROGRAM { return "Program too long (64 KB max)" }
+    let draft = w.draft(i)
+    draft.text = plain_lines(text)
+    if name.len() > 0 { draft.name = name.clone() }
+    w.show_program(i, move draft)
+    if name.len() > 0 { "Loaded $name" } else { "Loaded from book" }
+}
+
+// ---- checking and the preview ----
+
+fn line_of(said: str) -> u32 {
+    if !said.starts_with("L") { return 0 }
+    let end = said.find(":") ?? 0
+    if end < 2 { return 0 }
+    (std.num.parse_u64(said[1..end]) ?? 0).to_u32()
+}
+
+fn verdict_of(sim: Sim) -> str {
+    if sim.errors.len() > 0 { return "${sim.errors.len()} error(s)" }
+    if sim.warnings.len() > 0 { "No errors, ${sim.warnings.len()} warning(s)" } else { "No errors" }
+}
+
+fn marks_of(sim: Sim) -> Vec<ic_ui.Mark> {
+    let out: Vec<ic_ui.Mark> = []
+    for said in sim.errors { out.push(ic_ui.Mark { line: line_of(said), text: said.clone(), tone: .Bad }) }
+    for said in sim.warnings { out.push(ic_ui.Mark { line: line_of(said), text: said.clone(), tone: .Warn }) }
+    out
+}
+
+/// Checks a text and draws its path; the cut itself follows in `go_on`. Returns what the check says.
+fn Preview.begin(mut p: Preview, t: Tables, machine: u8, text: str, stamp: u32) -> str {
+    let told = guess_kind(text)
+    let kind = if told >= 0 { told.to_u8() } else { machine }
+    let sim = Sim.new(t, kind, text)
+    let empty = text.trim().len() == 0
+    let said = if empty { "" } else { verdict_of(sim) }
+    let good = sim.errors.len() == 0 && !empty
+    p = Preview { stale: false, stamp: stamp, kind: kind, busy: good, path: path_shot(sim), result: [], note: "",
+        marks: if empty { [] } else { marks_of(sim) }, sim: if good { .Some(sim) } else { .None } }
+    said
+}
+
+/// One tick of cutting; the final check when it is through. Nothing to do, and nothing allocated, once it is finished.
+fn Preview.go_on(mut p: Preview) -> Option<str> {
+    if !p.busy { return .None }
+    let .Some(sim) = p.sim.take() else { return .None }
+    if sim.step(PREVIEW_STEP) {
+        p.sim = .Some(sim)
+        return .None
+    }
+    p.busy = false
+    p.marks = marks_of(sim)
+    if sim.kind == CNC_LATHE {
+        p.result = lathe_shot(sim.lathe)
+        let long = if sim.lathe.parted() { sim.lathe.cutoff_at } else { sim.lathe.l }
+        p.note = "piece ${fmt_fixed(long, 1)} mm long"
+    } else {
+        p.result = mill_shot(sim.mill)
+        let lowest = sim.mill.sz
+        for top in sim.mill.top { lowest = std.num.min(lowest, top) }
+        p.note = "deepest cut ${fmt_fixed(sim.mill.sz - lowest, 1)} mm"
+    }
+    .Some(verdict_of(sim))
+}
+
+fn Work.preview_step(mut w: Work, i: u64) {
+    let stamp = w.stamp(i)
+    if w.previews[i].stale || w.previews[i].stamp != stamp {
+        let text = w.draft(i).text
+        let said = w.previews[i].begin(w.t, w.cncs[i].kind, text, stamp)
+        w.cncs[i].checked = said
+    } else if w.previews[i].go_on() is .Some(said) { w.cncs[i].checked = said }
+}
+fn blank() -> Vec<u8> { Vec.filled<u8>(SHOT_W * SHOT_H, 0) }
+
+/// The tool path from the side on a lathe, from above on a mill, as large as fits.
+fn path_shot(sim: Sim) -> Vec<u8> {
+    let out = blank()
+    let path = sim.path
+    let n = path.x.len()
+    if n < 2 { return out }
+    let lathe = sim.kind == CNC_LATHE
+    let (min_h, max_h, min_v, max_v): (f64, f64, f64, f64) = (1.0e9, -1.0e9, 1.0e9, -1.0e9)
+    for k in 0..n {
+        let (h, v) = if lathe { (path.z[k], path.x[k]) } else { (path.x[k], path.y[k]) }
+        min_h = std.num.min(min_h, h)
+        max_h = std.num.max(max_h, h)
+        min_v = std.num.min(min_v, v)
+        max_v = std.num.max(max_v, v)
+    }
+    if lathe { min_v = std.num.min(min_v, 0.0) }
+    let (wide, high) = (std.num.max(max_h - min_h, 0.001), std.num.max(max_v - min_v, 0.001))
+    let (room_w, room_h) = ((SHOT_W - 5).to_f64(), (SHOT_H - 5).to_f64())
+    let scale = std.num.min(room_w / wide, room_h / high)
+    let left = 2.0 + (room_w - wide * scale) / 2.0
+    let low = 2.0 + (room_h - high * scale) / 2.0
+    // Cuts lie over rapids.
+    for color in [SHOT_RAPID, SHOT_CUT] {
+        for k in 1..n {
+            if (path.flags[k] & 1 != 0) != (color == SHOT_RAPID) { continue }
+            let (h0, v0) = if lathe { (path.z[k - 1], path.x[k - 1]) } else { (path.x[k - 1], path.y[k - 1]) }
+            let (h1, v1) = if lathe { (path.z[k], path.x[k]) } else { (path.x[k], path.y[k]) }
+            let (x0, y0) = (left + (h0 - min_h) * scale, low + (v0 - min_v) * scale)
+            let (dx, dy) = ((h1 - h0) * scale, (v1 - v0) * scale)
+            let steps = std.f64.ceil(std.num.max(std.f64.abs(dx), std.f64.abs(dy))).to_u64() + 1
+            for s in 0..=steps {
+                let part = s.to_f64() / steps.to_f64()
+                let x = std.num.min((x0 + dx * part).to_u64(), SHOT_W - 1)
+                let y = std.num.min((y0 + dy * part).to_u64(), SHOT_H - 1)
+                out[(SHOT_H - 1 - y) * SHOT_W + x] = color
+            }
+        }
+    }
+    out
+}
+
+fn shade(light: f64) -> u8 { SHOT_METAL + std.num.clamp((light * SHADES.to_f64()).to_i64(), 0, SHADES.to_i64() - 1).to_u8() }
+
+/// Fills whole cells from `x0` up to `x1`, and from `y0` up to `y1`.
+fn block(mut out: Vec<u8>, x0: f64, y0: f64, x1: f64, y1: f64, color: u8) {
+    let across = SHOT_W.to_f64()
+    let down = SHOT_H.to_f64()
+    let (left, right) = (std.num.clamp(std.f64.floor(x0), 0.0, across).to_u64(), std.num.clamp(std.f64.ceil(x1), 0.0, across).to_u64())
+    let (top, end) = (std.num.clamp(std.f64.floor(y0), 0.0, down).to_u64(), std.num.clamp(std.f64.ceil(y1), 0.0, down).to_u64())
+    for y in top..end { for x in left..right { out[y * SHOT_W + x] = color } }
+}
+
+/// The turned piece from the side, its face to the right.
+fn lathe_shot(piece: LatheProfile) -> Vec<u8> {
+    let out = blank()
+    let slice = piece.l / 96.0
+    let scale = std.num.min((SHOT_W - 10).to_f64() / piece.l, ((SHOT_H / 2) - 2).to_f64() / (piece.d / 2.0))
+    let right = SHOT_W.to_f64() / 2.0 + piece.l * scale / 2.0
+    let axis = (SHOT_H / 2).to_f64()
+    for i in 0..96 {
+        if !piece.has_material(i) { continue }
+        let (x0, x1) = (right - (i + 1).to_f64() * slice * scale, right - i.to_f64() * slice * scale)
+        let (outer, inner) = (std.f64.round(piece.outer[i] * scale), std.f64.round(piece.inner[i] * scale))
+        block(mut out, x0, axis - outer, x1, axis - inner, shade(1.0))
+        block(mut out, x0, axis + inner, x1, axis + outer, shade(0.7))
+    }
+    for x in 5..SHOT_W - 5 { out[SHOT_H / 2 * SHOT_W + x] = SHOT_AXIS }
+    out
+}
+
+/// The milled plate from above, darker where it is deeper.
+fn mill_shot(plate: MillField) -> Vec<u8> {
+    let out = blank()
+    let scale = std.num.min((SHOT_W - 8).to_f64() / plate.sx, (SHOT_H - 2).to_f64() / plate.sy)
+    let (wide, high) = ((plate.sx * scale).to_u64(), (plate.sy * scale).to_u64())
+    let (left, top) = ((SHOT_W - wide) / 2, (SHOT_H - high) / 2)
+    for y in 0..high {
+        for x in 0..wide {
+            let i = std.num.min(x * 64 / wide, 63)
+            let j = std.num.min((high - 1 - y) * 64 / high, 63)
+            let t = plate.top[j * 64 + i]
+            let depth = (plate.sz - t) / std.num.max(0.5, plate.sz)
+            out[(top + y) * SHOT_W + left + x] = if t < 0.01 { SHOT_HOLE } else { shade(std.num.max(0.15, 1.0 - std.num.min(1.0, depth * 1.6))) }
+        }
+    }
+    out
+}
+
+fn shot_colors() -> Vec<u32> {
+    let out: Vec<u32> = [0x101318FF, 0x3C5F8AFF, 0xFFA726FF, 0x445066FF, 0x303640FF]
+    for i in 1..=SHADES.to_u32() {
+        let part: u32 = SHADES.to_u32()
+        out.push((0xB8 * i / part) << 24 | (0xC4 * i / part) << 16 | (0xD4 * i / part) << 8 | 0xFF)
+    }
+    out
+}
+
+fn shot(cells: Vec<u8>) -> ic_ui.Widget {
+    .Map { verb: 0, across: SHOT_W.to_u16(), cells: if cells.len() > 0 { cells.clone() } else { blank() }, palette: shot_colors(), markers: [] }
+}
+
+// ---- the screen ----
+
+fn page_program(w: Work, i: u64, move p: ic_ui.Page) -> ic_ui.Page {
+    let cnc = w.cncs[i]
+    let draft = w.draft(i)
+    let none = if draft.text.trim().len() == 0 { "The program is empty" } else { "" }
+    let run = if cnc.state == CNC_RUNNING { "Already running. Press Stop first." }
+        else if cnc.slots[0].is_empty() { "Put stock in the Stock slot (a metal ingot or block)." } else { none }
+    let load = if w.program_on(cnc.slots[1]) is .Some(_) { "" } else { "Put a program card in the machine first" }
+    program_view(move p, draft, w.stamp(i), w.previews[i], cnc.checked, cnc.kind, .Some((load, run)))
+}
+
+/// The editor itself. `machine` holds why Load and Run do not work now; without it the program is on a card in the hand.
+fn program_view(move p: ic_ui.Page, draft: Program, stamp: u32, seen: Preview, checked: str, kind: u8, machine: Option<(str, str)>) -> ic_ui.Page {
+    p.wide = true
+    p.widgets.push(.Split { shares: [5, 4] })
+    p.field(0, 0, "Name", draft.name, 60)
+    p.widgets.push(.Code { verb: DO_CODE, text: draft.text.clone(), stamp: stamp, max: MAX_PROGRAM.to_u32(), show: 19, marks: seen.marks.clone() })
+    p.button(DO_SAVE, 0, 0, "Save to card")
+    p.button(DO_BOOK, 0, 0, "Load book")
+    p.button(DO_FILES, 0, 0, "Load file")
+    p.button(DO_FILE_OUT, 0, 0, "Save file")
+    match machine {
+        .Some((load, run)) => {
+            p.button_if(DO_LOAD, 0, 0, "Load card", load)
+            p.button_if(DO_RUN, 1, 0, "Run", run)
+        },
+        .None => p.button(DO_SWITCH, 0, 0, if kind == CNC_LATHE { "Kind: Lathe" } else { "Kind: Mill" }),
+    }
+    p.widgets.push(.Next)
+    p.text("Toolpath: orange cut, blue rapid", .Muted)
+    p.widgets.push(shot(seen.path))
+    let from = if seen.kind == CNC_LATHE { "side view" } else { "top view, darker = deeper" }
+    p.text(if seen.busy { "Result: cutting..." } else if seen.note.len() > 0 { "Result: ${from}  -  ${seen.note}" } else { "Result: ${from}" }, .Muted)
+    p.widgets.push(shot(seen.result))
+    if checked.len() > 0 { p.row("Check", checked, if checked == "No errors" { .Good } else if checked.starts_with("No") { .Warn } else { .Bad }) }
+    p.row("Machine", if seen.kind == CNC_LATHE { "Lathe" } else { "Mill" }, if seen.kind == kind { .Plain } else { .Bad })
+    p.text("Game simulation - not a real cut", .Muted)
+    p.widgets.push(.End)
+    p
+}
+
+// ---- a card in the hand ----
+
+/// The program editor of a player who holds a program card.
+pub struct CardEditor { kind: u8, draft: Program, stamp: u32, seen: Preview, checked: str, template: u32 }
+
+/// `stamp` has to differ from that of the last one this player opened.
+pub fn CardEditor.new(on_card: Option<Program>, stamp: u32) -> CardEditor {
+    let draft = match on_card { .Some(p) => p.clone(), .None => Program { kind: CNC_LATHE, name: "", text: "" } }
+    if draft.name.len() == 0 { draft.name = "program" }
+    CardEditor { kind: draft.kind, draft: draft, stamp: stamp, seen: Preview.new(), checked: "", template: 0 }
+}
+
+/// One tick of checking and cutting.
+pub fn CardEditor.step(mut c: CardEditor, t: Tables) {
+    if c.seen.stale {
+        let said = c.seen.begin(t, c.kind, c.draft.text, c.stamp)
+        c.checked = said
+    } else if c.seen.go_on() is .Some(said) { c.checked = said }
+}
+
+pub fn CardEditor.page(c: CardEditor, t: Tables, tab: u32) -> ic_ui.Page {
+    let p = ic_ui.Page.new("CNC program editor")
+    p.tabs = ["Program", "Wizard"]
+    p.tab = std.num.min(tab, 1)
+    if p.tab == 1 { wizard_view(t, c.cuts(), c.template, move p) } else { program_view(move p, c.draft, c.stamp, c.seen, c.checked, c.kind, .None) }
+}
+
+/// The kind of machine the program is for: what its text says, else what was chosen.
+fn CardEditor.cuts(c: CardEditor) -> u8 { if c.seen.stale { c.kind } else { c.seen.kind } }
+
+/// Whether this action has the wizard write a program, and is not the one that saves.
+pub fn is_generate(act: ic_ui.Action) -> bool { act.verb == DO_SAVE && act.a >= 1 }
+
+/// Everything but saving, which needs the card.
+pub fn CardEditor.act(mut c: CardEditor, t: Tables, act: ic_ui.Action) -> str {
+    if act.verb == DO_CHOOSE {
+        c.template = std.num.clamp(act.a, 0, 99).to_u32()
+        return ""
+    }
+    if is_generate(act) {
+        // The name in the editor stays, as in the original.
+        match wizard_made(t, c.cuts(), c.template, act.text) {
+            .Ok(made) => { let _ = c.write("", made.1) },
+            .Err(why) => return why,
+        }
+        return "Wizard program generated"
+    }
+    if act.verb == DO_CODE {
+        if act.text.len() > MAX_PROGRAM { return "Program too long (64 KB max)" }
+        c.draft.text = act.text.clone()
+    } else if act.verb == DO_SWITCH { c.kind = if c.kind == CNC_LATHE { CNC_MILL } else { CNC_LATHE } } else { return "" }
+    c.seen.stale = true
+    ""
+}
+
+/// Puts a program from a file in place of what is written, or one from a book, which has no `name`.
+pub fn CardEditor.write(mut c: CardEditor, name: str, text: str) -> str {
+    if text.len() > MAX_PROGRAM { return "Program too long (64 KB max)" }
+    c.draft.text = plain_lines(text)
+    if name.len() > 0 { c.draft.name = name.clone() }
+    c.stamp = (c.stamp + 1) & 0x7FFFFFFF
+    c.seen.stale = true
+    if name.len() > 0 { "Loaded $name" } else { "Loaded from book" }
+}
+
+/// What is saved, under the name in the field.
+pub fn CardEditor.named(mut c: CardEditor, typed: str) -> Program {
+    c.draft.name = if typed.trim().len() > 0 { typed.trim().clone() } else { "program" }
+    Program { kind: c.seen.kind, ..c.draft.clone() }
+}
+
+/// A card with this program on it; `.None` when the world has no number left for one.
+pub fn Work.write_card(mut w: Work, move p: Program) -> Option<Stack> {
+    let number = keep(mut w.programs, p)
+    if number == 0 { .None } else { .Some(Stack { wear: number, ..Stack.of(w.t.item(PROGRAM_CARD), 1) }) }
+}
+
+/// The name and the text of what the wizard makes with these settings, one per line; an empty one stands for its default.
+fn wizard_made(t: Tables, kind: u8, template: u32, text: str) -> Result<(str, str), str> {
+    let typed = text.split("\n")
+    let rows = wizard_rows(t, kind)
+    let row = rows[std.num.min(template.to_u64(), rows.len() - 1)]
+    let settings = wizard_settings(t, row)
+    let params: Vec<Param> = []
+    for k in 0..settings.len() {
+        params.push(Param { key: settings[k][0].clone(), value: if k < typed.len() && typed[k].len() > 0 { typed[k].clone() } else { settings[k][2].clone() } })
+    }
+    let name = t.wiz_t.text(row, 1).to_owned()
+    match wizard_generate(t, name, params) { .Ok(made) => .Ok((name, made)), .Err(why) => .Err(why) }
+}
+
+fn act_cnc(mut w: Work, i: u64, act: ic_ui.Action) -> str {
+    if act.verb == DO_CODE {
+        if act.text.len() > MAX_PROGRAM { return "Program too long (64 KB max)" }
+        let stamp = w.stamp(i)
+        let draft = w.draft(i)
+        draft.text = act.text.clone()
+        w.cncs[i].draft = draft
+        w.cncs[i].stamp = stamp
+        w.previews[i].stale = true
+        return ""
+    }
+    let typed = act.text.split("\n")
+    if act.verb == DO_RUN {
+        if w.cncs[i].state == CNC_RUNNING {
+            w.cncs[i].stop(mut w.sims[i])
+            return "Stopped."
+        }
+        let source = if act.a == 1 {
+            Program { name: typed[0].trim().clone(), ..w.draft(i) }
+        } else {
+            w.program_on(w.cncs[i].slots[1]) ?? Program { kind: 0, name: w.cncs[i].prog_name.clone(), text: w.cncs[i].program.clone() }
+        }
+        let now = w.time
+        let why = w.cncs[i].start(w.t, mut w.sims[i], source.text, source.name, now) ?? ""
+        if why.len() > 0 { w.cncs[i].message = why.clone() }
+        return why
+    }
+    if act.verb == DO_CHOOSE {
+        w.cncs[i].template = std.num.clamp(act.a, 0, 99).to_u32()
+        return ""
+    }
+    if act.verb == DO_LOAD {
+        let .Some(card) = w.program_on(w.cncs[i].slots[1]) else { return "Put a program card in the machine first" }
+        if card.name.len() == 0 { card.name = "program" }
+        w.show_program(i, move card)
+        return "Loaded from the program card."
+    }
+    if act.verb != DO_SAVE { return "" }
+    if act.a >= 1 {
+        let kind = w.cncs[i].kind
+        match wizard_made(w.t, kind, w.cncs[i].template, act.text) {
+            .Ok(made) => w.show_program(i, Program { kind: kind, name: made.0.clone(), text: made.1.clone() }),
+            .Err(why) => return why,
+        }
+        return "Wizard program generated"
+    }
+    let draft = w.draft(i)
+    let stamp = w.stamp(i)
+    draft.name = if typed[0].trim().len() > 0 { typed[0].trim().clone() } else { "program" }
+    draft.kind = w.previews[i].kind
+    let .Some(card) = w.write_card(draft.clone()) else { return "No more programs fit into this world" }
+    // The original hands out the card too when there is none.
+    w.cncs[i].slots[1] = card
+    w.cncs[i].draft = draft
+    w.cncs[i].stamp = stamp
+    "Saved to the machine's program card."
+}

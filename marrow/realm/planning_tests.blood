@@ -1,0 +1,138 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// An island of low hills, 2,300 blocks to every shore.
+priv fn island(at: (i64, i64)) -> i64 {
+    if far_between(at, (0, 0)) > 2300.0 { 40 } else { 70 + std.f64.floor(3.0 * ic_core.sin(at.0.to_f64() / 90.0)).to_i64() }
+}
+
+/// A plan over this land, and how many columns had to be looked at for it.
+priv fn planned_after(t: Tables, seed: i64, land: ((i64, i64)) -> i64) -> (Planner, u64) {
+    let seen: Map<(i64, i64), bool> = Map.new()
+    let p = Planner.new(t, (0, 0), seed, 1600, [Land { x0: 300, z0: -80, x1: 700, z1: 80 }], true)
+    loop {
+        let columns = p.asks()
+        match p.wants() {
+            .Nothing => return (p, seen.len()),
+            .Biomes => {
+                let biomes: Vec<str> = []
+                for c in columns { biomes.push(if land(c) < 63 { "ocean" } else { "snowy_beach" }) }
+                p.hear_biomes(biomes)
+            },
+            .Heights => {
+                let heights: Vec<i64> = []
+                for c in columns {
+                    let _ = seen.insert(c, true)
+                    heights.push(land(c))
+                }
+                p.hear(heights, 63)
+            },
+        }
+    }
+}
+
+priv fn planned(t: Tables, seed: i64, land: ((i64, i64)) -> i64) -> Planner { planned_after(t, seed, { at => land(at) }).0 }
+
+test "every nation finds room on an island, harbours look at the sea, and the same seed gives the same plan" {
+    provide { std.sys.SystemFs } {
+        let t = Tables.load()
+        let (p, looks) = planned_after(t, 5, { at => island(at) })
+        // each costs the game some 6 ms
+        assert looks < 8000
+        assert p.places.filter({ s => s.kind == "capital" }).len() == 10 && p.places.filter({ s => s.kind == "estate" }).len() == 10
+        assert p.places.filter({ s => s.kind == "station" }).len() == 10 && p.places.filter({ s => s.kind == "base" }).len() == 10 && p.places.filter({ s => s.kind == "casino" }).map({ s => s.nation.clone() }) == ["red_mesa"]
+        // The Ledger has a pawn shop near each capital, hideouts round capitals and the spawn, and settles after everybody else.
+        let dens = p.places.filter { s => s.kind == "hideout" }
+        assert p.places.filter({ s => s.kind == "front" }).len() == 10 && dens.filter({ s => s.nation == "" }).len() >= 2 && dens.filter({ s => s.nation == "ostrand" }).len() >= 3 && dens.len() >= 40
+        let first = p.places.find_index({ s => of_ledger(s.kind) }) ?? 0
+        assert first > 0 && p.places[first..].to_vec().all({ s => of_ledger(s.kind) })
+        // whose land it is, the first piece nobody's here
+        let owners = [p.places.len()].to_vec()
+        for i in 0..p.places.len() { for _a in lands_of(t.nation_places.text(t.nation_places.row(p.places[i].like) ?? 0, 8)) { owners.push(i) } }
+        assert owners.len() == p.taken.len()
+        // no chunk has something of two places
+        for i in 0..owners.len() { for k in i + 1..owners.len() { assert owners[i] == owners[k] || !p.taken[i].near(p.taken[k], 15) } }
+        for i in 0..p.places.len() {
+            let s = p.places[i].clone()
+            assert far_between((s.x, s.z), (0, 0)) >= 400.0 && s.y >= 65 && s.y <= 72
+            let on_map = t.nation_places.row(s.like) ?? 0
+            let harbour = s.kind == "port" || s.kind == "capital" && t.nations.text(t.nation_by_id.lookup(s.nation) ?? 0, 8) == "true"
+            let (dx, dz) = SEAWARD[((t.nation_places.int(on_map, 6) + s.turn) & 3).to_u64()]
+            if s.kind == "hideout" {
+                // off the streets of the place it belongs to, and as far as the original has it, but for the way to whole chunks
+                let homes: Vec<((i64, i64), f64, f64)> = []
+                if s.nation == "" { homes.push(((0, 0), 412.0, 908.0)) }
+                for o in p.places[0..first] {
+                    if o.nation != s.nation || s.nation == "" { continue }
+                    if o.kind == "capital" { homes.push(((o.x, o.z), 238.0, 712.0)) } else if kind_of_place(o.kind) == "town" { homes.push(((o.x, o.z), 108.0, 332.0)) }
+                }
+                assert homes.any { h => far_between(h.0, (s.x, s.z)) >= h.1 && far_between(h.0, (s.x, s.z)) <= h.2 && std.num.min((s.x - h.0.0).abs(), (s.z - h.0.1).abs()) > STREET_FREE - 9 }
+            } else if is_lot(s.kind) {
+                // its door looks to its capital, or to a town of its nation right beside it
+                assert p.places.any { o => o.nation == s.nation && (if by_town(s.kind) { kind_of_place(o.kind) == "town" } else { o.kind == "capital" })
+                    && (o.x - s.x) * dx + (o.z - s.z) * dz > 80 && far_between((s.x, s.z), (o.x, o.z)) < if by_town(s.kind) { 130.0 } else { 560.0 } }
+            } else { assert if harbour { island((s.x + dx * 130, s.z + dz * 130)) == 40 } else { s.turn == 0 } }
+            // a copy lies in its chunks as on the map
+            let (mx, mz) = ic_core.turned_column((t.nation_places.int(on_map, 3), t.nation_places.int(on_map, 5)), s.turn)
+            assert (s.x - mx) % 16 == 0 && (s.z - mz) % 16 == 0 && t.nation_places.text(on_map, 1) == s.nation
+            for o in p.places[i + 1..p.places.len()] { assert s.kind != "capital" || o.kind != "capital" || far_between((s.x, s.z), (o.x, o.z)) >= 900.0 }
+        }
+        let guarded: u64 = 0
+        for n in 0..t.nations.len() {
+            let own = p.places.filter { s => s.nation == t.nations.text(n, 0) }
+            let towns = own.filter({ s => kind_of_place(s.kind) == "town" }).len()
+            let posts = own.filter({ s => by_town(s.kind) }).len()
+            assert towns >= 3 && towns <= 6 && posts <= towns
+            guarded += posts
+        }
+        assert guarded > 25
+        // no place has two roads that lead to it, and all are of one nation
+        let ends = p.roads.map { r => r.to }
+        ends.sort()
+        for i in 1..ends.len() { assert ends[i] != ends[i - 1] }
+        assert p.roads.len() > 60 && p.roads.all { r => p.places[r.from].nation == p.places[r.to].nation && p.apart(r.from, r.to) <= ROAD_FAR && p.places[r.to].kind != "capital" }
+        let same = planned(t, 5, { at => island(at) })
+        let other = planned(t, 6, { at => island(at) })
+        assert same.places.map({ s => (s.x, s.z) }) == p.places.map({ s => (s.x, s.z) }) && other.places.map({ s => (s.x, s.z) }) != p.places.map({ s => (s.x, s.z) })
+    }
+}
+
+priv fn place(kind: str, x: i64, z: i64, streets: [i64]) -> Settlement {
+    Settlement { nation: "ostrand", kind: kind.clone(), name: kind.clone(), x: x, y: 70, z: z, like: "", turn: 0, streets: streets.to_vec() }
+}
+
+test "a road leaves two places where they have streets, by the shortest way" {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        realm.settle([place("capital", 0, 0, [0, 1]), place("market", 400, 10, [1, 2]), place("outpost", -300, 0, [3]), place("base", 0, 260, [2])], [PlannedRoad { from: 0, to: 1 }, PlannedRoad { from: 0, to: 2 }, PlannedRoad { from: 0, to: 3 }])
+        assert realm.road_ends(realm.planning.roads[0]) == (RoadEnd { x: 0, y: 70, z: 106, out: (0, 1) }, RoadEnd { x: 346, y: 70, z: 10, out: (-1, 0) })
+        // the gate of a base is beside the middle of its wall
+        assert realm.road_ends(realm.planning.roads[2]) == (RoadEnd { x: 0, y: 70, z: 106, out: (0, 1) }, RoadEnd { x: 10, y: 70, z: 158, out: (0, -1) })
+        assert realm.road_ends(realm.planning.roads[1]) == (RoadEnd { x: -106, y: 70, z: 0, out: (-1, 0) }, RoadEnd { x: -272, y: 70, z: 0, out: (1, 0) })
+    }
+}
+
+test "nobody settles on a flat world, in the sea or on mountainsides" {
+    provide { std.sys.SystemFs } {
+        let t = Tables.load()
+        assert planned(t, 1, { _at => 64 }).places.is_empty()
+        let sea = planned(t, 1, { at => 40 + at.0 % 3 })
+        // the hideouts round the spawn town ask for no nation, and find no room there either
+        let hideouts = sea.lacks.filter({ l => l == "Spawn hideout" }).len()
+        assert sea.places.is_empty() && sea.lacks.len() == 10 + hideouts && hideouts >= 2 && hideouts <= 3 && sea.lacks.contains("Red Mesa Syndicate capital")
+        // a saw of slopes 60 blocks high
+        assert planned(t, 1, { at => 70 + (at.0 % 120).abs() }).places.is_empty()
+    }
+}
+
+test "the plan is the land of its nations, and comes back with the world" {
+    provide { std.sys.SystemFs } {
+        let t = Tables.load()
+        let p = planned(t, 5, { at => island(at) })
+        let realm = new_realm()
+        realm.settle(p.places, p.roads)
+        let back = reloaded(realm)
+        assert back.planning.done && back.sites.len() == p.places.filter({ s => s.kind != "estate" && !is_lot(s.kind) }).len()
+        let s = p.places[p.places.find_index({ s => s.kind == "capital" && s.nation == "red_mesa" }) ?? 0].clone()
+        assert back.territory_at(t, s.x, s.z + 299, 0, 0, true) == "red_mesa" && back.territory_at(t, 0, 0, 0, 0, true) == ""
+    }
+}

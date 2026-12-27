@@ -1,0 +1,662 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Everything the space area keeps.
+@derive(bind.Pack)
+pub struct Space {
+    pub site: Site
+    pub rockets: Vec<Rocket>
+    pub flights: Vec<Flight>
+    pub jobs: Jobs
+    pub ledger: Ledger
+    pub crews: CrewBook
+    pub satellites: Vec<InOrbit>
+    pub gantries: Vec<Gantry>
+    pub away: Vec<Traveller>
+    pub stations: Vec<Station>
+    pub bases: Vec<Base>
+    pub plants: Vec<Plant>
+    pub labs: Vec<Analysis>
+    /// Chunks of the Moon that gave their sample.
+    pub sampled: Vec<Pos>
+    /// Hatches of ships that left; their hulls are still to be taken away.
+    pub leaving: Vec<Pos>
+    /// A crew has come down in a lander, which stays.
+    pub lander_down: bool
+    /// Station modules set down as rooms by hand.
+    pub rooms: Vec<Room>
+    /// Who gets a packed station module back when they are in the game.
+    pub rooms_back: Vec<u64>
+    /// Flags and first footprints, with what they say.
+    pub marks: Vec<Mark>
+    pub companies: Vec<CompanySite>
+    /// `owner what` of everything an owner did for the first time.
+    pub firsts: Vec<str>
+    pub notices: Vec<Notice>
+    pub next_id: u64
+    /// Who owned each company last seen, by its id.
+    pub heirs: Map<str, u64>
+}
+
+pub fn Space.new() -> Space {
+    Space {
+        site: Site { pieces: [], bent: [] },
+        rockets: [],
+        flights: [],
+        jobs: Jobs.new(),
+        ledger: Ledger.new(),
+        crews: CrewBook { by_hand: [], held: [], staffed: [], notes: Map.new(), says: Map.new() },
+        satellites: [],
+        gantries: [],
+        away: [],
+        stations: [],
+        bases: [],
+        plants: [],
+        labs: [],
+        sampled: [],
+        leaving: [],
+        lander_down: false,
+        rooms: [],
+        rooms_back: [],
+        marks: [],
+        companies: [],
+        firsts: [],
+        heirs: Map.new(),
+        notices: [],
+        next_id: 1,
+    }
+}
+
+/// One player's or crew's side of an action at the mount: what they carry and can pay, and what the action took.
+pub struct Deal {
+    pub now: i64
+    pub stock: Vec<Part>
+    pub money: i64
+    /// Who pays; a hired crew never starts a paid build.
+    pub person: Option<u64>
+    pub company: str = ""
+    pub cost: i64 = 0
+    pub reason: str = ""
+    /// Items and money that go back to their owners.
+    pub back: Vec<Part> = []
+    pub refunds: Vec<Paid> = []
+    /// Research: boosters need no service parts, service takes half the time.
+    pub free_service: bool = false
+    pub quick_service: bool = false
+}
+
+/// Assembly money, kept with the rocket until it is built.
+@derive(bind.Pack)
+pub struct Paid {
+    pub amount: i64
+    pub by: u64
+    pub company: str
+}
+
+const SERVICE_TICKS: i64 = 3600
+
+fn have(parts: Vec<Part>, item: str) -> i64 {
+    let sum: i64 = 0
+    for part in parts {
+        if part.item == item { sum += part.count }
+    }
+    sum
+}
+
+priv fn complete(parts: Vec<Part>, needs: [Need]) -> bool {
+    for need in needs {
+        if have(parts, need.item) < need.count { return false }
+    }
+    true
+}
+
+pub fn Rocket.body_complete(rocket: Rocket, catalog: Catalog) -> bool {
+    rocket.built || complete(rocket.body, catalog.kit(rocket.kind, .Body))
+}
+
+pub fn Rocket.upper_complete(rocket: Rocket, catalog: Catalog) -> bool {
+    complete(rocket.upper, catalog.kit(rocket.kind, .Upper))
+}
+
+/// An engine without a grade and one from Atlas are B.
+priv fn Rocket.grade_engines(mut rocket: Rocket) {
+    rocket.grade = std.num.max(worst_in(rocket.body), worst_in(rocket.upper))
+}
+
+priv fn worst_in(parts: Vec<Part>) -> i64 {
+    let worst: i64 = 0
+    for part in parts {
+        if part.item == "rocket_engine" { worst = std.num.max(worst, part.grade ?? 1) }
+    }
+    worst
+}
+
+/// What Atlas was paid for the parts in this record; lost when the rocket is taken apart.
+pub fn Rocket.bought_value(rocket: Rocket, catalog: Catalog) -> i64 {
+    let sum: i64 = 0
+    for part in rocket.body {
+        if part.bought { sum += catalog.atlas_price(part.item) * part.count }
+    }
+    for part in rocket.upper {
+        if part.bought { sum += catalog.atlas_price(part.item) * part.count }
+    }
+    sum
+}
+
+/// What pressing Build still has to pay for this rocket.
+pub fn Rocket.due(rocket: Rocket, catalog: Catalog) -> i64 {
+    if rocket.built || rocket.ready_at > 0 { 0 } else { catalog.rocket(rocket.kind).assembly }
+}
+
+pub fn Rocket.build_ticks(rocket: Rocket, catalog: Catalog) -> i64 {
+    let kind = catalog.rocket(rocket.kind)
+    if rocket.built && kind.upper_ticks > 0 { kind.upper_ticks } else { kind.build_ticks + kind.upper_ticks }
+}
+
+/// The share of the paid assembly that is not built yet.
+pub fn Rocket.unbuilt(rocket: Rocket, catalog: Catalog, now: i64) -> i64 {
+    let .Some(paid) = rocket.paid else { return 0 }
+    if !(rocket.state is .Building) || rocket.ready_at <= now { return 0 }
+    let ticks = rocket.build_ticks(catalog)
+    paid.amount * std.num.min(ticks, rocket.ready_at - now) / ticks
+}
+
+// ---- which rocket stands on which mount
+
+pub fn Space.flying_from(space: Space, mount: Pos) -> bool {
+    for flight in space.flights {
+        if flight.mount == mount && flight.active() { return true }
+    }
+    false
+}
+
+/// A tower section or catch arm of the tower that a running big flight leaves from and comes back to.
+pub fn Space.tower_flying(space: Space, piece: Piece) -> bool {
+    for flight in space.flights {
+        if !flight.active() || !flight.big() || flight.owner != piece.owner { continue }
+        let side = (piece.pos.x - flight.pad.x).abs() + (piece.pos.z - flight.pad.z).abs()
+        let up = piece.pos.y - flight.pad.y
+        if piece.kind == .Arm && up == SECTIONS - 1 && side == 1 { return true }
+        if piece.kind == .Tower && side == 0 && up >= 0 && up < SECTIONS { return true }
+    }
+    false
+}
+
+priv fn index_of(space: Space, mount: Pos, owner: str, ship: bool) -> Option<u64> {
+    for i in 0..space.rockets.len() {
+        let same = (space.rockets[i].kind == .Argosy) == ship
+        if same && space.rockets[i].mount == mount && space.rockets[i].owner == owner { return .Some(i) }
+    }
+    .None
+}
+
+/// The owner's rocket on this mount; an Argosy never stands without its Anvil and has its own question.
+pub fn Space.rocket_at(space: Space, mount: Pos, owner: str) -> Option<u64> { index_of(space, mount, owner, false) }
+
+pub fn Space.ship_at(space: Space, mount: Pos, owner: str) -> Option<u64> { index_of(space, mount, owner, true) }
+
+/// True when the owner's Argosy is on the ground at this mount.
+pub fn Space.ship_stands(space: Space, mount: Pos, owner: str) -> bool {
+    if space.ship_at(mount, owner) is .Some(i) { !(space.rockets[i].state is .Flying) } else { false }
+}
+
+/// A mount that holds a rocket, or parts of one, or is counting down cannot be broken.
+pub fn Space.holds(space: Space, mount: Pos, owner: str) -> bool {
+    space.flying_from(mount) || space.rocket_at(mount, owner).is_some() || space.ship_stands(mount, owner)
+}
+
+/// A rocket of this owner whose mount is gone or sold.
+priv fn stored(space: Space, owner: str, ship: bool, only_anvil: bool) -> Option<u64> {
+    for i in 0..space.rockets.len() {
+        let kind = space.rockets[i].kind
+        if (kind == .Argosy) != ship || only_anvil && kind != .Anvil { continue }
+        if space.rockets[i].owner != owner || space.rockets[i].state is .Flying { continue }
+        if !space.site.is(space.rockets[i].mount, .Mount, owner) { return .Some(i) }
+    }
+    .None
+}
+
+pub const NOWHERE: Pos = Pos { x: 0, y: 0, z: 0 }
+
+/// Opening a mount puts other owners' rockets away (the land was sold) and brings a stored one of this owner onto it.
+pub fn Space.claim(mut space: Space, mount: Pos, owner: str) {
+    if !space.site.is(mount, .Mount, owner) { return }
+    for rocket in mut space.rockets {
+        if rocket.mount == mount && rocket.owner != owner && !(rocket.state is .Flying) {
+            rocket.mount = NOWHERE
+            rocket.rest = .None
+        }
+    }
+    if space.rocket_at(mount, owner) is .None {
+        if stored(space, owner, false, space.ship_stands(mount, owner)) is .Some(i) { bring(mut space, i, mount) }
+    }
+    if space.rocket_at(mount, owner) is .Some(i) && space.rockets[i].kind == .Anvil && space.ship_at(mount, owner) is .None {
+        if stored(space, owner, true, false) is .Some(ship) { bring(mut space, ship, mount) }
+    }
+}
+
+priv fn bring(mut space: Space, index: u64, mount: Pos) {
+    space.rockets[index].mount = mount
+    space.rockets[index].rest = .None
+}
+
+/// The rocket to put parts on: the one that belongs here, or a new empty record at the end of the list.
+priv fn ready_record(mut space: Space, mount: Pos, owner: str, kind: Kind) -> u64 {
+    let ship = kind == .Argosy
+    if index_of(space, mount, owner, ship) is .Some(i) { return i }
+    if ship && stored(space, owner, true, false) is .Some(i) { return i }
+    space.rockets.push(Rocket { id: space.next_id, owner: owner.clone(), kind, mount })
+    space.next_id += 1
+    space.rockets.len() - 1
+}
+
+// ---- parts
+
+/// Takes up to `most` of an item out of the stock.
+pub fn Deal.take(mut deal: Deal, item: str, most: i64) -> i64 {
+    let left = most
+    for part in mut deal.stock {
+        if left <= 0 { break }
+        if part.item != item { continue }
+        let count = std.num.min(left, part.count)
+        part.count -= count
+        left -= count
+    }
+    std.num.max(0, most) - std.num.max(0, left)
+}
+
+priv fn deliver_into(mut deal: Deal, mut into: Vec<Part>, needs: [Need]) -> i64 {
+    let moved: i64 = 0
+    for need in needs {
+        let missing = need.count - have(into, need.item)
+        for part in mut deal.stock {
+            if missing <= 0 { break }
+            if part.item != need.item || part.count == 0 { continue }
+            let count = std.num.min(missing, part.count)
+            part.count -= count
+            missing -= count
+            moved += count
+            into.push(Part { item: need.item.clone(), count, grade: part.grade, bought: false })
+        }
+    }
+    moved
+}
+
+fn charge(mut deal: Deal, amount: i64, reason: str) -> bool {
+    if deal.money < amount { return false }
+    deal.cost += amount
+    deal.reason = reason.clone()
+    true
+}
+
+/// Carries what is still missing to the rocket. `satellite` is the one a government job asks this owner for.
+pub fn Space.deliver(mut space: Space, catalog: Catalog, mount: Pos, owner: str, kind: Kind, satellite: str, mut deal: Deal) -> str {
+    if space.flying_from(mount) { return catalog.say("busy", []) }
+    let before = space.rockets.len()
+    let at = ready_record(mut space, mount, owner, kind)
+    if space.rockets[at].state is .Flying { return catalog.say("busy", []) }
+    let standing = space.rockets[at].kind
+    let moved: i64 = 0
+    if !space.rockets[at].built { moved += deliver_into(mut deal, mut space.rockets[at].body, catalog.kit(standing, .Body)) }
+    moved += deliver_into(mut deal, mut space.rockets[at].upper, catalog.kit(standing, .Upper))
+    if standing == .Anvil { return deliver_ship(mut space, catalog, mount, owner, before, moved, mut deal) }
+    if satellite != "" && standing == .Heron && have(space.rockets[at].upper, satellite) == 0 {
+        if deal.take(satellite, 1) == 1 {
+            space.rockets[at].upper.push(Part { item: satellite.clone(), count: 1, grade: .None, bought: false })
+            moved += 1
+        }
+    }
+    if moved == 0 {
+        space.rockets.truncate(before)
+        return catalog.say("carrying_none", [])
+    }
+    space.rockets[at].grade_engines()
+    catalog.say("delivered", ["$moved", catalog.rocket(standing).name.clone()])
+}
+
+priv fn deliver_ship(mut space: Space, catalog: Catalog, mount: Pos, owner: str, before: u64, moved: i64, mut deal: Deal) -> str {
+    let with_booster = space.rockets.len()
+    let ship = ready_record(mut space, mount, owner, .Argosy)
+    let aboard: i64 = 0
+    if !space.rockets[ship].built && !(space.rockets[ship].state is .Flying) {
+        aboard = deliver_into(mut deal, mut space.rockets[ship].body, catalog.kit(.Argosy, .Body))
+    }
+    if aboard > 0 { bring(mut space, ship, mount) } else { space.rockets.truncate(with_booster) }
+    if moved + aboard == 0 {
+        space.rockets.truncate(before)
+        return catalog.say("carrying_none", [])
+    }
+    for rocket in mut space.rockets {
+        if rocket.mount == mount && rocket.owner == owner { rocket.grade_engines() }
+    }
+    catalog.say("delivered_stack", ["$moved", "$aboard"])
+}
+
+/// How many of one part a rocket still lacks; Atlas sends all of them at once.
+pub fn Rocket.missing(rocket: Rocket, catalog: Catalog, part: KitPart, item: str, satellite: str) -> i64 {
+    if part is .Body && rocket.built { return 0 }
+    let need = if part is .Upper && item == satellite && rocket.kind == .Heron { 1 } else { 0 }
+    for row in catalog.kit(rocket.kind, part) {
+        if row.item == item { need = row.count }
+    }
+    std.num.max(0, need - have(if part is .Body { rocket.body } else { rocket.upper }, item))
+}
+
+/// What a player picks when ordering a part: which rocket, which half of it, and the price they were shown.
+pub struct Order {
+    pub kind: Kind
+    pub part: KitPart
+    pub item: str
+    pub shown: i64
+}
+
+pub fn Space.order(mut space: Space, catalog: Catalog, mount: Pos, owner: str, order: Order, satellite: str, mut deal: Deal) -> str {
+    if space.flying_from(mount) { return catalog.say("busy", []) }
+    let before = space.rockets.len()
+    if order.kind == .Argosy {
+        let booster = ready_record(mut space, mount, owner, .Anvil)
+        if space.rockets[booster].state is .Flying { return catalog.say("busy", []) }
+    }
+    let at = ready_record(mut space, mount, owner, order.kind)
+    let said = order_into(mut space.rockets[at], catalog, order, satellite, mut deal)
+    if deal.cost == 0 { space.rockets.truncate(before) } else if order.kind == .Argosy { bring(mut space, at, mount) }
+    said
+}
+
+priv fn order_into(mut rocket: Rocket, catalog: Catalog, order: Order, satellite: str, mut deal: Deal) -> str {
+    if rocket.state is .Flying { return catalog.say("busy", []) }
+    let price = catalog.atlas_price(order.item)
+    let count = rocket.missing(catalog, order.part, order.item, satellite)
+    if price <= 0 || count <= 0 { return catalog.say("atlas_nothing", []) }
+    let total = price * count
+    let name = catalog.item_name(order.item)
+    if order.shown != total { return catalog.say("atlas_price", [ic_core.money(total)]) }
+    if !charge(mut deal, total, catalog.say("atlas_reason", ["$count", name.clone()])) {
+        return catalog.say("too_dear", [ic_core.money(total)])
+    }
+    let part = Part { item: order.item.clone(), count, grade: .None, bought: true }
+    if order.part is .Body { rocket.body.push(move part) } else { rocket.upper.push(move part) }
+    rocket.grade_engines()
+    let to = if rocket.kind is .Anvil | .Argosy { catalog.rocket(rocket.kind).name.clone() } else { "rocket" }
+    catalog.say("atlas_fitted", ["$count", name, to, ic_core.money(total)])
+}
+
+// ---- building, fuel and service
+
+/// The rockets of one mount that a button works on: the rocket, or the Anvil and its Argosy.
+fn Space.standing_here(space: Space, mount: Pos, owner: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if space.rocket_at(mount, owner) is .Some(i) && !(space.rockets[i].state is .Flying) { out.push(i) }
+    if space.ship_at(mount, owner) is .Some(i) && !(space.rockets[i].state is .Flying) { out.push(i) }
+    out
+}
+
+fn is_stack(space: Space, mount: Pos, owner: str, chosen: Kind) -> bool {
+    if space.rocket_at(mount, owner) is .Some(i) { return space.rockets[i].kind == .Anvil }
+    chosen == .Anvil || space.ship_stands(mount, owner)
+}
+
+fn startable(rocket: Rocket, catalog: Catalog) -> bool {
+    rocket.state is .Building && rocket.ready_at <= 0 && rocket.body_complete(catalog) && rocket.upper_complete(catalog)
+}
+
+/// The assembly money one press of Build takes.
+pub fn Space.build_cost(space: Space, catalog: Catalog, mount: Pos, owner: str) -> i64 {
+    let sum: i64 = 0
+    for i in space.standing_here(mount, owner) {
+        if startable(space.rockets[i], catalog) { sum += space.rockets[i].due(catalog) }
+    }
+    sum
+}
+
+pub fn Space.build(mut space: Space, catalog: Catalog, mount: Pos, owner: str, chosen: Kind, mut deal: Deal) -> str {
+    let stack = is_stack(space, mount, owner, chosen)
+    let start: Vec<u64> = []
+    let names: Vec<str> = []
+    for i in space.standing_here(mount, owner) {
+        if !startable(space.rockets[i], catalog) { continue }
+        start.push(i)
+        names.push(catalog.rocket(space.rockets[i].kind).name.clone())
+    }
+    if start.is_empty() { return catalog.say(if stack { "build_nothing" } else { why_no_build(space, mount, owner) }, []) }
+    let cost = space.build_cost(catalog, mount, owner)
+    let what = std.text.join(names, " and the ")
+    if cost > 0 {
+        let .Some(person) = deal.person else { return catalog.say("build_person", [ic_core.money(cost)]) }
+        if !charge(mut deal, cost, catalog.say("build_reason", [what.clone()])) {
+            return catalog.say("build_dear", [ic_core.money(cost)])
+        }
+        for i in start {
+            let paid = Paid { amount: space.rockets[i].due(catalog), by: person, company: deal.company.clone() }
+            space.rockets[i].paid = .Some(move paid)
+        }
+    }
+    for i in start { space.rockets[i].ready_at = deal.now + space.rockets[i].build_ticks(catalog) }
+    if !stack { return catalog.say("build_started", []) }
+    if cost > 0 { catalog.say("build_paid", [what, ic_core.money(cost)]) } else { catalog.say("build_free", [what]) }
+}
+
+priv fn why_no_build(space: Space, mount: Pos, owner: str) -> str {
+    let .Some(i) = space.rocket_at(mount, owner) else { return "build_not_here" }
+    if !(space.rockets[i].state is .Building) { return "build_not_here" }
+    if space.rockets[i].ready_at > 0 { "build_running" } else { "build_missing" }
+}
+
+pub fn Space.load_fuel(mut space: Space, catalog: Catalog, mount: Pos, owner: str, chosen: Kind, mut deal: Deal) -> str {
+    let stack = is_stack(space, mount, owner, chosen)
+    let .Some(i) = space.rocket_at(mount, owner) else { return catalog.say(if stack { "fuel_no_anvil" } else { "fuel_no_rocket" }, []) }
+    if space.rockets[i].state is .Flying || space.flying_from(mount) { return catalog.say("busy", []) }
+    let kind = catalog.rocket(space.rockets[i].kind)
+    let oxygen = deal.take("liquid_oxygen", kind.oxygen - space.rockets[i].oxygen)
+    let fuel = deal.take(kind.fuel_item, kind.fuel - space.rockets[i].fuel)
+    if oxygen + fuel == 0 { return catalog.say(if stack { "fuel_none_stack" } else { "fuel_none" }, []) }
+    space.rockets[i].oxygen += oxygen
+    space.rockets[i].fuel += fuel
+    catalog.say(if stack { "fuel_loaded_stack" } else { "fuel_loaded" }, ["$oxygen", "$fuel"])
+}
+
+pub fn Space.unload_fuel(mut space: Space, catalog: Catalog, mount: Pos, owner: str, mut deal: Deal) -> str {
+    let .Some(i) = space.rocket_at(mount, owner) else { return catalog.say("tanks_empty", []) }
+    if space.rockets[i].oxygen + space.rockets[i].fuel == 0 { return catalog.say("tanks_empty", []) }
+    if space.rockets[i].state is .Flying || space.flying_from(mount) { return catalog.say("busy", []) }
+    drain(mut space.rockets[i], catalog, mut deal)
+    catalog.say("unloaded", [])
+}
+
+priv fn drain(mut rocket: Rocket, catalog: Catalog, mut deal: Deal) {
+    let fuel = catalog.rocket(rocket.kind).fuel_item.clone()
+    if rocket.oxygen > 0 {
+        deal.back.push(Part { item: "liquid_oxygen", count: rocket.oxygen, grade: .None, bought: false })
+    }
+    if rocket.fuel > 0 { deal.back.push(Part { item: fuel, count: rocket.fuel, grade: .None, bought: false }) }
+    rocket.oxygen = 0
+    rocket.fuel = 0
+}
+
+priv fn free_of_parts(rocket: Rocket, deal: Deal) -> bool {
+    deal.free_service && rocket.kind is .Heron | .Anvil
+}
+
+pub fn Space.service(mut space: Space, catalog: Catalog, mount: Pos, owner: str, chosen: Kind, mut deal: Deal) -> str {
+    let stack = is_stack(space, mount, owner, chosen)
+    let started: i64 = 0
+    let waits = ""
+    for i in space.standing_here(mount, owner) {
+        if !(space.rockets[i].state is .NeedsService) { continue }
+        if space.rockets[i].ready_at > 0 {
+            if !stack { return catalog.say("service_running", []) }
+            continue
+        }
+        let short = service_one(mut space.rockets[i], catalog, mut deal)
+        if short == "" { started += 1 } else { waits = short }
+    }
+    let minutes = "${service_ticks(deal) / 1200}"
+    if started == 0 {
+        if waits != "" { return waits }
+        return catalog.say(if stack { "service_nothing" } else { "service_not_needed" }, [])
+    }
+    if !stack { return catalog.say("service_started", [minutes]) }
+    let said = catalog.say(if started == 1 { "service_one" } else { "service_many" }, ["$started", minutes])
+    if waits != "" { said.push(catalog.say("service_waits", [waits])) }
+    said
+}
+
+priv fn service_ticks(deal: Deal) -> i64 { if deal.quick_service { SERVICE_TICKS / 2 } else { SERVICE_TICKS } }
+
+/// Empty when the service started, else what is missing for it.
+priv fn service_one(mut rocket: Rocket, catalog: Catalog, mut deal: Deal) -> str {
+    if !free_of_parts(rocket, deal) {
+        for need in catalog.kit(rocket.kind, .Service) {
+            let carried = have(deal.stock, need.item)
+            if carried < need.count {
+                return catalog.say("service_short", ["${need.count}", need.name.clone(), "$carried"])
+            }
+        }
+        for need in catalog.kit(rocket.kind, .Service) { let _ = deal.take(need.item, need.count) }
+    }
+    rocket.ready_at = deal.now + service_ticks(deal)
+    ""
+}
+
+pub fn Space.repair_tower(mut space: Space, catalog: Catalog, mount: Pos, owner: str, mut deal: Deal) -> str {
+    let tower = space.site.tower(mount, owner)
+    let .Some(found) = tower else { return catalog.say("repair_whole", []) }
+    if !found.bent { return catalog.say("repair_whole", []) }
+    for need in catalog.kit(.Anvil, .Repair) {
+        if have(deal.stock, need.item) < need.count { return catalog.say("repair_needs", [need_list(catalog.kit(.Anvil, .Repair))]) }
+    }
+    for need in catalog.kit(.Anvil, .Repair) { let _ = deal.take(need.item, need.count) }
+    space.site.straighten(found.base, owner)
+    catalog.say("repaired", [])
+}
+
+/// `4 Valve Stem, 1 Wiring Harness`
+pub fn need_list(needs: [Need]) -> str {
+    let words: Vec<str> = []
+    for need in needs { words.push("${need.count} ${need.name}") }
+    std.text.join(words, ", ")
+}
+
+/// Ends builds and services whose time is over and returns the ids of the rockets that just finished.
+pub fn Space.finish_due(mut space: Space, catalog: Catalog, now: i64) -> Vec<u64> {
+    let done: Vec<u64> = []
+    for rocket in mut space.rockets {
+        if rocket.ready_at <= 0 || now < rocket.ready_at || rocket.state is .Flying { continue }
+        rocket.ready_at = 0
+        rocket.built = true
+        if rocket.state is .NeedsService {
+            rocket.serviced = true
+            rocket.rest = .None
+            rocket.state = if rocket.upper_complete(catalog) { .Ready } else { .Building }
+        } else {
+            rocket.state = .Ready
+        }
+        done.push(rocket.id)
+    }
+    done
+}
+
+// ---- taking apart
+
+/// What Take apart takes: everything here, but while one half builds and the other is finished only the one building.
+pub fn Space.apart(space: Space, mount: Pos, owner: str) -> Vec<u64> {
+    let all = space.standing_here(mount, owner)
+    let building: Vec<u64> = []
+    let finished = false
+    for i in all {
+        if space.rockets[i].built { finished = true } else if space.rockets[i].ready_at > 0 { building.push(i) }
+    }
+    if finished && !building.is_empty() { building } else { all }
+}
+
+/// The words on the second click of Take apart: what comes back and what is lost.
+pub fn Space.apart_text(space: Space, catalog: Catalog, mount: Pos, owner: str, now: i64) -> str {
+    let taken = space.apart(mount, owner)
+    let back: i64 = 0
+    let lost: i64 = 0
+    let atlas: i64 = 0
+    for i in taken {
+        let unbuilt = space.rockets[i].unbuilt(catalog, now)
+        back += unbuilt
+        if space.rockets[i].paid is .Some(paid) { lost += paid.amount - unbuilt }
+        atlas += space.rockets[i].bought_value(catalog)
+    }
+    let gone: Vec<str> = []
+    if lost > 0 { gone.push("${ic_core.money(lost)} assembly") }
+    if atlas > 0 { gone.push("${ic_core.money(atlas)} Atlas") }
+    let only = taken.len() == 1 && space.standing_here(mount, owner).len() == 2
+    let said = if only {
+        "Stop ${catalog.rocket(space.rockets[taken[0]].kind).name} only"
+    } else if back > 0 {
+        "Stop"
+    } else {
+        "Take apart"
+    }
+    if back > 0 { said.push(": ${ic_core.money(back)} back") }
+    if !gone.is_empty() { said.push("${if back > 0 { ", " } else { ": " }}${std.text.join(gone, " + ")} lost") }
+    said.push(": sure?")
+    said
+}
+
+pub fn Space.take_apart(mut space: Space, catalog: Catalog, mount: Pos, owner: str, mut deal: Deal) -> str {
+    if space.flying_from(mount) { return catalog.say("busy", []) }
+    let taken = space.apart(mount, owner)
+    if taken.is_empty() { return catalog.say("apart_none", []) }
+    let stack = is_stack(space, mount, owner, .Cricket)
+    let only = taken.len() == 1 && space.standing_here(mount, owner).len() == 2
+    for i in taken {
+        if !(space.rockets[i].state is .NeedsService) { continue }
+        let name = catalog.rocket(space.rockets[i].kind).name.clone()
+        return if stack { catalog.say("apart_service_stack", [name]) } else { catalog.say("apart_service", []) }
+    }
+    let first = catalog.rocket(space.rockets[taken[0]].kind).name.clone()
+    let back: i64 = 0
+    for i in taken {
+        let unbuilt = space.rockets[i].unbuilt(catalog, deal.now)
+        back += unbuilt
+        if unbuilt > 0 && space.rockets[i].paid is .Some(paid) {
+            deal.refunds.push(Paid { amount: unbuilt, by: paid.by, company: paid.company.clone() })
+        }
+        for part in space.rockets[i].body { if !part.bought { deal.back.push(part.clone()) } }
+        for part in space.rockets[i].upper { if !part.bought { deal.back.push(part.clone()) } }
+        drain(mut space.rockets[i], catalog, mut deal)
+    }
+    space.drop_apart(mount, owner)
+    if !stack { return catalog.say("apart_done", []) }
+    let said = if only { catalog.say("apart_one", [first]) } else { catalog.say("apart_stack", []) }
+    if back > 0 { said.push(catalog.say("apart_refund", [ic_core.money(back)])) }
+    if space.ship_at(mount, owner) is .Some(i) && space.rockets[i].in_orbit { said.push(catalog.say("apart_orbit", [])) }
+    said
+}
+
+/// An Argosy never stands without an Anvil record: a stopped Anvil beside a finished ship leaves an empty one.
+pub fn Space.drop_apart(mut space: Space, mount: Pos, owner: str) {
+    let taken = space.apart(mount, owner)
+    let only = taken.len() == 1 && space.standing_here(mount, owner).len() == 2
+    let leave_anvil = only && space.rockets[taken[0]].kind == .Anvil
+    let ids = [space.rockets[i].id for i in taken]
+    space.rockets.retain { rocket => !ids.contains(rocket.id) }
+    if leave_anvil { let _ = ready_record(mut space, mount, owner, .Anvil) }
+}
+
+/// Takes a satellite nobody asks for back out; one bought from Atlas never was an item.
+pub fn Space.satellite_back(mut space: Space, catalog: Catalog, mount: Pos, owner: str, mut deal: Deal) -> str {
+    let .Some(i) = space.rocket_at(mount, owner) else { return catalog.say("satellite_none", []) }
+    let satellite = space.rockets[i].satellite()
+    if satellite == "" { return catalog.say("satellite_none", []) }
+    if space.rockets[i].state is .Flying || space.flying_from(mount) { return catalog.say("busy", []) }
+    let before = deal.back.len()
+    for part in space.rockets[i].upper {
+        if part.item == satellite && !part.bought { deal.back.push(part.clone()) }
+    }
+    if deal.back.len() == before { return catalog.say("satellite_atlas", []) }
+    space.rockets[i].upper.retain { part => part.item != satellite || part.bought }
+    catalog.say("satellite_back", [])
+}
+
+/// The satellite stacked on a rocket, empty for none.
+pub fn Rocket.satellite(rocket: Rocket) -> str {
+    for part in rocket.upper {
+        if part.item.ends_with("_satellite") { return part.item.clone() }
+    }
+    ""
+}

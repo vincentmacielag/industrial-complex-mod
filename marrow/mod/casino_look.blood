@@ -1,0 +1,371 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How the casino looks. The server tells each player what the games near them show (ic_realm's casino_seen.blood); their side draws
+// tables, reels, wheel, ball, dice, cards, chips and words. Nothing goes over the wire while nobody plays.
+
+pub const CH_CASINO: str = "indcomplex:casino"
+const CASINO_TICKS: i64 = 5
+/// Games are seen from this far, and the sign on the roof from much further, as in the original.
+const GAME_FAR: i64 = 80
+const SIGN_FAR: i64 = 192
+/// What lies on a table is drawn within this many blocks, its words within fewer.
+const PLAY_FAR: f64 = 40.0
+const WORDS_FAR: f64 = 14.0
+const BOARD_FAR: f64 = 48.0
+const GAME_MODELS: [str; 8] = ["casino_slot", "casino_roulette", "casino_blackjack", "casino_craps", "casino_poker", "casino_cashier", "casino_sign", "jackpot_display"]
+const SIGN_BLOCKS: [str; 2] = ["casino_sign", "jackpot_display"]
+const RAD: f64 = 0.017453292519943295
+
+// ---- the server's half ----
+
+/// What one player's side of the game knows already.
+pub struct CasinoGuest { pub player: u32, told: Vec<(u64, u64)>, started: bool, jackpot: i64 }
+
+fn tell_casino(player: u32, news: ic_realm.CasinoNews) -> bool needs { marrow.Net } {
+    let raw = ic_ui.pack(news)
+    let channel = ic_host.channel_hash(CH_CASINO)
+    for k in 0..ic_ui.part_count(raw.len()) { if !ic_host.send_player(player, channel, ic_ui.part(raw, k)) { return false } }
+    true
+}
+
+fn sign_id(s: ic_realm.CasinoSign) -> u64 { ic_scene.block_prop_id(Area.Realm.number(), s.dim, s.x, s.y, s.z) }
+
+fn sees(c: Crowd, i: u64, dim: i32, x: i64, y: i64, z: i64, far: i64) -> bool {
+    let (dx, dy, dz) = (x - c.xs[i], y - c.ys[i], z - c.zs[i])
+    c.dims[i] == dim && dx * dx + dy * dy + dz * dz <= far * far
+}
+
+/// Tells one player what appeared, changed or went.
+fn casino_show(mut g: Game, c: Crowd, i: u64) needs { marrow.Net } {
+    let player = c.ids[i]
+    let near: Vec<(u64, u64, u64, bool)> = []
+    for k in 0..g.lands.realm.casino.places.len() {
+        let p = g.lands.realm.casino.places[k]
+        if sees(c, i, p.dim, p.x, p.y, p.z, GAME_FAR) { near.push((p.id, g.lands.realm.game_version(k), k, false)) }
+    }
+    for k in 0..g.lands.realm.casino.signs.len() {
+        let s = g.lands.realm.casino.signs[k]
+        if s.face == ic_realm.WANTED_FACE { continue }
+        if sees(c, i, s.dim, s.x, s.y, s.z, if s.jackpot { GAME_FAR } else { SIGN_FAR }) { near.push((sign_id(s), 1, k, true)) }
+    }
+    let at = g.lands.onlookers.find_index({ o => o.player == player }) ?? g.lands.onlookers.len()
+    if at == g.lands.onlookers.len() {
+        if near.len() == 0 { return }
+        g.lands.onlookers.push(CasinoGuest { player: player, told: [], started: false, jackpot: -1 })
+    }
+    let sent = g.lands.onlookers[at].started || tell_casino(player, .Start)
+    g.lands.onlookers[at].started = true
+    let pot = g.lands.realm.jackpot_shown(g.lands.onlookers[at].jackpot)
+    if near.len() > 0 && pot != g.lands.onlookers[at].jackpot {
+        g.lands.onlookers[at].jackpot = pot
+        sent = tell_casino(player, .Jackpot { amount: pot }) && sent
+    }
+    for t in g.lands.onlookers[at].told { if !near.any({ n => n.0 == t.0 }) { sent = tell_casino(player, .Gone { id: t.0 }) && sent } }
+    for n in near {
+        if g.lands.onlookers[at].told.any({ t => t.0 == n.0 && t.1 == n.1 }) { continue }
+        let seen = if n.3 { ic_realm.see_sign(g.lands.realm.casino.signs[n.2]) } else { g.lands.realm.see_game(n.2) }
+        sent = tell_casino(player, .Shown { id: n.0, seen: seen }) && sent
+    }
+    g.lands.onlookers[at].told = near.map({ n => (n.0, n.1) })
+    // A packet that was lost: begin anew.
+    if !sent { g.lands.onlookers[at] = CasinoGuest { player: player, told: [], started: false, jackpot: -1 } }
+}
+
+fn casino_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.Net } {
+    let now = g.lands.realm.now
+    for i in 0..c.count { if (now + i.to_i64()) % CASINO_TICKS == 0 { casino_show(mut g, c, i) } }
+    // One a tick is looked at: what was blown up or taken away by a command is not drawn any longer.
+    let signs = g.lands.realm.casino.signs.len()
+    let all = signs + g.lands.realm.casino.places.len()
+    if all == 0 { return }
+    let k = now.to_u64() % all
+    if k < signs {
+        let s = g.lands.realm.casino.signs[k]
+        if stands_no_more(s.dim, s.x, s.y, s.z, if s.face == ic_realm.WANTED_FACE { "wanted_board" } else if s.jackpot { "jackpot_display" } else { "casino_sign" }) { let _ = g.lands.realm.casino.signs.swap_remove(k) ?? return }
+        return
+    }
+    let p = g.lands.realm.casino.places[k - signs]
+    let (id, block) = (p.id, game_block(p.kind))
+    if stands_no_more(p.dim, p.x, p.y, p.z, block) { g.lands.realm.remove_game(id) }
+}
+
+fn stands_no_more(dim: i32, x: i64, y: i64, z: i64, block: str) -> bool needs { marrow.WorldRead } {
+    let at = ic_fight.Spot { dim: dim, x: x.to_i32(), y: y.to_i32(), z: z.to_i32() }
+    ic_host.is_loaded(dim, at.x, at.z) && !mark_name(at).starts_with(block)
+}
+
+/// Remembers a sign that stands there now, once.
+fn sign_stands(mut g: Game, jackpot: bool, dim: i32, at: ic_realm.Spot3, face: str) {
+    if g.lands.realm.casino.signs.any({ s => s.dim == dim && s.x == at.x && s.y == at.y && s.z == at.z }) { return }
+    g.lands.realm.casino.signs.push(ic_realm.CasinoSign { jackpot: jackpot, dim: dim, x: at.x, y: at.y, z: at.z, face: ic_realm.face_number(face) })
+}
+
+/// The noise of a thing just done at a game: only when it was done, so the reels, the wheel and the dice are not heard while they run already.
+fn casino_noise(g: Game, id: u64, sound: str, volume: f64, pitch: f64) needs { marrow.WorldWrite } {
+    let .Some(i) = g.lands.realm.game_place(id) else { return }
+    let p = g.lands.realm.casino.places[i]
+    ic_host.noise(sound, p.dim, p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5, volume, pitch)
+}
+
+// ---- the player's half ----
+
+pub struct CasinoShown { pub id: u64, pub seen: ic_realm.GameSeen, since: f64 }
+
+pub struct CasinoView { pub list: Vec<CasinoShown>, pub jackpot: i64, parts: ic_ui.Parts, t: ic_realm.Tables }
+
+pub fn CasinoView.new() -> CasinoView { CasinoView { list: [], jackpot: 0, parts: ic_ui.Parts.new(), t: ic_realm.Tables.read(realm_table) } }
+
+/// False for something that is no news of a casino.
+pub fn CasinoView.take(mut v: CasinoView, packet: [u8], now: f64) -> bool {
+    let .Some(raw) = v.parts.take(packet) else { return true }
+    let news: Option<ic_realm.CasinoNews> = ic_ui.unpack(raw)
+    match news {
+        .None => return false,
+        .Some(.Start) => v.list = [],
+        .Some(.Jackpot { amount }) => v.jackpot = amount,
+        .Some(.Gone { id }) => v.list = v.list.filter { s => s.id != id },
+        .Some(.Shown { id, seen }) => {
+            v.list = v.list.filter { s => s.id != id }
+            v.list.push(CasinoShown { id: id, seen: seen.clone(), since: now })
+        },
+    }
+    true
+}
+
+/// Where a game's own pixels are in the world.
+@derive(Copy)
+struct Pixels { x: f64, y: f64, z: f64, yaw: f64, sin: f64, cos: f64 }
+
+fn pixels_of(s: ic_realm.GameSeen) -> Pixels {
+    let turns = s.face.to_f64() * 0.25
+    let a = turns * -360.0 * RAD
+    Pixels { x: s.x.to_f64() + 0.5, y: s.y.to_f64(), z: s.z.to_f64() + 0.5, yaw: turns, sin: std.f64.sin(a), cos: std.f64.cos(a) }
+}
+
+fn Pixels.at(p: Pixels, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let (dx, dz) = ((x - 8.0) / 16.0, (z - 8.0) / 16.0)
+    (p.x + dx * p.cos + dz * p.sin, p.y + y / 16.0, p.z - dx * p.sin + dz * p.cos)
+}
+
+/// A model on the stage at a pixel; `turns` are yaw to the left, pitch and roll.
+fn Pixels.put(p: Pixels, mut stage: ic_scene.Stage, id: u64, model: str, x: f64, y: f64, z: f64, turns: [f64; 3], flags: u32) {
+    let at = p.at(x, y, z)
+    stage.put_own(id, ic_scene.Prop { model: ic_scene.model_key(model), flags: flags, x: at.0, y: at.1, z: at.2, yaw: p.yaw - turns[0], pitch: turns[1], roll: turns[2] })
+}
+
+fn casino_far(s: ic_realm.GameSeen, eye: (f64, f64, f64)) -> f64 {
+    let (dx, dy, dz) = (s.x.to_f64() + 0.5 - eye.0, s.y.to_f64() + 0.5 - eye.1, s.z.to_f64() + 0.5 - eye.2)
+    std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+fn CasinoShown.clock(s: CasinoShown, now: f64) -> f64 { s.seen.now.to_f64() + (now - s.since) * 20.0 }
+
+/// Puts everything that has a shape on the stage. After `Stage.clear_own`, each frame.
+pub fn CasinoView.props(v: CasinoView, mut stage: ic_scene.Stage, dim: i32, eye: (f64, f64, f64), now: f64) {
+    for k in 0..v.list.len() {
+        let s = v.list[k].seen
+        if s.dim != dim || s.what.to_u64() >= GAME_MODELS.len() { continue }
+        let tick = v.list[k].clock(now)
+        let p = pixels_of(s)
+        // Thirty-two things at most belong to one game.
+        let id = ic_scene.prop_id(Area.Realm.number(), 1u64 << 54 | (std.hash.mix64(v.list[k].id) & 0xFFFF_FFFF) << 5)
+        let bulbs = ic_realm.bulbs_lit(tick, if s.what == ic_realm.LOOK_CASHIER { 4 } else { 2 })
+        let flash = if s.won(tick) > 0 && (tick / 3.0).to_i64() % 2 == 0 { ic_mesh.MF_REVERSE } else { 0u32 }
+        p.put(mut stage, id, GAME_MODELS[s.what.to_u64()], 8.0, 0.0, 8.0, [0.0; 3], bulbs | flash)
+        if s.what == ic_realm.LOOK_SIGN {
+            for side in 0..2u64 {
+                let x = if side == 0 { 8.0 - 252.8 } else { 8.0 + 252.8 }
+                p.put(mut stage, id + 1 + side, "casino_emblem", x, 100.0, 32.0, [tick * (if side == 0 { -5.0 } else { 5.0 }) / 360.0, 0.0, 0.0], 0)
+            }
+            continue
+        }
+        if casino_far(s, eye) > PLAY_FAR { continue }
+        match s.what {
+            0 => {
+                for i in 0..3u64 { p.put(mut stage, id + 1 + i, "casino_reel", 4.8 + i.to_f64() * 3.2, 20.5, 8.5, [0.0, s.reel(i, tick), 0.0], 0) }
+                p.put(mut stage, id + 4, "casino_lever", 15.4, 14.0, 8.0, [0.0, s.lever(tick), 0.0], 0)
+            },
+            1 => {
+                p.put(mut stage, id + 1, "casino_wheel", 14.5, 14.0, 16.0, [s.wheel(tick) / 360.0, 0.0, 0.0], 0)
+                let (turned, out, hop) = s.ball(tick)
+                p.put(mut stage, id + 2, "casino_ball", 14.5 + std.f64.sin(turned * RAD) * out, 15.5 + hop, 16.0 + std.f64.cos(turned * RAD) * out, [0.0; 3], 0)
+            },
+            3 => {
+                for d in 0..2u64 {
+                    let (at, turns) = s.die(d, tick)
+                    p.put(mut stage, id + 1 + d, "casino_die", at[0], at[1], at[2], turns, 0)
+                }
+                let point = if s.v.len() > 2 { s.v[2] } else { 0 }
+                if point == 0 { p.put(mut stage, id + 3, "casino_puck", 8.0, 11.0, 20.0, [0.0; 3], 0) }
+                else { p.put(mut stage, id + 3, "casino_puck", (point - 2).to_f64() * 3.6 + 8.5, 11.0, 6.0, [0.0; 3], 1u32 << 18) }
+            },
+            2 | 4 => {
+                let n: u64 = 1
+                for c in s.cards(tick) {
+                    let down = c.card == ic_realm.FACE_DOWN
+                    let suit = if down { 0u32 } else { 1u32 << (18 + c.card / 13).to_u32() }
+                    p.put(mut stage, id + n, if down { "casino_card_down" } else { "casino_card" }, c.x, c.y, c.z, [c.turned / 360.0, 0.0, 0.0], suit)
+                    n += 1
+                }
+                if s.what == 2 && s.pc.len() > 0 {
+                    let (kind, many) = ic_realm.bet_chips(s.bet)
+                    for i in 0..many { p.put(mut stage, id + 26 + i.to_u64(), "casino_chip", 38.0, 12.0 + i.to_f64() * 0.9, 24.0, [0.0; 3], if kind == 0 { 0 } else { 1u32 << (17 + kind).to_u32() }) }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// A brush for the words of one game.
+struct CasinoPen { p: Pixels, up: [f32; 4], flat: [f32; 4] }
+
+fn letters_of(p: Pixels) -> CasinoPen {
+    let half = p.yaw * -180.0 * RAD
+    let (s, c) = (std.f64.sin(half), std.f64.cos(half))
+    let r: f64 = 0.7071067811865476
+    // The second also lies on its back: a quarter turn around x first.
+    CasinoPen { p: p, up: [0.0, s.to_f32(), 0.0, c.to_f32()], flat: [(-c * r).to_f32(), (s * r).to_f32(), (s * r).to_f32(), (c * r).to_f32()] }
+}
+
+/// Standing up; `size` is the height of the letters in pixels.
+fn CasinoPen.stand(l: CasinoPen, mut w: ic_host.FloatWords, text: str, x: f64, y: f64, z: f64, size: f64, rgba: u32) { w.add_turned(text, l.p.at(x, y, z), l.up, size / 144.0, rgba, true) }
+
+/// Lying on the felt, to be read by the player.
+fn CasinoPen.lie(l: CasinoPen, mut w: ic_host.FloatWords, text: str, x: f64, y: f64, z: f64, size: f64, rgba: u32, glows: bool) { w.add_turned(text, l.p.at(x, y, z), l.flat, size / 144.0, rgba, glows) }
+
+fn blend(a: u32, b: u32, t: f64) -> u32 {
+    let out: u32 = 0
+    for k in [24u32, 16u32, 8u32] {
+        let (x, y) = (((a >> k) & 255).to_f64(), ((b >> k) & 255).to_f64())
+        out |= std.f64.clamp(x + (y - x) * t, 0.0, 255.0).to_u32() << k
+    }
+    out | 255
+}
+
+pub fn CasinoView.words(v: CasinoView, mut w: ic_host.FloatWords, dim: i32, eye: (f64, f64, f64), now: f64) needs { marrow.Gpu } {
+    if v.list.len() == 0 { return }
+    w.clear()
+    for k in 0..v.list.len() {
+        let s = v.list[k].seen
+        if s.dim != dim { continue }
+        let tick = v.list[k].clock(now)
+        let far = casino_far(s, eye)
+        let l = letters_of(pixels_of(s))
+        match s.what {
+            6 => sign_words(l, mut w, tick, far),
+            7 => if far < BOARD_FAR { board_words(s, v.jackpot, mut w, tick) },
+            _ => if far < WORDS_FAR { v.game_words(s, l, mut w, tick) },
+        }
+    }
+    w.draw()
+}
+
+fn sign_words(l: CasinoPen, mut w: ic_host.FloatWords, tick: f64, far: f64) {
+    for i in 0..14u64 {
+        let letter = ROOF[i].clone()
+        if letter == "" { continue }
+        let x = 8.0 + (i.to_f64() - 6.5) * 31.0
+        if far < 56.0 { for o in [-2.0f64, 2.0f64] { l.stand(mut w, letter, x + o, 113.6, 41.8, 46.0, 0x2A0508FF) } }
+        l.stand(mut w, letter, x, 113.6, 43.0, 46.0, blend(0xD08A10FF, 0xFFF2A0FF, 0.5 + 0.5 * std.f64.sin(tick * 0.12 - i.to_f64() * 0.55)))
+    }
+    let on = (tick / 3.0).to_i64() % 17 != 0
+    for i in 0..6u64 {
+        let x = 8.0 + (i.to_f64() - 2.5) * 66.0
+        let letter = NEON[i].clone()
+        if far < 56.0 { for o in [-1.0f64, 1.0f64] { l.stand(mut w, letter, x + o, 66.0, 41.8, 38.0, 0x200406FF) } }
+        l.stand(mut w, letter, x, 66.0, 43.0, 38.0, if on { blend(0xFF1C2EFF, 0xFF8090FF, 0.5 + 0.5 * std.f64.sin(tick * 0.2 + (i * 2).to_f64())) } else { 0x601018FF })
+    }
+    for side in [-1.0f64, 1.0f64] {
+        let turn = tick * 5.0 * side
+        for back in [0.0f64, 180.0f64] {
+            let a = (turn + back) * RAD
+            let half = (l.p.yaw * -360.0 + turn + back) * RAD * 0.5
+            w.add_turned("$$", l.p.at(8.0 + side * 252.8 + std.f64.sin(a) * 5.4, 100.0, 32.0 + std.f64.cos(a) * 5.4), [0.0, std.f64.sin(half).to_f32(), 0.0, std.f64.cos(half).to_f32()], 34.0 / 144.0, 0x2A1200FF, true)
+        }
+    }
+}
+
+fn board_words(s: ic_realm.GameSeen, jackpot: i64, mut w: ic_host.FloatWords, tick: f64) {
+    let amount = ic_core.money(jackpot)
+    let p = pixels_of(s)
+    for back in 0..2 {
+        let l = letters_of(if back == 0 { p } else { Pixels { yaw: p.yaw + 0.5, sin: -p.sin, cos: -p.cos, ..p } })
+        l.stand(mut w, "PROGRESSIVE JACKPOT", 8.0, 32.0, 11.8, 6.2, if (tick / 6.0).to_i64() % 2 == 0 { 0xFF3040FF } else { 0xFFA0A8FF })
+        l.stand(mut w, amount, 8.0, 18.0, 11.8, 14.0, blend(0xFFC030FF, 0xFFFFFFFF, 0.5 + 0.5 * std.f64.sin(tick * 0.25)))
+    }
+}
+
+fn CasinoView.game_words(v: CasinoView, s: ic_realm.GameSeen, l: CasinoPen, mut w: ic_host.FloatWords, tick: f64) {
+    let (white, gold) = (0xFFFFFFFFu32, 0xF4D060FFu32)
+    match s.what {
+        0 => {
+            l.stand(mut w, "BET ${ic_core.money(s.bet)}", 8.0, 12.3, 16.1, 1.6, 0xFFD24AFF)
+            l.stand(mut w, "JACKPOT", 8.0, 29.9, 14.1, 1.4, 0xFF3030FF)
+            l.stand(mut w, ic_core.money(v.jackpot), 8.0, 28.5, 14.1, 1.7, if (tick / 5.0).to_i64() % 2 == 0 { 0xFFE066FF } else { white })
+            let won = s.won(tick)
+            // On the dark strip above the reels: on the white of the symbols it cannot be read.
+            if won > 0 { l.stand(mut w, if won == 2 { "JACKPOT!" } else { "WINNER!" }, 8.0, 24.65, 13.5, 1.45, if (tick / 3.0).to_i64() % 2 == 0 { white } else { 0xFFD040FF }) }
+        },
+        1 => v.roulette_words(s, l, mut w, tick),
+        2 => {
+            l.lie(mut w, "BLACKJACK PAYS 6 TO 5", 22.0, 12.06, 23.9, 1.4, gold, false)
+            l.lie(mut w, "DEALER STANDS ON ALL 17s", 22.0, 12.06, 25.8, 1.2, gold, false)
+            card_words(s, l, mut w, tick)
+            if s.count(false, tick) is .Some(n) { l.lie(mut w, "YOU $n", 8.0, 12.1, 18.5, 2.2, white, true) }
+            if s.count(true, tick) is .Some(n) { l.lie(mut w, "DEALER $n", 8.4, 12.1, 14.2, 1.6, 0xFFE070FF, true) }
+        },
+        3 => {
+            l.lie(mut w, "FIELD  2 3 4 9 10 11 12", 24.0, 11.2, 10.6, 2.0, white, false)
+            l.lie(mut w, "PASS LINE", 24.0, 11.1, 22.5, 3.0, gold, false)
+            l.lie(mut w, "ANY SEVEN  PAYS 4 TO 1", 24.0, 11.1, 14.7, 1.6, 0xFF9090FF, false)
+            let point = if s.v.len() > 2 { s.v[2] } else { 0 }
+            let x = if point == 0 { 8.0 } else { (point - 2).to_f64() * 3.6 + 8.5 }
+            l.lie(mut w, if point == 0 { "OFF" } else { "ON" }, x, 11.75, if point == 0 { 20.0 } else { 6.0 }, 1.1, if point == 0 { white } else { 0x101010FF }, false)
+            if point != 0 { l.lie(mut w, "POINT $point", 40.0, 11.1, 5.6, 1.8, 0xFFE070FF, true) }
+            if s.rolled(tick) is .Some(n) { l.lie(mut w, "$n", 34.0, 11.1, 19.5, 2.6, white, true) }
+        },
+        4 => {
+            l.lie(mut w, "5 CARD DRAW", 16.0, 12.65, 11.2, 2.0, gold, false)
+            l.lie(mut w, "JACKS OR BETTER", 16.0, 12.65, 13.4, 1.5, gold, false)
+            card_words(s, l, mut w, tick)
+            for i in 0..5u64 { if s.held(i) { l.lie(mut w, "HELD", 16.0 + (i.to_f64() - 2.0) * 5.9, 12.65, 24.0, 1.2, 0xFFE070FF, true) } }
+            let rank = s.hand(tick)
+            if rank > 0 { l.lie(mut w, ic_realm.poker_name(v.t, rank), 16.0, 12.65, 27.0, 1.8, white, true) }
+        },
+        _ => {
+            l.stand(mut w, "CASHIER", 8.0, 29.95, 8.1, 1.8, 0xFFD24AFF)
+            l.stand(mut w, "CHIPS IN  /  OUT", 8.0, 28.6, 8.1, 1.1, white)
+        },
+    }
+}
+
+fn card_words(s: ic_realm.GameSeen, l: CasinoPen, mut w: ic_host.FloatWords, tick: f64) {
+    // On the way a card turns too fast to be read.
+    for c in s.cards(tick) {
+        if c.still && c.card != ic_realm.FACE_DOWN { l.lie(mut w, ic_realm.rank_text(c.card), c.x - 1.2, c.y + 0.36, c.z - 2.0, 2.6, if c.card / 13 == 1 || c.card / 13 == 2 { 0xD01020FF } else { 0x101018FF }, false) }
+    }
+}
+
+const DOZENS: [str; 3] = ["1st 12", "2nd 12", "3rd 12"]
+const EVENS: [str; 6] = ["1-18", "EVEN", "RED", "BLACK", "ODD", "19-36"]
+const ROOF: [str; 14] = ["G", "O", "L", "D", "E", "N", "", "S", "P", "I", "N", "D", "L", "E"]
+const NEON: [str; 6] = ["C", "A", "S", "I", "N", "O"]
+
+fn CasinoView.roulette_words(v: CasinoView, s: ic_realm.GameSeen, l: CasinoPen, mut w: ic_host.FloatWords, tick: f64) {
+    let landed = s.landed(tick) ?? -1
+    let pale = 0xF0E0A0FFu32
+    l.lie(mut w, "0", 28.65, 12.25, 14.8, 2.4, 0xFFFFFFFF, landed == 0)
+    for col in 0..12i64 { for row in 0..3i64 {
+        let n = col * 3 + 3 - row
+        l.lie(mut w, "$n", 31.35 + col.to_f64() * 2.7, 12.25, 9.7 + row.to_f64() * 5.2, 1.9, if n == landed { 0xFFF060FF } else { 0xFFFFFFFF }, n == landed)
+    } }
+    for i in 0..3u64 { l.lie(mut w, DOZENS[i], 35.4 + i.to_f64() * 10.8, 12.1, 24.4, 1.8, pale, false) }
+    for i in 0..6u64 { l.lie(mut w, EVENS[i], 32.7 + i.to_f64() * 5.4, 12.2, 27.7, 1.5, pale, false) }
+    // The newest number is a secret until the ball rests.
+    let known = if s.landed(tick) is .Some(_) || s.t0 < 0 { s.hist.len() } else { s.hist.len() - std.num.min(1, s.hist.len()) }
+    let line = ""
+    for i in (known - std.num.min(6, known))..known { line = if line == "" { "${s.hist[i]}" } else { "$line ${s.hist[i]}" } }
+    if line != "" { l.lie(mut w, line, 54.7, 12.95, 5.0, 1.6, 0xFFD24AFF, true) }
+    if landed >= 0 { l.lie(mut w, "$landed", 21.5, 13.4, 30.0, 1.6, ic_realm.wheel_color(v.t, landed), true) }
+}

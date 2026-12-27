@@ -1,0 +1,154 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A boat with the player in its second seat, behind the gun.
+fn gt_boat(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, id: str, x: f64, z: f64) -> u64 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    mt_vitals(sim, 0, 20.0)
+    let b = g.garage.add(g.garage.m.t.profile_id(id), 0, x, 64.0, z, 0.0)
+    // It gets its body once somebody is near.
+    let near = nt_crowd(x.to_i64(), z.to_i64())
+    for _k in 0..12 {
+        g.clock += 1
+        mt_meet(mut g.garage)
+        g.garage.tick(mut g.scene, g.clock, near)
+    }
+    assert g.garage.stands[b].entity != 0
+    mt_vitals(sim, g.garage.stands[b].entity, 20.0)
+    let .Some(r) = ic_host.rider(1) else { return b }
+    g.garage.m.v[b].extra.passengers = [999, r.key]
+    g.garage.m.v[b].yaw = 0.0
+    g.garage.riders[0].yaw = 0.0
+    g.garage.riders[0].pitch = 0.0
+    g.garage.riders[0].creative = false
+    b
+}
+
+test "the gunner of a gunboat fires a shell for a shell from their bag, and waits for the next" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let c = nt_crowd(x, z)
+        let b = gt_boat(sim, mut g, "gunboat", x.to_f64(), z.to_f64())
+        g.waters.trigger(1, true)
+        fire_ship_guns(mut g, c)
+        assert g.waters.navy.fleet.shells.is_empty() && g.waters.guns[0].ready == g.clock + EMPTY_TICKS
+        assert g.garage.stands[b].flash == 0
+        assert ic_host.set_player_stack_meta(1, 0, our("cannon_shell"), 2, 0)
+        g.clock += EMPTY_TICKS
+        fire_ship_guns(mut g, c)
+        assert g.waters.navy.fleet.shells.len() == 1 && ic_host.player_stack_get(1, 0).count == 1
+        // Only a shot shows at the barrel.
+        assert g.garage.stands[b].flash == g.clock + 2
+        let s = g.waters.navy.fleet.shells[0]
+        // It leaves over the bow, as fast as the original's.
+        assert s.shooter != 0 && s.z > z.to_f64() && s.vz > 2.8 && s.vx.abs() < 0.01
+        g.clock += SHELL_TICKS - 1
+        fire_ship_guns(mut g, c)
+        assert g.waters.navy.fleet.shells.len() == 1
+        g.clock += 1
+        fire_ship_guns(mut g, c)
+        assert g.waters.navy.fleet.shells.len() == 2 && ic_host.player_stack_get(1, 0).count == 0
+        // Who steers has no gun, and who let go of the button does not fire.
+        let mine = g.garage.m.v[b].extra.passengers[1]
+        g.garage.m.v[b].extra.passengers = [mine]
+        fire_ship_guns(mut g, c)
+        assert g.waters.gunners.is_empty()
+        g.waters.trigger(1, true)
+        g.waters.trigger(1, false)
+        assert g.waters.gunners.is_empty()
+    }
+}
+
+test "a patrol boat's machine gun hits a warship, four shots to a round" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let c = nt_crowd(x, z)
+        let _ = gt_boat(sim, mut g, "patrol_boat", x.to_f64(), z.to_f64())
+        assert ic_host.set_player_stack_meta(1, 0, our("rifle_ammo"), 2, 0)
+        g.combat.hulls = [HullBox { id: HULL | 7, dim: SEA_DIM, min: [x.to_f64() - 9.0, 60.0, z.to_f64() + 60.0], max: [x.to_f64() + 9.0, 80.0, z.to_f64() + 70.0] }]
+        g.waters.trigger(1, true)
+        for _k in 0..4 {
+            fire_ship_guns(mut g, c)
+            g.clock += DECK_TICKS
+        }
+        assert ic_host.player_stack_get(1, 0).count == 1 && g.combat.hull_hits.len() == 4
+        assert g.combat.hull_hits[0].0 == HULL | 7 && g.combat.hull_hits[0].1 == 10.5f32 && g.combat.hull_hits[0].2 == 1
+        // Out of its reach.
+        g.combat.hulls = [HullBox { id: HULL | 7, dim: SEA_DIM, min: [x.to_f64() - 9.0, 60.0, z.to_f64() + 140.0], max: [x.to_f64() + 9.0, 80.0, z.to_f64() + 150.0] }]
+        fire_ship_guns(mut g, c)
+        assert ic_host.player_stack_get(1, 0).count == 0 && g.combat.hull_hits.len() == 4
+    }
+}
+
+fn nt_hull(x: f64, z: f64, id: u64) -> HullBox { HullBox { id: HULL | id, dim: SEA_DIM, min: [x - 9.0, 60.0, z], max: [x + 9.0, 80.0, z + 10.0] } }
+
+test "a bullet of a vehicle meets a warship before what is behind it, east and west of the middle of the world" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let c = nt_crowd(x, z)
+        let b = gt_boat(sim, mut g, "patrol_boat", x.to_f64(), z.to_f64())
+        for at in [(4000.0f64, 300.0f64), (-4000.0, -300.0)] {
+            g.combat.hull_hits.clear()
+            g.combat.hulls = [nt_hull(at.0, at.1 + 80.0, 8), nt_hull(at.0, at.1 + 40.0, 7)]
+            let shot = Shot { i: b, by: 1, from: ic_fight.vec3(at.0, 65.0, at.1), way: ic_fight.vec3(0.0, 0.0, 1.0), far: 100.0, damage: 6.0, pitch: 1.0 }
+            g.bullet(shot, c)
+            assert g.combat.hull_hits.len() == 1
+            assert g.combat.hull_hits[0].0 == HULL | 7 && g.combat.hull_hits[0].1 == 6.0f32 && g.combat.hull_hits[0].2 == 1
+            // The other way there is only water.
+            g.bullet(Shot { way: ic_fight.vec3(0.0, 0.0, -1.0), ..shot }, c)
+            assert g.combat.hull_hits.len() == 1
+        }
+    }
+}
+
+test "no wreck lies in a port or on a ship lane" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, x, z) = nt_game(sim)
+        let free = !g.site_taken(x, z)
+        let _ = g.waters.sea.port_at(ic_sea.Pos { x: x + 100, y: 64, z: z })
+        assert free && g.site_taken(x, z)
+        // A place that nothing but a lane 60 to 95 blocks away speaks against.
+        let bare = st_game()
+        let atlas = ic_sea.Atlas.load(std.sys.Fs.read("ic/mod/assets/indcomplex/data/sea/atlas.bin") ?? [])
+        let near: Option<(i64, i64)> = .None
+        for k in 0..12000i64 {
+            let (px, pz) = (k % 400 * 30 - 6000, k / 400 * 400 - 6000)
+            if atlas.lane_near(px, pz, 95.0) && !atlas.lane_near(px, pz, 60.0) && !bare.site_taken(px, pz) {
+                near = .Some((px, pz))
+                break
+            }
+        }
+        bare.waters.company.atlas = move atlas
+        assert near is .Some(at) && bare.site_taken(at.0, at.1)
+    }
+}
+
+test "wrecks lie in the sea of the nations map though nobody has a submarine; in another world nobody looks for them then" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        for nations in [false, true] {
+            g.realty.open = nations
+            for k in 0u64..2000 {
+                g.clock = k * 20 + 9
+                if g.garage.sonar.spots.len() < 3 { sonar_tick(mut g, nt_crowd(3000, 0)) }
+            }
+            // no far chunk is loaded for it
+            assert g.garage.sonar.probe is .None && g.garage.sonar.spots.len() == (if nations { 3 } else { 0 })
+        }
+        let spots = g.garage.sonar.spots.clone()
+        for i in 0..spots.len() {
+            let s = spots[i]
+            let ground = std.f64.floor(g.realty.map.height(s.x.to_f64(), s.z.to_f64()) + 0.5).to_i64()
+            assert s.depth == 62 - ground && s.depth >= 8 && s.depth <= 28 && ic_core.hypot((s.x - 3000).to_f64(), s.z.to_f64()) > 398.0
+            for k in 0..i { assert ic_core.hypot((s.x - spots[k].x).to_f64(), (s.z - spots[k].z).to_f64()) >= 500.0 }
+        }
+    }
+}

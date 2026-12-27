@@ -1,0 +1,1251 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hired workers in the simulated world: a stone floor at y 63, chests that are storage ports, one player on it.
+
+const STONE: u32 = 1
+const CHEST: u32 = 2
+const FAR_CHEST_X: i32 = 12
+
+fn pt_world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = gt_sim()
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    marrow.sim_register_block_state(sim, STONE, "minecraft:stone", true, 0, 1.5, whole)
+    marrow.sim_register_block_state(sim, CHEST, "minecraft:chest[facing=north]", true, marrow.BLOCK_ENTITY, 2.5, whole)
+    marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), content.id_hash("indcomplex", "industrial_npc"), 1)
+    marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), content.id_hash("indcomplex", "town_npc"), 2)
+    marrow.sim_set_chunks_loaded(sim, 0, -2, -2, 2, 2, true)
+    provide { marrow.SimHost(sim) } {
+        for x in -10..25i32 { for z in -10..11i32 { ic_host.set_block(0, x, 63, z, STONE) } }
+    }
+    sim
+}
+
+fn pt_chest(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32) {
+    provide { marrow.SimHost(sim) } { ic_host.set_block(0, x, 64, 0, CHEST) }
+    marrow.sim_add_storage_port(sim, 0, x, 64, 0, 63, 255, 27, 64)
+}
+
+fn pt_run(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, ticks: i64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _i in 0..ticks {
+        let next = g.folk.now + 1
+        marrow.sim_set_world_info(sim, 0, marrow.WorldInfo { game_time: next, day_time: next, ..marrow.world_info_empty() })
+        g.tick()
+    }
+}
+
+fn pt_use(item: str, x: i32, sneaking: bool) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { dim: 0, x: x, y: 64, z: 0, player_id: 1, face: 3, flags: if sneaking { ic_host.FLAG_SNEAKING } else { 0 },
+        item_hash: content.id_hash("indcomplex", item), ..ic_host.event() }
+}
+
+fn pt_put(g: Game, x: i32, id: str, count: u32) -> u32 needs { marrow.WorldWrite } {
+    ic_host.storage_put(0, x, 64, 0, ic_host.StackInfo { bits: g.work.t.items.hashes[g.work.t.item(id).to_u64()], count: count, meta: 0 }, false)
+}
+
+fn pt_count(g: Game, x: i32, id: str) -> u32 needs { marrow.WorldRead } {
+    let n: u32 = 0
+    for s in 0..27u16 {
+        let st = stack_of(g, ic_host.storage_get(0, x, 64, 0, s))
+        if !st.is_empty() && st.id == g.work.t.item(id) { n += st.count }
+    }
+    n
+}
+
+fn pt_worker(g: Game) -> ic_people.Worker {
+    let (slot, i) = g.folk.people.workers.find(g.folk.chosen.lookup(1) ?? 0) ?? (0, 0)
+    g.folk.people.workers.workers[slot][i].clone()
+}
+
+test "a loader is hired by contract, gets a route with the clipboard, and moves the stock" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    pt_chest(sim, 3)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "loader_contract", 2)
+        assert pt_put(g, 0, "steel_ingot", 40) == 40
+        assert g.use_item(pt_use("loader_contract", 0, false)) && gt_chat_has(sim, "hired as loader")
+        // the contract is used up, and what is left stays in the hand
+        assert ic_host.player_stack_get(1, 0).count == 1
+        pt_run(sim, mut g, 60)
+        assert pt_worker(g).order_status.contains("For a fixed route instead: ")
+        // a plain click with the clipboard still opens the chest
+        assert !g.use_item(pt_use("task_clipboard", 0, false))
+        assert g.use_item(pt_use("task_clipboard", 0, true)) && g.use_item(pt_use("task_clipboard", 3, true))
+        pt_run(sim, mut g, 900)
+        assert pt_count(g, 3, "steel_ingot") == 40 && pt_count(g, 0, "steel_ingot") == 0
+        assert pt_worker(g).order_status.contains("nothing to take") && pt_worker(g).training.units > 0.0
+    }
+}
+
+test "a hauler walks a stack over, and keeps it through a save made on the way" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    pt_chest(sim, FAR_CHEST_X)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "hauler_contract", 1)
+        assert pt_put(g, 0, "steel_ingot", 50) == 50
+        assert g.use_item(pt_use("hauler_contract", 0, false))
+        assert g.use_item(pt_use("task_clipboard", 0, true)) && g.use_item(pt_use("task_clipboard", FAR_CHEST_X, true))
+        for _i in 0..60 { if pt_worker(g).post.hand is .None { pt_run(sim, mut g, 10) } }
+        assert pt_worker(g).post.hand is .Some(c) && c.count == 50
+        assert pt_count(g, 0, "steel_ingot") == 0 && pt_count(g, FAR_CHEST_X, "steel_ingot") == 0
+        let data = area_save(g, .People)
+        let h = Game.new()
+        assert (try area_load(mut h, .People, data)) is .Ok(_)
+        h.folk.now = g.folk.now
+        pt_run(sim, mut h, 1200)
+        assert pt_count(h, FAR_CHEST_X, "steel_ingot") == 50
+        // goods no machine knows, which a chest names by their short id only
+        assert ic_host.storage_put(0, 0, 64, 0, pt_cobble(64), false) == 64
+        for _i in 0..200 { if pt_worker(h).post.hand is .None { pt_run(sim, mut h, 10) } }
+        assert pt_worker(h).post.hand is .Some(c) && c.count == 64 && pt_total(0) == 0
+        pt_run(sim, mut h, 1200)
+        assert pt_worker(h).post.hand is .None && pt_total(FAR_CHEST_X) == 114
+        // let go with their hands full: back into the chest it goes
+        assert ic_host.storage_put(0, 0, 64, 0, pt_cobble(32), false) == 32
+        for _i in 0..200 { if pt_worker(h).post.hand is .None { pt_run(sim, mut h, 10) } }
+        assert pt_worker(h).post.hand is .Some(_) && pt_total(0) == 0
+        dismiss(mut h, 0, 0)
+        assert pt_total(0) == 32
+    }
+}
+
+test "what a worker cannot put back lies there without end, whoever's goods they are" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_registry_ids(sim, std.hash.xxh64("minecraft:item", 0), ["minecraft:cobblestone", "othermod:gear"])
+    pt_chest(sim, 0)
+    pt_chest(sim, FAR_CHEST_X)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "hauler_contract", 2)
+        for goods in [pt_cobble(32), ic_host.StackInfo { bits: content.id_hash("othermod", "gear"), ..pt_cobble(9) }] {
+            ic_host.set_block(0, 0, 64, 0, CHEST)
+            assert g.use_item(pt_use("hauler_contract", 0, false)) && ic_host.storage_put(0, 0, 64, 0, goods, false) == goods.count
+            assert g.use_item(pt_use("task_clipboard", 0, true)) && g.use_item(pt_use("task_clipboard", FAR_CHEST_X, true))
+            for _i in 0..200 { if pt_worker(g).post.hand is .None { pt_run(sim, mut g, 10) } }
+            assert pt_worker(g).post.hand is .Some(c) && c.count == goods.count
+            ic_host.set_block(0, 0, 64, 0, 0)
+            dismiss(mut g, 0, 0)
+        }
+        let lies = std.sync.Shared.with_mutex<marrow.SimState, Vec<str>>(sim, |mut st: marrow.SimState| -> Vec<str> { [d.snbt.clone() for d in st.world_ops.spawned_nbt] })
+        lies.retain({ l => l.starts_with("{Item:") })
+        assert lies == ["{Item:{id:\"minecraft:cobblestone\",count:32},Age:-32768s,Invulnerable:1b}", "{Item:{id:\"othermod:gear\",count:9},Age:-32768s,Invulnerable:1b}"] && lying(sim) == 0
+    }
+}
+
+test "a hit on somebody of the casino is a crime, and the guards within 30 blocks take it up" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_row(GT_X, 3, "industrial_npc", "dealer", CASINO_FIRM, "Bo Lind", "")}${pt_row(GT_X, 33, "security_guard", "guard", "", "Cy Orr", "bank")}${pt_row(GT_X, -28, "security_guard", "guard", "", "Di Pell", "bank")}")
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        pt_run(sim, mut g, 40)
+        let ids = [g.folk.cast.id_of(Area.People.number(), k) ?? 0 for k in 0..3u64]
+        assert ids.all({ id => id != 0 }) && g.combat.guards.angry.is_empty()
+        let a = pt_actor(g, ids[0])
+        let _ = area_hurt(mut g, ic_host.Hurt { player: 1, ..pt_hurt(a.x, a.y, a.z) })
+        assert g.lands.realm.stars(g.trade.account(1)) == 1
+        assert g.combat.guards.angry.len() == 1 && g.combat.guards.angry[0].id == ids[1]
+    }
+}
+
+test "a machinist feeds a machine, takes the parts out and leaves when it is gone" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 1)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        // the guide knows a player from their first tick on
+        pt_run(sim, mut g, 1)
+        assert place_machine(mut g, g.work.t.machine("manual_lathe"), gt_at(0), 0, 0)
+        g.work.machines[0].job = g.work.t.job("shaft") + 1
+        assert pt_put(g, 1, "steel_ingot", 2) == 2 && pt_put(g, 1, "carbide_insert", 1) == 1
+        // what a machinist needs to true the machine up
+        assert pt_put(g, 1, "dial_indicator", 1) == 1 && pt_put(g, 1, "magnetic_base", 1) == 1
+        gt_give(g, 1, 0, "machinist_contract", 2)
+        // on a block, as the game sends it: the step of the guide is done with it
+        assert g.use_block(pt_use("machinist_contract", 0, false)) && gt_chat_has(sim, "[Guide] Done: Hire your first worker") && gt_chat_has(sim, "Put stock and a chest next to the machine")
+        // one machine, one machinist
+        assert g.use_item(pt_use("machinist_contract", 0, false)) && gt_chat_has(sim, "already has a machinist")
+        assert ic_host.player_stack_get(1, 0).count == 1
+        pt_run(sim, mut g, 2600)
+        assert pt_count(g, 1, "shaft") >= 2 && pt_count(g, 1, "steel_ingot") == 0
+        assert pt_worker(g).training.units >= 2.0 && g.work.machines[0].crew >= 1.0
+        assert g.work.machines[0].trued() == 1 && pt_count(g, 1, "dial_indicator") == 1
+        assert work_break(mut g, 0, gt_at(0))
+        pt_run(sim, mut g, 40)
+        assert gt_chat_has(sim, "the machine is gone") && g.folk.crowd.bodies.len() == 0
+    }
+}
+
+test "a worker is an entity to click and hit, has a page, and is let go from it" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "loader_contract", 1)
+        assert g.use_item(pt_use("loader_contract", 0, false))
+        pt_run(sim, mut g, 40)
+        assert g.folk.actors.len() == 1
+        let a = g.folk.actors[0]
+        // somebody else's cow is none of ours
+        assert !pt_click(mut g, 1, a.x + 4.0, a.y, a.z)
+        assert pt_click(mut g, 1, a.x, a.y, a.z)
+        let name = pt_worker(g).name
+        assert gt_seen(g, 1).title.contains(name)
+        assert area_hurt(mut g, pt_hurt(a.x, a.y, a.z))
+        // the other player has no say here
+        assert pt_click(mut g, 2, a.x, a.y, a.z)
+        assert gt_do(mut g, 1, ic_people.DO_PAUSE, 0, 0) && pt_worker(g).paused
+        let _ = gt_do(mut g, 1, ic_people.DO_FIRE, 0, 0)
+        assert gt_chat_has(sim, "has been let go") && g.folk.people.workers.find(a.id) is .None
+        pt_run(sim, mut g, 2)
+        assert g.folk.actors.len() == 0
+    }
+}
+
+/// A click on an entity that stands there.
+fn pt_click(mut g: Game, player: u32, x: f64, y: f64, z: f64) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.use_item(ic_host.Event { player_id: player, entity: STRANGER, flags: marrow.EV_FLAG_ENTITY_INTERACT, x: std.f64.floor(x).to_i32(), y: std.f64.floor(y).to_i32(), z: std.f64.floor(z).to_i32(), ..pt_use("nothing", 0, false) })
+}
+
+/// An entity the game knows nothing more about than its place.
+const STRANGER: u64 = 999999
+
+fn pt_hurt(x: f64, y: f64, z: f64) -> ic_host.Hurt { ic_host.Hurt { target: STRANGER, amount: 1.0, x: x, y: y, z: z } }
+
+fn pt_actor(g: Game, id: u32) -> Actor {
+    for a in g.folk.actors { if a.id == id { return a } }
+    g.folk.actors[g.folk.actors.len()]
+}
+
+fn pt_settle(mut g: Game, x: i64, z: i64) -> u32 {
+    g.folk.settle(ic_people.SpawnSpec { x: x, y: 64, z: z, role: "resident", group: "", nation: "", custom_name: "", custom_skin: "",
+        has_home: true, home_x: x, home_y: 64, home_z: z, plot: false })
+}
+
+test "residents talk when clicked, run from a hit, and are back some time after a death" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let one = pt_settle(mut g, 3, 3)
+    let two = pt_settle(mut g, 6, 3)
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 20)
+        assert g.folk.actors.len() == 2
+        let first = pt_actor(g, one)
+        assert pt_click(mut g, 1, first.x, first.y, first.z)
+        assert gt_seen(g, 1).title == g.folk.people.names[0]
+        // residents do get hurt, both run, and it is a crime
+        assert !area_hurt(mut g, ic_host.Hurt { player: 1, ..pt_hurt(first.x, first.y, first.z) }) && g.lands.realm.stars(g.trade.account(1)) == 1
+        let before = g.folk.crowd.bodies[g.folk.crowd.find(two) ?? 0]
+        pt_run(sim, mut g, 60)
+        let after = g.folk.crowd.bodies[g.folk.crowd.find(two) ?? 0]
+        assert after.order.goal == .Flee && (after.x - before.x) * (after.x - before.x) + (after.z - before.z) * (after.z - before.z) > 4.0
+        let a = pt_actor(g, one)
+        area_gone(mut g, pt_hurt(a.x, a.y, a.z), true)
+        pt_run(sim, mut g, 1)
+        assert g.folk.crowd.find(one) is .None && g.folk.actors.len() == 1 && !g.folk.people.alive[0]
+        g.folk.now += 6000
+        pt_run(sim, mut g, 70)
+        assert g.folk.people.alive[0] && g.folk.people.ids[0] != one.to_i64() && g.folk.actors.len() == 2
+    }
+}
+
+test "a guard hired with a contract from the Hall is one of Ironclad's, and costs no wage" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "guard_contract", 1)
+        // used on the floor: the guard stands on top of it
+        assert g.use_item(ic_host.Event { y: 63, face: 1, ..pt_use("guard_contract", 4, false) }) && gt_chat_has(sim, "Guard hired")
+        assert ic_host.player_stack_get(1, 0).count == 0
+        assert g.combat.guards.hired.len() == 1
+        let guard = g.combat.guards.hired[0]
+        assert guard.owner == g.trade.account(1) && ic_people.same_block(guard.at, ic_people.block(0, 4, 64, 0))
+        assert !g.folk.people.workers.workers.any({ list => list.len() > 0 })
+    }
+}
+
+test "a foreman leads the workers near, and another area's people can be clicked and hit" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    pt_chest(sim, 5)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "loader_contract", 2)
+        assert g.use_item(pt_use("loader_contract", 0, false))
+        let boss = pt_worker(g).post.id
+        assert g.use_item(pt_use("loader_contract", 5, false))
+        let (slot, i) = g.folk.people.workers.find(boss) ?? (9, 9)
+        g.folk.people.workers.workers[slot][i].training.foreman = true
+        pt_run(sim, mut g, 40)
+        assert pt_worker(g).training.leader == boss && pt_worker(g).training.led(g.folk.now)
+        // Once a minute he fills the empty insert slot of a machine they tend.
+        let m = gt_put(mut g, "manual_lathe", 2, 0)
+        g.work.machines[m].job = g.work.t.job("shaft") + 1
+        assert pt_put(g, 5, "carbide_insert", 2) == 2
+        g.work.chest_known(0, gt_at(5), .None)
+        for s in 0..g.folk.people.workers.workers.len() {
+            for k in 0..g.folk.people.workers.workers[s].len() {
+                g.folk.people.workers.workers[s][k].has_machine = true
+                g.folk.people.workers.workers[s][k].machine = ic_people.place(2, 64, 0)
+            }
+        }
+        let was = g.folk.now
+        g.folk.now = 2430
+        lead_workers(mut g)
+        assert g.work.machines[m].slots[6].is_empty()
+        g.folk.now = 2400
+        lead_workers(mut g)
+        lead_workers(mut g)
+        assert g.work.machines[m].slots[6].count == 1 && pt_count(g, 5, "carbide_insert") == 1 && g.work.lent == 0
+        g.folk.now = was
+        for s in 0..g.folk.people.workers.workers.len() { for k in 0..g.folk.people.workers.workers[s].len() { g.folk.people.workers.workers[s][k].has_machine = false } }
+        g.folk.show(.Work, ic_people.moon_parts(1, 1, true, 1, ic_people.block(0, 9, 64, 5)))
+        pt_run(sim, mut g, 40)
+        assert g.folk.actors.len() == 3
+        let a = pt_actor(g, ic_people.CAST_IDS)
+        assert pt_click(mut g, 1, a.x, a.y, a.z) && gt_chat_has(sim, "Base technician: Sorry, I am at work.")
+        assert area_hurt(mut g, pt_hurt(a.x, a.y, a.z))
+        g.folk.show(.Work, [])
+        pt_run(sim, mut g, 2)
+        assert g.folk.actors.len() == 2
+    }
+}
+
+test "movers take a machine, its chest and its machinist to another lot, and work goes on there" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 1)
+    let g = Game.new()
+    let from = ic_people.Lot { dim: 0, x0: -5, z0: -5, x1: 5, z1: 5, floor: 64 }
+    let to = ic_people.Lot { dim: 0, x0: 10, z0: -5, x1: 20, z1: 5, floor: 64 }
+    provide { marrow.SimHost(sim) } {
+        assert place_machine(mut g, g.work.t.machine("manual_lathe"), gt_at(0), 0, 0)
+        g.work.machines[0].job = g.work.t.job("shaft") + 1
+        gt_give(g, 1, 0, "machinist_contract", 1)
+        assert g.use_item(pt_use("machinist_contract", 0, false))
+        pt_run(sim, mut g, 40)
+        assert pt_put(g, 1, "steel_ingot", 3) == 3 && pt_put(g, 1, "carbide_insert", 1) == 1
+        let owner = ic_host.account_key(1)
+        let loads = shop_loads(g, owner, "", from)
+        assert loads.len() == 3 && loads.all({ l => l.stay == "" })
+        let others = shop_loads(g, owner + 1, "", from)
+        assert others.len() == 3 && others[2].stay == "belongs to someone else" && others[0].stay == "${others[2].label} (stays) works on it"
+        g.work.machines[0].set_indicated(2)
+        g.trade.stamps.push(Stamp { dim: 0, x: 0, y: 64, z: 0, paid: 777 })
+        // one tick on the machine takes all that belongs to it
+        let done = move_shop(mut g, owner, "", from, to, [machine_key(ic_people.block(0, 0, 64, 0))])
+        assert done.went.len() == 3 && done.left == 0 && g.work.machines[0].trued() == 0
+        let at = g.work.machines[0].pos
+        assert stamp_at(g.trade, g.work.place_of(ic_work.Cell { role: .Machine, idx: 0 })) is .Some(_) && g.trade.stamps.len() == 1
+        assert at.x >= 10 && ic_host.get_block(0, 0, 64, 0) == 0 && ic_host.get_block(0, at.x.to_i32(), 64, at.z.to_i32()) != 0
+        assert g.work.cell_at(0, gt_at(0)) is .None && g.work.cell_at(0, at) is .Some(_)
+        let chest = g.folk.hauls[0].to
+        marrow.sim_add_storage_port(sim, 0, chest.x, chest.y, chest.z, 63, 255, 27, 64)
+        pt_run(sim, mut g, 3600)
+        // the old chest is gone and nothing was lost on the way
+        assert ic_host.get_block(0, 1, 64, 0) == 0 && g.folk.hauls.len() == 0
+        assert g.work.machines[0].parts_made == 3 && pt_worker(g).machine.x == at.x
+    }
+}
+test "people near a player are props that walk, wear their job, and go with their worker" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    pt_chest(sim, 5)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "loader_contract", 1)
+        assert g.use_item(pt_use("loader_contract", 0, false))
+        pt_run(sim, mut g, 40)
+        assert g.scene.len() == 1 && g.folk.on_scene.len() == 1
+        let id = pt_worker(g).post.id
+        let look = look_of_person(g.folk, id)
+        assert look >> 9 == ic_mesh.person_look("", "worker_spawn", "", "") >> 9
+        let walker = g.folk.crowd.bodies[0]
+        walker.act = .Walking
+        assert person_prop(g.folk, walker, look).flags == ic_mesh.DO_STAND && person_prop(g.folk, walker, look).spin > 0.5
+        // the player stands in front: the head turns to them, and only so far
+        let still = g.folk.crowd.bodies[0]
+        still.act = .Doing
+        still.order.goal = .Stand
+        still.yaw = 0.0
+        g.folk.watchers = [ic_people.Watcher { dim: still.dim, x: still.x - 3.5, y: still.y, z: still.z + 2.5 }]
+        let seen = person_prop(g.folk, still, look)
+        assert seen.aim_yaw > 0.1 && seen.aim_yaw < 0.22
+        g.folk.watchers[0].z = still.z - 4.0
+        assert person_prop(g.folk, still, look).aim_yaw == 0.0
+        assert people_do(mut g, id, ic_people.DO_FIRE).contains("let go")
+        pt_run(sim, mut g, 5)
+        assert g.scene.len() == 0 && g.folk.on_scene.len() == 0
+    }
+}
+
+test "wages, courses and a foreman's fee come out of the owner's account, and who is not paid quits" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "loader_contract", 1)
+        assert g.use_item(pt_use("loader_contract", 0, false))
+        pt_run(sim, mut g, 30)
+        let owner = ic_host.account_key(1)
+        let id = pt_worker(g).post.id
+        let had = g.trade.market.personal_balance(owner)
+        let (slot, i) = g.folk.people.workers.find(id) ?? (9, 9)
+        g.folk.people.workers.workers[slot][i].owed_days = 2
+        pt_run(sim, mut g, 20)
+        assert had - g.trade.market.personal_balance(owner) == 110 && pt_worker(g).owed_days == 0
+        // three days where nobody is cost nothing by themselves, and one day's wage once somebody is back
+        for (cx, cz) in [(-1i32, -1i32), (-1, 0), (0, -1), (0, 0)] { marrow.sim_set_chunk_loaded(sim, 0, cx, cz, false) }
+        for _d in 0..3 {
+            g.folk.people.days.day += 1
+            pt_run(sim, mut g, 20)
+        }
+        assert had - g.trade.market.personal_balance(owner) == 110 && pt_worker(g).owed_days == 0
+        for (cx, cz) in [(-1i32, -1i32), (-1, 0), (0, -1), (0, 0)] { marrow.sim_set_chunk_loaded(sim, 0, cx, cz, true) }
+        pt_run(sim, mut g, 20)
+        assert had - g.trade.market.personal_balance(owner) == 165 && pt_worker(g).owed_days == 0
+        assert people_do(mut g, id, ic_people.DO_FOREMAN) == "A foreman must be Skilled or better."
+        g.trade.market.add_personal(owner, 100000, "test", 0)
+        let page = ic_ui.Page.new("")
+        ic_people.page_crew(g.folk.people.t, near_workers(g, owner), g.folk.now, mut page)
+        assert page.widgets.any({ w => w is .Button { verb, .. } && verb == ic_market.DO_CREW_COURSE }) && near_workers(g, owner + 1).is_empty()
+        assert people_do(mut g, id, ic_people.DO_COURSE).contains("course: 20 minutes")
+        assert people_do(mut g, id, ic_people.DO_COURSE).contains("already on a course")
+        g.folk.people.workers.workers[slot][i].training.course = 2
+        assert people_do(mut g, id, ic_people.DO_FOREMAN).contains("Wage is now $$110 a day.")
+        g.trade.market.add_personal(owner, -g.trade.market.personal_balance(owner), "test", 0)
+        g.folk.people.workers.workers[slot][i].owed_days = 1
+        pt_run(sim, mut g, 20)
+        assert g.folk.people.workers.find(id) is .None && gt_chat_has(sim, "quit: you couldn't pay $$110 in wages.")
+    }
+}
+test "a salesperson sells whatever is in the chest at list price, and keeps a tenth" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "salesperson_contract", 1)
+        assert g.use_item(pt_use("salesperson_contract", 0, false)) && gt_chat_has(sim, "the chest they should sell from")
+        assert g.use_item(pt_use("task_clipboard", 0, true)) && gt_chat_has(sim, "sells what is in the")
+        pt_run(sim, mut g, 40)
+        assert pt_worker(g).order_status.starts_with("Waiting: nothing to sell.")
+        assert pt_put(g, 0, "steel_ingot", 40) == 40
+        let owner = ic_host.account_key(1)
+        let had = g.trade.market.personal_balance(owner)
+        let alone = Trade.new(g.work.t)
+        let whole = alone.market.sell_listed("steel_ingot", g.trade.market.now / 24000, ic_market.Piece {}, 40)
+        pt_run(sim, mut g, 140)
+        assert g.trade.market.personal_balance(owner) - had == ic_people.after_cut(whole)
+        assert !anything_at(g, ic_people.block(0, 0, 64, 0)) && pt_worker(g).training.units == 1.0
+        // something no shop sells and nobody bids for goes at its list price
+        let day = g.trade.market.now / 24000
+        let other = ""
+        for name in g.trade.names {
+            if other == "" && alone.market.base(name) >= 10 && alone.market.piece_value(name, ic_market.Piece {}) == alone.market.base(name) && alone.market.price_cap(name, ic_market.Piece {}, day) > 1.0e200
+                && alone.market.bids(name, day, ic_market.Piece {}, "").len() == 0 { other = name.clone() }
+        }
+        assert other != "" && ic_host.storage_put(0, 0, 64, 0, ic_host.StackInfo { bits: item_bits(other)[0], count: 1, meta: 0 }, false) == 1
+        let before = g.trade.market.personal_balance(owner)
+        pt_run(sim, mut g, 140)
+        assert pt_total(0) == 0 && g.trade.market.personal_balance(owner) == before + ic_people.after_cut(alone.market.base(other).to_f64())
+        // and what has no price at all for a few dollars
+        assert !g.trade.market.priced("minecraft:bedrock") && ic_host.storage_put(0, 0, 64, 0, ic_host.StackInfo { bits: item_bits("minecraft:bedrock")[0], count: 10, meta: 0 }, false) == 10
+        before = g.trade.market.personal_balance(owner)
+        pt_run(sim, mut g, 140)
+        assert pt_total(0) == 0 && g.trade.market.personal_balance(owner) == before + 27
+    }
+}
+
+fn pt_cobble(count: u32) -> ic_host.StackInfo { ic_host.StackInfo { bits: content.id_hash("minecraft", "cobblestone"), count: count, meta: 0 } }
+
+/// Everything in a chest, whatever it is.
+fn pt_total(x: i32) -> u32 needs { marrow.WorldRead } {
+    let n: u32 = 0
+    for s in 0..27u16 { n += ic_host.storage_get(0, x, 64, 0, s).count }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt_show(mut g: Game) needs { marrow.Data, marrow.WorldRead } { show_people(mut g) }
+
+test "500 people walking past players are shown without allocating" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for i in 0..500i32 { g.folk.start((i + 1).to_u32(), ic_people.block(0, i % 25, 64, i / 25)) }
+        g.folk.watchers.push(ic_people.Watcher { dim: 0, x: 12.0, y: 64.0, z: 10.0 })
+        for i in 0..500u64 {
+            g.folk.crowd.bodies[i].near = true
+            g.folk.crowd.bodies[i].act = if i % 2 == 0 { .Walking } else { .Doing }
+        }
+        for tick in 0..120i64 {
+            g.folk.now += 1
+            for i in 0..500u64 { if i % 2 == 0 { g.folk.crowd.bodies[i].x += 0.05 } }
+            if tick < 20 { show_people(mut g) } else { pt_show(mut g) }
+        }
+        assert g.scene.len() == 500
+    }
+}
+
+test "names go to whoever is near, once, and come through the wire whole" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    let g = Game.new()
+    let one = pt_settle(mut g, 3, 3)
+    provide { marrow.SimHost(sim) } {
+        gt_give(g, 1, 0, "loader_contract", 1)
+        assert g.use_item(pt_use("loader_contract", 0, false))
+        pt_run(sim, mut g, 40)
+        let worker = pt_worker(g)
+        let at = g.folk.names.told_of(1)
+        assert g.folk.names.told[at].ids.contains(one) && g.folk.names.told[at].ids.contains(worker.post.id)
+        let tags = names_unpack(names_pack([tag_of(g.folk, one), tag_of(g.folk, worker.post.id)])) ?? []
+        assert tags.len() == 2 && tags[0].town && tags[0].name == "${g.folk.people.names[0]} \u{B7} Resident" && tags[0].job == ""
+        assert !tags[1].town && tags[1].name == worker.name && tags[1].job == "Loader - Machinists Hall"
+        // townsfolk are told of close by only, staff from further away
+        g.folk.find_near(0, 18.0, 64.0, 3.0)
+        assert !g.folk.names.near.contains(one) && g.folk.names.near.contains(worker.post.id)
+        g.leave(1)
+        assert g.folk.names.told.len() == 0 || g.folk.names.told[0].player != 1
+    }
+    let raw = names_pack([NameTag { prop: 5, town: true, name: "Ada", job: "" }])
+    for n in 0..raw.len() { assert names_unpack(raw[0..n]) is .None }
+    // A sign over a thing keeps its height, how far it is read, and its colour.
+    let sign = names_unpack(names_pack([NameTag { prop: 7, town: false, name: "Ada's Freight", job: "", high: 4.75, far: 40, color: 0x11223344 }])) ?? []
+    assert sign.len() == 1 && sign[0].high == 4.75 && sign[0].far == 40 && sign[0].color == 0x11223344 && sign[0].name == "Ada's Freight"
+}
+
+const PT_HEAD: str = "x\ty\tz\tyaw\tentity\trole\tcompany\tname\tskin\tgroup\tnation\thome_x\thome_y\thome_z\n"
+
+fn pt_row(x: i32, z: i32, kind: str, role: str, company: str, name: str, group: str) -> str {
+    "$x\t64\t$z\t45.0\t$kind\t$role\t$company\t$name\t\t$group\t\t$x\t64\t$z\n"
+}
+
+fn pt_town(mut g: Game, rows: str) {
+    g.folk.people.t.towns = ic_people.TownList.parse(ic_core.Table.parse("$PT_HEAD$rows"))
+    g.realty.asked = true
+    g.realty.open = true
+}
+
+/// How much more than its kind a body may have by our own word.
+fn pt_limit(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, entity: u64) -> f64 {
+    std.sync.Shared.with_mutex<marrow.SimState, f64>(sim, |mut st: marrow.SimState| -> f64 {
+        for a in st.wearables.attr_mods { if a.entity_bits == entity && a.mod_id == "indcomplex:person_health" { return a.amount } }
+        0.0
+    })
+}
+
+test "an area's people come with their health, armor and gun, and stay wounded when nobody saw them for a while" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let parts = ic_people.moon_parts(1, 1, true, 1, ic_people.block(0, 5, 64, 5))
+    parts[0].safe = false
+    parts[0].health = 30.0
+    parts[0].armor = 6.0
+    parts[0].held = "service_pistol"
+    provide { marrow.SimHost(sim) } {
+        g.folk.show(.Fight, parts)
+        pt_run(sim, mut g, 40)
+        let a = pt_actor(g, ic_people.CAST_IDS)
+        assert ic_host.person_health(a.entity) == .Some(30.0) && a.armor == 6.0 && pt_limit(sim, a.entity) == -10.0
+        let look = look_of_person(g.folk, a.id)
+        assert look == ic_mesh.person_gear(look, "service_pistol", "") && look != ic_mesh.person_gear(look, "", "")
+        ic_host.hurt(a.entity, "minecraft:player_attack", 10.0, 0)
+        let left = ic_host.person_health(a.entity) ?? 0.0
+        assert left > 0.0 && left < 30.0
+        // the same person again, with another gun and no vest
+        parts[0].held = "carbine"
+        parts[0].armor = 0.0
+        g.folk.show(.Fight, parts)
+        pt_run(sim, mut g, 10)
+        assert look_of_person(g.folk, a.id) == ic_mesh.person_gear(look, "carbine", "")
+        assert pt_actor(g, a.id).armor == 0.0 && ic_host.person_health(a.entity) == .Some(left)
+        // only guards cry out like a player
+        assert marrow.WorldRead.entity_sounds(ai.EntityId { bits: a.entity }) is .None
+        parts[0].guard = true
+        g.folk.show(.Fight, parts)
+        assert g.folk.on_scene.len() == 1
+        // far away and back
+        let b = g.folk.crowd.find(a.id) ?? 0
+        let x = g.folk.crowd.bodies[b].x
+        g.folk.crowd.bodies[b].x += 500.0
+        pt_run(sim, mut g, 1)
+        assert g.folk.actors.len() == 0
+        g.folk.crowd.bodies[b].x = x
+        // the body is brought down to what is left first, and may have all they came with only then
+        let limits: Vec<f64> = []
+        for _t in 0..40 {
+            pt_run(sim, mut g, 1)
+            for o in g.folk.actors {
+                let most = pt_limit(sim, o.entity)
+                if most != 0.0 && !limits.any({ l => l == most }) { limits.push(most) }
+            }
+        }
+        assert limits == [left - 40.0, -10.0]
+        let again = pt_actor(g, ic_people.CAST_IDS)
+        assert again.entity != a.entity && ic_host.person_health(again.entity) == .Some(left)
+        assert marrow.WorldRead.entity_sounds(ai.EntityId { bits: again.entity }) == .Some((ic_host.hash_of("minecraft:entity.player.hurt"), ic_host.hash_of("minecraft:entity.player.death")))
+    }
+}
+
+test "a town fills when a player comes, empties when they leave, and remembers its dead over a reload" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let rows = "${pt_row(3, 3, "town_npc", "resident", "", "Ada Reed", "")}${pt_row(6, 3, "industrial_npc", "clerk", "keystone_steel", "Bo Lind", "")}${pt_row(9, 3, "security_guard", "guard", "", "", "bank")}${pt_row(12, 3, "security_guard", "guard", "", "", "truck")}"
+    pt_town(mut g, rows)
+    g.realty.open = false
+    provide { marrow.SimHost(sim) } {
+        // another world has none of them
+        pt_run(sim, mut g, 40)
+        assert g.folk.crowd.bodies.len() == 0
+        pt_town(mut g, rows)
+        pt_run(sim, mut g, 40)
+        assert g.folk.people.len() == 1 && g.folk.people.names[0] == "Ada Reed" && g.folk.cast.members.len() == 3 && g.folk.crowd.bodies.len() == 4
+        let clerk = g.folk.cast.members[0].id
+        let tag = tag_of(g.folk, clerk)
+        assert tag.name == "Bo Lind" && tag.job == "Keystone Steel Works"
+        assert g.folk.crowd.bodies[g.folk.crowd.find(clerk) ?? 0].yaw == 45.0
+        let ada = g.folk.people.ids[0].to_u32()
+        let a = pt_actor(g, ada)
+        area_gone(mut g, pt_hurt(a.x, a.y, a.z), true)
+        let c = pt_actor(g, clerk)
+        // company staff cannot be hurt; guards can
+        assert area_hurt(mut g, ic_host.Hurt { player: 1, ..pt_hurt(c.x, c.y, c.z) }) && g.lands.realm.stars(g.trade.account(1)) == 0
+        for i in 1..3u64 {
+            let s = pt_actor(g, g.folk.cast.members[1].id)
+            assert !area_hurt(mut g, pt_hurt(s.x, s.y, s.z))
+            area_gone(mut g, pt_hurt(s.x, s.y, s.z), true)
+            assert g.folk.cast.members.len() == 3 - i
+        }
+        pt_run(sim, mut g, 40)
+        assert !g.folk.people.alive[0] && g.folk.crowd.bodies.len() == 1 && g.folk.people.lost.len() == 2
+        // everybody leaves, and only the dead stay on the books, also over a reload
+        g.folk.watchers.clear()
+        towns_step(mut g.folk)
+        assert g.folk.squares.len() == 0 && g.folk.crowd.bodies.len() == 0 && g.folk.people.len() == 1
+        let saved = people_save(g)
+        let now = g.folk.now
+        people_load(mut g, move saved)?
+        assert g.folk.people.lost.len() == 2 && g.folk.people.len() == 1 && !g.folk.people.alive[0]
+        g.folk.now = now
+        pt_run(sim, mut g, 40)
+        assert g.folk.cast.members.len() == 1
+        // a wanted player keeps the bank's guard away, the truck's never comes back
+        g.folk.now += 12000
+        g.folk.wanted.push((9.0, 40.0))
+        let _ = g.folk.staff_died()
+        assert g.folk.people.lost.len() == 2
+        pt_run(sim, mut g, 40)
+        assert g.folk.people.lost.len() == 1 && g.folk.cast.members.len() == 2
+    }
+}
+
+test "staff behind a counter open what their company does, in its hours" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_row(0, 3, "industrial_npc", "merchant", "keystone_steel", "Bo Lind", "")}${pt_row(3, 3, "industrial_npc", "union", "machinist_union", "Cy Orr", "")}${pt_row(6, 3, "industrial_npc", "clerk", "north_office", "Di Pell", "")}${pt_row(9, 3, "industrial_npc", "banker", "industrial_bank", "Ed Marsh", "")}${pt_row(-3, 3, "industrial_npc", "clerk", "stores_guns", "Flo Vane", "")}${pt_row(-6, 3, "industrial_npc", "guard", "ironclad_security", "Gus Reyes", "")}${pt_row(12, 3, "faction_soldier", "merchant", "ostrand", "Trader Ilse", "stall")}${pt_row(15, 3, "faction_soldier", "officer", "ostrand", "Quartermaster Ott", "desk")}${pt_row(18, 3, "faction_soldier", "merchant", "ostrand_food", "Food Market", "shop")}")
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 40)
+        assert pt_visit(mut g, 0) && g.sessions[g.session(1)].view is .Some(v) && v.area == .Market
+        let stall = g.trade.stall(1)
+        assert g.trade.stalls[stall].look.desk.person && g.trade.stalls[stall].look.desk.company == "keystone_steel"
+        assert pt_visit(mut g, 9) && g.sessions[g.session(1)].view is .Some(b) && b.area == .Market && b.tab == ic_market.TAB_BANK
+        assert pt_visit(mut g, -3) && g.trade.stalls[stall].look.desk.company == "stores_guns"
+        // a nation's people: an open stall, a shop, and the quartermaster's desk
+        assert pt_visit(mut g, 12) && g.trade.stalls[stall].look.desk.company == "ostrand" && g.trade.stalls[stall].look.desk.stall.len() == 1
+        assert pt_visit(mut g, 18) && g.trade.stalls[stall].look.desk.company == "ostrand_food" && g.trade.stalls[stall].look.desk.stall.len() == 0
+        assert pt_visit(mut g, 15) && g.sessions[g.session(1)].view is .Some(q) && q.area == .Realm && q.kind == REALM_DESK
+        // nobody's office: only a word
+        let screens = g.sessions[g.session(1)].screen
+        assert pt_visit(mut g, 6) && gt_chat_has(sim, "Di Pell: \"") && g.sessions[g.session(1)].screen == screens
+        assert pt_visit(mut g, 3) && gt_seen(g, 1).title == "Machinists Hall"
+        pt_run(sim, mut g, 40)
+        assert gt_seen(g, 1).title == "Machinists Hall" && g.sessions[g.session(1)].view is .Some(_)
+        let key = g.trade.account(1)
+        let had = g.trade.market.balance(key)
+        assert gt_do(mut g, 1, ic_people.DO_SIGN, 1, 0) && gt_do(mut g, 1, ic_people.DO_SIGN, 5, 0)
+        assert pt_carries(g, "loader_contract") == 1 && pt_carries(g, "task_clipboard") == 1
+        assert had - g.trade.market.balance(key) == ic_people.worker_wage(g.folk.people.t, "loader") + 20
+        // in Valemont guns need a licence: the clerk's page stays open, sells it once, and then the counter opens
+        g.lands.realm.sites.push(ic_realm.Site { nation: "valemont", capital: false, x: -3, y: 64, z: 3, name: "Port" })
+        assert pt_visit(mut g, -3) && gt_seen(g, 1).title == "Gun shop"
+        pt_run(sim, mut g, 40)
+        assert gt_seen(g, 1).title == "Gun shop" && g.sessions[g.session(1)].view is .Some(l) && l.kind == KIND_LICENCE
+        let before = g.trade.market.balance(key)
+        assert gt_do(mut g, 1, ic_people.DO_LICENCE, 0, 0) && g.trade.market.store_licence(key, "valemont")
+        assert before - g.trade.market.balance(key) == 250
+        assert pt_visit(mut g, -3) && g.sessions[g.session(1)].view is .Some(s) && s.area == .Market && g.trade.stalls[stall].look.desk.company == "stores_guns"
+        g.folk.town.day_time = 15000
+        assert pt_visit(mut g, 0) && gt_chat_has(sim, "Closed - opens at")
+        // Ironclad signs at night too
+        g.trade.market.pay(key, 100000, "test", 0)
+        let rich = g.trade.market.balance(key)
+        assert pt_visit(mut g, -6) && pt_carries(g, "ironclad_guard_contract") == 1 && pt_carries(g, "guard_radio") == 1
+        assert rich - g.trade.market.balance(key) == CONTRACT_PRICE
+    }
+}
+
+fn pt_visit(mut g: Game, x: i32) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } { pt_click(mut g, 1, x.to_f64() + 0.5, 64.0, 3.5) }
+
+fn pt_carries(g: Game, item: str) -> u32 needs { marrow.WorldRead } {
+    let bits = g.work.t.items.hashes[g.work.t.item(item).to_u64()]
+    let n: u32 = 0
+    for s in 0..36u16 {
+        let h = ic_host.player_stack_get(1, s)
+        if h.bits == bits { n += h.count }
+    }
+    n
+}
+
+/// The town everybody starts in, the original's largest: its exchange (39 staff, 5 guards), its north district (44 staff),
+/// a front of the Ledger (9) and a district of 20 plots, whose people come from the original's plans.
+/// More than those 138 are more plots of the same kinds between them.
+fn pt_start_town(t: ic_people.Tables, want: u64) -> str {
+    let rows = ""
+    let n: u64 = 0
+    for i in 0..88i32 {
+        let guard = i < 5
+        rows.push(pt_row(-40 + i % 11 * 4, -40 + i / 11 * 4, if guard { "security_guard" } else { "industrial_npc" }, if guard { "guard" } else { "clerk" }, if guard { "" } else { "keystone_steel" }, "Staff $i", if guard { "bank" } else { "" }))
+        n += 1
+    }
+    let lot: i64 = 0
+    while n < want {
+        let kind = if lot == 20 { "FRONT" } else { ic_people.lot_pick("spawn", lot, if lot > 5 { 1 } else { 0 }, lot * 37 % 100) }
+        let more = lot / 25 % 6
+        let plan = ic_people.plot_plan(t, kind, 7, -44 + lot % 5 * 20 + more * 3, 64, lot / 5 % 5 * 18 + more * 2, 0, lot)
+        for p in plan.npcs {
+            if n == want { break }
+            // upstairs is as good as the floor here: the sim has no houses
+            rows.push(pt_row(p.x.to_i32(), p.z.to_i32(), "town_npc", p.role, "", "Resident $n", p.group))
+            n += 1
+        }
+        lot += 1
+    }
+    rows
+}
+
+/// The simulated world with ground for that town.
+fn pt_town_world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = pt_world()
+    marrow.sim_set_chunks_loaded(sim, 0, -5, -5, 5, 7, true)
+    provide { marrow.SimHost(sim) } { for x in -56..64i32 { for z in -56..96i32 { ic_host.set_block(0, x, 63, z, STONE) } } }
+    // The simulated world keeps lists of bodies that came, moved and went, which grow as it needs them. More bodies than people
+    // ever have go through all of that first, so that what a tick allocates later is ours.
+    provide { marrow.SimHost(sim) } {
+        let bodies: Vec<u64> = []
+        for k in 0..128i64 {
+            let id = ic_host.spawn_person(content.id_hash("indcomplex", "industrial_npc"), 0, k.to_f64() - 50.0, 64.0, 90.0, 20.0)
+            assert id != 0 && ic_host.pose_person(id, k.to_f64() - 50.0, 64.0, 91.0, 0.0)
+            bodies.push(id)
+        }
+        for id in bodies { ic_host.remove_person(id) }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+        st.entity_poses.reserve(4096)
+        true
+    })
+    sim
+}
+
+fn pt_next(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game) {
+    let next = g.folk.now + 1
+    marrow.sim_set_world_info(sim, 0, marrow.WorldInfo { game_time: next, day_time: next, ..marrow.world_info_empty() })
+    g.clock += 1
+}
+
+fn pt_one() -> Crowd { Crowd { count: 1, ids: [1; 1024], dims: [0; 1024], xs: [0; 1024], ys: [64; 1024], zs: [0; 1024] } }
+
+@budget(max_heap_allocs: 0)
+priv fn pt_residents(mut g: Game) { for i in 0..g.folk.people.len() { resident_step(mut g, i) } }
+
+test "a tick copies one slab of blocks at most and a quiet one allocates nothing, for 138 people" { pt_quiet_day(138) }
+
+test "a tick copies one slab of blocks at most and a quiet one allocates nothing, for 500 people" { pt_quiet_day(500) }
+
+/// 700 ticks at four times of the day; one test for each number of people, so that `--slowest` tells them apart.
+fn pt_quiet_day(want: u64) {
+    let sim = pt_town_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, pt_start_town(g.folk.people.t, want))
+    let c = pt_one()
+    provide { marrow.SimHost(sim) } {
+        // work, noon, evening, on the way to bed
+        for start in [1000i64, 5500, 11000, 12700] {
+            g.folk.now = start
+            let copies: u64 = 0
+            let quiet: u64 = 0
+            let quiet_allocs: u64 = 0
+            let other_allocs: u64 = 0
+            let host_allocs: u64 = 0
+            for tick in 0..700u64 {
+                pt_next(sim, mut g)
+                let slabs = g.folk.crowd.walk.slabs
+                // the three steps of people_tick, to tell what the simulated world allocates for a copy from what people do
+                let looked = g.folk.crowd.walk.searches
+                let seen = g.folk.on_scene.len()
+                let bodies = g.folk.actors.len()
+                let had = std.perf.heap_allocs()
+                let wanted = people_turn(mut g, c)
+                let more = std.perf.heap_allocs() - had
+                if wanted is .Some(corner) {
+                    had = std.perf.heap_allocs()
+                    let there = copy_blocks(mut g, corner)
+                    host_allocs += std.perf.heap_allocs() - had
+                    had = std.perf.heap_allocs()
+                    take_blocks(mut g, there)
+                    more += std.perf.heap_allocs() - had
+                }
+                // a box comes slab by slab, and a new one starts over at the first
+                let now_slabs = g.folk.crowd.walk.slabs
+                assert now_slabs == slabs || now_slabs == slabs + 1 || now_slabs == 1
+                if tick < 100 { continue }
+                if now_slabs != slabs { copies += 1 }
+                // once a second they look who is here, twice a second names and entities may change
+                if g.folk.now % 10 != 0 && (g.clock + 1) % NAMES_TICKS != 0 {
+                    quiet += 1
+                    quiet_allocs += more
+                    if more > 0 { dbg("COUNT $more at tick $tick, now ${g.folk.now}: ${g.folk.crowd.walk.searches - looked} searches, shown $seen to ${g.folk.on_scene.len()}, bodies $bodies to ${g.folk.actors.len()}, slab $slabs to $now_slabs") }
+                } else {
+                    other_allocs += more
+                }
+            }
+            dbg("COUNT $want people from $start: ${copies * ic_people.SLAB_CELLS / 600} blocks a tick, $copies of 600 ticks copied one slab; $quiet quiet ticks allocated $quiet_allocs, the other ${600 - quiet} $other_allocs, the simulated world $host_allocs for 700 ticks of copies")
+            assert quiet_allocs == 0
+        }
+        assert g.folk.crowd.bodies.len() == want
+        pt_residents(mut g)
+    }
+}
+
+// ---- benches: blood bench ----
+
+/// The town's whole day from its morning on; with `whole` also the copies out of the simulated world.
+fn pt_bench(mut b: std.perf.Bencher, want: u64, whole: bool) -> u64 {
+    let sim = pt_town_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, pt_start_town(g.folk.people.t, want))
+    let c = pt_one()
+    g.folk.now = 1000
+    let stone = false
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..100u64 {
+            pt_next(sim, mut g)
+            people_tick(mut g, c)
+        }
+        while b.step() {
+            pt_next(sim, mut g)
+            if whole {
+                people_tick(mut g, c)
+                continue
+            }
+            let .Some(corner) = people_turn(mut g, c) else { continue }
+            // the same ground without asking the world for it: stone up to 63, air above
+            if (corner.y < 64) != stone || g.folk.states[0] == marrow.BLOCK_UNLOADED {
+                stone = corner.y < 64
+                for i in 0..g.folk.states.len() { g.folk.states[i] = if stone { STONE } else { 0 } }
+            }
+            take_blocks(mut g, true)
+        }
+    }
+    g.folk.crowd.walk.searches
+}
+
+fn bench_people_138_own_work(mut b: std.perf.Bencher) -> u64 { pt_bench(mut b, 138, false) }
+fn bench_people_500_own_work(mut b: std.perf.Bencher) -> u64 { pt_bench(mut b, 500, false) }
+fn bench_people_138_with_simulated_copies(mut b: std.perf.Bencher) -> u64 { pt_bench(mut b, 138, true) }
+fn bench_people_500_with_simulated_copies(mut b: std.perf.Bencher) -> u64 { pt_bench(mut b, 500, true) }
+
+fn bench_people_one_simulated_copy(mut b: std.perf.Bencher) -> u64 {
+    let sim = pt_town_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let sum: u64 = 0
+    provide { marrow.SimHost(sim) } {
+        while b.step() {
+            let _ = copy_blocks(mut g, ic_people.block(0, -24, 60, -24))
+            sum += g.folk.states[0].to_u64()
+        }
+    }
+    sum
+}
+
+test "people open wooden doors only, and walk on fire bricks but not on fire" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let names = ["minecraft:oak_door[half=lower]", "minecraft:iron_door[half=lower]", "indcomplex:vault_door", "indcomplex:cell_door", "indcomplex:fire_bricks", "minecraft:fire", "minecraft:campfire[lit=true]"]
+    for i in 0..names.len() { marrow.sim_register_block_state(sim, 900 + i.to_u32(), names[i], true, 0, 1.0, whole) }
+    provide { marrow.SimHost(sim) } {
+        assert ic_host.footing(900) == .Open
+        for solid in 901..905u32 { assert ic_host.footing(solid) == .Solid }
+        assert ic_host.footing(905) == .Avoid && ic_host.footing(906) == .Avoid
+    }
+}
+
+test "the shift whistle sends a mill's staff to the gate and back, and leaves counters and guards alone" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_row(3, 3, "industrial_npc", "machinist", "keystone_steel", "Bo Lind", "")}${pt_row(6, 6, "industrial_npc", "clerk", "keystone_steel", "Ivo Marsh", "")}${pt_row(9, 3, "security_guard", "guard", "", "", "bank")}")
+    provide { marrow.SimHost(sim) } {
+        // a market has no whistle
+        assert g.lands.realm.region_add_place("sandreach_bazaar", -30, 3)
+        g.folk.now = 7900
+        pt_run(sim, mut g, 140)
+        assert g.folk.whistled == 1 && g.folk.shift.len() == 0
+        assert g.lands.realm.region_add_place("lumber_mill", -30, 3)
+        g.folk.now = 15960
+        pt_run(sim, mut g, 60)
+        assert g.folk.whistled == 2 && g.folk.shift.len() == 1
+        let gate = g.folk.shift[0].1
+        assert gate.x >= 10 && gate.x <= 14 && gate.z >= 1 && gate.z <= 5
+        pt_run(sim, mut g, 300)
+        let bo = g.folk.crowd.bodies[g.folk.crowd.find(g.folk.cast.members[0].id) ?? 0]
+        assert ic_people.same_block(ic_people.body_block(bo), gate)
+        for k in 1..3u64 {
+            let other = g.folk.crowd.bodies[g.folk.crowd.find(g.folk.cast.members[k].id) ?? 0]
+            assert ic_people.same_block(ic_people.body_block(other), g.folk.people.t.towns.rows[g.folk.cast.members[k].key].at)
+        }
+        // one blow a shift, and after 500 ticks back to work
+        pt_run(sim, mut g, 600)
+        assert g.folk.shift.len() == 0
+        let back = g.folk.crowd.bodies[g.folk.crowd.find(g.folk.cast.members[0].id) ?? 0]
+        assert ic_people.same_block(ic_people.body_block(back), ic_people.block(0, 3, 64, 3))
+    }
+}
+
+test "a business has a manager at work while one is hired, Automatic is on and its owner is here" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let who = "p:${g.trade.account(1)}"
+        let i = g.work.crew_of(who)
+        assert !manager_at_work(g, who)
+        g.work.office.crews[i].staff.push(ic_work.Hire { id: 1, role: ic_work.RUNS_IT, name: "Ada", last_day: 0 })
+        assert manager_at_work(g, who) && !manager_at_work(g, "b:none")
+        g.work.office.crews[i].auto = false
+        assert !manager_at_work(g, who)
+        g.work.office.crews[i].auto = true
+        let _ = g.trade.accounts.remove(1)
+        assert !manager_at_work(g, who)
+    }
+}
+
+/// The number of somebody with this role, settled at x 3.
+fn pt_talker(mut g: Game, role: str, kind: i64) -> i64 {
+    let i = g.folk.people.add_resident(ic_people.SpawnSpec { x: 3, y: 64, z: 3, role: role.clone(), group: "", nation: "", custom_name: "Ada Reed", custom_skin: "", has_home: true, home_x: 3, home_y: 64, home_z: 3, plot: false })
+    // a buyer's number says what they buy
+    while kind >= 0 && ic_people.buyer_kind(g.folk.people.ids[i]) != kind { g.folk.people.ids[i] += 1 }
+    g.folk.people.next_id = g.folk.people.ids[i].to_u64() + 1
+    g.folk.move_in(i)
+    g.folk.people.ids[i]
+}
+
+/// How many of a vanilla item player 1 carries.
+fn pt_street(item: str) -> u32 needs { marrow.WorldRead } {
+    let bits = item_bits(item)
+    let n: u32 = 0
+    for s in 0..HANDS.to_u16() {
+        let h = ic_host.player_stack_get(1, s)
+        if h.bits == bits[0] || h.bits == bits[1] { n += h.count }
+    }
+    n
+}
+
+test "an informant sells a lead with a note that points the way, and a street trader and a buyer deal for money" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let teller = pt_talker(mut g, "informant", -1)
+    provide { marrow.SimHost(sim) } {
+        for at in 1..9i64 { assert g.lands.realm.region_add_place("lumber_mill", 100 * at, 3) }
+        g.folk.now = 2000
+        pt_run(sim, mut g, 20)
+        let key = g.trade.account(1)
+        g.trade.market.add_personal(key, 5000, "Test", 0)
+        gt_move(1, 0, 3.5)
+        let a = pt_actor(g, teller.to_u32())
+        assert pt_click(mut g, 1, a.x, a.y, a.z)
+        let leads = (g.folk.talks.lookup(1) ?? ic_people.Talk { who: 0, said: "", leads: [], free: [], style: "" }).leads
+        assert leads.len() >= 1 && gt_seen(g, 1).title == "Ada Reed"
+        // their picture is dressed as they are
+        assert gt_seen(g, 1).widgets.any({ w => w is .Person { look } && look == look_of_person(g.folk, teller.to_u32()) })
+        let had = g.trade.market.balance(key)
+        assert gt_do(mut g, 1, ic_people.DO_LEAD, 0, 0)
+        assert g.trade.market.balance(key) == had - ic_people.lead_price(leads[0].price)
+        let note: Option<ic_host.StackInfo> = .None
+        for s in 0..HANDS.to_u16() {
+            let h = ic_host.player_stack_get(1, s)
+            if h.count > 0 && ic_host.item_word(h.meta, TIP_X) is .Some(_) { note = .Some(h) }
+        }
+        let h = note ?? ic_host.StackInfo {}
+        assert h.count == 1 && ic_host.item_word(h.meta, TIP_X) == .Some(leads[0].x.to_i32()) && ic_host.item_word(h.meta, TIP_Z) == .Some(leads[0].z.to_i32())
+        // the note says of every lead what the informant said, how far the oil is too
+        assert ic_host.item_word(h.meta, TIP_OIL) == .Some(leads[0].oil.to_i32())
+        for l in leads { if l.x != 0 || l.z != 0 { assert tip_text(g, l.x, l.z, l.oil) == l.text } }
+        // gossip is free
+        let has = g.trade.market.balance(key)
+        assert gt_do(mut g, 1, ic_people.DO_ASK, 0, 0) && g.trade.market.balance(key) == has
+        area_gone(mut g, pt_hurt(a.x, a.y, a.z), true)
+
+        let seller = pt_talker(mut g, "trader", -1)
+        pt_run(sim, mut g, 20)
+        let b = pt_actor(g, seller.to_u32())
+        assert pt_click(mut g, 1, b.x, b.y, b.z)
+        let offer = ic_people.street_offers(g.folk.day, seller)[1]
+        assert gt_do(mut g, 1, ic_people.DO_STREET_BUY, 1, g.folk.day)
+        assert g.trade.market.balance(key) == has - offer.price && pt_street(offer.item) == offer.count.to_u32()
+        // no room: refused, and no money taken
+        let kept: Vec<ic_host.StackInfo> = []
+        for s in 0..HANDS.to_u16() {
+            kept.push(ic_host.player_stack_get(1, s))
+            assert ic_host.set_player_stack_meta(1, s, content.id_hash("minecraft", "dirt"), 64, 0)
+        }
+        let _ = gt_do(mut g, 1, ic_people.DO_STREET_BUY, 1, g.folk.day)
+        assert g.trade.market.balance(key) == has - offer.price && pt_street("minecraft:dirt") == 64 * HANDS.to_u32()
+        for s in 0..HANDS { let _ = ic_host.set_player_stack_meta(1, s.to_u16(), kept[s].bits, kept[s].count, kept[s].meta) }
+        // yesterday's page
+        assert gt_do(mut g, 1, ic_people.DO_STREET_BUY, 1, g.folk.day - 1)
+        assert g.trade.market.balance(key) == has - offer.price
+        area_gone(mut g, pt_hurt(b.x, b.y, b.z), true)
+
+        let buyer = pt_talker(mut g, "buyer", 1)
+        pt_run(sim, mut g, 20)
+        let c = pt_actor(g, buyer.to_u32())
+        assert pt_click(mut g, 1, c.x, c.y, c.z)
+        assert ic_host.set_player_stack_meta(1, 20, content.id_hash("minecraft", "wheat"), 10, 0)
+        assert ic_host.set_player_stack_meta(1, 21, content.id_hash("minecraft", "dirt"), 10, 0)
+        let before = g.trade.market.balance(key)
+        assert gt_do(mut g, 1, ic_people.DO_STREET_SELL, 0, 0)
+        assert ic_host.player_stack_get(1, 20).count == 0 && ic_host.player_stack_get(1, 21).count == 10
+        assert g.trade.market.balance(key) > before && g.trade.market.balance(key) <= before + 20
+        // from across the street nobody hears you
+        gt_move(1, 0, 40.0)
+        let now = g.trade.market.balance(key)
+        assert ic_host.set_player_stack_meta(1, 20, content.id_hash("minecraft", "wheat"), 10, 0)
+        let _ = gt_do(mut g, 1, ic_people.DO_STREET_SELL, 0, 0)
+        assert g.trade.market.balance(key) == now
+    }
+}
+
+test "who another area places leaves the town at once, stays away over a reload, and comes back when it lets go" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_row(3, 3, "town_npc", "dealer", "", "Ada Reed", "")}${pt_row(6, 3, "industrial_npc", "cashier", "", "Bo Lind", "")}${pt_row(9, 3, "industrial_npc", "worker", "", "Ivo Marsh", "")}")
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 40)
+        assert g.folk.crowd.bodies.len() == 3
+        let shop = ic_people.Placed { low: ic_people.block(0, 0, 60, 0), high: ic_people.block(0, 7, 70, 7) }
+        assert g.folk.leave_out("shops", [shop]) == 2
+        pt_run(sim, mut g, 40)
+        assert g.folk.crowd.bodies.len() == 1 && g.folk.people.len() == 0 && g.folk.cast.members[0].name == "Ivo Marsh"
+        let now = g.folk.now
+        people_load(mut g, people_save(g))?
+        g.folk.now = now
+        pt_run(sim, mut g, 40)
+        assert g.folk.crowd.bodies.len() == 1
+        assert g.folk.leave_out("shops", []) == 0
+        pt_run(sim, mut g, 40)
+        assert g.folk.crowd.bodies.len() == 3
+    }
+}
+
+fn pt_trader(x: i32, role: str, company: str, group: str) -> str {
+    "$x\t64\t3\t45.0\tfaction_soldier\t$role\t$company\tAda Reed\t\t$group\tostrand\t$x\t64\t3\n"
+}
+
+test "a hit and a death of a nation's trader or quartermaster say whose they are, those of others do not" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_trader(3, "merchant", "ostrand_food", "shop")}${pt_trader(6, "officer", "ostrand", "desk")}${pt_row(9, 3, "industrial_npc", "merchant", "keystone_steel", "Ivo Marsh", "")}")
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 40)
+        assert g.folk.cast.members.len() == 3
+        for (i, role) in [(0u64, "merchant"), (1, "officer")] {
+            let a = pt_actor(g, g.folk.cast.members[i].id)
+            let who = nation_person(g, pt_hurt(a.x, a.y, a.z)) ?? ("", "")
+            assert who.0 == "ostrand" && who.1 == role
+            // the hit counts
+            assert !area_hurt(mut g, pt_hurt(a.x, a.y, a.z))
+        }
+        let c = pt_actor(g, g.folk.cast.members[2].id)
+        assert nation_person(g, pt_hurt(c.x, c.y, c.z)) is .None
+        let a = pt_actor(g, g.folk.cast.members[0].id)
+        area_gone(mut g, pt_hurt(a.x, a.y, a.z), true)
+        assert nation_person(g, pt_hurt(a.x, a.y, a.z)) is .None
+        // nobody takes the place of a trader who was killed
+        g.folk.now += 100000
+        pt_run(sim, mut g, 40)
+        assert g.folk.cast.members.len() == 2
+    }
+}
+
+fn pt_place(x0: i64, x1: i64) -> ic_site.Twin { ic_site.Twin { name: "Post", dx: 0, dz: 0, up: 0, ground: 64, boxes: [ic_site.Area { x0: x0, z0: -12, x1: x1, z1: 12 }] } }
+
+test "when the list of an ordinary world begins anew, nobody goes by an old row and the dead stay dead" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_row(-9, 3, "town_npc", "resident", "", "Ada Reed", "")}${pt_row(-6, 3, "industrial_npc", "clerk", "keystone_steel", "Bo Lind", "")}${pt_row(-3, 3, "security_guard", "guard", "", "Cy Orr", "bank")}${pt_row(3, 3, "town_npc", "resident", "", "Ed Marsh", "")}${pt_row(6, 3, "industrial_npc", "clerk", "keystone_steel", "Di Pell", "")}${pt_row(20, 3, "industrial_npc", "merchant", "keystone_steel", "Flo Vane", "")}")
+    g.realty.open = false
+    g.built.twins = [pt_place(-12, 12)]
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 40)
+        assert g.folk.people.t.towns.rows.len() == 5 && g.folk.people.rows == [0u32, 3] && g.folk.cast.id_of(Area.People.number(), 4) is .Some(_)
+        person_fell(mut g, ic_people.MAP_IDS)
+        person_fell(mut g, g.folk.cast.id_of(Area.People.number(), 2) ?? 0)
+        // one place more, which comes first, and of the other only half
+        g.built.twins = [pt_place(16, 24), pt_place(-12, 0)]
+        pt_run(sim, mut g, 40)
+        assert g.folk.people.t.towns.rows.map({ m => m.name.clone() }) == ["Flo Vane", "Ada Reed", "Bo Lind", "Cy Orr"]
+        let shown: u64 = 0
+        for m in g.folk.cast.members {
+            if m.area != Area.People.number() { continue }
+            assert g.folk.people.t.towns.rows[m.key].name == m.name
+            shown += 1
+        }
+        assert shown == 2 && g.folk.people.lost.len() == 1 && g.folk.people.lost[0].0 == 3
+        assert g.folk.people.rows == [1u32] && !g.folk.people.alive[0]
+        assert pt_visit(mut g, -6) && g.sessions[g.session(1)].view is .Some(v) && v.area == .Market
+        assert g.trade.stalls[g.trade.stall(1)].look.desk.company == "keystone_steel"
+    }
+}
+
+/// Where somebody of the cast is sent.
+fn pt_sent(f: Folk, m: u64) -> i32 {
+    let .Some(b) = f.crowd.find(f.cast.members[m].id) else { return -1 }
+    f.crowd.bodies[b].order.place.x
+}
+
+test "a clerk locks up in the evening, sleeps at the nearest home, and is back at the counter in the morning" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_row(3, 3, "industrial_npc", "clerk", "keystone_steel", "Bo Lind", "")}${pt_row(6, 3, "industrial_npc", "merchant", "keystone_steel", "Di Pell", "")}${pt_row(20, 3, "town_npc", "resident", "", "Ada Reed", "")}")
+    provide { marrow.SimHost(sim) } {
+        g.folk.now = 9000
+        pt_run(sim, mut g, 120)
+        assert g.folk.cast.members.len() == 2 && pt_sent(g.folk, 0) == 3
+        g.folk.now = 14700
+        pt_run(sim, mut g, 120)
+        assert pt_sent(g.folk, 0) == 20 && pt_sent(g.folk, 1) == 6
+        // still there once they are in bed
+        pt_run(sim, mut g, 600)
+        assert pt_sent(g.folk, 0) == 20
+        g.folk.now = 23400
+        pt_run(sim, mut g, 120)
+        assert pt_sent(g.folk, 0) == 3
+    }
+}
+
+test "the counter in front of a company's building serves at night too, but nobody who is wanted" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_row(0, 3, "industrial_npc", "merchant", "keystone_steel", "Bo Lind", "")}${pt_row(-3, 3, "industrial_npc", "clerk", "stores_guns", "Flo Vane", "")}${pt_row(9, 3, "industrial_npc", "cashier", "golden_spindle", "Gus Orr", "")}")
+    g.folk.people.t.towns.put_in(ic_core.Table.parse("$PT_HEAD${pt_row(6, 3, "industrial_npc", "clerk", "quillon", "Di Pell", "")}"), true)
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 40)
+        g.folk.town.day_time = 15000
+        assert pt_visit(mut g, 0) && gt_chat_has(sim, "Keystone Steel Works: Closed - opens at") && kt_bar(sim, "Closed - opens at") && g.sessions[g.session(1)].view is .None
+        assert pt_visit(mut g, 6) && g.sessions[g.session(1)].view is .Some(v) && v.area == .Market
+        assert g.trade.stalls[g.trade.stall(1)].look.desk.company == "quillon"
+        let _ = g.lands.realm.raise_stars(g.trade.account(1), 1, 0)
+        let screen = g.sessions[g.session(1)].screen
+        assert pt_visit(mut g, 6) && g.sessions[g.session(1)].screen == screen && gt_chat_has(sim, "refuses to deal with you")
+        g.folk.town.day_time = 6000
+        assert pt_visit(mut g, -3) && kt_bar(sim, "The clerk refuses to serve you")
+        // Of the casino's people no cage is near.
+        assert pt_visit(mut g, 9) && gt_chat_has(sim, "Please use a cashier window to buy chips or cash out.")
+    }
+}
+
+test "an airport's clerks come when it opens and go when it closes, and sell tickets beside a counter at night too" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, FT_COUNTER, "$NS:$TICKETS[facing=south]", true, 0, 2.5, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let g = Game.new()
+    pt_town(mut g, pt_row(0, 3, "industrial_npc", "merchant", "keystone_steel", "Bo Lind", ""))
+    let head = "x\ty\tz\tyaw\tentity\trole\tcompany\tname\tskin\tgroup\tnation\thome_x\thome_y\thome_z\tgoods\tairport\n"
+    g.folk.people.t.towns.put_airports(ic_core.Table.parse("${head}6\t64\t3\t0.0\tindustrial_npc\tclerk\tport_authority\tDi Pell\t\t\t\t6\t64\t3\t\ttest_strip\n"))
+    g.realty.places = ic_site.Places.parse("kind\tname\tnation\tx\tz\tx0\tz0\tx1\tz1\tnote\tid\nairport\tTest Strip\t\t0\t0\t-9\t-9\t9\t9\tstrip closed\ttest_strip\n")
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 60)
+        assert g.folk.cast.members.len() == 1
+        g.realty.places.all[0].note = "strip"
+        pt_run(sim, mut g, 60)
+        assert g.folk.cast.members.len() == 2
+        ic_host.set_block(0, 7, 64, 2, FT_COUNTER)
+        g.folk.town.day_time = 15000
+        assert pt_visit(mut g, 6) && g.sessions[g.session(1)].view is .Some(v) && v.area == .Sea && v.kind == FERRY_VIEW
+        // without a counter in reach it is the Port Authority's own page
+        ic_host.set_block(0, 7, 64, 2, 0)
+        assert pt_visit(mut g, 6) && g.sessions[g.session(1)].view is .Some(w) && w.area == .Market
+        g.realty.places.all[0].note = "strip closed"
+        pt_run(sim, mut g, 60)
+        assert g.folk.cast.members.len() == 1
+    }
+}
+
+test "hired people do an open order: a hauler brings the steel, a machinist makes the part, and what was picked before outlives a save" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        assert place_machine(mut g, g.work.t.machine("manual_lathe"), gt_at(0), 0, 0)
+        let shaft = g.work.t.item("shaft")
+        for j in ic_work.jobs_for(g.work.t, g.work.machines[0].kind) { if g.work.t.jobs[j.to_u64()].output != shaft { g.work.machines[0].job = j + 1 } }
+        let was = g.work.machines[0].job
+        let key = ic_host.account_key(1)
+        assert g.work.order_new(key, shaft, 2) != ""
+        // the steel lies in a chest of the game, the insert in one of our bins
+        pt_chest(sim, 9)
+        g.work.chest_known(0, gt_at(9), .Some(key))
+        assert pt_put(g, 9, "steel_ingot", 20) == 20
+        let bin = gt_put(mut g, "part_bin", 11, 0)
+        let crate_i = gt_put(mut g, "ship_crate", 14, 0)
+        g.work.containers[bin].items[0] = ic_work.Stack.of(g.work.t.item("carbide_insert"), 1)
+        gt_give(g, 1, 0, "machinist_contract", 1)
+        assert g.use_item(pt_use("machinist_contract", 0, false))
+        gt_give(g, 1, 0, "hauler_contract", 1)
+        assert g.use_item(pt_use("hauler_contract", 5, false))
+        pt_run(sim, mut g, 40)
+        assert g.work.order_new(key, shaft, 2) == ""
+        let slot = pt_worker(g).owner
+        for _i in 0..300 { if !g.folk.people.workers.workers[0].any({ w => w.post.before is .Some(_) }) { pt_run(sim, mut g, 10) } }
+        let h = Game.new()
+        assert slot == key && (try area_load(mut h, .People, area_save(g, .People))) is .Ok(_)
+        assert h.folk.people.workers.workers[0].any({ w => w.post.before == .Some(was) && w.post.ran > 0 })
+        for _i in 0..900 { if !g.work.orders[0].over() { pt_run(sim, mut g, 10) } }
+        let made: u32 = 0
+        for st in g.work.containers[crate_i].items { if st.id == shaft { made += st.count } }
+        assert made == 2 && g.work.orders[0].over()
+        pt_run(sim, mut g, 80)
+        assert g.work.machines[0].job == was && g.folk.people.workers.workers[0].all({ w => w.post.before is .None && w.post.hand is .None })
+    }
+}

@@ -1,0 +1,210 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The underworld in the game: crates that are cut open, fence desks, the launderer, the runner, and the
+// guards of crime groups who come for a player. The rules and screens are ic_realm's.
+
+pub const REALM_UNDERWORLD: u32 = 5
+pub const REALM_FENCE: u32 = 6
+pub const REALM_LAUNDERER: u32 = 7
+/// Ticks until storage on somebody's land is looked for again while they have the page open.
+const LOOK_AGAIN: i64 = 200
+const LOWEST: i32 = -2048
+const HIGHEST: i32 = 2047
+
+fn Lands.under(mut l: Lands, key: u64) -> u64 {
+    for i in 0..l.unders.len() { if l.unders[i].player == key { return i } }
+    l.unders.push(ic_realm.UnderLook.new(key))
+    l.unders.len() - 1
+}
+
+fn den_of(kind: u32) -> ic_realm.Den { if kind == REALM_FENCE { .Fence } else if kind == REALM_LAUNDERER { .Launderer } else { .Tablet } }
+
+fn holds_cutter(g: Game, player: u32) -> bool needs { marrow.WorldRead } {
+    let h = ic_host.player_stack_get(player, ic_host.selected_slot(player))
+    if h.count == 0 { return false }
+    if g.trade.by_bits.lookup(h.bits) is .Some(n) { g.trade.names[n] == "bolt_cutters" || g.trade.names[n] == "thermal_drill" } else { false }
+}
+
+/// The own land at a place, not a company's.
+fn own_deed(g: Game, key: u64, x: i64, z: i64) -> bool {
+    if !g.realty.asked || key == 0 { return false }
+    let .Owned { deed } = g.realty.land.at(x, z) else { return false }
+    g.realty.land.deeds[deed].owner.key == key && g.realty.land.deeds[deed].company == ""
+}
+
+const COLOURS: [str; 17] = ["", "white_", "orange_", "magenta_", "light_blue_", "yellow_", "lime_", "pink_", "gray_", "light_gray_", "cyan_", "purple_", "blue_", "brown_", "green_", "red_", "black_"]
+
+fn is_storage(hash: u64) -> bool {
+    for id in ["chest", "trapped_chest", "barrel"] { if content.id_hash("minecraft", id) == hash { return true } }
+    for wax in ["", "waxed_"] { for age in ["", "exposed_", "weathered_", "oxidized_"] { if content.id_hash("minecraft", "${wax}${age}copper_chest") == hash { return true } } }
+    COLOURS.any({ c => content.id_hash("minecraft", "${c}shulker_box") == hash })
+}
+
+/// Remembers which storage the owner of a piece of land has placed there: with partners only that is surely their own.
+fn land_chest(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 || !g.realty.asked || !is_storage(ev.block_hash) { return }
+    let at = table_spot(ev.x, ev.y, ev.z)
+    g.lands.realm.crime.placed.retain { c => c.at != at }
+    let key = g.trade.account(ev.player_id)
+    if own_deed(g, key, at.x, at.z) { g.lands.realm.crime.placed.push(ic_realm.PlacedChest { at: at, placer: key }) }
+}
+
+/// Looks for the storage on a player's own land, which keeps its number while they look at the page.
+fn look_for_stores(mut g: Game, i: u64, key: u64) needs { marrow.WorldRead } {
+    let now = g.lands.realm.now
+    if g.lands.unders[i].looked != 0 && now - g.lands.unders[i].looked < LOOK_AGAIN { return }
+    g.lands.unders[i].looked = std.num.max(now, 1)
+    let old = std.mem.replace(mut g.lands.unders[i].stores, [])
+    if !g.realty.asked { return }
+    for d in g.realty.land.deeds {
+        if d.owner.key != key || d.company != "" { continue }
+        for c in ic_host.containers_in(0, d.area.x0.to_i32(), LOWEST, d.area.z0.to_i32(), d.area.x1.to_i32(), HIGHEST, d.area.z1.to_i32()) {
+            let at = table_spot(c.x, c.y, c.z)
+            if d.partners.len() > 0 && !g.lands.realm.crime.placed.any({ p => p.at == at && p.placer == key }) { continue }
+            let id = g.lands.unders[i].next_store
+            for o in old { if o.at == at { id = o.id } }
+            if id == g.lands.unders[i].next_store { g.lands.unders[i].next_store += 1 }
+            g.lands.unders[i].stores.push(ic_realm.Store { id: id, at: at })
+        }
+    }
+}
+
+/// What the runner may take: what the player carries, then what lies in storage on their own land.
+fn sellable(mut g: Game, player: u32, key: u64, i: u64) -> ic_realm.Hands needs { marrow.WorldRead } {
+    look_for_stores(mut g, i, key)
+    let h = hands_of(g, player)
+    let done: Vec<ic_realm.Spot3> = []
+    for c in g.lands.unders[i].stores {
+        // The land may have been sold since.
+        if !own_deed(g, key, c.at.x, c.at.z) { continue }
+        let (x, y, z) = (c.at.x.to_i32(), c.at.y.to_i32(), c.at.z.to_i32())
+        // Looking into a loot chest nobody has opened would fill it.
+        if !ic_host.is_loaded(0, x, z) || ic_host.is_unopened(0, x, y, z) { continue }
+        let .Some((wx, wy, wz, slots)) = ic_host.storage_whole(0, x, y, z) else { continue }
+        // Both halves of a double chest are one.
+        let whole_at = table_spot(wx, wy, wz)
+        if done.contains(whole_at) { continue }
+        done.push(whole_at)
+        for slot in 0..std.num.min(slots, 64) {
+            let s = ic_host.storage_get(0, x, y, z, slot)
+            if s.count == 0 { continue }
+            let .Some(n) = g.trade.by_bits.lookup(s.bits) else { continue }
+            let (marks, plain) = ic_host.marks_read(s.meta)
+            h.held.push(ic_market.Held { slot: ic_realm.STORED + c.id * 64 + slot.to_u64(), item: g.trade.names[n].clone(), count: s.count.to_i64(), piece: g.trade.piece_of(marks), plain: plain })
+        }
+    }
+    h
+}
+
+fn take_stored(g: Game, key: u64, slot: u64, count: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = (slot - ic_realm.STORED) / 64
+    for look in g.lands.unders { if look.player == key { for c in look.stores {
+        if c.id != id { continue }
+        let (x, y, z) = (c.at.x.to_i32(), c.at.y.to_i32(), c.at.z.to_i32())
+        let s = ic_host.storage_get(0, x, y, z, (slot % 64).to_u16())
+        // A chest gives a short form of an item's id, and nothing is taken under that.
+        s.bits = item_bits(g.trade.name_of(s.bits))[0]
+        let _ = ic_host.storage_take(0, x, y, z, some_of(s, count.to_u32()))
+    } } }
+}
+/// Hands over what a deal moved, tells the player the rest, and passes the guards on.
+fn crime_deal(mut g: Game, player: u32, key: u64, d: ic_realm.Deal) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    for t in d.takes { if t.0 >= ic_realm.STORED { take_stored(g, key, t.0, t.1) } else { let _ = take_stack(player, t.0, t.1) } }
+    for gift in d.gifts { g.trade.give(player, gift) }
+    for site in d.guards { g.lands.orders.push(ic_realm.GangOrder { site: site, player: key }) }
+    for i in 1..d.said.len() { let _ = ic_host.tell(player, d.said[i]) }
+    if d.said.len() > 0 { d.said[0].clone() } else { "" }
+}
+
+/// A right click on a stash crate: with a cutter it is opened, without one it is only looked at.
+fn stash_use(mut g: Game, ev: ic_host.Event, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = table_spot(ev.x, ev.y, ev.z)
+    let d = ic_realm.Deal { said: [], takes: [], gifts: [], guards: [] }
+    if holds_cutter(g, ev.player_id) {
+        d = g.lands.realm.crime_crack(g.lands.t, mut g.trade.market, key, at, g.lands.realm.now, market_day(g), mut g.lands.rng)
+    } else {
+        d.said.push("A locked stash crate. Bolt cutters or a thermal drill, right-click. The guards will not like it.")
+        if g.lands.realm.stash_near(at, 40) is .Some(i) { g.lands.realm.find_stash(g.lands.t, mut d, key, i) }
+    }
+    let _ = ic_host.tell(ev.player_id, crime_deal(mut g, ev.player_id, key, d))
+    if g.lands.realm.stash_near(at, 40) is .Some(i) { show_crates(g, i) }
+}
+
+/// A player goes to the desk of a fence.
+fn fence_use(mut g: Game, ev: ic_host.Event, key: u64) -> View needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.lands.under(key)
+    let d = g.lands.realm.meet_fence(g.lands.t, mut g.lands.unders[i], table_spot(ev.x, ev.y, ev.z), g.lands.realm.now, mut g.lands.rng)
+    let _ = crime_deal(mut g, ev.player_id, key, d)
+    View { area: .Realm, kind: REALM_FENCE, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+}
+
+fn couriers(g: Game, key: u64) -> Vec<ic_realm.Courier> {
+    let out: Vec<ic_realm.Courier> = []
+    for h in g.work.staff_of("p:${key}", ic_work.COURIER) { out.push(ic_realm.Courier { hire: h.0, name: h.1.clone(), free: g.work.courier_run(h.0) == .Some(ic_work.RUN_FREE) }) }
+    out
+}
+
+fn under_page(mut g: Game, player: u32, key: u64, v: View) -> ic_ui.Page needs { marrow.WorldRead } {
+    let i = g.lands.under(key)
+    g.lands.unders[i].hired = couriers(g, key)
+    let h = if v.kind == REALM_UNDERWORLD && v.tab == 2 { sellable(mut g, player, key, i) } else { hands_of(g, player) }
+    if v.kind == REALM_FENCE { return g.lands.realm.page_fence(g.lands.t, g.lands.unders[i], h, table_spot(v.x, v.y, v.z)) }
+    if v.kind == REALM_LAUNDERER { return g.lands.realm.page_launderer(g.lands.t, key, h) }
+    let (_dim, x, _y, z, _yaw) = ic_host.server_player_pose(player) ?? (0, 0.0, 0.0, 0.0, 0.0f32)
+    let p = g.lands.realm.page_underworld(g.lands.t, g.lands.unders[i], v.tab, h, x, z, g.lands.realm.now)
+    if p.tab == 1 && hideout_map(g, key, std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64()) is .Some(map) {
+        let below = std.mem.take(mut p.widgets)
+        p.widgets.push(map)
+        for w in below { p.widgets.push(w.clone()) }
+    }
+    p
+}
+
+fn under_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.lands.under(key)
+    g.lands.unders[i].hired = couriers(g, key)
+    let at = table_spot(v.x, v.y, v.z)
+    if v.kind == REALM_UNDERWORLD {
+        if ic_host.server_player_pose(player) is .Some((_dim, x, _y, z, _yaw)) { at = ic_realm.Spot3 { x: std.f64.floor(x).to_i64(), y: 0, z: std.f64.floor(z).to_i64() } }
+    }
+    let h = if v.kind == REALM_UNDERWORLD { sellable(mut g, player, key, i) } else { hands_of(g, player) }
+    let out = g.lands.realm.crime.trips.len()
+    let d = g.lands.realm.underworld_act(g.lands.t, mut g.trade.market, mut g.lands.unders[i], den_of(v.kind), act, h, at,
+        g.lands.realm.now, market_day(g))
+    if g.lands.realm.crime.trips.len() > out { let _ = g.work.courier_go(g.lands.realm.crime.trips[out].hire, ic_work.RUN_FENCE) }
+    crime_deal(mut g, player, key, d)
+}
+
+/// Every second: who is out for a player who left travels on during the shifts of their manager.
+fn couriers_away(mut g: Game) {
+    for i in 0..g.lands.realm.crime.trips.len() {
+        let account = "p:${g.lands.realm.crime.trips[i].player}"
+        if g.trade.boss(account) != 0 || !g.work.on_shift(account) { continue }
+        let get = g.lands.realm.runner_away(i, SECOND)
+        if get > 0 { g.trade.market.away_count(account, get, g.trade.market.now / 72000) }
+    }
+}
+
+/// Every second: sites come into view, guards get angry, and the runner gets on.
+fn crime_second(mut g: Game, player: u32, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    if dim == 0 && g.lands.realm.crime.sites.len() > 0 {
+        let at = ic_realm.Spot3 { x: std.f64.floor(x).to_i64(), y: std.f64.floor(y).to_i64(), z: std.f64.floor(z).to_i64() }
+        let d = g.lands.realm.stash_walk(g.lands.t, key, at, g.lands.realm.now)
+        let line = crime_deal(mut g, player, key, d)
+        if line != "" { let _ = ic_host.tell(player, line) }
+    }
+    if dim == 0 {
+        let at = ic_realm.Spot3 { x: std.f64.floor(x).to_i64(), y: std.f64.floor(y).to_i64(), z: std.f64.floor(z).to_i64() }
+        for line in g.lands.realm.syndicate_walk(key, at) { let _ = ic_host.tell(player, line) }
+    }
+    // Goods given to a dead player would be lost.
+    if !g.lands.realm.crime.trips.any({ t => t.player == key }) || ic_host.vitals(player).health <= 0.0 { return }
+    let room: i64 = 0
+    for s in 0..36u16 { if ic_host.player_stack_get(player, s).count == 0 { room += 1 } }
+    let mine = couriers(g, key)
+    let d = g.lands.realm.runner_step(g.lands.t, mut g.trade.market, key, mine, SECOND, room, market_day(g))
+    for c in mine { if !g.lands.realm.crime.trips.any({ t => t.hire == c.hire }) { g.work.courier_home(c.hire, ic_work.RUN_FENCE) } }
+    let line = crime_deal(mut g, player, key, d)
+    if line != "" { let _ = ic_host.tell(player, line) }
+}

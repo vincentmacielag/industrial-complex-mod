@@ -1,0 +1,108 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn pc_spot(x: f64, z: f64) -> CarSpot { CarSpot { x: x, y: 64.0, z: z, yaw: 90.0, kind: "car_sedan", paint: 3, fuel: 0.5 } }
+
+test "every parking place of the nations world has a car the garage knows" {
+    let (park, g) = (CarPark.new(), Garage.new())
+    assert park.spots.len() == 934
+    for s in park.spots {
+        assert s.kind.starts_with("car_") && g.m.t.ids[g.m.t.profile_id(s.kind).to_u64()] == s.kind
+        assert s.fuel >= 0.3 && s.fuel < 0.8 && s.paint < PAINTS && s.yaw % 90.0 == 0.0
+    }
+}
+
+test "every vehicle our tables and code name is one the garage knows, and a wrong name is told once" {
+    let g = Garage.new()
+    let names: Vec<str> = [TRUCK.clone(), ROVER.clone(), FREIGHTER.clone(), "tank", "apc", "pickup_truck", "helicopter", "attack_helicopter", "fighter_jet"]
+    // waves and what they leave, camps, desert places, shops and shipyards
+    for file in ["war/waves.tsv", "war/salvage.tsv"] {
+        let t = ic_core.Table.parse(war_table(file))
+        assert t.len() > 0
+        for r in 0..t.len() { names.push(t.text(r, t.col("vehicle")).to_owned()) }
+    }
+    let lands = ic_realm.Tables.read(realm_table)
+    for c in ic_realm.read_camps(lands) { for p in c.cars { names.push(p.kind.clone()) } }
+    for r in 0..lands.desert_spots.len() {
+        let kind = lands.desert_spots.text(r, 1).to_owned()
+        if !["fighter", "chicken", "goat", "sheep"].any({ k => k == kind }) { names.push(kind) }
+    }
+    for s in SHOWN { names.push(s.kind.clone()) }
+    for h in ic_sea.Sea.new().hulls { if h.keep { names.push(h.id.clone()) } }
+    assert names.len() > 100
+    for n in names { let _ = g.profile_of(n) }
+    // Those of the streets are bodies of their own.
+    for k in 0..STREET_MODELS.len() { g.long_bench(1 + k, STREET_MODELS[k].0, LongBench {}) }
+    assert g.bodiless.is_empty()
+    for _k in 0..2 { assert g.profile_of("pickup_trucks") == g.m.t.profile_id("pickup_truck") }
+    assert g.bodiless == ["pickup_trucks"]
+}
+
+test "parked cars are locked, go and come with the players, and a stolen one is missed for twenty minutes, out of sight" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        marrow.WorldWrite.fill_box(0, 94, 63, -4, 106, 63, 4, MT_STONE)
+        let day: i64 = 100
+        // north of the player, who looks south; one place has a wall across it and one is too far off
+        rt_stand(0.5, 64.0, 40.5)
+        ic_host.set_block(0, 22, 64, 0, MT_STONE)
+        // the first tick makes the list of places anew
+        rt_tick(sim, mut g, mut day)
+        g.streets.park = CarPark.of([pc_spot(0.5, 0.5), pc_spot(20.5, 0.5), pc_spot(100.5, 0.5)])
+        parked_cars_tick(mut g, 1000)
+        assert g.garage.m.len() == 1 && g.streets.park.live.len() == 1 && g.streets.park.refill[1] == 1000 + BLOCKED_TICKS && g.streets.park.refill[2] == 0
+        let v = g.garage.m.v[0]
+        assert v.extra.locked && v.look == 3 && v.x == 0.5 && v.y == 64.0 && v.z == 0.5
+        assert v.fuel == ic_move.round_f32(g.garage.m.t.fuel_cap[v.profile.to_u64()] * 0.5)
+        // nobody is near any more, then somebody is, and looks at the place
+        rt_stand(0.5, 64.0, 113.5)
+        rt_tick(sim, mut g, mut day)
+        parked_cars_tick(mut g, 1020)
+        assert g.garage.m.len() == 0 && g.streets.park.live.is_empty()
+        rt_stand(60.5, 64.0, -30.5)
+        rt_tick(sim, mut g, mut day)
+        parked_cars_tick(mut g, 1040)
+        assert g.garage.m.len() == 2 && g.streets.park.live.any({ l => l.0 == 0 })
+        // the lock of one gives way
+        let .Some((_, uid)) = g.streets.park.live.find({ l => l.0 == 0 }) else { assert "a car" == ""; return }
+        let i = g.garage.m.find(uid) ?? 99
+        assert i != 99
+        g.garage.m.v[i].extra.locked = false
+        parked_cars_tick(mut g, 2000)
+        assert !g.streets.park.live.any({ l => l.0 == 0 }) && g.garage.m.find(uid) is .Some(_)
+        g.garage.remove(mut g.scene, g.garage.m.find(uid) ?? 99)
+        // the place is known to be empty after a restart too
+        let after = Game.new()
+        assert (try rail_load(mut after, rail_save(g))).is_ok()
+        assert after.streets.park.refill[0] == 2000 + REFILL_TICKS && after.streets.park.live == g.streets.park.live
+        parked_cars_tick(mut g, 1999 + REFILL_TICKS)
+        assert !g.streets.park.live.any({ l => l.0 == 0 })
+        parked_cars_tick(mut g, 2000 + REFILL_TICKS)
+        assert !g.streets.park.live.any({ l => l.0 == 0 })
+        rt_stand(0.5, 64.0, 40.5)
+        rt_tick(sim, mut g, mut day)
+        parked_cars_tick(mut g, 2020 + REFILL_TICKS)
+        assert g.streets.park.live.any({ l => l.0 == 0 })
+    }
+}
+
+test "eight parked cars come in a second and forty at most" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        let day: i64 = 100
+        rt_stand(0.5, 64.0, 0.5)
+        rt_tick(sim, mut g, mut day)
+        g.streets.park = CarPark.of([pc_spot(-40.5 + (i % 7).to_f64() * 10.0, -24.5 + (i / 7).to_f64() * 6.0) for i in 0..49i64])
+        for second in 1..8u64 {
+            parked_cars_tick(mut g, 1000 + second.to_i64() * 20)
+            assert g.streets.park.live.len() == std.num.min(second * 8, 40)
+        }
+    }
+}

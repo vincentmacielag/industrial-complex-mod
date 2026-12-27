@@ -1,0 +1,169 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Bank vaults, secured crates, tills and breaching charges, and what is inside them.
+
+pub const DRILL_TICKS: i32 = 1800
+pub const CUT_TICKS: i32 = 100
+pub const CHARGE_FUSE: i64 = 80
+// blocks a charge broke come back after 10 minutes
+pub const REBUILD_TICKS: i64 = 12000
+pub const RESTOCK_TICKS: i64 = 36000
+
+@derive(Copy, Eq)
+pub enum Stash { Cargo, CashCrate, CashShelf, GoldShelf, Bonds, Jewels }
+
+pub struct LootStack {
+    pub item: str
+    pub count: i32
+    // dollars of one item for the fence; 0 is ordinary cargo
+    pub worth: i64
+}
+
+const CARGO: [(str, u64, u64); 16] = [
+    ("steel_ingot", 6, 16), ("aluminum_ingot", 6, 14), ("titanium_ingot", 3, 8), ("nickel_ingot", 4, 10),
+    ("inconel_ingot", 2, 6), ("steel_plate", 4, 10), ("aluminum_plate", 4, 10), ("titanium_plate", 2, 6),
+    ("circuit_board", 1, 3), ("wiring_harness", 1, 3), ("battery_pack", 1, 2), ("carbide_insert", 2, 6),
+    ("precision_kit", 1, 1), ("spring_kit", 1, 3), ("bracket", 2, 6), ("gear", 2, 5),
+]
+
+priv fn LegacyRng.between(mut rng: LegacyRng, low: u64, high: u64) -> u64 {
+    low + rng.next_int(high - low + 1)
+}
+
+priv fn add_cash(mut out: Vec<LootStack>, worth: u64) {
+    out.push(LootStack { item: "cash_bundle", count: 1, worth: worth.to_i64() })
+}
+
+priv fn add_jewels(mut out: Vec<LootStack>, mut rng: LegacyRng, low: u64, high: u64) {
+    let counts: [i32; 4] = [0; 4]
+    for _ in 0..rng.between(low, high) {
+        let roll = rng.next_float()
+        let kind: u64 = if roll < 0.30 { 0 } else if roll < 0.55 { 1 } else if roll < 0.80 { 2 } else { 3 }
+        counts[kind] += 1
+    }
+    let items: [(str, i64); 4] = [("jewel_ring", 1800), ("jewel_watch", 2400), ("jewel_necklace", 3200), ("jewel_gem", 5000)]
+    for i in 0..4u64 {
+        if counts[i] > 0 { out.push(LootStack { item: items[i].0.clone(), count: counts[i], worth: items[i].1 }) }
+    }
+}
+
+pub fn Stash.roll(stash: Stash, mut rng: LegacyRng) -> Vec<LootStack> {
+    let out: Vec<LootStack> = []
+    match stash {
+        .Cargo => {
+            for _ in 0..rng.between(4, 6) {
+                let pick = rng.next_int(16)
+                let count = rng.between(CARGO[pick].1, CARGO[pick].2)
+                out.push(LootStack { item: CARGO[pick].0.clone(), count: count.to_i32(), worth: 0 })
+            }
+            if rng.next_float() < 0.4 { add_cash(mut out, rng.between(400, 1200)) }
+        },
+        .CashCrate => {
+            for _ in 0..rng.between(4, 7) { add_cash(mut out, rng.between(4000, 9000)) }
+            if rng.next_float() < 0.40 { out.push(LootStack { item: "gold_bar", count: 1, worth: 8000 }) }
+            if rng.next_float() < 0.30 { add_jewels(mut out, mut rng, 1, 3) }
+        },
+        .CashShelf => {
+            for _ in 0..rng.between(6, 8) { add_cash(mut out, rng.between(8000, 16000)) }
+            add_jewels(mut out, mut rng, 1, 3)
+        },
+        .GoldShelf => {
+            out.push(LootStack { item: "gold_bar", count: rng.between(4, 8).to_i32(), worth: 8000 })
+            add_jewels(mut out, mut rng, 1, 3)
+        },
+        .Bonds => out.push(LootStack { item: "bearer_bond", count: rng.between(3, 5).to_i32(), worth: 15000 }),
+        .Jewels => add_jewels(mut out, mut rng, 6, 10),
+    }
+    out
+}
+
+// Cash of one bank till, in two or three bundles.
+pub fn roll_till(mut rng: LegacyRng) -> Vec<LootStack> {
+    let left = 2000 + rng.next_int(4001)
+    let bundles = 2 + rng.next_int(2)
+    let out: Vec<LootStack> = []
+    for i in 0..bundles {
+        let share = if i + 1 == bundles { left } else { left / (bundles - i) }
+        left -= share
+        add_cash(mut out, share)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Vault {
+    pub open: bool
+    pub drilling: bool
+    // drill ticks done
+    pub progress: i32
+    pub opened_at: i64
+}
+
+@derive(Copy, Eq)
+pub enum VaultEvent { Nothing, Tampering, Alarm, AlarmAndTampering, Opened, Closed }
+
+pub fn Vault.new() -> Vault {
+    Vault { open: false, drilling: false, progress: 0, opened_at: 0 }
+}
+
+pub fn Vault.percent(vault: Vault) -> i32 {
+    std.num.min(100, vault.progress * 100 / DRILL_TICKS)
+}
+
+pub fn Vault.unlock(mut vault: Vault, now: i64) {
+    vault.open = true
+    vault.drilling = false
+    vault.opened_at = now
+}
+
+// A breaching charge cuts half the door; true when that opened it.
+pub fn Vault.breach(mut vault: Vault, now: i64) -> bool {
+    if vault.open { return false }
+    vault.progress += DRILL_TICKS / 2 + 1
+    if vault.progress >= DRILL_TICKS { vault.unlock(now) }
+    vault.open
+}
+
+// `guards` are the guards at the drill, each undoing one tick; `empty` is nobody left inside.
+pub fn Vault.tick(mut vault: Vault, now: i64, guards: () -> i32, empty: () -> bool) -> VaultEvent {
+    if vault.open {
+        if now < vault.opened_at + RESTOCK_TICKS || !empty() { return .Nothing }
+        vault = Vault.new()
+        return .Closed
+    }
+    if !vault.drilling { return .Nothing }
+    let tamper = guards()
+    vault.progress = std.num.max(0, vault.progress + 1 - tamper)
+    if vault.progress >= DRILL_TICKS {
+        vault.unlock(now)
+        return .Opened
+    }
+    let alarm = now % 600 == 0 && vault.progress > 0
+    let warn = tamper > 0 && now % 100 == 0
+    if alarm && warn { .AlarmAndTampering } else if alarm { .Alarm } else if warn { .Tampering } else { .Nothing }
+}
+
+@derive(Copy)
+pub struct Charge {
+    pub at: Spot
+    pub face_x: i32
+    pub face_y: i32
+    pub face_z: i32
+    pub due: i64
+    pub by: u64
+}
+
+@derive(Copy, Eq)
+pub enum ChargeEvent { Quiet, Beep, Blast }
+
+pub fn Charge.tick(charge: Charge, now: i64) -> ChargeEvent {
+    let left = charge.due - now
+    if left <= 0 { return .Blast }
+    let every = if left > 40 { 20 } else if left > 20 { 10 } else { 4 }
+    if left % every == 0 { .Beep } else { .Quiet }
+}
+
+pub fn Charge.center(charge: Charge) -> Vec3 {
+    vec3(charge.at.x.to_f64() + 0.5 + charge.face_x.to_f64() * 0.55, charge.at.y.to_f64() + 0.5 + charge.face_y.to_f64() * 0.55,
+        charge.at.z.to_f64() + 0.5 + charge.face_z.to_f64() * 0.55)
+}

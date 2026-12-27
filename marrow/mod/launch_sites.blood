@@ -1,0 +1,98 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Launch sites of companies. The world generator puts them up without telling anybody, so chunks are looked at as they
+// load. A site is turned one of four ways round the middle of its first chunk, so its mount can only stand in four
+// columns of any chunk, and its pad lies a fixed way off.
+
+const LAUNCH_COMPANY: str = "Orbital Launch Services"
+/// Column of the mount in its chunk (x, z), then where the pad lies from it: unturned, a quarter, a half, three quarters.
+const LAUNCH_TURNS: [(i32, i32, i32, i32); 4] = [(8, 0, -38, 23), (15, 8, -23, -38), (7, 15, 38, -23), (0, 7, 23, 38)]
+const WORLD_TALL: u32 = 384
+/// The original fits a site out when a player comes this near; until then no rocket stands there.
+const LAUNCH_WAKES: i64 = 300
+/// Chunks looked at in one tick.
+const LOOKS: u64 = 8
+
+@derive(Copy, Eq)
+enum LaunchBlock { Other, Mount, Pad }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Spot { pub x: i64, pub y: i64, pub z: i64 }
+
+@derive(Eq, bind.Pack)
+pub struct LaunchSite { pub company: str, pub mount: Spot, pub pad: Spot }
+
+pub struct LaunchSites {
+    /// Every site ever seen, saved: each is handed on once in the life of a world.
+    pub known: Vec<LaunchSite>
+    /// Chunks that loaded and were not looked at yet; `Game.build_map` adds them.
+    pub fresh: Vec<(i32, i32)>
+    /// Mounts whose pad lies in a chunk that is not here yet, with the turn they stand in.
+    waiting: Vec<(Spot, u64)>
+    /// What the block states met so far are.
+    kinds: Map<u32, LaunchBlock>
+}
+
+fn LaunchSites.new() -> LaunchSites { LaunchSites { known: [], fresh: [], waiting: [], kinds: Map.new() } }
+
+fn LaunchSites.kind(mut l: LaunchSites, state: u32) -> LaunchBlock needs { marrow.WorldRead } {
+    if l.kinds.lookup(state) is .Some(known) { return known }
+    let name: [u8; 24] = [0; 24]
+    let long = std.num.min(std.num.max(marrow.WorldRead.block_state_name(state, mut name), 0).to_u64(), 24)
+    let text = std.text.from_utf8_slice(name[0..long]) ?? ""
+    let kind: LaunchBlock = if text.starts_with("indcomplex:launch_mount") { .Mount } else if text.starts_with("indcomplex:landing_pad") { .Pad } else { .Other }
+    l.kinds.insert(state, kind)
+    kind
+}
+
+/// Looks for a mount in a chunk that loaded.
+fn LaunchSites.look(mut l: LaunchSites, cx: i32, cz: i32) needs { marrow.WorldRead } {
+    let column: [u32; 384] = [0; 384]
+    for turn in 0..LAUNCH_TURNS.len() {
+        let x = cx * 16 + LAUNCH_TURNS[turn].0
+        let z = cz * 16 + LAUNCH_TURNS[turn].1
+        if marrow.WorldRead.get_blocks(0, x, WORLD_FLOOR, z, 1, WORLD_TALL, 1, mut column) != WORLD_TALL { return }
+        for y in 0..column.len() {
+            if column[y] == 0 || l.kind(column[y]) != .Mount { continue }
+            let mount = Spot { x: x.to_i64(), y: y.to_i64() + WORLD_FLOOR.to_i64(), z: z.to_i64() }
+            let met = l.known.any({ s => s.mount == mount }) || l.waiting.any({ w => w.0 == mount })
+            if !met { l.waiting.push((mount, turn)) }
+        }
+    }
+}
+
+/// The sites that a player has come near to and that are not known yet.
+fn LaunchSites.found(mut l: LaunchSites, built: MapBuild, crowd: Crowd) -> Vec<LaunchSite> needs { marrow.WorldRead } {
+    for _i in 0..LOOKS {
+        if l.fresh.is_empty() { break }
+        let (cx, cz) = l.fresh.pop() ?? (0, 0)
+        l.look(cx, cz)
+    }
+    let out: Vec<LaunchSite> = []
+    let still: Vec<(Spot, u64)> = []
+    for (mount, turn) in std.mem.take(mut l.waiting) {
+        let pad = Spot { x: mount.x + LAUNCH_TURNS[turn].2.to_i64(), y: mount.y, z: mount.z + LAUNCH_TURNS[turn].3.to_i64() }
+        // Gone again before its pad came: it is met anew when its chunk loads.
+        if !marrow.WorldRead.is_loaded(0, (mount.x >> 4).to_i32(), (mount.z >> 4).to_i32()) { continue }
+        if !marrow.WorldRead.is_loaded(0, (pad.x >> 4).to_i32(), (pad.z >> 4).to_i32()) { still.push((mount, turn))
+            continue
+        }
+        let come = false
+        for i in 0..crowd.count {
+            let (dx, dz) = (crowd.xs[i] - mount.x, crowd.zs[i] - mount.z)
+            if crowd.dims[i] == 0 && dx * dx + dz * dz <= LAUNCH_WAKES * LAUNCH_WAKES { come = true }
+        }
+        if !come {
+            still.push((mount, turn))
+            continue
+        }
+        if l.kind(marrow.WorldRead.get_block(0, pad.x.to_i32(), pad.y.to_i32(), pad.z.to_i32())) != .Pad {
+            // Its chunk may be built after that of the mount. Else it is somebody's own mount that happens to stand in such a column.
+            if built.is_unbuilt((pad.x >> 4).to_i32(), (pad.z >> 4).to_i32()) { still.push((mount, turn)) }
+            continue
+        }
+        out.push(LaunchSite { company: LAUNCH_COMPANY, mount: mount, pad: pad })
+    }
+    l.waiting = still
+    out
+}

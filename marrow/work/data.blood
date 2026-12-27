@@ -1,0 +1,842 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Positions and table rows are plain values; loading keeps the original numbers as-is.
+@derive(Copy, Eq, Hash, bind.Pack)
+pub struct Pos {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64
+}
+
+pub fn Pos.new(x: i64, y: i64, z: i64) -> Pos {
+    Pos { x: x, y: y, z: z }
+}
+
+pub fn Pos.dist_sqr(a: Pos, b: Pos) -> i64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn Pos.offset(pos: Pos, dx: i64, dy: i64, dz: i64) -> Pos {
+    Pos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+}
+
+pub struct Items {
+    pub ids: Vec<str>,
+    /// What the game knows each item by, see ic_ui.item_id.
+    pub hashes: Vec<u64>,
+    pub names: Vec<str>,
+    pub max_stack: Vec<u32>,
+    pub map: Map<str, u32>,
+    pub is_insert: Vec<bool>,
+    pub ins_lvl: Vec<u8>,
+    // Cycles or points of wear an insert or end mill lasts.
+    pub ins_dur: Vec<u16>,
+    // 0 for no upgrade, else 1 + its place in UPGRADE_ROLES.
+    pub upgrade: Vec<u8>,
+    // Medicine and chips: the quality lab leaves them alone.
+    pub unmeasured: Vec<bool>,
+    pub burn: Vec<u32>,
+    // What is left when it burns as furnace fuel, such as an empty bucket.
+    pub remainder: Vec<u32>,
+}
+
+pub const UPGRADE_ROLES: [str; 10] = [
+    "spindle_1", "spindle_2", "spindle_3", "coolant", "automation",
+    "precision", "vise", "chuck", "collet", "end_mill",
+]
+
+pub fn Items.new() -> Items {
+    Items {
+        ids: [""], hashes: [0], names: [""], max_stack: [0], map: Map.new(), is_insert: [false], ins_lvl: [0],
+        ins_dur: [0], upgrade: [0], unmeasured: [false], burn: [0], remainder: [0],
+    }
+}
+
+// Item ids are interned once; parallel vectors hold stack size and what the item does here.
+pub fn Items.intern(mut items: Items, id: str, name: str, max: u32) -> u32 {
+    if items.map.lookup_str(id) is .Some(existing) {
+        return existing
+    }
+    let idx = items.ids.len().to_u32()
+    items.ids.push(id.clone())
+    items.hashes.push(ic_ui.item_id(if id.contains(":") { id } else { "indcomplex:${id}" }))
+    items.names.push(if name.len() > 0 { name.clone() } else { id.clone() })
+    items.max_stack.push(if max == 0 {
+        64
+    } else {
+        max
+    })
+    items.map.insert(id.clone(), idx)
+    items.is_insert.push(false)
+    items.ins_lvl.push(0)
+    items.ins_dur.push(0)
+    items.upgrade.push(0)
+    items.unmeasured.push(false)
+    items.burn.push(0)
+    items.remainder.push(0)
+    idx
+}
+
+/// Takes in an item of the game that no table of ours names, so that storage holds it too.
+pub fn Tables.learn(mut t: Tables, id: str, max: u32) {
+    let at = t.items.map.lookup_str(id) ?? 0
+    if at > 0 && at.to_u64() < t.makers.len() { return }
+    let path = id.split(":")
+    let name = nice_nation(path[path.len() - 1])
+    if at == 0 { at = t.items.intern(id, name, max) }
+    t.items.names[at.to_u64()] = name
+    t.items.max_stack[at.to_u64()] = max
+    while t.makers.len() <= at.to_u64() { t.makers.push([]) }
+}
+
+pub fn Items.id(items: Items, id: str) -> u32 {
+    items.map.lookup_str(id) ?? 0
+}
+
+pub fn Items.name(items: Items, id: u32) -> str {
+    if id.to_u64() < items.names.len() {
+        items.names[id.to_u64()].clone()
+    } else {
+        "?"
+    }
+}
+
+pub struct JobInput {
+    pub count: u32,
+    pub alts: Vec<u32>,
+    pub inspected: bool,
+}
+
+pub struct JobDef {
+    pub id: str,
+    pub output: u32,
+    pub out_count: u32,
+    pub kind: str,
+    pub min_tier: u8,
+    pub ticks: u32,
+    pub metal: str,
+    pub graded: bool,
+    pub insert_level: u8,
+    pub size: u8,
+    // Marks a clean room or test step puts on the part by itself; grade -1 for none.
+    pub mark_grade: i8,
+    pub mark_inspected: bool,
+    pub skill: u8,
+    /// The medicine that this job packs or tests a lot of; empty for every other job.
+    pub lot: str,
+    pub inputs: Vec<JobInput>,
+    pub only: Vec<str>,
+}
+
+/// What a thing that stands in the world does, from the tables and never from id text.
+@derive(Copy, Eq)
+pub enum Role { Machine, Smelter, Generator, Store, Cnc, Belt, Arm, Tank, Pump, Refinery, Battery, Light, Switch, Panel, Node }
+
+pub const ROLES: [Role; 15] = [.Machine, .Smelter, .Generator, .Store, .Cnc, .Belt, .Arm, .Tank, .Pump, .Refinery, .Battery, .Light, .Switch, .Panel, .Node]
+
+const ROLE_NAMES: [str; 15] = ["machine", "smelter", "generator", "store", "cnc", "belt", "arm", "tank", "pump", "refinery", "battery", "light", "switch", "panel", "node"]
+
+pub struct MachineDef {
+    pub id: str,
+    pub display: str,
+    pub kind: str,
+    pub role: Role,
+    pub slots: u64,
+    pub smelt_kind: u8,
+    pub tier: u8,
+    pub w: u8,
+    pub d: u8,
+    pub h: u8,
+    pub speed: f64,
+    pub price: i64,
+    pub batch: u8,
+    pub max_size: u8,
+    pub size_aware: bool,
+    pub has_item: bool,
+    pub catalog: bool,
+    pub feed: bool,
+    pub lab: bool,
+    pub clean: bool,
+    pub needs_power: bool,
+    pub weld_crew: bool,
+    pub tech_crew: bool,
+    pub lot_rank: u8,
+    pub lot_text: str,
+    pub family: str,
+    pub best_at: str,
+    pub power_kw: f64,
+    pub jobs: Vec<u32>,
+}
+
+pub struct BrandDef {
+    pub id: str,
+    pub display: str,
+    pub line: str,
+    pub best_at: str,
+    pub weak_at: str,
+    pub body_color: i64,
+    pub accent: i64,
+    pub price_mult: f64,
+    pub speed: f64,
+    pub hard_speed: f64,
+    pub small_speed: f64,
+    pub large_speed: f64,
+    pub batch_mult: f64,
+    pub wear: f64,
+    pub worse: f64,
+    pub better: f64,
+    pub power_mult: f64,
+    pub hard_wear: f64,
+}
+
+// One choice for one slot of a machine put together on the build bench.
+pub struct BuildPart {
+    pub id: str,
+    pub slot: str,
+    pub name: str,
+    pub speed: f64,
+    pub better: f64,
+    pub worse: f64,
+}
+
+pub struct BuildFrame {
+    pub machine: u32,
+    pub counts: Vec<u32>,
+}
+
+@derive(Copy)
+pub struct Fuel {
+    pub item: u32,
+    pub ticks: i64,
+}
+
+pub struct GenDef {
+    pub id: u8,
+    pub machine_id: str,
+    pub title: str,
+    pub range: i64,
+    pub cap: i64,
+    pub free: bool,
+    pub litre_ticks: i64,
+    pub fuel_text: str,
+    // Furnace fuels times this; the listed fuels have a value of their own.
+    pub vanilla_mult: i64,
+    pub own: Vec<Fuel>,
+    pub water: bool,
+    pub wears: bool,
+    pub kit: str,
+}
+
+
+pub struct RobotDef {
+    pub id: str,
+    pub display: str,
+    pub speed: f64,
+    pub carry_slots: u32,
+    pub max_machines: u32,
+    pub battery_max: i32,
+    pub work_delay: u16,
+}
+
+pub struct FamDef {
+    pub id: str,
+    pub name: str,
+    pub tier: u8,
+    pub blanks: u32,
+    pub resist: u32,
+    pub gas: u32,
+    pub targets: u32,
+    pub lead_item: str,
+    pub lead_count: u32,
+    pub wire_item: str,
+    pub wire_count: u32,
+    pub chips_out: u32,
+    pub chip_price: i64,
+    pub secs: [u32; 6],
+}
+
+pub struct SmeltDef {
+    pub id: str,
+    pub kind: u8,
+    pub output: u32,
+    pub count: u32,
+    pub ticks: i64,
+    // Research project that opens this alloy, or empty.
+    pub research: str,
+    pub inputs: Vec<JobInput>,
+}
+
+pub struct Tables {
+    pub items: Items,
+    pub jobs: Vec<JobDef>,
+    pub job_map: Map<str, u32>,
+    pub machines: Vec<MachineDef>,
+    pub machine_map: Map<str, u32>,
+    pub brands: Vec<BrandDef>,
+    pub brand_map: Map<str, u8>,
+    pub build_parts: Vec<BuildPart>,
+    pub build_frames: Vec<BuildFrame>,
+    pub gens: Vec<GenDef>,
+    pub gen_map: Map<str, u8>,
+    pub robots: Vec<RobotDef>,
+    pub families: Vec<FamDef>,
+    pub tools_t: ic_core.Table,
+    pub wiz_t: ic_core.Table,
+    pub font_t: ic_core.Table,
+    pub biomes_t: ic_core.Table,
+    pub oil_plots: ic_core.Table,
+    pub oil_spots: ic_core.Table,
+    pub smelts: Vec<SmeltDef>,
+    pub smelt_batch: [u32; 3],
+    pub smelt_heat: [i64; 3],
+    pub chip_supply_t: ic_core.Table,
+    pub meds_t: ic_core.Table,
+    /// What machines of a kind made before 0.3 and others make now.
+    pub moved_t: ic_core.Table,
+    pub kits_t: ic_core.Table,
+    pub kit_plan_t: ic_core.Table,
+    pub wear_on: bool,
+    pub service_ticks: i64,
+    /// The jobs that give each item, best first.
+    pub makers: Vec<Vec<u32>>,
+    /// Per item: 2 a chip, 1 something every job of which uses one, 0 the rest.
+    pub chips: Vec<u8>,
+}
+
+/// See `Tables.chips`.
+fn chip_goods(t: Tables) -> Vec<u8> {
+    let n = t.items.ids.len()
+    let out = Vec.filled<u8>(n, 0)
+    for j in t.jobs { if j.kind == "PACK" && j.mark_grade >= 0 { out[j.output.to_u64()] = 2 } }
+    let more = true
+    while more {
+        more = false
+        // 1: every job so far uses a chip, 2: one does not.
+        let made = Vec.filled<u8>(n, 0)
+        for j in t.jobs {
+            let uses = false
+            for inp in j.inputs { if out[inp.alts[0].to_u64()] > 0 { uses = true } }
+            if !uses { made[j.output.to_u64()] = 2 } else if made[j.output.to_u64()] == 0 { made[j.output.to_u64()] = 1 }
+        }
+        for i in 0..n {
+            if made[i] == 1 && out[i] == 0 {
+                out[i] = 1
+                more = true
+            }
+        }
+    }
+    out
+}
+
+pub fn Tables.chip_kind(t: Tables, item: u32) -> u8 { if item.to_u64() < t.chips.len() { t.chips[item.to_u64()] } else { 0 } }
+
+fn int_value(tables: ic_core.Table, r: u64, column: str) -> i64 {
+    tables.int(r, tables.col(column))
+}
+
+fn num_value(tables: ic_core.Table, r: u64, column: str) -> f64 {
+    tables.num(r, tables.col(column))
+}
+
+// The original's 32 bit numbers, read back to the same bits.
+fn f32_value(tables: ic_core.Table, r: u64, column: str) -> f64 {
+    f32r(tables.num(r, tables.col(column)))
+}
+
+fn text_value(tables: ic_core.Table, r: u64, column: str) -> str {
+    tables.text(r, tables.col(column)).clone()
+}
+
+fn bool_value(tables: ic_core.Table, r: u64, column: str) -> bool {
+    let text = tables.text(r, tables.col(column))
+    text == "true" || text == "yes"
+}
+
+// "count*item[/alt...][+inspected]|..."; each alternative is interned as an item id.
+fn parse_job_inputs(mut items: Items, spec: str) -> Vec<JobInput> {
+    let out: Vec<JobInput> = []
+    for part in spec.split("|") {
+        if part.len() == 0 {
+            continue
+        }
+        let star = part.find("*") ?? 0
+        let end = part.find("+") ?? part.len()
+        let alts: Vec<u32> = []
+        let names = part[star + 1..end].clone()
+        for alt_name in names.split("/") {
+            if alt_name.len() > 0 {
+                alts.push(items.intern(alt_name, alt_name, 64))
+            }
+        }
+        if alts.len() > 0 {
+            out.push(JobInput {
+                count: (std.num.parse_i64(part[0..star]) ?? 1).to_u32(), alts: alts, inspected: end < part.len()
+            })
+        }
+    }
+    out
+}
+
+const TABLE_FILES: [str; 28] = [
+    "registry/vanilla_names.tsv", "registry/items.tsv", "registry/prices.tsv", "machines/machines.tsv", "machines/devices.tsv", "machines/jobs.tsv",
+    "machines/brands.tsv", "machines/item_roles.tsv", "machines/build_parts.tsv", "machines/build_frames.tsv", "machines/moved.tsv",
+    "machines/smelters.tsv", "machines/smelting.tsv", "machines/tools.tsv", "machines/wizard_templates.tsv",
+    "machines/font.tsv", "energy/generators.tsv", "energy/fuels.tsv",
+    "energy/oil_biomes.tsv", "energy/oil_plots.tsv", "energy/oil_spots.tsv", "energy/wear.tsv", "automation/robots.tsv",
+    "automation/chip_families.tsv", "automation/chip_supplies.tsv", "materials/meds.tsv", "materials/kits.tsv", "materials/kit_plan.tsv",
+]
+
+fn read_table(files: Map<str, str>, rel: str) -> ic_core.Table fails { std.Malformed } {
+    if files.lookup_str(rel) is .Some(text) {
+        ic_core.Table.parse(text)
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+}
+
+fn split_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.split("|") {
+        if x.len() > 0 {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+pub fn Tables.load(root: str) -> Tables needs { std.sys.Fs }
+fails { std.sys.IoError, std.Malformed } {
+    let files: Map<str, str> = Map.new()
+    for rel in TABLE_FILES {
+        files.insert(rel.clone(), std.sys.Fs.read_text("${root}/${rel}")?)
+    }
+    Tables.parse(files, [])?
+}
+
+// Table text loader for hosts without filesystem access (the mod embeds every table as text).
+// `first` are items that must have these numbers, see names.blood.
+pub fn Tables.load_text(read: (str) -> str, first: [str]) -> Tables {
+    let files: Map<str, str> = Map.new()
+    for rel in TABLE_FILES {
+        files.insert(rel.clone(), read(rel))
+    }
+    Tables.parse(files, first) ?? Tables.empty()
+}
+
+pub fn Tables.empty() -> Tables {
+    let none = ic_core.Table.parse("")
+    Tables {
+        items: Items.new(),
+        jobs: [], job_map: Map.new(),
+        machines: [], machine_map: Map.new(),
+        brands: [], brand_map: Map.new(),
+        build_parts: [], build_frames: [],
+        gens: [], gen_map: Map.new(),
+        robots: [], families: [],
+        tools_t: none.clone(), wiz_t: none.clone(), font_t: none.clone(), biomes_t: none.clone(), oil_plots: none.clone(), oil_spots: none.clone(),
+        smelts: [], smelt_batch: [16, 32, 16], smelt_heat: [220, 150, 340],
+        chip_supply_t: none.clone(), meds_t: none.clone(), moved_t: none.clone(), kits_t: none.clone(), kit_plan_t: none.clone(), wear_on: false, service_ticks: 0,
+        makers: [], chips: [],
+    }
+}
+
+fn parse_size(s: str) -> u8 {
+    if s == "S" {
+        0
+    } else if s == "L" {
+        2
+    } else if s == "XL" {
+        3
+    } else {
+        1
+    }
+}
+
+fn smelt_kind_of(name: str) -> u8 {
+    if name == "CRUCIBLE" {
+        0
+    } else if name == "ARC" {
+        1
+    } else {
+        2
+    }
+}
+
+fn load_items(mut items: Items, files: Map<str, str>) fails { std.Malformed } {
+    let rows = read_table(files, "registry/items.tsv")?
+    for r in 0..rows.len() {
+        let id = text_value(rows, r, "id")
+        let i = items.intern(id, id, 64).to_u64()
+        let name = text_value(rows, r, "name")
+        if name.len() > 0 {
+            items.names[i] = name
+        }
+        let most = int_value(rows, r, "stack").to_u32()
+        if most > 0 {
+            items.max_stack[i] = most
+        }
+    }
+    let roles = read_table(files, "machines/item_roles.tsv")?
+    for r in 0..roles.len() {
+        let id = text_value(roles, r, "id")
+        let role = text_value(roles, r, "role")
+        let idx = items.intern(id, id, 1).to_u64()
+        items.ins_dur[idx] = int_value(roles, r, "durability").to_u16()
+        if role == "insert" {
+            items.is_insert[idx] = true
+            items.ins_lvl[idx] = int_value(roles, r, "level").to_u8()
+        } else if role == "unmeasured" {
+            items.unmeasured[idx] = true
+        }
+        for i in 0..UPGRADE_ROLES.len() {
+            if role == UPGRADE_ROLES[i] {
+                items.upgrade[idx] = i.to_u8() + 1
+            }
+        }
+    }
+    let fuels = read_table(files, "energy/fuels.tsv")?
+    for r in 0..fuels.len() {
+        let id = text_value(fuels, r, "id")
+        let left = text_value(fuels, r, "remainder")
+        let idx = items.intern(id, id, 64).to_u64()
+        items.burn[idx] = int_value(fuels, r, "burn").to_u32()
+        if left.len() > 0 {
+            items.remainder[idx] = items.intern(left, left, 64)
+        }
+    }
+    let _ = items.intern("minecraft:water_bucket", "Water Bucket", 1)
+    for (id, name) in MINE_GOODS { let _ = items.intern("minecraft:$id", name, 64) }
+}
+
+/// What mines give and no machine asks for, so that a part bin takes it too, and blocks the desktop CNC cuts.
+const MINE_GOODS: [(str, str); 15] = [("iron_block", "Block of Iron"), ("copper_block", "Block of Copper"), ("coal", "Coal"), ("diamond", "Diamond"), ("lapis_lazuli", "Lapis Lazuli"), ("redstone", "Redstone Dust"), ("raw_iron", "Raw Iron"),
+    ("raw_copper", "Raw Copper"), ("raw_gold", "Raw Gold"), ("cobblestone", "Cobblestone"), ("cobbled_deepslate", "Cobbled Deepslate"), ("basalt", "Basalt"), ("calcite", "Calcite"),
+    ("granite", "Granite"), ("sandstone", "Sandstone")]
+
+fn lot_of(job: str) -> str {
+    for start in ["lab_pack_", "lab_release_"] {
+        if job.starts_with(start) { return job[start.len()..job.len()].clone() }
+    }
+    ""
+}
+
+fn load_jobs(mut t: Tables, rows: ic_core.Table) {
+    for r in 0..rows.len() {
+        let id = text_value(rows, r, "id")
+        let output = text_value(rows, r, "output")
+        let grade = text_value(rows, r, "mark_grade")
+        let lot = lot_of(id)
+        t.job_map.insert(id.clone(), t.jobs.len().to_u32())
+        t.jobs.push(JobDef {
+            id: id,
+            output: t.items.intern(output, output, 64),
+            out_count: int_value(rows, r, "count").to_u32(),
+            kind: text_value(rows, r, "kind"),
+            min_tier: int_value(rows, r, "tier").to_u8(),
+            ticks: int_value(rows, r, "ticks").to_u32(),
+            metal: text_value(rows, r, "metal"),
+            graded: bool_value(rows, r, "graded"),
+            insert_level: int_value(rows, r, "insert").to_u8(),
+            size: parse_size(text_value(rows, r, "size")),
+            mark_grade: (std.num.parse_i64(grade) ?? -1).to_i8(),
+            mark_inspected: bool_value(rows, r, "mark_inspected"),
+            skill: int_value(rows, r, "skill").to_u8(),
+            lot: lot,
+            inputs: parse_job_inputs(mut t.items, text_value(rows, r, "inputs")),
+            only: split_list(text_value(rows, r, "only")),
+        })
+    }
+}
+
+fn MachineDef.plain(id: str) -> MachineDef {
+    MachineDef {
+        id: id.clone(), display: "", kind: "", role: .Machine, slots: 0, smelt_kind: 0, tier: 1, w: 1, d: 1, h: 1,
+        speed: 1.0, price: 0, batch: 1, max_size: 0, size_aware: false, has_item: true, catalog: false, feed: false,
+        lab: false, clean: false, needs_power: false, weld_crew: false, tech_crew: false, lot_rank: 0, lot_text: "",
+        family: "", best_at: "", power_kw: 0.0, jobs: [],
+    }
+}
+
+// Everything that stands in the world and is no production machine; a row for one of those only gives it its role.
+fn load_devices(mut t: Tables, rows: ic_core.Table) {
+    for r in 0..rows.len() {
+        let id = text_value(rows, r, "id")
+        if !t.machine_map.contains(id) {
+            let def = MachineDef.plain(id)
+            def.display = t.items.name(t.item(id))
+            def.kind = text_value(rows, r, "kind")
+            def.w = int_value(rows, r, "width").to_u8()
+            def.h = int_value(rows, r, "height").to_u8()
+            t.machine_map.insert(id.clone(), t.machines.len().to_u32())
+            t.machines.push(def)
+        }
+        let i = t.machine(id).to_u64()
+        let role = text_value(rows, r, "role")
+        for k in 0..ROLES.len() {
+            if ROLE_NAMES[k] == role {
+                t.machines[i].role = ROLES[k]
+            }
+        }
+        t.machines[i].slots = int_value(rows, r, "slots").to_u64()
+    }
+}
+
+fn load_machines(mut t: Tables, rows: ic_core.Table) {
+    for r in 0..rows.len() {
+        let id = text_value(rows, r, "id")
+        let jobs: Vec<u32> = []
+        for name in split_list(text_value(rows, r, "jobs")) {
+            if t.job_map.lookup_str(name) is .Some(job_index) {
+                jobs.push(job_index)
+            }
+        }
+        t.machine_map.insert(id.clone(), t.machines.len().to_u32())
+        t.machines.push(MachineDef {
+            lab: id == "quality_lab",
+            id: id,
+            display: text_value(rows, r, "display"),
+            kind: text_value(rows, r, "kind"),
+            role: .Machine,
+            slots: 22,
+            smelt_kind: 0,
+            tier: int_value(rows, r, "tier").to_u8(),
+            w: int_value(rows, r, "width").to_u8(),
+            d: int_value(rows, r, "depth").to_u8(),
+            h: int_value(rows, r, "height").to_u8(),
+            speed: f32_value(rows, r, "speed"),
+            price: int_value(rows, r, "price"),
+            batch: int_value(rows, r, "batch").to_u8(),
+            max_size: parse_size(text_value(rows, r, "max_size")),
+            size_aware: bool_value(rows, r, "size_aware"),
+            has_item: bool_value(rows, r, "has_item"),
+            catalog: bool_value(rows, r, "catalog"),
+            feed: bool_value(rows, r, "built_in_feed"),
+            clean: bool_value(rows, r, "clean_zone"),
+            needs_power: bool_value(rows, r, "needs_power"),
+            weld_crew: bool_value(rows, r, "weld_crew"),
+            tech_crew: bool_value(rows, r, "tech_crew"),
+            lot_rank: int_value(rows, r, "lot_rank").to_u8(),
+            lot_text: text_value(rows, r, "lot_text"),
+            family: text_value(rows, r, "family"),
+            best_at: text_value(rows, r, "best_at"),
+            power_kw: num_value(rows, r, "power_kw"),
+            jobs: jobs,
+        })
+    }
+}
+
+fn load_brands(mut t: Tables, rows: ic_core.Table) {
+    for r in 0..rows.len() {
+        let id = text_value(rows, r, "id")
+        t.brand_map.insert(id.clone(), t.brands.len().to_u8())
+        t.brands.push(BrandDef {
+            id: id,
+            display: text_value(rows, r, "display"),
+            line: text_value(rows, r, "line"),
+            best_at: text_value(rows, r, "best_at"),
+            weak_at: text_value(rows, r, "weak_at"),
+            body_color: int_value(rows, r, "body_color"),
+            accent: int_value(rows, r, "accent_color"),
+            price_mult: f32_value(rows, r, "price_mult"),
+            speed: f32_value(rows, r, "speed"),
+            hard_speed: f32_value(rows, r, "hard_speed"),
+            small_speed: f32_value(rows, r, "small_speed"),
+            large_speed: f32_value(rows, r, "large_speed"),
+            batch_mult: f32_value(rows, r, "batch_mult"),
+            wear: f32_value(rows, r, "wear"),
+            worse: f32_value(rows, r, "worse_chance"),
+            better: f32_value(rows, r, "better_chance"),
+            power_mult: f32_value(rows, r, "power_mult"),
+            hard_wear: f32_value(rows, r, "hard_wear_mult"),
+        })
+    }
+}
+
+fn load_build(mut t: Tables, parts: ic_core.Table, frames: ic_core.Table) {
+    for r in 0..parts.len() {
+        t.build_parts.push(BuildPart {
+            id: text_value(parts, r, "id"),
+            slot: text_value(parts, r, "slot"),
+            name: text_value(parts, r, "name"),
+            speed: f32_value(parts, r, "speed"),
+            better: f32_value(parts, r, "better"),
+            worse: f32_value(parts, r, "worse"),
+        })
+    }
+    for r in 0..frames.len() {
+        let counts: Vec<u32> = []
+        for n in split_list(text_value(frames, r, "counts")) {
+            counts.push((std.num.parse_i64(n) ?? 1).to_u32())
+        }
+        t.build_frames.push(BuildFrame { machine: t.machine(text_value(frames, r, "machine")), counts: counts })
+    }
+}
+
+fn load_smelting(mut t: Tables, furnaces: ic_core.Table, rows: ic_core.Table) {
+    for r in 0..furnaces.len() {
+        let kind = smelt_kind_of(text_value(furnaces, r, "kind"))
+        let machine = t.machine(text_value(furnaces, r, "machine")).to_u64()
+        t.machines[machine].role = .Smelter
+        t.machines[machine].smelt_kind = kind
+        t.smelt_batch[kind.to_u64()] = int_value(furnaces, r, "batch").to_u32()
+        t.smelt_heat[kind.to_u64()] = int_value(furnaces, r, "heat_per_unit")
+    }
+    for r in 0..rows.len() {
+        let output = text_value(rows, r, "output")
+        t.smelts.push(SmeltDef {
+            id: text_value(rows, r, "id"),
+            kind: smelt_kind_of(text_value(rows, r, "furnace")),
+            output: t.items.intern(output, output, 64),
+            count: int_value(rows, r, "count").to_u32(),
+            ticks: int_value(rows, r, "ticks"),
+            research: text_value(rows, r, "research"),
+            inputs: parse_job_inputs(mut t.items, text_value(rows, r, "inputs")),
+        })
+    }
+}
+
+// Rows are in the original's order, so the row number is the generator kind.
+fn load_generators(mut t: Tables, rows: ic_core.Table) {
+    for r in 0..rows.len() {
+        let machine_id = text_value(rows, r, "machine")
+        t.machines[t.machine(machine_id).to_u64()].role = .Generator
+        t.gen_map.insert(machine_id.clone(), r.to_u8())
+        let own: Vec<Fuel> = []
+        for fuel in parse_job_inputs(mut t.items, text_value(rows, r, "own_fuels")) {
+            own.push(Fuel { item: fuel.alts[0], ticks: fuel.count.to_i64() })
+        }
+        t.gens.push(GenDef {
+            id: r.to_u8(),
+            machine_id: machine_id,
+            title: text_value(rows, r, "title"),
+            range: int_value(rows, r, "range"),
+            cap: int_value(rows, r, "tank_ticks"),
+            free: bool_value(rows, r, "free"),
+            litre_ticks: int_value(rows, r, "litre_ticks"),
+            fuel_text: text_value(rows, r, "fuel_text"),
+            vanilla_mult: int_value(rows, r, "vanilla_mult"),
+            own: own,
+            water: bool_value(rows, r, "water"),
+            wears: bool_value(rows, r, "wears"),
+            kit: text_value(rows, r, "service_kit"),
+        })
+    }
+}
+
+// Load every TSV row into typed tables; the original prints one full row per thing.
+pub fn Tables.parse(files: Map<str, str>, first: [str]) -> Tables fails { std.Malformed } {
+    let t = Tables.empty()
+    for id in first {
+        if id.len() > 0 {
+            let _ = t.items.intern(id, id, 64)
+        }
+    }
+    load_items(mut t.items, files)?
+    load_jobs(mut t, read_table(files, "machines/jobs.tsv")?)
+    t.chips = chip_goods(t)
+    load_machines(mut t, read_table(files, "machines/machines.tsv")?)
+    load_devices(mut t, read_table(files, "machines/devices.tsv")?)
+    load_brands(mut t, read_table(files, "machines/brands.tsv")?)
+    load_build(mut t, read_table(files, "machines/build_parts.tsv")?, read_table(files, "machines/build_frames.tsv")?)
+    load_smelting(mut t, read_table(files, "machines/smelters.tsv")?, read_table(files, "machines/smelting.tsv")?)
+    load_generators(mut t, read_table(files, "energy/generators.tsv")?)
+    t.tools_t = read_table(files, "machines/tools.tsv")?
+    t.wiz_t = read_table(files, "machines/wizard_templates.tsv")?
+    t.font_t = read_table(files, "machines/font.tsv")?
+    t.biomes_t = read_table(files, "energy/oil_biomes.tsv")?
+    t.oil_plots = read_table(files, "energy/oil_plots.tsv")?
+    t.oil_spots = read_table(files, "energy/oil_spots.tsv")?
+    t.chip_supply_t = read_table(files, "automation/chip_supplies.tsv")?
+    t.meds_t = read_table(files, "materials/meds.tsv")?
+    t.moved_t = read_table(files, "machines/moved.tsv")?
+    t.kits_t = read_table(files, "materials/kits.tsv")?
+    t.kit_plan_t = read_table(files, "materials/kit_plan.tsv")?
+    let wear_rows = read_table(files, "energy/wear.tsv")?
+    t.wear_on = bool_value(wear_rows, 0, "value")
+    t.service_ticks = int_value(wear_rows, 1, "value")
+    let robot_rows = read_table(files, "automation/robots.tsv")?
+    for r in 0..robot_rows.len() {
+        t.robots.push(RobotDef {
+            id: text_value(robot_rows, r, "id"),
+            display: text_value(robot_rows, r, "display"),
+            speed: num_value(robot_rows, r, "speed"),
+            carry_slots: int_value(robot_rows, r, "carry_slots").to_u32(),
+            max_machines: int_value(robot_rows, r, "max_machines").to_u32(),
+            battery_max: int_value(robot_rows, r, "battery_max").to_i32(),
+            work_delay: int_value(robot_rows, r, "work_delay_ticks").to_u16(),
+        })
+    }
+    let family_rows = read_table(files, "automation/chip_families.tsv")?
+    for r in 0..family_rows.len() {
+        t.families.push(FamDef {
+            id: text_value(family_rows, r, "id"),
+            name: text_value(family_rows, r, "name"),
+            tier: int_value(family_rows, r, "tier").to_u8(),
+            blanks: int_value(family_rows, r, "mask_blanks").to_u32(),
+            resist: int_value(family_rows, r, "photoresist").to_u32(),
+            gas: int_value(family_rows, r, "process_gas").to_u32(),
+            targets: int_value(family_rows, r, "sputter_targets").to_u32(),
+            lead_item: text_value(family_rows, r, "lead_item"),
+            lead_count: int_value(family_rows, r, "lead_count").to_u32(),
+            wire_item: text_value(family_rows, r, "wire_item"),
+            wire_count: int_value(family_rows, r, "wire_count").to_u32(),
+            chips_out: int_value(family_rows, r, "chips_out").to_u32(),
+            chip_price: int_value(family_rows, r, "chip_base_price"),
+            secs: [
+                int_value(family_rows, r, "secs_mask_set").to_u32(),
+                int_value(family_rows, r, "secs_patterned_wafer").to_u32(),
+                int_value(family_rows, r, "secs_device_wafer").to_u32(), int_value(family_rows, r, "secs_wafer").to_u32(),
+                int_value(family_rows, r, "secs_die_tray").to_u32(), int_value(family_rows, r, "secs_chip").to_u32(),
+            ],
+        })
+    }
+    let game_names = read_table(files, "registry/vanilla_names.tsv")?
+    for r in 0..game_names.len() {
+        if t.items.map.lookup_str(text_value(game_names, r, "id")) is .Some(i) {
+            t.items.names[i.to_u64()] = text_value(game_names, r, "name")
+        }
+    }
+    t.makers = makers_of(t)
+    t
+}
+
+pub fn Tables.machine(tables: Tables, id: str) -> u32 {
+    tables.machine_map.lookup_str(id) ?? 0
+}
+
+pub fn Tables.job(tables: Tables, id: str) -> u32 {
+    tables.job_map.lookup_str(id) ?? 0
+}
+
+/// The first job that makes this item.
+pub fn Tables.maker_of(tables: Tables, item: u32) -> Option<u32> {
+    for i in 0..tables.jobs.len() { if tables.jobs[i].output == item && tables.jobs[i].kind.len() > 0 { return .Some(i.to_u32()) } }
+    .None
+}
+
+pub fn Tables.item(tables: Tables, id: str) -> u32 {
+    tables.items.id(id)
+}
+
+pub fn Tables.brand(tables: Tables, id: str) -> u8 {
+    tables.brand_map.lookup_str(id) ?? 0
+}
+
+// Item hash text is "namespace:path", adding indcomplex: when no namespace is present.
+pub fn Tables.item_hash(tables: Tables, id: u32) -> u64 {
+    if id == 0 {
+        return 0
+    }
+    let raw = tables.items.ids[id.to_u64()]
+    let full = if raw.contains(":") {
+        raw.clone()
+    } else {
+        "indcomplex:${raw}"
+    }
+    let bytes: [u8] = full
+    std.hash.xxh64(bytes, 0)
+}
+

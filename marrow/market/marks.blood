@@ -1,0 +1,422 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The four company marks, and the certified orders only their holders may bid on. A mark is earned at a Records Cabinet:
+// a checklist, a fee, samples inspected after applying, and an auditor's minute. Held for good, as the fact "mark_ID".
+
+/// Machines a mark asks for, as bits of `Estate.labs`.
+pub const LAB_CMM: i64 = 1
+pub const LAB_FIVE: i64 = 2
+pub const LAB_CLEAN: i64 = 4
+pub const LAB_WELD: i64 = 8
+priv const LAB_NAMES: [(i64, str); 4] = [(1, "a CMM Quality Lab"), (2, "a 5-axis mill"), (4, "a Pharma Clean Room"), (8, "a Robot Welding Cell")]
+priv const GAUGES: [str; 3] = ["digital_caliper", "micrometer", "dial_indicator"]
+
+priv struct Mark {
+    id: str, name: str, fact: str, fee: i64, level: i64,
+    /// So many of the gauges have to lie in the cabinet, and these machines stand.
+    tools: u64, labs: i64,
+    /// The last `ring` inspected parts have to be `pct` percent A or B.
+    ring: u64, pct: u64, samples: i64, best: i64, after: str,
+    /// What its certified orders pay on top, and their rank.
+    pay: i64, tier: i64,
+}
+
+priv const MARKS: [Mark; 4] = [
+    Mark { id: "quality", name: "Quality Mark", fact: "mark_quality", fee: 5000, level: 1, tools: 1, labs: 1, ring: 20, pct: 80, samples: 3, best: 0, after: "", pay: 18750, tier: 2 },
+    Mark { id: "flight", name: "Flight Mark", fact: "mark_flight", fee: 40000, level: 3, tools: 3, labs: 3, ring: 50, pct: 90, samples: 3, best: 1, after: "quality", pay: 51200, tier: 3 },
+    Mark { id: "clinical", name: "Clinical Mark", fact: "mark_clinical", fee: 30000, level: 3, tools: 2, labs: 5, ring: 40, pct: 90, samples: 3, best: 0, after: "quality", pay: 22500, tier: 2 },
+    Mark { id: "reactor", name: "Reactor Mark", fact: "mark_reactor", fee: 150000, level: 4, tools: 3, labs: 13, ring: 100, pct: 95, samples: 4, best: 2, after: "flight", pay: 57600, tier: 3 },
+]
+
+/// Mark, good, fewest, most, and who orders it.
+priv const MARK_GOODS: [(str, str, i64, i64, str); 14] = [
+    ("quality", "shaft", 4, 12, "meridian_motors"), ("quality", "gear", 4, 10, "meridian_motors"), ("quality", "bearing_ring", 4, 8, "meridian_motors"),
+    ("quality", "hardened_shaft", 2, 6, "meridian_motors"), ("quality", "die_insert", 2, 4, "hartmann_machine_tools"),
+    ("flight", "turbine_disk", 1, 3, "helix_propulsion"), ("flight", "impeller", 1, 3, "helix_propulsion"), ("flight", "wing_spar", 1, 2, "atlas_aerospace"),
+    ("flight", "nozzle", 1, 4, "helix_propulsion"), ("flight", "gimbal_mount", 1, 3, "atlas_aerospace"),
+    ("clinical", "knee_implant", 1, 3, "meridian_pharma"), ("clinical", "titanium_fixation_pin", 2, 6, "meridian_pharma"),
+    ("reactor", "pressure_vessel", 1, 2, "helix_propulsion"), ("reactor", "turbine_main_shaft", 1, 1, "helix_propulsion"),
+]
+priv const IMPLANTS: [str; 3] = ["knee_implant", "titanium_fixation_pin", "hip_implant"]
+priv const MARK_PLACES: u64 = 2
+priv const MARK_WINS: u64 = 2
+priv const MARK_REFILL: i64 = 36000
+priv const AUDIT_TICKS: i64 = 1200
+priv const DRAWERS: u64 = 9
+priv const NEAR_CABINET: i64 = 10
+
+@derive(bind.Pack)
+pub struct Drawer { pub item: str, pub count: i64, pub piece: Piece }
+
+/// A Records Cabinet in the world: nine drawers for gauges, samples, certificates and whatever else.
+@derive(bind.Pack)
+pub struct Cabinet { pub dim: i64, pub x: i64, pub y: i64, pub z: i64, pub owner: u64, pub goods: Vec<Drawer> = [] }
+
+/// Parts of one kind and grade that were inspected after an application.
+@derive(bind.Pack)
+pub struct Tested { pub item: str, pub grade: i64, pub n: i64 }
+
+/// The application of a shop for a mark, under whoever paid the fee. `ends` over 0: the auditor is looking.
+@derive(bind.Pack)
+pub struct Audit { pub u: u64, pub mark: str, pub ends: i64 = 0, pub by: u64 = 0, pub fail: str = "", pub dim: i64 = 0, pub x: i64 = 0, pub y: i64 = 0, pub z: i64 = 0, pub tested: Vec<Tested> = [] }
+
+/// The grades of the last 100 parts a player had inspected, newest last: 0 = A.
+@derive(bind.Pack)
+pub struct Grades { pub u: u64, pub ring: Vec<i64> }
+
+@derive(bind.Pack)
+pub struct MarkWait { pub mark: str, pub until: i64 }
+
+@derive(bind.Pack)
+pub struct MarkWin { pub u: u64, pub at: i64 }
+
+@derive(bind.Pack)
+pub struct MarkState {
+    pub cabinets: Vec<Cabinet> = [], pub audits: Vec<Audit> = [], pub grades: Vec<Grades> = [], pub waits: Vec<MarkWait> = [], pub wins: Vec<MarkWin> = [],
+}
+
+priv fn mark_at(id: str) -> Option<u64> {
+    for i in 0..MARKS.len() { if MARKS[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn holds_mark(market: Market, player: u64, id: str) -> bool { if mark_at(id) is .Some(i) { market.fact_best(player, MARKS[i].fact) > 0 } else { false } }
+
+// ---- certified orders ----
+
+/// The stacks that may go on this order at all: certified orders take inspected parts only.
+priv fn fitting(held: Vec<Held>, c: Contract) -> Vec<Held> { if c.mark == "" { held.clone() } else { held.filter { h => h.piece.inspected } } }
+
+/// Why this player may not bid on a certified order, or "".
+priv fn mark_refusal(market: Market, player: u64, c: Contract, now: i64) -> str {
+    let .Some(i) = mark_at(c.mark) else { return "" }
+    if !holds_mark(market, player, c.mark) { return "Needs the ${MARKS[i].name} (Progress, Marks)" }
+    if may_win(market, player, now) { "" } else { "Your shop has won $MARK_WINS certified orders this hour" }
+}
+
+priv fn may_win(market: Market, player: u64, now: i64) -> bool {
+    let n: u64 = 0
+    for w in market.marks.wins { if w.u == player && now - w.at < HOUR { n += 1 } }
+    n < MARK_WINS
+}
+
+/// The place of a won order stays empty for half an hour.
+priv fn mark_won(mut market: Market, player: u64, mark: str, now: i64) {
+    market.marks.wins = market.marks.wins.filter { w => now - w.at < HOUR }
+    for u in crew(market, player) { market.marks.wins.push(MarkWin { u: u, at: now }) }
+    market.marks.waits = market.marks.waits.filter { w => w.until > now }
+    market.marks.waits.push(MarkWait { mark: mark.clone(), until: now + MARK_REFILL })
+}
+
+priv fn sold_somewhere(mut market: Market, item: str, day: i64) -> bool {
+    for i in 0..market.p.suppliers.len() {
+        let who = market.p.co_id[market.p.suppliers[i]].clone()
+        if who != "rustys_salvage" && market.sells(who, item, day) { return true }
+    }
+    false
+}
+
+/// Every ten seconds: two orders stand open for each mark somebody holds.
+priv fn mark_fill(mut market: Market, now: i64) {
+    for m in MARKS {
+        let held = false
+        for f in market.facts { if f.key == m.fact && f.n > 0 { held = true } }
+        if !held { continue }
+        let have: u64 = 0
+        let open: Vec<str> = []
+        for w in market.marks.waits { if w.mark == m.id && now < w.until { have += 1 } }
+        for c in market.board.contracts {
+            if c.state != 0 || c.mark != m.id { continue }
+            have += 1
+            open.push(c.item.clone())
+        }
+        if have >= MARK_PLACES { continue }
+        let rng = ic_core.Rng.new(market.seed * 73 + now + market.board.next_id.to_i64())
+        let pool: Vec<u64> = []
+        for i in 0..MARK_GOODS.len() { if MARK_GOODS[i].0 == m.id && !open.contains(MARK_GOODS[i].1) { pool.push(i) } }
+        while have < MARK_PLACES && pool.len() > 0 {
+            let pick = pool.swap_remove(rng.next_int(pool.len())) ?? break
+            let row = MARK_GOODS[pick]
+            let .Some(at) = market.good(row.1) else { continue }
+            if !market.p.goods[at].graded || market.p.goods[at].base <= 0 || sold_somewhere(mut market, row.1, now / 24000) { continue }
+            let qty = row.2 + rng.next_int((row.3 - row.2 + 1).to_u64()).to_i64()
+            let pay = (market.p.goods[at].base * qty).to_f64() * (1.35 + 0.55 * rng.next_f64()) + (m.pay + market.p.goods[at].bonus).to_f64()
+            let id = market.board.next_id
+            market.board.next_id += 1
+            market.open_order(Contract { id: id, item: row.1.clone(), issuer: row.4.clone(), tier: m.tier, mark: m.id.clone(), min_grade: 1, qty: qty,
+                budget: jround(pay / 100.0) * 100, close_at: now + 24000, deliver_by: now + 7 * 24000 })
+            have += 1
+        }
+    }
+}
+
+// ---- the cabinet ----
+
+priv fn cabinet_at(market: Market, dim: i64, x: i64, y: i64, z: i64) -> Option<u64> {
+    for i in 0..market.marks.cabinets.len() {
+        let c = market.marks.cabinets[i]
+        if c.dim == dim && c.x == x && c.y == y && c.z == z { return .Some(i) }
+    }
+    .None
+}
+
+/// A cabinet stands here now; one nobody placed belongs to whoever uses it first.
+pub fn Market.cabinet_put(mut market: Market, dim: i64, x: i64, y: i64, z: i64, owner: u64) {
+    if owner != 0 && cabinet_at(market, dim, x, y, z) is .None { market.marks.cabinets.push(Cabinet { dim: dim, x: x, y: y, z: z, owner: owner }) }
+}
+
+/// It was broken: what lay in it comes out.
+pub fn Market.cabinet_gone(mut market: Market, dim: i64, x: i64, y: i64, z: i64, mut gifts: Vec<Gift>) {
+    let .Some(i) = cabinet_at(market, dim, x, y, z) else { return }
+    for d in market.marks.cabinets[i].goods { gifts.push(Gift { item: d.item.clone(), count: d.count, piece: d.piece.clone() }) }
+    let _ = market.marks.cabinets.swap_remove(i) ?? return
+}
+
+pub fn Market.cabinet_mine(market: Market, player: u64, dim: i64, x: i64, y: i64, z: i64) -> bool {
+    let .Some(i) = cabinet_at(market, dim, x, y, z) else { return false }
+    let owner = market.marks.cabinets[i].owner
+    owner == player || market.together(owner, player)
+}
+
+/// The cabinet of theirs the player stands at.
+priv fn cabinet_near(market: Market, look: Look) -> Option<u64> {
+    for i in 0..market.marks.cabinets.len() {
+        let c = market.marks.cabinets[i]
+        if c.dim != look.spot.dim.to_i64() || dist2(c.x, c.z, look.spot.x, look.spot.z) > NEAR_CABINET * NEAR_CABINET { continue }
+        if c.owner == look.player || market.together(c.owner, look.player) { return .Some(i) }
+    }
+    .None
+}
+
+/// Is this something for the drawers: a gauge or a graded part?
+priv fn for_drawer(h: Held) -> bool { h.plain && h.count > 0 && (h.piece.grade >= 0 || GAUGES[0] == h.item || GAUGES[1] == h.item || GAUGES[2] == h.item) }
+
+/// Puts one stack into a drawer, by a click on the cabinet with it in the hand.
+pub fn Market.drawer_put(mut market: Market, player: u64, dim: i64, x: i64, y: i64, z: i64, h: Held, take: (u64, i64) -> bool) -> str {
+    if !for_drawer(h) { return "" }
+    if !market.cabinet_mine(player, dim, x, y, z) { return "That is not your cabinet." }
+    let .Some(i) = cabinet_at(market, dim, x, y, z) else { return "" }
+    drawer_fill(mut market, i, h, take)
+}
+
+/// The same from the page, with anything the player carries.
+priv fn drawer_add(mut market: Market, look: Look, slot: i64, held: Vec<Held>, take: (u64, i64) -> bool) -> str {
+    let .Some(i) = cabinet_near(market, look) else { return "Stand at your Records Cabinet." }
+    if slot < 0 { return "" }
+    let .Some(at) = held_at(held, slot.to_u64()) else { return MOVED }
+    if !held[at].keeps() { return "A drawer cannot hold that." }
+    drawer_fill(mut market, i, held[at], take)
+}
+
+priv fn drawer_fill(mut market: Market, i: u64, h: Held, take: (u64, i64) -> bool) -> str {
+    if market.marks.cabinets[i].goods.len() >= DRAWERS { return "The drawers are full." }
+    if !take(h.slot, h.count) { return MOVED }
+    market.marks.cabinets[i].goods.push(Drawer { item: h.item.clone(), count: h.count, piece: h.piece.clone() })
+    "Put in the cabinet."
+}
+
+// ---- inspected parts ----
+
+/// A CMM of this player has measured parts.
+pub fn Market.inspected(mut market: Market, owner: u64, item: str, grade: i64, count: i64) {
+    if owner == 0 || count <= 0 || grade < 0 { return }
+    let who = crew(market, owner)
+    for u in who {
+        let at: Option<u64> = .None
+        for i in 0..market.marks.grades.len() { if market.marks.grades[i].u == u { at = .Some(i) } }
+        if at is .None { market.marks.grades.push(Grades { u: u, ring: [] }) }
+        let i = at ?? market.marks.grades.len() - 1
+        for _n in 0..std.num.min(count, 100) { market.marks.grades[i].ring.push(grade) }
+        let over = std.num.max(market.marks.grades[i].ring.len().to_i64() - 100, 0).to_u64()
+        if over > 0 { market.marks.grades[i].ring = market.marks.grades[i].ring[over..market.marks.grades[i].ring.len()].to_vec() }
+    }
+    for a in mut market.marks.audits {
+        if !who.contains(a.u) || (a.mark == "clinical" && IMPLANTS[0] != item && IMPLANTS[1] != item && IMPLANTS[2] != item) { continue }
+        let known = false
+        for t in mut a.tested { if t.item == item && t.grade == grade {
+            t.n += count
+            known = true
+        } }
+        if !known { a.tested.push(Tested { item: item.clone(), grade: grade, n: count }) }
+    }
+}
+
+/// How many of the last inspected parts are looked at, and how many percent of them are A or B: the best of the shop.
+priv fn quality_record(market: Market, player: u64, last: u64) -> (u64, u64) {
+    let best = (0u64, 0u64)
+    let who = crew(market, player)
+    for g in market.marks.grades {
+        if !who.contains(g.u) || g.ring.len() == 0 { continue }
+        let n = std.num.min(last, g.ring.len())
+        let good: u64 = 0
+        for i in g.ring.len() - n..g.ring.len() { if g.ring[i] <= 1 { good += 1 } }
+        let pct = good * 100 / n
+        if n > best.0 || (n == best.0 && pct > best.1) { best = (n, pct) }
+    }
+    best
+}
+
+/// What must be true before the fee can be paid, line by line.
+priv fn mark_needs(market: Market, player: u64, m: Mark, cabinet: Option<u64>) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if m.level > 1 { out.push(("Company level ${m.level}", market.level(player) >= m.level)) }
+    if mark_at(m.after) is .Some(i) { out.push(("The ${MARKS[i].name}", holds_mark(market, player, m.after))) }
+    for t in 0..m.tools {
+        let there = false
+        if cabinet is .Some(i) { for d in market.marks.cabinets[i].goods { if d.item == GAUGES[t] { there = true } } }
+        out.push(("${market.item_name(GAUGES[t])} in your cabinet", there))
+    }
+    let labs = estate_of(market, player).labs
+    for l in LAB_NAMES { if (m.labs & l.0) != 0 { out.push(("Own ${l.1}", (labs & l.0) != 0)) } }
+    let (n, pct) = quality_record(market, player, m.ring)
+    out.push(("Last ${m.ring} inspected parts ${m.pct}% A or B ($n so far, $pct%)", n >= m.ring && pct >= m.pct))
+    out
+}
+
+priv fn sample_text(m: Mark) -> str {
+    "${m.samples}${if m.id == "clinical" { " implants" } else { " parts" }} grade B or better${if m.best > 0 { ", ${m.best} of them A" } else { "" }}, inspected after you apply"
+}
+
+priv fn audit_at(market: Market, player: u64, mark: str) -> Option<u64> {
+    let who = crew(market, player)
+    for i in 0..market.marks.audits.len() { if market.marks.audits[i].mark == mark && who.contains(market.marks.audits[i].u) { return .Some(i) } }
+    .None
+}
+
+/// Samples in the cabinet that count, and how many of them are A. Of each kind no more than were inspected since applying.
+priv fn samples_in(market: Market, cabinet: u64, audit: u64) -> (i64, i64) {
+    let (all, best) = (0i64, 0i64)
+    for t in market.marks.audits[audit].tested {
+        if t.grade > 1 { continue }
+        let lie: i64 = 0
+        for d in market.marks.cabinets[cabinet].goods { if d.item == t.item && d.piece.inspected && d.piece.grade == t.grade { lie += d.count } }
+        let n = std.num.min(lie, t.n)
+        all += n
+        if t.grade == 0 { best += n }
+    }
+    (all, best)
+}
+
+pub fn Market.mark_apply(mut market: Market, look: Look, id: str, day: i64) -> str {
+    let .Some(i) = mark_at(id) else { return "" }
+    let m = MARKS[i]
+    let cabinet = cabinet_near(market, look)
+    if cabinet is .None { return "Stand at your Records Cabinet to apply." }
+    if holds_mark(market, look.player, id) { return "You already hold the ${m.name}." }
+    if audit_at(market, look.player, id) is .Some(_) { return "Already applied: put the samples in the cabinet and press Audit." }
+    for n in mark_needs(market, look.player, m, cabinet) { if !n.1 { return "Not yet: ${n.0}." } }
+    if !market.charge(look.player, m.fee, "${m.name} audit fee", day) { return "The fee is ${ic_core.money(m.fee)} and you can not pay it." }
+    market.marks.audits.push(Audit { u: look.player, mark: id.clone() })
+    "Applied. Now inspect ${sample_text(m)}, and put them in the cabinet."
+}
+
+pub fn Market.mark_audit(mut market: Market, look: Look, id: str, now: i64) -> str {
+    let .Some(i) = mark_at(id) else { return "" }
+    let m = MARKS[i]
+    let .Some(c) = cabinet_near(market, look) else { return "Stand at your Records Cabinet to start the audit." }
+    let .Some(a) = audit_at(market, look.player, id) else { return "Apply first." }
+    if market.marks.audits[a].ends > 0 { return "The auditor is already looking." }
+    let (n, best) = samples_in(market, c, a)
+    if n < m.samples || best < m.best { return "The cabinet holds $n of ${m.samples} samples${if m.best > 0 { " ($best of ${m.best} grade A)" } else { "" }}. Needed: ${sample_text(m)}." }
+    let box = market.marks.cabinets[c].clone()
+    market.marks.audits[a].ends = now + AUDIT_TICKS
+    market.marks.audits[a].by = look.player
+    market.marks.audits[a].dim = box.dim
+    market.marks.audits[a].x = box.x
+    market.marks.audits[a].y = box.y
+    market.marks.audits[a].z = box.z
+    "The auditor from Harrowgate Standards is here. Leave the cabinet as it is for about a minute."
+}
+
+/// Every two seconds: audits whose minute is over.
+priv fn mark_pass(mut market: Market, now: i64) {
+    let k: u64 = 0
+    while k < market.marks.audits.len() {
+        let a = market.marks.audits[k].clone()
+        k += 1
+        if a.ends <= 0 || now < a.ends { continue }
+        let .Some(i) = mark_at(a.mark) else { continue }
+        let m = MARKS[i]
+        let bad: Vec<str> = []
+        let cabinet = cabinet_at(market, a.dim, a.x, a.y, a.z)
+        if cabinet is .Some(c) {
+            for n in mark_needs(market, a.u, m, cabinet) { if !n.1 && bad.len() < 3 { bad.push(n.0.clone()) } }
+            let (n, best) = samples_in(market, c, k - 1)
+            if (n < m.samples || best < m.best) && bad.len() < 3 { bad.push("samples missing: $n of ${m.samples}") }
+        } else { bad.push("the cabinet is gone") }
+        market.marks.audits[k - 1].ends = 0
+        if bad.len() > 0 {
+            let why = std.text.join(bad, "; ")
+            market.marks.audits[k - 1].fail = why.clone()
+            market.tell(a.by, "${m.name} audit NOT passed: $why. The fee stays paid: fix it and press Audit again.")
+            continue
+        }
+        k -= 1
+        let _ = market.marks.audits.swap_remove(k) ?? return
+        for u in crew(market, a.u) { if market.fact(u, m.fact) == 0 { market.fact_add(u, m.fact, 1) } }
+        if cabinet is .Some(c) { market.marks.cabinets[c].goods.push(Drawer { item: "mark_certificate", count: 1, piece: Piece { named: "${m.name} - ${market.player_name(a.by)}" } }) }
+        cheer(mut market, a.by, "Audit passed: your shop holds the ${m.name}. The certificate is in the cabinet; your samples are still yours.")
+        market.progress(a.u)
+    }
+}
+
+// ---- on screen ----
+
+pub const DO_APPLY: u32 = 88
+pub const DO_AUDIT: u32 = 89
+pub const DO_DRAWER: u32 = 90
+pub const DO_DRAWER_PUT: u32 = 123
+
+priv fn page_marks(market: Market, look: Look, held: Vec<Held>, mut p: ic_ui.Page) {
+    let cabinet = cabinet_near(market, look)
+    p.widgets.push(.Split { shares: [3, 2] })
+    for i in 0..MARKS.len() {
+        let m = MARKS[i]
+        p.heading(m.name)
+        if holds_mark(market, look.player, m.id) {
+            p.row("Held", "certified orders are open to you", .Good)
+            continue
+        }
+        let audit = audit_at(market, look.player, m.id)
+        let far = if cabinet is .None { "Stand at your Records Cabinet" } else { "" }
+        if audit is .Some(a) {
+            let (n, _best) = if cabinet is .Some(c) { samples_in(market, c, a) } else { (0i64, 0i64) }
+            p.bar("Samples in the cabinet: $n of ${m.samples}", std.num.min(n, m.samples), m.samples, .Accent)
+            p.text("Needed: ${sample_text(m)}.", .Muted)
+            let busy = market.marks.audits[a].ends > 0
+            if !busy && market.marks.audits[a].fail != "" { p.text("Last audit failed: ${market.marks.audits[a].fail}.", .Bad) }
+            p.button_if(DO_AUDIT, i.to_i64(), 0, "Audit", if busy { "The auditor is looking, about a minute" } else { far })
+            continue
+        }
+        let missing = ""
+        for n in mark_needs(market, look.player, m, cabinet) {
+            p.row(n.0, if n.1 { "done" } else { "missing" }, if n.1 { .Good } else { .Muted })
+            if !n.1 && missing == "" { missing = n.0.clone() }
+        }
+        p.button_if(DO_APPLY, i.to_i64(), 0, "Apply: ${ic_core.money(m.fee)}", if far != "" { far } else { missing })
+    }
+    p.widgets.push(.Next)
+    p.heading("Records Cabinet")
+    if cabinet is .Some(c) {
+        p.text("Drawers: ${market.marks.cabinets[c].goods.len()} of $DRAWERS full", .Muted)
+        for d in 0..market.marks.cabinets[c].goods.len() {
+            let g = market.marks.cabinets[c].goods[d]
+            p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(g.item), count: g.count.to_u32() }, text: "${g.count}x ${market.item_name(g.item)}${special_text(g.piece)}",
+                note: if g.piece.grade >= 0 { "grade ${"ABC"[std.num.min(g.piece.grade, 2).to_u64()..std.num.min(g.piece.grade, 2).to_u64() + 1]}${if g.piece.inspected { ", inspected" } else { "" }}" } else { "" } })
+            p.button(DO_DRAWER, c.to_i64(), d.to_i64(), "Take out")
+        }
+        p.heading("Put in a drawer")
+        let lines: Vec<ic_ui.Line> = []
+        for h in held { lines.push(ic_ui.Line { a: h.slot.to_i64(), cells: [stack_text(market, h.item, h.count, h.piece)], item: icon(h.item) }) }
+        if lines.len() == 0 { p.text("You carry nothing.", .Muted) } else { p.widgets.push(.List { verb: DO_DRAWER_PUT, heads: [], widths: [1], lines: lines, show: 4 }) }
+    } else { p.text("None here. Hartmann Machine Tools sells it: place one, and put your gauges and samples in its drawers.", .Muted) }
+    p.widgets.push(.End)
+}
+
+priv fn drawer_take(mut market: Market, look: Look, act: ic_ui.Action, mut gifts: Vec<Gift>) -> str {
+    let .Some(c) = cabinet_near(market, look) else { return "" }
+    if act.a != c.to_i64() || act.b < 0 || act.b.to_u64() >= market.marks.cabinets[c].goods.len() { return "" }
+    let d = market.marks.cabinets[c].goods.try_remove(act.b.to_u64()) ?? return ""
+    gifts.push(Gift { item: d.item.clone(), count: d.count, piece: d.piece.clone() })
+    "Taken out: ${d.count}x ${market.item_name(d.item)}."
+}

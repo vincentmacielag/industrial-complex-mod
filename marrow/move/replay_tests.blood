@@ -1,0 +1,473 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Tick runs written by the original (`runs` in tools/dump/MoveOracle.java). The first and every 50th tick of a run are
+// full. Any other tick holds only what the world gave, where it changed, and a hash over every checked cell.
+struct Tape {
+    table: ic_core.Table,
+    known: Vec<i64>,
+    /// What the rules gave for each checked cell of this tick.
+    given: Vec<(u64, u64)>,
+    next_row: u64,
+    start: u64,
+    hash: u64,
+    full: bool,
+    free: bool,
+    runs: u64,
+    width: u64,
+}
+
+fn Tape.open(name: str) -> Tape needs { std.sys.Fs } {
+    let text = file_text("ic/data/oracle/$name")
+    let table = ic_core.Table.parse(text)
+    assert table.len() > 0
+    let width = text.lines()[0].split("\t").len()
+    Tape { table: table, known: [], given: [], next_row: 0, start: 0, hash: 0, full: false, free: false, runs: 0, width: width }
+}
+
+fn Tape.next(mut tape: Tape) -> bool {
+    if tape.next_row >= tape.table.len() { return false }
+    let row = tape.next_row
+    let tick = tape.table.int(row, 0)
+    tape.full = tick % 50 == 0
+    tape.hash = 0
+    tape.given.clear()
+    if tick == 0 {
+        tape.start = row
+        tape.runs += 1
+        tape.free = tape.table.int(row, 2) != 0
+        tape.known.clear()
+    }
+    let column: u64 = 0
+    while column < tape.width {
+        if tick == 0 {
+            tape.known.push(tape.table.int(row, column))
+        } else if tape.table.text(row, column).len() > 0 {
+            tape.known[column] = tape.table.int(row, column)
+        }
+        column += 1
+    }
+    tape.next_row += 1
+    true
+}
+
+fn Tape.int(tape: Tape, name: str) -> i64 { tape.known[tape.table.col(name)] }
+
+fn Tape.on(tape: Tape, name: str) -> bool { tape.int(name) != 0 }
+
+fn Tape.f64(tape: Tape, name: str) -> f64 { std.f64.from_bits(tape.int(name).to_u64()) }
+
+fn Tape.f32(tape: Tape, name: str) -> f64 { std.f32.from_bits(tape.int(name).to_u32()).to_f64() }
+
+fn Tape.text(tape: Tape, name: str) -> str { tape.table.text(tape.start, tape.table.col(name)).to_owned() }
+
+fn Tape.label(tape: Tape, name: str) -> str {
+    "${tape.text("scenario")} ${tape.text("vehicle")} tick ${tape.known[0]} ${name}"
+}
+
+@overflow(wrap)
+fn cell_mix(column: u64, bits: u64) -> u64 {
+    let h = bits + (column + 1) * 0x9E37_79B9_7F4A_7C15u64
+    h = (h ^ (h >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    h = (h ^ (h >> 27)) * 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 31)
+}
+
+@overflow(wrap)
+fn Tape.check(mut tape: Tape, name: str, bits: u64) needs { std.test.Asserts } {
+    let column = tape.table.col(name)
+    tape.hash += cell_mix(column, bits)
+    tape.given.push((column, bits))
+    if tape.full && tape.known[column].to_u64() != bits {
+        std.test.assert_eq(tape.label(name), "$bits", "${tape.known[column].to_u64()}")
+    }
+}
+
+fn Tape.check_f64(mut tape: Tape, name: str, got: f64) needs { std.test.Asserts } {
+    tape.check(name, std.f64.to_bits(got))
+}
+
+fn Tape.check_f32(mut tape: Tape, name: str, got: f64) needs { std.test.Asserts } {
+    if std.f64.to_bits(round_f32(got)) != std.f64.to_bits(got) {
+        std.test.assert_eq(tape.label(name), "$got", "an f32")
+    }
+    tape.check(name, got.to_f32().to_bits().to_u64())
+}
+
+// A cell the world gives and the rules must agree with.
+fn Tape.agree(tape: Tape, name: str, got: f64) needs { std.test.Asserts } {
+    let want = tape.int(name).to_u64()
+    if std.f64.to_bits(got) != want {
+        std.test.assert_eq(tape.label(name), "$got", "${std.f64.from_bits(want)}")
+    }
+}
+
+fn Tape.done(tape: Tape) needs { std.test.Asserts } {
+    let want = tape.table.int(tape.next_row - 1, 1).to_u64()
+    if tape.hash != want {
+        std.test.assert_eq("${tape.label("hash")}${tape.suspect(want)}", "${tape.hash}", "$want")
+    }
+}
+
+/// Which one cell, a little or a sign or a bit off, would explain a wrong hash.
+@overflow(wrap)
+fn Tape.suspect(tape: Tape, want: u64) -> str {
+    for (column, bits) in tape.given {
+        let rest = tape.hash - cell_mix(column, bits)
+        for k in 0..4096u64 {
+            for other in [bits + k, bits - k, k] {
+                if rest + cell_mix(column, other) == want { return ": cell $column is $bits, not $other" }
+            }
+        }
+        for k in 0..64u64 {
+            let other = bits ^ (1u64 << k)
+            if rest + cell_mix(column, other) == want { return ": cell $column is $bits, not $other" }
+        }
+    }
+    ": more than one cell"
+}
+
+fn start_run(mut moves: Move, tape: Tape) -> u64 {
+    let profile = moves.t.profile_id(tape.text("vehicle"))
+    let index = moves.add(profile, tape.f64("x0"), tape.f64("y0"), tape.f64("z0"))
+    moves.v[index].vx = tape.f64("vx0")
+    moves.v[index].vy = tape.f64("vy0")
+    moves.v[index].vz = tape.f64("vz0")
+    moves.v[index].yaw = tape.f32("yaw0")
+    moves.v[index].fuel = tape.f32("fuel0")
+    moves.v[index].dmg = tape.int("dmg0").to_u8()
+    moves.v[index].health = tape.f32("health0")
+    moves.v[index].flags = tape.int("flags0").to_u8()
+    index
+}
+
+fn take_move(mut moves: Move, index: u64, tape: Tape) {
+    moves.v[index].x = tape.f64("x1")
+    moves.v[index].y = tape.f64("y1")
+    moves.v[index].z = tape.f64("z1")
+    moves.v[index].vx = tape.f64("vx1")
+    moves.v[index].vy = tape.f64("vy1")
+    moves.v[index].vz = tape.f64("vz1")
+}
+
+fn check_move(moves: Move, index: u64, mut tape: Tape) needs { std.test.Asserts } {
+    tape.check_f64("x1", moves.v[index].x)
+    tape.check_f64("y1", moves.v[index].y)
+    tape.check_f64("z1", moves.v[index].z)
+    tape.check_f64("vx1", moves.v[index].vx)
+    tape.check_f64("vy1", moves.v[index].vy)
+    tape.check_f64("vz1", moves.v[index].vz)
+}
+
+fn warn_cell(moves: Move, index: u64) -> u64 {
+    let warn = moves.v[index].want_warn.to_u64()
+    let electric = moves.t.fuel_name[moves.v[index].profile.to_u64()] == "CHARGE"
+    if electric && warn == 2 { 4 } else { warn }
+}
+
+fn land_tick(mut moves: Move, index: u64, mut tape: Tape) needs { std.test.Asserts } {
+    let grounded = tape.on("grounded0")
+    let water = tape.on("in_water0")
+    let prev_yaw = moves.v[index].yaw
+    moves.v[index].dark = tape.int("dark").to_u8()
+    moves.set_input(index, tape.f64("fwd"), tape.f64("steer"), tape.int("flags").to_u32(), 0.5, true)
+    let wanted = step_land(mut moves, index, { _x, _y, _z => Ground { grounded: grounded, in_water: water } })
+    tape.check_f64("wanted_vx", wanted.vx)
+    tape.check_f64("wanted_vy", wanted.vy)
+    tape.check_f64("wanted_vz", wanted.vz)
+    tape.check_f32("wanted_yaw", moves.v[index].yaw)
+    tape.check_f32("fuel1", moves.v[index].fuel)
+    tape.check_f32("health0", moves.v[index].health)
+    tape.check_f64("server_speed1", moves.v[index].server_speed)
+    tape.check("dmg0", moves.v[index].dmg.to_u64())
+    tape.check("flags1", moves.v[index].flags.to_u64())
+    tape.check("warn", warn_cell(moves, index))
+    let (old_x, old_y, old_z) = (moves.v[index].x, moves.v[index].y, moves.v[index].z)
+    if tape.free {
+        moves.v[index].vx = wanted.vx
+        moves.v[index].vz = wanted.vz
+        if abs_f64(wanted.vx) >= 1.0e-7 { moves.v[index].x += wanted.vx }
+        if abs_f64(wanted.vz) >= 1.0e-7 { moves.v[index].z += wanted.vz }
+        tape.check_f64("x1", moves.v[index].x)
+        tape.check_f64("z1", moves.v[index].z)
+        tape.check_f64("vx1", moves.v[index].vx)
+        tape.check_f64("vz1", moves.v[index].vz)
+        moves.v[index].y = tape.f64("y1")
+        moves.v[index].vy = tape.f64("vy1")
+    } else {
+        take_move(mut moves, index, tape)
+    }
+    visual_land(mut moves, index, prev_yaw, moves.v[index].x - old_x, moves.v[index].y - old_y,
+        moves.v[index].z - old_z, tape.on("local_ctrl"))
+    tape.check_f32("wheel_angle1", moves.v[index].wheel_angle)
+    tape.check_f32("steer_vis1", moves.v[index].steer_vis)
+    moves.v[index].on_ground = tape.int("grounded1").to_u8()
+    moves.v[index].in_water = tape.int("in_water0").to_u8()
+}
+
+test "oracle: every land tick matches the original bit for bit" {
+    provide { std.sys.SystemFs } {
+        let moves = Move.new(move test_tables())
+        let tape = Tape.open("move_runs.tsv")
+        let index: u64 = 0
+        let warned: u64 = 0
+        let bumps: u64 = 0
+        let wet: u64 = 0
+        let highest = 0.0
+        while tape.next() {
+            if tape.known[0] == 0 { index = start_run(mut moves, tape) }
+            land_tick(mut moves, index, mut tape)
+            tape.done()
+            if moves.v[index].want_warn != 0 { warned += 1 }
+            if tape.on("hcol") { bumps += 1 }
+            if tape.on("in_water0") { wet += 1 }
+            if moves.v[index].y > highest { highest = moves.v[index].y }
+        }
+        assert tape.runs == 63
+        // the runs do reach the low and empty tank, walls, water and the top of the slope
+        assert warned == 14 && bumps > 100 && wet > 400 && highest > 71.0
+    }
+}
+
+fn air_tick(mut moves: Move, index: u64, mut tape: Tape, model: u8) needs { std.test.Asserts } {
+    moves.v[index].on_ground = tape.int("grounded0").to_u8()
+    moves.v[index].in_water = tape.int("in_water0").to_u8()
+    moves.set_input(index, tape.f32("fwd"), tape.f32("steer"), tape.int("flags").to_u32(), tape.f32("throttle"),
+        tape.on("driver"))
+    moves.set_aux_input(index, tape.f32("ai_fwd"), tape.f32("ai_steer"), tape.f32("ai_pitch"), tape.f32("look_yaw"),
+        tape.f32("look_pitch"))
+    let (old_x, old_y, old_z) = (moves.v[index].x, moves.v[index].y, moves.v[index].z)
+    let prev_yaw = moves.v[index].yaw
+    let surface = tape.int("surface_height0")
+    let wanted = if model == 2 {
+        step_heli(mut moves, index, false)
+    } else if model == 3 {
+        step_fighter(mut moves, index, surface, false)
+    } else {
+        step_plane(mut moves, index, surface)
+    }
+    let hcol = tape.on("hcol")
+    let vcol = tape.on("vcol")
+    if !tape.free {
+        if !hcol {
+            tape.agree("vx1", wanted.vx)
+            tape.agree("vz1", wanted.vz)
+        }
+        if !vcol { tape.agree("vy1", wanted.vy) }
+    }
+    let burn = tape.int("burn_ticks1").to_u32()
+    let roll: u32 = if moves.v[index].burn_ticks == 0 && burn >= 80 { burn - 80 } else { 0 }
+    let touch = AirTouch { client_side: false, hcol: hcol, vcol: vcol }
+    if model == 2 {
+        finish_heli(mut moves, index, touch, roll)
+    } else if model == 3 {
+        finish_fighter(mut moves, index, wanted, touch, roll)
+    } else {
+        finish_plane(mut moves, index, wanted, touch, roll)
+    }
+    if tape.free {
+        if wanted.vx * wanted.vx + wanted.vy * wanted.vy + wanted.vz * wanted.vz > 1.0e-7 {
+            moves.v[index].x += wanted.vx
+            moves.v[index].y += wanted.vy
+            moves.v[index].z += wanted.vz
+        }
+        moves.v[index].vx = wanted.vx
+        moves.v[index].vy = wanted.vy
+        moves.v[index].vz = wanted.vz
+        check_move(moves, index, mut tape)
+        tape.check("grounded1", moves.v[index].on_ground.to_u64())
+        tape.check("in_water1", moves.v[index].in_water.to_u64())
+        tape.check("burn_ticks1", moves.v[index].burn_ticks.to_u64())
+    } else {
+        take_move(mut moves, index, tape)
+        moves.v[index].on_ground = tape.int("grounded1").to_u8()
+        moves.v[index].in_water = tape.int("in_water1").to_u8()
+        assert moves.v[index].burn_ticks == burn
+    }
+    tape.check_f32("yaw1", moves.v[index].yaw)
+    tape.check_f32("pitch1", moves.v[index].pitch)
+    tape.check_f32("fuel1", moves.v[index].fuel)
+    tape.check_f32("health1", moves.v[index].health)
+    tape.check("dmg1", moves.v[index].dmg.to_u64())
+    tape.check("flags1", moves.v[index].flags.to_u64())
+    tape.check_f64("speed1", moves.v[index].speed)
+    tape.check_f32("tail_spin1", moves.v[index].tail_spin)
+    tape.check("flare_left1", moves.v[index].flare_left.to_u64())
+    tape.check("hooked1", moves.v[index].hooked.to_u64())
+    tape.check("slung1", moves.v[index].slung.to_u64())
+    tape.check_f32("burn_acc1", moves.v[index].burn_acc)
+    tape.check("removed1", moves.v[index].removed.to_u64())
+    tape.check("warn", moves.v[index].want_warn.to_u64())
+    let (dx, dy, dz) = (moves.v[index].x - old_x, moves.v[index].y - old_y, moves.v[index].z - old_z)
+    if model == 2 {
+        visual_heli(mut moves, index, prev_yaw, dx, dy, dz)
+    } else {
+        visual_fighter(mut moves, index, prev_yaw, dx, dy, dz)
+    }
+    tape.check_f32("vis_speed1", moves.v[index].vis_speed)
+    tape.check_f64("last_vis_signed1", moves.v[index].last_vis_signed)
+    tape.check_f32("pitch_vis1", moves.v[index].pitch_vis)
+    tape.check_f32("roll_vis1", moves.v[index].roll_vis)
+    tape.check_f32("bob_vis1", moves.v[index].bob_vis)
+    tape.check_f32("pitch_vel1", moves.v[index].pitch_vel)
+    tape.check_f32("roll_vel1", moves.v[index].roll_vel)
+    tape.check_f32("bob_vel1", moves.v[index].bob_vel)
+    tape.check_f32("rotor_speed1", moves.v[index].rotor_speed)
+    tape.check_f32("rotor_angle1", moves.v[index].rotor_angle)
+    tape.check_f32("gear_prog1", moves.v[index].gear_prog)
+    tape.check_f32("door_prog1", moves.v[index].door_prog)
+}
+
+fn replay_air(name: str, runs: u64) needs { std.sys.Fs, std.test.Asserts } {
+    let moves = Move.new(move test_tables())
+    let tape = Tape.open(name)
+    let index: u64 = 0
+    while tape.next() {
+        if tape.known[0] == 0 {
+            index = start_run(mut moves, tape)
+            moves.v[index].pitch = tape.f32("pitch0")
+            moves.v[index].speed = tape.f64("speed0")
+        }
+        let model = moves.t.model[moves.v[index].profile.to_u64()].to_u8()
+        air_tick(mut moves, index, mut tape, model)
+        tape.done()
+    }
+    assert tape.runs == runs
+}
+
+test "oracle: helicopter ticks match original bit for bit" {
+    provide { std.sys.SystemFs } { replay_air("move_heli.tsv", 26) }
+}
+
+test "oracle: jet ticks match original bit for bit" {
+    provide { std.sys.SystemFs } { replay_air("move_jet.tsv", 26) }
+}
+
+test "oracle: civil plane ticks match original bit for bit" {
+    provide { std.sys.SystemFs } { replay_air("move_plane.tsv", 30) }
+}
+
+test "oracle: ship ticks match original bit for bit" {
+    provide { std.sys.SystemFs } {
+        let moves = Move.new(move test_tables())
+        let tape = Tape.open("move_ship.tsv")
+        let index: u64 = 0
+        while tape.next() {
+            if tape.known[0] == 0 { index = start_run(mut moves, tape) }
+            moves.v[index].on_ground = tape.int("grounded0").to_u8()
+            moves.v[index].in_water = tape.int("in_water0").to_u8()
+            let driver = tape.on("driver")
+            moves.set_input(index, tape.f32("fwd"), tape.f32("steer"), 0, 0.5, driver)
+            let (old_x, old_z) = (moves.v[index].x, moves.v[index].z)
+            let prev_yaw = moves.v[index].yaw
+            let wanted = step_ship(mut moves, index, tape.f64("target_y0"), tape.on("hcol_in"))
+            tape.check_f64("wanted_vx", wanted.vx)
+            tape.check_f64("wanted_vy", wanted.vy)
+            tape.check_f64("wanted_vz", wanted.vz)
+            tape.check_f32("wanted_yaw", wanted.yaw)
+            tape.check_f32("turn_vis1", moves.v[index].turn_vis)
+            if tape.free {
+                let variant = moves.t.hot[moves.v[index].profile.to_u64()].variant
+                let far = wanted.vx * wanted.vx + wanted.vy * wanted.vy + wanted.vz * wanted.vz > 1.0e-7
+                if variant == 2 || variant == 3 || far {
+                    moves.v[index].x += wanted.vx
+                    moves.v[index].y += wanted.vy
+                    moves.v[index].z += wanted.vz
+                }
+                moves.v[index].vx = wanted.vx
+                moves.v[index].vy = wanted.vy
+                moves.v[index].vz = wanted.vz
+                check_move(moves, index, mut tape)
+                tape.check("grounded1", moves.v[index].on_ground.to_u64())
+                tape.check("in_water1", moves.v[index].in_water.to_u64())
+            } else {
+                take_move(mut moves, index, tape)
+                moves.v[index].on_ground = tape.int("grounded1").to_u8()
+                moves.v[index].in_water = tape.int("in_water1").to_u8()
+            }
+            tape.check_f32("yaw1", moves.v[index].yaw)
+            tape.check_f32("health1", moves.v[index].health)
+            tape.check("removed1", moves.v[index].removed.to_u64())
+            visual_ship(mut moves, index, prev_yaw, moves.v[index].x - old_x, moves.v[index].z - old_z, driver)
+            tape.check_f32("vis_speed1", moves.v[index].vis_speed)
+            tape.check_f32("tilt_pitch1", moves.v[index].tilt_pitch)
+            tape.check_f32("tilt_roll1", moves.v[index].tilt_roll)
+            tape.check_f32("prop_angle1", moves.v[index].prop_angle)
+            tape.check_f32("wave_time1", moves.v[index].wave_time)
+            tape.done()
+        }
+        assert tape.runs == 24
+    }
+}
+
+/// The bits the original's messages have in the tape.
+fn ride_warn_cell(moves: Move, index: u64) -> u64 {
+    let w = moves.v[index].want_warn
+    let out = if w & 1 != 0 { 1u64 } else { 0u64 }
+    if w & 2 != 0 { out |= if moves.t.fuel_name[moves.v[index].profile.to_u64()] == "CHARGE" { 4 } else { 2 } }
+    if w & WARN_TYRES_WORN != 0 { out |= 16 }
+    if w & WARN_TYRES_GONE != 0 { out |= 32 }
+    if w & WARN_TYRES_LEFT != 0 { out |= 64 }
+    // The submarine's sonar speaks every second; wrecks are not a matter of driving.
+    let sonar = moves.t.hot[moves.v[index].profile.to_u64()].kind == 8 && moves.v[index].tick % 20 == 0
+    if sonar || w & (WARN_NEW_TYRES | WARN_TOO_DEEP) != 0 { out |= 8 }
+    out
+}
+
+/// What the original's scenes were built of, as few boxes.
+fn ride_scene(name: str, ground: f64) -> Vec<Solid> {
+    if name.starts_with("sea") {
+        // The land beside the water, 3 lower where the other scenes had stood.
+        let (low, dug) = (ground - 40.0, ground - 3.0)
+        return [Solid { lo: [-32.0, low, -16.0], hi: [33.0, ground - 9.0, 153.0] },
+            Solid { lo: [-48.0, low, -8.0], hi: [-32.0, dug, 233.0] }, Solid { lo: [33.0, low, -8.0], hi: [49.0, dug, 233.0] },
+            Solid { lo: [-32.0, low, 153.0], hi: [33.0, dug, 233.0] }]
+    }
+    // Around the floor the world's own grass is as high.
+    let out: Vec<Solid> = [Solid { lo: [-400.0, ground - 1.0, -400.0], hi: [400.0, ground, 400.0] }]
+    if name == "wall" { out.push(Solid { lo: [-48.0, ground, 24.0], hi: [49.0, ground + 3.0, 26.0] }) }
+    out
+}
+
+test "oracle: bikes, race car, jet ski and submarine match the original bit for bit, collisions too" {
+    provide { std.sys.SystemFs } {
+        let moves = Move.new(move test_tables())
+        let tape = Tape.open("move_rides.tsv")
+        let index: u64 = 0
+        let near: Vec<Solid> = []
+        let (falls, bumps, warned) = (0u64, 0u64, 0u64)
+        while tape.next() {
+            if tape.known[0] == 0 {
+                index = start_run(mut moves, tape)
+                moves.v[index].extra.ride.wear = tape.f32("wear0")
+                moves.v[index].extra.passengers.push(1)
+                near = ride_scene(tape.text("scenario"), 61.0)
+            }
+            let ride = moves.t.hot[moves.v[index].profile.to_u64()].ride
+            let fell = (ride == MOTORCYCLE || ride == DIRT_BIKE) && bike_falls(mut moves, index, near)
+            tape.check("fell", if fell { 1 } else { 0 })
+            if fell { moves.v[index].extra.passengers.clear() }
+            moves.set_input(index, tape.f64("fwd"), tape.f64("steer"), tape.int("flags").to_u32(), 0.5, !fell)
+            let surface = tape.f64("surface")
+            let old_yaw = moves.v[index].yaw
+            let wanted = moves.want(index, Place { wet: tape.on("in_water0"), soft: tape.on("soft"),
+                float_y: if surface == -1000.0 { 0.0 / 0.0 } else { surface } })
+            tape.check("warn", ride_warn_cell(moves, index))
+            moves.go(index, near, wanted, old_yaw, 0)
+            check_move(moves, index, mut tape)
+            tape.check_f32("yaw1", moves.v[index].yaw)
+            tape.check("grounded1", moves.v[index].on_ground.to_u64())
+            tape.check("hcol", moves.v[index].bumped.to_u64())
+            tape.check_f32("fuel1", moves.v[index].fuel)
+            tape.check_f32("health1", moves.v[index].health)
+            tape.check("flags1", moves.v[index].flags.to_u64())
+            tape.check_f32("wear1", moves.v[index].extra.ride.wear)
+            tape.check_f64("server_speed1", moves.v[index].server_speed)
+            tape.done()
+            if fell { falls += 1 }
+            if moves.v[index].bumped != 0 { bumps += 1 }
+            if moves.v[index].want_warn != 0 { warned += 1 }
+        }
+        assert tape.runs == 28
+        assert falls > 0 && bumps > 0 && warned > 5
+    }
+}

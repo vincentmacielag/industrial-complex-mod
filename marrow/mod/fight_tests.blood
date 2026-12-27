@@ -1,0 +1,1263 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Player 1 with a full magazine in slot 0, looking along +z from the origin.
+fn ft_armed(mut c: Combat, sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, gun: str, mag: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v = marrow.player_vitals_empty()
+    v.health = 20.0
+    v.game_mode = 0
+    marrow.sim_set_player_vitals(sim, 1, .Some(v))
+    marrow.sim_set_player_selected_slot(sim, 1, 0)
+    assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 }, 0.0, 0.0)
+    let st = ic_host.StackInfo { bits: content.id_hash("indcomplex", gun), count: 1 }
+    assert ic_host.set_gun_word(1, 0, st, mag | 12u32 << 20)
+    assert ft_mag(c) == mag
+}
+
+fn ft_mag(c: Combat) -> u32 needs { marrow.WorldRead } { ic_host.gun_word(ic_host.player_stack_get(1, 0).meta) & 511 }
+
+fn ft_crowd() -> Crowd {
+    let c = Crowd { count: 1, ids: [1; 1024], dims: [0; 1024], xs: [0; 1024], ys: [64; 1024], zs: [0; 1024] }
+    c
+}
+
+fn ft_zombie(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, z: f64) -> u64 {
+    marrow.sim_add_entity(sim, "minecraft:zombie", 0, marrow.Vec3d { x: 0.5, y: 64.0, z: z }, 0.3, 1.95, 20.0).bits
+}
+
+fn ft_health(id: u64) -> f32 needs { marrow.WorldRead } { match ic_host.body(id) { .Some(b) => b.health, .None => 0.0 } }
+
+/// Where the last puff of that name was.
+fn ft_puff_at(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str) -> marrow.Vec3d {
+    let at = marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }
+    for p in marrow.sim_spawned_particles(sim) { if p.particle_hash == ic_host.hash_of(name) { at = p.pos } }
+    at
+}
+
+test "a pistol shot takes one round and hurts what the server sees in front of the player" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let c = Combat.new()
+    let near = ft_zombie(sim, 8.5)
+    let behind = ft_zombie(sim, -8.5)
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut c, sim, "service_pistol", 12)
+        c.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED | TRIGGER_AIM)
+        c.tick(100, ft_crowd(), [1])
+        assert ft_mag(c) == 11
+        assert ft_health(near) < 20.0 && ft_health(behind) == 20.0
+        // everybody sees where it hit, and a head differently
+        assert rt_puffs(sim, "minecraft:crit") == [6] && rt_puffs(sim, "minecraft:damage_indicator").is_empty()
+        let head = ft_puff_at(sim, "minecraft:crit")
+        assert std.f64.abs(head.x - 0.5) < 0.5 && head.y > 65.2 && std.f64.abs(head.z - 8.2) < 0.5
+        // held down, a pistol does not fire again
+        let left = ft_health(near)
+        for t in 101..140u64 { c.tick(t, ft_crowd(), [1]) }
+        assert ft_mag(c) == 11 && ft_health(near) == left
+        // the one behind, lower down
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 }, 180.0, 6.0)
+        c.trigger(1, TRIGGER_AIM)
+        c.tick(140, ft_crowd(), [1])
+        c.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED | TRIGGER_AIM)
+        c.tick(141, ft_crowd(), [1])
+        assert ft_health(behind) < 20.0 && rt_puffs(sim, "minecraft:crit") == [6] && rt_puffs(sim, "minecraft:damage_indicator") == [2]
+        let body = ft_puff_at(sim, "minecraft:damage_indicator")
+        assert std.f64.abs(body.x - 0.5) < 0.5 && body.y > 64.0 && body.y < 65.2 && std.f64.abs(body.z + 8.2) < 0.5
+    }
+}
+
+test "a held rifle fires at its own pace, whatever the client sends" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let c = Combat.new()
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut c, sim, "assault_rifle", 30)
+        for t in 100..130u64 {
+            // a client that pulls the trigger five times a tick
+            for _k in 0..5 { c.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED) }
+            c.tick(t, ft_crowd(), [1])
+        }
+        assert ft_mag(c) == 20
+        c.trigger(1, 0)
+        c.tick(130, ft_crowd(), [1])
+        c.tick(140, ft_crowd(), [1])
+        assert ft_mag(c) == 20
+    }
+}
+
+/// How much slower player 1 walks, 0 for one step.
+fn ft_slowness(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Option<u8> {
+    match marrow.sim_player_effect_get(sim, marrow.player_entity(1).bits, ic_host.hash_of("minecraft:slowness")) { .Some(e) => .Some(e.amplifier), .None => .None }
+}
+
+test "a minigun is heavy to carry, and heavier while it spins" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let c = Combat.new()
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut c, sim, "service_pistol", 12)
+        c.tick(100, ft_crowd(), [1])
+        assert ft_slowness(sim) is .None
+        ft_armed(mut c, sim, "minigun", 100)
+        c.tick(104, ft_crowd(), [1])
+        assert ft_slowness(sim) == .Some(1)
+        c.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        for t in 105..109u64 { c.tick(t, ft_crowd(), [1]) }
+        assert ft_slowness(sim) == .Some(2)
+    }
+}
+
+/// How fast the mouse turns the view, 1 as the player has set it.
+fn ft_mouse(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> f32 {
+    std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut st: marrow.SimState| -> f32 { st.frame_capture.look_sensitivity_scale })
+}
+
+test "a gun and a drone hide the game's own cross, and a scope slows the mouse as much as it brings things nearer" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let c = Client.new()
+    provide { marrow.SimHost(sim) } {
+        c.own_cross()
+        assert marrow.sim_hud_suppress_mask(sim) == 0
+        c.gun.view = c.gun.t.gun_id("bolt_sniper")
+        assert c.gun.view >= 0
+        c.gun.held.gun = c.gun.view
+        c.gun.held.optic = 4
+        c.own_cross()
+        assert marrow.sim_hud_suppress_mask(sim) == marrow.HUD_SUPPRESS_CROSSHAIR
+        let _ = c.gun.sight(1.0, false)
+        assert ft_mouse(sim) == 1.0
+        c.gun.aim = 1.0
+        c.gun.aim_old = 1.0
+        let _ = c.gun.sight(1.0, false)
+        assert c.gun.zoom() >= 4.0 && std.f32.abs(ft_mouse(sim) * c.gun.zoom() - 1.0) < 0.001
+        // the eyes are in the drone, whose camera has a lens of its own
+        let _ = c.gun.sight(1.0, true)
+        assert ft_mouse(sim) == 1.0
+        c.gun.view = -1
+        c.own_cross()
+        assert marrow.sim_hud_suppress_mask(sim) == 0
+        c.drone.hear(Feed { id: 9, ..c.drone.feed })
+        c.own_cross()
+        assert marrow.sim_hud_suppress_mask(sim) == marrow.HUD_SUPPRESS_CROSSHAIR
+        // what the pilot marks and what they miss sound differently
+        c.drone.marked(0)
+        assert c.drone.marks.is_empty() && rt_sounds(sim, "minecraft:block.note_block.hat") == [(0.5, 1.2)]
+        c.drone.marked(7)
+        assert c.drone.marks.len() == 1 && rt_sounds(sim, "minecraft:block.note_block.bit") == [(0.9, 1.6)]
+        // and the server's answer gets there from the wire
+        on_init()
+        for id in [0u64, 7] { marrow.sim_push_packet(sim, ic_host.channel_hash(CH_FIGHT), 0, news_pack(.Marked { id: id })) }
+        on_net_s2c()
+        assert rt_sounds(sim, "minecraft:block.note_block.hat") == [(0.5, 1.2), (0.5, 1.2)]
+        assert rt_sounds(sim, "minecraft:block.note_block.bit") == [(0.9, 1.6), (0.9, 1.6)]
+        on_shutdown()
+    }
+}
+
+test "a reload takes the rounds it needs out of the inventory, and changing hands breaks it off" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let c = Combat.new()
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut c, sim, "service_pistol", 2)
+        let ammo = content.id_hash("indcomplex", "pistol_ammo")
+        assert ic_host.set_player_stack_meta(1, 9, ammo, 4, 0) && ic_host.set_player_stack_meta(1, 20, ammo, 30, 0)
+        c.trigger(1, TRIGGER_RELOAD)
+        c.tick(100, ft_crowd(), [1])
+        for t in 101..132u64 { c.tick(t, ft_crowd(), [1]) }
+        assert ft_mag(c) == 2
+        c.tick(132, ft_crowd(), [1])
+        assert ft_mag(c) == 12
+        assert ic_host.player_stack_get(1, 9).count == 0 && ic_host.player_stack_get(1, 20).count == 24
+        let half = ic_host.player_stack_get(1, 0)
+        assert ic_host.set_gun_word(1, 0, half, 5u32 | 12u32 << 20)
+        c.trigger(1, TRIGGER_RELOAD)
+        c.tick(200, ft_crowd(), [1])
+        marrow.sim_set_player_selected_slot(sim, 1, 3)
+        c.tick(210, ft_crowd(), [1])
+        marrow.sim_set_player_selected_slot(sim, 1, 0)
+        c.tick(260, ft_crowd(), [1])
+        assert ft_mag(c) == 5 && ic_host.player_stack_get(1, 20).count == 24
+    }
+}
+
+test "what a gun carries survives being packed, and news comes back whole" {
+    let h = ic_fight.HeldGun { gun: 4, mag: 300, optic: 4, muzzle: 2, under: 1, ext_mag: true, camo: 6, slot: 3, creative: false }
+    assert gun_unpack(4, gun_pack(h), 3, false) == h
+    let raw = news_pack(.Shot { gun: 8, quiet: false, mine: true, x: 1.5, y: -60.0, z: 3.0, ends: [ShotEnd { x: 1.0, y: 2.0, z: 3.0, sparks: true }] })
+    let got = news_unpack(raw)
+    assert got is .Some(.Shot { gun: 8, quiet: false, mine: true, x: _, y: _, z: _, ends }) && ends.len() == 1 && ends[0].z == 3.0
+    for n in 0..raw.len() { assert news_unpack(raw[0..n]) is .None }
+}
+
+test "a rocket takes one from the inventory, flies, and hurts what it hits; the blast digs into stone but not obsidian" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let full: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    marrow.sim_register_block_state(sim, 1, "minecraft:stone", true, 0, 1.5, full)
+    marrow.sim_register_block_state(sim, 2, "minecraft:obsidian", true, 0, 50.0, full)
+    marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 1, 2, true)
+    let c = Combat.new()
+    let near = ft_zombie(sim, 20.5)
+    provide { marrow.SimHost(sim) } {
+        for x in (-3i32)..4i32 { for y in 60i32..64i32 { for z in 17i32..24i32 { marrow.WorldWrite.set_block(0, x, y, z, if x < 0 { 2 } else { 1 }) } } }
+        ft_armed(mut c, sim, "rpg_launcher", 0)
+        assert ic_host.set_player_stack_meta(1, 5, item_hash("rpg_rocket"), 3, 0)
+        c.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        c.tick(100, ft_crowd(), [1])
+        assert c.rules.projectiles.len() == 1 && ic_host.player_stack_get(1, 5).count == 2
+        // the launcher is empty now: another pull does nothing
+        c.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        for t in 101..130u64 { c.tick(t, ft_crowd(), [1]) }
+        assert c.rules.projectiles.len() == 0 && ic_host.player_stack_get(1, 5).count == 2
+        assert ft_health(near) < 5.0
+        // In the overworld the blocks go by way of the towns, see `towns_fall`.
+        assert c.rubble.any({ r => r.at == [0, 63, 20] }) && c.rubble.all({ r => r.state == 1 && r.at != [3, 60, 17] })
+        assert c.broken.len() == 0
+    }
+}
+
+test "a grenade is thrown one at a time, bounces, and goes off after three seconds without breaking blocks" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, 1, "minecraft:stone", true, 0, 1.5, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    marrow.sim_set_chunks_loaded(sim, 0, -2, -2, 2, 2, true)
+    let c = Combat.new()
+    provide { marrow.SimHost(sim) } {
+        for x in (-4i32)..5i32 { for z in (-4i32)..30i32 { marrow.WorldWrite.set_block(0, x, 63, z, 1) } }
+        ft_armed(mut c, sim, "frag_grenade", 0)
+        for t in 100..105u64 {
+            c.shooters[c.shooter(1)].throw = true
+            c.tick(t, ft_crowd(), [1])
+        }
+        assert c.rules.projectiles.len() == 1 && ic_host.player_stack_get(1, 0).count == 0
+        for t in 105..159u64 { c.tick(t, ft_crowd(), [1]) }
+        assert c.rules.projectiles.len() == 1 && c.rules.projectiles[0].y >= 64.0 && c.rules.projectiles[0].y < 65.0
+        // the lighter at the throw, and the ring of each bounce
+        assert rt_sounds(sim, "minecraft:item.flintandsteel.use") == [(0.8, 1.2)]
+        let rings = rt_sounds(sim, "minecraft:entity.iron_golem.step")
+        assert rings.len() > 0 && rings[0] == (0.6, 1.6)
+        for t in 159..163u64 { c.tick(t, ft_crowd(), [1]) }
+        assert c.rules.projectiles.len() == 0 && marrow.WorldRead.get_block(0, 0, 63, 10) == 1
+    }
+}
+/// What a click on the player's open sentry screen does, as if it came over the wire.
+fn ft_click(mut g: Game, verb: u32, a: i64, b: i64, text: str) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = g.session(1)
+    assert g.apply_action(1, g.sessions[i].rev, ic_ui.Action { screen: g.sessions[i].screen, verb: verb, a: a, b: b, text: text.clone() })
+}
+
+test "a sentry is placed, loaded by hand, shoots what is hostile and leaves the rest alone, and is still there after a save" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    let zombie = ft_zombie(sim, 12.5)
+    let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: 4.5, y: 64.0, z: 6.5 }, 0.9, 1.4, 10.0).bits
+    marrow.sim_set_entity_flags(sim, ai.EntityId { bits: zombie }, marrow.ENTITY_FLAG_HOSTILE)
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut g.combat, sim, "service_pistol", 0)
+        let ev = ic_host.broken_event(0, [0, 64, 2], "indcomplex:sentry_light", 1)
+        g.place(ev)
+        assert g.combat.posts.all.len() == 1
+        assert ic_host.set_player_stack_meta(1, 9, item_hash("rifle_ammo"), 20, 0) && ic_host.set_player_stack_meta(1, 10, item_hash("ammo_762_box"), 5, 0)
+        assert g.use_block(ev)
+        // shift-click: the rifle rounds go in, the boxes of another calibre do not
+        ft_click(mut g, ic_ui.VERB_SLOT, 1009, ic_host.CLICK_MOVE.to_i64(), "")
+        ft_click(mut g, ic_ui.VERB_SLOT, 1010, ic_host.CLICK_MOVE.to_i64(), "")
+        assert ic_host.player_stack_get(1, 9).count == 0 && ic_host.player_stack_get(1, 10).count == 5
+        assert g.combat.posts.all[0].s.rounds(g.combat.rules.t) == 20
+        ft_click(mut g, POST_RANGE, -4, 0, "")
+        ft_click(mut g, POST_POLICE, 0, 0, "")
+        // off your own land, "everyone" still means hostile mobs only
+        ft_click(mut g, POST_MODE, 3, 0, "")
+        for _t in 0..60u64 { g.tick() }
+        assert ft_health(zombie) < 20.0 && ft_health(cow) == 10.0 && ft_health(ic_host.player_body(1)) == 20.0
+        let left = g.combat.posts.all[0].s.rounds(g.combat.rules.t)
+        assert left < 20
+        assert std.f32.abs(g.combat.posts.all[0].s.aim_yaw) < 1.0
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        let s = h.combat.posts.all[0].s
+        assert s.rounds(h.combat.rules.t) == left && s.max_range(h.combat.rules.t) == 20 && s.police && s.mode == 3 && s.owner == g.combat.posts.all[0].s.owner && s.x == 0 && s.y == 64 && s.z == 2
+        assert !g.break_block(ev) && g.combat.posts.all.len() == 0
+    }
+}
+
+test "on its owner's land a sentry shoots trespassers, and spares partners and whoever stays outside" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut g.combat, sim, "service_pistol", 0)
+        marrow.sim_set_player_name(sim, 2, "Bob")
+        let v = marrow.player_vitals_empty()
+        v.health = 20.0
+        marrow.sim_set_player_vitals(sim, 2, .Some(v))
+        for _t in 0..3 { kt_tick(mut g) }
+        g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: -16, z0: 0, x1: 15, z1: 15 }, owner: ic_site.Person { key: g.trade.account(1), name: "P" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        let ev = ic_host.broken_event(0, [0, 64, 2], "indcomplex:sentry_light", 1)
+        g.place(ev)
+        assert ic_host.set_player_stack_meta(1, 9, item_hash("rifle_ammo"), 64, 0) && g.use_block(ev)
+        ft_click(mut g, ic_ui.VERB_SLOT, 1009, ic_host.CLICK_MOVE.to_i64(), "")
+        ft_click(mut g, POST_MODE, 2, 0, "")
+        // 20 blocks away, past the line
+        let them = marrow.player_entity(2)
+        assert marrow.WorldWrite.player_teleport(2, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 18.5 }, 0.0, 0.0) && marrow.WorldWrite.entity_set_pose(them, 0.5, 64.0, 18.5, 0.0, 0.0)
+        for _t in 0..80 { kt_tick(mut g) }
+        assert ft_health(them.bits) == 20.0
+        // over it, but a partner
+        g.realty.land.deeds[0].partners.push(ic_site.Person { key: g.trade.account(2), name: "Q" })
+        assert marrow.WorldWrite.player_teleport(2, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 12.5 }, 0.0, 0.0) && marrow.WorldWrite.entity_set_pose(them, 0.5, 64.0, 12.5, 0.0, 0.0)
+        for _t in 0..80 { kt_tick(mut g) }
+        assert ft_health(them.bits) == 20.0 && ft_health(ic_host.player_body(1)) == 20.0
+        g.realty.land.deeds[0].partners.clear()
+        // a guest of the fort, whoever the sentry belongs to
+        let owner = g.trade.account(1)
+        assert g.camp.war.guest_add(owner, ic_host.player_name(2)) != "" && g.camp.war.is_guest(owner, ic_host.player_name(2))
+        g.combat.posts.all[0].s.owner = 77
+        g.realty.land.deeds[0].partners.push(ic_site.Person { key: 77, name: "R" })
+        for _t in 0..80 { kt_tick(mut g) }
+        assert ft_health(them.bits) == 20.0
+        let _ = g.camp.war.guest_del(owner, 0)
+        for _t in 0..120 { kt_tick(mut g) }
+        assert ft_health(them.bits) < 20.0 && ft_health(ic_host.player_body(1)) == 20.0
+        // told to shoot everyone it shoots villagers there too, which is its owner's crime
+        let villager = marrow.sim_add_entity(sim, "minecraft:villager", 0, marrow.Vec3d { x: 4.5, y: 64.0, z: 8.5 }, 0.3, 1.95, 20.0).bits
+        g.combat.posts.all[0].s.owner = owner
+        g.combat.posts.all[0].s.slots[0] = ic_fight.Ammo { round: .Rifle, count: 64 }
+        for _t in 0..40 { kt_tick(mut g) }
+        assert ft_health(villager) == 20.0 && g.lands.realm.stars(owner) == 0
+        g.combat.posts.all[0].s.mode = ic_fight.SENTRY_EVERYONE
+        for _t in 0..120 { kt_tick(mut g) }
+        assert ft_health(villager) < 20.0 && g.lands.realm.stars(owner) == 2
+    }
+}
+
+test "a sentry shoots raiders anywhere, a crime group's people only on its owner's land, and a dealer or the owner's hired guard never" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _t in 0..3 { g.tick() }
+        g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: GT_X.to_i64() - 16, z0: 0, x1: GT_X.to_i64() + 15, z1: 11 }, owner: ic_site.Person { key: g.trade.account(1), name: "P" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        let ev = ic_host.broken_event(0, [GT_X.to_i64(), 64, 2], "indcomplex:sentry_light", 1)
+        g.place(ev)
+        assert ic_host.set_player_stack_meta(1, 9, item_hash("rifle_ammo"), 64, 0) && g.use_block(ev)
+        ft_click(mut g, ic_ui.VERB_SLOT, 1009, ic_host.CLICK_MOVE.to_i64(), "")
+        ft_click(mut g, POST_MODE, 2, 0, "")
+        ft_click(mut g, POST_POLICE, 0, 0, "")
+        post_guard(mut g, g.trade.account(1), ic_people.block(0, GT_X - 6, 64, 6))
+        let crook = ic_people.Part { attacker: true, ..wt_person(1, GT_X, 14) }
+        let dealer = wt_person(2, GT_X + 5, 8)
+        g.folk.show(.Work, [crook.clone(), dealer.clone()])
+        for _t in 0..100 { g.tick() }
+        // the crook stands outside, the others inside
+        assert g.folk.actors.len() == 3
+        for m in 0..3u64 { assert cast_health(g.folk, m) == 40.0 }
+        // the hired guard does not mind the crook either, who attacks nobody
+        assert g.combat.guards.angry[0].g.target == 0
+        crook.key = 3
+        crook.from = ic_people.block(0, GT_X, 64, 9)
+        crook.order.place = crook.from
+        g.folk.show(.Work, [crook.clone(), dealer.clone()])
+        for _t in 0..100 { g.tick() }
+        assert at_health(g, .Work, 3) < 40.0 && at_health(g, .Work, 2) == 40.0
+        // a raider outside, and what a sentry kills is dead
+        g.folk.show(.Work, [ic_people.Part { raider: true, health: 5.0, ..wt_person(4, GT_X, 14) }, dealer.clone()])
+        for _t in 0..200 { g.tick() }
+        assert g.folk.cast.id_of(Area.Work.number(), 4) is .None && g.folk.cast.fallen.any({ f => f.area == Area.Work.number() && f.key == 4 })
+        assert at_health(g, .Work, 2) == 40.0 && at_health(g, .Fight, g.combat.guards.hired[0].key) == 40.0
+    }
+}
+
+/// What somebody of an area has left, 0 when they are gone.
+fn at_health(g: Game, area: Area, key: u64) -> f64 needs { marrow.WorldRead } {
+    match g.folk.cast.id_of(area.number(), key) { .Some(id) => match g.folk.cast.find(id) { .Some(m) => cast_health(g.folk, m), .None => 0.0 }, .None => 0.0 }
+}
+
+fn ft_nobody() -> Crowd { Crowd { count: 0, ids: [0; 1024], dims: [0; 1024], xs: [0; 1024], ys: [0; 1024], zs: [0; 1024] } }
+
+/// Player 1 in survival with this in hand, at (0.5, 64, 0.5) on a floor of stone.
+fn ft_pilot(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str, yaw: f32, pitch: f32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v = marrow.player_vitals_empty()
+    v.health = 20.0
+    marrow.sim_set_player_vitals(sim, 1, .Some(v))
+    marrow.sim_set_player_selected_slot(sim, 1, 0)
+    assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 }, yaw, pitch)
+    assert ic_host.set_player_stack_meta(1, 0, item_hash(item), 1, 0)
+}
+
+fn ft_floor(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) needs { marrow.WorldWrite } {
+    marrow.sim_set_chunks_loaded(sim, 0, -6, -6, 6, 6, true)
+    marrow.sim_register_block_state(sim, 1, "minecraft:stone", true, 0, 1.5, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    for x in (-8i32)..9i32 { for z in (-8i32)..30i32 { marrow.WorldWrite.set_block(0, x, 63, z, 1) } }
+}
+
+fn ft_use(mut g: Game, item: str) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    assert fight_item(mut g, ic_host.Event { hook: 1, dim: 0, x: 0, y: 63, z: 2, player_id: 1, face: 1, flags: 0, block_hash: 0, item_hash: item_hash(item), block_state_id: 0 })
+}
+
+/// What player 1's screen was told their presses marked, 0 for nothing.
+fn ft_marked(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<u64> {
+    let ch = ic_host.channel_hash(CH_FIGHT)
+    std.sync.Shared.with_mutex(sim, |mut st: marrow.SimState| -> Vec<u64> {
+        let out: Vec<u64> = []
+        for p in st.sent {
+            if p.channel != ch { continue }
+            if p.target is .Player { player_id } { if player_id == 1 { if news_unpack(p.payload) is .Some(.Marked { id }) { out.push(id) } } }
+        }
+        out
+    })
+}
+
+test "a quadcopter is put down, flown by keys, let go when the pilot is hurt, picked up with the charge that is left, and saved" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        ft_pilot(sim, "recon_quadcopter", 0.0, 40.0)
+        ft_use(mut g, "recon_quadcopter")
+        assert g.combat.drones.all.len() == 1 && ic_host.player_stack_get(1, 0).count == 0
+        let d = g.combat.drones.all[0].d
+        assert d.landed && std.f64.abs(d.pos.y - 64.02) < 1.0e-6 && d.pos.z == 2.5
+        g.combat.drone_key(1, DRONE_USE)
+        g.tick()
+        assert g.combat.drones.all[0].pilot == 1
+        for _t in 0..40u64 {
+            g.combat.drone_key(1, 16)
+            g.tick()
+        }
+        let up = g.combat.drones.all[0].d
+        assert !up.landed && up.pos.y > 68.0 && up.battery < 1.0
+        // its pilot is told of a press that marked nothing, and of the one that marked what is on the cross
+        for _t in 0..20u64 { g.tick() }
+        g.combat.drone_key(1, DRONE_FIRE)
+        g.tick()
+        assert ft_marked(sim) == [0]
+        let hangs = g.combat.drones.all[0].d.pos
+        let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: hangs.x, y: hangs.y - 2.6, z: hangs.z + 2.3 }, 0.9, 1.4, 10.0).bits
+        g.combat.drone_key(1, DRONE_FIRE)
+        g.tick()
+        assert ft_marked(sim) == [0, cow]
+        for _t in 0..20u64 {
+            g.combat.drone_key(1, 1)
+            g.tick()
+        }
+        assert g.combat.drones.all[0].d.pos.z > 8.0
+        // somebody else's keys do nothing
+        g.combat.drone_key(2, DRONE_LEAVE)
+        g.tick()
+        assert g.combat.drones.all[0].pilot == 1
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        assert h.combat.drones.all.len() == 1 && h.combat.drones.all[0].d.pos.z == g.combat.drones.all[0].d.pos.z && h.combat.drones.all[0].pilot == 0
+        let v = marrow.player_vitals_empty()
+        v.health = 15.0
+        marrow.sim_set_player_vitals(sim, 1, .Some(v))
+        g.tick()
+        assert g.combat.drones.all[0].pilot == 0
+        g.combat.drones.all[0].d.pos = ic_fight.vec3(0.5, 64.02, 2.5)
+        // The welcome tablet took the empty hand.
+        assert ic_host.set_player_stack_meta(1, 0, 0, 0, 0)
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1, .Some(v))
+        g.combat.drone_key(1, DRONE_USE)
+        g.tick()
+        let back = ic_host.player_stack_get(1, 0)
+        assert g.combat.drones.all.len() == 0
+        assert back.count == 1
+        assert is_item(back.bits, item_hash("recon_quadcopter"))
+        assert (ic_host.item_word(back.meta, KEY_BATTERY) ?? CHARGE) < CHARGE
+    }
+}
+
+test "a strike drone blows up at the button, a shot plane falls as its empty self, and owners cannot shoot their own" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let zombie = ft_zombie(sim, 4.5)
+    let nobody: [u32; 0] = []
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        ft_pilot(sim, "fpv_strike_drone", 0.0, 40.0)
+        ft_use(mut g, "fpv_strike_drone")
+        g.combat.drone_key(1, DRONE_USE)
+        g.tick()
+        g.combat.drone_key(1, DRONE_FIRE)
+        g.tick()
+        assert g.combat.drones.all.len() == 0 && ft_health(zombie) < 20.0 && g.lands.realm.stars(g.trade.account(1)) == 0
+        // beside a villager it is an alarm
+        let _ = marrow.sim_add_entity(sim, "minecraft:villager", 0, marrow.Vec3d { x: 1.5, y: 64.0, z: 2.5 }, 0.3, 1.95, 20.0)
+        ft_pilot(sim, "fpv_strike_drone", 0.0, 40.0)
+        ft_use(mut g, "fpv_strike_drone")
+        g.combat.drone_key(1, DRONE_USE)
+        g.tick()
+        g.combat.drone_key(1, DRONE_FIRE)
+        g.tick()
+        assert g.combat.drones.all.len() == 0 && g.lands.realm.stars(g.trade.account(1)) == 2
+        ft_pilot(sim, "recon_uav", 0.0, -5.0)
+        ft_use(mut g, "recon_uav")
+        assert g.combat.drones.all.len() == 1 && g.combat.drones.all[0].pilot == 1 && !g.combat.drones.all[0].d.landed
+        for _t in 0..10u64 { g.tick() }
+        assert g.combat.drones.all[0].d.pos.z > 8.0
+        let id = g.combat.drones.all[0].d.id
+        g.combat.hurt_drone(id, 9.0, 1, true, nobody)
+        assert g.combat.drones.all[0].d.health == 10.0
+        g.combat.hurt_drone(id, 9.0, 0, true, nobody)
+        assert g.combat.drones.all.len() == 1
+        g.combat.hurt_drone(id, 1.0, 0, true, nobody)
+        assert g.combat.drones.all.len() == 0
+        // on protected land it only goes out: smoke, flames and a small bang, and nobody is hurt
+        ft_pilot(sim, "fpv_strike_drone", 0.0, 40.0)
+        ft_use(mut g, "fpv_strike_drone")
+        g.combat.drone_key(1, DRONE_USE)
+        g.tick()
+        g.combat.fixtures.zones.push(Zone { dim: 0, min_x: -20, min_z: -20, max_x: 20, max_z: 20 })
+        let near = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: -0.5, y: 64.0, z: 2.5 }, 0.45, 1.4, 10.0).bits
+        let (smoke, bangs) = (rt_puffs(sim, "minecraft:large_smoke").len(), rt_sounds(sim, "minecraft:entity.generic.explode").len())
+        g.combat.drone_key(1, DRONE_FIRE)
+        g.tick()
+        assert g.combat.drones.all.len() == 0 && ft_health(near) == 10.0 && g.lands.realm.stars(g.trade.account(1)) == 2
+        let (puffs, heard) = (rt_puffs(sim, "minecraft:large_smoke"), rt_sounds(sim, "minecraft:entity.generic.explode"))
+        assert puffs.len() == smoke + 1 && puffs[smoke] == 8 && rt_puffs(sim, "minecraft:flame").any({ n => n == 6 })
+        assert heard.len() == bangs + 1 && heard[bangs] == (0.5, 1.7)
+    }
+}
+
+/// Puts a block with properties there, as the game would when it is placed.
+fn ft_state(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: u32, name: str) { marrow.sim_register_block_state(sim, id, name, true, 0, 1.5, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+
+test "a rack holds two things as they were, a station charges a cell, the bench fits a sight, and all of it is saved" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        ft_pilot(sim, "service_pistol", 0.0, 0.0)
+        for k in 0..3u32 { ft_state(sim, 10 + k, "indcomplex:charging_station[cell=$k,facing=north]") }
+        ft_state(sim, 20, "indcomplex:gun_rack[facing=south]")
+        ft_state(sim, 21, "indcomplex:gunsmith_bench[facing=south]")
+        // the rack
+        marrow.WorldWrite.set_block(0, 0, 64, 2, 20)
+        let rack = ic_host.broken_event(0, [0, 64, 2], "indcomplex:gun_rack", 1)
+        g.place(rack)
+        let gun = ic_host.player_stack_get(1, 0)
+        assert ic_host.set_gun_word(1, 0, gun, 7u32 | 1u32 << 12 | 12u32 << 20)
+        assert g.use_block(rack) && ic_host.player_stack_get(1, 0).count == 0
+        // an item with something of anybody's written on it hangs there as well
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("rifle_ammo"), 20, ic_host.item_with_word(item_hash("rifle_ammo"), "other:mark", 5).meta)
+        assert g.use_block(rack) && ic_host.player_stack_get(1, 0).count == 19
+        // full now
+        assert g.use_block(rack) && ic_host.player_stack_get(1, 0).count == 19
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        assert h.combat.fixtures.racks[0].items == g.combat.fixtures.racks[0].items
+        assert ic_host.set_player_stack_meta(1, 0, 0, 0, 0)
+        assert h.use_block(rack) && is_item(ic_host.player_stack_get(1, 0).bits, item_hash("rifle_ammo"))
+        assert ic_host.item_word(ic_host.player_stack_get(1, 0).meta, "other:mark") == .Some(5)
+        assert ic_host.set_player_stack_meta(1, 0, 0, 0, 0)
+        assert h.use_block(rack)
+        let back = ic_host.player_stack_get(1, 0)
+        assert is_item(back.bits, item_hash("service_pistol")) && ic_host.gun_word(back.meta) & 0xFFFFF == (7u32 | 1u32 << 12)
+        // the bench: the sight comes out of the inventory and the old one goes back into it
+        marrow.WorldWrite.set_block(0, 1, 64, 2, 21)
+        assert g.use_block(ic_host.broken_event(0, [1, 64, 2], "indcomplex:gunsmith_bench", 1))
+        assert gt_seen(g, 1).widgets.any({ w => w is .HeldGun })
+        ft_click(mut g, BENCH_FIT, 0, 1, "")
+        assert ic_host.gun_word(ic_host.player_stack_get(1, 0).meta) >> 9 & 7 == 0
+        assert ic_host.set_player_stack_meta(1, 5, item_hash("red_dot_sight"), 1, 0)
+        ft_click(mut g, BENCH_FIT, 0, 1, "")
+        assert ic_host.gun_word(ic_host.player_stack_get(1, 0).meta) >> 9 & 7 == 1 && ic_host.player_stack_get(1, 5).count == 0
+        ft_click(mut g, BENCH_FIT, 0, 0, "")
+        assert ic_host.gun_word(ic_host.player_stack_get(1, 0).meta) & 0xFFFFF == (7u32 | 1u32 << 12) && find_item(1, item_hash("red_dot_sight")) is .Some(_)
+        // the station
+        marrow.WorldWrite.set_block(0, 2, 64, 2, 10)
+        let station = ic_host.broken_event(0, [2, 64, 2], "indcomplex:charging_station", 1)
+        g.place(station)
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("power_cell"), 1, 0)
+        assert ic_host.set_item_word(1, 0, ic_host.player_stack_get(1, 0), KEY_ENERGY, FULL_CHARGE - 90)
+        assert g.use_block(station) && ic_host.player_stack_get(1, 0).count == 0
+        g.tick()
+        assert ic_host.get_state(0, 2, 64, 2, "cell") == .Some("2")
+        for _t in 0..4u64 { g.tick() }
+        assert ic_host.get_state(0, 2, 64, 2, "cell") == .Some("1")
+        assert ic_host.set_player_stack_meta(1, 0, 0, 0, 0)
+        assert g.use_block(station) && ic_host.item_word(ic_host.player_stack_get(1, 0).meta, KEY_ENERGY) == .Some(FULL_CHARGE)
+        g.tick()
+        assert ic_host.get_state(0, 2, 64, 2, "cell") == .Some("0")
+    }
+}
+
+/// A camera and a siren in front of a player with a gun, on land nobody guards: it only looks. Gives the player's account.
+fn ft_camera(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game) -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    ft_floor(sim)
+    ft_pilot(sim, "carbine", 0.0, 0.0)
+    // A camera is nothing to bump into, as in data/registry/blocks.tsv.
+    marrow.sim_register_block_state(sim, 10, "indcomplex:security_camera[ceiling=false,facing=north]", false, 0, 1.5, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ft_state(sim, 12, "indcomplex:alarm_siren[active=false,facing=north]")
+    ft_state(sim, 13, "indcomplex:alarm_siren[active=true,facing=north]")
+    marrow.WorldWrite.set_block(0, 0, 66, 6, 10)
+    marrow.WorldWrite.set_block(0, 5, 64, 5, 12)
+    g.place(ic_host.broken_event(0, [0, 66, 6], "indcomplex:security_camera", 1))
+    g.place(ic_host.broken_event(0, [5, 64, 5], "indcomplex:alarm_siren", 1))
+    for _t in 0..30u64 { g.tick() }
+    let me = g.trade.account(1)
+    assert g.lands.realm.stars(me) == 0
+    me
+}
+
+test "away from the spawn town a camera gives alarm when a guard nobody hired is within 48 blocks" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = ft_camera(sim, mut g)
+        let _ = wt_guard(mut g, 0, 40)
+        for (z, near) in [(-9i32, false), (-8, true), (88, true), (89, false)] { assert g.combat.guarded(g.folk, g.camp.war, ic_fight.Spot { dim: 0, x: 0, y: 66, z: z }) == near }
+        for _t in 0..30u64 { g.tick() }
+        assert g.lands.realm.stars(me) == 1 && ic_host.get_state(0, 5, 64, 5, "active") == .Some("true") && kt_bar(sim, "§c§lWANTED ★")
+    }
+}
+
+test "a camera on guarded land sees a gun, the siren sounds and falls silent, and nothing breaks there" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = ft_camera(sim, mut g)
+        g.combat.fixtures.zones.push(Zone { dim: 0, min_x: -20, min_z: -20, max_x: 20, max_z: 20 })
+        // nothing to see without a gun
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("rifle_ammo"), 1, 0)
+        for _t in 0..30u64 { g.tick() }
+        assert g.lands.realm.stars(me) == 0
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("carbine"), 1, 0)
+        for _t in 0..30u64 { g.tick() }
+        assert g.lands.realm.stars(me) == 1
+        assert ic_host.get_state(0, 5, 64, 5, "active") == .Some("true")
+        let boom = g.clock
+        g.combat.blast(boom, 0, ic_fight.vec3(0.5, 64.2, 12.5), 5.0, true, 0, false)
+        assert marrow.WorldRead.get_block(0, 0, 63, 12) == 1
+        assert ic_host.set_player_stack_meta(1, 0, 0, 0, 0)
+        for _t in 0..1300u64 { g.tick() }
+        assert ic_host.get_state(0, 5, 64, 5, "active") == .Some("false") && g.lands.realm.stars(me) == 0
+        assert !g.break_block(ic_host.broken_event(0, [0, 66, 6], "indcomplex:security_camera", 1)) && g.combat.fixtures.cameras.len() == 0
+    }
+}
+
+test "a missile truck is loaded, given a target, fires, and the missile digs a crater there" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        marrow.sim_set_chunks_loaded(sim, 0, 0, 0, 0, 8, true)
+        for x in 0i32..12i32 { for z in 80i32..104i32 { for y in 62i32..64i32 { marrow.WorldWrite.set_block(0, x, y, z, 1) } } }
+        ft_pilot(sim, "target_designator", 0.0, 0.0)
+        let kind = kind_of(g, item_hash("missile_launcher")) ?? 0
+        let at = ic_work.Place { kind: kind, pos: ic_work.Pos.new(5, 64, 5), face: 0, dim: 0 }
+        let _ = g.work.put(at)
+        assert launcher_use(mut g, 1, at) is .None && !g.combat.launchers[0].aimed
+        let st = ic_host.player_stack_get(1, 0)
+        assert ic_host.set_item_word(1, 0, st, KEY_MARK_X, 5) && ic_host.set_item_word(1, 0, ic_host.player_stack_get(1, 0), KEY_MARK_Z, 90)
+        assert launcher_use(mut g, 1, at) is .None && g.combat.launchers[0].aimed
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("tactical_missile"), 2, 0)
+        let v = launcher_use(mut g, 1, at) ?? return
+        assert fight_slots(g, v) == 1 && fight_room(g, v, ic_host.player_stack_get(1, 0)) == 1
+        fight_set(mut g, v, 0, ic_host.StackInfo { bits: item_hash("tactical_missile"), count: 1, meta: 0 })
+        assert launcher_act(mut g.combat, 1, v, ic_ui.Action { screen: 0, verb: LAUNCH_TARGET, text: "x 5, z 92" }) == "" && g.combat.launchers[0].tz == 92
+        assert launcher_act(mut g.combat, 1, v, ic_ui.Action { screen: 0, verb: LAUNCH_FIRE }).starts_with("Aiming")
+        let roars = rt_sounds(sim, "minecraft:entity.firework_rocket.launch").len()
+        for _t in 0..130u64 { launchers_tick(mut g, ft_nobody(), []) }
+        assert g.combat.rules.projectiles.len() == 1 && !g.combat.launchers[0].loaded
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        assert h.combat.launchers.len() == 1 && h.combat.launchers[0].phase == ic_fight.LAUNCH_COOLDOWN && h.combat.rules.projectiles.len() == 1
+        for t in 0..200u64 { g.combat.fly_all(t, ft_nobody(), []) }
+        // the blast at the truck, then the missile itself as it leaves, and its roar on the way
+        assert rt_sounds(sim, "indcomplex:missile_launch") == [(14.0, 0.8), (6.0, 1.0)]
+        let heard = rt_sounds(sim, "minecraft:entity.firework_rocket.launch")
+        assert heard.len() > roars && heard[roars] == (2.0, 0.6)
+        towns_fall(mut g)
+        assert g.combat.rules.projectiles.len() == 0 && marrow.WorldRead.get_block(0, 5, 63, 92) == 0 && marrow.WorldRead.get_block(0, 5, 63, 81) == 1
+        assert two_numbers("-12 x40") == .Some((-12, 40)) && two_numbers("7") is .None
+    }
+}
+
+test "no gun or suit weapon fires off the Earth, but a gun reloads there" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_pilot(sim, "service_pistol", 0.0, 0.0)
+        g.cosmos.moon = 5
+        g.pull_trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        assert g.combat.shooters[0].down && g.combat.shooters[0].pulled
+        g.combat.shooters = []
+        gt_move(1, 5, 0.5)
+        g.pull_trigger(1, TRIGGER_DOWN | TRIGGER_PULLED | TRIGGER_RELOAD)
+        let s = g.combat.shooters[0]
+        assert !s.down && !s.pulled && s.reload && gt_chat_has(sim, "do not work off the Earth")
+        // Of the suit only the jump, 0, still works there.
+        for act in [SUIT_KEY_MISSILES, SUIT_KEY_BLASTER, SUIT_KEY_FIRE, 0] { g.press_suit(1, act, 0) }
+        assert g.combat.wears[0].acts == [(0, 0)]
+    }
+}
+
+/// How many blocks of the floor a grenade that goes off on it takes.
+fn ft_grenade_holes(mut g: Game) -> u32 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.combat.launch(ic_fight.PROJ_FRAG, 0, 1, ic_fight.vec3(0.5, 65.0, 10.5), ic_fight.vec3(0.0, 0.0, 0.0), 0, ft_nobody(), [])
+    for t in 0..80u64 { g.combat.fly_all(t, ft_nobody(), []) }
+    towns_fall(mut g)
+    assert g.combat.rules.projectiles.len() == 0
+    let out: u32 = 0
+    for x in (-6i32)..7i32 { for z in 4i32..17i32 { if marrow.WorldRead.get_block(0, x, 63, z) == 0 { out += 1 } } }
+    out
+}
+
+test "the settings say whether grenades break blocks and how strong a missile is" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        let usual = g.combat.blasts
+        g.settings_changed()
+        assert usual.missile_block_damage && g.combat.blasts.missile_block_damage && usual.missile_power == g.combat.blasts.missile_power
+        assert ft_grenade_holes(mut g) == 0
+        assert g.settings.set("defense.grenadeBlockDamage", "on").0 && g.settings.set("defense.missilePower", "10").0
+        g.settings_changed()
+        assert ft_grenade_holes(mut g) > 0 && g.combat.blasts.missile_power == 10.0
+    }
+}
+
+/// Whether a shell or missile of vehicle `i` that comes down on the floor takes blocks of it.
+fn ft_digs(mut g: Game, i: u64, by: u32, kind: u8) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.send_off(i, by, kind, ic_fight.vec3(0.5, 70.0, 10.5), ic_fight.vec3(0.0, -1.0, 0.0), 0, ft_nobody())
+    for t in 0..80u64 { g.combat.fly_all(t, ft_nobody(), []) }
+    towns_fall(mut g)
+    assert g.combat.rules.projectiles.len() == 0
+    let dug = false
+    for x in (-6i32)..7i32 { for z in 4i32..17i32 {
+        if marrow.WorldRead.get_block(0, x, 63, z) == 0 {
+            dug = true
+            marrow.WorldWrite.set_block(0, x, 63, z, 1)
+        }
+    } }
+    dug
+}
+
+test "the settings say whether shells of a player's tank and missiles of vehicles break blocks; a crew's shells never do" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        let i = g.garage.add(g.garage.m.t.profile_id("tank"), 0, 0.5, 64.0, -5.5, 0.0)
+        assert ft_digs(mut g, i, 1, ic_fight.PROJ_SHELL) && !ft_digs(mut g, i, 0, ic_fight.PROJ_SHELL) && !ft_digs(mut g, i, 1, ic_fight.PROJ_MISSILE)
+        assert g.settings.set("tank.tankShellBlockDamage", "off").0 && g.settings.set("vehicles.missileBlockDamage", "on").0
+        assert !ft_digs(mut g, i, 1, ic_fight.PROJ_SHELL) && ft_digs(mut g, i, 1, ic_fight.PROJ_MISSILE)
+    }
+}
+
+test "a shoulder-fired missile locks on to an aircraft in the box and brings the hit home" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        ft_pilot(sim, "manpads", 0.0, -20.0)
+        assert ic_host.set_player_stack_meta(1, 9, item_hash("manpads_missile"), 2, 0)
+        // 20 degrees up and 60 blocks away
+        g.combat.aircraft.push(Aircraft { id: 77, dim: 0, min: [-2.0, 85.0, 58.0], max: [3.0, 89.0, 63.0], pilot: 0 })
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        g.combat.tick(2, ft_nobody(), [1])
+        assert g.combat.rules.projectiles.len() == 0
+        for t in 20..60u64 { g.combat.seek(t, [1]) }
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        g.combat.tick(61, ft_nobody(), [1])
+        assert g.combat.rules.projectiles.len() == 1 && ic_host.player_stack_get(1, 9).count == 1
+        for t in 62..160u64 { g.combat.fly_all(t, ft_nobody(), []) }
+        assert g.combat.rules.projectiles.len() == 0 && g.combat.shot_down.len() == 1
+        assert g.combat.shot_down[0] == (77u64, 300.0f32, 1u32)
+    }
+}
+
+/// 2,000 rockets high over 200 bodies, as on a battlefield.
+fn ft_salvo(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Combat {
+    marrow.sim_set_chunks_loaded(sim, 0, -5, -4, 4, 11, true)
+    let c = Combat.new()
+    for i in 0..2000u64 {
+        let p = ic_fight.Projectile.new_projectile(ic_fight.PROJ_RPG, 0, i + 1)
+        p.rpg_launch(ic_fight.vec3((i % 50).to_f64() * 2.0 - 50.0, 200.0, (i / 50).to_f64() * 2.0 - 40.0), ic_fight.vec3(0.0, 0.0, 1.0), 0, c.rules.t.rules)
+        c.rules.projectiles.push(p)
+    }
+    for i in 0..200u64 { let _ = marrow.sim_add_entity(sim, "minecraft:zombie", 0, marrow.Vec3d { x: (i % 20).to_f64() * 5.0 - 50.0, y: 64.0, z: (i / 20).to_f64() * 8.0 - 40.0 }, 0.3, 1.95, 20.0) }
+    c
+}
+
+test "2000 rockets at once fly on, and one that shares its look around still hits" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let c = ft_salvo(sim)
+        let high = marrow.sim_add_entity(sim, "minecraft:zombie", 0, marrow.Vec3d { x: 20.0, y: 199.0, z: 45.0 }, 0.3, 1.95, 20.0).bits
+        for now in 1..21u64 { c.fly_all(now, ft_crowd(), [1]) }
+        assert c.rules.projectiles.len() < 2000 && c.rules.projectiles.len() > 1900 && c.rules.projectiles[0].age == 20
+        assert ft_health(high) < 20.0
+        // where the loaded land ends a missile is gone, only a rocket from the shoulder and a shell wait there
+        c.rules.projectiles.clear()
+        for kind in [ic_fight.PROJ_ROCKET, ic_fight.PROJ_RPG, ic_fight.PROJ_MISSILE, ic_fight.PROJ_SAM, ic_fight.PROJ_SHELL] {
+            c.launch(kind, 0, 1, ic_fight.vec3(0.5, 200.0, 900.5), ic_fight.vec3(0.0, 0.0, 1.0), 0, ft_nobody(), [])
+        }
+        for now in 21..24u64 { c.fly_all(now, ft_nobody(), []) }
+        let kinds: Vec<u8> = [p.kind for p in c.rules.projectiles]
+        assert kinds.len() == 2 && kinds.contains(ic_fight.PROJ_RPG) && kinds.contains(ic_fight.PROJ_SHELL)
+    }
+}
+
+test "the sounds of the suit are as high as its rules say, and hovering is heard every sixth tick" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let c = Combat.new()
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut c, sim, "service_pistol", 0)
+        let .Some(a) = ic_host.aim(1) else { assert false; return }
+        let at = v3(a.eye)
+        let w = ic_fight.Wearer { id: 1, vehicle: 0, pieces: 4, mods: 0, creative: false, on_ground: false, in_water: false, riding: false, flying: false, sprinting: false, walking: false, sneaking: false,
+            grenades: 0, pos: at, vel: ic_fight.vec3(0.0, 0.0, 0.0), eye: at, look: ic_fight.vec3(0.0, 0.0, 1.0), fall: 0.0 }
+        let work = ic_fight.SuitWork.new()
+        for (fx, tone, name) in [(ic_fight.SuitFx.Jump, 0.85f32, "minecraft:block.piston.extend"), (.SpinUp, 1.14, "minecraft:block.piston.contract"), (.Toggle, 1.8, "minecraft:ui.button.click")] {
+            work.fx = [fx]
+            work.tone = tone
+            c.suit_do(1, 1, a, 0, w, work, .None, ft_nobody(), [])
+            let heard = rt_sounds(sim, name)
+            assert heard.len() == 1 && heard[0].1 == tone
+        }
+        work.fx = [.Hover]
+        for t in 6..18u64 { c.suit_do(t, 1, a, 0, w, work, .None, ft_nobody(), []) }
+        assert rt_sounds(sim, "minecraft:item.firecharge.use") == [(0.35, 1.4), (0.35, 1.4)]
+        // a jump is a heavy step too, another weapon clicks, and the arm minigun is heard at every second shot
+        assert rt_sounds(sim, "minecraft:entity.iron_golem.step") == [(1.0, 0.6)]
+        work.fx = [.Cycle]
+        c.suit_do(1, 1, a, 0, w, work, .None, ft_nobody(), [])
+        assert rt_sounds(sim, "minecraft:ui.button.click") == [(0.6, 1.8), (0.6, 1.5)]
+        work.fx = [.Minigun]
+        for t in 6..12u64 { c.suit_do(t, 1, a, 0, w, work, .None, ft_nobody(), []) }
+        assert rt_sounds(sim, "indcomplex:gun_rifle") == [(0.45, 1.35), (0.45, 1.35), (0.45, 1.35)]
+    }
+}
+
+test "a power suit that is taken off, or whose owner leaves, keeps its switch, its weapon and what it has to wait for" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let c = Combat.new()
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut c, sim, "service_pistol", 0)
+        let set = ["exo_helmet", "exo_chestplate", "exo_leggings", "exo_boots"]
+        for i in 0..4u64 { assert ic_host.set_player_stack_meta(1, body_slot(i), item_bits(set[i])[0], 1, 0) }
+        c.wear_all(100, ft_nobody(), [1])
+        assert c.wears.len() == 1
+        c.wears[0].suit.missiles_at = 260
+        c.wears[0].suit.weapon = .Missiles
+        c.wears[0].suit.on = false
+        for i in 0..4u64 { assert ic_host.set_player_stack_meta(1, body_slot(i), 0, 0, 0) }
+        for t in 101..104u64 { c.wear_all(t, ft_nobody(), [1]) }
+        assert c.wears.len() == 1 && c.wears[0].suit.missiles_at == 260 && c.wears[0].suit.weapon == .Missiles && !c.wears[0].suit.on
+        c.leave(1)
+        c.wear_all(105, ft_nobody(), [2])
+        assert c.wears.len() == 1 && c.wears[0].player == 0
+        c.wear_all(106, ft_nobody(), [1, 2])
+        assert c.wears.len() == 1 && c.wears[0].player == 1 && c.wears[0].suit.missiles_at == 260 && !c.wears[0].suit.on
+    }
+}
+
+test "whoever leaves need not be the last who came" {
+    let c = Combat.new()
+    for player in 1u32..4 { let _ = c.shooter(player) }
+    c.leave(1)
+    c.leave(3)
+    assert c.shooters.len() == 1 && c.shooters[0].player == 2 && c.rules.players.len() == 1 && c.rules.players[0].id == 2
+}
+
+test "light that is added fades with its alpha, in the picture and in the color" {
+    assert ic_host.glow_pixels([200u8, 100, 50, 255, 200, 100, 50, 51, 9, 9, 9, 0]) == [200u8, 100, 50, 255, 40, 20, 10, 51, 0, 0, 0, 0]
+    assert dimmed(0xFF9A38FF) == 0xFF9A38FF && dimmed(0xFFB04000) == 0 && dimmed(0xFF643280) == 0x80321980
+}
+
+test "a blast is drawn as dark smoke first, then clods, then fire that adds light" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let v = GunView.new()
+        v.boom([0.0, 64.0, 0.0], 3.0)
+        let bytes = Vec.filled<u8>(SPARKS.to_u64() * particle.PARTICLE_INSTANCE_BYTES, 0u8)
+        ic_host.draw_sparks(v.sparks, [0.0, 65.0, 9.0], 7, 8, mut bytes.view_of_mut())
+        let drawn = std.sync.Shared.with_mutex(sim, |mut st: marrow.SimState| -> Vec<(u8, u32)> {
+            let out: Vec<(u8, u32)> = []
+            for d in st.particle_draws { out.push((d.blend, d.tex_id)) }
+            out
+        })
+        assert drawn == [(particle.BLEND_ALPHA, 7u32), (particle.BLEND_ALPHA, 0u32), (particle.BLEND_ADDITIVE, 8u32)]
+    }
+}
+
+test "a camera put on a wall or a ceiling hangs that way, though the world has no block yet while it is placed" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    ft_state(sim, 40, "indcomplex:security_camera[ceiling=false,facing=north]")
+    ft_state(sim, 41, "indcomplex:security_camera[ceiling=false,facing=west]")
+    ft_state(sim, 42, "indcomplex:security_camera[ceiling=true,facing=north]")
+    marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 1, 1, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for (x, side, state) in [(2i32, 4u8, 41u32), (4i32, 0u8, 42u32), (6i32, 1u8, 40u32)] {
+            let ev = ic_host.broken_event(0, [x.to_i64(), 66, 6], "indcomplex:security_camera", 1)
+            ev.face = side
+            g.place(ev)
+            marrow.WorldWrite.set_block(0, x, 66, 6, 40)
+            g.tick()
+            assert ic_host.get_block(0, x, 66, 6) == state
+        }
+        assert g.combat.fixtures.cameras[0].face == [-1, 0] && g.combat.fixtures.cameras[1].ceiling && !g.combat.fixtures.cameras[2].ceiling
+    }
+}
+
+/// Lands what the tick decided on as the game does: each hit is asked about first, and a death comes before anything
+/// drops. Gives what was left of each hit.
+fn ft_land(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game) -> Vec<f32> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let out: Vec<f32> = []
+    for b in g.desk.blows_due() {
+        let flags = if b.kind == "indcomplex:bullet" { marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE } else if b.kind.contains("explosion") { marrow.COMBAT_FLAG_IS_EXPLOSION } else { 0 }
+        marrow.sim_set_damage_out(sim, b.amount)
+        marrow.sim_set_combat_info(sim, marrow.CombatEventInfo { target_id: ic_host.player_body(b.player), attacker_id: if b.by == 0 { 0 } else { ic_host.player_body(b.by) },
+            weapon_hash: marrow.damage_type_hash(b.kind), damage_in: b.amount, flags: flags })
+        let left = if g.player_hit() { 0.0f32 } else { marrow.sim_damage_out(sim) }
+        out.push(left)
+        if left >= ic_host.vitals(b.player).health {
+            crime_death(mut g, kt_death(b.player, 2000.0, b.kind))
+            player_died(mut g, b.player)
+        }
+    }
+    out
+}
+
+/// A shooter, player 1, and 8 blocks before them player 2 with 200 health, a Tablet and gold from a vault, in armor or not.
+fn ft_duel(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, armed: bool) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    ft_armed(mut g.combat, sim, "service_pistol", 12)
+    marrow.sim_set_player_vitals(sim, 2, .Some(marrow.PlayerVitals { health: 200.0, max_health: 200.0, ..marrow.player_vitals_empty() }))
+    let them = marrow.player_entity(2)
+    assert marrow.WorldWrite.player_teleport(2, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 8.5 }, 0.0, 0.0) && marrow.WorldWrite.entity_set_pose(them, 0.5, 64.0, 8.5, 0.0, 0.0)
+    for _t in 0..3 { g.tick() }
+    let _ = g.desk.blows_due()
+    // their first visit brings a Tablet, which has to be out of the way before theirs is counted
+    assert g.trade.account(2) != 0
+    for s in g.trade.on_body(2) { let _ = take_stack(2, s.slot, s.count) }
+    let set = ["tactical_helmet", "tactical_carrier", "tactical_pants", "tactical_boots"]
+    for i in 0..4u64 { assert ic_host.set_player_stack_meta(2, body_slot(i), item_bits(set[i])[0], if armed { 1 } else { 0 }, 0) }
+    g.trade.give(2, ic_market.Gift { item: "tablet", count: 1, piece: ic_market.Piece {} })
+    g.trade.give(2, ic_market.Gift { item: "gold_bar", count: 2, piece: ic_market.Piece {} })
+}
+
+/// Three ways to be hit from inside the tick by something of player 1: a gun in the hand, a blast, a sentry.
+fn ft_strike(mut g: Game, way: u64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    match way {
+        0 => g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED | TRIGGER_AIM),
+        1 => g.combat.blast(g.clock, 0, ic_fight.vec3(0.5, 64.5, 10.5), 3.0, false, 1, false),
+        _ => {
+            let me = g.trade.account(1)
+            g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: -16, z0: 0, x1: 15, z1: 15 }, owner: ic_site.Person { key: me, name: "P" },
+                company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+            let ev = ic_host.broken_event(0, [3, 64, 2], "indcomplex:sentry_light", 1)
+            g.place(ev)
+            assert ic_host.set_player_stack_meta(1, 9, item_hash("rifle_ammo"), 64, 0) && g.use_block(ev)
+            ft_click(mut g, ic_ui.VERB_SLOT, 1009, ic_host.CLICK_MOVE.to_i64(), "")
+            ft_click(mut g, POST_MODE, 2, 0, "")
+        },
+    }
+    for _t in 0..40 {
+        g.tick()
+        if g.desk.blows.len() > 0 { return }
+    }
+}
+
+test "a gun, a blast and a sentry hit a player after the tick: armor takes its part, the shooter gets the kill, and a death leaves no loot and no Tablet" {
+    for way in 0..3u64 {
+        let bare: f32 = 0.0
+        for armed in [false, true] {
+            let sim = gt_sim()
+            defer marrow.sim_close(move sim)
+            let g = Game.new()
+            provide { marrow.SimHost(sim) } {
+                ft_duel(sim, mut g, armed)
+                ft_strike(mut g, way)
+                // nothing happened yet, and it is player 1's doing
+                assert ft_health(ic_host.player_body(2)) == 20.0 && ic_host.vitals(2).health == 200.0
+                assert g.desk.blows.len() > 0
+                assert g.desk.blows.all({ b => b.player == 2 && b.by == 1 })
+                assert (g.desk.blows[0].from == .Sentry) == (way == 2)
+                let first = g.desk.blows[0].amount
+                let left = ft_land(sim, mut g)
+                assert left[0] > 0.0
+                if armed { assert left[0] < bare } else { assert left[0] == first }
+                bare = left[0]
+                assert tt_count(g, 2, "tablet") == 1 && tt_count(g, 2, "gold_bar") == 2
+                // the same again for somebody who is nearly dead
+                marrow.sim_set_player_vitals(sim, 2, .Some(marrow.PlayerVitals { health: 0.1, max_health: 20.0, ..marrow.player_vitals_empty() }))
+                g.desk.blows.push(Blow { player: 2, kind: if way == 1 { "minecraft:player_explosion" } else { "indcomplex:bullet" }, amount: first, from: .Nobody, by: 1 })
+                let _ = ft_land(sim, mut g)
+                assert tt_count(g, 2, "tablet") == 0 && tt_count(g, 2, "gold_bar") == 0
+            }
+        }
+    }
+}
+
+test "after a death only a sentry on its owner's land still hurts, also while the owner is away" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_duel(sim, mut g, false)
+        crime_rose(mut g, 2)
+        for (from, hurts) in [(From.Nobody, false), (From.Police, false), (From.Sentry, true)] {
+            g.desk.blows.push(Blow { player: 2, kind: "indcomplex:bullet", amount: 3.0, from: from.clone() })
+            assert (ft_land(sim, mut g)[0] > 0.0) == hurts
+        }
+    }
+}
+
+test "on the Moon neither a bullet, a blast nor a sentry kills" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        st_plain(sim, 2)
+        for (kind, from) in [("indcomplex:bullet", From.Nobody), ("minecraft:explosion", From.Nobody), ("indcomplex:bullet", From.Sentry)] {
+            g.cosmos.space.away.clear()
+            g.cosmos.space.away.push(ic_space.Traveller { player: key, phase: .Moon, gantry: ic_space.NOWHERE, home: ic_space.Pos { x: 2, y: 65, z: 2 }, flight: 0 })
+            assert ic_host.teleport(1, ST_MOON, 100_000.5, 65.0, 100_000.5)
+            st_run(sim, mut g, 20)
+            marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 4.0, max_health: 20.0, ..marrow.player_vitals_empty() }))
+            g.desk.blows.push(Blow { player: 1, kind: kind.clone(), amount: 50.0, from: from.clone() })
+            assert ft_land(sim, mut g)[0] == 0.0
+        }
+    }
+}
+
+test "neither a rocket nor TNT takes a block from somebody's lot, and TNT leaves a town to mend itself" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        for _t in 0..3 { g.tick() }
+        ft_state(sim, 5, "minecraft:bricks")
+        ft_state(sim, 12, "indcomplex:alarm_siren[active=false,facing=north]")
+        for x in (-2i32)..12i32 { marrow.WorldWrite.set_block(0, x, 64, 4, 5) }
+        marrow.WorldWrite.set_block(0, 11, 64, 4, 12)
+        g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: -4, z0: 0, x1: 3, z1: 15 }, owner: ic_site.Person { key: 77, name: "Q" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        g.realty.open = true
+        g.combat.towns = [ic_realm.Zone { x0: 6, y0: 60, z0: 0, x1: 8, y1: 90, z1: 15 }]
+        // x -4 to 3 is somebody's, 6 to 8 the town's, 11 a siren
+        marrow.sim_begin_explosion(sim, [(-2, 64, 4), (1, 64, 4), (4, 64, 4), (7, 64, 4), (11, 64, 4)], [])
+        g.blown_up(0, ic_fight.vec3(4.0, 64.5, 4.5), 4.0)
+        let (gone, _) = marrow.sim_end_explosion(sim)
+        assert gone.len() == 2 && gone[0].0 == 4 && gone[1].0 == 11
+        assert ic_host.get_block(0, 7, 64, 4) == 0 && g.lands.realm.rules.mending.len() == 1
+        g.combat.blast(1, 0, ic_fight.vec3(4.0, 64.5, 3.5), 4.0, true, 1, false)
+        towns_fall(mut g)
+        for x in (-2i32)..4i32 { assert ic_host.get_block(0, x, 64, 4) == 5 }
+        assert ic_host.get_block(0, 4, 64, 4) == 0
+        // west of the middle of the world, too
+        marrow.sim_set_chunk_loaded(sim, 0, -3, 0, true)
+        marrow.WorldWrite.set_block(0, -40, 64, 4, 5)
+        g.combat.blast(1, 0, ic_fight.vec3(-40.0, 64.5, 3.5), 4.0, true, 1, false)
+        towns_fall(mut g)
+        assert ic_host.get_block(0, -40, 64, 4) == 0
+    }
+}
+
+test "a blast leaves the track somebody laid, in every world, and takes what nobody owns" {
+    let sim = ct_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(16, MT_STONE)
+        let _ = g.trade.account(1)
+        for x in (-6i32)..(-3i32) { ct_lay(mut g, "coaster_track", x, 64, -5, -90.0) }
+        assert g.coasters.laid.len() == 3 && g.coasters.laid.all({ p => p.owner != 0 })
+        g.coasters.laid[2].owner = 0
+        let track = ic_host.get_block(0, -6, 64, -5)
+        assert track >= CT_FIRST
+        marrow.sim_begin_explosion(sim, [(-6, 64, -5), (-5, 64, -5), (-4, 64, -5)], [])
+        g.blown_up(0, ic_fight.vec3(-4.5, 64.5, -3.5), 4.0)
+        let (gone, _) = marrow.sim_end_explosion(sim)
+        assert gone.len() == 1 && gone[0].0 == -4
+        marrow.WorldWrite.set_block(0, -4, 64, -5, track)
+        g.combat.blast(1, 0, ic_fight.vec3(-4.5, 64.5, -3.5), 4.0, true, 1, false)
+        assert g.combat.rubble.any({ r => r.at == [-6, 64, -5] }) && g.combat.rubble.any({ r => r.at == [-4, 64, -5] })
+        towns_fall(mut g)
+        assert ic_host.get_block(0, -6, 64, -5) == track && ic_host.get_block(0, -5, 64, -5) == track && ic_host.get_block(0, -4, 64, -5) == 0
+        // The same in another world: owned track stays, the block beside it goes.
+        marrow.sim_set_chunk_loaded(sim, 1, -1, -1, true)
+        for i in 0..2u64 { g.coasters.laid[i].dim = 1 }
+        g.combat.rubble = []
+        for x in (-6i64)..(-3i64) {
+            marrow.WorldWrite.set_block(1, x.to_i32(), 64, -5, track)
+            g.combat.rubble.push(Rubble { dim: 1, at: [x, 64, -5], state: track, drops: false, by: 1 })
+        }
+        towns_fall(mut g)
+        assert ic_host.get_block(1, -6, 64, -5) == track && ic_host.get_block(1, -4, 64, -5) == 0
+    }
+}
+
+test "what a pilot marks stays marked for ten seconds, twice marked is one mark" {
+    let v = DroneView.new()
+    v.mark(5)
+    v.ticks = 100
+    v.mark(7)
+    v.mark(5)
+    assert v.marks.len() == 2 && v.marks[0] == (7u64, 300u32) && v.marks[1] == (5u64, 300u32)
+    assert news_unpack(news_pack(.Marked { id: 1u64 << 32 | 9 }).view_of()) is .Some(.Marked { id }) && id == (1u64 << 32 | 9)
+}
+
+test "the icon of a gun shows its magazine and the icon of a drone its battery" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_armed(mut g.combat, sim, "service_pistol", 12)
+        for _t in 0..3 { g.tick() }
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        g.tick()
+        let meta = ic_host.player_stack_get(1, 0).meta
+        let mag = ft_mag(g.combat).to_i32()
+        assert mag < 12 && ic_host.item_word(meta, "indcomplex:rounds") == .Some(mag)
+        assert (ic_host.item_word(meta, "indcomplex:room") ?? 0) >= 12
+        assert ic_host.item_word(charged(.Quad, 0.1).meta, KEY_CHARGE_COLOR) == .Some(0xFF4433)
+        assert ic_host.item_word(charged(.Quad, 0.4).meta, KEY_CHARGE_COLOR) == .Some(0xFFCC33)
+        assert charged(.Quad, 1.0).meta == 0
+        // and a rack takes such a drone and gives it back the same
+        let half = charged(.Quad, 0.4)
+        let kept = keep(half)
+        assert kept is .Some(k) && unkeep(k).meta == half.meta
+        assert drone_command(mut g, 1, ["indc", "drone"]) == "No drones within 400 blocks."
+        let _ = drone_command(mut g, 1, ["indc", "drone", "spawn", "quad", "stray"])
+        let _ = drone_command(mut g, 1, ["indc", "drone", "spawn", "quad"])
+        assert drone_command(mut g, 1, ["indc", "drone", "battery", "40"]) == "Set the battery of 1 drones."
+        let said = drone_command(mut g, 1, ["indc", "drone", "info"])
+        assert said.contains("recon_quadcopter of nobody: ") && said.contains("up 12 ") && said.contains("hovering, battery 100%") && said.contains("landed, battery 40%")
+    }
+}
+
+test "a drone is put down on one's own land only, and partners there may take it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        for _t in 0..3 { g.tick() }
+        g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: -16, z0: 0, x1: 15, z1: 15 }, owner: ic_site.Person { key: 77, name: "Q" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        g.realty.open = true
+        ft_pilot(sim, "recon_quadcopter", 0.0, 40.0)
+        ft_use(mut g, "recon_quadcopter")
+        assert g.combat.drones.all.len() == 0 && ic_host.player_stack_get(1, 0).count == 1
+        g.realty.land.deeds[0].partners.push(ic_site.Person { key: g.trade.account(1), name: "P" })
+        ft_use(mut g, "recon_quadcopter")
+        assert g.combat.drones.all.len() == 1
+        // it is the owner's now: a partner picks it up, a stranger does not
+        g.combat.drones.all[0].d.owner = 77
+        claims_read(mut g)
+        // a partner's controller links to it, a stranger's does not
+        let id = g.combat.drones.all[0].d.id
+        let partners = g.combat.claims[0].members.clone()
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("drone_controller"), 1, 0)
+        g.combat.claims[0].members = [77]
+        g.combat.click_drone(1, false, [])
+        assert ic_host.item_word(ic_host.player_stack_get(1, 0).meta, KEY_LINK) is .None && g.combat.drones.all[0].pilot == 0
+        g.combat.claims[0].members = partners
+        g.combat.click_drone(1, false, [])
+        assert ic_host.item_word(ic_host.player_stack_get(1, 0).meta, KEY_LINK) == .Some(id.to_i32()) && g.combat.drones.all[0].pilot == 1
+        g.combat.release(1, "")
+        assert ic_host.set_player_stack_meta(1, 0, 0, 0, 0)
+        let v = marrow.player_vitals_empty()
+        v.health = 20.0
+        v.flags = marrow.PLAYER_FLAG_SNEAKING
+        marrow.sim_set_player_vitals(sim, 1, .Some(v))
+        let nobody: [u32; 0] = []
+        g.combat.claims[0].members = [77]
+        g.combat.click_drone(1, false, nobody)
+        assert g.combat.drones.all.len() == 1
+        claims_read(mut g)
+        g.combat.click_drone(1, false, nobody)
+        assert g.combat.drones.all.len() == 0 && is_item(ic_host.player_stack_get(1, 0).bits, item_hash("recon_quadcopter"))
+    }
+}
+
+test "a sentry against aircraft shoots missiles and unmanned gunships, a stranger's aircraft on its land only, and police only when told, which is a crime" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        ft_pilot(sim, "service_pistol", 0.0, 0.0)
+        for _t in 0..3 { g.tick() }
+        let me = g.trade.account(1)
+        g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: -16, z0: 0, x1: 15, z1: 15 }, owner: ic_site.Person { key: me, name: "P" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        g.place(ic_host.broken_event(0, [0, 64, 2], "indcomplex:sentry_cram", 1))
+        g.combat.posts.all[0].s.store = 5000
+        claims_read(mut g)
+        // out over the land beside it
+        let gunship = Aircraft { id: AIR_ID | 5, dim: 0, min: [-1.0, 80.0, 24.0], max: [2.0, 83.0, 27.0], pilot: 0, class: .Raider }
+        let guest = Aircraft { id: AIR_ID | 6, dim: 0, min: [-1.0, 80.0, 24.0], max: [2.0, 83.0, 27.0], pilot: 2, class: .Aircraft }
+        // the owner's own missile is let through, a stranger's is not
+        g.combat.launch_tactical(0, 1, ic_fight.vec3(0.5, 80.0, 25.5), ic_fight.vec3(0.5, 64.0, 300.5))
+        ft_guard(mut g, ic_fight.SENTRY_EVERYONE)
+        assert g.combat.rules.projectiles.len() == 1
+        g.combat.rules.projectiles.clear()
+        g.combat.launch_tactical(0, 2, ic_fight.vec3(0.5, 80.0, 25.5), ic_fight.vec3(0.5, 64.0, 300.5))
+        let heli = Copter { id: 3, h: ic_fight.Chopper.new(ic_fight.vec3(0.5, 80.0, 8.5), 0.0, false) }
+        ft_guard(mut g, 1)
+        assert g.combat.rules.projectiles.len() == 0 && g.combat.shot_down.is_empty()
+        g.combat.aircraft = [guest]
+        ft_guard(mut g, ic_fight.SENTRY_TRESPASS)
+        assert g.combat.shot_down.is_empty()
+        g.combat.aircraft = [Aircraft { min: [-1.0, 80.0, 7.0], max: [2.0, 83.0, 10.0], ..guest }]
+        ft_guard(mut g, ic_fight.SENTRY_TRESPASS)
+        assert g.combat.shot_down.len() > 0 && g.combat.shot_down[0].0 == AIR_ID | 6 && g.combat.shot_down[0].2 == 1
+        g.combat.shot_down.clear()
+        g.combat.aircraft = [gunship]
+        ft_guard(mut g, 1)
+        assert g.combat.shot_down.len() > 0 && g.combat.shot_down[0].0 == AIR_ID | 5
+        g.combat.shot_down.clear()
+        g.combat.aircraft.clear()
+        g.combat.police.copters.push(heli)
+        ft_guard(mut g, ic_fight.SENTRY_TRESPASS)
+        assert g.combat.shot_down.is_empty() && g.lands.realm.stars(me) == 0
+        g.combat.posts.all[0].s.police = true
+        ft_guard(mut g, ic_fight.SENTRY_TRESPASS)
+        assert g.combat.shot_down.len() > 0
+        g.in_the_air()
+        assert g.combat.police.copters.len() == 0 || g.combat.police.copters[0].h.health < 120.0
+        g.tick()
+        assert g.lands.realm.stars(me) >= 3
+    }
+}
+
+/// Lets the first sentry work in this mode for two seconds.
+fn ft_guard(mut g: Game, mode: i32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.combat.posts.all[0].s.mode = mode
+    for t in 0..40u64 { g.combat.guard(g.folk, g.camp.war, g.clock + t, ft_nobody(), [1]) }
+}

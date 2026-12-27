@@ -1,0 +1,849 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Getting goods from one place to another: big orders on their way to a player, and won contracts on their way to the
+// customer. Every way has a price and a time. The goods lie in the shipment and are saved with it.
+
+const SELF: u64 = 0
+pub const DRONE: u64 = 1
+pub const TRUCK: u64 = 2
+const TRUCK_BARE: u64 = 3
+pub const TRAIN: u64 = 4
+pub const HELI: u64 = 5
+pub const BOAT: u64 = 6
+pub const AIR: u64 = 7
+priv const WAYS: [str; 8] = ["Do it yourself", "Cargo drone", "Truck pickup", "Truck, uninsured", "Train freight", "Helicopter", "Cargo ship", "Air freight"]
+pub fn way_name(way: u64) -> str { WAYS[way].clone() }
+/// Their names in the table of the original.
+priv const WAY_KEYS: [str; 7] = ["self", "drone", "truck", "truck_u", "train", "heli", "ship"]
+
+const DRONE_MOST: i64 = 128
+const DRONE_REACH: i64 = 800
+const HELI_REACH: i64 = 3000
+pub const STATION_REACH: i64 = 800
+const HARBOUR_REACH: i64 = 400
+const HARBOUR_REACH_WON: i64 = 800
+const HARBOUR_REACH_FAR: i64 = 2500
+pub const COLLECT_REACH: i64 = 70
+const DROP_REACH: i64 = 7
+pub const PARCEL: str = "shipping_parcel"
+const PARCEL_HOLDS: i64 = 128
+
+/// What big orders can do by themselves, in the order the button goes through.
+priv const AUTO_WAYS: [u64; 6] = [TRUCK, TRAIN, HELI, DRONE, BOAT, SELF]
+priv const COMPASS: [str; 8] = ["east", "south-east", "south", "south-west", "west", "north-west", "north", "north-east"]
+
+const HELD: u64 = 0
+pub const TRANSIT: u64 = 1
+pub const ARRIVED: u64 = 2
+const CARRIED: u64 = 3
+
+/// A place goods can go through: kind "town", "capital", "harbour", "station", "yard" or "port"
+/// (where firms load trucks); ports take the goods of won contracts only. `land` tells land masses apart. The areas that build them tell the market.
+@derive(bind.Pack)
+pub struct Stop { pub kind: str, pub name: str, pub nation: str = "", pub x: i64, pub z: i64, pub land: i64 = 0 }
+
+@derive(bind.Pack)
+pub struct Shipment {
+    pub id: u64
+    pub stage: u64
+    /// The contract these goods are for, 0 = something a player bought.
+    pub contract: u64 = 0
+    pub owner: u64
+    pub title: str
+    pub from: str = ""
+    pub to: str = ""
+    pub goods: Vec<Gift> = []
+    pub way: u64 = 0
+    pub fee: i64 = 0
+    /// When it left, and when it arrives.
+    pub began: i64 = 0
+    pub eta: i64 = 0
+    /// When its train leaves, 0 for other ways.
+    pub leaves: i64 = 0
+    pub bonus: f64 = 0.0
+    pub robbed: bool = false
+    /// Where the goods were loaded, and where they go.
+    pub x0: i64 = 0
+    pub z0: i64 = 0
+    pub land0: i64 = 0
+    pub x: i64 = 0
+    pub z: i64 = 0
+    /// How high the player stood who booked it.
+    pub y: i64 = 0
+    /// The account it was sent for, empty for whatever its owner is paid with then.
+    pub payee: str = ""
+    /// Goods that came back can be taken anywhere.
+    pub anywhere: bool = false
+    pub crates: i64 = 0
+    pub due_before: i64 = 0
+    pub told: bool = false
+}
+
+@derive(bind.Pack)
+pub struct AutoWay { pub u: u64, pub way: u64 }
+
+@derive(bind.Pack)
+pub struct ShipState { pub next: u64 = 1, pub stops: Vec<Stop> = [], pub list: Vec<Shipment> = [], pub auto: Vec<AutoWay> = [] }
+
+/// Where a player stands and what of theirs is near. The game fills it in before a page is built.
+@derive(Copy)
+pub struct Spot {
+    pub dim: i32 = 0
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub z: i64 = 0
+    /// The nearest helipad of theirs.
+    pub pad: Option<(i64, i64, i64)> = .None
+    /// 0 = no pad near, 1 = a pad without a drone, 2 = the drone is flying, 3 = ready.
+    pub drone: u64 = 0
+    /// The land mass, numbered as in `Stop.land`; 0 = unknown. Trucks, trains and drones only go where both ends have the same.
+    pub land: i64 = 0
+    pub wanted: bool = false
+    pub jailed: bool = false
+    /// Slots of the player with nothing in them.
+    pub free: i64 = 0
+}
+
+/// The next freight train between two stations, known by where they are: the tick of the day clock at which it leaves,
+/// how many seconds it takes, and the minutes of the day its timetable names for both ends.
+@derive(Copy)
+pub struct TrainRide { pub x0: i64, pub z0: i64, pub x1: i64, pub z1: i64, pub leaves: i64, pub secs: i64, pub out: i64, pub due: i64 }
+
+/// One way to send a load, priced. `times` says when a train goes, `wait` in how many ticks.
+pub struct Quoted { pub way: u64, pub fee: i64, pub secs: i64, pub bonus: f64, pub why: str, pub times: str = "", pub wait: i64 = 0 }
+
+priv fn dist2(x0: i64, z0: i64, x1: i64, z1: i64) -> i64 {
+    let (dx, dz) = ((x1 - x0).to_f64(), (z1 - z0).to_f64())
+    floor_i(std.f64.sqrt(dx * dx + dz * dz))
+}
+
+/// Tells the market of a place goods can go through; the same name again moves it.
+pub fn Market.know_stop(mut market: Market, stop: Stop) {
+    for s in mut market.ship.stops {
+        if s.kind == stop.kind && s.name == stop.name {
+            s = stop.clone()
+            return
+        }
+    }
+    market.ship.stops.push(stop.clone())
+}
+
+/// Tells the market which freight trains leave next and what the clock of the day shows. Without a train of their own two
+/// stations have the general freight times: goods change trains on the way.
+pub fn Market.know_rides(mut market: Market, move rides: Vec<TrainRide>, day_time: i64) {
+    market.rides = rides
+    market.day_ahead = day_time - market.now
+}
+
+priv fn stop_near(market: Market, kind: str, x: i64, z: i64, reach: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far = reach
+    for i in 0..market.ship.stops.len() {
+        let s = market.ship.stops[i]
+        let d = dist2(x, z, s.x, s.z)
+        if s.kind != kind || d > far { continue }
+        best = .Some(i)
+        far = d
+    }
+    best
+}
+
+/// The nation a company belongs to: one its name holds, else always the same one.
+pub fn Market.nation_of(market: Market, company: str) -> str {
+    let n = market.t.nations.len()
+    if n == 0 { return "" }
+    for i in 0..n { if company.contains(market.t.nations.text(i, 0)) { return market.t.nations.text(i, 0).to_owned() } }
+    let hash = ic_core.java_hash(company)
+    market.t.nations.text(((if hash < 0 { -hash } else { hash }) % n.to_i64()).to_u64(), 0).to_owned()
+}
+
+/// Where a customer takes its goods: the capital of its nation, else the nearest town, else the middle of the world.
+priv fn customer_place(market: Market, company: str, x: i64, z: i64) -> (str, i64, i64, i64) {
+    let name = client_name(market, company)
+    let nation = market.nation_of(company)
+    for s in market.ship.stops { if s.kind == "capital" && s.nation == nation { return ("$name (${s.name})", s.x, s.z, s.land) } }
+    if stop_near(market, "town", x, z, ANY) is .Some(i) {
+        let s = market.ship.stops[i]
+        return ("$name (${s.name})", s.x, s.z, s.land)
+    }
+    ("$name (Spawn Town)", 0, 0, 0)
+}
+
+/// Where things bought on the market come from.
+priv fn depot_place(market: Market, x: i64, z: i64) -> (str, i64, i64, i64) {
+    if stop_near(market, "town", x, z, ANY) is .Some(i) {
+        let s = market.ship.stops[i]
+        (s.name.clone(), s.x, s.z, s.land)
+    } else { ("Spawn Town", 0, 0, 0) }
+}
+
+/// The time of the day at which the next freight train leaves; they go every three hours, half past.
+priv fn next_train(t: i64) -> i64 { if t < 500 { 500 } else { ((t - 500) / 3000 + 1) * 3000 + 500 } }
+
+/// How many seconds goods take by train from one stop to another `d` blocks away, waiting included, when it leaves and arrives,
+/// and the ticks until it leaves.
+priv fn train_times(market: Market, from: Option<u64>, to: Option<u64>, d: i64, now: i64) -> (i64, str, i64) {
+    let day = now + market.day_ahead
+    if from is .Some(a) && to is .Some(b) {
+        let (x0, z0) = (market.ship.stops[a].x, market.ship.stops[a].z)
+        let (x1, z1) = (market.ship.stops[b].x, market.ship.stops[b].z)
+        for r in market.rides {
+            if r.x0 != x0 || r.z0 != z0 || r.x1 != x1 || r.z1 != z1 { continue }
+            let wait = std.num.max(20, r.leaves - day)
+            return (r.secs + wait / 20, "leaves ${hour_text(r.out)}, arrives ${hour_text(r.due)}", wait)
+        }
+    }
+    let t = day % 24000
+    let next = next_train(t)
+    let run = 240 + d / 3
+    (run + (next - t) / 20, "leaves ${hour_text(day_minute(next))}, arrives ${hour_text(day_minute(next + run * 20))}", next - t)
+}
+
+/// The clock starts at six in the morning.
+priv fn day_minute(t: i64) -> i64 { (t / 1000 + 6) % 24 * 60 + t % 1000 * 60 / 1000 }
+
+priv fn hour_text(minute: i64) -> str {
+    let (h, m) = (minute / 60 % 24, minute % 60)
+    "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m"
+}
+
+/// The nearest place a cargo ship calls at.
+priv fn berth(market: Market, x: i64, z: i64, reach: i64, won: bool) -> Option<u64> {
+    let own = stop_near(market, "harbour", x, z, reach)
+    if !won { return own }
+    let far = if own is .Some(i) { dist2(x, z, market.ship.stops[i].x, market.ship.stops[i].z) } else { reach }
+    let port = stop_near(market, "port", x, z, far)
+    if port.is_some() { port } else { own }
+}
+
+priv fn harbour_way(market: Market, spot: Spot, x: i64, z: i64, won: bool) -> (i64, str) {
+    let reach = if won { HARBOUR_REACH_WON } else { HARBOUR_REACH }
+    let .Some(a) = berth(market, spot.x, spot.z, reach, won) else { return (0, "Needs a harbour within $reach blocks of you") }
+    let .Some(b) = berth(market, x, z, HARBOUR_REACH_FAR, won) else { return (0, "No harbour near the other end") }
+    (dist2(market.ship.stops[a].x, market.ship.stops[a].z, market.ship.stops[b].x, market.ship.stops[b].z), "")
+}
+
+/// The station a load at x, z goes through: the nearest that is not across the sea.
+priv fn station(market: Market, x: i64, z: i64, land: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far = STATION_REACH
+    for i in 0..market.ship.stops.len() {
+        let s = market.ship.stops[i]
+        if s.kind != "station" || !(s.land == 0 || land == 0 || s.land == land) { continue }
+        let d = dist2(x, z, s.x, s.z)
+        if d > far { continue }
+        best = .Some(i)
+        far = d
+    }
+    best
+}
+
+/// What the deadline of a won contract makes of a way that takes `secs`: the share of the pay on top when it is early,
+/// within half the time that is left (the fee comes back too), and `why` it cannot be taken.
+pub fn ship_timed(way: u64, secs: i64, early: f64, won: bool, left: i64, why: str) -> (f64, str) {
+    if !won { return (0.0, why.clone()) }
+    (if secs * 20 <= left / 2 { early } else { 0.0 }, if why == "" && way != SELF && secs * 20 > left { "Too slow for the deadline" } else { why.clone() })
+}
+
+/// Every way to move `n` things between the player's place and x, z on land mass `land`. `left` = ticks to the deadline of a contract that
+/// pays `pay`, 0 for something bought.
+pub fn Market.ship_quotes(market: Market, spot: Spot, x: i64, z: i64, land: i64, n: i64, pay: i64, left: i64, now: i64) -> Vec<Quoted> {
+    let won = pay > 0
+    let d = dist2(spot.x, spot.z, x, z)
+    let across = land == 0 || spot.land != land
+    let sea = if across { "The sea is in the way: use a ship or helicopter" } else { "" }
+    let drone = if n > DRONE_MOST { "At most $DRONE_MOST things per drone" } else if spot.drone == 0 { "Needs one of your drone pads within 500 blocks" }
+        else if spot.drone == 1 { "Your drone pad has no drone" } else if spot.drone == 2 { "Your drone is still flying" }
+        else if d > DRONE_REACH { "Too far for a drone, at most $DRONE_REACH blocks" } else if across { "A drone cannot cross the sea" } else { "" }
+    let (here, there) = (station(market, spot.x, spot.z, spot.land), station(market, x, z, land))
+    // What was bought comes to the player, what was won goes away.
+    let (by_train, times, wait) = if won { train_times(market, here, there, d, now) } else { train_times(market, there, here, d, now) }
+    let train = if here is .None { "Needs a train station within $STATION_REACH blocks of you" }
+        else if there is .None { "No train station near the other end" } else if across { "Trains stay on their own land mass: use a ship or helicopter" } else { "" }
+    let heli = if spot.pad is .Some(pad) { if dist2(pad.0, pad.2, x, z) > HELI_REACH { "Too far for a helicopter, at most $HELI_REACH blocks" } else { "" } } else { "Needs a helipad of yours" }
+    let (berths, boat) = harbour_way(market, spot, x, z, won)
+    let whys = ["", drone, sea.clone(), sea.clone(), train, heli, boat]
+    let out: Vec<Quoted> = []
+    let any = false
+    for way in 0..WAY_KEYS.len() {
+        let f = market.freight_quote(WAY_KEYS[way], n, if way == BOAT && whys[BOAT] == "" { berths } else { d }, if way == TRAIN { by_train } else { 0 }, true)
+        let (bonus, why) = ship_timed(way, f.seconds, f.early_bonus, won, left, whys[way])
+        let q = Quoted { way: way, fee: f.fee, secs: f.seconds, bonus: bonus, why: why, times: if way == TRAIN && whys[TRAIN] == "" { times.clone() } else { "" }, wait: if way == TRAIN { wait } else { 0 } }
+        if q.why == "" && way != SELF { any = true }
+        out.push(q)
+    }
+    if !won { return out }
+    if !any && left > 0 {
+        // There is always one way that arrives in time, for at most 15% of the pay.
+        let fee = std.num.min(market.freight_quote("heli", n, d, 0, true).fee, pay * 15 / 100 / 5 * 5)
+        out.push(Quoted { way: AIR, fee: fee, secs: std.num.max(1, std.num.min(60 + d / 40, left * 3 / 80)), bonus: 0.0, why: "" })
+    }
+    out
+}
+
+// ---- booking ----
+
+/// Says which account a contract that is on its way was sent for.
+pub fn Market.ship_payee(mut market: Market, contract: u64, account: str) {
+    for i in 0..market.ship.list.len() { if market.ship.list[i].contract == contract { market.ship.list[i].payee = account.clone() } }
+}
+
+priv fn shipment_at(market: Market, id: u64) -> Option<u64> {
+    for i in 0..market.ship.list.len() { if market.ship.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Are the goods of this contract on their way? Then it cannot run out any more.
+pub fn Market.on_the_way(market: Market, contract: u64) -> bool {
+    for s in market.ship.list { if s.contract == contract && contract != 0 { return true } }
+    false
+}
+
+priv fn may_ship(market: Market, player: u64, c: Contract) -> bool {
+    c.state == 1 && c.kind <= 1 && !c.launch_only && c.mark == "" && c.winner != 0 && (player == c.winner || market.together(player, c.winner)) && !market.on_the_way(c.id)
+}
+
+priv fn goods_count(goods: Vec<Gift>) -> i64 {
+    let n: i64 = 0
+    for g in goods { n += g.count }
+    n
+}
+
+pub fn Shipment.things(s: Shipment) -> i64 { goods_count(s.goods) }
+
+/// Whether a truck comes to the player with it: one that drives all the way, or only to the train or the harbour.
+pub fn Shipment.by_truck(s: Shipment) -> bool { s.way == TRUCK || s.way == TRUCK_BARE || s.way == TRAIN || s.way == BOAT }
+
+/// Big orders do not fit in a pocket: four stacks or 256 things wait at the depot until the player picks a way.
+priv fn big_order(market: Market, gifts: Vec<Gift>) -> bool {
+    let stacks: i64 = 0
+    for g in gifts { stacks += (g.count + market.item_stack(g.item) - 1) / market.item_stack(g.item) }
+    stacks >= 4 || goods_count(gifts) >= 256
+}
+
+/// What a booking gives starts with this; anything else says why nothing was sent.
+const BOOKED: str = "[Shipping] "
+pub fn is_booked(said: str) -> bool { said.starts_with(BOOKED) }
+
+/// A booking goes to the chat of whoever made it, when they play.
+priv fn booked(mut market: Market, player: u64, text: str) -> str {
+    if market.here.contains(player) { market.tell(player, "§a$BOOKED$text") }
+    "$BOOKED$text"
+}
+
+priv fn way_said(way: u64) -> str { if way == TRUCK_BARE { "${WAYS[TRUCK]} (uninsured)" } else { way_name(way) } }
+
+priv fn about(secs: i64) -> str { if secs >= 90 { "${(secs + 30) / 60} min" } else { "$secs s" } }
+
+/// Holds what was just bought at the depot, or sends it the way the player always wants. Gives what their screen says.
+priv fn hold_order(mut market: Market, player: u64, seller: str, spot: Spot, mut gifts: Vec<Gift>, now: i64) -> str {
+    let (from, x, z, land) = depot_place(market, spot.x, spot.z)
+    let id = market.ship.next
+    market.ship.next += 1
+    let n = goods_count(gifts)
+    let title = "Order from $seller: $n items"
+    market.ship.list.push(Shipment { id: id, stage: HELD, owner: player, title: title, from: from.clone(), to: "you", goods: gifts.clone(), x0: x, z0: z, land0: land })
+    gifts.clear()
+    for a in market.ship.auto {
+        if a.u != player { continue }
+        let said = market.ship_send(player, spot, id, a.way, ANY, now)
+        if is_booked(said) { return "See Shipping." }
+        market.tell(player, "§6[Shipping] Your default method (${WAYS[a.way]}) isn't possible right now: $said")
+    }
+    market.tell_link(player, "§e[Shipping] Big order paid: $n items from $seller are waiting at the depot. Pick how they get to you: ", "[Choose delivery]", "/ship", " (or Tablet > Shipping)")
+    "It waits at the depot in $from: choose under Shipping how it gets to you."
+}
+
+priv fn quote_of(quotes: Vec<Quoted>, way: u64) -> Option<Quoted> {
+    for q in quotes { if q.way == way { return .Some(q.clone()) } }
+    .None
+}
+
+/// A shipment of the player's own or of somebody they share a company with.
+priv fn sees(market: Market, player: u64, s: Shipment) -> bool { s.owner == player || market.together(player, s.owner) }
+
+/// Sends a big order that waits at the depot: its owner's, or a partner's who pays for it. The fee may not be more than `most`, which the player's screen said.
+pub fn Market.ship_send(mut market: Market, player: u64, spot: Spot, id: u64, way: u64, most: i64, now: i64) -> str {
+    let gone = "That order is gone."
+    let .Some(i) = shipment_at(market, id) else { return gone }
+    if market.ship.list[i].stage != HELD || !sees(market, player, market.ship.list[i]) { return gone }
+    if spot.dim != 0 { return "Nothing is delivered to this place. Go back to the Overworld." }
+    let s = market.ship.list[i].clone()
+    let .Some(q) = quote_of(market.ship_quotes(spot, s.x0, s.z0, s.land0, goods_count(s.goods), 0, 0, now), way) else { return "That way is not possible." }
+    if q.why != "" { return "${q.why}." }
+    if q.fee > most { return "It costs ${ic_core.money(q.fee)} now. Look again." }
+    if way == SELF {
+        market.ship.list[i].stage = CARRIED
+        market.ship.list[i].way = SELF
+        market.ship.list[i].to = s.from.clone()
+        market.ship.list[i].x = s.x0
+        market.ship.list[i].z = s.z0
+        return booked(mut market, player, "Your order waits for you at ${s.from} (${s.x0}, ${s.z0}). Go there to pick it up.")
+    }
+    if q.fee > 0 && !market.charge(player, q.fee, "Shipping: ${WAYS[way]}", now / 24000) { return "You need ${ic_core.money(q.fee)} for the fee." }
+    let (to, x, y, z) = landing(market, spot, way)
+    start(mut market.ship.list[i], q, to, now)
+    market.ship.list[i].x = x
+    market.ship.list[i].y = y
+    market.ship.list[i].z = z
+    market.ship.list[i].robbed = way == TRUCK_BARE && unlucky(market, id, now)
+    booked(mut market, player, "${way_said(way)} booked for ${s.things()} items from ${s.from}, fee ${ic_core.money(q.fee)}. Arrives in about ${about(q.secs)} at $to.")
+}
+
+priv fn start(mut s: Shipment, q: Quoted, to: str, now: i64) {
+    s.stage = TRANSIT
+    s.way = q.way
+    s.fee = q.fee
+    s.bonus = q.bonus
+    s.began = now
+    s.eta = now + std.num.max(40, q.secs * 20)
+    s.leaves = if q.wait > 0 { now + q.wait } else { 0 }
+    s.to = to.clone()
+}
+
+/// Six in a hundred trucks without insurance are robbed.
+priv fn unlucky(market: Market, id: u64, now: i64) -> bool {
+    let rng = ic_core.Rng.new(market.seed * 131 + id.to_i64() * 7919 + now)
+    rng.next_f64() < 0.06
+}
+
+/// Where a delivery to the player ends.
+priv fn landing(market: Market, spot: Spot, way: u64) -> (str, i64, i64, i64) {
+    if way == HELI && spot.pad is .Some(pad) { return ("your helipad", pad.0, pad.1, pad.2) }
+    let kind = if way == TRAIN { "station" } else if way == BOAT { "harbour" } else { "" }
+    let stop: Option<u64> = if way == TRAIN { station(market, spot.x, spot.z, spot.land) } else if kind != "" { stop_near(market, kind, spot.x, spot.z, STATION_REACH) } else { .None }
+    if stop is .Some(i) {
+        let s = market.ship.stops[i]
+        return ("${s.name} ${if way == TRAIN { "station" } else { "harbour" }}", s.x, spot.y, s.z)
+    }
+    ("your loading spot", spot.x, spot.y, spot.z)
+}
+
+/// Sends the goods of a won contract out of the player's hands. With `SELF` they get crates to carry there.
+pub fn Market.ship_contract(mut market: Market, player: u64, spot: Spot, contract: u64, way: u64, most: i64, held: Vec<Held>, now: i64,
+    mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let at = market.contract_at(contract)
+    if at < 0 || !may_ship(market, player, market.board.contracts[at.to_u64()]) { return "That contract is not open for shipping." }
+    if spot.dim != 0 { return "Nothing is picked up at this place. Go back to the Overworld." }
+    let c = market.board.contracts[at.to_u64()].clone()
+    let have = held_for(held, c.item, c.min_grade)
+    if have < c.qty { return if only_used(market, held, c.item) { USED } else { "You have $have of ${c.qty} ${market.item_name(c.item)}." } }
+    let (to, x, z, land) = customer_place(market, c.issuer, spot.x, spot.z)
+    let .Some(q) = quote_of(market.ship_quotes(spot, x, z, land, c.qty, c.win_bid, c.deliver_by - now, now), way) else { return "That way is not possible." }
+    if q.why != "" { return "${q.why}." }
+    if q.fee > most { return "It costs ${ic_core.money(q.fee)} now. Look again." }
+    if q.fee > 0 && market.balance(player) < q.fee { return "You need ${ic_core.money(q.fee)} for the fee." }
+    let load: Vec<Gift> = []
+    let left = c.qty
+    for h in held {
+        if left == 0 || !fits_order(h, c.item, c.min_grade) { continue }
+        let n = std.num.min(left, h.count)
+        load.push(Gift { item: h.item.clone(), count: n, piece: h.piece.clone() })
+        left -= n
+    }
+    if !take_goods(held, c.item, c.min_grade, c.qty, mut gifts, take) { return MOVED }
+    if q.fee > 0 && !market.charge(player, q.fee, "Shipping: ${WAYS[way]}", now / 24000) {
+        gifts = load
+        return "You need ${ic_core.money(q.fee)} for the fee."
+    }
+    let id = market.ship.next
+    market.ship.next += 1
+    let s = Shipment { id: id, stage: CARRIED, contract: contract, owner: player, title: "Contract #$contract: ${c.qty}x ${market.item_name(c.item)}", from: "your pickup spot",
+        to: to.clone(), goods: load, x0: spot.x, z0: spot.z, x: x, y: spot.y, z: z, due_before: c.deliver_by, crates: (c.qty + PARCEL_HOLDS - 1) / PARCEL_HOLDS }
+    market.board.contracts[at.to_u64()].own = own_in(market, held, c.item, c.min_grade, c.qty)
+    if way != SELF {
+        start(mut s, q, to, now)
+        s.robbed = way == TRUCK_BARE && unlucky(market, id, now)
+        // A quick job pays no more for being early.
+        if c.kind == 1 { s.bonus = 0.0 }
+    }
+    market.board.contracts[at.to_u64()].deliver_by = std.num.max(c.deliver_by, (if way == SELF { now } else { s.eta }) + 24000)
+    let (crates, bonus) = (s.crates, s.bonus)
+    market.ship.list.push(s)
+    if way == SELF {
+        gifts.push(Gift { item: PARCEL, count: crates, piece: Piece { load: id } })
+        return booked(mut market, player, "$crates ${if crates == 1 { "crate is" } else { "crates are" }} in your inventory. Carry them to $to ($x, $z): handing them over pays the contract.")
+    }
+    let express = if bonus > 0.0 { ", express bonus: fee back + ${jround(bonus * 100.0)}% of the pay" } else { "" }
+    booked(mut market, player, "${way_said(way)} is taking ${c.qty}x ${market.item_name(c.item)} to $to. Fee ${ic_core.money(q.fee)}, arrives in about ${about(q.secs)}$express.")
+}
+
+/// Sends a won contract out of a shipping crate that stands at `spot`: `held` and `take` are what is in the crate.
+/// `chosen` is a way's name in the original's table ("truck", "ship", "" for none). When it cannot be done, the cheapest
+/// insured way that arrives in time goes instead. `is_booked` when the goods are gone, else why not. What comes in
+/// `gifts` goes to the player: goods that did not fit back, and the crates to carry when `chosen` is "self".
+/// A quick job is taken the moment its goods are booked, and stays open for everybody when they are not.
+pub fn Market.ship_auto(mut market: Market, player: u64, spot: Spot, contract: u64, chosen: str, held: Vec<Held>, now: i64,
+    mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let at = market.contract_at(contract)
+    if at < 0 { return "That contract is not open for shipping." }
+    let was = market.board.contracts[at.to_u64()].clone()
+    if was.kind != 1 || was.state != 0 { return crate_sends(mut market, player, spot, contract, chosen, held, now, mut gifts, take) }
+    if now >= was.close_at { return "That quick job is closed." }
+    if market.tier_of(market.rep(player)).to_i64() < was.tier { return "Needs more reputation." }
+    if held_for(held, was.item, was.min_grade) < was.qty { return "The crate holds ${held_for(held, was.item, was.min_grade)} of ${was.qty} ${market.item_name(was.item)}." }
+    market.set_state(at.to_u64(), 1)
+    market.board.contracts[at.to_u64()].winner = player
+    market.board.contracts[at.to_u64()].win_bid = was.budget
+    market.board.contracts[at.to_u64()].deliver_by = was.close_at
+    let said = crate_sends(mut market, player, spot, contract, chosen, held, now, mut gifts, take)
+    if !is_booked(said) {
+        market.set_state(at.to_u64(), 0)
+        market.board.contracts[at.to_u64()].winner = was.winner
+        market.board.contracts[at.to_u64()].win_bid = was.win_bid
+        market.board.contracts[at.to_u64()].deliver_by = was.deliver_by
+    }
+    said
+}
+
+/// Is there an insured way for a contract's goods from a crate at `spot`, in time? "" for yes, else what to tell its owner.
+pub fn Market.ship_no_way(market: Market, spot: Spot, contract: u64, chosen: str, now: i64) -> str {
+    let at = market.contract_at(contract)
+    if at < 0 || market.on_the_way(contract) { return "" }
+    let c = market.board.contracts[at.to_u64()]
+    if c.kind > 1 { return "" }
+    let open = c.state == 0
+    let (_to, x, z, land) = customer_place(market, c.issuer, spot.x, spot.z)
+    let why: Vec<str> = []
+    for q in market.ship_quotes(spot, x, z, land, c.qty, if open { c.budget } else { c.win_bid }, (if open { c.close_at } else { c.deliver_by }) - now, now) {
+        let auto = q.way != SELF && q.way != TRUCK_BARE
+        if q.why == "" && (auto || WAY_KEYS[q.way] == chosen) { return "" }
+        if auto { why.push("${WAYS[q.way]}: ${q.why}") }
+    }
+    "Nothing can ship this from your crate (${std.text.join(why, "; ")}). Nothing is made for it. You can still hand it in yourself: Market, Orders, from anywhere."
+}
+
+priv fn crate_sends(mut market: Market, player: u64, spot: Spot, contract: u64, chosen: str, held: Vec<Held>, now: i64,
+    mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let at = market.contract_at(contract)
+    if at < 0 || !may_ship(market, player, market.board.contracts[at.to_u64()]) { return "That contract is not open for shipping." }
+    let c = market.board.contracts[at.to_u64()].clone()
+    let (_to, x, z, land) = customer_place(market, c.issuer, spot.x, spot.z)
+    let quotes = market.ship_quotes(spot, x, z, land, c.qty, c.win_bid, c.deliver_by - now, now)
+    let picked: Option<u64> = .None
+    for way in 0..WAY_KEYS.len() {
+        if WAY_KEYS[way] != chosen { continue }
+        let said = market.ship_contract(player, spot, contract, way, ANY, held, now, mut gifts, take)
+        // Another way only when this one cannot do it, not when goods or money are missing.
+        if quotes[way].why == "" || is_booked(said) { return said }
+        picked = .Some(way)
+    }
+    let rest = quotes.filter { q => q.why == "" && q.way != SELF && q.way != TRUCK_BARE }
+    let first = if picked is .Some(way) { quotes[way].why.clone() } else { "No way of shipping reaches the customer in time." }
+    while rest.len() > 0 {
+        let best: u64 = 0
+        for i in 1..rest.len() { if rest[i].fee < rest[best].fee || (rest[i].fee == rest[best].fee && rest[i].secs < rest[best].secs) { best = i } }
+        let q = rest.swap_remove(best) ?? return first
+        let said = market.ship_contract(player, spot, contract, q.way, ANY, held, now, mut gifts, take)
+        if is_booked(said) {
+            if picked is .Some(way) && market.here.contains(player) { market.tell(player, "[Shipping] ${WAYS[way]} can't do contract #$contract (${quotes[way].why}): sent by ${WAYS[q.way]} instead.") }
+            return said
+        }
+        // Something was taken and did not go: trying again would take more.
+        if gifts.len() > 0 || said == MOVED { return said }
+        first = said
+    }
+    first
+}
+
+// ---- on the way ----
+
+/// What a player reads at login about their orders. What has arrived is told of once more.
+pub fn Market.ship_greets(mut market: Market, player: u64) -> Vec<str> {
+    let (waits, moves) = (0i64, 0i64)
+    for s in mut market.ship.list {
+        if s.owner != player { continue }
+        if s.stage == HELD { waits += 1 } else { moves += 1 }
+        if s.stage == ARRIVED && s.contract == 0 && !s.anywhere { s.told = false }
+    }
+    let out: Vec<str> = []
+    if waits > 0 { out.push("§e[Shipping] $waits paid order(s) wait at the depot: type /ship to choose how they reach you.") }
+    if moves > 0 { out.push("§7[Shipping] $moves shipment(s) in transit. /ship shows where they are.") }
+    out
+}
+
+/// What the `n`th crate of a shipment is called, and what stands below its name.
+pub fn Market.parcel_text(market: Market, load: u64, n: i64) -> Vec<str> {
+    let .Some(i) = shipment_at(market, load) else { return [] }
+    let s = market.ship.list[i]
+    ["Crate $n/${s.crates}: ${s.title}", "Deliver to ${s.to}", "Hand it over by standing at the drop-off."]
+}
+
+/// One tick of what is under way.
+pub fn Market.ship_on(mut market: Market, now: i64) { if now % 20 == 7 && market.ship.list.len() > 0 { ship_tick(mut market, now) } }
+
+/// Once a second: what is due arrives. Contracts are paid once their owner is here, bought goods wait for them where they lie.
+priv fn ship_tick(mut market: Market, now: i64) {
+    for i in 0..market.ship.list.len() {
+        let stage = market.ship.list[i].stage
+        if stage == TRANSIT && now >= market.ship.list[i].eta {
+            if market.ship.list[i].robbed {
+                robbed(mut market, i, now)
+                return
+            }
+            market.ship.list[i].stage = ARRIVED
+            stage = ARRIVED
+        }
+        if stage != ARRIVED || market.ship.list[i].contract == 0 || !market.here.contains(market.ship.list[i].owner) { continue }
+        // The list is one shorter afterwards; the rest is looked at a second later.
+        ship_done(mut market, i, now)
+        return
+    }
+}
+
+/// From now on this player pays and is paid with that account.
+pub fn Market.pay_with(mut market: Market, player: u64, account: str) { set_link(mut market.biz.pay_as, player, if account.starts_with("b:") { account[2..account.len()].clone() } else { "" }) }
+
+priv fn robbed(mut market: Market, i: u64, now: i64) {
+    let s = market.ship.list.remove(i) ?? return
+    let at = market.contract_at(s.contract)
+    if at >= 0 && market.board.contracts[at.to_u64()].state == 1 {
+        market.board.contracts[at.to_u64()].deliver_by = s.due_before
+        market.tally.due = 0
+    }
+    market.tell(s.owner, "§c[Shipping] Your uninsured ${s.title} was robbed on the road. The goods are gone. Insured shipping would have covered it.")
+    let _ = market.news_post(NewsDraft { kind: "crime", headline: "Freight truck robbed on the road: ${market.player_name(s.owner)}'s load is gone" }, now)
+}
+
+/// The manager of an owner who is away hands in shipment `i`, whole however much was earned already. Gives the account that was
+/// paid and how much; .None when it waits for its owner.
+pub fn Market.ship_minded(mut market: Market, i: u64, now: i64) -> Option<(str, i64)> {
+    let s = market.ship.list[i]
+    let id = s.contract
+    let at = market.contract_at(id)
+    if s.stage != ARRIVED || at < 0 || market.board.contracts[at.to_u64()].state != 1 { return .None }
+    let winner = market.board.contracts[at.to_u64()].winner
+    // It is paid to the account it was sent for, so that one is counted.
+    let paying = market.biz.pay_as.clone()
+    if s.payee != "" { market.pay_with(winner, s.payee) }
+    let account = if paid_firm(market, id, winner, s.payee) is .Some(b) { "b:${market.biz.list[b].id}" }
+        else if market.payer(winner) is .Some(b) && market.biz.list[b].income { "b:${market.biz.list[b].id}" } else { "p:$winner" }
+    market.biz.pay_as = paying
+    ship_done(mut market, i, now)
+    let pay = market.board.contracts[market.contract_at(id).to_u64()].win_bid
+    market.away_count(account, pay, now / 72000)
+    .Some((account, pay))
+}
+
+/// The goods of a contract are with the customer.
+priv fn ship_done(mut market: Market, i: u64, now: i64) {
+    let at = market.contract_at(market.ship.list[i].contract)
+    if at < 0 || market.board.contracts[at.to_u64()].state != 1 {
+        let id = market.ship.list[i].contract
+        market.ship.list[i].contract = 0
+        market.ship.list[i].stage = ARRIVED
+        market.ship.list[i].anywhere = true
+        market.tell(market.ship.list[i].owner, "§6[Shipping] Contract #$id is no longer open: your goods came back to you.")
+        return
+    }
+    let s = market.ship.list.remove(i) ?? return
+    let c = market.board.contracts[at.to_u64()].clone()
+    let express = if s.bonus > 0.0 { s.fee + jround(c.win_bid.to_f64() * s.bonus) } else { 0 }
+    let paying = market.biz.pay_as.clone()
+    if s.payee != "" { market.pay_with(c.winner, s.payee) }
+    let pay = complete_contract(mut market, at.to_u64(), c.winner, c.win_bid + express, now, false, s.payee)
+    market.biz.pay_as = paying
+    market.tell(s.owner, "§a[Shipping] Delivered ${s.title} to ${s.to}. ${if express > 0 { "Express bonus +${ic_core.money(express)}. " } else { "" }}Fee paid ${ic_core.money(s.fee)}, you net ${ic_core.money(pay - s.fee)}.")
+    let by = WAYS[if s.way == TRUCK_BARE { TRUCK } else { s.way }].lower()
+    let _ = market.news_post(NewsDraft { kind: "contract", headline: "${market.player_name(s.owner)} delivered ${s.title} by $by" }, now)
+}
+
+/// A player with something to carry is at x, z: hands crates over, picks an order up, or gets lost crates again.
+/// Gives the line to show above their hotbar.
+pub fn Market.ship_walk(mut market: Market, player: u64, spot: Spot, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    if spot.dim != 0 { return "" }
+    let said = ""
+    for i in 0..market.ship.list.len() {
+        let s = market.ship.list[i].clone()
+        if s.stage != CARRIED || s.owner != player { continue }
+        let there = dist2(spot.x, spot.z, s.x, s.z) <= DROP_REACH
+        if s.contract == 0 {
+            if there {
+                for g in s.goods { gifts.push(g.clone()) }
+                market.ship.list = market.ship.list.filter { o => o.id != s.id }
+                market.chime(player, false)
+                market.tell(player, "§a[Shipping] ${s.things()} items picked up at ${s.to}.")
+                return ""
+            }
+            said = "Pick up your order at ${s.to}: ${heading_to(spot, s)}"
+            continue
+        }
+        // Crates of another shipment do not count.
+        let mine = held.filter { h => h.item == PARCEL && h.piece.load == s.id }
+        let have = held_for(mine, PARCEL, -1)
+        if there && have >= s.crates {
+            if !take_goods(mine, PARCEL, -1, s.crates, mut gifts, take) { return MOVED }
+            ship_done(mut market, i, now)
+            return ""
+        }
+        if have < s.crates && dist2(spot.x, spot.z, s.x0, s.z0) <= DROP_REACH {
+            gifts.push(Gift { item: PARCEL, count: s.crates - have, piece: Piece { load: s.id } })
+            market.tell(player, "§e[Shipping] Your crates were given out again at the pickup spot.")
+            return ""
+        }
+        said = if there { "You need all ${s.crates} crates here (you carry $have)" } else { "Drop-off ${s.to}: ${heading_to(spot, s)}${if have < s.crates { "  |  crates $have/${s.crates}" } else { "" }}" }
+    }
+    said
+}
+
+/// Does this player carry something for a shipment? Costs nothing when nobody does.
+pub fn Market.carries(market: Market, player: u64) -> bool {
+    for s in market.ship.list { if s.stage == CARRIED && s.owner == player { return true } }
+    false
+}
+
+/// "1,240 blocks north-east", seen from x, z.
+pub fn way_text(x: i64, z: i64, to_x: i64, to_z: i64) -> str {
+    let turn = std.f64.atan2((to_z - z).to_f64(), (to_x - x).to_f64()) * 57.29577951308232
+    let part = floor_i((if turn < 0.0 { turn + 360.0 } else { turn }) / 45.0 + 0.5) % 8
+    "${ic_core.money(dist2(x, z, to_x, to_z))[1..]} blocks ${COMPASS[part.to_u64()]}"
+}
+
+priv fn heading_to(spot: Spot, s: Shipment) -> str { way_text(spot.x, spot.z, s.x, s.z) }
+
+pub fn Market.ship_collect(mut market: Market, player: u64, spot: Spot, id: u64, mut gifts: Vec<Gift>) -> str {
+    let .Some(i) = shipment_at(market, id) else { return "That delivery is gone." }
+    let s = market.ship.list[i].clone()
+    if s.stage != ARRIVED || s.contract != 0 || s.owner != player { return "That delivery is not here yet." }
+    if !s.anywhere && (spot.dim != 0 || dist2(spot.x, spot.z, s.x, s.z) > COLLECT_REACH) { return "It lies at ${s.x}, ${s.z}. Go there to collect it." }
+    for g in s.goods { gifts.push(g.clone()) }
+    market.ship.list = market.ship.list.filter { o => o.id != id }
+    market.chime(player, false)
+    "Collected ${s.title}."
+}
+
+/// The goods of a delivery that lies at its place, for a crate there: they leave the shipment, once. The caller has
+/// seen that the owner is within 70 blocks of the shipment's x, z. Nothing when it is not theirs or not here yet.
+pub fn Market.ship_unload(mut market: Market, player: u64, id: u64) -> Vec<Gift> {
+    let .Some(i) = shipment_at(market, id) else { return [] }
+    let s = market.ship.list[i].clone()
+    if s.stage != ARRIVED || s.contract != 0 || s.owner != player || s.anywhere { return [] }
+    market.ship.list = market.ship.list.filter { o => o.id != id }
+    s.goods.clone()
+}
+
+// ---- on screen ----
+
+pub const DO_JOB: u32 = 74
+pub const DO_SHIP: u32 = 75
+pub const DO_SHIP_AUTO: u32 = 76
+pub const DO_COLLECT: u32 = 77
+/// Ways and fees travel in one number.
+const WAY_STEP: i64 = 16
+
+/// How many things of this player wait for a click.
+priv fn shipping_waits(market: Market, player: u64) -> u64 {
+    market.ship.list.filter({ s => (s.stage == HELD && sees(market, player, s)) || (s.owner == player && s.stage == ARRIVED && s.contract == 0) }).len()
+}
+
+/// A job on screen is a contract (odd) or an order that waits (even).
+priv fn page_shipping(mut market: Market, mut look: Look, held: Vec<Held>, now: i64, mut p: ic_ui.Page) {
+    choice(mut p, DO_HAUL_VIEW, 0, 0, "Send goods", !look.hauling)
+    choice(mut p, DO_HAUL_VIEW, 1, 0, "Haul for firms", look.hauling)
+    if look.hauling {
+        page_hauling(mut market, look, now, mut p)
+        return
+    }
+    let jobs: Vec<ic_ui.Line> = []
+    let first: i64 = -1
+    let found = false
+    for s in market.ship.list {
+        if s.stage != HELD || !sees(market, look.player, s) { continue }
+        let a = s.id.to_i64() * 2
+        jobs.push(ic_ui.Line { a: a, cells: [s.title.clone(), "paid"], item: icon(s.goods[0].item), chosen: look.job == a, tone: .Accent })
+    }
+    for c in market.board.contracts {
+        if !may_ship(market, look.player, c) { continue }
+        let have = held_for(held, c.item, c.min_grade)
+        let a = c.id.to_i64() * 2 + 1
+        jobs.push(ic_ui.Line { a: a, cells: ["#${c.id}: ${c.qty}x ${market.item_name(c.item)}", "$have / ${c.qty}"], item: icon(c.item), chosen: look.job == a,
+            tone: if have >= c.qty { .Good } else { .Muted } })
+    }
+    for l in jobs {
+        if first < 0 { first = l.a }
+        if l.a == look.job { found = true }
+    }
+    if !found { look.job = first }
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.heading("To send")
+    if jobs.len() == 0 { p.text("Won contracts and big orders are listed here.", .Muted) }
+    else { p.widgets.push(.List { verb: DO_JOB, heads: [], widths: [5, 2], lines: jobs, show: 6 }) }
+    p.heading("On the way")
+    let any = false
+    for s in market.ship.list {
+        if s.stage == HELD || !sees(market, look.player, s) { continue }
+        any = true
+        p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(s.goods[0].item), count: 1 }, text: s.title.clone(),
+            note: if s.stage == TRANSIT { "${long_time(s.eta - now)}, ${WAYS[s.way]} to ${s.to}" } else if s.stage == CARRIED { "${if s.owner == look.player { "you carry" } else { "${market.player_name(s.owner)} carries" }} it: ${s.to}, ${s.x}, ${s.z}" }
+                else if s.anywhere { "came back" } else { "arrived at ${s.x}, ${s.z}" } })
+        if s.stage == ARRIVED && s.contract == 0 && s.owner == look.player {
+            let far = !s.anywhere && (look.spot.dim != 0 || dist2(look.spot.x, look.spot.z, s.x, s.z) > COLLECT_REACH)
+            p.button_if(DO_COLLECT, s.id.to_i64(), 0, "Collect", if far { "Go to ${s.x}, ${s.z}" } else { "" })
+        }
+    }
+    if !any { p.text("Nothing.", .Muted) }
+    let auto = "Ask me"
+    for a in market.ship.auto { if a.u == look.player { auto = WAYS[a.way].clone() } }
+    p.button(DO_SHIP_AUTO, 0, 0, "Big orders by default: $auto")
+    p.widgets.push(.Next)
+    if look.job < 0 {
+        p.text("An order of four stacks or 256 things waits at the depot until you choose how it reaches you. Goods for a won contract can be sent from here instead of handed in: arriving early pays the fee back and a bonus.", .Muted)
+        p.widgets.push(.End)
+        return
+    }
+    let quotes: Vec<Quoted> = []
+    let pay: i64 = 0
+    let short = ""
+    let id = look.job.to_u64() / 2
+    if look.job % 2 == 1 {
+        let c = market.board.contracts[market.contract_at(id).to_u64()]
+        let (to, x, z, land) = customer_place(market, c.issuer, look.spot.x, look.spot.z)
+        pay = c.win_bid
+        p.row("To", to, .Plain)
+        p.row("Distance", "${dist2(look.spot.x, look.spot.z, x, z)} blocks", .Plain)
+        p.row("Pays", ic_core.money(pay), .Good)
+        p.row("Time left", long_time(c.deliver_by - now), .Warn)
+        quotes = market.ship_quotes(look.spot, x, z, land, c.qty, pay, c.deliver_by - now, now)
+        let have = held_for(held, c.item, c.min_grade)
+        if have < c.qty { short = "You have $have of ${c.qty}" }
+    } else if shipment_at(market, id) is .Some(i) {
+        let s = market.ship.list[i]
+        p.row("From", s.from, .Plain)
+        p.row("Distance", "${dist2(look.spot.x, look.spot.z, s.x0, s.z0)} blocks", .Plain)
+        quotes = market.ship_quotes(look.spot, s.x0, s.z0, s.land0, goods_count(s.goods), 0, 0, now)
+    }
+    for q in quotes {
+        let extra = if q.bonus > 0.0 { q.fee + jround(pay.to_f64() * q.bonus) } else { 0 }
+        let price = if q.way == SELF { "free" } else { "${ic_core.money(q.fee)}, ${long_time(q.secs * 20)}" }
+        p.button_if(DO_SHIP, look.job, q.fee * WAY_STEP + q.way.to_i64(), "${WAYS[q.way]}: $price${if extra > 0 { ", bonus ${ic_core.money(extra)}" } else { "" }}",
+            if short != "" { short } else { q.why })
+        if q.times != "" { p.text(q.times, .Muted) }
+    }
+    p.text("Trucks without insurance are robbed 6 times in 100. All others are insured.", .Muted)
+    p.widgets.push(.End)
+}
+
+priv fn act_shipping(mut market: Market, mut look: Look, act: ic_ui.Action, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let player = look.player
+    if act.a < 0 || act.b < 0 { return "" }
+    if act.verb == DO_JOB { look.job = act.a }
+    if act.verb == DO_HAUL_VIEW { look.hauling = act.a == 1 }
+    if act.verb >= DO_HAUL_TAKE && act.verb <= DO_HAUL_DROP || act.verb == DO_HAUL_ARROW { return act_hauling(mut market, look, act, now) }
+    if act.verb == DO_COLLECT { return market.ship_collect(player, look.spot, act.a.to_u64(), mut gifts) }
+    if act.verb == DO_SHIP_AUTO {
+        // Without a default the first way is next; after the last one there is none again.
+        let next: u64 = 0
+        for a in market.ship.auto { for k in 0..AUTO_WAYS.len() { if a.u == player && AUTO_WAYS[k] == a.way { next = k + 1 } } }
+        market.ship.auto = market.ship.auto.filter { a => a.u != player }
+        if next == AUTO_WAYS.len() { return "Big orders will wait for you to choose." }
+        market.ship.auto.push(AutoWay { u: player, way: AUTO_WAYS[next] })
+        return "Big orders will ship by default: ${WAYS[AUTO_WAYS[next]]}."
+    }
+    if act.verb != DO_SHIP { return "" }
+    let way = (act.b % WAY_STEP).to_u64()
+    let most = act.b / WAY_STEP
+    if way >= WAYS.len() { return "" }
+    let id = act.a.to_u64() / 2
+    let said = if act.a % 2 == 1 { market.ship_contract(player, look.spot, id, way, most, held, now, mut gifts, take) } else { market.ship_send(player, look.spot, id, way, most, now) }
+    if is_booked(said) { "Done. See On the way." } else { said }
+}

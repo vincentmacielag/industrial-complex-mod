@@ -1,0 +1,204 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The freight desk's escort contracts, boxcars that are broken open, and the guards of a train; `rail_gunmen` shows them.
+
+/// An offer stands this many ticks.
+const OFFER_TICKS: i64 = 400
+
+/// A door somebody is forcing: how long already, and how long it takes.
+struct Door { key: u64, line: u32, car: u64, ticks: i64, need: i64 }
+
+/// One of the guards who got out of a train, by their number in the cast.
+@derive(bind.Pack)
+struct Posted { key: u64, line: u32, at: ic_people.Block }
+
+pub struct Freight {
+    pub escorts: Vec<ic_rail.Escort>
+    /// Who was made an offer, at which station, and until when.
+    offers: Vec<(u64, u32, i64)>
+    doors: Vec<Door>
+    guards: Vec<Posted>
+    /// Lines whose train has sent its guards out on this trip, also when none of them is left.
+    guards_out: Vec<u32>
+    next_guard: u64
+    /// Whether they are among the people; not so after a load.
+    guards_shown: bool
+}
+
+pub fn Freight.new() -> Freight { Freight { escorts: [], offers: [], doors: [], guards: [], guards_out: [], next_guard: 1, guards_shown: false } }
+
+/// A click on the freight desk of a station: the first makes an offer, the second takes it.
+fn freight_desk(mut g: Game, player: u32, here: u32, line: u64, now: i64, day: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 || !g.rails.net.lines[line].runs() {
+        ic_host.say_bar(player, "No freight service yet.")
+        return
+    }
+    if g.freight.escorts.any({ e => e.key == key }) {
+        ic_host.say_bar(player, "You already have an escort contract.")
+        return
+    }
+    let leaves = next_freight(g, here, line, day)
+    if g.rails.net.lines[line].stands_at() != .Some(here) || !g.rails.net.lines[line].train.freight {
+        ic_host.say_bar(player, "Freight desk: the next freight train is the $leaves. Come back when it stands at the platform.")
+        return
+    }
+    let id = g.rails.net.lines[line].id
+    let long = g.rails.net.lines[line].track.length()
+    let pay = ic_rail.escort_offer(long)
+    let to = g.rails.net.lines[line].other_end(here)
+    let train = "${g.rails.net.lines[line].name} Freight to ${g.rails.net.name_of(to)}"
+    if g.freight.offers.any({ o => o.0 == key && o.1 == here && o.2 > now }) {
+        g.freight.offers = g.freight.offers.filter { o => o.0 != key }
+        g.freight.escorts.push(ic_rail.Escort { key: key, line: id, from: here, to: to, pay: pay })
+        let _ = ic_host.tell(player, "Contract accepted: escort $train for ${ic_core.money(pay)}. Stay within 100 m of the train when it leaves at $leaves, then stay with it. Bandits are rumoured on the line. Cargo lost to robbers cuts your pay.")
+        return
+    }
+    g.freight.offers = g.freight.offers.filter { o => o.0 != key && o.2 > now }
+    g.freight.offers.push((key, here, now + OFFER_TICKS))
+    let _ = ic_host.tell(player, "Escort offer: $train (${cell(long)} m). Pay up to ${ic_core.money(pay)}, reduced by every cargo car lost. Leaves at $leaves. Right-click the desk again within 20 s to accept.")
+}
+
+/// Somebody a contract is with, when they are near enough to a place of a line.
+fn Game.with_train(g: Game, e: ic_rail.Escort, i: u64, far: f64) -> (Option<ic_host.Rider>, bool) {
+    let (x, y, z) = g.rails.net.lines[i].track.at(g.rails.net.lines[i].train.engine.s)
+    let .Some(r) = g.garage.rider_of(e.key) else { return (.None, false) }
+    (.Some(r), r.dim == 0 && (r.x - x) * (r.x - x) + (r.y - y) * (r.y - y) + (r.z - z) * (r.z - z) <= far * far)
+}
+
+fn escorts_leave(mut g: Game, i: u64) needs { marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    let k: u64 = 0
+    while k < g.freight.escorts.len() {
+        let e = g.freight.escorts[k]
+        if e.line != id || e.on_way {
+            k += 1
+            continue
+        }
+        let (who, there) = g.with_train(e, i, ic_rail.ESCORT_START)
+        if there {
+            g.freight.escorts[k].on_way = true
+            let l = g.rails.net.lines[i]
+            g.freight.escorts[k].spot = ic_rail.holdup_spot(l.train.engine.s, if e.to == l.b { l.to } else { l.from }, g.streets.rng.next_f64())
+            k += 1
+        } else { let _ = g.freight.escorts.swap_remove(k) ?? return }
+        if who is .Some(r) {
+            let _ = ic_host.tell(r.id, if there { "Escort started: ${g.rails.net.lines[i].name} Freight -> ${g.rails.net.name_of(e.to)}. Stay with the train. Expect trouble." } else { "The freight left without you. Escort contract cancelled." })
+        }
+    }
+}
+
+fn escorts_arrive(mut g: Game, i: u64, here: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    let k: u64 = 0
+    while k < g.freight.escorts.len() {
+        let e = g.freight.escorts[k]
+        if e.line != id || !e.on_way || e.to != here {
+            k += 1
+            continue
+        }
+        let _ = g.freight.escorts.swap_remove(k) ?? return
+        let (who, there) = g.with_train(e, i, ic_rail.ESCORT_END)
+        let name = g.rails.net.name_of(here)
+        if !there {
+            if who is .Some(r) { let _ = ic_host.tell(r.id, "You were not with the freight at $name. Escort failed, no pay.") }
+            continue
+        }
+        let (whole, all) = g.rails.net.lines[i].train.cargo()
+        let pay = ic_rail.escort_share(e.pay, whole, all)
+        g.trade.market.deposit(e.key, pay, "Rail escort", market_day(g), "")
+        if who is .Some(r) { let _ = ic_host.tell(r.id, "Freight delivered to $name: $whole/$all cars intact. Paid ${ic_core.money(pay)}.") }
+        rail_news(mut g, "rail", "${g.rails.net.lines[i].name} Freight arrives at $name ${if whole < all { "minus ${all - whole} looted car(s)" } else { "with a full load" }}", i)
+    }
+}
+
+fn rail_news(mut g: Game, kind: str, headline: str, i: u64) {
+    let (x, y, z) = g.rails.net.lines[i].track.at(g.rails.net.lines[i].train.engine.s)
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: kind.clone(), headline: headline.clone(), flags: 2, x: cell(x), y: cell(y), z: cell(z) }, g.trade.market.now)
+}
+
+// ---- robbery ----
+
+/// A click on a boxcar with a tool that opens doors, and what the player is told.
+fn force_door(mut g: Game, i: u64, car: u64, r: ic_host.Rider, need: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let t = g.rails.net.lines[i].train
+    if !t.freight { return "This boxcar is empty: only the freight trips carry cargo (see the departure board)." }
+    if (t.looted >> car.to_u32()) & 1 != 0 { return "This car has been emptied." }
+    if t.engine.v > 0.6 { return "The train is moving. Stop it first!" }
+    if g.freight.doors.any({ d => d.key == r.key }) { return "" }
+    g.freight.doors.push(Door { key: r.key, line: g.rails.net.lines[i].id, car: car, ticks: 0, need: need })
+    guards_come(mut g, i)
+    "Forcing the boxcar door... stay close. Guards are coming!"
+}
+
+fn boxcar_doors_tick(mut g: Game, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let k: u64 = 0
+    while k < g.freight.doors.len() { if door_tick(mut g, k, now) { k += 1 } else { let _ = g.freight.doors.swap_remove(k) ?? return } }
+}
+
+/// False when that door is done with, one way or the other.
+fn door_tick(mut g: Game, k: u64, now: i64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (key, car) = (g.freight.doors[k].key, g.freight.doors[k].car)
+    let .Some(r) = g.garage.rider_of(key) else { return false }
+    let .Some(i) = g.rails.net.line(g.freight.doors[k].line) else { return false }
+    let c = g.rails.net.lines[i].car(car)
+    let (dx, dy, dz) = (r.x - c.x, r.y - c.y - 1.0, r.z - c.z)
+    if r.dim != 0 || dx * dx + dy * dy + dz * dz > 64.0 || g.rails.net.lines[i].train.engine.v > 0.8 {
+        ic_host.say_bar(r.id, "You lost the door.")
+        return false
+    }
+    g.freight.doors[k].ticks += 1
+    let (ticks, need) = (g.freight.doors[k].ticks, g.freight.doors[k].need)
+    if ticks % 10 == 0 {
+        ic_host.say_bar(r.id, "Forcing door... ${ticks * 100 / need}%")
+        ic_host.puff("minecraft:crit", 0, (c.x, c.y + 1.5, c.z), (1.2, 0.5, 0.5), 0.2, 8)
+    }
+    if ticks < need { return true }
+    g.rails.net.lines[i].train.looted |= 1 << car.to_u32()
+    let v = g.rails.view(g.rails.net.lines[i].id)
+    g.rails.shown[v].stale = true
+    let rng = ic_fight.LegacyRng.from_seed((now.to_u64() * 7919).wrapping_add(key))
+    let got: u64 = 0
+    for what in [ic_fight.Stash.Cargo, ic_fight.Stash.CashCrate] {
+        for s in what.roll(mut rng) {
+            // Marked cash says what it is worth; jewels are known to be stolen.
+            let piece = if s.item == "cash_bundle" { ic_market.Piece { paid: s.worth } } else if s.item.starts_with("jewel_") { ic_market.Piece { paid: ic_realm.STOLEN } } else { ic_market.Piece {} }
+            g.trade.give(r.id, ic_market.Gift { item: s.item.clone(), count: s.count.to_i64(), piece: piece })
+            got += 1
+        }
+    }
+    let _ = ic_host.tell(r.id, "Door open! You grab $got stacks of cargo and cash. Get away!")
+    raise_alarm(mut g, ic_fight.Spot { dim: 0, x: cell(c.x).to_i32(), y: cell(c.y).to_i32(), z: cell(c.z).to_i32() }, r.id, 60, true, 2, "you robbed a train")
+    // Nobody waits for the timetable after that.
+    if g.rails.net.lines[i].train.engine.state == ic_rail.DWELL { g.rails.net.lines[i].train.engine.timer = std.f64.min(g.rails.net.lines[i].train.engine.timer, 25.0) }
+    rail_news(mut g, "heist", "${g.rails.net.lines[i].name} Freight robbed on the ${g.rails.net.lines[i].name} line", i)
+    false
+}
+
+// ---- guards ----
+
+/// Somebody shoots at the locomotive or is at a boxcar: the guards get out beside the second car, once a trip. They are
+/// guards like all others, so they are calm until they are hit or an alarm goes near.
+fn guards_come(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    let cars = g.rails.net.lines[i].train.cars.len()
+    if cars == 0 || g.freight.guards_out.any({ l => l == id }) { return }
+    g.freight.guards_out.push(id)
+    let car = g.rails.net.lines[i].car(std.num.min(1, cars - 1))
+    for n in 0..ic_rail.TRAIN_GUARDS {
+        let (x, z) = ic_rail.guard_place(car, n)
+        let .Some(y) = ic_host.ground_top(0, x.to_i32(), z.to_i32()) else { continue }
+        g.freight.guards.push(Posted { key: g.freight.next_guard, line: id, at: ic_people.block(0, x.to_i32(), y + 1, z.to_i32()) })
+        g.freight.next_guard += 1
+    }
+    show_gunmen(mut g)
+}
+
+/// They leave when the train arrives or sets off.
+fn guards_leave(mut g: Game, i: u64) needs { marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    if !g.freight.guards_out.any({ l => l == id }) { return }
+    g.freight.guards_out.retain({ l => l != id })
+    g.freight.guards.retain({ p => p.line != id })
+    show_gunmen(mut g)
+}

@@ -1,0 +1,155 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Towns that mend themselves: which ground is a town's, what goes from it, and how it comes back. The rules are ic_realm's
+// (mending.blood).
+
+/// A block that a blast took: `towns_fall` decides at the end of the tick whose it was, and whether it goes.
+pub struct Rubble { pub dim: i32, pub at: [i64; 3], pub state: u32, pub drops: bool, pub by: u32 }
+
+const ZONE_TICKS: i64 = 600
+const MEND_TICKS: i64 = 10
+const HOLD_BYTES: u64 = 65536
+/// How far up somebody is moved who stands where a block goes.
+const LIFT: i32 = 64
+const TOWN_KINDS: [str; 8] = ["capital", "town", "colony", "outpost", "hamlet", "insurgent_city", "insurgent_village", "insurgent_camp"]
+
+/// The spawn town with its casino, every settlement and base of the map, the police stations and places worth a robbery.
+fn town_zones(g: Game) -> Vec<ic_realm.Zone> {
+    let out: Vec<ic_realm.Zone> = []
+    if !g.has_towns() { return out }
+    if g.town_middle() is .Some(m) { out.push(ic_realm.Zone { x0: m.0 - 270, y0: m.1 - 8, z0: m.2 - 215, x1: m.0 + 385, y1: m.1 + 90, z1: m.2 + 155 }) }
+    for s in g.realty.map.sites {
+        if TOWN_KINDS.any({ k => k == s.kind }) { out.push(ic_realm.Zone.around(s.x, s.y, s.z, s.size / 2 + 8, 110)) }
+        if s.kind == "base" { out.push(ic_realm.Zone.around(s.x, s.y, s.z, std.num.max(s.w, s.d) / 2 + 12, 60)) }
+    }
+    for s in g.realty.stations.all { out.push(ic_realm.Zone.around(s.front.x, s.front.y, s.front.z, 28, 40)) }
+    for s in g.lands.realm.heist.sites {
+        out.push(ic_realm.Zone { x0: s.x, y0: s.y - 8, z0: s.z, x1: s.max_x, y1: std.num.min(s.max_y, s.y + 80), z1: s.max_z })
+    }
+    out
+}
+
+fn on_own_lot(g: Game, x: i64, z: i64) -> bool { match g.realty.land.at(x, z) { .Owned { .. } => true, _ => false } }
+
+/// True when the block that stands there is the town's: it is gone then, with all it held, until it is mended.
+fn town_takes(mut g: Game, at: ic_realm.Spot3, state: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let m = ic_host.matter(state)
+    if m.air || (m.fluid && m.loose) || on_own_lot(g, at.x, at.z) { return false }
+    let .Some(floor) = ic_realm.zone_floor(g.combat.towns, at.x, at.y, at.z) else { return false }
+    let name = ic_host.state_name(state)
+    if !ic_realm.mends(name, at.y, floor) { return false }
+    // what was robbed is full again by the time it is mended
+    if ic_realm.mark_of(name.replace("indcomplex:", "")) is .Some(m) && m.robbed != "" { name = name.replace(m.robbed, m.full) }
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let holds: Vec<u8> = if m.holds { ic_host.block_holds(0, x, y, z, HOLD_BYTES) } else { [] }
+    if !g.lands.realm.rules.mending.takes(at, name, holds, g.lands.realm.now + ic_realm.rules_rebuild_ticks(g.lands.t)) { return false }
+    ic_host.lift_out(0, x, y, z, m.fluid)
+    true
+}
+
+/// What the blasts of this tick took out of towns.
+fn towns_fall(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let machines: Vec<(i32, ic_work.Pos)> = []
+    for r in std.mem.take(mut g.combat.rubble) {
+        let (x, y, z) = (r.at[0].to_i32(), r.at[1].to_i32(), r.at[2].to_i32())
+        // two blasts can meet in one block
+        if ic_host.get_block(r.dim, x, y, z) != r.state || coaster_stays(g, r.dim, r.at, r.state) || r.dim == 0 && blast_proof(g, r.at) { continue }
+        if r.dim == 0 && town_takes(mut g, table_spot(x, y, z), r.state) {
+            if (r.at[0] + r.at[1] + r.at[2]) % 6 == 0 { ic_host.puff("minecraft:poof", 0, (x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5), (0.3, 0.3, 0.3), 0.02, 2) }
+            continue
+        }
+        if door_blown(mut g, r.dim, r.at, r.state) { continue }
+        let machine = machine_on(g, r.dim, r.at)
+        ic_host.blow_away(r.dim, r.at, r.state, r.drops && machine is .None)
+        mine_dug(mut g, r.dim, x, y, z, r.state)
+        let name = ic_host.block_kind(r.state).name
+        let flags = ic_host.FLAG_GONE
+        if machine is .Some(m) {
+            // The first of its blocks that is hit speaks for the whole machine, which keeps its price and brand (`machine_back`). As in
+            // the original only the block that is the machine itself may leave nothing: any other one drops it for certain.
+            if machines.contains((m.dim, m.pos)) { continue }
+            machines.push((m.dim, m.pos))
+            if !r.drops && m.pos == ic_work.Pos.new(r.at[0], r.at[1], r.at[2]) { flags |= ic_host.FLAG_CREATIVE }
+        }
+        // gone already, and what it drops has dropped: `blow_away` did both
+        if name.starts_with("indcomplex:") { g.combat.broken.push(ic_host.Event { flags: flags, ..ic_host.broken_event(r.dim, r.at, name, r.by) }) }
+    }
+}
+
+/// A player breaks a block of a town with their own hands, or a jackhammer takes it along with one beside it.
+fn town_broken(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 || ev.flags & (ic_host.FLAG_CREATIVE | ic_host.FLAG_GONE) != 0 || g.combat.towns.is_empty() { return false }
+    let state = ic_host.get_block(0, ev.x, ev.y, ev.z)
+    if !town_takes(mut g, table_spot(ev.x, ev.y, ev.z), state) { return false }
+    ic_host.cancel()
+    let slot = ic_host.selected_slot(ev.player_id)
+    if ic_realm.town_ground(ic_host.state_name(state)) {
+        if ev.flags & ic_host.FLAG_HARVEST != 0 { ic_host.drop_dug(ev.player_id, slot, 0, ev.x, ev.y, ev.z, state) }
+    } else {
+        ic_host.say_bar(ev.player_id, "Town property: it drops nothing and gets repaired in ${ic_realm.rules_rebuild_ticks(g.lands.t) / 1200} min.")
+    }
+    if ic_host.block_kind(state).hardness > 0.0 { let _ = ic_host.wear_item(ev.player_id, slot) }
+    true
+}
+
+fn town_built(mut g: Game, ev: ic_host.Event) {
+    if ev.dim != 0 || ev.flags & ic_host.FLAG_CREATIVE != 0 { return }
+    let at = table_spot(ev.x, ev.y, ev.z)
+    if ic_realm.zone_floor(g.combat.towns, at.x, at.y, at.z) is .Some(_) { g.lands.realm.rules.mending.built_over(at) }
+}
+
+fn mend_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    if now % ZONE_TICKS == 1 || (g.combat.towns.is_empty() && g.has_towns()) { g.combat.towns = town_zones(g) }
+    if now % MEND_TICKS != 3 { return }
+    let first: Option<ic_realm.Spot3> = .None
+    for t in g.lands.realm.rules.mending.next(now) {
+        let (x, y, z) = (t.at.x.to_i32(), t.at.y.to_i32(), t.at.z.to_i32())
+        if !ic_host.is_loaded(0, x, z) {
+            g.lands.realm.rules.mending.later(t, now + ZONE_TICKS)
+            continue
+        }
+        let state = ic_host.state_id(g.lands.realm.rules.mending.name(t))
+        let there = ic_host.matter(ic_host.get_block(0, x, y, z))
+        // Whatever fills the gap by now is somebody's, and so is a lot that was sold.
+        let wanted = state is .Some(_) && (there.air || there.loose || there.fluid) && !on_own_lot(g, t.at.x, t.at.z)
+        if state is .Some(s) && wanted {
+            if ic_host.footing(s) != .Open && !make_room(mut g, x, y, z) {
+                g.lands.realm.rules.mending.later(t, now + 100)
+                continue
+            }
+            ic_host.put_state(0, x, y, z, s)
+            if t.holds.len() > 0 { ic_host.block_fill(0, x, y, z, t.holds) }
+            ic_host.puff("minecraft:cloud", 0, (x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5), (0.25, 0.25, 0.25), 0.005, 1)
+            if first is .None { first = .Some(t.at) }
+        }
+        g.lands.realm.rules.mending.done(t)
+    }
+    if first is .Some(at) { ic_host.noise("minecraft:block.stone.place", 0, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, 0.5, 0.9) }
+}
+
+/// Lifts everybody out of a block that is about to be filled; false when somebody has nowhere to go.
+fn make_room(mut g: Game, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = [x.to_f64(), y.to_f64(), z.to_f64()]
+    let inside: Vec<ic_host.Body> = []
+    ic_host.bodies(0, [at[0] - 0.05, at[1] - 0.05, at[2] - 0.05], [at[0] + 1.05, at[1] + 1.05, at[2] + 1.05], mut inside)
+    inside.retain({ b => b.health > 0.0 && !b.dead })
+    let ours: Vec<u64> = []
+    for i in 0..g.folk.crowd.bodies.len() {
+        let b = g.folk.crowd.bodies[i]
+        if b.dim == 0 && (b.x - at[0] - 0.5).abs() < 0.85 && (b.z - at[2] - 0.5).abs() < 0.85 && b.y < at[1] + 1.05 && b.y > at[1] - 1.85 { ours.push(i) }
+    }
+    if inside.is_empty() && ours.is_empty() { return true }
+    let up: Option<i32> = .None
+    for dy in 1..LIFT + 1 {
+        let free = ic_host.footing(ic_host.get_block(0, x, y + dy, z)) == .Open && ic_host.footing(ic_host.get_block(0, x, y + dy + 1, z)) == .Open
+        if free && (dy == 1 || ic_host.footing(ic_host.get_block(0, x, y + dy - 1, z)) == .Solid) {
+            up = .Some(y + dy)
+            break
+        }
+    }
+    let .Some(top) = up else { return false }
+    for b in inside { ic_host.raise_body(b, top.to_f64()) }
+    for i in ours { g.folk.crowd.bodies[i].y = top.to_f64() }
+    true
+}

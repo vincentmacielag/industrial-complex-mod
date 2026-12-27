@@ -1,0 +1,784 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+pub const PROJ_RPG: u8 = 1u8
+pub const PROJ_FRAG: u8 = 2u8
+pub const PROJ_G40: u8 = 3u8
+pub const PROJ_TACTICAL: u8 = 4u8
+pub const PROJ_ORBITAL: u8 = 5u8
+pub const PROJ_SAM: u8 = 6u8
+pub const PROJ_SUIT_MISSILE: u8 = 7
+pub const PROJ_SUIT_GRENADE: u8 = 8
+
+@derive(Copy, bind.Pack)
+pub struct Projectile {
+    pub active: bool
+    pub saved: bool
+    pub kind: u8
+    pub dim: u32
+    pub id: u64
+    pub owner: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub age: i64
+    pub fuse: i64
+    pub target: u64
+    pub total: i64
+    pub apex: f64
+    pub start_x: f64
+    pub start_y: f64
+    pub start_z: f64
+    pub target_x: f64
+    pub target_y: f64
+    pub target_z: f64
+    pub start_y_orb: f64
+    pub ceiling: f64
+    pub payload_item: i64
+    pub rng_seed: u64
+}
+
+@derive(Copy)
+pub struct ProjEntity {
+    pub id: u64
+    pub alive: bool
+    pub pickable: bool
+    pub vehicle: bool
+    pub sam_missile: bool
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub bb_height: f64
+}
+
+@derive(Copy)
+pub struct ProjConfig {
+    pub missile_block_damage: bool
+    pub grenade_block_damage: bool
+    pub missile_power: f32
+}
+
+@derive(Copy)
+pub struct ProjStep {
+    pub moved: bool
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub detonated: bool
+    pub det_x: f64
+    pub det_y: f64
+    pub det_z: f64
+    pub power: f32
+    pub blocks: bool
+    pub hit_entity: u64
+    pub vehicle_hit: bool
+    pub vehicle_damage: f32
+    pub bounced: bool = false
+}
+
+@derive(Copy)
+pub struct OrbitalStep {
+    pub orbit: bool
+    pub burn_mask: u64
+    pub burn_count: u32
+}
+
+pub fn proj_empty() -> ProjStep {
+    ProjStep {
+        moved: false, x: 0.0, y: 0.0, z: 0.0,
+        detonated: false, det_x: 0.0, det_y: 0.0, det_z: 0.0,
+        power: 0.0f32, blocks: false, hit_entity: 0, vehicle_hit: false, vehicle_damage: 0.0f32,
+    }
+}
+
+pub fn Projectile.new_projectile(kind: u8, dim: u32, id: u64) -> Projectile {
+    Projectile {
+        active: true,
+        saved: false,
+        kind: kind,
+        dim: dim,
+        id: id,
+        owner: 0,
+        x: 0.0, y: 0.0, z: 0.0,
+        vx: 0.0, vy: 0.0, vz: 0.0,
+        age: 0,
+        fuse: 0,
+        target: 0,
+        total: 100,
+        apex: 40.0,
+        start_x: 0.0, start_y: 0.0, start_z: 0.0,
+        target_x: 0.0, target_y: 0.0, target_z: 0.0,
+        start_y_orb: 0.0,
+        ceiling: 400.0,
+        payload_item: -1,
+        rng_seed: 0,
+    }
+}
+
+pub fn Projectile.rpg_launch(mut proj: Projectile, pos: Vec3, dir: Vec3, owner: u64, rules: Rules) {
+    proj.owner = owner
+    proj.x = pos.x
+    proj.y = pos.y
+    proj.z = pos.z
+    let vel_vec = vec_scale(vec_norm(dir), rules.rpg_speed.to_f64())
+    proj.vx = vel_vec.x
+    proj.vy = vel_vec.y
+    proj.vz = vel_vec.z
+    proj.age = 0
+    proj.saved = false
+}
+
+pub fn Projectile.tactical_launch(mut proj: Projectile, from: Vec3, to: Vec3, owner: u64, rules: Rules) {
+    proj.owner = owner
+    proj.start_x = from.x
+    proj.start_y = from.y
+    proj.start_z = from.z
+    proj.target_x = to.x
+    proj.target_y = to.y
+    proj.target_z = to.z
+    proj.x = from.x
+    proj.y = from.y
+    proj.z = from.z
+    let dist = ic_core.hypot(to.x - from.x, to.z - from.z)
+    let raw_total = dist / rules.tactical_dist_div
+    let clipped = clamp_f64(raw_total, rules.tactical_min_total.to_f64(), rules.tactical_max_total.to_f64())
+    proj.total = clipped.to_i64()
+    proj.apex = clamp_f64(dist * rules.tactical_apex_factor, rules.tactical_apex_min, rules.tactical_apex_max)
+    proj.age = 0
+    proj.saved = true
+}
+
+pub fn Projectile.tactical_path(proj: Projectile, s: f64) -> Vec3 {
+    let lin = vec_add(vec3(proj.start_x, proj.start_y, proj.start_z), vec_scale(vec_sub(vec3(proj.target_x, proj.target_y, proj.target_z), vec3(proj.start_x, proj.start_y, proj.start_z)), s))
+    vec_add3(lin, 0.0, proj.apex * 4.0 * s * (1.0 - s), 0.0)
+}
+
+pub fn Projectile.orbital_setup(mut proj: Projectile, rules: Rules, y: f64) {
+    proj.start_y_orb = y
+    proj.ceiling = if rules.orbital_min_ceiling > y + rules.orbital_ceiling_add {
+        rules.orbital_min_ceiling
+    } else {
+        y + rules.orbital_ceiling_add
+    }
+    proj.age = 0
+    proj.saved = true
+}
+
+pub fn orbital_speed_at(rules: Rules, age: i64) -> f64 {
+    let raw = (age - 24).to_f64() * rules.orbital_accel
+    let positive = if raw > 0.0 { raw } else { 0.0 }
+    if positive < rules.orbital_speed_max { positive } else { rules.orbital_speed_max }
+}
+
+priv fn box_of(a: Vec3, b: Vec3, inflate: f64) -> ClipBox {
+    ClipBox {
+        min_x: (if a.x < b.x { a.x } else { b.x }) - inflate,
+        min_y: (if a.y < b.y { a.y } else { b.y }) - inflate,
+        min_z: (if a.z < b.z { a.z } else { b.z }) - inflate,
+        max_x: (if a.x > b.x { a.x } else { b.x }) + inflate,
+        max_y: (if a.y > b.y { a.y } else { b.y }) + inflate,
+        max_z: (if a.z > b.z { a.z } else { b.z }) + inflate,
+    }
+}
+
+priv fn box_hits(entity: ProjEntity, box: ClipBox) -> bool {
+    entity.max_x >= box.min_x && entity.min_x <= box.max_x && entity.max_y >= box.min_y && entity.min_y <= box.max_y
+        && entity.max_z >= box.min_z && entity.min_z <= box.max_z
+}
+
+priv fn detonate_step(mut proj: Projectile, at: Vec3, power: f32, blocks: bool, hit_entity: u64, vehicle_hit: bool, vehicle_damage: f32) -> ProjStep {
+    proj.active = false
+    ProjStep {
+        moved: false, x: 0.0, y: 0.0, z: 0.0,
+        detonated: true, det_x: at.x, det_y: at.y, det_z: at.z,
+        power: power, blocks: blocks, hit_entity: hit_entity, vehicle_hit: vehicle_hit, vehicle_damage: vehicle_damage,
+    }
+}
+
+pub fn Projectile.step(mut proj: Projectile, dim: u32, entities: [ProjEntity], min_build_y: f64, config: ProjConfig, rules: Rules, clip: (Vec3, Vec3) -> BlockHit, protected: (i64, i64, i64) -> bool) -> ProjStep {
+    if !proj.active || proj.dim != dim { return proj_empty() }
+    if proj.kind == PROJ_RPG { return proj.step_rpg(entities, min_build_y, config, rules, clip, protected) }
+    if proj.kind == PROJ_TACTICAL { return proj.step_tactical(entities, min_build_y, config, rules, clip, protected) }
+    if proj.kind == PROJ_SAM { return proj.step_sam(entities, min_build_y, config, rules, clip, protected) }
+    if proj.kind >= PROJ_ROCKET { return proj.step_shell(entities, min_build_y, clip) }
+    if proj.kind >= PROJ_SUIT_MISSILE { return proj.step_suit(entities, min_build_y, config, clip, protected) }
+    proj_empty()
+}
+
+pub fn Projectile.step_rpg(mut proj: Projectile, entities: [ProjEntity], min_build_y: f64, config: ProjConfig, rules: Rules, clip: (Vec3, Vec3) -> BlockHit, protected: (i64, i64, i64) -> bool) -> ProjStep {
+    proj.age += 1
+    let old = vec3(proj.x, proj.y, proj.z)
+    let vel = vec3(proj.vx, proj.vy + rules.rpg_gravity, proj.vz)
+    if proj.age < rules.rpg_ramp_age {
+        vel = vec_scale(vel, rules.rpg_ramp_base + proj.age.to_f64() * rules.rpg_ramp_slope)
+    } else {
+        vel = vec_scale(vec_norm(vel), rules.rpg_speed.to_f64())
+    }
+    proj.vx = vel.x
+    proj.vy = vel.y
+    proj.vz = vel.z
+    let next = vec_add(old, vel)
+    let hit = clip(old, next)
+    let end = if hit.hit { block_hit_pos(hit) } else { next }
+    let box = box_of(old, end, rules.rpg_hit_inflate)
+    let hit_ent: u64 = 0
+    let hit_at = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    for index in 0..entities.len() {
+        let entity = entities[index]
+        let owner_ok = !(proj.age < rules.rpg_owner_age && proj.owner != 0 && entity.id == proj.owner)
+        if entity.alive && entity.pickable && owner_ok && box_hits(entity, box) {
+            hit_ent = entity.id
+            hit_at = Vec3 { x: entity.x, y: entity.y + (entity.bb_height.to_f32() / 2.0f32).to_f64(), z: entity.z }
+            break
+        }
+    }
+    if hit_ent != 0 {
+        let blocks = config.missile_block_damage && !protected(floor_i64(hit_at.x), floor_i64(hit_at.y), floor_i64(hit_at.z))
+        return detonate_step(mut proj, hit_at, rules.rpg_power, blocks, hit_ent, false, 0.0f32)
+    }
+    if hit.hit {
+        let at = dmg_off(hit, rules.rpg_off)
+        let blocks = config.missile_block_damage && !protected(floor_i64(at.x), floor_i64(at.y), floor_i64(at.z))
+        return detonate_step(mut proj, at, rules.rpg_power, blocks, 0, false, 0.0f32)
+    }
+    if proj.age <= rules.rpg_life && !(next.y < min_build_y) {
+        proj.x = next.x
+        proj.y = next.y
+        proj.z = next.z
+        return ProjStep {
+            moved: true, x: next.x, y: next.y, z: next.z,
+            detonated: false, det_x: 0.0, det_y: 0.0, det_z: 0.0,
+            power: 0.0f32, blocks: false, hit_entity: 0, vehicle_hit: false, vehicle_damage: 0.0f32,
+        }
+    }
+    let blocks = config.missile_block_damage && !protected(floor_i64(next.x), floor_i64(next.y), floor_i64(next.z))
+    detonate_step(mut proj, next, rules.rpg_power, blocks, 0, false, 0.0f32)
+}
+
+pub fn Projectile.step_tactical(mut proj: Projectile, entities: [ProjEntity], min_build_y: f64, config: ProjConfig, rules: Rules, clip: (Vec3, Vec3) -> BlockHit, protected: (i64, i64, i64) -> bool) -> ProjStep {
+    proj.age += 1
+    let s = proj.age.to_f64() / proj.total.to_f64()
+    let old = vec3(proj.x, proj.y, proj.z)
+    let next = proj.tactical_path(s)
+    if s > 1.0 {
+        let base = proj.tactical_path(1.0)
+        next = vec_add3(base, 0.0, -(proj.age - proj.total).to_f64() * rules.tactical_descend, 0.0)
+    }
+    let hit = clip(old, next)
+    if hit.hit {
+        let at = dmg_off(hit, rules.tactical_off)
+        let blocks = config.missile_block_damage && !protected(floor_i64(at.x), floor_i64(at.y), floor_i64(at.z))
+        return detonate_step(mut proj, at, config.missile_power, blocks, 0, false, 0.0f32)
+    }
+    if !(next.y < min_build_y) && proj.age <= proj.total + rules.tactical_age_extra {
+        proj.x = next.x
+        proj.y = next.y
+        proj.z = next.z
+        proj.vx = next.x - old.x
+        proj.vy = next.y - old.y
+        proj.vz = next.z - old.z
+        return ProjStep {
+            moved: true, x: next.x, y: next.y, z: next.z,
+            detonated: false, det_x: 0.0, det_y: 0.0, det_z: 0.0,
+            power: 0.0f32, blocks: false, hit_entity: 0, vehicle_hit: false, vehicle_damage: 0.0f32,
+        }
+    }
+    let blocks = config.missile_block_damage && !protected(floor_i64(next.x), floor_i64(next.y), floor_i64(next.z))
+    detonate_step(mut proj, next, config.missile_power, blocks, 0, false, 0.0f32)
+}
+
+pub fn Projectile.step_sam(mut proj: Projectile, entities: [ProjEntity], min_build_y: f64, config: ProjConfig, rules: Rules, clip: (Vec3, Vec3) -> BlockHit, protected: (i64, i64, i64) -> bool) -> ProjStep {
+    proj.age += 1
+    let old = vec3(proj.x, proj.y, proj.z)
+    let dir = vec_norm(vec3(proj.vx, proj.vy, proj.vz))
+    let tgt_index: i64 = -1
+    for index in 0..entities.len() {
+        if entities[index].id == proj.target && entities[index].alive { tgt_index = index.to_i64() }
+    }
+    let speed = if rules.sam_speed_min + proj.age.to_f64() * rules.sam_speed_accel < rules.sam_speed_max {
+        rules.sam_speed_min + proj.age.to_f64() * rules.sam_speed_accel
+    } else {
+        rules.sam_speed_max
+    }
+    if tgt_index >= 0 && proj.age >= rules.sam_steer_age {
+        let entity = entities[tgt_index.to_u64()]
+        let center = box_center(ClipBox { min_x: entity.min_x, min_y: entity.min_y, min_z: entity.min_z, max_x: entity.max_x, max_y: entity.max_y, max_z: entity.max_z })
+        let want = vec_norm(vec_sub(center, old))
+        dir = vec_norm(vec_add(vec_scale(dir, rules.sam_steer_keep), vec_scale(want, rules.sam_steer_want)))
+    }
+    let vel = vec_scale(dir, speed)
+    proj.vx = vel.x
+    proj.vy = vel.y
+    proj.vz = vel.z
+    let next = vec_add(old, vel)
+    if tgt_index >= 0 && proj.age >= rules.sam_steer_age {
+        let entity = entities[tgt_index.to_u64()]
+        let box = ClipBox { min_x: entity.min_x, min_y: entity.min_y, min_z: entity.min_z, max_x: entity.max_x, max_y: entity.max_y, max_z: entity.max_z }
+        let inflated = ClipBox {
+            min_x: box.min_x - rules.sam_target_inflate, min_y: box.min_y - rules.sam_target_inflate, min_z: box.min_z - rules.sam_target_inflate,
+            max_x: box.max_x + rules.sam_target_inflate, max_y: box.max_y + rules.sam_target_inflate, max_z: box.max_z + rules.sam_target_inflate,
+        }
+        if box_contains(inflated, next) {
+            let at = box_center(box)
+            let blocks = config.missile_block_damage && !protected(floor_i64(at.x), floor_i64(at.y), floor_i64(at.z))
+            let veh_dmg = if entity.vehicle { rules.sam_air_damage } else { 0.0f32 }
+            return detonate_step(mut proj, at, rules.sam_power, blocks, entity.id, entity.vehicle, veh_dmg)
+        }
+    }
+    let hit = clip(old, next)
+    let end = if hit.hit { block_hit_pos(hit) } else { next }
+    let box = box_of(old, end, rules.sam_entity_inflate)
+    let hit_ent: u64 = 0
+    let hit_at = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let hit_vehicle = false
+    for index in 0..entities.len() {
+        let entity = entities[index]
+        let owner_ok = !(proj.age < rules.sam_owner_age && proj.owner != 0 && entity.id == proj.owner)
+        if entity.alive && entity.pickable && owner_ok && !entity.sam_missile && box_hits(entity, box) {
+            hit_ent = entity.id
+            hit_at = Vec3 { x: entity.x, y: entity.y + (entity.bb_height.to_f32() / 2.0f32).to_f64(), z: entity.z }
+            hit_vehicle = entity.vehicle
+            break
+        }
+    }
+    if hit_ent != 0 {
+        let blocks = config.missile_block_damage && !protected(floor_i64(hit_at.x), floor_i64(hit_at.y), floor_i64(hit_at.z))
+        let veh_dmg = if hit_vehicle { rules.sam_air_damage } else { 0.0f32 }
+        return detonate_step(mut proj, hit_at, rules.sam_power, blocks, hit_ent, hit_vehicle, veh_dmg)
+    }
+    if hit.hit {
+        let at = dmg_off(hit, rules.sam_off)
+        let blocks = config.missile_block_damage && !protected(floor_i64(at.x), floor_i64(at.y), floor_i64(at.z))
+        return detonate_step(mut proj, at, rules.sam_power, blocks, 0, false, 0.0f32)
+    }
+    if proj.age <= rules.sam_life && !(next.y < min_build_y) {
+        proj.x = next.x
+        proj.y = next.y
+        proj.z = next.z
+        return ProjStep {
+            moved: true, x: next.x, y: next.y, z: next.z,
+            detonated: false, det_x: 0.0, det_y: 0.0, det_z: 0.0,
+            power: 0.0f32, blocks: false, hit_entity: 0, vehicle_hit: false, vehicle_damage: 0.0f32,
+        }
+    }
+    let blocks = config.missile_block_damage && !protected(floor_i64(next.x), floor_i64(next.y), floor_i64(next.z))
+    detonate_step(mut proj, next, rules.sam_power, blocks, 0, false, 0.0f32)
+}
+
+pub fn Projectile.step_orbital(mut proj: Projectile, entities: [ProjEntity], rules: Rules) -> OrbitalStep {
+    proj.age += 1
+    if proj.age > rules.orbital_hold {
+        proj.y += orbital_speed_at(rules, proj.age)
+    }
+    let mask: u64 = 0
+    let count: u32 = 0
+    if proj.age < rules.orbital_burn_age {
+        let min_x = proj.x - rules.orbital_burn_inflate
+        let max_x = proj.x + rules.orbital_burn_inflate
+        let min_z = proj.z - rules.orbital_burn_inflate
+        let max_z = proj.z + rules.orbital_burn_inflate
+        let min_y = proj.y - rules.orbital_burn_y_min
+        let max_y = proj.y + rules.orbital_burn_y_max
+        for index in 0..entities.len() {
+            if index >= 64 { break }
+            let entity = entities[index]
+            if entity.alive && entity.max_x >= min_x && entity.min_x <= max_x && entity.max_z >= min_z && entity.min_z <= max_z
+                && entity.max_y >= min_y && entity.min_y <= max_y {
+                mask = mask | (1u64 << index)
+                count += 1
+            }
+        }
+    }
+    let orbit = proj.y >= proj.ceiling
+    if orbit { proj.active = false }
+    OrbitalStep { orbit: orbit, burn_mask: mask, burn_count: count }
+}
+
+// FragGrenadeEntity.onHit reflection on a block face.
+pub fn grenade_bounce(vel: Vec3, normal: Vec3, vertical_axis: bool, rules: Rules) -> Vec3 {
+    let dot = vec_dot(vel, normal)
+    let reflected = vec_scale(vec_sub(vel, vec_scale(normal, 2.0 * dot)), rules.frag_bounce)
+    if vertical_axis && abs_f64(reflected.y) < rules.frag_bounce_y_eps {
+        return Vec3 { x: reflected.x * rules.frag_vertical_scale, y: 0.0, z: reflected.z * rules.frag_vertical_scale }
+    }
+    reflected
+}
+
+pub fn abs_f64(value: f64) -> f64 {
+    if value < 0.0 { -value } else { value }
+}
+
+// Vanilla ThrowableProjectile.tick plus the subclass fuse/burst checks: hit test, bounce or
+// burst, drag, gravity, move.
+pub fn Projectile.step_grenade_flight(mut proj: Projectile, rules: Rules, config: ProjConfig, in_water: bool, entities: [ProjEntity], clip: (Vec3, Vec3) -> BlockHit, protected: (i64, i64, i64) -> bool) -> ProjStep {
+    if !proj.active { return proj_empty() }
+    proj.age += 1
+    let old = vec3(proj.x, proj.y, proj.z)
+    let delta = vec3(proj.vx, proj.vy, proj.vz)
+    let to = vec_add(old, delta)
+    let block = clip(old, to)
+    let stop = if block.hit { block_hit_pos(block) } else { to }
+    let width = if proj.kind == PROJ_FRAG { rules.frag_width } else { rules.g40_width }
+    let min_x = old.x - width / 2.0
+    let max_x = old.x + width / 2.0
+    let min_y = old.y
+    let max_y = old.y + width
+    let min_z = old.z - width / 2.0
+    let max_z = old.z + width / 2.0
+    if delta.x < 0.0 { min_x += delta.x } else { max_x += delta.x }
+    if delta.y < 0.0 { min_y += delta.y } else { max_y += delta.y }
+    if delta.z < 0.0 { min_z += delta.z } else { max_z += delta.z }
+    min_x -= rules.throw_entity_inflate
+    min_y -= rules.throw_entity_inflate
+    min_z -= rules.throw_entity_inflate
+    max_x += rules.throw_entity_inflate
+    max_y += rules.throw_entity_inflate
+    max_z += rules.throw_entity_inflate
+    let pick_inflate = rules.throw_pick_inflate.to_f64()
+    let hit_entity: u64 = 0
+    let best_dist = 1.0e300
+    for index in 0..entities.len() {
+        let entity = entities[index]
+        if !entity.alive || !entity.pickable { continue }
+        if entity.max_x < min_x || entity.min_x > max_x || entity.max_y < min_y || entity.min_y > max_y
+            || entity.max_z < min_z || entity.min_z > max_z {
+            continue
+        }
+        let ebox = ClipBox {
+            min_x: entity.min_x - pick_inflate, min_y: entity.min_y - pick_inflate, min_z: entity.min_z - pick_inflate,
+            max_x: entity.max_x + pick_inflate, max_y: entity.max_y + pick_inflate, max_z: entity.max_z + pick_inflate,
+        }
+        let clipped = aabb_clip(ebox, old, stop)
+        if clipped.hit {
+            let point = clip_point_at(old, stop, clipped.t)
+            let dist = vec_dist_sqr(old, point)
+            if dist < best_dist {
+                best_dist = dist
+                hit_entity = entity.id
+            }
+        }
+    }
+    let det = false
+    let det_x = 0.0
+    let det_y = 0.0
+    let det_z = 0.0
+    let det_power = 0.0f32
+    let det_blocks = false
+    let hit_block_kind = 0u8 // 0 none, 1 block, 2 entity
+    if hit_entity != 0 {
+        hit_block_kind = 2
+    } else if block.hit {
+        hit_block_kind = 1
+    }
+    let vel_after = delta
+    if hit_block_kind != 0 && proj.kind == PROJ_G40 {
+        det = true
+        det_x = old.x
+        det_y = old.y + rules.g40_burst_y
+        det_z = old.z
+        det_power = rules.g40_power
+        det_blocks = config.grenade_block_damage && !protected(floor_i64(old.x), floor_i64(old.y), floor_i64(old.z))
+        proj.active = false
+    } else if hit_block_kind == 1 && proj.kind == PROJ_FRAG {
+        let normal = block_hit_normal(block)
+        let vertical = normal.x == 0.0 && normal.z == 0.0
+        vel_after = grenade_bounce(delta, normal, vertical, rules)
+    }
+    let next_x = proj.x + vel_after.x
+    let next_y = proj.y + vel_after.y
+    let next_z = proj.z + vel_after.z
+    let drag = if in_water { rules.throw_water_drag.to_f64() } else { rules.throw_air_drag.to_f64() }
+    let gravity = if proj.kind == PROJ_FRAG { rules.throw_frag_gravity } else { rules.throw_g40_gravity }
+    let new_vel = vec_add3(vec_scale(vel_after, drag), 0.0, -gravity, 0.0)
+    proj.vx = new_vel.x
+    proj.vy = new_vel.y
+    proj.vz = new_vel.z
+    proj.x = next_x
+    proj.y = next_y
+    proj.z = next_z
+    if proj.kind == PROJ_FRAG {
+        proj.fuse -= 1
+        if proj.fuse <= 0 {
+            det = true
+            det_x = next_x
+            det_y = next_y + 0.2
+            det_z = next_z
+            det_power = rules.frag_power
+            det_blocks = config.grenade_block_damage && !protected(floor_i64(next_x), floor_i64(next_y), floor_i64(next_z))
+            proj.active = false
+        }
+    } else if proj.kind == PROJ_G40 && !det && proj.age > rules.g40_life {
+        det = true
+        det_x = next_x
+        det_y = next_y + rules.g40_burst_y
+        det_z = next_z
+        det_power = rules.g40_power
+        det_blocks = config.grenade_block_damage && !protected(floor_i64(next_x), floor_i64(next_y), floor_i64(next_z))
+        proj.active = false
+    }
+    ProjStep {
+        moved: true, x: next_x, y: next_y, z: next_z,
+        detonated: det, det_x: det_x, det_y: det_y, det_z: det_z,
+        power: det_power, blocks: det_blocks, hit_entity: hit_entity, vehicle_hit: false, vehicle_damage: 0.0f32,
+        bounced: hit_block_kind == 1 && proj.kind == PROJ_FRAG,
+    }
+}
+
+pub struct OrbitOutcome {
+    pub perk: str
+    pub added_perk: bool
+    pub sync: bool
+    pub sync_perks: Vec<str>
+    pub message: str
+    pub orbited: bool
+}
+
+pub fn Fight.finish_orbital(mut fight: Fight, owner: u64, payload_id: str, payload_name: str, player_online: bool) -> OrbitOutcome {
+    let has_payload = !payload_id.is_empty()
+    let perk = if has_payload { fight.t.orbit_perk(payload_id) } else { "" }
+    let added = false
+    let sync = false
+    let sync_perks: Vec<str> = []
+    if owner != 0 && !perk.is_empty() {
+        let before = fight.perk_has(owner, perk)
+        fight.perk_add(owner, perk)
+        added = !before
+        if player_online {
+            sync = true
+            sync_perks = fight.perk_list(owner)
+        }
+    }
+    let message = ""
+    let orbited = false
+    if player_online {
+        if !has_payload {
+            message = fight.t.message("orbit_no_payload")
+        } else {
+            let text = fight.t.message("orbit_reached_prefix")
+            text.push(payload_name)
+            text.push(fight.t.message("orbit_deployed_suffix"))
+            if !perk.is_empty() {
+                text.push(fight.t.message("orbit_perk_prefix"))
+                text.push(perk)
+                text.push(fight.t.message("orbit_perk_suffix"))
+            }
+            message = text
+            orbited = true
+        }
+    }
+    OrbitOutcome { perk: perk, added_perk: added, sync: sync, sync_perks: sync_perks, message: message, orbited: orbited }
+}
+
+pub struct LaunchOutcome {
+    pub fired: bool
+    pub consumed: bool
+    pub message: str
+    pub cooldown_until: i64
+    pub spawn_kind: u8
+    pub spawn_pos: Vec3
+    pub spawn_vel: Vec3
+    pub target_id: u64
+    pub sam_state_packet: bool
+    pub sam_packet_target: i32
+    pub sam_packet_prog: i32
+    pub shot_packet: bool
+    pub reload_fx: i64
+}
+
+pub fn launch_empty() -> LaunchOutcome {
+    LaunchOutcome {
+        fired: false, consumed: false, message: "", cooldown_until: 0, spawn_kind: 0,
+        spawn_pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        spawn_vel: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        target_id: 0, sam_state_packet: false, sam_packet_target: 0, sam_packet_prog: 0,
+        shot_packet: false, reload_fx: -1,
+    }
+}
+
+pub fn Fight.rpg_fire(mut fight: Fight, player: u64, now: i64, eye: Vec3, look: Vec3, ammo_count: i64, creative: bool) -> LaunchOutcome {
+    let idx = fight.player_slot(player)
+    let out = launch_empty()
+    let existing = fight.players[idx].rpg_cd_until
+    out.cooldown_until = existing
+    if existing > now { return out }
+    if ammo_count <= 0 && !creative {
+        out.message = fight.t.message("rpg_no_rockets")
+        return out
+    }
+    let rules = fight.t.rules
+    let right = vec_norm(vec_cross(look, vec3(0.0, 1.0, 0.0)))
+    let pos = vec_add3(vec_add3(vec_add(eye, vec_scale(look, rules.rpg_launch_fwd)), right.x * rules.rpg_launch_right, right.y * rules.rpg_launch_right, right.z * rules.rpg_launch_right), 0.0, rules.rpg_launch_y, 0.0)
+    let vel = vec_scale(vec_norm(look), rules.rpg_speed.to_f64())
+    let end = now + rules.rpg_reload
+    fight.players[idx].rpg_cd_until = end
+    out.fired = true
+    out.consumed = !creative
+    out.cooldown_until = end
+    out.spawn_kind = PROJ_RPG
+    out.spawn_pos = pos
+    out.spawn_vel = vel
+    out.target_id = player
+    out.shot_packet = true
+    out.reload_fx = rules.rpg_reload
+    out
+}
+
+pub fn Fight.sam_fire(mut fight: Fight, player: u64, now: i64, eye: Vec3, look: Vec3, ammo_count: i64, creative: bool) -> LaunchOutcome {
+    let idx = fight.player_slot(player)
+    let out = launch_empty()
+    let existing = fight.players[idx].sam_cd_until
+    out.cooldown_until = existing
+    if existing > now { return out }
+    let rules = fight.t.rules
+    if !fight.players[idx].sam_lock_present || fight.players[idx].sam_lock_ticks < rules.sam_lock_ticks {
+        out.message = fight.t.message("sam_no_lock")
+        let end = now + 10
+        fight.players[idx].sam_cd_until = end
+        out.cooldown_until = end
+        return out
+    }
+    if ammo_count <= 0 && !creative {
+        out.message = fight.t.message("sam_no_missiles")
+        return out
+    }
+    let right = vec_norm(vec_cross(look, vec3(0.0, 1.0, 0.0)))
+    let pos = vec_add3(vec_add3(vec_add(eye, vec_scale(look, rules.sam_launch_fwd)), right.x * rules.sam_launch_right, right.y * rules.sam_launch_right, right.z * rules.sam_launch_right), 0.0, rules.sam_launch_y, 0.0)
+    let dir = vec_norm(vec_add3(look, 0.0, rules.sam_launch_look_up, 0.0))
+    let dir2 = vec_norm(dir)
+    let vel = vec_scale(dir2, rules.sam_launch_speed)
+    let target = fight.players[idx].sam_lock_target
+    let was_shown = fight.players[idx].sam_lock_shown
+    fight.players[idx].sam_cd_until = now + rules.sam_reload
+    fight.players[idx].sam_lock_present = false
+    fight.players[idx].sam_lock_target = 0
+    fight.players[idx].sam_lock_ticks = 0
+    fight.players[idx].sam_lock_shown = false
+    out.fired = true
+    out.consumed = !creative
+    out.cooldown_until = now + rules.sam_reload
+    out.spawn_kind = PROJ_SAM
+    out.spawn_pos = pos
+    out.spawn_vel = vel
+    out.target_id = target
+    out.sam_state_packet = was_shown
+    out.sam_packet_target = -1
+    out.sam_packet_prog = 0
+    out.shot_packet = true
+    out.reload_fx = rules.sam_reload
+    out
+}
+
+pub fn Fight.frag_use(mut fight: Fight, player: u64, now: i64, x: f64, eye_y: f64, z: f64, x_rot: f32, y_rot: f32, creative: bool, seed: i64) -> LaunchOutcome {
+    let idx = fight.player_slot(player)
+    let rules = fight.t.rules
+    let rng = LegacyRng.from_i64(seed)
+    let vel = shoot_from_rotation(fight.t.mth, x_rot, y_rot, rules.frag_pitch_offset, rules.frag_velocity, rules.frag_inaccuracy, mut rng)
+    let end = now + rules.frag_item_cooldown
+    fight.players[idx].frag_cd_until = end
+    let out = launch_empty()
+    out.fired = true
+    out.consumed = !creative
+    out.cooldown_until = end
+    out.spawn_kind = PROJ_FRAG
+    out.spawn_pos = Vec3 { x: x, y: eye_y - rules.throw_eye_sub.to_f64(), z: z }
+    out.spawn_vel = vel
+    out
+}
+
+@derive(Copy)
+pub struct SamTarget {
+    pub id: u64
+    pub min_x: f64
+    pub min_y: f64
+    pub min_z: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub max_z: f64
+    pub aircraft: bool
+}
+
+@derive(Copy)
+pub struct SamLockOutcome {
+    pub packet: bool
+    pub packet_target: i32
+    pub packet_prog: i32
+    pub lock_present: bool
+    pub lock_target: u64
+    pub lock_ticks: i64
+    pub locked: bool
+}
+
+pub fn Fight.sam_lock_step(mut fight: Fight, player: u64, eye: Vec3, look: Vec3, root_vehicle: u64, targets: [SamTarget], clip: (Vec3, Vec3) -> BlockHit) -> SamLockOutcome {
+    let idx = fight.player_slot(player)
+    let rules = fight.t.rules
+    let best_index: i64 = -1
+    let best_dot = rules.sam_cone
+    for t in 0..targets.len() {
+        let target = targets[t]
+        if !target.aircraft || target.id == root_vehicle { continue }
+        let center = box_center(ClipBox { min_x: target.min_x, min_y: target.min_y, min_z: target.min_z, max_x: target.max_x, max_y: target.max_y, max_z: target.max_z })
+        let d = vec_sub(center, eye)
+        let dist = vec_len(d)
+        if dist < 10.0 || dist > rules.sam_range.to_f64() { continue }
+        let dot = vec_dot(vec_scale(d, 1.0 / dist), look)
+        if dot < best_dot { continue }
+        if clip(eye, center).hit { continue }
+        best_index = t.to_i64()
+        best_dot = dot
+    }
+    let out = SamLockOutcome {
+        packet: false, packet_target: 0, packet_prog: 0,
+        lock_present: fight.players[idx].sam_lock_present,
+        lock_target: fight.players[idx].sam_lock_target,
+        lock_ticks: fight.players[idx].sam_lock_ticks,
+        locked: fight.players[idx].sam_lock_present && fight.players[idx].sam_lock_ticks >= rules.sam_lock_ticks,
+    }
+    if best_index < 0 {
+        let old_present = fight.players[idx].sam_lock_present
+        let old_shown = fight.players[idx].sam_lock_shown
+        if old_present {
+            fight.players[idx].sam_lock_present = false
+            fight.players[idx].sam_lock_target = 0
+            fight.players[idx].sam_lock_ticks = 0
+            fight.players[idx].sam_lock_shown = false
+            if old_shown {
+                out.packet = true
+                out.packet_target = -1
+                out.packet_prog = 0
+            }
+        }
+        out.lock_present = false
+        out.lock_target = 0
+        out.lock_ticks = 0
+        out.locked = false
+        return out
+    }
+    let winner = targets[best_index.to_u64()]
+    let old_present = fight.players[idx].sam_lock_present
+    let old_target = fight.players[idx].sam_lock_target
+    let old_ticks = fight.players[idx].sam_lock_ticks
+    let ticks = if old_present && old_target == winner.id {
+        let next = old_ticks + rules.sam_step
+        if next < rules.sam_lock_ticks { next } else { rules.sam_lock_ticks }
+    } else { 0 }
+    fight.players[idx].sam_lock_present = true
+    fight.players[idx].sam_lock_target = winner.id
+    fight.players[idx].sam_lock_ticks = ticks
+    fight.players[idx].sam_lock_shown = true
+    out.packet = true
+    out.packet_target = winner.id.to_i32()
+    out.packet_prog = ticks.to_i32()
+    out.lock_present = true
+    out.lock_target = winner.id
+    out.lock_ticks = ticks
+    out.locked = ticks >= rules.sam_lock_ticks
+    out
+}

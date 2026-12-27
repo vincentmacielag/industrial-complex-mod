@@ -1,0 +1,976 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Sites app: whole campuses built by a crew, step by step. What is done when and for how much is ic_build's; here it
+// meets the land, the money and the blocks. Buildings go up as jobs of the builder firms.
+
+const CAMPUS_SAVE: u16 = 1
+const SITES: u32 = 0
+const SITE_NEW: u32 = 1
+const SITE_ORDER: u32 = 2
+const SEA: i64 = 63
+/// Orders whose crews work at the same time, and how long one that waits is left alone.
+const CREWS: u64 = 2
+const RETRY_TICKS: u64 = 600
+const STEP_OFF_TICKS: u64 = 20
+const BLOCKS_A_TICK: u64 = 200
+const MEASURED_A_TICK: i64 = 2048
+const MEN: u64 = 3
+const MEN_SEEN: i64 = 96
+const FORT_BUSY: str = "The defense builders have not finished on this ground. Wait for them, or cancel that order first."
+const NOT_OPEN: str = "That order is not open."
+const NOT_RUNNING: str = "That order is not running."
+
+/// A building before its crew starts. `job` is written once the survey is through, and then sifted.
+struct Raising { slot: u64, survey: ic_build.Survey, through: bool, job: ic_build.Job, sifting: ic_build.Sifting }
+
+/// What is worked out again after a load: where a crew is, and what it waits for.
+struct Gang {
+    order: u64
+    logs: Set<u64>
+    /// The columns of the ground slot `on`.
+    on: Option<u64>
+    columns: Vec<(i64, i64)>
+    /// How many of them are joined to what stands beside them, and the blocks of the gate met on the way.
+    tied: u64
+    gates: Vec<ic_build.GateBlock>
+    /// What was laid on the ground kept for an add-on, while that is cleared.
+    spare: Option<ic_build.Plan>
+    /// A plan whose design is being numbered, and a building whose ground is measured: one of each or none.
+    sketches: Vec<ic_build.Sketch>
+    raising: Vec<Raising>
+    sleep: u64
+    /// By slot: when to look again.
+    retry: Map<u64, u64>
+    at: Option<ic_build.Place>
+}
+
+pub struct Campus {
+    pub layouts: Vec<ic_build.Layout>
+    pub orders: Vec<ic_build.Order>
+    next: u64
+    drafts: Vec<(u32, ic_build.Draft)>
+    gangs: Vec<Gang>
+    sense: ic_build.Sense
+    /// The game's numbers for ic_build.STUFF.
+    stuff: Vec<u32>
+    men: bool
+    pub equip: Fitters
+    launches: Vec<LaunchDesk>
+    /// The spots each player was told of.
+    marked: Vec<(u32, Vec<FloorMark>)>
+    companies: Vec<CompanySite>
+}
+
+fn Campus.new() -> Campus {
+    Campus { layouts: ic_build.read_layouts(campuses_tsv()), orders: [], next: 1, drafts: [], gangs: [], sense: ic_build.Sense { bits: Map.new() }, stuff: [],
+        men: false, equip: Fitters.new(), launches: [], marked: [], companies: [] }
+}
+
+fn Campus.order(c: Campus, id: i64) -> Option<u64> { ic_build.index_by(c.orders, { o => o.id.to_i64() == id }) }
+
+fn Campus.gang(mut c: Campus, i: u64) -> u64 {
+    let id = c.orders[i].id
+    if ic_build.index_by(c.gangs, { k => k.order == id }) is .Some(k) { return k }
+    let logs: Set<u64> = Set.new()
+    for key in c.orders[i].logs { let _ = logs.insert(key) }
+    c.gangs.push(Gang { order: id, logs: logs, on: .None, columns: [], tied: 0, gates: [], spare: .None, sketches: [], raising: [], sleep: 0, retry: Map.new(), at: .None })
+    c.gangs.len() - 1
+}
+
+// ---- the ground as this crew sees it ----
+
+const PLANTS: [str; 14] = ["cactus", "sugar_cane", "bamboo", "bamboo_sapling", "brown_mushroom", "red_mushroom", "brown_mushroom_block", "red_mushroom_block",
+    "mushroom_stem", "moss_carpet", "lily_pad", "kelp", "kelp_plant", "sweet_berry_bush"]
+const EARTHS: [str; 25] = ["ice", "packed_ice", "blue_ice", "frosted_ice", "brittle_ice", "sandstone", "red_sandstone", "clay", "calcite", "dripstone_block", "pointed_dripstone", "smooth_basalt", "obsidian", "terracotta",
+    "white_terracotta", "orange_terracotta", "yellow_terracotta", "brown_terracotta", "red_terracotta", "light_gray_terracotta", "pumpkin", "melon", "bee_nest", "cobweb", "gravel"]
+const LAID: [str; 5] = ["gray_concrete", "light_gray_concrete", "white_concrete", "yellow_concrete", "smooth_stone"]
+/// What else a dock's deck is made of.
+const DECK: [str; 1] = ["black_concrete"]
+// "minecraft:dirt" has no grass, mud or moss in it, and "minecraft:ice" has bricks.
+const SITE_TAGS: [(str, u32); 9] = [("minecraft:flowers", ic_build.SOFT), ("minecraft:saplings", ic_build.SOFT), ("minecraft:snow", ic_build.SOFT),
+    ("minecraft:overworld_natural_logs", ic_build.WILD_LOG), ("minecraft:base_stone_overworld", ic_build.EARTH), ("minecraft:substrate_overworld", ic_build.EARTH),
+    ("minecraft:sand", ic_build.EARTH), ("c:ores", ic_build.EARTH), ("c:gravels", ic_build.EARTH)]
+
+fn site_bits(state: u32) -> u32 needs { marrow.Data, marrow.WorldRead } {
+    let out = crew_bits(state)
+    let m = ic_host.matter(state)
+    if out & ic_build.HOLDS != 0 || state == ic_host.UNLOADED { return out }
+    if m.fluid { out |= ic_build.FLUID }
+    if out & (ic_build.AIR | ic_build.LOOSE | ic_build.WILD_LEAVES) != 0 { out |= ic_build.SOFT }
+    let block = bare_block(ic_host.state_name(state))
+    for (tag, bit) in SITE_TAGS { if ic_host.has_tag(block, tag) { out |= bit } }
+    for (list, bit) in [(PLANTS.to_vec(), ic_build.SOFT), (EARTHS.to_vec(), ic_build.EARTH), (LAID.to_vec(), ic_build.LAID), (DECK.to_vec(), ic_build.DECK)] {
+        if list.any({ id => block == "minecraft:$id" }) { out |= bit }
+    }
+    out
+}
+
+/// The highest block of a column, leaves and water too.
+fn site_top(x: i64, z: i64) -> i64 needs { marrow.WorldRead } {
+    let y = marrow.WorldRead.heightmap_y(0, marrow.HEIGHTMAP_WORLD_SURFACE, x.to_i32(), z.to_i32()) ?? WORLD_BOTTOM.to_i32()
+    // Some hosts name the first free place above it.
+    (if ic_host.get_block(0, x.to_i32(), y, z.to_i32()) == 0 { y - 1 } else { y }).to_i64()
+}
+
+layer Ground.Site: ic_build.Ground needs { marrow.Data, marrow.WorldRead } {
+    fn state(at: ic_build.Place) -> u32 { state_at(at) }
+    fn states(low: ic_build.Place, wide: i64, tall: i64, deep: i64) -> Vec<u32> { states_of(low, wide, tall, deep) }
+    fn bits(state: u32) -> u32 { site_bits(state) }
+    fn number(name: str) -> u32 { crew_number(name) }
+    fn top(x: i64, z: i64) -> i64 { site_top(x, z) }
+    fn label(state: u32) -> str { ic_site.nation_name(ic_site.state_block(ic_host.state_name(state))) }
+    fn block(state: u32) -> str { bare_block(ic_host.state_name(state)) }
+}
+
+/// The same world without anything in the way: a job planned on it has every change, and the order then sifts them.
+layer Ground.Bare: ic_build.Ground needs { marrow.WorldRead } {
+    fn state(at: ic_build.Place) -> u32 { state_at(at) }
+    fn states(low: ic_build.Place, wide: i64, tall: i64, deep: i64) -> Vec<u32> { states_of(low, wide, tall, deep) }
+    fn bits(state: u32) -> u32 {
+        let m = ic_host.matter(state)
+        if m.air { ic_build.AIR | ic_build.LOOSE } else if m.loose { ic_build.LOOSE } else { ic_build.SOIL }
+    }
+    fn number(name: str) -> u32 { crew_number(name) }
+    fn top(x: i64, z: i64) -> i64 { site_top(x, z) }
+    fn label(_state: u32) -> str { "" }
+    fn block(state: u32) -> str { bare_block(ic_host.state_name(state)) }
+}
+
+/// Asks for the chunks under a piece of ground and tells whether all are here. Who works there asks in every tick, which counts once a second.
+fn Campus.hold(_c: Campus, a: ic_site.Area, now: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let all = true
+    for cx in (a.x0 >> 4).to_i32()..(a.x1 >> 4).to_i32() + 1 {
+        for cz in (a.z0 >> 4).to_i32()..(a.z1 >> 4).to_i32() + 1 {
+            let here = ic_host.is_loaded(0, cx << 4, cz << 4)
+            if !here || now % 20 == 0 { ic_host.keep_chunk(0, cx, cz) }
+            if !here { all = false }
+        }
+    }
+    all
+}
+
+fn column_area(x: i64, z: i64) -> ic_site.Area { ic_site.Area { x0: x, z0: z, x1: x, z1: z } }
+
+// ---- whose it is ----
+
+fn company_id(g: Game, key: u64) -> str { if g.trade.market.payer(key) is .Some(at) { g.trade.market.biz.list[at].id.clone() } else { "" } }
+
+fn is_member(g: Game, company: str, key: u64) -> bool {
+    if g.trade.market.biz_find(company) is .Some(at) { g.trade.market.biz.list[at].role(key) >= 0 } else { false }
+}
+
+fn may_manage(g: Game, o: ic_build.Order, key: u64) -> bool { key == o.owner || o.company != "" && is_member(g, o.company, key) }
+
+/// Whoever owns the land also sees an open order on it, and may cancel it.
+fn may_see(g: Game, o: ic_build.Order, key: u64) -> bool {
+    if may_manage(g, o, key) { return true }
+    if !o.is_open() { return false }
+    let .Some(d) = g.realty.land.deed(o.deed) else { return false }
+    g.realty.land.deeds[d].owner.key == key || who_of(g, key).boss_of.contains(g.realty.land.deeds[d].company)
+}
+
+fn still_owns(g: Game, o: ic_build.Order) -> bool {
+    let .Some(d) = g.realty.land.deed(o.deed) else { return false }
+    g.realty.land.deeds[d].shared_with(who_of(g, o.owner)) || o.company != "" && g.realty.land.deeds[d].company == o.company
+}
+
+/// Bought lots have buildings of their own, and oil plots their refinery, all but the docks.
+fn plots_of(g: Game, key: u64) -> Vec<ic_build.Plot> {
+    let who = who_of(g, key)
+    let out: Vec<ic_build.Plot> = []
+    for d in g.realty.land.deeds {
+        if !d.shared_with(who) { continue }
+        let dock = if g.realty.land.lot(d) is .Some(i) { g.realty.land.lots[i].kind == "drydock" } else { false }
+        if dock || !(d.what is .Lot { .. } || d.what is .Oil { .. }) { out.push(ic_build.Plot { deed: d.id, area: d.area, dock: dock }) }
+    }
+    out
+}
+
+/// Gives money back to the account that paid, and to the owner when that company is gone. A loan takes its part of what the owner gets.
+fn pay_back(mut g: Game, owner: u64, company: str, amount: i64, why: str) {
+    if amount <= 0 { return }
+    let day = g.trade.market.now / DAY
+    if g.trade.market.biz_find(company) is .Some(at) { g.trade.market.biz_income(at, owner, amount, why, day) } else { g.trade.market.pay(owner, amount, why, day) }
+}
+
+fn site_refund(mut g: Game, i: u64, amount: i64, why: str) {
+    let (owner, company) = (g.campus.orders[i].owner, g.campus.orders[i].company.clone())
+    pay_back(mut g, owner, company, amount, why)
+}
+
+fn site_news(mut g: Game, i: u64, text: str) { g.trade.market.tell(g.campus.orders[i].owner, "[Builders] $text") }
+
+/// Keeps the order's one sentence; the owner hears a new one once.
+fn wait_for(mut g: Game, i: u64, why: str, aloud: bool) {
+    if g.campus.orders[i].waiting == why { return }
+    g.campus.orders[i].waiting = why.clone()
+    if aloud { site_news(mut g, i, why) }
+}
+
+fn list_price(m: ic_market.Market, piece: str) -> Option<i64> {
+    if !ic_build.is_block(piece) { return .None }
+    if m.good(piece["indcomplex:".len()..piece.len()]) is .Some(at) { .Some(m.p.goods[at].base) } else { .None }
+}
+
+fn is_built(jobs: Vec<ic_build.Job>, a: ic_site.Area) -> bool { jobs.any { j => j.area.meets(a) } }
+
+// ---- the player's side ----
+
+const ORDER_THERE: str = "There is already a build order on this land. Cancel it first, or let it finish."
+const SURVEYING: str = "The builders are surveying the ground. No block changes and no money is taken until you confirm."
+
+fn order_wish(g: Game, key: u64, plot: ic_build.Plot, firm: u64, front: i64, look: i64) -> ic_build.Wish {
+    ic_build.Wish { id: g.campus.next, owner: key, firm: firm, deed: plot.deed, land: plot.area, front: front, look: look, dock: plot.dock }
+}
+
+/// A layout on that land, or what speaks against it.
+fn layout_made(mut g: Game, layout: u64, wish: ic_build.Wish) -> Result<ic_build.Order, str> {
+    let (mx, mz) = wish.land.middle()
+    let nation = nation_at(mut g, 0, mx, mz)
+    g.build.firms.book.layout_order(g.campus.layouts[layout], wish, nation, { piece => list_price(g.trade.market, piece) }, { a => is_built(g.build.firms.jobs, a) })
+}
+
+fn site_survey(mut g: Game, player: u32, key: u64, d: ic_build.Draft) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let plots = plots_of(g, key)
+    let firms = g.build.firms.book.site_firms()
+    if plots.is_empty() || firms.is_empty() { return "That is not your land." }
+    let plot = plots[d.land % plots.len()]
+    if g.campus.orders.any({ o => o.is_open() && o.deed == plot.deed }) { return ORDER_THERE }
+    let wish = order_wish(g, key, plot, firms[d.firm % firms.len()], d.front, d.look_number(g.build.firms.book, g.campus.layouts))
+    let made = match d.choice(g.campus.layouts) {
+        .Whole { layout } => layout_made(mut g, layout, wish),
+        .Single { piece } => {
+            let .Some((dim, px, _, pz, _)) = ic_host.server_player_pose(player) else { return "" }
+            if dim != 0 { return "Builders only work in the overworld. Go to your land first." }
+            let (x, z) = (whole(px), whole(pz))
+            if !plot.area.has(x, z) { return "Stand on your ${plot.name().lower()} where you want the building, then press again." }
+            let (mx, mz) = plot.area.middle()
+            let nation = nation_at(mut g, 0, mx, mz)
+            g.build.firms.book.single_order(piece, wish, x, z, nation, { a => is_built(g.build.firms.jobs, a) })
+        },
+    }
+    let why = match made { .Err(no) => no.clone(), .Ok(order) => file_order(mut g, order.clone()) }
+    if why != "" { return why }
+    let o = g.campus.orders[g.campus.orders.len() - 1]
+    let (id, note) = (o.id, o.note.clone())
+    g.turn(player, sites_view(SITE_ORDER, id.to_i64()))
+    "$SURVEYING $note".trim().clone()
+}
+
+/// Puts a new order on the books, "" when nothing is in its way.
+fn file_order(mut g: Game, move o: ic_build.Order) -> str {
+    if g.build.firms.jobs.any({ j => !j.done && j.area.meets(o.area) }) { return FORT_BUSY }
+    g.campus.next += 1
+    g.campus.orders.push(o)
+    ""
+}
+
+fn site_confirm(mut g: Game, key: u64, i: u64, remove_tall: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.campus.orders[i].is_open() || !may_manage(g, g.campus.orders[i], key) { return NOT_OPEN }
+    if g.campus.orders[i].phase == .Survey { return "Waiting: the survey is not finished yet." }
+    if g.campus.orders[i].phase != .Review { return "This order is already confirmed." }
+    if !g.campus.orders[i].seen { return "Waiting: open Sites on your tablet and look at what gets removed, then press Confirm there." }
+    if !still_owns(g, g.campus.orders[i]) { return "That is not your land any more. Press Cancel." }
+    let area = g.campus.orders[i].area
+    if g.build.firms.jobs.any({ j => !j.done && j.area.meets(area) }) { return FORT_BUSY }
+    let (id, take, total) = (g.campus.orders[i].id, g.campus.orders[i].deposit(), g.campus.orders[i].total)
+    if !g.trade.market.charge(key, take, "Builders: deposit for order $id", g.trade.market.now / DAY) { return "You need ${ic_core.money(take)} for the deposit." }
+    let company = company_id(g, key)
+    g.campus.orders[i].owner = key
+    g.campus.orders[i].confirm(company, remove_tall)
+    "Confirmed. ${ic_core.money(take)} is in the site account. ${ic_core.money(total - take)} more is needed for the whole order."
+}
+
+/// `amount` 0 pays what the next stage lacks, less than that everything.
+fn site_pay(mut g: Game, key: u64, i: u64, amount: i64) -> str {
+    let o = g.campus.orders[i]
+    if o.phase != .Active || !may_manage(g, o, key) { return NOT_RUNNING }
+    let need = o.still_needed()
+    let pay = if amount == 0 { std.num.min(o.next_needed(), need) } else { need }
+    if pay <= 0 { return if amount == 0 { "The next stage is paid for already." } else { "The whole order is paid for already." } }
+    let (id, company) = (o.id, o.company.clone())
+    if !pays_the_same(g, o, key) {
+        let by = if g.trade.market.biz_find(company) is .Some(at) { "by ${g.trade.market.biz.list[at].name}" } else { "from your own account" }
+        return "This order was paid $by. Switch to paying that way, then press again."
+    }
+    if !g.trade.market.charge(key, pay, "Builders: site account of order $id", g.trade.market.now / DAY) { return "You need ${ic_core.money(pay)}." }
+    g.campus.orders[i].account += pay
+    g.campus.orders[i].waiting = ""
+    let k = g.campus.gang(i)
+    g.campus.gangs[k].sleep = 0
+    "Paid ${ic_core.money(pay)} into the site account. It now holds ${ic_core.money(g.campus.orders[i].account)}."
+}
+
+fn site_skip(mut g: Game, key: u64, i: u64, slot: u64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.campus.orders[i].phase != .Active || !may_manage(g, g.campus.orders[i], key) || slot >= g.campus.orders[i].slots.len() { return NOT_RUNNING }
+    if !g.campus.orders[i].slots[slot].step.is_piece() { return "Only a building can be skipped." }
+    if g.campus.orders[i].slots[slot].is_over() { return "That part is finished already." }
+    catch_up(mut g, i)
+    let back = g.campus.orders[i].skip(slot)
+    drop_jobs(mut g, i)
+    let id = g.campus.orders[i].id
+    site_refund(mut g, i, back, "Builders: skipped part of order $id")
+    let k = g.campus.gang(i)
+    g.campus.gangs[k].sleep = 0
+    if back > 0 { "Left out. ${ic_core.money(back)} went back to the account that paid." } else { "Left out. Its money is not taken." }
+}
+
+fn site_drop(mut g: Game, key: u64, i: u64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if !g.campus.orders[i].is_open() || !may_see(g, g.campus.orders[i], key) { return NOT_OPEN }
+    if g.campus.orders[i].phase != .Active {
+        let _ = g.campus.orders.try_remove(i)
+        return "The order is dropped. No money was taken and no block was changed."
+    }
+    catch_up(mut g, i)
+    let back = g.campus.orders[i].cancel()
+    drop_jobs(mut g, i)
+    let id = g.campus.orders[i].id
+    site_refund(mut g, i, back, "Builders: order $id cancelled")
+    "Cancelled. ${ic_core.money(back)} went back to the account that paid. What is built stays."
+}
+
+/// What its crews have built up to now, which is not paid back.
+fn catch_up(mut g: Game, i: u64) {
+    for s in 0..g.campus.orders[i].slots.len() {
+        let slot = g.campus.orders[i].slots[s]
+        if slot.job == 0 || slot.is_over() { continue }
+        let .Some(k) = ic_build.index_by(g.build.firms.jobs, { j => j.id == slot.job }) else { continue }
+        if g.build.firms.jobs[k].done { finish_piece(mut g, i, s, k) } else { g.campus.orders[i].slots[s].cursor = g.build.firms.jobs[k].next.to_i64() }
+    }
+}
+
+/// Takes the crew off the buildings an order does not go on with.
+fn drop_jobs(mut g: Game, i: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let running = g.campus.orders[i].phase == .Active
+    let k = g.campus.gang(i)
+    g.campus.gangs[k].raising = []
+    for s in 0..g.campus.orders[i].slots.len() {
+        let slot = g.campus.orders[i].slots[s]
+        if slot.job == 0 || slot.state == .Done || running && slot.state != .Skipped { continue }
+        if ic_build.index_by(g.build.firms.jobs, { j => j.id == slot.job }) is .Some(k) {
+            drop_scaffold(mut g.build.firms.jobs[k])
+            keep_lamps(mut g, k)
+            let _ = g.build.firms.jobs.try_remove(k)
+        }
+        g.build.firms.forget(slot.job)
+        g.campus.orders[i].slots[s].job = 0
+    }
+}
+
+// ---- the crew ----
+
+/// Somebody or something the crew must not build over, by name and place. Players only count where `players` says so.
+struct Stander { name: str, at: ic_build.Place, player: u32 }
+
+const PASSING: [str; 24] = ["item", "experience_orb", "arrow", "spectral_arrow", "trident", "snowball", "egg", "ender_pearl", "potion", "fireball", "bat", "cod", "salmon",
+    "tropical_fish", "pufferfish", "squid", "glow_squid", "dolphin", "falling_block", "item_display", "text_display", "block_display", "marker", "lightning_bolt"]
+
+/// The name of who this is when they count: `.None` for residents, staff and crews, who nobody can move away.
+/// Somebody a player hired can be sent away, so they count. An entity is known to be one of ours by its size and place.
+fn stander_name(f: Folk, e: marrow.EntityInfo, name: str) -> Option<str> {
+    let is_person = e.bb_max.x - e.bb_min.x < 0.7 && e.bb_max.y - e.bb_min.y < 1.9
+    if !is_person { return .Some(name.clone()) }
+    let .Some(id) = who_at(f, 0, e.pos.x, e.pos.y, e.pos.z) else { return .Some(name.clone()) }
+    let (slot, i) = f.people.workers.find(id)?
+    .Some(f.people.workers.workers[slot][i].name.clone())
+}
+
+fn stander(f: Folk, low: (i64, i64, i64), high: (i64, i64, i64), players: bool) -> Option<Stander> needs { marrow.WorldRead } {
+    let ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let n = marrow.WorldRead.entity_query_box(0, marrow.Vec3d { x: low.0.to_f64(), y: low.1.to_f64(), z: low.2.to_f64() },
+        marrow.Vec3d { x: high.0.to_f64(), y: high.1.to_f64(), z: high.2.to_f64() }, mut ids).to_u64()
+    for id in ids[0..std.num.min(n, 64)] {
+        let .Some(e) = marrow.WorldRead.entity_get(id) else { continue }
+        if e.flags & (marrow.ENTITY_FLAG_SPECTATOR | marrow.ENTITY_FLAG_DEAD | marrow.ENTITY_FLAG_HOSTILE) != 0 { continue }
+        if PASSING.any({ name => ic_host.hash_of("minecraft:$name") == e.type_hash }) { continue }
+        let player = ic_host.player_of(id.bits)
+        if player != 0 && !players { continue }
+        let at = ic_build.Place { x: whole((e.bb_min.x + e.bb_max.x) / 2.0), y: whole(e.bb_min.y), z: whole((e.bb_min.z + e.bb_max.z) / 2.0) }
+        let raw: [u8; 128] = [0; 128]
+        let long = marrow.WorldRead.entity_display_name(id, mut raw)
+        let called = if long > 0 && long <= 128 { std.text.from_utf8_lossy(raw[0..long.to_u64()].to_vec()) } else { "something" }
+        let known: Option<str> = if player != 0 { .Some(ic_host.player_name(player)) } else { stander_name(f, e, called) }
+        let .Some(name) = known else { continue }
+        return .Some(Stander { name: name, at: at, player: player })
+    }
+    .None
+}
+
+fn spot_text(p: ic_build.Place) -> str { "${p.x}, ${p.y}, ${p.z}" }
+
+fn Campus.put(c: Campus, changes: Vec<ic_build.Change>) needs { marrow.WorldWrite } {
+    for ch in changes {
+        let (x, y, z) = whole_place(ch.at)
+        ic_host.put_state(0, x, y, z, c.stuff[ch.stuff.to_u64()])
+    }
+}
+
+/// One tick of the survey, a chunk or a few thousand heights.
+fn survey_step(mut g: Game, i: u64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let all = g.campus.orders[i].area.size()
+    let from = g.campus.orders[i].cursor
+    let over = ic_build.index_by(g.build.firms.jobs, { j => j.id == g.campus.orders[i].over })
+    if from < all {
+        let heights: Vec<i64> = []
+        let mapped = g.realty.map.is_there()
+        if !mapped && !g.land_turn() { return }
+        let until = ic_host.now_ns() + PLAN_NS
+        for n in from..std.num.min(all, from + MEASURED_A_TICK) {
+            // without the nation map the game's own generator is asked, which takes its time
+            if !mapped && n > from && ic_host.now_ns() >= until { break }
+            let (x, z) = g.campus.orders[i].spot(n)
+            // the generator fills what lies under the height
+            let y = if mapped { std.f64.ceil(g.realty.map.height(x.to_f64(), z.to_f64())).to_i64() - 1 } else { ic_host.made_height(0, x.to_i32(), z.to_i32()).to_i64() - 1 }
+            // under the ground kept for this the crew's own filling is no hill of the owner's
+            if over is .Some(k) && g.build.firms.jobs[k].area.has(x, z) { y = std.num.max(y, g.build.firms.jobs[k].floor) }
+            heights.push(y)
+        }
+        let kept: Option<i64> = if over is .Some(k) { .Some(g.build.firms.jobs[k].floor) } else if g.campus.orders[i].is_on_dock() { .Some(ic_sea.YARD_DECK) } else { .None }
+        g.campus.orders[i].measure(heights, SEA, kept)
+        return
+    }
+    while ic_build.index_by(g.campus.orders[i].slots, { s => (s.step == .Foundation || s.step == .Building) && s.design == 0 }) is .Some(s) {
+        if !number_design(mut g, i, s) { return }
+    }
+    let .Some(a) = g.campus.orders[i].next_chunk() else { return }
+    if !g.campus.hold(a.grow(16), g.clock) { return }
+    let layout = g.campus.orders[i].layout.clone()
+    let water = g.campus.layouts.any { l => l.id == layout && l.water }
+    let reserved = g.campus.orders[i].over
+    let standing: Vec<ic_site.Area> = []
+    for j in g.build.firms.jobs { if j.id != reserved && j.area.meets(a) { standing.push(j.area) } }
+    let spare = kept_plan(g, reserved)
+    let k = g.campus.gang(i)
+    let finished = provide { Ground.Site } {
+        g.campus.orders[i].survey(a, water, SEA, standing, mut g.campus.gangs[k].logs, mut g.campus.sense, { at, state => is_spare(spare, at, state) })
+    }
+    if finished { site_news(mut g, i, "The survey is finished. Open Sites on your tablet to see the price and confirm.") }
+}
+
+/// What the crew once laid on the ground kept for an add-on.
+fn kept_plan(g: Game, id: u64) -> Option<ic_build.Plan> {
+    let .Some(k) = ic_build.index_by(g.build.firms.jobs, { j => j.id == id }) else { return .None }
+    rebuilt(g.build.firms.book, g.build.firms.jobs[k], g.build.firms.jobs[k].tier)
+}
+
+fn is_spare(p: Option<ic_build.Plan>, at: ic_build.Place, state: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(plan) = p else { return false }
+    let kind = plan.at(at)
+    kind != ic_build.NOTHING && ic_site.state_ns_block(plan.palette[kind.to_u64()]) == bare_block(ic_host.state_name(state))
+}
+
+/// Goes on with the number of a building's design, by which the crew later knows whether an update changed it. True once it is known.
+fn number_design(mut g: Game, i: u64, s: u64) -> bool needs { marrow.WorldRead } {
+    let k = g.campus.gang(i)
+    if g.campus.gangs[k].sketches.is_empty() { g.campus.gangs[k].sketches = [g.campus.orders[i].slots[s].sketch(g.campus.orders[i].floor)] }
+    let through = provide { Ground.Bare } { g.campus.gangs[k].sketches[0].step(g.build.firms.book, mut g.build.firms.room) }
+    if !through { return false }
+    // one there is no plan of never fits
+    g.campus.orders[i].slots[s].design = if g.campus.gangs[k].sketches[0].is_missing() { 1 } else { g.campus.gangs[k].sketches[0].sum }
+    g.campus.gangs[k].sketches = []
+    true
+}
+
+/// Works on an order for one tick. False when it only waits: then it takes no crew.
+fn order_step(mut g: Game, i: u64, crowd: Crowd) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.clock
+    let k = g.campus.gang(i)
+    if !still_owns(g, g.campus.orders[i]) {
+        wait_for(mut g, i, "Waiting: you no longer own this land. Press Cancel to get the unused money back.", true)
+        g.campus.gangs[k].sleep = now + RETRY_TICKS
+        return false
+    }
+    if g.campus.orders[i].slots.all({ s => s.is_over() }) {
+        finish_order(mut g, i)
+        return false
+    }
+    let waits = ""
+    let next = now + RETRY_TICKS
+    for s in g.campus.orders[i].ready_slots() {
+        if g.campus.gangs[k].retry.lookup(s) is .Some(at) && now < at {
+            if waits == "" { waits = g.campus.orders[i].slots[s].waiting.clone() }
+            next = std.num.min(next, at)
+            continue
+        }
+        let poor = g.campus.orders[i].afford(s)
+        if poor != "" {
+            wait_for(mut g, i, poor, true)
+            g.campus.gangs[k].sleep = now + RETRY_TICKS
+            return false
+        }
+        let (why, soon) = match g.campus.orders[i].slots[s].step {
+            .Block => (place_piece(mut g, i, s, crowd), false),
+            .Foundation => raise(mut g, i, k, s),
+            .Building => raise(mut g, i, k, s),
+            _ => (work_ground(mut g, i, k, s), false),
+        }
+        if why == "" {
+            g.campus.orders[i].waiting = ""
+            return true
+        }
+        let again = now + if soon { STEP_OFF_TICKS } else { RETRY_TICKS }
+        g.campus.orders[i].slots[s].state = .Waiting
+        g.campus.orders[i].slots[s].waiting = why.clone()
+        g.campus.gangs[k].retry.insert(s, again)
+        next = std.num.min(next, again)
+        if waits == "" { waits = why }
+    }
+    wait_for(mut g, i, if waits == "" { "Waiting: an earlier step has to finish first." } else { waits }, true)
+    g.campus.gangs[k].sleep = next
+    false
+}
+
+/// One column of ground work. Whoever stands there is given back, and the column is not touched.
+fn work_column(mut g: Game, i: u64, k: u64, s: u64, x: i64, z: i64, mut left: u64) -> Option<Stander> needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let floor = g.campus.orders[i].floor
+    left -= std.num.min(left, 1)
+    if g.campus.orders[i].area.has(x, z) && g.campus.orders[i].keeps(x, z) { return .None }
+    if stander(g.folk, (x - 1, floor - 6, z - 1), (x + 2, floor + 40, z + 2), false) is .Some(e) { return .Some(e) }
+    let at = ic_build.Place { x: x, y: floor, z: z }
+    // left there, the marks of the kept ground would pass for the owner's own blocks
+    if is_spare(g.campus.gangs[k].spare, at, state_at(at)) { g.campus.put([ic_build.Change { at: at, stuff: ic_build.GRASS_STUFF }]) }
+    let changes = provide { Ground.Site } { g.campus.orders[i].column(s, x, z, g.campus.gangs[k].logs, mut g.campus.sense) }
+    g.campus.put(changes)
+    left -= std.num.min(left, changes.len())
+    .None
+}
+
+/// One tick of clearing, levelling, paving or fencing. "" while it goes on.
+fn work_ground(mut g: Game, i: u64, k: u64, s: u64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.campus.gangs[k].on != .Some(s) {
+        g.campus.gangs[k].columns = g.campus.orders[i].slots[s].columns()
+        g.campus.gangs[k].tied = 0
+        g.campus.gangs[k].gates = []
+        g.campus.gangs[k].spare = if g.campus.orders[i].slots[s].step == .Clear { kept_plan(g, g.campus.orders[i].over) } else { .None }
+        g.campus.gangs[k].on = .Some(s)
+    }
+    let all = g.campus.gangs[k].columns.len()
+    g.campus.orders[i].begin(s, all.to_i64())
+    let left = BLOCKS_A_TICK
+    for _ in 0..ic_build.columns_due(all) {
+        let n = g.campus.orders[i].slots[s].cursor.to_u64()
+        if n >= all || left == 0 { break }
+        let (x, z) = g.campus.gangs[k].columns[n]
+        if !g.campus.hold(column_area(x, z).grow(16), g.clock) { return "" }
+        g.campus.gangs[k].at = .Some(ic_build.Place { x: x, y: g.campus.orders[i].floor + 1, z: z })
+        if work_column(mut g, i, k, s, x, z, mut left) is .Some(_) { g.campus.orders[i].slots[s].left.push(n.to_i64()) }
+        g.campus.orders[i].slots[s].cursor += 1
+    }
+    if g.campus.orders[i].slots[s].cursor.to_u64() < all { return "" }
+    let still: Vec<i64> = []
+    let first: Option<Stander> = .None
+    for n in g.campus.orders[i].slots[s].left.clone() {
+        if left == 0 {
+            still.push(n)
+            continue
+        }
+        let (x, z) = g.campus.gangs[k].columns[n.to_u64()]
+        if !g.campus.hold(column_area(x, z).grow(16), g.clock) { return "" }
+        let .Some(e) = work_column(mut g, i, k, s, x, z, mut left) else { continue }
+        still.push(n)
+        if first is .None { first = .Some(e) }
+    }
+    g.campus.orders[i].slots[s].left = still
+    if first is .Some(e) {
+        return "Waiting: ${e.name} at ${spot_text(e.at)} is in the way of the ${g.build.firms.book.crew_name(g.campus.orders[i].slots[s])} work. Move it away and the crew carries on."
+    }
+    if g.campus.orders[i].slots[s].left.is_empty() { finish_ground(mut g, i, k, s) }
+    ""
+}
+
+/// Joins what was put up, some of it each tick, and strikes the slot off once all of it is.
+fn finish_ground(mut g: Game, i: u64, k: u64, s: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let step = g.campus.orders[i].slots[s].step
+    let room = BLOCKS_A_TICK
+    while (step == .Fence || step == .Power) && g.campus.gangs[k].tied < g.campus.gangs[k].columns.len() {
+        if room == 0 { return }
+        let n = g.campus.gangs[k].tied
+        let (x, z) = g.campus.gangs[k].columns[n]
+        if !g.campus.hold(column_area(x, z).grow(1), g.clock) { return }
+        let y = g.campus.orders[i].target(x, z)
+        for (up, stuff) in g.campus.orders[i].pieces(s, x, z) {
+            let at = ic_build.Place { x: x, y: y + up, z: z }
+            if up <= 0 || bare_block(ic_host.state_name(state_at(at))) != ic_build.STUFF[stuff.to_u64()] { continue }
+            join_block(at)
+            room -= std.num.min(room, ic_build.JOIN_COST)
+            if g.campus.orders[i].is_gate(s, x, z) { g.campus.gangs[k].gates.push(ic_build.GateBlock { at: at, state: ic_host.state_name(state_at(at)) }) }
+        }
+        room -= std.num.min(room, 1)
+        g.campus.gangs[k].tied += 1
+    }
+    g.campus.orders[i].slots[s].state = .Done
+    if step == .Level { put_up_crane(mut g, i) }
+    if step == .Fence {
+        let gates = std.mem.take(mut g.campus.gangs[k].gates)
+        file_fence(mut g, i, s, gates)
+    }
+}
+
+/// A fence is on the books side by side, so that what is on the books is its line and never the whole land. Its gate opens like that of any wall.
+fn file_fence(mut g: Game, i: u64, s: u64, gates: Vec<ic_build.GateBlock>) {
+    let a = g.campus.orders[i].slots[s].area
+    let sides: [ic_site.Area; 4] = [ic_site.Area { z0: a.z1, ..a }, ic_site.Area { x1: a.x0, ..a }, ic_site.Area { z1: a.z0, ..a }, ic_site.Area { x0: a.x1, ..a }]
+    for side in 0..4 {
+        let j = g.campus.orders[i].job(s, g.build.firms.next)
+        g.build.firms.next += 1
+        let r = sides[side]
+        j.owner = g.campus.orders[i].owner
+        j.what = ic_build.SITE_FENCE
+        j.run = .Some(ic_build.WallRun { x1: r.x0, z1: r.z0, x2: r.x1, z2: r.z1, gate: .None })
+        j.area = r
+        j.x = r.x0
+        j.z = r.z0
+        j.done = true
+        for b in gates { if r.has(b.at.x, b.at.z) { j.gates.push(b.clone()) } }
+        if side.to_i64() == g.campus.orders[i].slots[s].rot { g.campus.orders[i].slots[s].job = j.id }
+        g.build.firms.jobs.push(j)
+    }
+}
+
+/// Puts one of our own blocks down as if the owner did, so that it is theirs.
+fn place_piece(mut g: Game, i: u64, s: u64, crowd: Crowd) -> str needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let slot = g.campus.orders[i].slots[s].clone()
+    let name = ic_build.block_title(slot.piece)
+    let owner = g.campus.orders[i].owner
+    let player = player_of_account(g, crowd, owner)
+    if player == 0 { return "Waiting: the $name is registered to you, so it goes in when you are online." }
+    if !g.campus.hold(slot.area.grow(16), g.clock) { return "" }
+    let at = ic_build.Place { x: slot.x, y: g.campus.orders[i].floor + 1, z: slot.z }
+    let (x, y, z) = whole_place(at)
+    if !ic_host.is_free(0, x, y, z) { return "Waiting: something stands at ${spot_text(at)} where the $name goes. Remove it or press Skip." }
+    let company = g.campus.orders[i].company.clone()
+    // it looks north, as it does by itself
+    if !set_down(mut g, at, slot.piece.replace("indcomplex:", "").clone(), 2, owner, company, player, 0) { return "Waiting: ${slot.piece} is not on this server. Press Skip to get its money back." }
+    g.campus.orders[i].begin(s, 1)
+    g.campus.orders[i].slots[s].state = .Done
+    ""
+}
+
+/// Goes on with the ground of a foundation or a building. `.None` while it is measured, then what is in the way, or "".
+fn measure_piece(mut g: Game, i: u64, k: u64, s: u64) -> Option<str> needs { marrow.Data, marrow.WorldRead } {
+    if g.campus.gangs[k].raising.is_empty() || g.campus.gangs[k].raising[0].slot != s {
+        let job = g.campus.orders[i].job(s, 0)
+        let survey = ic_build.Survey.new(g.campus.orders[i].slots[s].sketch(g.campus.orders[i].floor), [], job, WORLD_BOTTOM)
+        g.campus.gangs[k].raising = [Raising { slot: s, survey: survey, through: false, job: job, sifting: ic_build.Sifting.new() }]
+    }
+    let r = g.campus.gangs[k].raising.swap_remove(0) ?? return .None
+    let said = go_on_raising(mut g, i, k, mut r)
+    g.campus.gangs[k].raising.push(r)
+    said
+}
+
+fn go_on_raising(mut g: Game, i: u64, k: u64, mut r: Raising) -> Option<str> needs { marrow.Data, marrow.WorldRead } {
+    if !r.through {
+        // planned as if nothing were in the way: the order then sifts it
+        let loaded = provide { Ground.Bare } { r.survey.load(g.build.firms.book, mut g.build.firms.room) }
+        if !loaded { return .None }
+        if r.survey.sketch.is_missing() || r.survey.sketch.sum != g.campus.orders[i].slots[r.slot].design {
+            return .Some("Waiting: the design of the ${g.build.firms.book.crew_name(g.campus.orders[i].slots[r.slot])} changed in an update. Press Skip to get its money back and order it again.")
+        }
+        let through = provide { Ground.Bare } { r.survey.step(mut g.build.firms.room) }
+        if !through { return .None }
+        r.survey.give(mut r.job)
+        r.through = true
+    }
+    provide { Ground.Site } { g.campus.orders[i].sift(r.slot, g.build.firms.book, r.survey, mut r.job, g.campus.gangs[k].logs, mut g.campus.sense, mut r.sifting, mut g.build.firms.room) }
+}
+
+/// Starts the job of a foundation or a building, or looks after it. Says what is in the way, and whether to look again soon.
+fn raise(mut g: Game, i: u64, k: u64, s: u64) -> (str, bool) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let slot = g.campus.orders[i].slots[s].clone()
+    let floor = g.campus.orders[i].floor
+    let name = g.build.firms.book.crew_name(slot)
+    if !g.campus.hold(slot.area.grow(16), g.clock) {
+        g.campus.gangs[k].raising = []
+        return ("", false)
+    }
+    g.campus.gangs[k].at = .None
+    let job = ic_build.index_by(g.build.firms.jobs, { j => j.id == slot.job })
+    if job is .Some(at) && g.build.firms.jobs[at].done {
+        finish_piece(mut g, i, s, at)
+        return ("", false)
+    }
+    let e = stander(g.folk, (slot.area.x0, floor - 4, slot.area.z0), (slot.area.x1 + 1, floor + 40, slot.area.z1 + 1), true)
+    if job is .Some(at) { g.build.firms.jobs[at].paused = e is .Some(_) }
+    if e is .Some(who) {
+        // the ground may change until they are gone
+        g.campus.gangs[k].raising = []
+        if who.player == 0 { return ("Waiting: ${who.name} is at ${spot_text(who.at)} on the plot of the $name. Move it away or press Skip.", false) }
+        let them = if g.trade.accounts.lookup(who.player) == .Some(g.campus.orders[i].owner) { "you are" } else { "${who.name} is" }
+        return ("Waiting: $them standing where the $name goes. Step off the plot.", true)
+    }
+    if job is .Some(at) {
+        g.campus.orders[i].slots[s].state = .Working
+        g.campus.orders[i].slots[s].cursor = g.build.firms.jobs[at].next.to_i64()
+        return ("", false)
+    }
+    let .Some(said) = measure_piece(mut g, i, k, s) else { return ("", false) }
+    let r = g.campus.gangs[k].raising.swap_remove(0) ?? return ("", false)
+    if said != "" { return (said, false) }
+    let j = r.job
+    j.roll()
+    raise_scaffold(mut j, g, who_of(g, g.campus.orders[i].owner))
+    j.id = g.build.firms.next
+    g.build.firms.next += 1
+    g.campus.orders[i].begin(s, j.steps)
+    g.campus.orders[i].slots[s].job = j.id
+    g.build.firms.jobs.push(j)
+    ("", false)
+}
+
+/// A finished foundation is off the books; a finished building is one like any other of the owner's.
+fn finish_piece(mut g: Game, i: u64, s: u64, job: u64) {
+    g.campus.orders[i].slots[s].state = .Done
+    if g.campus.orders[i].slots[s].step == .Foundation {
+        let _ = g.build.firms.jobs.try_remove(job)
+        g.campus.orders[i].slots[s].job = 0
+        return
+    }
+    g.build.firms.jobs[job].owner = g.campus.orders[i].owner
+    let over = g.campus.orders[i].over
+    if ic_build.index_by(g.build.firms.jobs, { j => j.id == over }) is .Some(k) { let _ = g.build.firms.jobs.try_remove(k) }
+    let slot = g.campus.orders[i].slots[s].clone()
+    site_news(mut g, i, "The ${g.build.firms.book.crew_name(slot)} is finished at ${slot.x}, ${slot.z}.")
+}
+
+fn finish_order(mut g: Game, i: u64) {
+    let left = g.campus.orders[i].left_alone()
+    let back = g.campus.orders[i].finish()
+    site_refund(mut g, i, back, "Builders: money left over")
+    site_news(mut g, i, "The whole order is finished. $left".trim().clone())
+}
+
+// ---- crane and men ----
+
+/// A crane on a free spot of the site, only into air and well above every building.
+fn put_up_crane(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.campus.orders[i].crane.is_empty() { return }
+    let high = g.campus.orders[i].crane_height(g.build.firms.book)
+    for (x, z) in g.campus.orders[i].crane_spots() {
+        let cells = ic_build.crane_cells(g.campus.orders[i].floor, x, z, high)
+        if !cells.all({ at => ic_host.is_loaded(0, at.x.to_i32(), at.z.to_i32()) && state_at(at) == 0 }) { continue }
+        // Nobody walks through the mast; the rest is out of reach.
+        let solid = crew_number("minecraft:barrier")
+        for at in ic_build.crane_mast(cells) {
+            let (bx, by, bz) = whole_place(at)
+            ic_host.put_state(0, bx, by, bz, solid)
+        }
+        g.campus.orders[i].crane = cells
+        return
+    }
+}
+
+/// Takes down what is still the crane's, once all of it can be reached.
+fn take_down_crane(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let cells = g.campus.orders[i].crane.clone()
+    if !g.campus.hold(column_area(cells[0].x, cells[0].z), g.clock) { return }
+    for at in ic_build.crane_mast(cells) {
+        let (x, y, z) = whole_place(at)
+        if ic_host.block_name(0, x, y, z) == "minecraft:barrier" { ic_host.put_state(0, x, y, z, 0) }
+    }
+    for k in 0..crane_pieces(cells) { g.scene.remove(crane_prop(cells[0], k)) }
+    g.campus.orders[i].crane = []
+}
+
+/// Its props are numbered beside those of the areas: the head, then the pieces of the mast from the top down.
+const CRANE_KIND: u8 = 41
+/// Blocks to a piece of the mast.
+const MAST_LONG: i64 = 4
+/// Seconds of one round of its arm.
+const CRANE_ROUND: f64 = 48.0
+
+fn crane_prop(foot: ic_build.Place, k: i64) -> u64 { ic_scene.block_prop_id(CRANE_KIND, 0, foot.x, foot.y + k, foot.z) }
+
+fn crane_pieces(cells: Vec<ic_build.Place>) -> i64 { 1 + (ic_build.crane_high(cells) + MAST_LONG - 1) / MAST_LONG }
+
+/// The crane as it is seen: at rest, or going through its round by itself.
+fn show_crane(mut g: Game, cells: Vec<ic_build.Place>, works: bool) {
+    if cells.is_empty() { return }
+    let foot = cells[0]
+    let top = (foot.y - 1 + ic_build.crane_high(cells)).to_f64()
+    let (x, z) = (foot.x.to_f64() + 0.5, foot.z.to_f64() + 0.5)
+    g.scene.put(crane_prop(foot, 0), ic_scene.Prop { model: ic_scene.model_key("tower_crane"), look: 1, x: x, y: top, z: z, yaw: 0.75, far: 250.0,
+        phase: if works { g.clock.to_f64() / (20.0 * CRANE_ROUND) } else { 0.0 }, spin: if works { 1.0 / CRANE_ROUND } else { 0.0 } })
+    for k in 1..crane_pieces(cells) {
+        g.scene.put(crane_prop(foot, k), ic_scene.Prop { model: ic_scene.model_key("crane_mast"), x: x, y: top - (k * MAST_LONG).to_f64(), z: z, far: 250.0 })
+    }
+}
+
+fn is_site_seen(crowd: Crowd, x: i64, z: i64) -> bool {
+    for n in 0..crowd.count { if crowd.dims[n] == 0 && std.i64.abs(crowd.xs[n] - x) <= MEN_SEEN && std.i64.abs(crowd.zs[n] - z) <= MEN_SEEN { return true } }
+    false
+}
+
+/// The men at the ground work. On a building the firm's own crew is there.
+fn show_men(mut g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let parts = ic_people.install_parts(g.campus.equip.visits)
+    for i in 0..g.campus.orders.len() {
+        let o = g.campus.orders[i]
+        let works = o.phase == .Active && o.waiting == ""
+        show_crane(mut g, o.crane, works)
+        if !works { continue }
+        let .Some(k) = ic_build.index_by(g.campus.gangs, { q => q.order == o.id }) else { continue }
+        let .Some(at) = g.campus.gangs[k].at else { continue }
+        if !is_site_seen(crowd, at.x, at.z) { continue }
+        for n in 0..MEN {
+            let spot = ic_people.block(0, (at.x + (n.to_i64() - 1) * 2).to_i32(), (o.floor + 1).to_i32(), (at.z + 2).to_i32())
+            let key: u64 = (1 << 63) | (o.id * 8 + n)
+            parts.push(ic_people.Part { key: key, name: g.folk.new_name(Area.Campus.number(), key), look: "civilian", held: if n == 0 { "iron_shovel" } else { "iron_pickaxe" }, from: spot, safe: true,
+                order: ic_people.Order { role: ic_people.STEADY, place: spot, goal: .Work, speed: ic_people.walk_speed(0.25, 0.9) } })
+        }
+    }
+    if parts.is_empty() && !g.campus.men { return }
+    g.campus.men = !parts.is_empty()
+    g.folk.show(.Campus, parts)
+}
+
+/// Nobody takes the crane apart while it is needed.
+fn campus_break(g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 { return false }
+    let at = ic_build.Place { x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64() }
+    if !g.campus.orders.any({ o => ic_build.crane_mast(o.crane).contains(at) }) { return false }
+    ic_host.cancel()
+    let _ = ic_host.tell(ev.player_id, "[Builders] That is the builders' crane. It comes down when the work is finished.")
+    true
+}
+
+fn campus_tick(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    equip_step(mut g, crowd)
+    roof_pads(mut g, crowd)
+    show_links(g, crowd)
+    if g.clock % 40 == 13 { show_marks(mut g, crowd) }
+    if g.clock % 10 == 0 { name_mark(g, crowd) }
+    if g.clock % 20 == 0 { show_men(mut g, crowd) }
+    if g.campus.orders.is_empty() { return }
+    if g.campus.stuff.is_empty() { g.campus.stuff = ic_build.STUFF.to_vec().map { name => crew_number(name) } }
+    if g.clock % 200 == 0 {
+        let kept: Vec<ic_build.Order> = []
+        for o in g.campus.orders { if o.phase != .Survey && o.phase != .Review || still_owns(g, o) { kept.push(o.clone()) } }
+        if kept.len() < g.campus.orders.len() { g.campus.orders = kept }
+    }
+    if ic_build.index_by(g.campus.orders, { o => o.phase == .Survey }) is .Some(i) { survey_step(mut g, i) }
+    let working: u64 = 0
+    for i in 0..g.campus.orders.len() {
+        if !g.campus.orders[i].is_open() {
+            if !g.campus.orders[i].crane.is_empty() && g.clock % 40 == 0 { take_down_crane(mut g, i) }
+            continue
+        }
+        if g.campus.orders[i].phase != .Active { continue }
+        let k = g.campus.gang(i)
+        if g.clock < g.campus.gangs[k].sleep { continue }
+        if working >= CREWS {
+            wait_for(mut g, i, "Waiting: the crew is on another site.", false)
+            continue
+        }
+        if order_step(mut g, i, crowd) { working += 1 }
+    }
+}
+
+// ---- the app ----
+
+fn sites_view(kind: u32, id: i64) -> View { View { area: .Campus, kind: kind, id: id, anchored: false } }
+
+fn campus_apps(g: Game, key: u64, mut out: Vec<App>) {
+    if g.build.firms.book.firms.is_empty() { return }
+    let asked = g.campus.orders.filter({ o => o.phase == .Review && o.owner == key }).len().to_u32()
+    out.push(App { order: 43, label: "Sites", item: "minecraft:scaffolding", color: 0xCA8A04FF, badge: asked, view: sites_view(SITES, 0) })
+    out.push(App { order: 46, label: "Launch Site", item: "indcomplex:launch_mount", color: 0x1D4ED8FF, badge: 0, view: sites_view(SITE_LAUNCH, 0) })
+}
+
+/// Other screens name the building of the equipment page by its number, and by the tab the spot.
+fn campus_enter(mut g: Game, player: u32, v: View) -> View {
+    if v.kind != SITE_EQUIP || v.id == 0 { return v }
+    let n = g.campus.draft(player)
+    g.campus.drafts[n].1.act(ic_build.PICK_TARGET, v.id)
+    g.campus.drafts[n].1.act(ic_build.PICK_SPOT, v.tab.to_i64())
+    sites_view(SITE_EQUIP, 0)
+}
+
+fn Campus.draft(mut c: Campus, player: u32) -> u64 {
+    if ic_build.index_by(c.drafts, { d => d.0 == player }) is .Some(n) { return n }
+    c.drafts.push((player, ic_build.Draft {}))
+    c.drafts.len() - 1
+}
+
+fn campus_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead } {
+    let key = g.trade.accounts.lookup(player) ?? 0
+    let n = g.campus.draft(player)
+    if v.kind == SITE_EQUIP { return .Some(equip_page(mut g, key, n)) }
+    if v.kind == SITE_LAUNCH { return .Some(launch_page(mut g, player, key)) }
+    if v.kind == SITE_NEW { return .Some(g.campus.drafts[n].1.new_page(g.build.firms.book, g.campus.layouts, plots_of(g, key), { piece => list_price(g.trade.market, piece) })) }
+    if v.kind != SITE_ORDER { return .Some(ic_build.sites_page(g.build.firms.book, g.campus.layouts, g.campus.orders, { o => may_see(g, o, key) }, { o => may_manage(g, o, key) })) }
+    let i = g.campus.order(v.id)?
+    if !may_see(g, g.campus.orders[i], key) { return .None }
+    let mine = may_manage(g, g.campus.orders[i], key)
+    if mine && g.campus.orders[i].phase == .Review { g.campus.orders[i].seen = true }
+    if g.campus.drafts[n].1.order != g.campus.orders[i].id {
+        let d = g.campus.drafts[n].1
+        g.campus.drafts[n].1 = ic_build.Draft { land: d.land, what: d.what, firm: d.firm, front: d.front, look: d.look, order: g.campus.orders[i].id }
+    }
+    let id = g.campus.orders[i].id
+    let equip: Option<i64> = .None
+    let slots = g.campus.orders[i].slots.clone()
+    for k in 0..slots.len() {
+        let s = slots[k]
+        if equip is .Some(_) || s.step != .Building || s.state == .Skipped || g.campus.equip.spots.of(g.build.firms.book, s.piece, 0, s.look).is_empty() { continue }
+        equip = .Some(if s.state == .Done { ic_build.job_key(s.job) } else { ic_build.slot_key(id, k) })
+    }
+    .Some(g.campus.drafts[n].1.order_page(g.build.firms.book, g.campus.layouts, g.campus.orders[i], mine, equip, { block => ic_site.nation_name(ic_site.state_block(block)) }))
+}
+
+fn campus_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let n = g.campus.draft(player)
+    if act.verb == ic_build.NEW_BUILD {
+        g.go(player, sites_view(SITE_NEW, 0))
+        return ""
+    }
+    if act.verb == ic_build.OPEN_ORDER {
+        g.go(player, sites_view(SITE_ORDER, act.a))
+        return ""
+    }
+    if act.verb == ic_build.LAUNCH_SITE {
+        g.go(player, sites_view(SITE_LAUNCH, 0))
+        return ""
+    }
+    if v.kind == SITE_LAUNCH { return launch_act(mut g, player, key, act) }
+    if act.verb == ic_build.EQUIP { return equip_open(mut g, player, act.a) }
+    if act.verb == ic_build.BUY_PACK || act.verb == ic_build.BUY_SPOT || act.verb == ic_build.REFUND { return equip_act(mut g, key, n, act) }
+    if act.verb == ic_build.SURVEY && v.kind == SITE_NEW {
+        let d = g.campus.drafts[n].1
+        return site_survey(mut g, player, key, d)
+    }
+    let on_order = [ic_build.CLEAR_ORDER, ic_build.CONFIRM, ic_build.PAY, ic_build.SKIP, ic_build.DROP].any { verb => verb == act.verb }
+    if !on_order {
+        g.campus.drafts[n].1.act(act.verb, act.a)
+        return ""
+    }
+    let .Some(i) = g.campus.order(act.a) else { return NOT_OPEN }
+    if act.verb == ic_build.CONFIRM { return site_confirm(mut g, key, i, g.campus.drafts[n].1.tall) }
+    if act.verb == ic_build.PAY { return site_pay(mut g, key, i, act.b) }
+    if act.verb == ic_build.SKIP { return site_skip(mut g, key, i, std.num.max(act.b, 0).to_u64()) }
+    if act.verb == ic_build.DROP { return site_drop(mut g, key, i) }
+    if g.campus.orders[i].is_open() || !may_manage(g, g.campus.orders[i], key) { return "Only a finished or cancelled order of yours can be cleared." }
+    g.campus.orders[i].cleared = true
+    ""
+}
+
+fn campus_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(CAMPUS_SAVE).finish()
+    out.reserve(20_000)
+    bind.Pack.pack(g.campus.next, mut out.items)
+    bind.Pack.pack(g.campus.orders, mut out.items)
+    bind.Pack.pack(g.campus.equip.next, mut out.items)
+    bind.Pack.pack(g.campus.equip.lines, mut out.items)
+    out
+}
+
+fn campus_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let ((next, orders), (next_line, lines)): ((u64, Vec<ic_build.Order>), (u64, Vec<ic_build.Fitting>)) = ic_core.unpacked(ic_core.SaveReader.new(move data, CAMPUS_SAVE)?)?
+    g.campus.equip = Fitters.new()
+    g.campus.equip.next = next_line
+    for l in lines { g.campus.equip.add(l.clone()) }
+    g.campus.next = next
+    g.campus.orders = orders
+    g.campus.gangs = []
+}

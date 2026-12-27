@@ -1,0 +1,113 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// One save per area, each with its own version, so damage to one never costs the others. A save that cannot
+// be read is copied, the copy is read back, and every player is told; until that worked nothing overwrites it.
+
+const MAX_SAVE_BYTES: i64 = 16_000_000
+const MAX_BACKUPS: u32 = 64
+
+@derive(Copy, Eq)
+pub enum FileState {
+    Good
+    /// Holds a damaged save that has a copy. Replaced once the area is no longer as empty as `fresh`.
+    Damaged { fresh: u64 }
+    /// Must not be written in this session.
+    Locked
+}
+
+@derive(Copy)
+pub struct SaveFile { pub area: Area, pub state: FileState, saved: u64 }
+
+pub fn SaveFile.new(a: Area) -> SaveFile { SaveFile { area: a, state: .Good, saved: 0 } }
+
+pub fn save_key(a: Area) -> u64 { content.id_hash("indcomplex", "${a.name()}_save") }
+pub fn backup_key(a: Area, n: u32) -> u64 { content.id_hash("indcomplex", "${a.name()}_save_bad_${n}") }
+
+fn sum(data: [u8]) -> u64 { std.hash.xxh64(data, 0) }
+
+enum Read { Missing, Data(Vec<u8>), Unreadable }
+
+fn read_file(key: u64) -> Read needs { marrow.Save } {
+    let probe: [u8; 1] = [0]
+    let total = ic_host.load_blob(key, mut probe)
+    if total == -1 { return .Missing }
+    if total <= 0 || total > MAX_SAVE_BYTES { return .Unreadable }
+    let data = Vec.filled<u8>(total.to_u64(), 0)
+    if ic_host.load_blob(key, mut data.view_of_mut()) == total { .Data(move data) } else { .Unreadable }
+}
+
+fn say(mut g: Game, a: Area, what: str) needs { marrow.Core } {
+    if g.notice.len() > 0 { g.notice.push("\n") }
+    let line = "Industrial Complex: the ${a.name()} save ${what}"
+    ic_host.warn(line)
+    g.notice.push(line)
+}
+
+/// True when a copy of the damaged save lies safely under a number of its own.
+fn keep_copy(mut g: Game, a: Area, data: Vec<u8>) -> bool needs { marrow.Core, marrow.Save } {
+    for n in 1..MAX_BACKUPS + 1 {
+        let key = backup_key(a, n)
+        if read_file(key) is .Missing {
+            if ic_host.save_blob(key, data) && read_file(key) is .Data(copy) && copy == data {
+                say(mut g, a, "cannot be read; kept a verified copy #${n} and left the original in place.")
+                return true
+            }
+            break
+        }
+    }
+    say(mut g, a, "cannot be read and could not be copied; it is left alone and not saved in this session.")
+    false
+}
+
+fn load_area(mut g: Game, a: Area) -> FileState needs { marrow.Core, marrow.Save } {
+    match read_file(save_key(a)) {
+        .Missing => .Good,
+        .Unreadable => {
+            say(mut g, a, "is unreadable or too large to copy; it is left alone and not saved in this session.")
+            .Locked
+        },
+        .Data(data) => {
+            if data.len() >= 2 && (data[0].to_u16() | (data[1].to_u16() << 8)) > area_version(a) {
+                say(mut g, a, "is from a newer version of the mod; it is left alone and not saved in this session.")
+                return .Locked
+            }
+            let fresh = sum(area_save(g, a))
+            match try area_load(mut g, a, data.clone()) {
+                .Ok { .. } => .Good,
+                .Err { .. } => if keep_copy(mut g, a, data) { .Damaged { fresh: fresh } } else { .Locked },
+            }
+        },
+    }
+}
+
+pub fn Game.load_all(mut g: Game) needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.files.len() {
+        let a = g.files[i].area
+        g.files[i].state = load_area(mut g, a)
+        g.files[i].saved = sum(area_save(g, a))
+    }
+    if g.notice.len() > 0 {
+        let ids: [u32; 1024] = [0; 1024]
+        let n = ic_host.player_list(mut ids).to_u64()
+        g.tell_notice(ids[0..n])
+    }
+}
+
+/// Writes every area that changed since it was last written.
+pub fn Game.save_all(mut g: Game) needs { marrow.Core, marrow.Save } {
+    for i in 0..g.files.len() {
+        let f = g.files[i]
+        if f.state == .Locked { continue }
+        let data = area_save(g, f.area)
+        let now = sum(data)
+        if now == f.saved || f.state == (.Damaged { fresh: now }) { continue }
+        if data.len().to_i64() > MAX_SAVE_BYTES {
+            // Written, it could never be read again.
+            say(mut g, f.area, "has grown past ${MAX_SAVE_BYTES} bytes and is no longer written.")
+            g.files[i].state = .Locked
+        } else if ic_host.save_blob(save_key(f.area), data) {
+            ic_host.mark_dirty()
+            g.files[i] = SaveFile { area: f.area, state: .Good, saved: now }
+        }
+    }
+}

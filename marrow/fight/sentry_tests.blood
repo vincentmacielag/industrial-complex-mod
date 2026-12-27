@@ -1,0 +1,178 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv const LISTED: u64 = 7
+
+priv fn open_air(_from: Vec3, _to: Vec3) -> BlockHit {
+    no_block()
+}
+
+priv fn nobody(_land: u32, _player: u64) -> bool {
+    false
+}
+
+priv fn no_land(_dim: i32, _x: i32, _z: i32) -> Land {
+    Land.none()
+}
+
+priv fn number(table: ic_core.Table, row: u64, name: str) -> i64 {
+    pi64(table.text(row, table.col(name)))
+}
+
+priv fn flag(table: ic_core.Table, row: u64, name: str) -> bool {
+    number(table, row, name) != 0
+}
+
+priv fn standing(id: u64, class: TargetClass, owner: u64, at: Vec3) -> SentryTarget {
+    // Zombie: 0.6 wide and 1.95 high, both floats in the original
+    let half = 0.6f32.to_f64() / 2.0
+    SentryTarget {
+        id: id, class: class, owner: owner, pos: at, alive: true, creative: false, raider_tag: false,
+        box: ClipBox {
+            min_x: at.x - half, min_y: at.y, min_z: at.z - half,
+            max_x: at.x + half, max_y: at.y + 1.95f32.to_f64(), max_z: at.z + half,
+        },
+    }
+}
+
+priv fn work_new() -> SentryWork {
+    SentryWork { rng: LegacyRng.from_i64(1), hits: [], fx: [] }
+}
+
+test "oracle sentry validity rows match every kind of target, mode and claim" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let t = oracle_table("fight_sentry_valid.tsv")
+        assert t.len() == 4464
+        for row in 0..t.len() {
+            let air = pi64(t.text(row, t.col("air_kind")))
+            let class: TargetClass = if flag(t, row, "is_police_heli") { TargetClass.PoliceHeli } else if air == 1 { .Missile }
+                else if air == 2 { .Aircraft } else if flag(t, row, "is_player") { .Player } else if flag(t, row, "attacker") { .Attacker }
+                else if flag(t, row, "is_police") { .Police } else if flag(t, row, "is_enemy_living") { .Hostile }
+                else if flag(t, row, "is_mob") && !flag(t, row, "mob_owned") && !flag(t, row, "mob_tamed_horse") { .Animal } else { .Other }
+            // 0.3.8, which these rows are from, shot at missiles of friends too
+            let friend = class != .Missile && flag(t, row, "friend") || flag(t, row, "guard_owned_by_friend")
+            let target = standing(1, class, if friend { LISTED } else { 9 }, vec3(0.5, 80.0, 10.5))
+            target.alive = flag(t, row, "alive") && !flag(t, row, "spectator")
+            target.creative = flag(t, row, "creative")
+            target.raider_tag = flag(t, row, "raider_tag")
+            let s = Sentry.new(tables.sentry_kind_index(t.text(row, t.col("kind"))), 0, 0, 80, 0, LISTED, "")
+            s.police = flag(t, row, "police")
+            s.ground = flag(t, row, "ground")
+            s.own_land = flag(t, row, "claim_exists")
+            if s.own_land {
+                let edge = if flag(t, row, "claim_contains") { -50 } else { 100 }
+                s.land = Land { id: 1, x0: edge, z0: edge, x1: edge + 100, z1: edge + 100, company: false }
+            }
+            let got = s.valid(tables, pi64(t.text(row, t.col("eff"))).to_i32(), target, nobody)
+            assert got == flag(t, row, "valid")
+        }
+    }
+}
+
+test "a sentry lets the missiles of its owner and friends through and shoots at all others" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let s = Sentry.new(tables.sentry_kind_index("sentry_cram"), 0, 0, 80, 0, 7, "")
+        s.friends.push(Friend { id: 8, name: "F" })
+        for (owner, shot) in [(7u64, false), (8u64, false), (9u64, true), (0u64, true)] { assert s.valid(tables, SENTRY_EVERYONE, standing(1, .Missile, owner, vec3(0.5, 80.0, 10.5)), nobody) == shot }
+    }
+}
+
+test "oracle sentry ticks match aim, turn, scan, ammo and every hit" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let t = oracle_table("fight_sentry_fire.tsv")
+        assert t.len() == 2520
+        let s = Sentry.new(0, 0, 0, 80, 0, 0, "")
+        let grid = TargetGrid.new()
+        let work = work_new()
+        for row in 0..t.len() {
+            if number(t, row, "tick") == 0 {
+                let kind = tables.sentry_kind_index(t.text(row, t.col("kind")))
+                s = Sentry.new(kind, 0, 0, 80, 0, 0, "")
+                s.ground = true
+                let dry = t.text(row, t.col("move")) == "dry"
+                if tables.sentry_kinds[kind.to_u64()].store > 0 {
+                    s.store = if dry { 5 } else { 600 }
+                } else {
+                    let other: Round = if tables.sentry_kinds[kind.to_u64()].id == "sentry_heavy" { Round.Sniper } else { .Pistol }
+                    s.slots[1] = Ammo { round: other, count: if dry { 1 } else { 3 } }
+                    s.slots[2] = Ammo { round: .Rifle, count: if dry { 1 } else { 40 } }
+                }
+            }
+            grid.targets.clear()
+            let first = parse_vec_bits(t.text(row, t.col("z1")))
+            let second = parse_vec_bits(t.text(row, t.col("z2")))
+            // 100 blocks away the chunk is not loaded: the server no longer finds that entity
+            if first.z < 100.0 { grid.targets.push(standing(1, .Hostile, 0, first)) }
+            if second.z < 100.0 { grid.targets.push(standing(2, .Hostile, 0, second)) }
+            grid.build()
+            work.rng = LegacyRng.from_i64(number(t, row, "seed"))
+            work.hits.clear()
+            work.fx.clear()
+            s.tick(tables, number(t, row, "time"), false, grid, world_clip, no_land, nobody, mut work)
+            let hits = ""
+            for hit in work.hits {
+                if hits.len() > 0 { hits.push("|") }
+                hits.push("${hit.target}:${f32_text(hit.damage)}")
+            }
+            assert hits == t.text(row, t.col("hits"))
+            assert f32_text(s.yaw) == t.text(row, t.col("yaw"))
+            assert f32_text(s.pitch) == t.text(row, t.col("pitch"))
+            assert f32_text(s.aim_yaw) == t.text(row, t.col("aim_yaw"))
+            assert f32_text(s.aim_pitch) == t.text(row, t.col("aim_pitch"))
+            assert s.cooldown.to_i64() == number(t, row, "cooldown")
+            assert s.scan.to_i64() == number(t, row, "scan")
+            assert s.last_fire.to_i64() == number(t, row, "last_fire")
+            assert s.store.to_i64() == number(t, row, "store")
+            assert s.target.to_i64() == number(t, row, "target")
+            assert s.no_ammo == (number(t, row, "no_ammo") == 1)
+            assert s.engaged == (number(t, row, "engaged") == 1)
+            let slots = "${s.slots[0].count},${s.slots[1].count},${s.slots[2].count},${s.slots[3].count}"
+            assert slots == t.text(row, t.col("inv"))
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_all(tables: Tables, mut sentries: Vec<Sentry>, now: i64, mut grid: TargetGrid, mut work: SentryWork) {
+    grid.build()
+    work.hits.clear()
+    work.fx.clear()
+    for i in 0..sentries.len() {
+        sentries[i].tick(tables, now, false, grid, open_air, no_land, nobody, mut work)
+    }
+}
+
+struct Battery { tables: Tables, sentries: Vec<Sentry>, grid: TargetGrid, work: SentryWork }
+
+/// 200 sentries with 500 targets around them.
+priv fn battery() -> Battery needs { std.sys.Fs } {
+    let tables = Tables.load()
+    let sentries: Vec<Sentry> = []
+    for i in 0..200u64 {
+        let s = Sentry.new((i % 7).to_i32(), 0, (i % 20).to_i32() * 8, 65, (i / 20).to_i32() * 8, LISTED, "")
+        s.store = 1000
+        let _ = s.load(tables, .Rifle, 256, 64)
+        sentries.push(s)
+    }
+    let grid = TargetGrid.new()
+    for i in 0..500u64 {
+        let class: TargetClass = if i % 5 == 0 { TargetClass.Hostile } else { TargetClass.Animal }
+        grid.targets.push(standing(i + 1, class, 0, vec3((i % 25).to_f64() * 6.4, 65.0, (i / 25).to_f64() * 4.0)))
+    }
+    grid.build()
+    Battery { tables: tables, sentries: sentries, grid: grid, work: SentryWork { rng: LegacyRng.from_i64(1), hits: Vec.with_capacity(4096), fx: Vec.with_capacity(4096) } }
+}
+
+test "200 sentries with 500 targets around them aim and shoot without allocating" {
+    provide { std.sys.SystemFs } {
+        let b = battery()
+        let hits = 0
+        for tick in 0..100i64 {
+            tick_all(b.tables, mut b.sentries, tick, mut b.grid, mut b.work)
+            hits += b.work.hits.len()
+        }
+        assert hits > 1000
+    }
+}

@@ -1,0 +1,907 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Launch sites, rockets and their crews. The rules and the screens are ic_space's; here its pieces are blocks,
+// its parts real stacks, its money the market's and its rockets props of the scene.
+
+const SPACE_PIECES: [str; 9] =
+    ["launch_mount", "landing_pad", "flight_console", "tracking_dish", "propellant_tank", "flame_deflector", "tower_section", "catch_arm", "mission_screen"]
+const SPACE_SCREENS: [str; 4] = ["crew_gantry", "cabin_panel", "lander_descent", "moon_console"]
+/// `View.kind` of the cargo hold; the kinds before it are places in `ic_space.SCREENS`.
+const HOLD: u32 = 6
+const TELESCOPE: u32 = 7
+const HOLD_ACROSS: u8 = 9
+/// Rockets are seen from as far as the original gave up drawing them.
+const SPACE_FAR: f64 = 8000.0
+/// Every company launch site is looked at once in so many ticks, some in each.
+const COMPANY_TURNS: u64 = 20
+const WATCH_REACH: i64 = 96
+const CONSOLE_REACH: i64 = 16
+const BOARD_REACH: i64 = 48
+
+/// Somebody who is in the game now.
+@derive(Copy)
+struct Person { player: u32, key: u64, dim: i32, pos: ic_space.Pos }
+
+pub struct Cosmos {
+    pub space: ic_space.Space
+    pub catalog: ic_space.Catalog
+    nations: ic_core.Table
+    pub now: i64
+    /// Company launch sites that a player is beside or a rocket flies from. The others cost nothing but their turn.
+    awake: Vec<u64>
+    thunder: bool
+    people: Vec<Person>
+    /// The props put last time, so that what is gone is taken away.
+    shown: Vec<u64>
+    /// Which way blocks of launch sites face, by `place_key`.
+    facings: Map<u64, f64>
+    /// Dimension numbers, 0 while the game has not told them.
+    orbit: i32
+    moon: i32
+    airs: Map<u64, ic_space.Air>
+    /// Players brought to ground that was not loaded: it is looked over once it is.
+    arrivals: Vec<(u32, ic_space.Goal)>
+    /// The world each player was last given the weight of.
+    weighed: Map<u32, i32>
+    /// The game's numbers of blocks by their names.
+    states: Map<str, u32>
+    /// Finished modules looked over since the start.
+    checked: Vec<u64>
+    /// The landing plain is kept loaded.
+    /// For the console, run at the end of the tick.
+    pub commands: Vec<str>
+    /// What each player has heard of the launches under way.
+    ears: Vec<ic_space.Ear>
+    /// Players who watch a launch live, with its flight, and the countdowns everybody has been told about.
+    viewers: Vec<(u32, u64)>
+    announced: Vec<u64>
+    filmed: Vec<Filmed>
+    /// Players who pressed Watch, with the flight.
+    asked: Vec<(u32, u64)>
+}
+
+pub fn Cosmos.new(market: ic_market.Market) -> Cosmos {
+    let items = ic_core.Table.parse(items_tsv())
+    let catalog = ic_space.Catalog.new(space_table, { item => market.base(item) },
+        { item => match items.row(item) { .Some(row) => items.text(row, 1).to_owned(), .None => item.replace("_", " ") } })
+    Cosmos { space: ic_space.Space.new(), catalog: catalog, nations: ic_core.Table.parse(space_table("nations")), now: 0, awake: [], thunder: false, people: [], shown: [], facings: Map.new(), orbit: 0, moon: 0, airs: Map.new(), arrivals: [], weighed: Map.new(),
+        states: Map.new(), checked: [], commands: [], ears: [], viewers: [], announced: [], filmed: [], asked: [] }
+}
+
+fn space_blocks() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in SPACE_PIECES { out.push(content.id_hash(NS, id)) }
+    for id in SPACE_SCREENS { out.push(content.id_hash(NS, id)) }
+    for id in MOON_SITES { out.push(content.id_hash(NS, id)) }
+    out
+}
+
+fn space_block(hash: u64) -> str {
+    for id in SPACE_PIECES { if content.id_hash(NS, id) == hash { return id.clone() } }
+    for id in SPACE_SCREENS { if content.id_hash(NS, id) == hash { return id.clone() } }
+    ""
+}
+
+fn spot(x: i32, y: i32, z: i32) -> ic_space.Pos { ic_space.Pos { x: x.to_i64(), y: y.to_i64(), z: z.to_i64() } }
+
+fn near(a: ic_space.Pos, b: ic_space.Pos, reach: i64) -> bool {
+    let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z)
+    dx * dx + dy * dy + dz * dz <= reach * reach
+}
+
+// ---- owners: "b:" and a company, or "p:" and a player's account
+
+/// Who a player builds for: the company they pay as, else themselves.
+fn owner_of(market: ic_market.Market, key: u64) -> str {
+    match market.payer(key) { .Some(at) => "b:${market.biz.list[at].id}", .None => "p:$key" }
+}
+
+fn biz_of(market: ic_market.Market, owner: str) -> Option<u64> {
+    if owner.starts_with("b:") { market.biz_find(owner[2..owner.len()]) } else { .None }
+}
+
+/// Members of a company, and for what is a person's own also those in a company with them.
+fn belongs(market: ic_market.Market, owner: str, key: u64) -> bool {
+    if biz_of(market, owner) is .Some(at) { return market.biz.list[at].role(key) >= 0 }
+    let person = person_key(owner)
+    if person == 0 || person == key { return person != 0 }
+    for at in market.companies_of(key) { if market.biz.list[at].role(person) >= 0 { return true } }
+    false
+}
+
+/// The account in "p:..", 0 for a company.
+fn person_key(owner: str) -> u64 { if owner.starts_with("p:") { std.num.parse_u64(owner[2..owner.len()]) ?? 0 } else { 0 } }
+
+/// Who a player builds for at a place: whose land it is, on free land whoever they pay as.
+fn builds_for(g: Game, key: u64, pos: ic_space.Pos) -> str {
+    let owner = land_owner(g, pos)
+    if owner == "" { owner_of(g.trade.market, key) } else { owner }
+}
+
+/// Whose land this is, "" when it is nobody's.
+fn land_owner(g: Game, pos: ic_space.Pos) -> str {
+    if !g.realty.asked { return "" }
+    let ground = g.realty.land.at(pos.x, pos.z)
+    let .Owned { deed } = ground else { return "" }
+    let d = g.realty.land.deeds[deed]
+    if d.company != "" { "b:${d.company}" } else { "p:${d.owner.key}" }
+}
+
+/// What stands on land goes with it when it changes hands; rockets stay whose they are. What a closed company had
+/// goes to its last owner.
+fn settle_owners(mut g: Game) {
+    for owner in g.cosmos.space.owners() {
+        if !owner.starts_with("b:") { continue }
+        let id = owner[2..owner.len()]
+        if biz_of(g.trade.market, owner) is .Some(at) {
+            for m in g.trade.market.biz.list[at].members { if m.role == ic_market.OWNER { g.cosmos.space.heirs.insert(id.clone(), m.u) } }
+        } else if g.cosmos.space.heirs.lookup(id) is .Some(heir) { g.cosmos.space.pass_on(owner, "p:$heir") }
+    }
+    for i in 0..g.cosmos.space.site.pieces.len() {
+        let owner = land_owner(g, g.cosmos.space.site.pieces[i].pos)
+        if owner != "" { g.cosmos.space.site.pieces[i].owner = owner }
+    }
+    for i in 0..g.cosmos.space.gantries.len() {
+        let owner = land_owner(g, g.cosmos.space.gantries[i].pos)
+        if owner != "" { g.cosmos.space.gantries[i].owner = owner }
+    }
+}
+
+fn owner_name(market: ic_market.Market, owner: str) -> str {
+    if biz_of(market, owner) is .Some(at) { return market.biz.list[at].name.clone() }
+    if !owner.starts_with("p:") { return "a closed company" }
+    market.player_name((std.num.parse_i64(owner[2..owner.len()]) ?? 0).to_u64())
+}
+
+/// The person a limit counts against, so that more companies do not mean more pay.
+fn person_of(market: ic_market.Market, owner: str) -> str {
+    if biz_of(market, owner) is .Some(at) {
+        for member in market.biz.list[at].members { if member.role == ic_market.OWNER { return "p:${member.u}" } }
+    }
+    owner.clone()
+}
+
+/// The first member who is here, for whoever has to be somebody.
+fn member_here(g: Game, owner: str) -> Option<Person> {
+    for person in g.cosmos.people { if belongs(g.trade.market, owner, person.key) { return .Some(person) } }
+    .None
+}
+
+fn tell_members(g: Game, owner: str, words: str) needs { marrow.WorldWrite } {
+    for person in g.cosmos.people {
+        if belongs(g.trade.market, owner, person.key) { let _ = ic_host.tell(person.player, "[Space] $words") }
+    }
+}
+
+// ---- screens
+
+fn space_view(ev: ic_host.Event, screen: ic_space.Screen, tab: u32) -> View {
+    let kind: u32 = 0
+    for i in 0..ic_space.SCREENS.len() { if ic_space.SCREENS[i] == screen { kind = i.to_u32() } }
+    View { area: .Space, kind: kind, tab: tab, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+}
+
+fn piece_at(g: Game, pos: ic_space.Pos) -> Option<u64> {
+    for i in 0..g.cosmos.space.site.pieces.len() { if g.cosmos.space.site.pieces[i].pos == pos { return .Some(i) } }
+    .None
+}
+
+fn world_of(g: Game, dim: i32) -> ic_space.World {
+    if dim != 0 && dim == g.cosmos.orbit { .Orbit } else if dim != 0 && dim == g.cosmos.moon { .Moon } else { .Earth }
+}
+
+/// Whose thing the player looks at, "" when it is gone.
+fn screen_owner(g: Game, key: u64, v: View) -> str {
+    let pos = spot(v.x, v.y, v.z)
+    let away: Option<ic_space.Pos> = match g.cosmos.space.traveller(key) { .Some(i) => .Some(g.cosmos.space.away[i].gantry), .None => .None }
+    match v.kind {
+        0 | 1 | 2 => match piece_at(g, pos) { .Some(i) => g.cosmos.space.site.pieces[i].owner.clone(), .None => "" },
+        3 | HOLD => {
+            let at = if v.dim == 0 { pos } else { away ?? pos }
+            for gantry in g.cosmos.space.gantries { if gantry.pos == at { return gantry.owner.clone() } }
+            ""
+        },
+        4 => "p:$key",
+        _ => {
+            if world_of(g, v.dim) != .Moon { return builds_for(g, key, pos) }
+            match g.cosmos.space.base_near(pos) { .Some(i) => g.cosmos.space.bases[i].owner.clone(), .None => "" }
+        },
+    }
+}
+
+/// The player as the rules know them, `.None` when the thing is gone or not theirs to use.
+fn space_viewer(g: Game, player: u32, v: View) -> Option<ic_space.Viewer> needs { marrow.WorldRead } {
+    let key = ic_host.account_key(player)
+    let owner = screen_owner(g, key, v)
+    if key == 0 || owner == "" || !belongs(g.trade.market, owner, key) { return .None }
+    let c = g.cosmos
+    let carries: Vec<ic_space.Part> = if v.kind == 0 { deal_for(g, player, key).stock.clone() } else { [] }
+    .Some(ic_space.Viewer {
+        player: key, person: person_of(g.trade.market, owner), owner: owner, owner_name: owner_name(g.trade.market, owner),
+        pos: spot(v.x, v.y, v.z), tab: v.tab, place: world_of(g, v.dim), day: c.now / DAY, now_ms: g.wall_ms,
+        world: conditions(g, owner, key), saver: g.trade.market.knows_node(key, "l4b"), fast_cargo: knows(g, owner, "l4c"), shunned_by: shunned_by(g, key),
+        hired: hired_for(g, owner), decides: g.trade.rank(owner, key) >= ic_market.PARTNER,
+        carries: carries, free_service: knows(g, owner, "r4a"), roof: v.kind == 0 && !ic_host.sees_sky(v.dim, v.x, v.y + 1, v.z),
+    })
+}
+
+/// Whether research of this owner, or of anybody in their company, is done.
+fn knows(g: Game, owner: str, node: str) -> bool { g.trade.market.owner_knows(owner, node) }
+
+/// What a launch of this owner by `key` meets now.
+fn conditions(g: Game, owner: str, key: u64) -> ic_space.Conditions {
+    ic_space.Conditions { now: g.cosmos.now, seed: seed_of(g, key), thunder: g.cosmos.thunder, throttle: knows(g, owner, "r2"), legs: knows(g, owner, "r3"), shield: knows(g, owner, "r3b") }
+}
+
+/// The nations that think too little of a player to give them a job.
+fn shunned_by(g: Game, key: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let table = g.cosmos.nations
+    for i in 0..table.len() { if g.lands.realm.standing(g.lands.t, key, table.text(i, 0)) < ic_space.MIN_STANDING { out.push(table.text(i, 0).to_owned()) } }
+    out
+}
+
+/// Another number for every flight, the same after a restart.
+fn seed_of(g: Game, key: u64) -> i64 {
+    (std.hash.xxh64("${g.trade.market.seed}:$key:${g.cosmos.now}:${g.cosmos.space.next_id}", 0) & 0xFFFF_FFFF_FFFF).to_i64()
+}
+
+fn hold_of(g: Game, player: u32, v: View) -> Option<u64> needs { marrow.WorldRead } {
+    let key = ic_host.account_key(player)
+    let at = spot(v.x, v.y, v.z)
+    if v.dim != 0 {
+        let .Some(i) = g.cosmos.space.traveller(key) else { return .None }
+        if world_of(g, v.dim) != .Moon || g.cosmos.space.away[i].ship is .None { return .None }
+        at = g.cosmos.space.away[i].gantry
+    } else if g.cosmos.space.gantry_used(at) { return .None }
+    for i in 0..g.cosmos.space.gantries.len() {
+        if g.cosmos.space.gantries[i].pos == at { return if belongs(g.trade.market, g.cosmos.space.gantries[i].owner, key) { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+fn space_page(g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == TELESCOPE {
+        let page = ic_ui.Page.new("Space telescope")
+        for line in look_up(g, v.dim, spot(v.x, v.y, v.z)) { page.text(line, .Plain) }
+        return .Some(page)
+    }
+    if v.kind == HOLD {
+        let .Some(_) = hold_of(g, player, v) else { return .None }
+        let page = ic_ui.Page.new("Argosy cargo hold")
+        let stacks: Vec<ic_ui.Stack> = []
+        for slot in 0..ic_space.HOLD_SLOTS { stacks.push(look_of(g, space_get(g, player, v, slot))) }
+        page.grid("", 0, HOLD_ACROSS, move stacks)
+        page.widgets.push(.Inventory)
+        page.button(ic_space.DO_HOLD, 0, 0, "Back")
+        return .Some(page)
+    }
+    let .Some(who) = space_viewer(g, player, v) else { return .None }
+    .Some(g.cosmos.space.page(g.cosmos.catalog, ic_space.SCREENS[v.kind.to_u64()], who))
+}
+
+fn space_slots(v: View) -> u64 { if v.kind == HOLD { ic_space.HOLD_SLOTS } else { 0 } }
+
+fn space_get(g: Game, player: u32, v: View, slot: u64) -> ic_host.StackInfo needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(at) = hold_of(g, player, v) else { return ic_host.StackInfo {} }
+    if slot >= g.cosmos.space.gantries[at].hold.len() { return ic_host.StackInfo {} }
+    unpack_stack(g.cosmos.space.gantries[at].hold[slot])
+}
+
+fn space_set(mut g: Game, player: u32, v: View, slot: u64, h: ic_host.StackInfo) needs { marrow.WorldRead } {
+    let .Some(at) = hold_of(g, player, v) else { return }
+    let there = slot < g.cosmos.space.gantries[at].hold.len()
+    if h.count == 0 {
+        if there { let _ = g.cosmos.space.gantries[at].hold.remove(slot) ?? return }
+    } else if there {
+        g.cosmos.space.gantries[at].hold[slot] = pack_stack(g, h) ?? return
+    } else {
+        g.cosmos.space.gantries[at].hold.push(pack_stack(g, h) ?? return)
+    }
+}
+
+// ---- stacks that wait outside a player's hands
+
+/// A stack as the records keep it: our name for it or the game's number, and everything written on it. .None when that is too much.
+fn pack_stack(g: Game, h: ic_host.StackInfo) -> Option<ic_space.Cargo> needs { marrow.WorldRead } {
+    let (name, data) = (g.trade.name_of(h.bits), ic_host.meta_text(h.meta)?)
+    .Some(ic_space.Cargo { item: if name == "" { "#${h.bits}" } else { name }, count: h.count.to_i64(), data: data })
+}
+
+fn unpack_stack(c: ic_space.Cargo) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    let bits = if c.item.starts_with("#") { std.num.parse_u64(c.item[1..c.item.len()]) ?? 0 } else { item_bits(c.item)[0] }
+    ic_host.StackInfo { bits: bits, count: c.count.to_u32(), meta: ic_host.meta_from(c.data) ?? 0 }
+}
+
+/// Into the player's hands, and at their feet what does not fit.
+fn hand_over(mut g: Game, player: u32, h: ic_host.StackInfo) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left = pour_all(mut g, player, View { area: .Space }, OWN, OWN_SLOTS, 0, h)
+    if left.count > 0 && ic_host.server_player_pose(player) is .Some(p) {
+        drop_held(p.0, std.f64.floor(p.1).to_i32(), std.f64.floor(p.2).to_i32(), std.f64.floor(p.3).to_i32(), left)
+    }
+}
+
+// ---- buttons
+
+fn deal_for(g: Game, player: u32, key: u64) -> ic_space.Deal needs { marrow.WorldRead } {
+    let stock: Vec<ic_space.Part> = []
+    for slot in 0..OWN_SLOTS {
+        let h = ic_host.player_stack_get(player, slot.to_u16())
+        let grade = ic_host.marks_read(h.meta).0.grade
+        stock.push(ic_space.Part {
+            item: if h.count == 0 { "" } else { g.trade.name_of(h.bits) }, count: h.count.to_i64(),
+            grade: if grade < 0 { .None } else { .Some(grade.to_i64()) }, bought: false,
+        })
+    }
+    ic_space.Deal {
+        now: g.cosmos.now, stock: stock, money: g.trade.market.balance(key), person: .Some(key),
+        company: match g.trade.market.payer(key) { .Some(at) => g.trade.market.biz.list[at].id.clone(), .None => "" },
+    }
+}
+
+/// Carries out what a rule took and gave. False when the money was refused; then nothing at all happened.
+fn settle_deal(mut g: Game, player: u32, key: u64, deal: ic_space.Deal, before: ic_space.Space) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let day = g.cosmos.now / DAY
+    if deal.cost > 0 && !g.trade.market.charge(key, deal.cost, deal.reason, day) {
+        g.cosmos.space = before.clone()
+        return false
+    }
+    for slot in 0..deal.stock.len() {
+        let h = ic_host.player_stack_get(player, slot.to_u16())
+        let taken = h.count.to_i64() - deal.stock[slot].count
+        if taken > 0 { let _ = take_stack(player, slot, taken) }
+    }
+    for part in deal.back { g.trade.give(player, gift_of(part)) }
+    for paid in deal.refunds {
+        match g.trade.market.biz_find(paid.company) {
+            .Some(at) => g.trade.market.biz_income(at, paid.by, paid.amount, "Space: assembly money back", day),
+            .None => g.trade.market.pay(paid.by, paid.amount, "Space: assembly money back", day),
+        }
+    }
+    true
+}
+
+fn gift_of(part: ic_space.Part) -> ic_market.Gift {
+    ic_market.Gift { item: part.item.clone(), count: part.count, piece: ic_market.Piece { grade: part.grade ?? -1 } }
+}
+
+/// What a click in the player's screen does; `v.tab` is what they had picked.
+fn space_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb == ic_space.DO_HOLD {
+        let i = g.session(player)
+        let back: u32 = if v.dim == 0 { 3 } else { 4 }
+        g.sessions[i].view = .Some(View { kind: if v.kind == HOLD { back } else { HOLD }, ..v })
+        return ""
+    }
+    if v.kind == HOLD { return "" }
+    let .Some(who) = space_viewer(g, player, v) else { return "" }
+    let said = match act.verb {
+        ic_space.DO_MOON => space_depart(mut g, who.player),
+        ic_space.DO_LOAD_HELD | ic_space.DO_LOAD_KITS | ic_space.DO_TAKE_BACK | ic_space.DO_TAKE => base_goods(mut g, player, who, act),
+        _ => {
+            let deal = deal_for(g, player, who.player)
+            deal.free_service = knows(g, who.owner, "r4a")
+            deal.quick_service = knows(g, who.owner, "r4b")
+            let before = g.cosmos.space.clone()
+            let words = g.cosmos.space.act(g.cosmos.catalog, ic_space.SCREENS[v.kind.to_u64()], who, act, mut deal)
+            if settle_deal(mut g, player, who.player, deal, before) { words } else { g.cosmos.catalog.say("not_paid", []) }
+        },
+    }
+    do_notices(mut g)
+    said
+}
+
+/// What to call a player in a sentence.
+fn called(player: u32) -> str needs { marrow.WorldRead } {
+    let name = ic_host.player_name(player)
+    if name == "" { "Somebody" } else { name }
+}
+
+fn space_depart(mut g: Game, key: u64) -> str needs { marrow.WorldRead } {
+    let bare: Vec<(u64, str)> = []
+    for person in g.cosmos.people {
+        if !suited(g, person.player) && !ic_host.plays_free(person.player) { bare.push((person.key, called(person.player))) }
+    }
+    let saver = g.trade.market.knows_node(key, "l4b")
+    g.cosmos.space.depart(g.cosmos.catalog, key, g.cosmos.now, saver, {
+        who => for row in bare { if row.0 == who { return row.1.clone() } }
+        ""
+    }, { cargo => if banned_off_earth(cargo.item) { cargo.item.replace("_", " ") } else { "" } })
+}
+
+/// Loading the cargo ship on the Earth and emptying the store of the base on the Moon.
+fn base_goods(mut g: Game, player: u32, who: ic_space.Viewer, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = g.cosmos.space.base(g.cosmos.catalog, who.owner)
+    let moon = who.place is .Moon
+    let catalog = g.cosmos.catalog
+    let index = if act.a < 0 { u64.MAX } else { act.a.to_u64() }
+    if act.verb == ic_space.DO_TAKE || act.verb == ic_space.DO_TAKE_BACK {
+        let store = act.verb == ic_space.DO_TAKE
+        let count = if store { g.cosmos.space.bases[at].store.len() } else { g.cosmos.space.bases[at].manifest.len() }
+        if store != moon || index >= count { return if store { catalog.say("cargo_at_base", []) } else { "" } }
+        let cargo = if store { g.cosmos.space.bases[at].store.remove(index) ?? return "" } else { g.cosmos.space.bases[at].manifest.remove(index) ?? return "" }
+        hand_over(mut g, player, unpack_stack(cargo))
+        return if store { catalog.say("cargo_taken", []) } else { "" }
+    }
+    if moon { return catalog.say("cargo_on_earth", []) }
+    let held = act.verb == ic_space.DO_LOAD_HELD
+    let hand = ic_host.selected_slot(player).to_u64()
+    let loaded: i64 = 0
+    for slot in 0..OWN_SLOTS {
+        let h = ic_host.player_stack_get(player, slot.to_u16())
+        if h.count == 0 || held && slot != hand { continue }
+        let .Some(cargo) = pack_stack(g, h) else {
+            if held { return catalog.say("cargo_too_much", []) }
+            continue
+        }
+        if !held && !g.cosmos.is_kit(cargo.item) && cargo.item != "lunar_builder_robot" { continue }
+        if !g.cosmos.space.bases[at].load(cargo) {
+            if held { return catalog.say("cargo_full", []) }
+            break
+        }
+        let _ = take_stack(player, slot, h.count.to_i64())
+        loaded += 1
+    }
+    if held { return catalog.say(if loaded == 0 { "cargo_hold_it" } else { "cargo_loaded" }, []) }
+    if loaded == 0 { catalog.say("cargo_nothing", []) } else { catalog.say("cargo_loaded_kits", ["$loaded"]) }
+}
+
+fn Cosmos.is_kit(c: Cosmos, item: str) -> bool {
+    for kind in c.catalog.modules { if item == "${kind.id}_kit" { return true } }
+    false
+}
+
+/// What drives, flies, shoots or blows up, but for the rover: it stays on the Earth.
+const EARTH_ONLY: str = "tank pickup_truck forklift apc fighter_jet helicopter attack_helicopter transport_helicopter heavy_lift_helicopter stealth_jet civil_plane private_jet passenger_airliner car_sedan car_hatchback car_pickup car_van car_box_truck car_sports car_police go_kart electric_kart salvage_submarine motorcycle dirt_bike race_car jet_ski service_pistol heavy_revolver smg carbine assault_rifle battle_rifle marksman_rifle bolt_sniper shotgun light_machine_gun rail_rifle bullpup_rifle anti_materiel_rifle grenade_launcher combat_shotgun minigun manpads rpg_launcher frag_grenade breaching_charge dynamite_stick remote_detonator recon_quadcopter fpv_strike_drone recon_uav drone_controller cargo_drone mg_30cal recoilless_rifle tow_launcher spike_launcher"
+
+fn banned_off_earth(item: str) -> bool { item.starts_with("sentry_") || " $EARTH_ONLY ".contains(" $item ") }
+
+// ---- blocks
+
+fn space_place(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = space_block(ev.block_hash)
+    let key = g.trade.account(ev.player_id)
+    if key != 0 && moon_site(ev.block_hash) == "company_flag" { plant_flag(mut g, ev, key) }
+    if ev.dim != 0 || key == 0 { return }
+    let pos = spot(ev.x, ev.y, ev.z)
+    let owner = builds_for(g, key, pos)
+    if id == "crew_gantry" {
+        let _ = g.cosmos.space.gantry(pos, owner)
+        return
+    }
+    let .Some(kind) = ic_space.piece_named(id) else { return }
+    g.cosmos.space.site.place(pos, kind, owner)
+    let words = g.cosmos.space.site.placed(g.cosmos.catalog, pos, owner)
+    if words != "" { let _ = ic_host.tell(ev.player_id, words) }
+}
+
+/// Why the block must stay, or "" when it may go.
+fn space_keeps(g: Game, pos: ic_space.Pos) -> str {
+    let why = site_keeps(g, pos)
+    if why == "" && g.cosmos.space.gantry_used(pos) { g.cosmos.catalog.say("gantry_away", []) } else { why }
+}
+
+/// The part of it that holds against blasts too: a mount with a rocket, and the tower of one that flies.
+fn site_keeps(g: Game, pos: ic_space.Pos) -> str {
+    let c = g.cosmos
+    if piece_at(g, pos) is .Some(i) {
+        let piece = c.space.site.pieces[i]
+        if piece.kind == .Mount && c.space.holds(pos, piece.owner) { return c.catalog.say("mount_holds", []) }
+        if (piece.kind == .Tower || piece.kind == .Arm) && c.space.tower_flying(piece) { return c.catalog.say("tower_flying", []) }
+    }
+    ""
+}
+
+/// The game removes and drops the block itself; what it held comes out here. True when the block must stay.
+fn space_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if moon_site(ev.block_hash) != "" { drop_site(mut g, ev) }
+    if ev.dim != 0 { return false }
+    let pos = spot(ev.x, ev.y, ev.z)
+    let why = space_keeps(g, pos)
+    if why != "" {
+        ic_host.cancel()
+        let _ = ic_host.tell(ev.player_id, why)
+        return true
+    }
+    g.cosmos.space.site.remove(pos)
+    for i in 0..g.cosmos.space.gantries.len() {
+        if g.cosmos.space.gantries[i].pos != pos { continue }
+        let deal = ic_space.Deal { now: g.cosmos.now, stock: [], money: 0, person: .None }
+        if g.cosmos.space.gantries[i].station { deal.back.push(ic_space.Part { item: "space_station_module", count: 1, grade: .None, bought: false }) }
+        let hold = g.cosmos.space.gantries[i].hold.clone()
+        g.cosmos.space.strip_gantry(i, mut deal)
+        g.cosmos.space.gantries.retain { gantry => gantry.pos != pos }
+        for part in deal.back { hold.push(ic_space.Cargo { item: part.item.clone(), count: part.count }) }
+        for cargo in hold { drop_cargo(ev, cargo) }
+        break
+    }
+    false
+}
+
+fn drop_cargo(ev: ic_host.Event, cargo: ic_space.Cargo) needs { marrow.WorldWrite } {
+    let h = unpack_stack(cargo)
+    let left = h.count
+    while left > 0 {
+        let pile = std.num.min(left, 64)
+        drop_held(ev.dim, ev.x, ev.y, ev.z, some_of(h, pile))
+        left -= pile
+    }
+}
+
+fn space_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(ev.player_id)
+    if key == 0 { return .None }
+    let site = moon_site(ev.block_hash)
+    if site != "" {
+        use_site(mut g, ev, key, site)
+        return .None
+    }
+    let id = space_block(ev.block_hash)
+    let pos = spot(ev.x, ev.y, ev.z)
+    if company_piece(g, ev) {
+        ic_host.hint(ev.player_id, g.cosmos.catalog.say("company_own", []))
+        return .None
+    }
+    let known = piece_at(g, pos) is .Some(_)
+    for gantry in g.cosmos.space.gantries { if gantry.pos == pos { known = true } }
+    // One that came from /setblock had no player to place it: whoever uses it first owns it.
+    if ev.dim == 0 && !known { space_place(mut g, ev) }
+    let catalog = g.cosmos.catalog
+    let words = match id {
+        "landing_pad" | "tracking_dish" | "propellant_tank" | "mission_screen" => catalog.say("about_$id", []),
+        "tower_section" | "catch_arm" => g.cosmos.space.site.placed(catalog, pos, screen_owner(g, key, space_view(ev, .Mount, 0))),
+        _ => "",
+    }
+    let v = match id {
+        "launch_mount" => space_view(ev, .Mount, 0),
+        "flame_deflector" => space_view(ev, .Fire, 0),
+        "flight_console" => space_view(ev, .Console, 0),
+        "crew_gantry" => space_view(ev, .Gantry, 0),
+        "moon_console" => space_view(ev, .Base, 0),
+        "cabin_panel" | "lander_descent" => space_view(ev, .Trip, 0),
+        _ => {
+            let _ = ic_host.tell(ev.player_id, words)
+            return .None
+        },
+    }
+    if space_viewer(g, ev.player_id, v) is .None {
+        let owner = screen_owner(g, key, v)
+        let _ = ic_host.tell(ev.player_id, if owner == "" { catalog.say("nobodys", []) } else { "This belongs to ${owner_name(g.trade.market, owner)}." })
+        return .None
+    }
+    if v.kind == 0 {
+        let owner = screen_owner(g, key, v)
+        g.cosmos.space.claim(pos, owner)
+        v.tab = g.cosmos.space.first_tab(pos, owner)
+    }
+    if v.kind == 2 { list_offers(mut g, screen_owner(g, key, v), shunned_by(g, key)) }
+    .Some(v)
+}
+
+/// Today's government jobs for an owner, from the nations that deal with whoever looks.
+fn list_offers(mut g: Game, owner: str, shunned_by: Vec<str>) {
+    let nations: Vec<ic_space.Nation> = []
+    for i in 0..g.cosmos.nations.len() {
+        let id = g.cosmos.nations.text(i, 0).to_owned()
+        if !shunned_by.contains(id) { nations.push(ic_space.Nation { id: id, name: g.cosmos.nations.text(i, 1).to_owned() }) }
+    }
+    let means = ic_space.Means {}
+    for gantry in g.cosmos.space.gantries {
+        if gantry.owner != owner { continue }
+        if gantry.capsule { means.capsule = true }
+        if gantry.lander { means.lander = true }
+        if gantry.deck >= ic_space.CABIN_CAPSULES { means.cabin = true }
+    }
+    for base in g.cosmos.space.bases { if base.owner == owner && base.slot.is_some() { means.moon_base = true } }
+    let _ = g.cosmos.space.list_jobs(g.cosmos.catalog, owner, g.cosmos.now / DAY, nations, means)
+}
+
+// ---- time
+
+fn space_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some((now, thunder)) = ic_host.overworld_now() else { return }
+    g.cosmos.now = now
+    g.cosmos.thunder = thunder
+    if g.cosmos.moon == 0 && g.clock % 20 == 1 {
+        g.cosmos.moon = ic_host.dimension_named("$NS:moon") ?? 0
+        g.cosmos.orbit = ic_host.dimension_named("$NS:orbit") ?? 0
+    }
+    g.cosmos.people.clear()
+    for i in 0..c.count {
+        let key = g.trade.account(c.ids[i])
+        if key != 0 { g.cosmos.people.push(Person { player: c.ids[i], key: key, dim: c.dims[i], pos: ic_space.Pos { x: c.xs[i], y: c.ys[i], z: c.zs[i] } }) }
+    }
+    weigh_players(mut g)
+    settle_arrivals(mut g)
+    launch_crews(mut g)
+    let _ = company_launches(mut g)
+    fly_rockets(mut g)
+    launch_sounds(mut g)
+    tell_flights(mut g)
+    rovers(mut g)
+    show_space_people(mut g)
+    match g.clock % 20 {
+        7 | 17 => moon_step(mut g),
+        9 => webcast_step(mut g),
+        11 => finish_builds(mut g),
+        13 => show_walls(mut g),
+        _ => {},
+    }
+    if g.clock % 100 == 13 {
+        hand_rooms_back(mut g)
+        // No time runs on a job while whoever took it is away.
+        let gone = g.cosmos.space.takers()
+        gone.retain { key => player_of(g, key) is .None }
+        g.cosmos.space.jobs_wait(now, 100, gone)
+        g.cosmos.space.expire_jobs(g.cosmos.catalog, now)
+        let stations = [station.owner.clone() for station in g.cosmos.space.stations if member_here(g, station.owner).is_some()]
+        g.cosmos.space.station_pay(100, { owner => stations.contains(owner) })
+        pay_owners(mut g)
+    }
+    if g.clock % 200 == 3 { settle_owners(mut g) }
+    show_space(mut g)
+    do_notices(mut g)
+    for (player, flight) in std.mem.take(mut g.cosmos.asked) {
+        let i = g.session(player)
+        g.close(i)
+        g.watch_flight(player, flight)
+    }
+}
+
+/// The company launch sites whose turn it is; gives how many.
+fn company_launches(mut g: Game) -> u64 needs { marrow.WorldWrite } {
+    let looks: u64 = 0
+    let i = g.clock % COMPANY_TURNS
+    while i < g.cosmos.space.companies.len() {
+        company_turn(mut g, i)
+        looks += 1
+        i += COMPANY_TURNS
+    }
+    looks
+}
+
+/// Near somebody it counts down and flies; those near are told two minutes ahead. What stands there is put on the scene when it changes.
+fn company_turn(mut g: Game, i: u64) needs { marrow.WorldWrite } {
+    let mount = g.cosmos.space.companies[i].mount
+    let near_by = false
+    for person in g.cosmos.people { if person.dim == 0 && near(person.pos, mount, ic_space.COMPANY_NEAR) { near_by = true } }
+    let was = g.cosmos.space.companies[i].phase
+    if g.cosmos.space.companies[i].step(g.cosmos.catalog, i, g.cosmos.now, near_by, mut g.trade.rng) {
+        for person in g.cosmos.people {
+            if person.dim != 0 || !near(person.pos, mount, ic_space.COMPANY_NEAR) { continue }
+            let _ = ic_host.tell(person.player, g.cosmos.space.companies[i].warning(g.cosmos.catalog, person.pos, g.cosmos.now))
+        }
+    }
+    let awake = !g.cosmos.space.companies[i].flight.is_empty() || near_by && piece_near(g, 0, mount)
+    if awake != g.cosmos.awake.any({ k => k == i }) {
+        if awake { g.cosmos.awake.push(i) } else { g.cosmos.awake.retain { k => k != i } }
+    }
+    let id = company_prop(i)
+    if g.cosmos.space.companies[i].phase == was && g.scene.get(id) is .Some(_) { return }
+    match g.cosmos.space.companies[i].standing_body(i) {
+        .Some(body) => g.scene.put(id, body_prop(body, 0)),
+        .None => g.scene.remove(id),
+    }
+}
+
+/// The prop of what stands at a company's site.
+fn company_prop(i: u64) -> u64 { ic_scene.prop_id(Area.Space.number(), ic_space.company_key(i) + 5) }
+
+/// Whether no blast takes this from a company. Blasts are where players are, so the sites awake are enough.
+fn Game.company_owns(g: Game, pos: ic_space.Pos) -> bool {
+    for i in g.cosmos.awake {
+        let site = g.cosmos.space.companies[i]
+        if site.mount == pos || site.pad == pos || site.equipment().any({ piece => piece.1 == pos }) { return true }
+    }
+    false
+}
+
+/// Whether this piece of a launch site is a company's: the block says so itself, whoever knows of the site.
+fn company_piece(g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead } {
+    if ev.dim != 0 || space_block(ev.block_hash) == "" { return false }
+    g.company_at(spot(ev.x, ev.y, ev.z)) is .Some(_) || ic_host.block_name(0, ev.x, ev.y, ev.z).contains("company=true")
+}
+
+/// For world generation: a company's launch site stands here, with its mount and its landing pad. Telling it twice is fine.
+pub fn Game.company_site(mut g: Game, company: str, mount: ic_space.Pos, pad: ic_space.Pos) {
+    if g.company_at(mount) is .None { g.cosmos.space.companies.push(ic_space.CompanySite { company: company.clone(), mount: mount, pad: pad }) }
+}
+
+/// The company site whose mount or pad this is.
+fn Game.company_at(g: Game, pos: ic_space.Pos) -> Option<u64> {
+    for i in 0..g.cosmos.space.companies.len() {
+        if g.cosmos.space.companies[i].mount == pos || g.cosmos.space.companies[i].pad == pos { return .Some(i) }
+    }
+    .None
+}
+
+/// Moves every flight on by one tick.
+fn fly_rockets(mut g: Game) needs { marrow.WorldRead } {
+    let any = false
+    for flight in g.cosmos.space.flights { if flight.active() { any = true } }
+    if !any { return }
+    let watched: Vec<u64> = []
+    for flight in g.cosmos.space.flights {
+        if flight.phase is .Countdown && (flight.crewed || is_watched(g, flight.owner, flight.mount)) { watched.push(flight.id) }
+    }
+    let seats: Vec<(u64, ic_space.Presence)> = []
+    for gantry in g.cosmos.space.gantries {
+        for key in gantry.seats {
+            for person in g.cosmos.people {
+                if person.key == key { seats.push((key, if person.dim == 0 && near(person.pos, gantry.pos, BOARD_REACH) { .Beside(person.pos) } else { .Far })) }
+            }
+        }
+    }
+    let tested: Vec<str> = []
+    for i in 0..g.cosmos.space.flights.len() {
+        let owner = g.cosmos.space.flights[i].owner.clone()
+        if !g.cosmos.space.flights[i].active() { continue }
+        if g.cosmos.space.flights[i].phase is .Countdown { g.cosmos.space.flights[i].pad_top = pad_height(g.cosmos.space.flights[i].pad) }
+        if knows(g, owner, "r4b") { tested.push(owner) }
+    }
+    let happened: Vec<(u64, u64)> = []
+    let _ = g.cosmos.space.fly(g.cosmos.catalog, g.cosmos.now, { owner => tested.contains(owner) }, { flight => watched.contains(flight.id) }, {
+        key => for seat in seats { if seat.0 == key { return seat.1 } }
+        .Offline
+    }, mut happened)
+}
+
+/// How high a rocket stands on a pad block: on its slab, or level with the ground when the pad is dug in flush.
+fn pad_height(pad: ic_space.Pos) -> f64 needs { marrow.WorldRead } {
+    let (x, y, z) = (pad.x.to_i32(), pad.y.to_i32(), pad.z.to_i32())
+    if ic_host.is_firm(0, x + 1, y, z) && ic_host.is_firm(0, x - 1, y, z) { 1.0 } else { 0.125 }
+}
+
+/// A countdown needs one of the owners near the mount or at one of their consoles.
+fn is_watched(g: Game, owner: str, mount: ic_space.Pos) -> bool {
+    for person in g.cosmos.people {
+        if person.dim != 0 || !belongs(g.trade.market, owner, person.key) { continue }
+        if near(person.pos, mount, WATCH_REACH) { return true }
+        for piece in g.cosmos.space.site.pieces {
+            if piece.kind == .Console && piece.owner == owner && near(person.pos, piece.pos, CONSOLE_REACH) { return true }
+        }
+    }
+    false
+}
+
+fn finish_builds(mut g: Game) needs { marrow.WorldWrite } {
+    for id in g.cosmos.space.finish_due(g.cosmos.catalog, g.cosmos.now) {
+        let .Some(i) = g.cosmos.space.index_by_id(id) else { continue }
+        let rocket = g.cosmos.space.rockets[i]
+        let words = if rocket.state is .Ready { "build_ready" } else { "build_serviced" }
+        tell_members(g, rocket.owner, g.cosmos.catalog.say(words, [g.cosmos.catalog.rocket(rocket.kind).name.clone()]))
+    }
+}
+
+/// Waiting pay goes out to owners who have a member here, within the hour's limit.
+fn pay_owners(mut g: Game) needs { marrow.WorldWrite } {
+    let owners: Vec<str> = []
+    for owner in g.cosmos.space.ledger.owed.keys() { if g.cosmos.space.ledger.waiting(owner) > 0 { owners.push(owner.clone()) } }
+    for owner in owners {
+        let .Some(person) = member_here(g, owner) else { continue }
+        let amount = g.cosmos.space.ledger.take(owner, person_of(g.trade.market, owner), g.wall_ms, g.cosmos.catalog.rules.hour_cap)
+        if amount <= 0 { continue }
+        let day = g.cosmos.now / DAY
+        match biz_of(g.trade.market, owner) {
+            .Some(at) => g.trade.market.biz_income(at, person.key, amount, "Space: satellite pay", day),
+            .None => {
+                // A partner may be here while the owner is not: the money is still the owner's.
+                let own = person_key(owner)
+                if player_of(g, own) is .Some(_) { g.trade.market.deposit(own, amount, "Space: satellite pay", day, "") } else { g.trade.market.pay(own, amount, "Space: satellite pay", day) }
+            },
+        }
+        let part = g.cosmos.space.ledger.crew_part(owner, amount)
+        if part > 0 { g.trade.post(owner, person.key, -part, "Launch crew share", false) }
+        let left = g.cosmos.space.ledger.waiting(owner)
+        tell_members(g, owner, g.cosmos.catalog.say(if left > 0 { "pay_part" } else { "pay_all" }, [ic_core.money(amount), ic_core.money(left)]))
+    }
+}
+
+/// Does what the rules asked for since the last time.
+fn do_notices(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.cosmos.space.notices.is_empty() { return }
+    let notices = std.mem.take(mut g.cosmos.space.notices)
+    for notice in notices {
+        match notice {
+            .Tell(owner, words) => tell_members(g, owner, words),
+            .News(owner, words, to_all) => {
+                let headline = "${owner_name(g.trade.market, owner)} $words"
+                if to_all { for person in g.cosmos.people { let _ = ic_host.tell(person.player, "[Space] $headline.") } } else { tell_members(g, owner, "$headline.") }
+                let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "space", headline: headline }, g.trade.market.now)
+            },
+            .Say(key, words) => if player_of(g, key) is .Some(player) { let _ = ic_host.tell(player, words) },
+            .Go(key, goal, words) => if player_of(g, key) is .Some(player) {
+                take_there(mut g, player, goal)
+                if words != "" { let _ = ic_host.tell(player, words) }
+            },
+            .Unpark(pos) => g.cosmos.space.leaving.push(pos),
+            .Standing(key, nation, change, why) => nation_standing(mut g, key, nation, change, why),
+            .Orbited(owner, key, satellite) => satellite_up(mut g, owner, key, satellite),
+            .Landed(owner) => for i in 0..g.trade.market.bigs.len() {
+                let who = g.trade.market.bigs[i].owner
+                if g.trade.market.bigs[i].kind != ic_market.BIG_MOON || !belongs(g.trade.market, owner, who) { continue }
+                g.trade.market.big_event(who, ic_market.BIG_MOON)
+                break
+            },
+            // A button has no way to the net; the next tick does.
+            .Watch(key, flight) => if player_of(g, key) is .Some(player) { g.cosmos.asked.push((player, flight)) },
+        }
+    }
+}
+
+/// An own satellite is up. It counts for whoever won the order for it in this company, else for who launched it.
+fn satellite_up(mut g: Game, owner: str, launcher: u64, satellite: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    unlock_perk(mut g, owner, launcher, satellite)
+    let who = launcher
+    for c in g.trade.market.board.contracts {
+        if c.kind != 2 || c.state != 1 || c.item != satellite || !belongs(g.trade.market, owner, c.winner) { continue }
+        who = c.winner
+        break
+    }
+    story_orbit(mut g, who, g.cosmos.catalog.satellite(satellite).name.clone())
+    let (said, pay) = g.trade.market.contract_orbited(who, satellite, g.trade.market.now)
+    g.cosmos.space.ledger.add("p:$who", pay)
+    if said != "" && player_of(g, who) is .Some(player) { let _ = ic_host.tell(player, said) }
+    g.trade.market.big_event(who, ic_market.BIG_STATION)
+}
+
+/// The lasting bonus of a satellite goes to its launcher and to everybody in the company. Other areas ask `perk_has`.
+fn unlock_perk(mut g: Game, owner: str, launcher: u64, satellite: str) needs { marrow.WorldWrite } {
+    let perk = g.combat.rules.t.orbit_perk("$NS:$satellite")
+    if perk == "" { return }
+    let people: Vec<u64> = [launcher]
+    if biz_of(g.trade.market, owner) is .Some(at) { for m in g.trade.market.biz.list[at].members { if m.u != launcher { people.push(m.u) } } }
+    for key in people {
+        if g.combat.rules.perk_has(key, perk) { continue }
+        g.combat.rules.perk_add(key, perk)
+        let words = "${g.combat.rules.t.message("orbit_perk_prefix").trim()} $perk${g.combat.rules.t.message("orbit_perk_suffix")}"
+        if player_of(g, key) is .Some(player) { let _ = ic_host.tell(player, "[Space] $words") }
+    }
+}
+
+fn player_of(g: Game, key: u64) -> Option<u32> {
+    for person in g.cosmos.people { if person.key == key { return .Some(person.player) } }
+    .None
+}
+
+// ---- what is seen
+
+/// A body as a prop. `yaw` and `pitch` are the body's; `aim_yaw` is how far legs are out, `aim_pitch` grid fins and
+/// `phase` flaps, a quarter turn being all the way. `look` has a bit for every engine that burns; the Anvil's 33rd is bit 8
+/// of `flags`. The low four bits of `flags` are the phase of the flight (see `ic_space.Body`), the next four how often it
+/// flew before.
+fn body_prop(body: ic_space.Body, dim: i32) -> ic_scene.Prop {
+    let p = body.pose
+    ic_scene.Prop {
+        model: ic_scene.model_key(body.model), look: (p.lit & 0xFFFF_FFFF).to_u32(),
+        flags: body.stage | (std.num.min(body.flown, 15).to_u32() << 4) | ((p.lit >> 32 & 1).to_u32() << 8),
+        dim: dim, x: p.x, y: p.y, z: p.z, yaw: p.yaw.to_f64() / 360.0, pitch: p.pitch.to_f64() / 360.0,
+        aim_yaw: p.legs.to_f64() / 4.0, aim_pitch: p.fins.to_f64() / 4.0, phase: p.flaps.to_f64() / 4.0, far: SPACE_FAR,
+    }
+}
+
+/// Everything there is to see of space, brought up to date in the scene.
+fn show_space(mut g: Game) needs { marrow.WorldRead } {
+    let bodies = g.cosmos.space.bodies(g.cosmos.catalog, g.cosmos.now)
+    for i in g.cosmos.awake { g.cosmos.space.companies[i].bodies(g.cosmos.catalog, i, g.cosmos.now, mut bodies) }
+    for body in g.cosmos.space.bodies_away(g.cosmos.now) { bodies.push(body.clone()) }
+    let shown: Vec<u64> = []
+    for body in bodies {
+        let dim = match body.place { .Earth => 0, .Orbit => g.cosmos.orbit, .Moon => g.cosmos.moon }
+        if dim == 0 && body.place != .Earth { continue }
+        let id = ic_scene.prop_id(Area.Space.number(), body.key)
+        shown.push(id)
+        g.scene.put(id, body_prop(body, dim))
+    }
+    show_site(mut g, bodies, mut shown)
+    for id in g.cosmos.shown { if !shown.contains(id) { g.scene.remove(id) } }
+    g.cosmos.shown = shown
+}
+
+// ---- save
+
+fn space_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    g.cosmos.space = ic_space.Space.load(g.cosmos.catalog, move data)?
+    g.cosmos.awake = []
+    for away in mut g.cosmos.space.away { away.gone = true }
+}

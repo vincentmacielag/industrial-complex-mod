@@ -1,0 +1,187 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn place_tables() -> Tables needs { std.sys.Fs } { test_tables() }
+
+test "bodies of units and tanks fill as many blocks as the original's" {
+    let counts: Vec<u64> = []
+    for gear in 0..TANK + 1 {
+        let seen: Map<str, bool> = Map.new()
+        for (x, y, z) in unit_cells(gear) { seen.insert("$x,$y,$z", true) }
+        counts.push(seen.len())
+    }
+    assert counts == [540u64, 432, 302, 165, 22, 585]
+}
+
+test "the plan of a refinery is turned with its plot" {
+    provide { std.sys.SystemFs } {
+        let t = place_tables()
+        // Every cell of every spot lies on the pad, and its body on the spot.
+        for row in 0..t.oil_plots.len() {
+            let pad = plot_rect(t, row, "pad")
+            for n in 0..t.oil_spots.len() {
+                let s = oil_spot(t, n)
+                let g = s.ground(t, row)
+                assert within(pad, g[0], g[1]) && within(pad, g[2], g[3])
+                let at = s.anchor(t, row, 63)
+                assert at.y == 64 && spot_at(t, row, at.x, at.z) == .Some(n)
+                for (u, _h, v) in unit_cells(s.gear) { assert u < s.w && v < s.d }
+                let post = s.lamp(t, row, 63)
+                if s.gear != TANK { assert post.y == 65 && spot_at(t, row, post.x, post.z) == .Some(n) }
+            }
+        }
+        // Ostrand's gate looks west, Ironhaven's south: the lamp of the first unit is at (9, 83) of the plan.
+        assert t.oil_plots.text(0, 0) == "oil_ostrand" && plot_turn(t, 0) == 1 && plot_turn(t, 4) == 0
+        let first = oil_spot(t, 8)
+        assert first.lamp(t, 0, 63) == Pos.new(-2801 - 83, 65, -1952 + 9) && first.lamp(t, 4, 63) == Pos.new(8208 + 9, 65, -9312 + 83)
+    }
+}
+
+test "the crews go through all chunks of a plot once" {
+    provide { std.sys.SystemFs } {
+        let t = place_tables()
+        let r = plot_rect(t, 0, "pad")
+        assert chunk_count(r) == 104 && chunk_count(plot_ground(t, 0)) == 15 * 24
+        let seen: Map<str, bool> = Map.new()
+        for n in 0..104i64 {
+            let c = chunk_in(r, n)
+            assert within(r, c.x.to_i64() * 16, c.z.to_i64() * 16)
+            seen.insert("${c.x},${c.z}", true)
+        }
+        assert seen.len() == 104
+    }
+}
+
+test "building and starter set are one order or none, and a tank holds what was picked" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        w.balances.insert(OWNER.clone(), 5000000)
+        let _ = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+        let all = BUILDING_PRICE + w.starter_cost(0)
+        w.balances.insert(OWNER.clone(), all - 1)
+        assert press(mut w, 0, DO_ORDER, 0, 1).contains("cannot pay") && !w.oil.plots[0].ordered && w.balances.lookup_str(OWNER) == .Some(all - 1)
+        w.balances.insert(OWNER.clone(), all + 100000)
+        assert press(mut w, 0, DO_ORDER, 0, 1).starts_with("Ordered.") && w.gear_due(0, PUMP) == 14 && w.balances.lookup_str(OWNER) == .Some(100000)
+        assert press(mut w, 0, DO_TANK, 4, 0).contains("first")
+        w.built_up(0, COLUMNS)
+        assert press(mut w, 0, DO_TANK, 4, 0) == "Tank 6 for ${PRODUCTS[4].name} is set up." && press(mut w, 0, DO_TANK, 4, 0).starts_with("Tank 7")
+        assert w.oil.plots[0].tanks[5] == 4 && w.oil.plots[0].tanks[6] == 4 && w.balances.lookup_str(OWNER) == .Some(0)
+        assert press(mut w, 0, DO_TANK, 0, 0).contains("cannot pay") && w.gear_have(0, TANK) == 7
+        // A cancelled building costs only what does not stand yet; a tenth of that is lost with the cancelling.
+        let two = new_work(2)
+        two.balances.insert(OWNER.clone(), 5000000)
+        let _ = press(mut two, 0, DO_BUY_PLOT, 0, 0)
+        let had = two.balances.lookup_str(OWNER) ?? 0
+        let _ = press(mut two, 0, DO_ORDER, 0, 0)
+        two.built_up(0, COLUMNS / 2)
+        let _ = press(mut two, 0, DO_CANCEL, 0, 0)
+        let rest = building_price(two.oil.plots[0])
+        let _ = press(mut two, 0, DO_ORDER, 0, 0)
+        assert rest < BUILDING_PRICE && two.oil.plots[0].ordered && two.balances.lookup_str(OWNER) == .Some(had - BUILDING_PRICE + (rest * 9 + 5) / 10 - rest)
+    }
+}
+
+test "a starter set and a whole crew are ordered with one button each" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        w.balances.insert(OWNER.clone(), 5000000)
+        let _ = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+        assert press(mut w, 0, DO_STARTER, 0, 0).contains("building first") && press(mut w, 0, DO_HIRE_ALL, 0, 0).contains("building first")
+        let _ = press(mut w, 0, DO_ORDER, 0, 0)
+        assert press(mut w, 0, DO_BUY_GEAR, TANK.to_i64(), 2).contains("once built")
+        // One of each unit, the three tanks that are missing, fourteen pumpjacks, each with a tenth for setting it up.
+        let cost: i64 = (200000 + 180000 + 200000 + 240000 + 40000 + 3 * 50000 + 14 * 18000) * 11 / 10
+        let had = w.balances.lookup_str(OWNER) ?? 0
+        assert w.starter_cost(0) == cost && press(mut w, 0, DO_STARTER, 0, 0).contains("once built") && (w.balances.lookup_str(OWNER) ?? 0) == had - cost
+        assert w.starter_cost(0) == 0 && w.gear_due(0, PUMP) == 14 && w.gear_due(0, TANK) == 5
+        w.built_up(0, COLUMNS)
+        assert press(mut w, 0, DO_HIRE_ALL, 0, 0) == "Hired 5. They are at work." && press(mut w, 0, DO_HIRE_ALL, 0, 0) == "Every role is already filled."
+        for post in 0..POSTS.len() { let _ = press(mut w, 0, DO_FIRE, post.to_i64(), 0) }
+        w.oil.plots[0].crew[LOADER].paid = 0
+        w.balances.insert(OWNER.clone(), 0)
+        assert press(mut w, 0, DO_HIRE_ALL, 0, 0).starts_with("Hired 2, then stopped. Not enough money")
+    }
+}
+
+test "units are set on their spots by hand, taken back, and barrels poured in" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        w.balances.insert(OWNER.clone(), 5000000)
+        assert press(mut w, 4, DO_BUY_PLOT, 0, 0).starts_with("Bought")
+        let gas = oil_spot(w.t, 10)
+        let at = gas.anchor(w.t, 4, 63)
+        let other = Viewer { pays: "p:8", member: false, manages: false }
+        assert w.put_unit(4, boss(), GAS_UNIT, at.x, at.z, true) == "Order the refinery building first."
+        assert press(mut w, 4, DO_ORDER, 2, 0).starts_with("Ordered") && w.oil.plots[0].look == 2
+        // Half of it stands when the order is cancelled: the rest is only sold in the same look.
+        w.built_up(0, COLUMNS / 2)
+        assert press(mut w, 4, DO_CANCEL, 0, 0) == "Cancelled. Refund $$157,500."
+        assert press(mut w, 4, DO_ORDER, 1, 0) == "Part of the Concrete works already stands. Order the Concrete works to finish it."
+        // What stands of it is not paid for again.
+        let had = w.balances.lookup_str(OWNER) ?? 0
+        assert press(mut w, 4, DO_ORDER, 2, 0).starts_with("Ordered") && (w.balances.lookup_str(OWNER) ?? 0) == had - 175000
+        w.built_up(0, COLUMNS)
+        assert w.oil.plots[0].ready()
+        assert w.put_unit(4, other, GAS_UNIT, at.x, at.z, true) == "That is not your refinery."
+        assert w.put_unit(4, boss(), JET_UNIT, at.x, at.z, true) == "This spot is for the Gasoline Unit. The Jet Fuel Unit goes on a blue spot."
+        assert w.put_unit(4, boss(), GAS_UNIT, at.x, at.z - 40, true) == "This goes on a marked spot of an oil plot."
+        assert w.put_unit(4, boss(), GAS_UNIT, at.x, at.z, false) == "Something is standing on this spot. Clear the space over the marked floor."
+        assert w.put_unit(4, boss(), GAS_UNIT, at.x, at.z, true) == "" && w.put_unit(4, boss(), GAS_UNIT, at.x, at.z, true) == "A unit already stands here."
+        // With nobody hired a click starts it; the next one tells how it does.
+        assert w.oil.plots[0].light(10) == 2
+        assert w.use_spot(4, boss(), 10, false).0.starts_with("You started the Gasoline Unit.") && w.oil.plots[0].light(10) == 1
+        assert w.use_spot(4, boss(), 10, false).0.starts_with("Gasoline Unit: Working")
+        assert w.use_spot(4, boss(), 12, false).0 == "No unit here yet. This spot is for the Diesel Unit."
+        assert w.use_spot(4, other, 10, true).0 == "That is not your refinery."
+        assert w.use_spot(4, boss(), 10, true) == ("You took the unit back.", .Some(GAS_UNIT)) && w.oil.plots[0].units.is_empty()
+        // Barrels by hand.
+        assert w.pour(4, boss(), "crude_oil_barrel") == ("Poured in. crude oil: 1 of 1000 barrels.", true)
+        assert w.pour(4, boss(), "shaft").1 == false && w.pour(4, other, "crude_oil_barrel").1 == false
+        w.oil.plots[0].stock[JET].tank = w.oil.plots[0].capacity(JET)
+        assert w.pour(4, boss(), "jet_fuel_barrel") == ("That tank is full.", false)
+        // One drum for every 16 barrels, jet fuel first.
+        w.oil.plots[0].stock[JET].depot = 17
+        w.oil.plots[0].stock[CRUDE].depot = 3
+        assert w.oil.plots[0].drums() == [4u8, 4, 0]
+    }
+}
+
+test "a plot is given back empty, and its building and tanks go to the next buyer" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        w.balances.insert(OWNER.clone(), 5000000)
+        let _ = press(mut w, 4, DO_BUY_PLOT, 0, 0)
+        assert w.plot_held(0) == ("", "")
+        let _ = press(mut w, 4, DO_ORDER, 3, 0)
+        w.oil.plots[0].floor = 70
+        assert w.plot_held(0).0 == "The builders are still at work on this plot. Stay near it until they finish."
+        w.built_up(0, COLUMNS)
+        let _ = press(mut w, 4, DO_BUY_GEAR, TANK.to_i64(), 2)
+        let _ = press(mut w, 4, DO_BUY_GEAR, FILLER.to_i64(), 1)
+        assert w.plot_held(0).0 == "Take the refinery units off their spots first: sneak and use the lamp of each one."
+        w.oil.plots[0].units = []
+        w.oil.plots[0].stock[JET].depot = 3
+        w.oil.plots[0].stock[CRUDE].filled = 2
+        assert w.plot_held(0).0 == "There are still 5 barrels at the filler and in the depot. Sell them or carry them off first."
+        w.oil.plots[0].stock[JET].depot = 0
+        w.oil.plots[0].stock[CRUDE] = OilStock { tank: 7900 }
+        assert w.plot_held(0) == ("", "The tanks still hold 7 barrels, which are lost if the plot changes hands. The refinery building and its tanks stay with the land and are not paid back. ")
+        // Two pumpjacks that never went up are paid back in full, once.
+        let _ = press(mut w, 4, DO_HIRE_ALL, 0, 0)
+        let _ = press(mut w, 4, DO_BUY_GEAR, PUMP.to_i64(), 2)
+        let had = w.balances.lookup_str(OWNER) ?? 0
+        w.plot_sold(0)
+        assert w.oil.plots.is_empty() && (w.balances.lookup_str(OWNER) ?? 0) == had + 2 * gear_price(PUMP)
+        let again = Work.load(test_tables(), w.save())?
+        assert again.oil.left.len() == 1
+        w = again
+        w.balances.insert("p:8", PLOT_PRICE)
+        assert w.buy_plot(4, "p:8", "Bo") == "" && w.oil.left.is_empty()
+        let s = w.oil.plots[0]
+        assert s.owner == "p:8" && s.ready() && s.ordered && s.look == 3 && s.floor == 70 && w.gear_have(0, TANK) == 2
+        assert s.due.is_empty() && s.stock.all({ x => x.tank == 0 }) && !s.crew.any({ c => c.hired || c.paid > 0 })
+        // Land that nobody worked on leaves nothing behind.
+        let _ = w.buy_plot(0, OWNER, "Ann")
+        w.plot_sold(1)
+        assert w.oil.left.is_empty() && w.oil.plots.len() == 1
+    }
+}

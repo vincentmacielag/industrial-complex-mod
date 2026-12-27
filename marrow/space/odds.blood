@@ -1,0 +1,174 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, Eq, bind.Pack, std.Json)
+pub enum Fail { Fine, Abort, Breakup, Hard, Miss }
+
+/// What goes wrong on a flight and when, in ticks after ignition. `engine` stops early; -1 is none.
+@derive(Copy, Eq, bind.Pack, std.Json)
+pub struct Fault {
+    pub kind: Fail = .Fine
+    pub at: i64 = 0
+    pub engine: i64 = -1
+    pub engine_at: i64 = 0
+}
+
+/// The engines that still run at a tick, as a mask.
+pub fn Fault.running(fault: Fault, tick: f64) -> u64 {
+    if fault.engine > 0 && tick >= fault.engine_at.to_f64() {
+        ~(1u64 << fault.engine.to_u64())
+    } else {
+        std.u64.MAX
+    }
+}
+
+/// Everything the risk depends on; grade is the worst rocket engine, 0 = A.
+@derive(Copy, bind.Pack, std.Json)
+pub struct Odds {
+    pub hopper: bool = false
+    pub grade: i64 = 0
+    pub fired: bool = false
+    pub serviced: bool = true
+    pub thunder: bool = false
+    pub landings: i64 = 0
+    pub throttle: bool = false
+    pub legs: bool = false
+    pub shield: bool = false
+}
+
+priv fn track_record(odds: Odds) -> f64 {
+    0.005 * std.num.min(5, odds.landings).to_f64()
+}
+
+pub fn Odds.landing(odds: Odds) -> f64 {
+    if odds.hopper { return 1.0 }
+    let chance: f64 = 0.97
+    if odds.grade == 1 { chance -= 0.02 }
+    if odds.grade >= 2 { chance -= 0.10 }
+    if !odds.fired { chance -= 0.15 }
+    if !odds.serviced { chance -= 0.10 }
+    if odds.thunder { chance -= 0.08 }
+    chance += track_record(odds)
+    if odds.throttle { chance += 0.015 }
+    if odds.legs || odds.shield { chance += (1.0 - std.num.min(1.0, chance)) * 0.5 }
+    let best = if odds.throttle || odds.legs || odds.shield { 0.99 } else { 0.98 }
+    std.num.max(0.05, std.num.min(best, chance))
+}
+
+pub fn Odds.engine_failure(odds: Odds) -> f64 {
+    if odds.hopper { return 0.0 }
+    let grade = if odds.grade >= 2 { 0.05 } else { 0.0 }
+    let untested = if odds.fired { 0.0 } else { 0.05 }
+    (grade + untested) * (if odds.throttle { 0.5 } else { 1.0 })
+}
+
+/// The one draw of a flight, made at launch from its saved seed.
+pub fn Odds.draw(odds: Odds, catalog: Catalog, plan: Plan, seed: i64) -> Fault {
+    match plan {
+        .Hop | .Fire => Fault {},
+        .Orbit => draw_heron(odds, catalog.heron.ticks, seed),
+        .Ascent => draw_ascent(odds, seed),
+        .Return => draw_return(odds, seed),
+    }
+}
+
+priv fn draw_heron(odds: Odds, at: Marks, seed: i64) -> Fault {
+    let fault = Fault {}
+    if odds.hopper { return fault }
+    let rng = ic_core.Rng.new(seed)
+    let engine = rng.next_f64()
+    let place = rng.next_f64()
+    let land = rng.next_f64()
+    let how = rng.next_f64()
+    let one = rng.next_f64()
+    let when = rng.next_int((at.meco - at.max_q - 60.0).to_u64()).to_i64()
+    if engine < odds.engine_failure() {
+        fault = if place < 0.4 {
+            Fault { kind: .Abort, at: 20 }
+        } else {
+            Fault { kind: .Breakup, at: at.max_q.to_i64() + when }
+        }
+    } else if land >= odds.landing() {
+        fault = if how < 0.6 {
+            Fault { kind: .Hard, at: at.touch.to_i64() }
+        } else {
+            Fault { kind: .Miss, at: at.land.to_i64() }
+        }
+    }
+    if one < 0.03 {
+        // never one of the three that bring the booster back
+        let spare: [i64; 6] = [2, 3, 4, 6, 7, 8]
+        fault.engine = spare[rng.next_int(6)]
+        fault.engine_at = 100 + rng.next_int((at.max_q - 100.0).to_u64()).to_i64()
+    }
+    fault
+}
+
+priv fn draw_ascent(odds: Odds, seed: i64) -> Fault {
+    let rng = ic_core.Rng.new(seed)
+    let engine = rng.next_f64()
+    let place = rng.next_f64()
+    let land = rng.next_f64()
+    let one = rng.next_f64()
+    let short = rng.next_bool()
+    let when = rng.next_int(320).to_i64()
+    let spare = 13 + rng.next_int(20).to_i64()
+    let stop = rng.next_int(380).to_i64()
+    let fault = Fault {}
+    if engine < odds.engine_failure() {
+        fault = if place < 0.4 { Fault { kind: .Abort, at: 40 } } else { Fault { kind: .Breakup, at: 520 + when } }
+    } else if land >= odds.landing() {
+        fault = if short { Fault { kind: .Miss, at: 2350 } } else { Fault { kind: .Hard, at: 2770 } }
+    }
+    if one < 0.10 {
+        fault.engine = spare
+        fault.engine_at = 120 + stop
+    }
+    fault
+}
+
+priv fn draw_return(odds: Odds, seed: i64) -> Fault {
+    let rng = ic_core.Rng.new(seed)
+    let land = rng.next_f64()
+    let how = rng.next_f64()
+    let when = rng.next_int(500).to_i64()
+    let short = rng.next_bool()
+    if land < odds.landing() { return Fault {} }
+    if how < 0.4 { return Fault { kind: .Breakup, at: 600 + when } }
+    if short { Fault { kind: .Miss, at: 1700 } } else { Fault { kind: .Hard, at: 2070 } }
+}
+
+/// `90%`, `87.5%`; `exact` keeps the decimal of a whole number too.
+pub fn percent(chance: f64, exact: bool) -> str {
+    let tenths = std.f64.floor(chance * 1000.0 + 0.5).to_i64()
+    if tenths % 10 == 0 && !exact { "${tenths / 10}%" } else { "${tenths / 10}.${tenths % 10}%" }
+}
+
+/// Every part of the number in plain words, for the screen before the button is pressed.
+pub fn Odds.lines(odds: Odds, catalog: Catalog, plan: Plan) -> Vec<str> {
+    if plan is .Hop { return [catalog.say("odds_hop", [])] }
+    let heron = plan is .Orbit
+    let head = if heron { "odds_heron" } else if plan is .Return { "odds_home" } else { "odds_stack" }
+    let out: Vec<str> = [catalog.say(head, [percent(odds.landing(), false)])]
+    if odds.grade == 1 { out.push(catalog.say("odds_grade_b", [])) }
+    if odds.grade >= 2 { out.push(catalog.say(if heron { "odds_grade_c_heron" } else { "odds_grade_c" }, [])) }
+    if !odds.fired { out.push(catalog.say("odds_no_fire", [])) }
+    if !odds.serviced { out.push(catalog.say(if heron { "odds_no_service_heron" } else { "odds_no_service" }, [])) }
+    if odds.thunder { out.push(catalog.say("odds_thunder", [])) }
+    if odds.landings > 0 {
+        let line = if heron {
+            "odds_landings_heron"
+        } else if odds.landings == 1 {
+            "odds_landings_one"
+        } else {
+            "odds_landings"
+        }
+        out.push(catalog.say(line, [percent(track_record(odds), false), "${odds.landings}"]))
+    }
+    if odds.throttle { out.push(catalog.say("odds_throttle", [])) }
+    if odds.legs { out.push(catalog.say("odds_legs", [])) }
+    if odds.shield { out.push(catalog.say("odds_shield", [])) }
+    if !(plan is .Return) && odds.engine_failure() > 0.0 {
+        out.push(catalog.say("odds_engine", [percent(odds.engine_failure(), false)]))
+    }
+    out
+}

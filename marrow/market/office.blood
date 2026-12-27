@@ -1,0 +1,94 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The market's part of "My Businesses": the light of a shop, what a place took today, and the rows of company
+// orders, customers, loads and deliveries. Nothing here moves money.
+
+/// The light of a shop counter.
+pub fn Market.shop_light(market: Market, shop_index: u64) -> (u8, str) {
+    let shop = market.shops.shops[shop_index]
+    if !shop.open { return (ic_ui.LIGHT_AMBER, "Closed") }
+    let (goods, out) = (0u64, 0u64)
+    for x in market.shops.items {
+        if x.shop != shop.id { continue }
+        goods += 1
+        if x.stock <= 0 { out += 1 }
+    }
+    if goods == 0 { return (ic_ui.LIGHT_AMBER, "Nothing is for sale") }
+    if out > 0 { return (ic_ui.LIGHT_RED, if out == 1 { "1 thing is sold out" } else { "$out things are sold out" }) }
+    (ic_ui.LIGHT_GREEN, "Selling")
+}
+
+/// What a place took on the last day it took anything.
+@derive(bind.Pack)
+pub struct Till { pub place: str, pub day: i64, pub sum: i64 }
+
+pub fn Market.take(mut market: Market, place: str, amount: i64, day: i64) {
+    if amount <= 0 { return }
+    for t in mut market.tills {
+        if t.place != place { continue }
+        t.sum = if t.day == day { t.sum + amount } else { amount }
+        t.day = day
+        return
+    }
+    market.tills.push(Till { place: place.clone(), day: day, sum: amount })
+}
+
+pub fn Market.took(market: Market, place: str, day: i64) -> i64 {
+    for t in market.tills { if t.place == place && t.day == day { return t.sum } }
+    0
+}
+
+/// The orders open for a company of a kind that gets them.
+pub fn Market.firm_duties(mut market: Market, at: u64, day: i64) -> Vec<ic_ui.Duty> {
+    let out: Vec<ic_ui.Duty> = []
+    deal_duties(market, market.biz.list[at].id, mut out)
+    if kind_goods(market.biz.list[at].kind).len() == 0 { return out }
+    for i in market.firm_offers(at, day) {
+        let o = market.firm.offers[i]
+        if o.done { continue }
+        let left = o.day + OFFER_DAYS - day
+        out.push(ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Company orders", title: "${o.qty}x ${market.item_name(o.item)} for ${ic_core.money(o.pay)}",
+            detail: "$left ${if left == 1 { "game day" } else { "game days" }} left. Hand it in on the company's page." })
+    }
+    if out.len() == 0 { out.push(ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Company orders", title: "No company order open", detail: "New ones come each game day." }) }
+    out
+}
+
+/// What customers who trust the one who looks offer the account they pay with.
+pub fn Market.client_duties(mut market: Market, look: Look, now: i64) -> Vec<ic_ui.Duty> {
+    let out: Vec<ic_ui.Duty> = []
+    let seller = seller_of(market, look.player)
+    if !market.clients.ties.any({ t => t.seller == seller }) && !market.clients.runs.any({ r => r.seller == seller }) { return out }
+    let (running, limit) = (direct_runs(market, seller), direct_limit(market, seller))
+    out.push(ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Customers", title: "Direct orders: $running of $limit running", detail: "Running ones are with the robot orders. All customers: Contracts, Customers." })
+    out.push(ic_ui.Duty { tab: ic_ui.OF_STAFF, head: "Customers", title: "Manager and customers", detail: "A hired manager accepts one-off direct orders your robots can make and ship, at most two at once. Standing deals stay yours to accept." })
+    for c in CLIENTS {
+        let .Some(i) = market.client_offer(look, seller, c.0, now) else { continue }
+        let t = market.clients.ties[i].clone()
+        let need = market.client_need(look, t.item)
+        out.push(ic_ui.Duty { tab: ic_ui.OF_JOBS, head: "Customers", title: "${t.qty}x ${market.item_name(t.item)}, ${client_name(market, c.0)}",
+            detail: "${ic_core.money(t.price)}${if t.rounds > 1 { " a delivery, ${t.rounds} deliveries" } else { "" }}. Deliver within ${client_time(market, seller, t.item, t.qty) / 1200} min.${if need == "" { "" } else { " $need." }}",
+            stir: if need == "" && running < limit { .Offer } else { .Rest } })
+    }
+    out
+}
+
+/// Loads on the road for the account, and what `player` has under way when it is their own.
+pub fn Market.move_duties(market: Market, player: u64, biz: str, own: bool, now: i64) -> Vec<ic_ui.Duty> {
+    let out: Vec<ic_ui.Duty> = []
+    for l in market.haul.active {
+        if l.biz != biz || own && l.owner != player { continue }
+        out.push(ic_ui.Duty { tab: ic_ui.OF_MOVES, head: "Hauling", title: "${l.tonnes} t ${l.goods} to the ${l.to}",
+            detail: "Pays ${ic_core.money(l.pay)}. ${if l.state == LOADED { "On the truck, ${clock(std.num.max(l.limit - l.ticks, 0))} left for the full pay." } else { "Waits at the ${l.from}, x ${l.x0} z ${l.z0}." }}", stir: .Going })
+    }
+    if !own { return out }
+    for s in market.ship.list {
+        if s.owner != player { continue }
+        let waits = s.stage == HELD || s.stage == ARRIVED && s.contract == 0
+        out.push(ic_ui.Duty { tab: ic_ui.OF_MOVES, head: "Deliveries", title: s.title.clone(),
+            detail: if s.stage == HELD { "Bought and not sent yet." } else if s.stage == TRANSIT { "${WAYS[s.way]} to ${s.to}, there in ${long_time(s.eta - now)}." }
+                else if s.stage == CARRIED { "You carry it to ${s.to}, x ${s.x} z ${s.z}." } else if s.anywhere { "Came back: take it anywhere under Shipping." } else { "Collect it at ${s.to}, x ${s.x} z ${s.z}." },
+            stir: if waits { .Rest } else { .Going } })
+    }
+    out
+}

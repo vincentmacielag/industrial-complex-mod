@@ -1,0 +1,253 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The big shapes of launch sites and the flags on the Moon: what each of them does right now, as props. What the
+// fields mean is at the top of mesh/scene.blood.
+
+const PIECE_FAR: f64 = 256.0
+/// A piece nobody is near to costs nothing but this look.
+const PIECE_NEAR: i64 = 288
+/// How often a block is asked again which way it faces.
+const FACING_TICKS: u64 = 200
+/// Ticks after ignition at which the clamps begin to open, and how long they take.
+const CLAMPS_OPEN: f64 = 10.0
+const BIG_CLAMPS_OPEN: f64 = 70.0
+const CLAMP_TICKS: f64 = 8.0
+/// Ticks after ignition at which the tower has set a caught booster down.
+const BOOSTER_DOWN: f64 = 3040.0
+/// Half as wide as each rocket is, in pixels.
+const HOLDS_CRICKET: u32 = 12
+const HOLDS_HERON: u32 = 17
+const HOLDS_BIG: u32 = 40
+const LAMP_WAITS: u32 = 1
+const LAMP_FULL: u32 = 2
+const TANK_VENTS: u32 = 4
+/// Three degrees a second.
+const DISH_TURNS: f64 = 0.008333333333333333
+const FLAG_IDS: u32 = 0xC000_0000
+/// The seconds of a console's count are sent above this, so that none is 0.
+const COUNT_FROM: i64 = 65536
+const FLAG_COLOURS: [u32; 8] = [0xD8443A, 0x2F6FD0, 0x2E9E57, 0xE0A020, 0x8A4FC0, 0x1FA0A8, 0xE06A20, 0x40485A]
+
+/// A flag's number among those whose names are told: no person has one this high.
+fn flag_id(mark: ic_space.Mark) -> u32 { FLAG_IDS | (std.hash.xxh64("${place_key(mark.pos)} ${mark.name}", 0) & 0x3FFF_FFFF).to_u32() }
+
+fn flag_tag(g: Game, id: u32) -> NameTag {
+    for mark in g.cosmos.space.marks {
+        if mark.who == "" && flag_id(mark) == id { return NameTag { prop: piece_id(dim_of(g, mark.place), mark.pos), town: false, name: mark.name.clone(), job: "" } }
+    }
+    NameTag { prop: 0, town: false, name: "", job: "" }
+}
+
+/// Adds the flags near a player to those whose names they are told.
+fn flags_near(mut g: Game, dim: i32, x: f64, z: f64) {
+    for i in 0..g.cosmos.space.marks.len() {
+        let mark = g.cosmos.space.marks[i]
+        if mark.who != "" || dim_of(g, mark.place) != dim || g.folk.names.near.len() == MAX_NAMES { continue }
+        let (dx, dz) = (mark.pos.x.to_f64() - x, mark.pos.z.to_f64() - z)
+        let id = flag_id(mark)
+        if dx * dx + dz * dz < (FLAG_BLOCKS + EARLY_BLOCKS) * (FLAG_BLOCKS + EARLY_BLOCKS) { g.folk.names.near.push(id) }
+    }
+}
+fn piece_id(dim: i32, pos: ic_space.Pos) -> u64 { ic_scene.prop_id(Area.Space.number(), place_key(pos) ^ (dim.to_u64() << 55)) }
+
+fn dim_of(g: Game, place: ic_space.World) -> i32 { match place { .Earth => 0, .Orbit => g.cosmos.orbit, .Moon => g.cosmos.moon } }
+
+fn piece_model(kind: ic_space.PieceKind) -> str {
+    match kind {
+        .Mount => "launch_mount",
+        .Pad => "landing_pad",
+        .Console => "flight_console",
+        .Dish => "tracking_dish",
+        .Tank => "propellant_tank",
+        .Deflector => "flame_deflector",
+        .Tower | .Arm | .Screen => "",
+    }
+}
+
+/// Numbers no body has: a place takes 60 bits less than a prop's number leaves.
+fn place_key(pos: ic_space.Pos) -> u64 { (1 << 54) | (((pos.x & 0x3F_FFFF) << 32) | ((pos.z & 0x3F_FFFF) << 10) | (pos.y & 0x3FF)).to_u64() }
+
+fn piece_near(g: Game, dim: i32, pos: ic_space.Pos) -> bool {
+    for person in g.cosmos.people {
+        if person.dim == dim && (person.pos.x - pos.x).abs() < PIECE_NEAR && (person.pos.z - pos.z).abs() < PIECE_NEAR { return true }
+    }
+    false
+}
+
+/// Which way the block there faces, in turns from north.
+fn facing_at(mut g: Game, pos: ic_space.Pos) -> f64 needs { marrow.WorldRead } {
+    let key = place_key(pos)
+    let known = g.cosmos.facings.lookup(key)
+    if known is .Some(turn) && (g.clock + key) % FACING_TICKS != 0 { return turn }
+    let (x, y, z) = (pos.x.to_i32(), pos.y.to_i32(), pos.z.to_i32())
+    if !ic_host.is_loaded(0, x, z) { return known ?? 0.0 }
+    let name = ic_host.block_name(0, x, y, z)
+    let turn = if name.contains("facing=east") { 0.25 } else if name.contains("facing=south") { 0.5 } else if name.contains("facing=west") { 0.75 } else { 0.0 }
+    g.cosmos.facings.insert(key, turn)
+    turn
+}
+
+fn piece_prop(kind: ic_space.PieceKind, pos: ic_space.Pos, turn: f64) -> ic_scene.Prop {
+    ic_scene.Prop { model: ic_scene.model_key(piece_model(kind)), x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5,
+        yaw: if kind == .Dish { 0.0 } else { turn }, far: PIECE_FAR }
+}
+
+/// How the clamps of a mount are, from what stands on it or left it: what they hold, and a quarter turn when they are open.
+fn clamps(space: ic_space.Space, flights: Vec<ic_space.Flight>, mount: ic_space.Pos, standing: Option<u32>, now: i64) -> (u32, f64) {
+    for flight in flights {
+        if flight.mount != mount || !flight.active() { continue }
+        let past = (now - flight.start).to_f64()
+        let holds = if flight.big() { HOLDS_BIG } else if flight.plan == .Hop { HOLDS_CRICKET } else { HOLDS_HERON }
+        // In a test the rocket stays where it is.
+        if flight.plan == .Fire { return (standing ?? holds, 0.0) }
+        if flight.plan == .Return { return (holds, if flight.onto_booster { 0.0 } else { 0.25 }) }
+        if flight.plan == .Ascent && past >= BOOSTER_DOWN { return (holds, 0.0) }
+        return (holds, std.f64.clamp((past - (if flight.big() { BIG_CLAMPS_OPEN } else { CLAMPS_OPEN })) / CLAMP_TICKS, 0.0, 1.0) * 0.25)
+    }
+    if standing is .Some(holds) { (holds, 0.0) } else { (0, 0.25) }
+}
+
+fn held_width(kind: ic_space.Kind) -> u32 {
+    match kind {
+        .Cricket => HOLDS_CRICKET,
+        .Heron => HOLDS_HERON,
+        _ => HOLDS_BIG,
+    }
+}
+
+/// What stands on a mount, the widest first.
+fn standing_on(space: ic_space.Space, mount: ic_space.Pos) -> Option<u32> {
+    let out: Option<u32> = .None
+    for rocket in space.rockets {
+        if rocket.mount == mount && rocket.rest is .None && rocket.stands() { out = .Some(std.num.max(out ?? 0, held_width(rocket.kind))) }
+    }
+    out
+}
+
+/// Where a dish looks: at its owner's rocket, else slowly round and round.
+fn aim_dish(mut p: ic_scene.Prop, bodies: Vec<ic_space.Body>, rocket: Option<u64>) {
+    for body in bodies {
+        if rocket is .Some(key) && body.key == key && body.place == .Earth {
+            let (dx, dy, dz) = (body.pose.x - p.x, body.pose.y - p.y - 0.2, body.pose.z - p.z)
+            let flat = ic_core.sqrt(dx * dx + dz * dz)
+            p.aim_yaw = ic_core.atan2(-dx, dz) / 6.283185307179586
+            p.aim_pitch = std.f64.clamp(ic_core.atan2(dy, flat) / 6.283185307179586, 5.0 / 360.0, 88.0 / 360.0)
+            return
+        }
+    }
+    p.aim_pitch = 35.0 / 360.0
+    p.spin = DISH_TURNS
+}
+
+/// What dishes, tanks and consoles do while their owner's rocket, with the number `rocket`, is `since` ticks past ignition.
+fn work_piece(mut p: ic_scene.Prop, kind: ic_space.PieceKind, bodies: Vec<ic_space.Body>, rocket: Option<u64>, since: i64) {
+    match kind {
+        .Dish => aim_dish(mut p, bodies, rocket),
+        .Tank => if since < 0 { p.flags = TANK_VENTS },
+        .Console => if rocket is .Some(_) { p.look = ((if since < 0 { (since - 19) / 20 } else { since / 20 }) + COUNT_FROM).to_u32() },
+        _ => {},
+    }
+}
+
+/// Puts every piece and flag that somebody is near to on the scene and into `shown`.
+fn show_site(mut g: Game, bodies: Vec<ic_space.Body>, mut shown: Vec<u64>) needs { marrow.WorldRead } {
+    let now = g.cosmos.now
+    for i in 0..g.cosmos.space.site.pieces.len() {
+        let piece = g.cosmos.space.site.pieces[i]
+        if piece_model(piece.kind) == "" || !piece_near(g, 0, piece.pos) { continue }
+        let p = piece_prop(piece.kind, piece.pos, facing_at(mut g, piece.pos))
+        let mine: Option<u64> = .None
+        let since: i64 = 0
+        for flight in g.cosmos.space.flights {
+            if mine is .None && flight.owner == piece.owner && flight.active() {
+                mine = .Some(flight.id * 16)
+                since = now - flight.start
+            }
+        }
+        match piece.kind {
+            .Mount => {
+                let (holds, open) = clamps(g.cosmos.space, g.cosmos.space.flights, piece.pos, standing_on(g.cosmos.space, piece.pos), now)
+                p.look = holds
+                p.pitch = open
+            },
+            .Pad => {
+                // Dug in flush: its ring lies on the ground around it, not under it.
+                if pad_height(piece.pos) == 1.0 { p.y += 1.0 }
+                for flight in g.cosmos.space.flights { if flight.active() && flight.pad == piece.pos && flight.pad != flight.mount { p.flags = LAMP_WAITS } }
+                for rocket in g.cosmos.space.rockets { if rocket.stands() && rocket.rest == .Some(piece.pos) { p.flags = LAMP_FULL } }
+            },
+            _ => work_piece(mut p, piece.kind, bodies, mine, since),
+        }
+        put_piece(mut g, 0, piece.pos, p, mut shown)
+    }
+    for i in g.cosmos.awake.clone() {
+        let site = g.cosmos.space.companies[i].clone()
+        if !piece_near(g, 0, site.mount) { continue }
+        let mount = piece_prop(.Mount, site.mount, facing_at(mut g, site.mount))
+        let stands = site.flight.is_empty() && site.phase == .Standing
+        let (holds, open) = clamps(g.cosmos.space, site.flight, site.mount, if stands { .Some(HOLDS_HERON) } else { .None }, now)
+        mount.look = holds
+        mount.pitch = open
+        put_piece(mut g, 0, site.mount, mount, mut shown)
+        let pad = piece_prop(.Pad, site.pad, facing_at(mut g, site.pad))
+        pad.flags = if !site.flight.is_empty() { LAMP_WAITS } else if stands { 0 } else { LAMP_FULL }
+        put_piece(mut g, 0, site.pad, pad, mut shown)
+        let since: i64 = if site.flight.is_empty() { 0 } else { now - site.flight[0].start }
+        let rocket: Option<u64> = if site.flight.is_empty() { .None } else { .Some(ic_space.company_key(i)) }
+        for piece in site.equipment() {
+            let p = piece_prop(piece.0, piece.1, facing_at(mut g, piece.1))
+            work_piece(mut p, piece.0, bodies, rocket, since)
+            put_piece(mut g, 0, piece.1, p, mut shown)
+        }
+    }
+    for i in 0..g.cosmos.space.marks.len() {
+        let mark = g.cosmos.space.marks[i]
+        let dim = dim_of(g, mark.place)
+        if mark.who != "" || (dim == 0 && mark.place != .Earth) || !piece_near(g, dim, mark.pos) { continue }
+        let colour = FLAG_COLOURS[(ic_people.java_string_hash(mark.owner) & 7).to_u64()]
+        put_piece(mut g, dim, mark.pos, ic_scene.Prop { model: ic_scene.model_key("company_flag"), look: colour, dim: dim, x: mark.pos.x.to_f64() + 0.5,
+            y: mark.pos.y.to_f64(), z: mark.pos.z.to_f64() + 0.5, far: PIECE_FAR }, mut shown)
+    }
+}
+
+fn put_piece(mut g: Game, dim: i32, pos: ic_space.Pos, p: ic_scene.Prop, mut shown: Vec<u64>) {
+    let id = piece_id(dim, pos)
+    if shown.contains(id) { return }
+    shown.push(id)
+    g.scene.put(id, p)
+}
+
+// ---- on the client
+
+const COUNT_SIZE: f64 = 0.028
+
+/// The count on the middle screen of every console whose owner has a rocket under way: T-7, T+42.
+fn counts_draw(draw: ic_mesh.Draw, mut words: ic_host.FloatWords) needs { marrow.Gpu } {
+    words.clear()
+    for v in draw.cast.views {
+        if v.model != draw.console || v.paint >> 8 == 0 { continue }
+        let count = (v.paint >> 8).to_i64() - COUNT_FROM
+        // The screens look the other way than the piece's front.
+        let turn = v.name_yaw.to_f64() * 0.017453292519943295
+        words.add_flat(if count < 0 { "T-${-count}" } else { "T+$count" }, v.x + std.f64.sin(turn) * 0.215, v.y + 26.5 / 16.0, v.z + std.f64.cos(turn) * 0.215, COUNT_SIZE, 180.0 + v.name_yaw.to_f64(), 0xFFE070FF)
+    }
+    words.draw()
+}
+
+/// From farther nobody reads the screen of a machine.
+const SCREEN_FAR: f64 = 40.0
+
+/// The words and numbers on the screens of the big machines nearby.
+fn screens_draw(draw: ic_mesh.Draw, eye: (f64, f64, f64), mut words: ic_host.FloatWords) needs { marrow.Gpu } {
+    words.clear()
+    for v in draw.cast.views {
+        if v.model.to_u64() >= ic_mesh.MACHINE_COUNT || std.f64.abs(v.x - eye.0) + std.f64.abs(v.z - eye.2) > SCREEN_FAR * 1.5 { continue }
+        for l in draw.screens(v) {
+            let (x, y, z) = v.in_world(l.x, l.y, l.z)
+            if (x - eye.0) * (x - eye.0) + (y - eye.1) * (y - eye.1) + (z - eye.2) * (z - eye.2) > SCREEN_FAR * SCREEN_FAR { break }
+            let size = std.f64.min(l.size.to_f64(), l.wide.to_f64() / ic_build.plain_width(l.text).to_f64())
+            words.lay_flat(l.text, x, y, z, -v.name_yaw.to_f64(), size / 16.0, l.ink)
+        }
+    }
+    words.draw()
+}

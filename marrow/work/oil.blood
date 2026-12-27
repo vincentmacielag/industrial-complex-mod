@@ -1,0 +1,510 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Oil deposits, surveys, pumpjacks, refineries, tanks, barrels and fuel price.
+@derive(Copy, bind.Pack)
+pub struct Deposit {
+    pub exists: bool,
+    pub x: i64,
+    pub z: i64,
+    pub r: i64,
+    pub peak: f64
+}
+
+@derive(bind.Pack)
+pub struct OilState {
+    pub forced: Vec<Deposit>,
+    pub keys: Map<str, bool>,
+    pub fuel_last_price: f64,
+    pub wars: u32,
+    pub sites: Vec<OilSite>,
+    /// The oil plots that were bought, see refinery.blood.
+    pub plots: Vec<Plot>,
+    /// What stands on oil plots that were sold back: it goes to the next buyer.
+    pub left: Vec<Plot>,
+    pub sold: Map<str, SoldToday>,
+    /// The deposits looked for so far, by "x,z" of their cell.
+    pub cells: Map<str, Deposit>,
+}
+
+@derive(bind.Pack)
+pub struct OilSite {
+    pub kind: u8,
+    pub nation: str,
+    pub name: str,
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+    pub box: Vec<i64>,
+}
+
+pub const TANK_CAP: u32 = 64
+pub const WELL_CAP: u32 = 16
+pub const CRUDE_CAP: u32 = 32
+pub const PRODUCT_CAP: u32 = 64
+
+@derive(Copy, bind.Pack)
+pub struct Pump {
+    pub at: Place,
+    pub buf: u32,
+    pub progress: i64,
+    pub running: bool,
+    pub npc: bool,
+    pub rich: f64,
+    pub on_plot: bool,
+    pub timer: u64,
+}
+
+@derive(Copy, bind.Pack)
+pub struct Refinery {
+    pub at: Place,
+    pub crude: u32,
+    pub fuel: u32,
+    pub jet_out: u32,
+    pub progress: i64,
+    pub jet: bool,
+    pub running: bool,
+    pub timer: u64,
+}
+
+@derive(Copy, bind.Pack)
+pub struct Tank {
+    pub at: Place,
+    pub kind: i8,
+    pub amount: u32
+}
+
+const COMPASS: [str; 8] = [
+    "east", "south-east", "south", "south-west", "west", "north-west", "north",
+    "north-east",
+]
+
+const BARRELS: [str; 3] = ["crude_oil_barrel", "fuel_barrel", "jet_fuel_barrel"]
+
+pub fn oil_state_new() -> OilState {
+    OilState {
+        forced: [],
+        keys: Map.new(),
+        fuel_last_price: -1.0,
+        wars: 0,
+        sites: [],
+        plots: [],
+        left: [],
+        sold: Map.new(),
+        cells: Map.new(),
+    }
+}
+
+@overflow(wrap)
+pub fn oil_mix(a: u64) -> u64 {
+    let x = a
+    x ^= x >> 33
+    x = x * 18397679294719823053
+    x ^= x >> 33
+    x = x * 14181476777654086739
+    x ^= x >> 33
+    x
+}
+
+fn unit(bits: u64) -> f64 {
+    (bits >> 11).to_f64() / 9007199254740992.0
+}
+
+fn hash_str(s: str) -> i64 {
+    let b: [u8] = s
+    let h: i64 = 0
+    for i in 0..b.len() {
+        h = h * 31 + b[i].to_i64()
+    }
+    h
+}
+
+fn prices_rnd(day: i64, group: str, what: str) -> f64 {
+    let seed = day * 31 + hash_str(group) * 17 + hash_str(what)
+    let rng = ic_core.Rng.new(seed)
+    rng.next_f64()
+}
+
+// Biome patterns: "not ..." excludes matches, otherwise any pipe-separated part matches.
+pub fn biome_factor(t: Tables, biome_id: str) -> f64 {
+    for r in 0..t.biomes_t.len() {
+        let pats = t.biomes_t.text(r, 0).to_owned()
+        let fac = t.biomes_t.num(r, 1)
+        if pats.starts_with("not ") {
+            let parts = pats.split(" and not ")
+            let ok = true
+            for index in 0..parts.len() {
+                let tok = if index == 0 {
+                    parts[0][4..parts[0].len()].clone()
+                } else {
+                    parts[index].clone()
+                }
+                if biome_match(tok.trim(), biome_id) {
+                    ok = false
+                }
+            }
+            if ok {
+                return 0.9
+            } else {
+                return 0.25
+            }
+        }
+        for one in pats.split("|") {
+            if biome_match(one, biome_id) {
+                return fac
+            }
+        }
+    }
+    1.0
+}
+
+fn biome_match(pat: str, biome: str) -> bool {
+    if !pat.starts_with("#") {
+        return pat == biome
+    }
+    if pat.contains("badlands") {
+        return biome.contains("badlands")
+    }
+    if pat.contains("beach") {
+        return biome.contains("beach")
+    }
+    if pat.contains("deep") {
+        return false
+    }
+    if pat.contains("ocean") {
+        return biome.contains("ocean")
+    }
+    if pat.contains("forest") {
+        return biome.contains("forest")
+    }
+    if pat.contains("taiga") {
+        return biome.contains("taiga")
+    }
+    if pat.contains("jungle") {
+        return biome.contains("jungle")
+    }
+    if pat.contains("mountain") {
+        return biome.contains("mountain") || biome.contains("peak") || biome.contains("slope")
+    }
+    false
+}
+
+@overflow(wrap)
+// Hash picks one 120x120 spot inside 160-block cells; biome factor sets chance and peak cap.
+pub fn deposit_cell(t: Tables, seed: i64, cx: i64, cz: i64,
+    biome_at: (Tables, i64, i64) -> f64) -> Deposit {
+    let c_x = cx.to_u64()
+    let c_z = cz.to_u64()
+    let h = oil_mix((seed.to_u64() * 31) + oil_mix(c_x * 341873128712 + c_z * 132897987541 + 273))
+    let x = cx * 160 + 20 + std.f64.floor(unit(h) * 120.0).to_i64()
+    let z = cz * 160 + 20 + std.f64.floor(unit(oil_mix(h + 1)) * 120.0).to_i64()
+    let biome = biome_at(t, x, z)
+    let chance = std.num.min(0.30 * biome, 0.85)
+    if unit(oil_mix(h + 2)) >= chance {
+        return Deposit { exists: false, x: 0, z: 0, r: 1, peak: 0.0 }
+    }
+    let r = 18 + std.f64.floor(unit(oil_mix(h + 3)) * 24.0).to_i64()
+    let bcap = std.num.min(1.5, biome)
+    let peak = (0.45 + unit(oil_mix(h + 4)) * 0.55) * (0.75 + 0.25 * bcap)
+    Deposit { exists: true, x: x, z: z, r: r, peak: std.num.min(1.0, peak) }
+}
+
+// Richness falls quadratically with distance and is zero outside the radius.
+fn deposit_rich(d: Deposit, x: f64, z: f64) -> f64 {
+    if !d.exists || d.r <= 0 {
+        return 0.0
+    }
+    let distance_ratio = ic_core.hypot(x - d.x.to_f64(), z - d.z.to_f64()) / d.r.to_f64()
+    if distance_ratio >= 1.0 {
+        0.0
+    } else {
+        d.peak * (1.0 - distance_ratio * distance_ratio)
+    }
+}
+
+// A cell's deposit is settled when it is first asked for and kept: the biome of a far place is not known before
+// somebody was there, and what a survey said has to stay true.
+fn known_deposit(oil: OilState, cx: i64, cz: i64) -> Option<Deposit> { oil.cells.lookup("${cx},${cz}") }
+
+fn settle_deposit(t: Tables, mut oil: OilState, seed: i64, cx: i64, cz: i64, biome_at: (Tables, i64, i64) -> f64) -> Deposit {
+    if known_deposit(oil, cx, cz) is .Some(d) { return d }
+    let d = deposit_cell(t, seed, cx, cz, biome_at)
+    oil.cells.insert("${cx},${cz}", d)
+    d
+}
+
+pub fn richness_at(t: Tables, mut oil: OilState, seed: i64, x: i64, z: i64, biome_at: (Tables, i64, i64) -> f64) -> f64 {
+    let best: f64 = 0.0
+    for dz in -1i64..2 {
+        for dx in -1i64..2 {
+            let d = settle_deposit(t, mut oil, seed, floor_div(x, 160) + dx, floor_div(z, 160) + dz, biome_at)
+            best = std.num.max(best, deposit_rich(d, x.to_f64(), z.to_f64()))
+        }
+    }
+    for d in oil.forced { best = std.num.max(best, deposit_rich(d, x.to_f64(), z.to_f64())) }
+    best
+}
+
+pub fn oil_label(r: f64) -> str {
+    if r >= 0.55 {
+        "rich"
+    } else if r >= 0.20 {
+        "fair"
+    } else {
+        "none"
+    }
+}
+
+/// The nearest one worth drilling within `reach` blocks.
+pub fn nearest_deposit(t: Tables, mut oil: OilState, seed: i64, target_x: i64, target_z: i64, reach: i64,
+    biome_at: (Tables, i64, i64) -> f64) -> Deposit {
+    let around = oil.forced.clone()
+    let cells = reach / 160 + 1
+    for dz in -cells..cells + 1 {
+        for dx in -cells..cells + 1 {
+            around.push(settle_deposit(t, mut oil, seed, floor_div(target_x, 160) + dx, floor_div(target_z, 160) + dz, biome_at))
+        }
+    }
+    let best = Deposit { exists: false, x: 0, z: 0, r: 0, peak: 0.0 }
+    let best_distance = reach.to_f64()
+    for d in around {
+        let distance = ic_core.hypot((d.x - target_x).to_f64(), (d.z - target_z).to_f64())
+        if d.exists && d.peak >= 0.25 && distance <= best_distance {
+            best_distance = distance
+            best = d
+        }
+    }
+    best
+}
+
+fn compass(dx: i64, dz: i64) -> str {
+    let deg = ic_core.atan2(dz.to_f64(), dx.to_f64()) * 57.29577951308232
+    let idx = floor_mod(std.f64.round(deg / 45.0).to_i64(), 8)
+    COMPASS[idx.to_u64()].clone()
+}
+
+const SURVEY_REACH: i64 = 700
+
+/// What the ground gives there; a sold plot's field is always rich.
+fn Work.rich_at(mut w: Work, x: i64, z: i64, biome_at: (Tables, i64, i64) -> f64) -> f64 {
+    let rich = richness_at(w.t, mut w.oil, w.seed, x, z, biome_at)
+    if w.field_at(0, Pos.new(x, 64, z)) is .Some(_) { std.num.max(rich, PLOT_RICH) } else { rich }
+}
+
+pub fn Work.survey(mut w: Work, point_x: i64, point_z: i64, biome_at: (Tables, i64, i64) -> f64) -> str {
+    let here = w.rich_at(point_x, point_z, biome_at)
+    let d = nearest_deposit(w.t, mut w.oil, w.seed, point_x, point_z, SURVEY_REACH, biome_at)
+    let s = "Survey: oil here: ${oil_label(here)}"
+    if d.exists {
+        let dist = std.f64.round(ic_core.hypot((d.x - point_x).to_f64(), (d.z - point_z).to_f64())).to_i64()
+        let comp = compass(d.x - point_x, d.z - point_z)
+        if here >= 0.20 && dist < d.r {
+            s.push(". You are on the field (centre ${dist} m ${comp})")
+        } else {
+            s.push(". Nearest deposit: ${dist} m ${comp} (${oil_label(d.peak)})")
+        }
+    } else {
+        s.push(". No deposit within 700 m")
+    }
+    s
+}
+
+// Pump ticks per barrel = 700 / (0.35 + 1.65*richness).
+pub fn pump_ticks_per_barrel(rich: f64) -> i64 {
+    (700.0 / (0.35 + rich * 1.65)).to_i64()
+}
+
+pub fn Pump.new(at: Place) -> Pump {
+    Pump { at: at, buf: 0, progress: 0, running: false, npc: false, rich: 0.0, on_plot: false, timer: 0 }
+}
+
+pub fn Refinery.new(at: Place) -> Refinery {
+    Refinery { at: at, crude: 0, fuel: 0, jet_out: 0, progress: 0, jet: false, running: false, timer: 0 }
+}
+
+// Tanks hold one kind, capped at 64; mixing kinds is blocked unless empty.
+pub fn tank_insert(mut tank: Tank, kind: i8, n: u32) -> u32 {
+    if n == 0 || !(tank.kind < 0 || tank.kind == kind || tank.amount == 0) {
+        return 0
+    }
+    let put = std.num.min(n, TANK_CAP - tank.amount)
+    if put > 0 {
+        tank.kind = kind
+        tank.amount += put
+    }
+    put
+}
+
+// Barrels between a well or refinery and the tanks and stores that touch it.
+fn barrels_out(mut w: Work, me: Cell, kind: i8, n: u32) -> u32 {
+    let left = n
+    let i: u64 = 0
+    while left > 0 && w.beside_at(me, i) is .Some(c) {
+        left = w.give(c, Stack.of(barrel_item(w.t, kind), left), FROM_SIDE).count
+        i += 1
+    }
+    n - left
+}
+
+fn barrels_in(mut w: Work, me: Cell, kind: i8, n: u32) -> u32 {
+    let got: u32 = 0
+    let item = barrel_item(w.t, kind)
+    let i: u64 = 0
+    while got < n && w.beside_at(me, i) is .Some(c) {
+        let (from, to) = w.outlets(c)
+        for s in from..to {
+            while got < n && w.on_offer(c, s).id == item && !w.on_offer(c, s).is_empty() {
+                got += w.draw(c, s, n - got).count
+            }
+        }
+        i += 1
+    }
+    got
+}
+
+// Pumps advance every tick and re-check deposit richness every 200 ticks.
+fn tick_pump_at(mut w: Work, i: u64, biome_at: (Tables, i64, i64) -> f64) {
+    let pump = w.pumps[i]
+    let pos = pump.at.pos
+    pump.timer += 1
+    if pump.rich <= 0.0 && pump.timer == 1 || pump.timer % 200 == 0 {
+        pump.rich = w.rich_at(pos.x, pos.z, biome_at)
+    }
+    let plot: Option<u64> = if pump.timer % 20 == 1 { w.field_at(pump.at.dim, pos) } else { .None }
+    if pump.npc {
+        pump.running = true
+    } else if plot is .Some(p) {
+        // Its oil runs into the plot's tanks, and so does what it still held.
+        let room = w.oil.plots[p].capacity(CRUDE) - w.oil.plots[p].stock[CRUDE].tank
+        let n = std.num.min(pump.buf.to_i64(), room / 1000)
+        w.oil.plots[p].stock[CRUDE].tank += n * 1000
+        pump.buf -= n.to_u32()
+        pump.on_plot = true
+        pump.running = room > 0
+    } else if pump.timer % 20 == 1 {
+        pump.on_plot = false
+    }
+    if !pump.npc && !pump.on_plot {
+        pump.running = pump.rich >= 0.2 && pump.buf < WELL_CAP
+        if pump.running {
+            pump.progress += 1
+            if pump.progress >= pump_ticks_per_barrel(pump.rich) {
+                pump.progress = 0
+                pump.buf += 1
+            }
+        }
+        if pump.buf > 0 && pump.timer % 40 == 0 {
+            pump.buf -= barrels_out(mut w, Cell { role: .Pump, idx: i }, 0, pump.buf)
+        }
+    }
+    w.pumps[i] = pump
+}
+
+// Refinery converts crude to fuel or slower jet fuel; output stops when slots fill.
+fn tick_refinery_at(mut w: Work, i: u64) {
+    let r = w.refineries[i]
+    let me = Cell { role: .Refinery, idx: i }
+    r.timer += 1
+    if r.timer % 20 == 0 {
+        if r.crude < CRUDE_CAP {
+            r.crude += barrels_in(mut w, me, 0, CRUDE_CAP - r.crude)
+        }
+        if r.fuel > 0 {
+            r.fuel -= barrels_out(mut w, me, 1, r.fuel)
+        }
+        if r.jet_out > 0 {
+            r.jet_out -= barrels_out(mut w, me, 2, r.jet_out)
+        }
+    }
+    r.running = r.crude > 0 && (if r.jet { r.jet_out } else { r.fuel }) < PRODUCT_CAP
+    if r.running {
+        r.progress += 1
+        if r.progress >= r.cycle() {
+            r.progress = 0
+            r.crude -= 1
+            if r.jet {
+                r.jet_out += 1
+            } else {
+                r.fuel += 1
+            }
+        }
+    } else if r.crude == 0 {
+        r.progress = 0
+    }
+    w.refineries[i] = r
+}
+
+pub fn Refinery.cycle(r: Refinery) -> i64 {
+    if r.jet { 600 } else { 400 }
+}
+
+pub fn barrel_item(t: Tables, kind: i8) -> u32 {
+    t.item(BARRELS[kind.to_u64()])
+}
+
+pub fn barrel_kind(t: Tables, id: u32) -> i8 {
+    if id == 0 {
+        return -1
+    }
+    let s = t.items.ids[id.to_u64()]
+    for i in 0..3 {
+        if s == BARRELS[i] {
+            return i.to_i8()
+        }
+    }
+    -1
+}
+
+pub fn fuel_event_mult(day: i64) -> f64 {
+    let m = 1.0 + (prices_rnd(day, "oil", "noise") - 0.5) * 0.16
+    let d = day - 2
+    while d <= day {
+        let r = prices_rnd(d, "oil", "shock")
+        if r < 0.12 {
+            m *= 1.45
+            break
+        }
+        if r > 0.92 {
+            m *= 0.75
+            break
+        }
+        d += 1
+    }
+    m
+}
+
+// Fuel price = event * war multipliers, floored at 20 credits.
+pub fn fuel_per_barrel(w: Work, day: i64) -> i64 {
+    let price = 100.0 * fuel_event_mult(day) * ic_core.war_fuel_factor(w.oil.wars.to_i64())
+    std.num.max(std.f64.round(price).to_i64(), 20)
+}
+
+pub fn fuel_per_litre_text(w: Work, day: i64) -> str {
+    fmt_fixed(fuel_per_barrel(w, day).to_f64() / 159.0, 2)
+}
+
+pub fn fuel_situation(w: Work, day: i64) -> str {
+    let event_multiplier = fuel_event_mult(day)
+    if event_multiplier > 1.3 {
+        "oil shock"
+    } else if event_multiplier < 0.85 {
+        "oil glut"
+    } else if w.oil.wars > 0 {
+        "${w.oil.wars} war${if w.oil.wars > 1 { "s" } else { "" }} on"
+    } else {
+        "steady"
+    }
+}
+
+pub fn fuel_day(w: Work) -> i64 {
+    w.day_time / 24000
+}
+
+/// Looks at the price of fuel, with so many wars on; gives the news when it moved by 12% or more since the last look.
+pub fn fuel_tick(mut w: Work, wars: u32) -> Option<str> {
+    w.oil.wars = wars
+    let day = fuel_day(w)
+    let price = fuel_per_barrel(w, day).to_f64()
+    let last = std.mem.replace(mut w.oil.fuel_last_price, price)
+    if last <= 0.0 || std.f64.abs(price / last - 1.0) < 0.12 { return .None }
+    .Some("Fuel ${if price > last { "jumps" } else { "drops" }} to ${fuel_per_litre_text(w, day)} cr/L (${fuel_situation(w, day)})")
+}

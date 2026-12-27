@@ -1,0 +1,548 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A nation-map world without the map: one guard and one patrol of the Ostrand Union near player 1, who is far from the spawn town.
+fn rt_world(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    wt_ground(sim)
+    g.regions.posts = [ic_realm.Post { nation: "ostrand", role: "guard", x: GT_X, y: 64, z: 15, capital: false },
+        ic_realm.Post { nation: "ostrand", role: "patrol", x: GT_X + 12, y: 64, z: 0, capital: true }]
+    g.regions.camps = []
+    g.lands.realm.sites = [ic_realm.Site { nation: "ostrand", capital: false, x: GT_X.to_i64(), y: 64, z: 0, name: "Test" }]
+    // the real townspeople live here too
+    g.folk.people.t.towns = ic_people.TownList.parse(ic_core.Table.parse("x\n"))
+    g.realty.asked = true
+    g.realty.open = true
+}
+
+fn rt_war(mut g: Game) {
+    g.lands.realm.war_a = "ostrand"
+    g.lands.realm.war_b = "valemont"
+    g.lands.realm.war_end = 1000
+}
+
+test "the town and the district north of it are protected, the land around is not" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        assert !g.combat.fixtures.protects(0, 0.0, 0.0)
+        for _t in 0..3 { g.tick() }
+        assert g.combat.fixtures.zones.len() == 2
+        for at in [(0.0f64, 0.0f64), (-58.0, 58.9), (56.0, -210.0), (-150.0, -60.0)] { assert g.combat.fixtures.protects(0, at.0, at.1) && blast_proof(g, [at.0.to_i64(), 64, at.1.to_i64()]) }
+        for at in [(59.0f64, 0.0f64), (0.0, 59.0), (57.0, -100.0), (-151.0, -60.0), (0.0, -211.0)] { assert !g.combat.fixtures.protects(0, at.0, at.1) }
+        assert !g.combat.fixtures.protects(1, 0.0, 0.0)
+    }
+}
+
+test "soldiers stand at their posts, leave a stranger alone, and the whole nation shoots at whoever hits one" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        for _t in 0..100 { g.tick() }
+        assert g.regions.soldiers.len() == 2 && g.folk.actors.len() == 2
+        let me = g.trade.account(1)
+        let full = ft_health(ic_host.player_body(1))
+        assert !g.regions.soldiers.any({ s => s.fighter.is_some() })
+        let m = g.folk.cast.find(g.folk.cast.id_of(Area.Regions.number(), 0) ?? 0) ?? 99
+        assert g.folk.cast.members[m].name.starts_with("Guard ") && people_click(mut g, 1, 0, g.folk.cast.members[m].id) is .None && gt_chat_has(sim, "<Guard ")
+        let whose = match army_of(g, g.folk.cast.members[m].id) { .Nation { id } => id.clone(), _ => "" }
+        assert whose == "ostrand"
+        let before = g.lands.realm.standing(g.lands.t, me, "ostrand")
+        fighter_struck(mut g, m, 1, false)
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == before - 2 && g.lands.realm.stars(me) == 0
+        let least = full
+        for _t in 0..200 {
+            kt_tick(mut g)
+            least = std.num.min(least, ft_health(ic_host.player_body(1)))
+        }
+        assert least < full && g.regions.soldiers.any({ s => s.key == 1 && s.fighter.is_some() })
+        // killed: nobody comes to that post again, also after a reload
+        fighter_struck(mut g, m, 1, true)
+        g.folk.cast.died(mut g.folk.crowd, g.folk.cast.members[m].id)
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == before - 8
+        for _t in 0..60 { g.tick() }
+        assert g.regions.soldiers.len() == 1 && g.regions.lost.len() == 1
+        let h = Game.new()
+        regions_load(mut h, regions_save(g))?
+        assert h.regions.lost == g.regions.lost
+        // out of sight they are not about
+        gt_move(1, 0, 2400.0)
+        for _t in 0..60 { g.tick() }
+        assert g.regions.soldiers.len() == 0
+    }
+}
+
+test "a patrol walks on from its post, and a guard stays within six blocks of theirs" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        let far: f64 = 0.0
+        for _t in 0..900 {
+            g.tick()
+            if soldier_body(g, 1) is .Some(b) { far = std.num.max(far, b.x - GT_X.to_f64() - 12.5) }
+            if soldier_body(g, 0) is .Some(b) { assert (b.x - GT_X.to_f64() - 0.5).abs() < 7.5 && (b.z - 15.5).abs() < 7.5 }
+        }
+        assert far > 15.0
+    }
+}
+
+test "in a war two squads turn up near a player on the land of one side and shoot at each other, not at the player" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.posts = []
+        // without the map the land goes by the sites
+        g.realty.open = false
+        for _t in 0..5 { g.tick() }
+        // liked well enough that no border patrol comes too
+        let _ = g.lands.realm.set_standing(g.trade.account(1), "ostrand", 20)
+        squads_come(mut g, 1)
+        assert g.regions.soldiers.len() == 0
+        rt_war(mut g)
+        squads_come(mut g, 1)
+        // they come from 36 blocks away and more, where the floor of the test may end, so they stand on it by hand
+        assert g.regions.squads_from == g.lands.realm.now + 1200
+        g.regions.soldiers = []
+        squad(mut g, "ostrand", GT_X.to_i64() - 12, 64, 14, 3, 400)
+        squad(mut g, "valemont", GT_X.to_i64() + 12, 64, 14, 3, 400)
+        assert g.regions.soldiers.len() == 6 && g.regions.soldiers[0].name.starts_with("Sgt. ") && g.regions.soldiers[4].name.starts_with("Marine ")
+        let full = ft_health(ic_host.player_body(1))
+        let fought = false
+        for _t in 0..380 {
+            kt_tick(mut g)
+            fought = fought || g.regions.soldiers.any({ s => s.nation == "ostrand" && s.fighter.is_some() }) && g.regions.soldiers.any({ s => s.nation == "valemont" && s.fighter.is_some() })
+        }
+        let hurt = false
+        for a in g.folk.actors { hurt = hurt || (ic_host.person_health(a.entity) ?? 0.0) < 30.0 }
+        assert fought && hurt && ft_health(ic_host.player_body(1)) == full
+        for _t in 0..60 { g.tick() }
+        assert g.regions.soldiers.len() == 0
+    }
+}
+
+test "who carries a sealed crate gets a patrol after them, one look in five" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.posts = []
+        g.realty.open = false
+        for _t in 0..5 { g.tick() }
+        let me = g.trade.account(1)
+        let _ = g.lands.realm.set_standing(me, "ostrand", 20)
+        for _i in 0..40 { squads_come(mut g, 1) }
+        assert g.regions.soldiers.len() == 0
+        g.lands.realm.crates.push(ic_realm.Crate { id: 7, owner: me, from: "ostrand", dest: "valemont", deadline: 100000, reward: 100, favour: false })
+        g.trade.give(1, ic_market.Gift { item: "contraband_crate", count: 1, piece: ic_market.Piece { paid: 7 } })
+        for _i in 0..40 { squads_come(mut g, 1) }
+        let foe = g.lands.realm.enemy_of("valemont")
+        assert g.lands.realm.provoked(me, foe, g.lands.realm.now + 2399) && !g.lands.realm.provoked(me, foe, g.lands.realm.now + 2400)
+    }
+}
+
+test "a warlike nation sends two soldiers to a visitor it does not like, every four minutes at most" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.posts = []
+        g.realty.open = false
+        for _t in 0..5 { g.tick() }
+        let me = g.trade.account(1)
+        let _ = g.lands.realm.set_standing(me, "ostrand", 20)
+        squads_come(mut g, 1)
+        assert g.regions.noticed.len() == 0
+        let _ = g.lands.realm.set_standing(me, "ostrand", 19)
+        g.lands.realm.sites[0].nation = "verdant"
+        squads_come(mut g, 1)
+        assert g.regions.noticed.len() == 0
+        g.lands.realm.sites[0].nation = "ostrand"
+        squads_come(mut g, 1)
+        let first = g.lands.realm.now
+        assert g.regions.noticed == [(me, first)]
+        g.regions.soldiers = []
+        g.lands.realm.now = first + 4800
+        squads_come(mut g, 1)
+        assert g.regions.noticed == [(me, first)]
+        g.lands.realm.now = first + 4801
+        squads_come(mut g, 1)
+        assert g.regions.noticed == [(me, first + 4801)]
+    }
+}
+
+test "who breaks a chest in sight of a nation's soldier loses 6 standing and is hunted for a minute" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        ft_state(sim, 40, "minecraft:chest")
+        for _t in 0..60 { g.tick() }
+        // without the map the land goes by the sites
+        g.realty.open = false
+        let me = g.trade.account(1)
+        let before = g.lands.realm.standing(g.lands.t, me, "ostrand")
+        let dug = ic_host.Event { hook: 1, dim: 0, x: GT_X + 3, y: 64, z: -25, player_id: 1, face: 1, flags: 0, block_hash: 0, item_hash: 0, block_state_id: 0 }
+        ic_host.set_block(0, GT_X + 3, 64, -25, 40)
+        let _ = g.break_block(dug)
+        let _ = g.break_block(ic_host.Event { y: 63, z: 12, ..dug })
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == before
+        ic_host.set_block(0, GT_X + 3, 64, 12, 40)
+        let _ = g.break_block(ic_host.Event { z: 12, ..dug })
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == before - 6
+        assert g.lands.realm.provoked(me, "ostrand", g.lands.realm.now + 1199) && !g.lands.realm.provoked(me, "ostrand", g.lands.realm.now + 1200)
+    }
+}
+
+test "the nation whose vehicle was stolen hunts the thief for ten minutes" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        for _t in 0..60 { g.tick() }
+        let me = g.trade.account(1)
+        let before = g.lands.realm.standing(g.lands.t, me, "ostrand")
+        let uid = g.garage.enlist("stealth_jet", "ostrand", 0, GT_X.to_f64() + 300.0, 64.0, 0.0, 0.0)
+        g.garage.thefts.push((g.garage.m.find(uid) ?? 99, 1))
+        g.tick()
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == std.num.max(before - 80, -100)
+        assert gt_chat_has(sim, "Ostrand Union wants you dead for stealing their stealth jet")
+        assert g.lands.realm.provoked(me, "ostrand", g.lands.realm.now + 11990) && !g.lands.realm.provoked(me, "ostrand", g.lands.realm.now + 12000)
+        for _t in 0..11 { g.tick() }
+        assert g.regions.soldiers.any({ s => s.prey.contains(1) })
+        // never near the spawn town
+        gt_move(1, 0, 200.0)
+        for _t in 0..11 { g.tick() }
+        assert !g.regions.soldiers.any({ s => s.prey.contains(1) })
+    }
+}
+
+test "soldiers leave a player they hate alone on the player's own land, until they are provoked" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        for _t in 0..60 { g.tick() }
+        // without the map the land goes by the sites
+        g.realty.open = false
+        let me = g.trade.account(1)
+        let _ = g.lands.realm.set_standing(me, "ostrand", -100)
+        // Somebody else's land is no shelter.
+        g.realty.land.deeds.push(st_deed(1, me + 1000, GT_X.to_i64() - 60, GT_X.to_i64() + 60))
+        for _t in 0..11 { g.tick() }
+        assert g.regions.soldiers.any({ s => s.prey.contains(1) }) && !g.lands.realm.provoked(me, "ostrand", g.lands.realm.now)
+        g.realty.land.deeds[0].owner.key = me
+        for _t in 0..11 { g.tick() }
+        assert !g.regions.soldiers.any({ s => s.prey.contains(1) })
+        provoke(mut g, me, "ostrand", 1000)
+        for _t in 0..11 { g.tick() }
+        assert g.regions.soldiers.any({ s => s.prey.contains(1) })
+    }
+}
+
+test "a shore battery shells a player its nation is after, every three and a half seconds, and turns to them" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.posts = []
+        for _t in 0..5 { g.tick() }
+        let me = g.trade.account(1)
+        let ev = ic_host.Event { hook: 1, dim: 0, x: GT_X, y: 64, z: 20, player_id: 1, face: 1, flags: 0, block_hash: content.id_hash("indcomplex", BATTERY), item_hash: 0, block_state_id: 0 }
+        regions_place(mut g, ev)
+        for _t in 0..90 { g.tick() }
+        assert g.desk.blows.len() == 0
+        provoke(mut g, me, "ostrand", 100)
+        for _t in 0..41 { g.tick() }
+        assert g.desk.blows.len() == 1 && g.desk.blows[0].player == 1 && g.desk.blows[0].kind == "minecraft:explosion" && g.desk.blows[0].amount == 8.0f32 && g.desk.blows[0].from == .Nobody
+        assert g.lands.realm.provoked(me, "ostrand", g.lands.realm.now + 1000)
+        assert g.regions.batteries[0].due > g.lands.realm.now + 20
+        let h = Game.new()
+        regions_load(mut h, regions_save(g))?
+        assert h.regions.batteries.len() == 1 && h.regions.batteries[0].at == g.regions.batteries[0].at
+        regions_break(mut g, ev)
+        assert g.regions.batteries.len() == 0
+    }
+}
+
+test "a shore battery shells a warship of the nation its own is at war with, and none of its own" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        rt_war(mut g)
+        g.regions.posts = []
+        for _t in 0..5 { g.tick() }
+        g.regions.batteries = [Battery { at: ic_fight.Spot { dim: 0, x: GT_X, y: 64, z: 20 }, due: g.lands.realm.now + 5 }]
+        let _ = g.waters.navy.fleet.launch(0, "valemont", GT_X.to_f64() + 20.0, SEA_TOP, -20.0, 0.0f32)
+        let whole = g.waters.navy.fleet.ships[0].hp
+        g.lands.realm.sites[0].nation = "valemont"
+        for _t in 0..10 { g.tick() }
+        assert g.waters.navy.fleet.ships[0].hp == whole
+        g.lands.realm.sites[0].nation = "ostrand"
+        for _t in 0..45 { g.tick() }
+        assert g.waters.navy.fleet.ships[0].hp == whole - 14.0 && g.waters.navy.fleet.ships[0].foe == 0
+    }
+}
+
+test "every market town has goods and prices of its own, for whoever stands at the counter" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _t in 0..45 { g.tick() }
+        let day = market_day(g)
+        assert g.trade.market.sells("sandreach_spice", "minecraft:sand", day) && !g.trade.market.sells("sandreach_spice", "minecraft:cod", day) && g.trade.market.sells("gull_fish", "minecraft:cod", day)
+        for shop in ["sandreach_spice", "gull_fish", "quarry_store"] {
+            assert g.trade.market.p.in_person[g.trade.market.co_index(shop).to_u64()] && g.trade.market.markup(shop, "minecraft:sand", day) < g.trade.market.markup("bedrock_builders", "minecraft:sand", day)
+        }
+        // the same iron is worth more far from the mines than at them
+        assert g.trade.market.buy_factor(g.trade.market.co_index("mangrove_bauxite").to_u64(), "minecraft:iron_ingot", day) > g.trade.market.buy_factor(g.trade.market.co_index("miners_exchange").to_u64(), "minecraft:iron_ingot", day)
+        assert clerk_counter(mut g, 1, "sandreach_spice") && gt_seen(g, 1).title == "Al-Rashid Spice & Glass"
+        let _ = tt_click(mut g, 1, ic_market.DO_QTY, 0, 0, "sand\n16")
+        let (from, cost) = tt_button(gt_seen(g, 1), ic_market.DO_BUY)
+        assert tt_click(mut g, 1, ic_market.DO_BUY, from, cost, "sand\n16").starts_with("Bought 16x ") && tt_money(g, 1) == 1000 - cost
+    }
+}
+
+test "the fallen of an air base are replaced after ten minutes, five at a look; nobody follows a town's guard" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.camps = [rt_camp([])]
+        for i in 0i32..7 { g.regions.posts.push(ic_realm.Post { nation: "ostrand", role: "trooper", x: GT_X + i, y: 64, z: 8, capital: false, camp: .Some(0) }) }
+        for _t in 0..40 { g.tick() }
+        assert g.regions.soldiers.len() == 9
+        for key in [0u64, 2, 3, 4, 5, 6, 7, 8] { g.folk.cast.died(mut g.folk.crowd, g.folk.cast.id_of(Area.Regions.number(), key) ?? 0) }
+        for _t in 0..20 { g.tick() }
+        assert g.regions.lost.len() == 8
+        let now: i64 = 60000
+        camps_fill(mut g, now)
+        camps_fill(mut g, now + CAMP_TICKS)
+        assert g.regions.lost.len() == 8
+        camps_fill(mut g, now + 2 * CAMP_TICKS)
+        assert g.regions.lost.len() == 3
+        camps_fill(mut g, now + 3 * CAMP_TICKS)
+        assert g.regions.lost == [0]
+        for _t in 0..20 { g.tick() }
+        assert g.regions.soldiers.len() == 8
+    }
+}
+
+/// A camp around the test's player, with one block of each kind of lamp and gate.
+fn rt_camp(cars: Vec<ic_realm.Parked>) -> ic_realm.ArmyCamp {
+    ic_realm.ArmyCamp { nation: "ostrand", base: true, at: (GT_X, 64, 0), cars: cars.clone(), ground: (GT_X - 20, 64, -20), air: (GT_X, 90, 0), alarms: [(GT_X + 5, 66, 30)], floods: [(GT_X + 6, 66, 30)],
+        shut: [(GT_X + 7, 65, 30), (GT_X + 8, 65, 30)], open: [(GT_X + 9, 65, 30), (GT_X + 9, 66, 30)] }
+}
+
+fn rt_name(at: (i32, i32, i32)) -> str needs { marrow.WorldRead } { ic_host.block_name(0, at.0, at.1, at.2) }
+
+test "a vehicle stolen at an air base sets off three minutes of alarm: lamps, the gate, the garrison and hunters" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        for (id, name) in [(20u32, "minecraft:redstone_lamp[lit=false]"), (21, "minecraft:redstone_lamp[lit=true]"), (22, "minecraft:red_concrete"), (23, "minecraft:white_concrete")] { ft_state(sim, id, name) }
+        let camp = rt_camp([ic_realm.Parked { row: 3, kind: "apc", x: GT_X + 3, y: 64, z: 0, yaw: 90.0, patrols: false }, ic_realm.Parked { row: 4, kind: "tank", x: GT_X + 25, y: 64, z: 25, yaw: 0.0, patrols: false }])
+        for p in [camp.alarms[0], camp.floods[0]] { marrow.WorldWrite.set_block(0, p.0, p.1, p.2, 20) }
+        g.regions.camps = [camp.clone()]
+        g.regions.posts = [ic_realm.Post { nation: "ostrand", role: "trooper", x: GT_X - 30, y: 64, z: 20, capital: false, camp: .Some(0) }]
+        for _t in 0..60 { g.tick() }
+        assert g.garage.m.len() == 2 && g.regions.parked.len() == 2 && g.garage.lives(g.regions.parked[1].1) && !g.garage.lives(g.regions.parked[0].1)
+        let me = g.trade.account(1)
+        let before = g.lands.realm.standing(g.lands.t, me, "ostrand")
+        g.garage.thefts.push((g.garage.m.find(g.regions.parked[0].1) ?? 99, 1))
+        g.tick()
+        assert g.regions.alerts.len() == 1 && g.lands.realm.standing(g.lands.t, me, "ostrand") == before - 60
+        let hunters = g.regions.alerts[0].hunters.clone()
+        assert hunters.len() >= 1 && hunters.len() <= 2 && hunters.all({ uid => g.garage.lives(uid) }) && g.garage.m.len() == 2 + hunters.len()
+        assert rt_name(camp.floods[0]).contains("lit=true") && rt_name(camp.shut[0]).contains("red_concrete") && rt_name(camp.shut[1]).contains("white_concrete")
+        assert ic_host.is_free(0, camp.open[0].0, camp.open[0].1, camp.open[0].2)
+        let (on, off) = (false, false)
+        for _t in 0..40 {
+            g.tick()
+            if rt_name(camp.alarms[0]).contains("lit=true") { on = true } else { off = true }
+        }
+        assert on && off && g.regions.soldiers.len() == 1 && g.regions.soldiers[0].called is .Some(_)
+        // an alarm outlives a restart, and what was parked stays the camp's
+        let h = Game.new()
+        regions_load(mut h, regions_save(g))?
+        assert h.regions.parked == g.regions.parked && h.regions.alerts.len() == 1 && h.regions.alerts[0].hunters == hunters && h.regions.alerts[0].until == g.regions.alerts[0].until
+        let over = (g.regions.alerts[0].until / CAMP_TICKS + 1) * CAMP_TICKS
+        alerts_tick(mut g, over - 20)
+        assert !rt_name(camp.floods[0]).contains("lit=true") && !rt_name(camp.alarms[0]).contains("lit=true")
+        assert ic_host.is_free(0, camp.shut[0].0, camp.shut[0].1, camp.shut[0].2) && rt_name(camp.open[0]).contains("white_concrete") && rt_name(camp.open[1]).contains("red_concrete")
+        assert g.garage.lives(hunters[0])
+        alerts_tick(mut g, over)
+        assert g.regions.alerts.len() == 0 && !hunters.any({ uid => g.garage.lives(uid) }) && g.garage.m.len() == 2
+    }
+}
+
+test "whoever hits something by hand within 90 blocks of a camp has its air defences after them for five minutes, not its soldiers" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.camps = [rt_camp([])]
+        g.tick()
+        let me = g.trade.account(1)
+        let hit = ic_host.Hurt { target: 1, player: 1, amount: 1.0, dim: 0, x: GT_X.to_f64() + 91.5, y: 64.0, z: 0.5 }
+        camp_struck(mut g, hit)
+        camp_struck(mut g, ic_host.Hurt { x: GT_X.to_f64() + 90.5, arrow: true, ..hit })
+        assert !camp_after(g, me, "ostrand")
+        camp_struck(mut g, ic_host.Hurt { x: GT_X.to_f64() + 90.5, ..hit })
+        assert camp_after(g, me, "ostrand") && !camp_after(g, me, "verdant") && !g.lands.realm.provoked(me, "ostrand", g.lands.realm.now)
+        g.lands.realm.now += 5999
+        assert camp_after(g, me, "ostrand")
+        g.lands.realm.now += 1
+        assert !camp_after(g, me, "ostrand")
+    }
+}
+
+test "what flies is hunted by helicopters and a jet, and any alarm nearby brings the garrison" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.camps = [rt_camp([ic_realm.Parked { row: 0, kind: "fighter_jet", x: GT_X + 3, y: 64, z: 0, yaw: 90.0, patrols: false }])]
+        g.regions.posts = [ic_realm.Post { nation: "ostrand", role: "trooper", x: GT_X - 30, y: 64, z: 20, capital: false, camp: .Some(0) }]
+        for _t in 0..60 { g.tick() }
+        raise_alarm(mut g, ic_fight.Spot { dim: 0, x: GT_X + 151, y: 64, z: 0 }, 0, 40, true, 0)
+        assert g.regions.soldiers[0].called is .None
+        raise_alarm(mut g, ic_fight.Spot { dim: 0, x: GT_X, y: 64, z: 5 }, 0, 40, true, 0)
+        assert g.regions.soldiers[0].called == .Some((GT_X.to_i64(), 5i64))
+        for _t in 0..100 { g.tick() }
+        let .Some(b) = soldier_body(g, 0) else {
+            assert "the soldier is about" == ""
+            return
+        }
+        assert b.x > GT_X.to_f64() - 20.0
+        camp_robbed(mut g, g.garage.m.find(g.regions.parked[0].1) ?? 99)
+        let kinds: Vec<str> = []
+        for uid in g.regions.alerts[0].hunters { if g.garage.m.find(uid) is .Some(i) { kinds.push(g.garage.m.t.ids[g.garage.m.v[i].profile.to_u64()].clone()) } }
+        assert kinds.len() >= 2 && kinds[0] == "attack_helicopter" && kinds[kinds.len() - 1] == "fighter_jet"
+    }
+}
+
+test "a destroyed vehicle of a camp is replaced after ten minutes, but not while the alarm is on" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.posts = []
+        g.regions.camps = [rt_camp([ic_realm.Parked { row: 7, kind: "apc", x: GT_X + 3, y: 64, z: 0, yaw: 90.0, patrols: false }])]
+        for _t in 0..30 { g.tick() }
+        let now: i64 = 60000
+        camps_fill(mut g, now)
+        let was = g.regions.parked[0].1
+        g.garage.remove(mut g.scene, g.garage.m.find(was) ?? 99)
+        for _t in 0..30 { g.tick() }
+        assert g.garage.m.len() == 0
+        camps_fill(mut g, now + CAMP_TICKS)
+        g.regions.alerts = [Alert { camp: 0, until: now + 4 * CAMP_TICKS, car: was, at: (0, 0), hunters: [] }]
+        camps_fill(mut g, now + 3 * CAMP_TICKS)
+        assert g.garage.m.len() == 0
+        g.regions.alerts = []
+        // nor while somebody's car stands on the spot
+        let _ = park(mut g, "pickup_truck", "", GT_X.to_f64() + 5.0, 64.0, 0.5, 0.0)
+        camps_fill(mut g, now + 3 * CAMP_TICKS)
+        assert g.garage.m.len() == 1
+        g.garage.remove(mut g.scene, 0)
+        camps_fill(mut g, now + 4 * CAMP_TICKS)
+        assert g.garage.m.len() == 1 && g.regions.parked.len() == 1 && g.regions.parked[0].1 != was && g.garage.m.v[0].extra.faction == "ostrand"
+    }
+}
+
+test "a patrol that drives at a parked vehicle never gets into it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.posts = []
+        let x = GT_X.to_f64()
+        let parked = park(mut g, "pickup_truck", "ostrand", x, 64.0, 0.5, 0.0)
+        let patrol = g.garage.enlist("apc", "ostrand", 0, x - 14.0, 64.0, 0.5, 270.0)
+        g.garage.patrol(patrol, [(x + 14.0, 0.5), (x - 14.0, 0.5)])
+        let near: f64 = 100.0
+        for _t in 0..400 {
+            g.tick()
+            let (a, b) = (g.garage.m.find(parked) ?? 99, g.garage.m.find(patrol) ?? 99)
+            assert !g.garage.m.body(a).meets(g.garage.m.body(b))
+            near = std.num.min(near, (g.garage.m.v[a].x - g.garage.m.v[b].x).abs())
+        }
+        // it did come up to it
+        assert near < 6.0
+    }
+}
+
+/// What it costs player 1 with the Ostrand Union to get this parked vehicle of theirs going, the way `move` does it.
+fn rt_theft(kind: str) -> i64 {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let cost: i64 = 0
+    provide { marrow.SimHost(sim) } {
+        rt_world(sim, mut g)
+        g.regions.posts = []
+        let i = g.garage.add(g.garage.m.t.profile_id(kind), 0, GT_X.to_f64() + 4.0, 64.0, 0.5, 0.0)
+        g.garage.m.v[i].extra.faction = "ostrand"
+        for _t in 0..5 { g.tick() }
+        let me = g.trade.account(1)
+        let before = g.lands.realm.standing(g.lands.t, me, "ostrand")
+        let r = g.garage.riders[0].clone()
+        g.garage.m.v[i].extra.hotwirer = r.key
+        g.garage.m.v[i].extra.hotwire_x = r.x
+        g.garage.m.v[i].extra.hotwire_y = r.y
+        g.garage.m.v[i].extra.hotwire_z = r.z
+        g.garage.m.v[i].extra.hotwire_hp = r.health
+        for _t in 0..150 { g.tick() }
+        assert g.garage.m.v[i].extra.stolen
+        cost = before - g.lands.realm.standing(g.lands.t, me, "ostrand")
+    }
+    cost
+}
+
+test "stealing an army's vehicle costs standing once, 80 for a tank and 60 for an APC" {
+    assert rt_theft("tank") == 80
+    assert rt_theft("apc") == 60
+}
+
+test "a hit on a nation's trader or quartermaster angers the nation, and killing one costs 15 standing" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    pt_town(mut g, "${pt_trader(3, "merchant", "ostrand_food", "shop")}${pt_trader(6, "officer", "ostrand", "desk")}")
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 40)
+        let me = g.trade.account(1)
+        assert me != 0 && g.folk.cast.members.len() == 2
+        for id in [g.folk.cast.members[0].id, g.folk.cast.members[1].id] {
+            let a = pt_actor(g, id)
+            let h = ic_host.Hurt { player: 1, ..pt_hurt(a.x, a.y, a.z) }
+            let before = g.lands.realm.standing(g.lands.t, me, "ostrand")
+            assert !area_hurt(mut g, h)
+            assert g.lands.realm.standing(g.lands.t, me, "ostrand") == before - 2
+            area_gone(mut g, h, true)
+            assert g.lands.realm.standing(g.lands.t, me, "ostrand") == before - 17
+        }
+    }
+}

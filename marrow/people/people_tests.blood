@@ -1,0 +1,1670 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn new_people() -> People needs { std.sys.Fs } {
+    let tables = Tables.load()
+    People.new(move tables)
+}
+
+priv fn oracle_table(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("ic/data/oracle/$name") ?? ""
+    let fallback = if text.len() > 0 {
+        text
+    } else {
+        std.sys.Fs.read_text("../../../ic/data/oracle/$name") ?? ""
+    }
+    ic_core.Table.parse(fallback)
+}
+
+priv fn parse_i64(text: str) -> i64 {
+    std.num.parse_i64(text) ?? 0
+}
+
+priv fn parse_u32(text: str) -> u32 {
+    (std.num.parse_u64(text) ?? 0).to_u32()
+}
+
+priv fn parse_f64(text: str) -> f64 {
+    std.num.parse_f64(text) ?? 0.0
+}
+
+priv fn parse_bool(text: str) -> bool {
+    text == "true"
+}
+
+priv fn parse_place(text: str) -> Place {
+    let fields = text.split(",")
+    place(parse_i64(fields[0]), parse_i64(fields[1]), parse_i64(fields[2]))
+}
+
+priv fn parse_bars(text: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    if text == "" { return out }
+    for chunk in text.split("|") { out.push(parse_place(chunk)) }
+    out
+}
+
+priv fn parse_helpers(text: str) -> Vec<NearbyNpc> {
+    let out: Vec<NearbyNpc> = []
+    if text == "" { return out }
+    for chunk in text.split("|") {
+        let fields = chunk.split(",")
+        out.push(NearbyNpc {
+            id: parse_i64(fields[0]),
+            role: fields[4].clone(),
+            group: fields[5].clone(),
+            home: place(parse_i64(fields[1]), parse_i64(fields[2]), parse_i64(fields[3])),
+        })
+    }
+    out
+}
+
+priv fn parse_npcs(text: str) -> Vec<NpcSpec> {
+    let out: Vec<NpcSpec> = []
+    if text == "" { return out }
+    for chunk in text.split("|") {
+        let fields = chunk.split(",")
+        out.push(NpcSpec {
+            x: parse_i64(fields[0]), y: parse_i64(fields[1]), z: parse_i64(fields[2]),
+            role: fields[3].clone(), skin: fields[4].clone(), name: fields[5].clone(), group: fields[6].clone(),
+        })
+    }
+    out
+}
+
+priv fn real_routine_work(index: u64, now: i64) -> i64 {
+    let spot = routine_around(index.to_i64(), place(0, 64, 0), 9)
+    let h = ic_site.glow_hash(index.to_i64(), 1, 7)
+    spot.x + spot.y + spot.z + h + now
+}
+
+priv fn no_work(person: u64, now: i64) -> i64 {
+    person.to_i64() + now
+}
+
+priv fn spec(x: i64, y: i64, z: i64, role: str, group: str, nation: str) -> SpawnSpec {
+    SpawnSpec {
+        x: x, y: y, z: z, role: role.clone(), group: group.clone(), nation: nation.clone(), custom_name: "",
+        custom_skin: "", has_home: false, home_x: 0, home_y: 0, home_z: 0, plot: false,
+    }
+}
+
+priv fn same_machine(first: Machine, second: Machine) -> bool {
+    first.key == second.key && same_place(first.pos, second.pos) && first.owner == second.owner
+        && first.paused == second.paused && first.upg == second.upg && first.type_id == second.type_id
+        && first.job_name == second.job_name && first.queue == second.queue
+}
+
+priv fn same_commerce(first: Commerce, second: Commerce) -> bool {
+    if first.owners.len() != second.owners.len() { return false }
+    for slot in 0..first.owners.len() {
+        let left_owner = first.owners[slot]
+        let right_owner = second.owners[slot]
+        if left_owner.player != right_owner.player { return false }
+        if left_owner.machines.len() != right_owner.machines.len() { return false }
+        for index in 0..left_owner.machines.len() {
+            if !same_machine(left_owner.machines[index], right_owner.machines[index]) { return false }
+        }
+    }
+    true
+}
+
+priv fn same_network(first: Network, second: Network) -> bool {
+    if first.locs.len() != second.locs.len() || first.next_loc_id != second.next_loc_id {
+        return false
+    }
+    for index in 0..first.locs.len() {
+        let left = first.locs[index]
+        let right = second.locs[index]
+        if left.id != right.id || left.name != right.name || left.kind != right.kind
+            || left.nation != right.nation || !same_place(left.pad, right.pad) { return false }
+    }
+    if first.players != second.players || first.reps != second.reps || first.known != second.known
+        || first.last_lockers != second.last_lockers || first.gone != second.gone {
+        return false
+    }
+    if first.jobs.len() != second.jobs.len() { return false }
+    for index in 0..first.jobs.len() {
+        let left = first.jobs[index]
+        let right = second.jobs[index]
+        if left.present != right.present || left.dest != right.dest
+            || left.deadline != right.deadline || left.pay != right.pay { return false }
+    }
+    true
+}
+
+priv fn same_worker(first: Worker, second: Worker) -> bool {
+    first.owner == second.owner && first.role == second.role && first.name == second.name
+        && first.hired == second.hired && first.paused == second.paused
+        && first.last_pay_day == second.last_pay_day && first.owed_days == second.owed_days
+        && first.has_machine == second.has_machine && same_place(first.machine, second.machine)
+        && first.stuck_text == second.stuck_text && first.order_status == second.order_status
+}
+
+priv fn same_workers(first: WorkerBook, second: WorkerBook) -> bool {
+    if first.owners != second.owners || first.workers.len() != second.workers.len() { return false }
+    for slot in 0..first.workers.len() {
+        if first.workers[slot].len() != second.workers[slot].len() { return false }
+        for index in 0..first.workers[slot].len() {
+            if !same_worker(first.workers[slot][index], second.workers[slot][index]) { return false }
+        }
+    }
+    true
+}
+
+fn saved(people: People) -> Vec<u8> {
+    let out: Vec<u8> = []
+    people.save(mut out)
+    out
+}
+
+/// New people with this save read into them, to its end.
+fn reopened(raw: Vec<u8>) -> People needs { std.sys.Fs } fails { std.Malformed } {
+    let people = new_people()
+    let bytes: [u8] = raw
+    let r = bind.reader(bytes) catch { bind.TooLarge { .. } => fail std.Malformed { at: 0 } }
+    people.load(bytes, mut r)?
+    bind.finished(bytes, r)?
+    people
+}
+
+priv fn same_people(first: People, second: People) -> bool {
+    let base = first.next_id == second.next_id && first.ids == second.ids && first.role_ids == second.role_ids
+        && first.names == second.names && first.skins == second.skins && first.groups == second.groups
+        && first.nations == second.nations && first.home_x == second.home_x && first.home_y == second.home_y
+        && first.home_z == second.home_z && first.alive == second.alive && first.dead_at == second.dead_at
+    base && same_commerce(first.commerce, second.commerce) && same_network(first.network, second.network)
+        && same_workers(first.workers, second.workers)
+}
+
+test "oracle every people look pick row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_look.tsv")
+        assert table.len() > 900
+        for row_index in 0..table.len() {
+            let msb = parse_i64(table.text(row_index, 0))
+            let lsb = parse_i64(table.text(row_index, 1))
+            let region_name = table.text(row_index, 2).to_owned()
+            let job = table.text(row_index, 3).to_owned()
+            let (set, number, outfit) = look_pick(people.t, msb, lsb, region_name, job)
+            assert set == table.text(row_index, 4)
+            assert number == table.text(row_index, 5)
+            assert outfit == table.text(row_index, 6)
+        }
+    }
+}
+
+test "oracle every region and role job row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_region_job.tsv")
+        assert table.len() > 70
+        for row_index in 0..table.len() {
+            let kind = table.text(row_index, 0)
+            let key = table.text(row_index, 1).to_owned()
+            let result = if kind == "region" {
+                region_of_nation(people.t, key)
+            } else {
+                job_of_role(people.t, key)
+            }
+            assert result == table.text(row_index, 2)
+        }
+    }
+}
+
+test "oracle every people name row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_names.tsv")
+        assert table.len() > 140
+        for row_index in 0..table.len() {
+            let nation = table.text(row_index, 0).to_owned()
+            let seed = parse_i64(table.text(row_index, 1))
+            let rng = ic_core.Rng.new(seed)
+            assert full_name(people.t, nation, mut rng) == table.text(row_index, 2)
+        }
+    }
+}
+
+test "oracle every role row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_roles.tsv")
+        assert table.len() > 14
+        for row_index in 0..table.len() {
+            let role = table.text(row_index, 0).to_owned()
+            assert role_title(people.t, role) == table.text(row_index, 1)
+            assert role_armed(people.t, role) == parse_bool(table.text(row_index, 2))
+            assert role_routine_out(people.t, role) == parse_bool(table.text(row_index, 3))
+        }
+        assert role_title(people.t, "unknown_role") == "Resident"
+        assert !role_armed(people.t, "unknown_role")
+        assert !role_routine_out(people.t, "unknown_role")
+    }
+}
+
+test "oracle every role roll row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_role_for.tsv")
+        assert table.len() > 100
+        for row_index in 0..table.len() {
+            let asked = table.text(row_index, 0).to_owned()
+            let roll = parse_i64(table.text(row_index, 1))
+            if asked == "resident" { assert spawn_role_for_roll(people.t, roll) == table.text(row_index, 2) }
+        }
+    }
+}
+
+test "oracle every spawn row matches the original exactly including group, nation, home and yaw bits" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_spawn.tsv")
+        assert table.len() > 400
+        for row_index in 0..table.len() {
+            let has_home = parse_i64(table.text(row_index, 8)) != 0
+            let input = SpawnSpec {
+                x: parse_i64(table.text(row_index, 0)),
+                y: parse_i64(table.text(row_index, 1)),
+                z: parse_i64(table.text(row_index, 2)),
+                role: table.text(row_index, 3).to_owned(),
+                group: table.text(row_index, 4).to_owned(),
+                nation: table.text(row_index, 5).to_owned(),
+                custom_name: table.text(row_index, 6).to_owned(),
+                custom_skin: table.text(row_index, 7).to_owned(),
+                has_home: has_home,
+                home_x: if has_home { parse_i64(table.text(row_index, 9)) } else { 0 },
+                home_y: if has_home { parse_i64(table.text(row_index, 10)) } else { 0 },
+                home_z: if has_home { parse_i64(table.text(row_index, 11)) } else { 0 },
+                plot: false,
+            }
+            let got = spawn_resident(people.t, input)
+            assert got.name == table.text(row_index, 12)
+            assert got.skin == table.text(row_index, 13)
+            assert std.f32.to_bits(got.yaw) == parse_u32(table.text(row_index, 14))
+            assert got.group == table.text(row_index, 15)
+            assert got.nation == table.text(row_index, 16)
+            assert got.home_x == parse_i64(table.text(row_index, 17))
+            assert got.home_y == parse_i64(table.text(row_index, 18))
+            assert got.home_z == parse_i64(table.text(row_index, 19))
+        }
+    }
+}
+
+test "oracle every plot spawn row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_plot_spawn.tsv")
+        assert table.len() > 150
+        for row_index in 0..table.len() {
+            let input = SpawnSpec {
+                x: parse_i64(table.text(row_index, 0)),
+                y: parse_i64(table.text(row_index, 1)),
+                z: parse_i64(table.text(row_index, 2)),
+                role: table.text(row_index, 3).to_owned(),
+                group: table.text(row_index, 4).to_owned(),
+                nation: table.text(row_index, 5).to_owned(),
+                custom_name: table.text(row_index, 6).to_owned(),
+                custom_skin: table.text(row_index, 7).to_owned(),
+                has_home: false, home_x: 0, home_y: 0, home_z: 0, plot: true,
+            }
+            let got = spawn_resident(people.t, input)
+            assert got.role == table.text(row_index, 8)
+            assert got.name == table.text(row_index, 9)
+            assert got.skin == table.text(row_index, 10)
+            assert std.f32.to_bits(got.yaw) == parse_u32(table.text(row_index, 11))
+            assert got.group == table.text(row_index, 12)
+            assert got.nation == table.text(row_index, 13)
+            assert got.home_x == parse_i64(table.text(row_index, 14))
+            assert got.home_y == parse_i64(table.text(row_index, 15))
+            assert got.home_z == parse_i64(table.text(row_index, 16))
+        }
+    }
+}
+
+test "oracle every opening hour, day part and company row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_hours.tsv")
+        assert table.len() > 10
+        for row_index in 0..table.len() {
+            let time_of_day = parse_i64(table.text(row_index, 0))
+            if time_of_day >= 0 {
+                assert ic_core.hour(time_of_day).to_i64() == parse_i64(table.text(row_index, 1))
+                assert ic_core.minute(time_of_day).to_i64() == parse_i64(table.text(row_index, 2))
+                assert ic_core.clock(time_of_day) == table.text(row_index, 3)
+            }
+        }
+        let parts_table = oracle_table("people_dayparts.tsv")
+        assert parts_table.len() > 30
+        for row_index in 0..parts_table.len() {
+            let tod = parse_i64(parts_table.text(row_index, 0))
+            let fixed = parse_bool(parts_table.text(row_index, 1))
+            assert is_night(tod, fixed) == parse_bool(parts_table.text(row_index, 2))
+        }
+        let open_table = oracle_table("people_open.tsv")
+        assert open_table.len() > 200
+        for row_index in 0..open_table.len() {
+            let tod = parse_i64(open_table.text(row_index, 0))
+            let fixed = parse_bool(open_table.text(row_index, 1))
+            let kind = open_table.text(row_index, 2).to_owned()
+            assert is_open(people.t, kind, tod, fixed) == parse_bool(open_table.text(row_index, 3))
+        }
+        let company_table = oracle_table("people_company.tsv")
+        assert company_table.len() > 280
+        for row_index in 0..company_table.len() {
+            let company = company_table.text(row_index, 0).to_owned()
+            assert company_open(people.t, company, 5000, false) == parse_bool(company_table.text(row_index, 2))
+            assert company_open(people.t, company, 15000, false) == parse_bool(company_table.text(row_index, 3))
+            assert company_open(people.t, company, 15000, true) == parse_bool(company_table.text(row_index, 4))
+            let expected = company_table.text(row_index, 1)
+            if expected == "THROWS" {
+                assert display_name(people.t, company) == ""
+            } else {
+                assert display_name(people.t, company) == expected
+            }
+        }
+        assert opens_at(people.t) == "6:00"
+        assert kind_always_open(people.t, "bar") && !kind_always_open(people.t, "")
+    }
+}
+
+test "oracle every biome style row matches the original" {
+    provide { std.sys.SystemFs } {
+        let table = oracle_table("people_biome_style.tsv")
+        assert table.len() > 25
+        for row_index in 0..table.len() {
+            let path = table.text(row_index, 0)
+            let expected = table.text(row_index, 1)
+            if path.starts_with("style:") {
+                assert path[6..] == expected
+            } else {
+                assert biome_style(path) == expected
+            }
+        }
+    }
+}
+
+test "oracle every flavor line row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_flavor.tsv")
+        assert table.len() > 3000
+        for row_index in 0..table.len() {
+            let input = FlavorInput {
+                id: parse_i64(table.text(row_index, 0)),
+                role: table.text(row_index, 1).to_owned(),
+                group: table.text(row_index, 2).to_owned(),
+                nation: table.text(row_index, 3).to_owned(),
+                day_time: parse_i64(table.text(row_index, 4)),
+                style: table.text(row_index, 5).to_owned(),
+                thundering: parse_bool(table.text(row_index, 6)),
+                raining: parse_bool(table.text(row_index, 7)),
+                wanted: parse_bool(table.text(row_index, 8)),
+                standing: parse_i64(table.text(row_index, 9)),
+            }
+            assert flavor_line(people.t, input) == table.text(row_index, 10)
+        }
+    }
+}
+
+test "oracle every glow row matches the original" {
+    provide { std.sys.SystemFs } {
+        let table = oracle_table("people_glow.tsv")
+        assert table.len() > 300
+        for row_index in 0..table.len() {
+            let kind = table.text(row_index, 0)
+            let x = parse_i64(table.text(row_index, 1))
+            let y = parse_i64(table.text(row_index, 2))
+            let z = parse_i64(table.text(row_index, 3))
+            let tod = parse_i64(table.text(row_index, 4))
+            let day = parse_i64(table.text(row_index, 5))
+            let result = table.text(row_index, 6)
+            if kind == "hash" {
+                assert ic_site.glow_hash(x, y, z) == parse_i64(result)
+            } else if kind == "lamp" {
+                assert ic_site.lamp_on(tod, x, z) == parse_bool(result)
+            } else if kind == "window" {
+                assert ic_site.window_on(tod, x, y, z) == parse_bool(result)
+            } else if kind == "glass" {
+                assert ic_site.convert_glass(x, y, z) == parse_bool(result)
+            } else {
+                let epoch = ic_site.epoch(day * 24000 + tod)
+                assert epoch == parse_i64(result)
+                assert ic_site.transition(epoch) == parse_bool(table.text(row_index, 7))
+            }
+        }
+    }
+}
+
+test "oracle every avenue choice row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_avenues.tsv")
+        assert table.len() > 6
+        for row_index in 0..table.len() {
+            let kind = table.text(row_index, 0).to_owned()
+            let radius = parse_i64(table.text(row_index, 1))
+            let on_road = parse_bool(table.text(row_index, 2))
+            let gate_wait = parse_i64(table.text(row_index, 6))
+            let ready_mask = parse_i64(table.text(row_index, 8))
+            let blocked_mask = parse_i64(table.text(row_index, 9))
+            let d = district_kind(people.t, kind, on_road, radius)
+            let got = district_choose_avenues(kind, on_road, d.av_start, d.av_len, d.n_av,
+                ready_mask, blocked_mask, gate_wait)
+            assert !got.wait == parse_bool(table.text(row_index, 10))
+            assert got.gate_wait == parse_i64(table.text(row_index, 11))
+            assert got.chosen == parse_bool(table.text(row_index, 12))
+            assert got.cursor == parse_f64(table.text(row_index, 13))
+            let packed = table.text(row_index, 14).to_owned()
+            if packed == "" {
+                assert got.avenues.len() == 0
+            } else {
+                let parts = packed.split("|")
+                assert got.avenues.len() == parts.len()
+                for index in 0..parts.len() {
+                    let fields = parts[index].split(",")
+                    assert got.avenues[index].dir == parse_i64(fields[0])
+                    assert got.avenues[index].start == parse_i64(fields[1])
+                    assert got.avenues[index].len == parse_i64(fields[2])
+                    assert got.avenues[index].blocked == (parse_i64(fields[3]) != 0)
+                }
+            }
+        }
+    }
+}
+
+test "oracle every district position and lot pick row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_district_pos.tsv")
+        assert table.len() > 400
+        for row_index in 0..table.len() {
+            let center = place(parse_i64(table.text(row_index, 0)), parse_i64(table.text(row_index, 1)),
+                parse_i64(table.text(row_index, 2)))
+            let got = district_pos(center, parse_i64(table.text(row_index, 3)),
+                parse_f64(table.text(row_index, 4)), parse_f64(table.text(row_index, 5)))
+            assert got.x == parse_i64(table.text(row_index, 6))
+            assert got.z == parse_i64(table.text(row_index, 7))
+        }
+        let pick_table = oracle_table("people_district_pick.tsv")
+        assert pick_table.len() > 400
+        for row_index in 0..pick_table.len() {
+            let kind = pick_table.text(row_index, 0).to_owned()
+            let built = parse_i64(pick_table.text(row_index, 1))
+            let parks = parse_i64(pick_table.text(row_index, 2))
+            let seed = parse_i64(pick_table.text(row_index, 3))
+            let roll_rng = ic_core.Rng.new(seed)
+            let roll = roll_rng.next_int(100).to_i64()
+            assert roll == parse_i64(pick_table.text(row_index, 4))
+            assert lot_pick(kind, built, parks, roll) == pick_table.text(row_index, 5)
+        }
+        let b = people.t.buildings
+        assert b.len() == 8
+        assert building_dims(people.t, "APART") == (13, 12, 0)
+        assert building_dims(people.t, "PARK") == (17, 17, 0)
+        let d = district_kind(people.t, "capital", false, 42)
+        assert d.target == 20 && d.half_road == 1 && d.av_start == 76 && d.av_len == 70 && d.n_av == 4
+        let spawn = district_kind(people.t, "spawn", true, 56)
+        assert spawn.av_start == 66 && spawn.av_len == 80 && spawn.n_av == 1
+        assert town_name("red_mesa") == "Red mesa" && town_name("") == "Town"
+    }
+}
+
+test "oracle every place name counts as industrial or not as in the original" {
+    provide { std.sys.SystemFs } {
+        let names_table = oracle_table("people_zones_names.tsv")
+        let seen: u64 = 0
+        for row_index in 0..names_table.len() {
+            if names_table.text(row_index, 0) == "radius" { continue }
+            seen += 1
+            assert zones_industrial(names_table.text(row_index, 1)) == parse_bool(names_table.text(row_index, 2))
+        }
+        assert seen > 20
+    }
+}
+
+test "oracle every store plan row matches the original" {
+    provide { std.sys.SystemFs } {
+        let table = oracle_table("people_store_plan.tsv")
+        assert table.len() > 40
+        for row_index in 0..table.len() {
+            let kind = table.text(row_index, 0).to_owned()
+            let look_in = parse_i64(table.text(row_index, 1))
+            let rot = parse_i64(table.text(row_index, 2))
+            let cx = parse_i64(table.text(row_index, 3))
+            let cy = parse_i64(table.text(row_index, 4))
+            let cz = parse_i64(table.text(row_index, 5))
+            let got = store_plan(cx, cy, cz, rot, kind, look_in)
+            assert got.look == parse_i64(table.text(row_index, 8))
+            assert got.ox == parse_i64(table.text(row_index, 9))
+            assert got.oy == parse_i64(table.text(row_index, 10))
+            assert got.oz == parse_i64(table.text(row_index, 11))
+            assert got.rot == parse_i64(table.text(row_index, 12))
+            assert got.seed == parse_i64(table.text(row_index, 13))
+            assert got.door.x == parse_i64(table.text(row_index, 14))
+            assert got.door.y == parse_i64(table.text(row_index, 15))
+            assert got.door.z == parse_i64(table.text(row_index, 16))
+            assert got.till.x == parse_i64(table.text(row_index, 17))
+            assert got.till.y == parse_i64(table.text(row_index, 18))
+            assert got.till.z == parse_i64(table.text(row_index, 19))
+            assert got.company == table.text(row_index, 20)
+            assert got.clerk.x == parse_i64(table.text(row_index, 21))
+            assert got.clerk.y == parse_i64(table.text(row_index, 22))
+            assert got.clerk.z == parse_i64(table.text(row_index, 23))
+            assert got.has_guard == (parse_i64(table.text(row_index, 24)) != 0)
+            if got.has_guard {
+                assert got.guard.x == parse_i64(table.text(row_index, 25))
+                assert got.guard.y == parse_i64(table.text(row_index, 26))
+                assert got.guard.z == parse_i64(table.text(row_index, 27))
+                assert got.guard_post == table.text(row_index, 28)
+            }
+        }
+    }
+}
+
+test "oracle every plot plan and NPC row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_plot_plan.tsv")
+        assert table.len() > 40
+        for row_index in 0..table.len() {
+            let source = table.text(row_index, 0).to_owned()
+            let label = table.text(row_index, 1).to_owned()
+            let seed = parse_i64(table.text(row_index, 2))
+            let origin_x = parse_i64(table.text(row_index, 3))
+            let origin_y = parse_i64(table.text(row_index, 4))
+            let origin_z = parse_i64(table.text(row_index, 5))
+            let rot = parse_i64(table.text(row_index, 6))
+            let built = parse_i64(table.text(row_index, 7))
+            let variant = parse_i64(table.text(row_index, 8))
+            let count = parse_i64(table.text(row_index, 9))
+            let npcs = parse_npcs(table.text(row_index, 10).to_owned())
+            let has_bar = parse_bool(table.text(row_index, 11))
+            let bar = place(parse_i64(table.text(row_index, 12)), parse_i64(table.text(row_index, 13)),
+                parse_i64(table.text(row_index, 14)))
+            let kind = if source == "house" {
+                label.clone()
+            } else if source == "front" {
+                "FRONT"
+            } else {
+                "HIDEOUT"
+            }
+            let plan = plot_plan(people.t, kind, seed, origin_x, origin_y, origin_z, rot, built)
+            assert plan.variant == variant
+            assert plan.npcs.len().to_i64() == count
+            assert plan.has_bar == has_bar
+            assert plan.bar.x == bar.x && plan.bar.y == bar.y && plan.bar.z == bar.z
+            assert plan.npcs.len() == npcs.len()
+            for index in 0..npcs.len() {
+                assert plan.npcs[index].x == npcs[index].x && plan.npcs[index].y == npcs[index].y
+                    && plan.npcs[index].z == npcs[index].z
+                assert plan.npcs[index].role == npcs[index].role && plan.npcs[index].skin == npcs[index].skin
+                    && plan.npcs[index].name == npcs[index].name && plan.npcs[index].group == npcs[index].group
+            }
+        }
+    }
+}
+
+test "oracle every industrial routine row matches the original" {
+    provide { std.sys.SystemFs } {
+        let table = oracle_table("people_industrial.tsv")
+        assert table.len() > 50
+        for row_index in 0..table.len() {
+            let npc = IndustrialNpc {
+                id: parse_i64(table.text(row_index, 0)),
+                role: table.text(row_index, 1).to_owned(),
+                has_home: parse_i64(table.text(row_index, 2)) != 0,
+                pos: place(parse_i64(table.text(row_index, 3)), parse_i64(table.text(row_index, 4)),
+                    parse_i64(table.text(row_index, 5))),
+                home: place(parse_i64(table.text(row_index, 6)), parse_i64(table.text(row_index, 7)),
+                    parse_i64(table.text(row_index, 8))),
+                hired: parse_i64(table.text(row_index, 9)) != 0,
+                shift_end: parse_i64(table.text(row_index, 10)),
+                gate: place(parse_i64(table.text(row_index, 11)), parse_i64(table.text(row_index, 12)),
+                    parse_i64(table.text(row_index, 13))),
+                nav_done: parse_i64(table.text(row_index, 14)) != 0,
+            }
+            let world = IndustrialWorld {
+                game_time: parse_i64(table.text(row_index, 15)),
+                day_time: parse_i64(table.text(row_index, 16)),
+                day: parse_i64(table.text(row_index, 16)) / 24000,
+                nearby: parse_helpers(table.text(row_index, 17).to_owned()),
+            }
+            let cache = routine_cache()
+            cache.has_bed = parse_i64(table.text(row_index, 18)) != 0
+            cache.bed_day = parse_i64(table.text(row_index, 19))
+            cache.bed = place(parse_i64(table.text(row_index, 20)), parse_i64(table.text(row_index, 21)),
+                parse_i64(table.text(row_index, 22)))
+            let outcome = routine_industrial(npc, world, mut cache)
+            assert outcome.handled == (parse_i64(table.text(row_index, 23)) != 0)
+            assert outcome.moved == (parse_i64(table.text(row_index, 24)) != 0)
+            if outcome.moved {
+                assert outcome.target_x == parse_f64(table.text(row_index, 25))
+                assert outcome.target_y == parse_f64(table.text(row_index, 26))
+                assert outcome.target_z == parse_f64(table.text(row_index, 27))
+                assert outcome.speed == parse_f64(table.text(row_index, 28))
+            }
+            let out_b = parse_i64(table.text(row_index, 29)) != 0
+            assert cache.has_bed == out_b
+            if out_b {
+                assert cache.bed_day == parse_i64(table.text(row_index, 30))
+                assert cache.bed.x == parse_i64(table.text(row_index, 31))
+                assert cache.bed.y == parse_i64(table.text(row_index, 32))
+                assert cache.bed.z == parse_i64(table.text(row_index, 33))
+            }
+        }
+    }
+}
+
+test "oracle every routine and schedule row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let table = oracle_table("people_routine.tsv")
+        assert table.len() > 140
+        for row_index in 0..table.len() {
+            let kind = table.text(row_index, 0).to_owned()
+            let role = table.text(row_index, 3).to_owned()
+            let group = table.text(row_index, 4).to_owned()
+            let pos_x = parse_i64(table.text(row_index, 5))
+            let pos_y = parse_i64(table.text(row_index, 6))
+            let pos_z = parse_i64(table.text(row_index, 7))
+            let home_x = parse_i64(table.text(row_index, 8))
+            let home_y = parse_i64(table.text(row_index, 9))
+            let home_z = parse_i64(table.text(row_index, 10))
+            let has_goal = parse_bool(table.text(row_index, 12))
+            let tc_has = parse_i64(table.text(row_index, 17)) != 0
+            let town_center = place(parse_i64(table.text(row_index, 18)),
+                parse_i64(table.text(row_index, 19)), parse_i64(table.text(row_index, 20)))
+            let bars = parse_bars(table.text(row_index, 21).to_owned())
+            let helpers = parse_helpers(table.text(row_index, 22).to_owned())
+            let npc = RoutineNpc {
+                id: parse_i64(table.text(row_index, 2)),
+                role: role, group: group,
+                pos: place(pos_x, pos_y, pos_z), home: place(home_x, home_y, home_z),
+                passenger: parse_bool(table.text(row_index, 15)),
+                has_target: parse_bool(table.text(row_index, 16)),
+                nav_done: parse_bool(table.text(row_index, 11)),
+            }
+            let world = RoutineWorld {
+                day_time: parse_i64(table.text(row_index, 1)),
+                day: parse_i64(table.text(row_index, 1)) / 24000,
+                has_town_center: tc_has, town_center: town_center,
+                bars: bars, nearby: helpers,
+            }
+            let cache = RoutineCache {
+                has_work: parse_i64(table.text(row_index, 23)) != 0,
+                work_day: parse_i64(table.text(row_index, 24)),
+                work: place(parse_i64(table.text(row_index, 25)), parse_i64(table.text(row_index, 26)),
+                    parse_i64(table.text(row_index, 27))),
+                has_lunch: parse_i64(table.text(row_index, 28)) != 0,
+                lunch_day: parse_i64(table.text(row_index, 29)),
+                lunch: place(parse_i64(table.text(row_index, 30)), parse_i64(table.text(row_index, 31)),
+                    parse_i64(table.text(row_index, 32))),
+                has_bed: parse_i64(table.text(row_index, 33)) != 0,
+                bed_day: parse_i64(table.text(row_index, 34)),
+                bed: place(parse_i64(table.text(row_index, 35)), parse_i64(table.text(row_index, 36)),
+                    parse_i64(table.text(row_index, 37))),
+                rt_goal: if has_goal { parse_i64(table.text(row_index, 13)) } else { 0 },
+            }
+            let rng = ic_core.Rng.new(parse_i64(table.text(row_index, 14)))
+            let outcome = if kind == "town" {
+                routine_town_npc(people.t, npc, world, mut cache, mut rng)
+            } else {
+                resident_schedule(people.t, npc, world, mut cache, mut rng)
+            }
+            if kind == "town" {
+                assert outcome.handled == (parse_i64(table.text(row_index, 38)) != 0)
+            }
+            assert outcome.moved == (parse_i64(table.text(row_index, 39)) != 0)
+            if outcome.moved {
+                assert outcome.target_x == parse_f64(table.text(row_index, 40))
+                assert outcome.target_y == parse_f64(table.text(row_index, 41))
+                assert outcome.target_z == parse_f64(table.text(row_index, 42))
+                assert outcome.speed == parse_f64(table.text(row_index, 43))
+            }
+            assert outcome.walker == (parse_i64(table.text(row_index, 44)) != 0)
+            assert cache.rt_goal == parse_i64(table.text(row_index, 45))
+            let out_w = parse_i64(table.text(row_index, 46)) != 0
+            assert cache.has_work == out_w
+            if out_w {
+                assert cache.work_day == parse_i64(table.text(row_index, 47))
+                assert cache.work.x == parse_i64(table.text(row_index, 48))
+                assert cache.work.y == parse_i64(table.text(row_index, 49))
+                assert cache.work.z == parse_i64(table.text(row_index, 50))
+            }
+            let out_l = parse_i64(table.text(row_index, 51)) != 0
+            assert cache.has_lunch == out_l
+            if out_l {
+                assert cache.lunch_day == parse_i64(table.text(row_index, 52))
+                assert cache.lunch.x == parse_i64(table.text(row_index, 53))
+                assert cache.lunch.y == parse_i64(table.text(row_index, 54))
+                assert cache.lunch.z == parse_i64(table.text(row_index, 55))
+            }
+            let out_b = parse_i64(table.text(row_index, 56)) != 0
+            assert cache.has_bed == out_b
+            if out_b {
+                assert cache.bed_day == parse_i64(table.text(row_index, 57))
+                assert cache.bed.x == parse_i64(table.text(row_index, 58))
+                assert cache.bed.y == parse_i64(table.text(row_index, 59))
+                assert cache.bed.z == parse_i64(table.text(row_index, 60))
+            }
+        }
+    }
+}
+
+test "resident death, respawn, phase stride and spawn counts follow the rules" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let first = people.add_resident(spec(10, 64, 20, "resident", "shop", "ostrand"))
+        let second = people.add_resident(spec(12, 64, 22, "gossip", "bar", "red_mesa"))
+        let plot_spec = spec(15, 64, 25, "resident", "park", "ostrand")
+        plot_spec.plot = true
+        let plot = people.add_resident(plot_spec)
+        assert people.len() == 3
+        assert people.role_of(first) == "resident"
+        assert people.role_of(second) == "gossip"
+        assert people.groups[second] == "bar"
+        assert people.nations[first] == "ostrand"
+        assert people.home_x[plot] == 15
+        assert !role_armed(people.t, "resident")
+        assert role_armed(people.t, "thug")
+        assert role_title(people.t, "thug") == "Armed guard"
+        assert role_routine_out(people.t, "clerk")
+        people.record_death(first, 1000)
+        assert !people.alive[first]
+        let ready = RespawnNeeds { player_near: true, chunk_loaded: true }
+        assert !respawn_ready(1000, 6999, ready)
+        assert !respawn_ready(1000, 7000, RespawnNeeds { player_near: false, chunk_loaded: true })
+        assert !respawn_ready(1000, 7000, RespawnNeeds { player_near: true, chunk_loaded: false })
+        assert respawn_ready(1000, 7000, ready)
+        let old_id = people.ids[first]
+        people.respawn(first, "valemont")
+        assert people.alive[first]
+        assert people.dead_at[first] == -1
+        assert people.nations[first] == "valemont"
+        assert people.ids[first] != old_id
+        assert people.tick(0, no_work) == 1
+        assert people.tick(1, no_work) == 1
+        assert people.tick(2, no_work) == 1
+        assert people.tick(3, no_work) == 0
+        assert people.tick(60, no_work) == 1
+    }
+}
+
+test "property: seeded people save round-trips" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let rng = ic_core.Rng.new(seed.to_i64() + 91)
+        let roles = ["resident", "gossip", "informant", "trader", "buyer", "bartender",
+            "clerk", "fixer", "fence", "launderer", "dealer", "smuggler", "thug", "lookout"]
+        let groups = ["", "shop", "bar", "park"]
+        let nations = ["", "ostrand", "valemont", "red_mesa", "verdant", "ironhaven", "dust_reckoning"]
+        let count = rng.next_int(20) + 1
+        for index in 0..count {
+            let role = roles[rng.next_int(roles.len())].clone()
+            let group = groups[rng.next_int(groups.len())].clone()
+            let nation = nations[rng.next_int(nations.len())].clone()
+            let x = rng.next_int(500).to_i64() - 250
+            let z = rng.next_int(500).to_i64() - 250
+            let resident = people.add_resident(spec(x, 64, z, role, group, nation))
+            if index % 5 == 3 { people.record_death(resident, index.to_i64() * 97) }
+        }
+        let owner_count = rng.next_int(4)
+        for slot in 0..owner_count {
+            let player = 1000u64 + slot
+            let machine_count = rng.next_int(3)
+            for machine_index in 0..machine_count {
+                let queue: Vec<str> = []
+                let entries = rng.next_int(5)
+                for entry_index in 0..entries {
+                    let job = if rng.next_int(2) == 0 { "shaft" } else { "bushing" }
+                    let cycles = rng.next_int(8).to_i64() - 1
+                    queue.push("$job:$cycles")
+                }
+                let machine = Machine {
+                    key: "m$slot-$machine_index",
+                    pos: place(rng.next_int(300).to_i64(), 64, rng.next_int(300).to_i64()),
+                    owner: player,
+                    paused: rng.next_int(3) == 0,
+                    upg: rng.next_int(2) == 0,
+                    type_id: if rng.next_int(2) == 0 { "manual_lathe" } else { "manual_mill" },
+                    job_name: if rng.next_int(2) == 0 { "Shaft" } else { "Bushing" },
+                    queue: queue,
+                }
+                let _ = people.commerce.add_machine(player, machine)
+            }
+            let _ = people.network.set_rep(player, rng.next_int(120).to_i64() - 10)
+            let loc = people.network.add_loc("Front $slot", if rng.next_int(2) == 0 { "front" } else { "hideout" },
+                "ostrand", place(rng.next_int(400).to_i64(), 64, rng.next_int(400).to_i64()))
+            let _ = loc
+            people.network.learn(player, loc)
+            if rng.next_int(2) == 0 {
+                people.network.set_job(player, loc, rng.next_int(5000).to_i64(), rng.next_int(1000).to_i64())
+            }
+            let worker = worker_new(player, if rng.next_int(2) == 0 { "loader" } else { "guard" }, "Worker $slot")
+            worker.paused = rng.next_int(2) == 0
+            worker.hired = rng.next_int(4) != 0
+            worker.last_pay_day = rng.next_int(20).to_i64() - 1
+            worker.owed_days = rng.next_int(9).to_i64()
+            worker.has_machine = rng.next_int(2) == 0
+            worker.machine = place(rng.next_int(300).to_i64(), 64, rng.next_int(300).to_i64())
+            worker.stuck_text = if rng.next_int(5) == 0 { "Waiting: blocked" } else { "" }
+            worker.order_status = if rng.next_int(5) == 0 { "Carrying 2x Shaft" } else { "" }
+            worker.training.units = rng.next_int(4000).to_f64() * 0.5
+            worker.training.course = rng.next_int(5).to_u8()
+            worker.training.foreman = rng.next_int(3) == 0
+            people.workers.add(player, mut worker)
+            let employer = people.roster.of(people.t, player, if rng.next_int(2) == 0 { "biz$slot" } else { "" })
+            for staff in STAFF {
+                if rng.next_int(2) == 0 { continue }
+                people.roster.employers[employer].hires.push(Hire { id: rng.next_int(500).to_i64(), staff: staff,
+                    last_day: rng.next_int(90).to_i64(), owed: rng.next_int(2).to_i64(), warned: 0 })
+            }
+            people.roster.employers[employer].note("Spent $slot")
+            people.movers.jobs.push(MoveJob { id: slot.to_i64(), hirer: player, employer: employer, from_lot: 1,
+                to_lot: 2, fee: 750, ready_at: rng.next_int(9000).to_i64(), on_truck: rng.next_int(2) == 0 })
+            people.movers.ticked.push(["b$slot", "e$slot"])
+        }
+        let _ = people.days.at(rng.next_int(100000).to_i64(), rng.next_int(100000).to_i64())
+        let raw = saved(people)
+        let loaded = reopened(raw)?
+        assert same_people(people, loaded) && saved(loaded) == raw
+    }
+}
+
+test "damaged people save bytes fail cleanly" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let _ = people.add_resident(spec(-3, 64, 9, "resident", "shop", "ostrand"))
+        let _ = people.add_resident(spec(4, 65, -2, "trader", "shop", "valemont"))
+        let _ = people.commerce.add_machine(7, Machine {
+            key: "m1", pos: place(5, 64, 6), owner: 7, paused: true, upg: false,
+            type_id: "manual_lathe", job_name: "Shaft", queue: ["shaft:2", "bushing:1"],
+        })
+        let _ = people.network.set_rep(7, 42)
+        let loc = people.network.add_loc("Pawn", "front", "ostrand", place(10, 64, 20))
+        people.network.learn(7, loc)
+        people.network.set_job(7, loc, 5000, 425)
+        let worker = worker_new(7, "loader", "Walt")
+        worker.last_pay_day = 3
+        worker.owed_days = 2
+        people.workers.add(7, mut worker)
+        let raw = saved(people)
+        assert (try reopened(raw)) is .Ok(_)
+        for cut in 0..raw.len() { assert (try reopened(raw[0..cut].to_vec())) is .Err(_) }
+        // a list that is too short, a role nobody has, a home outside of the world
+        let name = people.names.pop() ?? ""
+        assert (try reopened(saved(people))) is .Err(_)
+        people.names.push(name)
+        let role = std.mem.replace(mut people.role_ids[0], 60000)
+        assert (try reopened(saved(people))) is .Err(_)
+        people.role_ids[0] = role
+        people.home_x[1] = 1 << 40
+        assert (try reopened(saved(people))) is .Err(_)
+        people.home_x[1] = 4
+        people.workers.workers.clear()
+        assert (try reopened(saved(people))) is .Err(_)
+    }
+}
+
+test "district avenue choice skips east on spawn, keeps west on roads and falls back to a blocked option" {
+    let capital = district_choose_avenues("capital", false, 76, 70, 4, 15, 0, 0)
+    assert capital.chosen && capital.avenues.len() == 4 && capital.gate_wait == 0
+    assert capital.avenues[0].dir == 0 && capital.avenues[3].dir == 3
+    assert capital.cursor == 79.0
+    let spawn = district_choose_avenues("spawn", false, 62, 64, 3, 14, 0, 0)
+    assert spawn.avenues.len() == 3 && spawn.avenues[0].dir == 1 && spawn.avenues[2].dir == 3
+    let road = district_choose_avenues("spawn", true, 66, 80, 1, 4, 0, 0)
+    assert road.avenues.len() == 1 && road.avenues[0].dir == 2 && road.cursor == 69.0
+    let blocked = district_choose_avenues("town", false, 42, 56, 2, 15, 2, 0)
+    assert blocked.avenues.len() == 2 && blocked.avenues[0].dir == 0 && blocked.avenues[1].dir == 2
+    let all_blocked = district_choose_avenues("town", false, 42, 56, 2, 15, 15, 0)
+    assert all_blocked.chosen && all_blocked.avenues.len() == 1 && all_blocked.avenues[0].dir == 0
+    assert all_blocked.avenues[0].blocked
+    let waiting = district_choose_avenues("capital", false, 76, 70, 4, 0, 0, 0)
+    assert waiting.wait && !waiting.chosen && waiting.gate_wait == 1 && waiting.avenues.len() == 0
+    let giving_up = district_choose_avenues("capital", false, 76, 70, 4, 0, 0, 1199)
+    assert !giving_up.wait && giving_up.chosen && giving_up.gate_wait == 0
+}
+
+fn many_people(count: u64) -> People needs { std.sys.Fs } {
+    let people = new_people()
+    for index in 0..count {
+        let x = (index % 40).to_i64() * 5
+        let z = (index / 40).to_i64() * 5
+        let _ = people.add_resident(spec(x, 64, z, "resident", "", "ostrand"))
+    }
+    people
+}
+
+test "2,000 people take turns: a sixtieth of them a tick" {
+    provide { std.sys.SystemFs } {
+        let people = many_people(2000)
+        assert people.len() == 2000
+        let _ = people.tick(0, real_routine_work)
+        let due_total: u64 = 0
+        for tick in 1..=600i64 { due_total += people.tick(tick, real_routine_work) }
+        assert due_total == 20000
+    }
+}
+
+test "a nation's trader stands at their post, sells what the stall has, can be hurt and never comes back" {
+    let list = TownList.parse(ic_core.Table.parse("x\ty\tz\tyaw\tentity\trole\tcompany\tname\tskin\tgroup\tnation\thome_x\thome_y\thome_z\tgoods\n7\t64\t9\t90.0\tfaction_soldier\tmerchant\tostrand\tTrader Ilse\tostrand_04+trader_v2\tstall\tostrand\t5\t64\t8\tsteel,tools\n"))
+    let man = list.rows[0]
+    assert man.trader && !man.resident && !man.guard && !man.safe() && man.back_after() == NEVER
+    assert same_block(man.at, block(0, 5, 64, 8)) && man.goods == "steel,tools" && man.group == "stall" && man.company == "ostrand"
+}
+
+test "a street trader has four different things a day, and buyers want what they say" {
+    for day in 0..40i64 {
+        let offers = street_offers(day, 12)
+        assert offers.len() == 4
+        for i in 0..4u64 { for k in 0..i { assert offers[i].item != offers[k].item } }
+    }
+    assert buyer_pays(0, "minecraft:white_concrete") == 4 && buyer_pays(0, "minecraft:mossy_stone_bricks") == 2 && buyer_pays(0, "minecraft:bread") == 0
+    // a pickaxe is no axe
+    assert buyer_pays(1, "minecraft:iron_axe") == 25 && buyer_pays(1, "minecraft:iron_pickaxe") == 0
+    let gear = buyer_pays(2, "steel_gear")
+    assert gear >= 20 && gear <= 60 && buyer_pays(2, "minecraft:armor_plate") == 0 && buyer_pays(1, "steel_gear") == 0
+    assert buyer_kind(-1) == 2 && lead_price(60) == 100 && lead_price(9000) == 2000
+}
+
+test "a tip note points the way" {
+    // yaw 0 looks south, along z
+    assert tip_way(0.0, 100.0, 0.0) == "ahead  100 m" && tip_way(0.0, -100.0, 0.0) == "behind  100 m"
+    assert tip_way(-100.0, 0.0, 0.0) == "right  100 m" && tip_way(100.0, 0.0, 0.0) == "left  100 m"
+    assert tip_way(0.0, 100.0, 350.0) == "ahead  100 m" && tip_way(0.0, 100.0, -90.0) == "right  100 m"
+    assert shorten("one two three", 40) == "one two three" && shorten("one two three four", 12) == "one two..."
+}
+
+priv fn join_pipe(items: Vec<str>) -> str {
+    let out = ""
+    for index in 0..items.len() {
+        if index > 0 { out.push("|") }
+        out.push(items[index].clone())
+    }
+    out
+}
+
+priv fn split_pipe(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len() == 0 { return out }
+    for chunk in text.split("|") { out.push(chunk.clone()) }
+    out
+}
+
+test "oracle every shop rule, queue and action row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        assert people.t.shop_rules.len() == 4
+        for row_index in 0..people.t.shop_rules.len() {
+            let key = people.t.shop_rules.text(row_index, 0).to_owned()
+            assert rule_value(people.t, key, -999) == table_int(people.t.shop_rules, row_index, 1)
+        }
+        let parse_table = oracle_table("people_shop_parse.tsv")
+        assert parse_table.len() == 11
+        for row_index in 0..parse_table.len() {
+            let input = parse_table.text(row_index, 0).to_owned()
+            assert parse_queue_cycles(input) == parse_i64(parse_table.text(row_index, 1))
+        }
+        let pop_table = oracle_table("people_shop_pop.tsv")
+        assert pop_table.len() > 15
+        for row_index in 0..pop_table.len() {
+            let paused = parse_bool(pop_table.text(row_index, 0))
+            let running = parse_bool(pop_table.text(row_index, 1))
+            let in_process = parse_bool(pop_table.text(row_index, 2))
+            let machine = Machine {
+                key: "m", pos: place(0, 0, 0), owner: 1, paused: paused, upg: true,
+                type_id: "manual_lathe", job_name: "",
+                queue: split_pipe(pop_table.text(row_index, 3).to_owned()),
+            }
+            let gate = QueueGate {
+                force: true, now: 0, pos_hash: 0, can_start: !(running || in_process),
+            }
+            let got = machine_queue_pop(mut machine, gate)
+            assert got.ran == parse_bool(pop_table.text(row_index, 4))
+            assert got.job_id == pop_table.text(row_index, 5)
+            assert got.cycles == parse_i64(pop_table.text(row_index, 6))
+            assert join_pipe(machine.queue) == pop_table.text(row_index, 7)
+        }
+        let action_table = oracle_table("people_shop_action.tsv")
+        assert action_table.len() > 20
+        for row_index in 0..action_table.len() {
+            let action = action_table.text(row_index, 0).to_owned()
+            let owned = parse_bool(action_table.text(row_index, 1))
+            let remote = action_table.text(row_index, 2).to_owned()
+            let cycles_present = parse_bool(action_table.text(row_index, 5))
+            let machine = Machine {
+                key: "m", pos: place(0, 0, 0), owner: if owned { 1 } else { 2 },
+                paused: parse_bool(action_table.text(row_index, 8)), upg: remote == "upg",
+                type_id: action_table.text(row_index, 3).to_owned(),
+                job_name: action_table.text(row_index, 14).to_owned(),
+                queue: split_pipe(action_table.text(row_index, 7).to_owned()),
+            }
+            let input = MachineActionInput {
+                player: 1,
+                action: action,
+                remote_allowed: remote != "none",
+                job_valid: parse_bool(action_table.text(row_index, 9)),
+                job_id: action_table.text(row_index, 4).to_owned(),
+                job_name: action_table.text(row_index, 14).to_owned(),
+                cycles: if cycles_present { parse_i64(action_table.text(row_index, 6)) } else { -1 },
+                can_run: parse_bool(action_table.text(row_index, 10)),
+                moved: parse_bool(action_table.text(row_index, 11)),
+                moved_text: action_table.text(row_index, 12).to_owned(),
+                rep_needed: parse_i64(action_table.text(row_index, 13)),
+                player_rep: 0,
+                loaded: false,
+                run_started: false,
+            }
+            let got = machine_action(mut machine, input)
+            assert got == action_table.text(row_index, 15)
+            assert machine.paused == parse_bool(action_table.text(row_index, 16))
+            assert join_pipe(machine.queue) == action_table.text(row_index, 17)
+        }
+    }
+}
+
+test "oracle every store gun service and licence row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let market = ic_market.Market.new(ic_market.Tables.load())
+        let player: u64 = 501
+        let gun_table = oracle_table("people_store_gun.tsv")
+        assert gun_table.len() > 100
+        for row_index in 0..gun_table.len() {
+            let nation = gun_table.text(row_index, 1).to_owned()
+            let law = gun_table.text(row_index, 2).to_owned()
+            let wanted = parse_bool(gun_table.text(row_index, 3))
+            let standing = parse_i64(gun_table.text(row_index, 4))
+            let has_licence = parse_bool(gun_table.text(row_index, 5))
+            market.lic.store_licences.clear()
+            if has_licence {
+                market.lic.store_licences.push(ic_market.StoreLic { u: player, nation: nation.clone() })
+            }
+            let got = store_gun_service(people.t, market, player, nation, law, standing,
+                GunFlags { wanted: wanted, shop_open: parse_bool(gun_table.text(row_index, 6)) },
+                parse_i64(gun_table.text(row_index, 0)))
+            assert got.chat == gun_table.text(row_index, 7)
+            assert got.actionbar == gun_table.text(row_index, 8)
+            assert got.open_market == gun_table.text(row_index, 9)
+        }
+        let licence_table = oracle_table("people_store_licence.tsv")
+        assert licence_table.len() > 200
+        market.ensure_account(player, "", 0)
+        for row_index in 0..licence_table.len() {
+            let near = parse_bool(licence_table.text(row_index, 0))
+            let nation = licence_table.text(row_index, 1).to_owned()
+            let law = licence_table.text(row_index, 2).to_owned()
+            let wanted = parse_bool(licence_table.text(row_index, 3))
+            let standing = parse_i64(licence_table.text(row_index, 4))
+            let has_licence = parse_bool(licence_table.text(row_index, 5))
+            let can_pay = parse_bool(licence_table.text(row_index, 6))
+            market.acct.p_bal[0] = if can_pay { 10000 } else { 0 }
+            market.lic.store_licences.clear()
+            if has_licence {
+                market.lic.store_licences.push(ic_market.StoreLic { u: player, nation: nation.clone() })
+            }
+            let got = store_buy_licence(people.t, mut market, player, nation, law, standing,
+                LicenceFlags { wanted: wanted, near_shop: near }, 0)
+            assert got.code == parse_i64(licence_table.text(row_index, 7))
+            assert got.chat == licence_table.text(row_index, 8)
+            assert got.licence_after == parse_bool(licence_table.text(row_index, 9))
+            assert got.charged == parse_i64(licence_table.text(row_index, 10))
+            assert got.reason == licence_table.text(row_index, 11)
+            assert market.store_licence(player, licence_table.text(row_index, 1).to_owned()) == got.licence_after
+        }
+    }
+}
+
+priv fn queue_action(player: u64, job_id: str, cycles: i64) -> MachineActionInput {
+    MachineActionInput {
+        player: player, action: "queue", remote_allowed: true, job_valid: true,
+        job_id: job_id.clone(), job_name: job_id.clone(), cycles: cycles, can_run: true, moved: false,
+        moved_text: "", rep_needed: 0, player_rep: 0, loaded: false, run_started: false,
+    }
+}
+
+test "two players keep separate shop queues, remote rights and gun licences" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let commerce = Commerce.new()
+        let first = Machine {
+            key: "lathe", pos: place(3, 64, 4), owner: 1, paused: false, upg: false,
+            type_id: "manual_lathe", job_name: "Shaft", queue: [],
+        }
+        let second = Machine {
+            key: "lathe", pos: place(8, 64, 9), owner: 2, paused: false, upg: false,
+            type_id: "manual_lathe", job_name: "Shaft", queue: [],
+        }
+        let _ = commerce.add_machine(1, first)
+        let _ = commerce.add_machine(2, second)
+        assert commerce.machine_at(1, "lathe") == 0
+        assert commerce.machine_at(2, "lathe") == 0
+        assert commerce.machine_at(1, "missing") == -1
+        let got_first = commerce.machine_action(1, "lathe", queue_action(1, "shaft", 2))
+        assert got_first == "Queued shaft."
+        let got_second = commerce.machine_action(2, "lathe", queue_action(2, "bushing", 1))
+        assert got_second == "Queued bushing."
+        assert join_pipe(commerce.owners[0].machines[0].queue) == "shaft:2"
+        assert join_pipe(commerce.owners[1].machines[0].queue) == "bushing:1"
+        let gate = QueueGate { force: true, now: 0, pos_hash: 0, can_start: true }
+        let popped = commerce.queue_pop(1, "lathe", gate)
+        assert popped.ran && popped.job_id == "shaft" && popped.cycles == 2
+        assert join_pipe(commerce.owners[0].machines[0].queue) == ""
+        assert join_pipe(commerce.owners[1].machines[0].queue) == "bushing:1"
+        let other_action = commerce.machine_action(1, "lathe", queue_action(2, "shaft", 1))
+        assert other_action == "That machine is not yours."
+
+        let links: Vec<WorkerLink> = []
+        links.push(WorkerLink { owner: 1, machine: place(3, 64, 4) })
+        let robots: Vec<RobotLink> = []
+        let first_machine = commerce.owners[0].machines[0].clone()
+        assert machine_remote_allowed(first_machine, 1, links, robots)
+        assert !machine_remote_allowed(first_machine, 2, links, robots)
+
+        let market = ic_market.Market.new(ic_market.Tables.load())
+        market.ensure_account(1, "", 0)
+        market.ensure_account(2, "", 0)
+        market.acct.p_bal[0] = 1000
+        market.acct.p_bal[1] = 1000
+        let bought_one = store_buy_licence(people.t, mut market, 1, "valemont", "LICENSED", 0,
+            LicenceFlags { wanted: false, near_shop: true }, 0)
+        assert bought_one.code == 1 && bought_one.licence_after
+        assert market.store_licence(1, "valemont")
+        assert !market.store_licence(2, "valemont")
+        assert market.acct.p_bal[0] == 750
+        assert market.acct.p_bal[1] == 1000
+        let refused_two = store_gun_service(people.t, market, 2, "valemont", "LICENSED", 0,
+            GunFlags { wanted: false, shop_open: true }, 6000)
+        assert refused_two.actionbar == "Gun licence needed - see chat"
+        assert refused_two.chat.contains("[Buy a Valemont gun licence for $250]")
+        let allowed_one = store_gun_service(people.t, market, 1, "valemont", "LICENSED", 0,
+            GunFlags { wanted: false, shop_open: true }, 6000)
+        assert allowed_one.open_market == "stores_guns" && allowed_one.chat == ""
+    }
+}
+
+
+test "oracle every wage, worker talk, status, pay, action and hire row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        assert people.t.wages.len() == 11
+        for row_index in 0..people.t.wages.len() {
+            let role = people.t.wages.text(row_index, 0).to_owned()
+            assert worker_wage(people.t, role) == table_int(people.t.wages, row_index, 1)
+        }
+        let talk_table = oracle_table("people_smalltalk.tsv")
+        assert talk_table.len() > 200
+        for row_index in 0..talk_table.len() {
+            let role = talk_table.text(row_index, 0).to_owned()
+            let uuid_lsb = parse_i64(talk_table.text(row_index, 1))
+            assert worker_small_talk(people.t, role, uuid_lsb) == talk_table.text(row_index, 2)
+        }
+        let status_table = oracle_table("people_worker_status.tsv")
+        assert status_table.len() > 20
+        for row_index in 0..status_table.len() {
+            let worker = worker_new(1, status_table.text(row_index, 0).to_owned(), "Tester")
+            worker.stuck_text = status_table.text(row_index, 1).to_owned()
+            worker.has_machine = parse_bool(status_table.text(row_index, 2))
+            worker.paused = parse_bool(status_table.text(row_index, 3))
+            worker.order_status = status_table.text(row_index, 4).to_owned()
+            worker.machine = place(parse_i64(status_table.text(row_index, 9)),
+                parse_i64(status_table.text(row_index, 10)), parse_i64(status_table.text(row_index, 11)))
+            let input = WorkerStatusInput {
+                machine: WorkerMachine {
+                    found: parse_bool(status_table.text(row_index, 5)),
+                    type_name: status_table.text(row_index, 6).to_owned(),
+                    job: status_table.text(row_index, 7).to_owned(),
+                    problem: "",
+                },
+                job_text: status_table.text(row_index, 8).to_owned(),
+            }
+            assert worker_status(worker, input) == status_table.text(row_index, 12)
+        }
+        let market = ic_market.Market.new(ic_market.Tables.load())
+        let player: u64 = 77
+        market.ensure_account(player, "", 0)
+        let pay_table = oracle_table("people_worker_pay.tsv")
+        assert pay_table.len() > 20
+        for row_index in 0..pay_table.len() {
+            let role = pay_table.text(row_index, 0).to_owned()
+            let day = parse_i64(pay_table.text(row_index, 1))
+            let online = parse_bool(pay_table.text(row_index, 4))
+            let can_pay = parse_bool(pay_table.text(row_index, 5))
+            market.acct.p_bal[0] = if can_pay { 1000000 } else { 0 }
+            let worker = worker_new(player, role, "Tess")
+            worker.last_pay_day = parse_i64(pay_table.text(row_index, 2))
+            // the table is of 0.3.8, which asked for each day away; since 0.4.3 it is one, so the others are owed before
+            let away = if worker.last_pay_day < 0 { 0 } else { std.num.max(day - worker.last_pay_day - 1, 0) }
+            worker.owed_days = parse_i64(pay_table.text(row_index, 3)) + away
+            let got = worker_pay(mut worker, mut market, day, worker_wage(people.t, role), online)
+            let charge_calls = parse_i64(pay_table.text(row_index, 6))
+            let charged = parse_i64(pay_table.text(row_index, 7))
+            let quit = parse_bool(pay_table.text(row_index, 12))
+            let expected_paid = if quit { 0 } else if charge_calls > 0 { charged } else { 0 }
+            assert got.paid == expected_paid
+            assert got.quit == quit
+            assert got.message == pay_table.text(row_index, 9)
+            assert worker.owed_days == parse_i64(pay_table.text(row_index, 10))
+            assert worker.last_pay_day == parse_i64(pay_table.text(row_index, 11))
+            if quit { assert !worker.hired } else { assert worker.hired }
+        }
+        let action_table = oracle_table("people_worker_action.tsv")
+        assert action_table.len() == 7
+        for row_index in 0..action_table.len() {
+            let action_name = action_table.text(row_index, 0).to_owned()
+            let owner_ok = parse_bool(action_table.text(row_index, 1))
+            if action_name == "bad_id" || action_name == "missing_id" { continue }
+            let worker = worker_new(1, "guard", "Bram")
+            worker.paused = parse_bool(action_table.text(row_index, 2))
+            let got = worker_action(mut worker, if owner_ok { 1 } else { 2 }, action_name)
+            assert got.result == action_table.text(row_index, 3)
+            assert got.actionbar == action_table.text(row_index, 4)
+            assert worker.paused == parse_bool(action_table.text(row_index, 5))
+            assert !worker.hired == parse_bool(action_table.text(row_index, 6))
+        }
+        let hire_table = oracle_table("people_hire.tsv")
+        assert hire_table.len() > 15
+        let hire_market = ic_market.Market.new(ic_market.Tables.load())
+        let hirer: u64 = 88
+        hire_market.ensure_account(hirer, "", 0)
+        for row_index in 0..hire_table.len() {
+            let can_pay = parse_bool(hire_table.text(row_index, 3))
+            hire_market.acct.p_bal[0] = if can_pay { 1000000 } else { 0 }
+            let role = hire_table.text(row_index, 0).to_owned()
+            let got = hire_worker(people.t, mut hire_market, hirer, HireRequest {
+                role: role.clone(),
+                rec_state: hire_table.text(row_index, 1).to_owned(),
+                existing: hire_table.text(row_index, 2).to_owned(),
+                machine_display: hire_table.text(row_index, 4).to_owned(),
+                npc_name: hire_table.text(row_index, 5).to_owned(),
+            }, 0)
+            assert got.text == hire_table.text(row_index, 6)
+            let calls = parse_i64(hire_table.text(row_index, 7))
+            if calls > 0 {
+                assert got.fee == parse_i64(hire_table.text(row_index, 8))
+                assert got.reason == hire_table.text(row_index, 9)
+            }
+            assert got.guard == (parse_i64(hire_table.text(row_index, 10)) > 0)
+            assert got.hired == (calls > 0 && can_pay)
+            assert hire_market.acct.p_bal[0] == if calls > 0 && can_pay {
+                1000000 - parse_i64(hire_table.text(row_index, 8))
+            } else { if can_pay { 1000000 } else { 0 } }
+        }
+    }
+}
+
+test "two players keep separate worker debts, worker actions and hires" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let market = ic_market.Market.new(ic_market.Tables.load())
+        market.ensure_account(1, "", 0)
+        market.ensure_account(2, "", 0)
+        market.acct.p_bal[0] = 1000
+        market.acct.p_bal[1] = 1000
+        let book = worker_book()
+        let first = worker_new(0, "guard", "Gale")
+        first.last_pay_day = 0
+        let second = worker_new(0, "loader", "Hale")
+        second.last_pay_day = 0
+        book.add(1, mut first)
+        book.add(2, mut second)
+        let pay_one = book.pay(1, mut market, 2, true, people.t)
+        assert pay_one.paid == 100 && pay_one.quit == 0
+        assert market.acct.p_bal[0] == 900
+        assert market.acct.p_bal[1] == 1000
+        assert book.workers[0][0].owed_days == 0
+        assert book.workers[1][0].owed_days == 0
+        let pay_two = book.pay(2, mut market, 2, true, people.t)
+        assert pay_two.paid == 55 && pay_two.quit == 0
+        assert market.acct.p_bal[0] == 900
+        assert market.acct.p_bal[1] == 945
+        market.acct.p_bal[0] = 0
+        let fail_one = book.pay(1, mut market, 3, true, people.t)
+        assert fail_one.paid == 0 && fail_one.quit == 1
+        assert !book.workers[0][0].hired
+        assert book.workers[1][0].hired
+        assert book.workers[1][0].owed_days == 0
+        let refused = book.workers[0][0].clone()
+        let refused_action = worker_action(mut refused, 2, "pause")
+        assert refused_action.result == "That worker isn't yours."
+        assert !refused.paused
+        let own = book.workers[1][0].clone()
+        let own_action = worker_action(mut own, 2, "pause")
+        assert own_action.result == "Hale paused." && own.paused
+        market.acct.p_bal[0] = 0
+        market.acct.p_bal[1] = 1000
+        let no_hire = hire_worker(people.t, mut market, 1, HireRequest {
+            role: "guard", rec_state: "none", existing: "", machine_display: "", npc_name: "Gale",
+        }, 0)
+        assert !no_hire.hired && no_hire.text == "You need $100 for the signing fee."
+        let yes_hire = hire_worker(people.t, mut market, 2, HireRequest {
+            role: "guard", rec_state: "none", existing: "", machine_display: "", npc_name: "Hale",
+        }, 0)
+        assert yes_hire.hired && yes_hire.guard
+        assert market.acct.p_bal[0] == 0
+        assert market.acct.p_bal[1] == 900
+    }
+}
+
+
+test "oracle every ledger reputation, fare, job, rumor and guard row matches the original" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        let rep_table = oracle_table("people_reputation.tsv")
+        assert rep_table.len() > 90
+        for row_index in 0..rep_table.len() {
+            let operation = rep_table.text(row_index, 0).to_owned()
+            let start = parse_i64(rep_table.text(row_index, 1))
+            let delta = parse_i64(rep_table.text(row_index, 2))
+            let expected = parse_i64(rep_table.text(row_index, 3))
+            let network = network_new()
+            let _ = network.set_rep(1, start)
+            let got = if operation == "add" { network.add_rep(1, delta) } else { network.set_rep(1, delta) }
+            assert got == expected
+            assert network.rep(1) == expected
+            assert ledger_rank(expected) == rep_table.text(row_index, 4)
+            assert network.member(1) == parse_bool(rep_table.text(row_index, 5))
+            assert ledger_member(expected) == parse_bool(rep_table.text(row_index, 5))
+        }
+        let fee_table = oracle_table("people_fee.tsv")
+        assert fee_table.len() > 100
+        for row_index in 0..fee_table.len() {
+            let from = place(parse_i64(fee_table.text(row_index, 0)), 64,
+                parse_i64(fee_table.text(row_index, 1)))
+            let to = place(parse_i64(fee_table.text(row_index, 2)), 64,
+                parse_i64(fee_table.text(row_index, 3)))
+            let rep = parse_i64(fee_table.text(row_index, 4))
+            assert ledger_fee(from, to, rep) == parse_i64(fee_table.text(row_index, 5))
+        }
+
+        let market = ic_market.Market.new(ic_market.Tables.load())
+        market.ensure_account(1, "", 0)
+        market.acct.p_bal[0] = 1000000
+        let run_table = oracle_table("people_ledger_run.tsv")
+        assert run_table.len() > 8
+        for row_index in 0..run_table.len() {
+            let rep = parse_i64(run_table.text(row_index, 0))
+            let here_present = parse_bool(run_table.text(row_index, 1))
+            let network = network_new()
+            let _ = network.set_rep(1, rep)
+            let here_id = if here_present {
+                network.add_loc("Here", run_table.text(row_index, 2).to_owned(), "ostrand",
+                    place(0, 64, 0))
+            } else { 0 }
+            if parse_bool(run_table.text(row_index, 3)) {
+                let _ = network.add_loc(run_table.text(row_index, 5).to_owned(),
+                    run_table.text(row_index, 4).to_owned(), "ostrand",
+                    place(parse_i64(run_table.text(row_index, 6)), 64,
+                        parse_i64(run_table.text(row_index, 7))))
+            }
+            if parse_bool(run_table.text(row_index, 8)) {
+                let _ = network.add_loc(run_table.text(row_index, 10).to_owned(),
+                    run_table.text(row_index, 9).to_owned(), "ostrand",
+                    place(parse_i64(run_table.text(row_index, 11)), 64,
+                        parse_i64(run_table.text(row_index, 12))))
+            }
+            let now = parse_i64(run_table.text(row_index, 13))
+            let got = ledger_run_offer(mut network, 1, rep, here_id, now)
+            assert got.offered == parse_bool(run_table.text(row_index, 14))
+            assert got.result_text == run_table.text(row_index, 15)
+            assert got.dest_id == parse_i64(run_table.text(row_index, 16))
+            assert got.limit == parse_i64(run_table.text(row_index, 17))
+            assert got.pay == parse_i64(run_table.text(row_index, 18))
+            assert got.learned == parse_bool(run_table.text(row_index, 19))
+            assert got.package == (parse_i64(run_table.text(row_index, 20)) != 0)
+        }
+        let deliver_table = oracle_table("people_ledger_deliver.tsv")
+        assert deliver_table.len() == 8
+        market.acct.p_bal[0] = 1000000
+        for row_index in 0..deliver_table.len() {
+            let rep = parse_i64(deliver_table.text(row_index, 0))
+            let at_here = parse_bool(deliver_table.text(row_index, 1))
+            let delta = parse_i64(deliver_table.text(row_index, 2))
+            let pay = parse_i64(deliver_table.text(row_index, 3))
+            let has_package = parse_bool(deliver_table.text(row_index, 4))
+            let now = parse_i64(deliver_table.text(row_index, 5))
+            let network = network_new()
+            let _ = network.set_rep(1, rep)
+            let here_id = network.add_loc("Here", "front", "ostrand",
+                place(0, 64, 0))
+            let dest_id = if at_here { here_id } else {
+                network.add_loc("Dest", "front", "ostrand", place(100, 64, 0))
+            }
+            network.set_job(1, dest_id, now + delta, pay)
+            let got = ledger_deliver(mut network, mut market, 1, here_id, now, has_package, 0)
+            assert got.label == deliver_table.text(row_index, 6)
+            assert got.result_text == deliver_table.text(row_index, 7)
+            assert got.rep_after == parse_i64(deliver_table.text(row_index, 8))
+            assert got.job_after == parse_bool(deliver_table.text(row_index, 9))
+            assert got.deposit == parse_i64(deliver_table.text(row_index, 10))
+            assert got.deposit_reason == deliver_table.text(row_index, 11)
+            assert got.package_after == parse_i64(deliver_table.text(row_index, 12))
+        }
+        let base_table = oracle_table("people_rumor_base.tsv")
+        assert base_table.len() == 1
+        assert ledger_rumor_base() == base_table.text(0, 0)
+        let rumor_table = oracle_table("people_rumors.tsv")
+        assert rumor_table.len() > 40
+        for row_index in 0..rumor_table.len() {
+            let got = ledger_rumor_loc(rumor_table.text(row_index, 0).to_owned(),
+                rumor_table.text(row_index, 1).to_owned(),
+                place(parse_i64(rumor_table.text(row_index, 4)), parse_i64(rumor_table.text(row_index, 5)),
+                    parse_i64(rumor_table.text(row_index, 6))),
+                place(parse_i64(rumor_table.text(row_index, 7)), parse_i64(rumor_table.text(row_index, 8)),
+                    parse_i64(rumor_table.text(row_index, 9))),
+                RumorFlags {
+                    player_present: parse_bool(rumor_table.text(row_index, 3)),
+                    known: parse_bool(rumor_table.text(row_index, 2)),
+                })
+            assert got.emitted == parse_bool(rumor_table.text(row_index, 10))
+            assert got.text == rumor_table.text(row_index, 11)
+            assert got.tx == parse_i64(rumor_table.text(row_index, 12))
+            assert got.ty == parse_i64(rumor_table.text(row_index, 13))
+            assert got.tz == parse_i64(rumor_table.text(row_index, 14))
+            assert got.price == parse_i64(rumor_table.text(row_index, 15))
+        }
+        let guard_table = oracle_table("people_guard.tsv")
+        assert guard_table.len() > 15
+        for row_index in 0..guard_table.len() {
+            let present = parse_bool(guard_table.text(row_index, 0))
+            let dx = parse_i64(guard_table.text(row_index, 1))
+            let rep = parse_i64(guard_table.text(row_index, 2))
+            let target_kind = guard_table.text(row_index, 6).to_owned()
+            let target_in = if target_kind == "none" { "none" }
+                else if target_kind == "near" { "near" } else { "other" }
+            let target_dist: i64 = 0
+            if target_kind == "far" { target_dist = 1600 }
+            else if target_kind == "close" { target_dist = 25 }
+            else if target_kind == "near" && present { target_dist = dx * dx }
+            let input = GuardInput {
+                player_present: present,
+                player_dist_sqr: if present { dx * dx } else { 0 },
+                member: rep >= 10,
+                provoked: parse_bool(guard_table.text(row_index, 3)),
+                warn_ticks: parse_i64(guard_table.text(row_index, 4)),
+                last_warn: parse_i64(guard_table.text(row_index, 5)),
+                target_in: target_in,
+                target_dist_sqr: target_dist,
+                npc_name: "Guard",
+            }
+            let got = guard_tick(people.t, input)
+            assert got.chat == guard_table.text(row_index, 7)
+            assert got.warn_ticks == parse_i64(guard_table.text(row_index, 8))
+            assert got.last_warn == parse_i64(guard_table.text(row_index, 9))
+            assert got.target_out == guard_table.text(row_index, 10)
+        }
+    }
+}
+
+test "two players keep separate ledger reputation, known places and jobs" {
+    provide { std.sys.SystemFs } {
+        let network = network_new()
+        let _ = network.set_rep(1, 70)
+        let _ = network.set_rep(2, 5)
+        assert ledger_rank(network.rep(1)) == "Made" && ledger_rank(network.rep(2)) == "Stranger"
+        assert network.member(1) && !network.member(2)
+        let here_id = network.add_loc("Here", "front", "ostrand",
+            place(0, 64, 0))
+        let dest_id = network.add_loc("Pawn Shop", "front", "ostrand",
+            place(100, 64, 0))
+        network.learn(1, dest_id)
+        assert network.knows(1, dest_id) && !network.knows(2, dest_id)
+        network.set_job(2, dest_id, 2000, 500)
+        let offer = ledger_run_offer(mut network, 1, 70, here_id, 1000)
+        assert offer.offered && offer.dest_id == dest_id && offer.package
+        assert network.job(1).present && network.job(1).dest == dest_id
+        assert network.job(2).present && network.job(2).pay == 500
+        let market = ic_market.Market.new(ic_market.Tables.load())
+        market.ensure_account(1, "", 0)
+        market.ensure_account(2, "", 0)
+        market.acct.p_bal[0] = 0
+        market.acct.p_bal[1] = 0
+        let delivered = ledger_deliver(mut network, mut market, 1, dest_id, 1005, true, 0)
+        assert delivered.label == "Deliver the package"
+        assert delivered.rep_after == 78
+        assert network.rep(1) == 78 && network.rep(2) == 5
+        assert !network.job(1).present
+        assert network.job(2).present && network.job(2).pay == 500
+        assert delivered.deposit == offer.pay
+        assert market.acct.p_bal[0] == offer.pay
+        assert market.acct.p_bal[1] == 0
+        assert ledger_fee(place(0, 64, 0), place(100, 64, 0), 70)
+            < ledger_fee(place(0, 64, 0), place(100, 64, 0), 5)
+        assert ledger_fee(place(0, 64, 0), place(100, 64, 0), 30)
+            < ledger_fee(place(0, 64, 0), place(100, 64, 0), 10)
+    }
+}
+
+
+test "queue pop waits for the 40 tick stride unless forced" {
+    let machine = Machine {
+        key: "m", pos: place(0, 0, 0), owner: 1, paused: false, upg: true,
+        type_id: "manual_lathe", job_name: "Shaft", queue: ["shaft:2", "bushing:1"],
+    }
+    let waiting = machine_queue_pop(mut machine, QueueGate {
+        force: false, now: 10, pos_hash: 5, can_start: true,
+    })
+    assert !waiting.ran && machine.queue.len() == 2
+    let due = machine_queue_pop(mut machine, QueueGate {
+        force: false, now: 34, pos_hash: 6, can_start: true,
+    })
+    assert due.ran && due.job_id == "shaft" && due.cycles == 2
+    assert join_pipe(machine.queue) == "bushing:1"
+}
+
+
+@budget(max_heap_allocs: 0)
+priv fn idle_machine_pop(mut machine: Machine, gate: QueueGate) -> QueuePop {
+    machine_queue_pop(mut machine, gate)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn idle_commerce_pop(mut commerce: Commerce, gate: QueueGate) -> QueuePop {
+    commerce.queue_pop(1, "m", gate)
+}
+
+test "queue pop when not due allocates nothing" {
+    let machine = Machine {
+        key: "m", pos: place(0, 64, 0), owner: 1, paused: false, upg: false,
+        type_id: "manual_lathe", job_name: "Shaft", queue: ["shaft:2"],
+    }
+    let gate = QueueGate { force: false, now: 1, pos_hash: 1, can_start: true }
+    assert !idle_machine_pop(mut machine, gate).ran
+    let commerce = Commerce.new()
+    let _ = commerce.add_machine(1, machine)
+    assert !idle_commerce_pop(mut commerce, gate).ran
+    assert commerce.owners[0].machines[0].queue.len() == 1
+}
+
+test "2,000 people plus 20 players save compactly and round-trip" {
+    provide { std.sys.SystemFs } {
+        let people = new_people()
+        for index in 0..2000u64 {
+            let x = (index % 40).to_i64() * 5
+            let z = (index / 40).to_i64() * 5
+            let _ = people.add_resident(spec(x, 64, z, "resident", "", "ostrand"))
+        }
+        for player in 1..=20u64 {
+            let position_x = player.to_i64() * 7
+            let _ = people.network.set_rep(player, 10 + player.to_i64() * 3)
+            let loc = people.network.add_loc("Front $player", "front", "ostrand", place(position_x, 64, -position_x))
+            people.network.learn(player, loc)
+            people.network.set_job(player, loc, 10000 + position_x, 400 + position_x)
+            let _ = people.commerce.add_machine(player, Machine {
+                key: "m$player", pos: place(position_x, 64, position_x), owner: player, paused: player % 2 == 0,
+                upg: false, type_id: "manual_lathe", job_name: "Shaft", queue: ["shaft:2", "bushing:1"],
+            })
+            let worker = worker_new(player, "loader", "Worker $player")
+            worker.last_pay_day = 2
+            worker.owed_days = 1
+            worker.has_machine = false
+            people.workers.add(player, mut worker)
+        }
+        let raw = saved(people)
+        assert raw.len() < 140000 && same_people(people, reopened(raw)?)
+    }
+}
+
+test "oracle the day goes on as in the original through sleep and clock changes" {
+    provide { std.sys.SystemFs } {
+        let table = oracle_table("people_days.tsv")
+        assert table.len() == 600
+        let days = Days.new()
+        for row_index in 0..table.len() {
+            if parse_bool(table.text(row_index, 0)) { days = Days.new() }
+            let day = days.at(parse_i64(table.text(row_index, 1)), parse_i64(table.text(row_index, 2)))
+            assert day == parse_i64(table.text(row_index, 3))
+        }
+    }
+}
+
+test "a clerk stands in front of each of the 30 company buildings, behind everybody of the towns" {
+    provide { std.sys.SystemFs } {
+        let list = Tables.load().towns
+        let first: u64 = 0
+        while !list.rows[first].counter { first += 1 }
+        for i in 0..list.rows.len() { assert list.rows[i].counter == (i >= first && i < first + 30) }
+        for i in first..first + 30 {
+            let man = list.rows[i]
+            assert man.role == "clerk" && man.name != "" && man.safe() && !man.resident && same_block(man.at, man.home)
+            assert list.square(square_of(man.at.x, man.at.z)).contains(i.to_u32())
+        }
+        assert list.rows[first].company == "deepcairn" && same_block(list.rows[first].at, block(0, -14820, 69, 13785))
+    }
+}
+
+test "363 clerks belong to the airports, nobody twice, and they are there only while theirs is open" {
+    provide { std.sys.SystemFs } {
+        let list = Tables.load().towns
+        let count: u64 = 0
+        let spots: Map<str, u32> = Map.new()
+        assert list.airports.len() > 23 && list.airports.len() <= 48
+        for k in 0..list.airports.len() {
+            for row in list.airports[k].rows.clone() {
+                let man = list.rows[row.to_u64()].clone()
+                count += 1
+                let spot = "${man.at.x} ${man.at.y} ${man.at.z}"
+                assert spots.lookup(spot) is .None
+                spots.insert(spot, row)
+                assert man.company == "port_authority" && man.role == "clerk" || man.company == "skyway_aircraft" && man.role == "salesperson"
+                let key = square_of(man.home.x, man.home.z)
+                assert !list.square(key).contains(row)
+                let here = [Watcher { dim: 0, x: man.at.x.to_f64() + 100.0, y: 70.0, z: man.at.z.to_f64() }]
+                assert list.airports[k].near(here) && !list.airports[k].near([Watcher { dim: 0, x: man.at.x.to_f64(), y: 70.0, z: 900000.0 }])
+            }
+            assert list.airport_is(k, true) && !list.airport_is(k, true)
+            for row in list.airports[k].rows.clone() { assert list.square(square_of(list.rows[row.to_u64()].home.x, list.rows[row.to_u64()].home.z)).contains(row) }
+            assert list.airport_is(k, false)
+            for row in list.airports[k].rows.clone() { assert !list.square(square_of(list.rows[row.to_u64()].home.x, list.rows[row.to_u64()].home.z)).contains(row) }
+        }
+        assert count == 363
+        // Five of the eleven clerks of these two work on lots that a park may take over.
+        for id in ["ironhaven_intl_alone", "valemont_intl_alone"] {
+            let k = list.airports.find_index({ a => a.id == id }) ?? 0
+            assert list.airports[k].id == id && list.airports[k].rows.len() == 5
+        }
+    }
+}

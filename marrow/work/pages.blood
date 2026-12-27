@@ -1,0 +1,557 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The screens of this area. A page only shows state; what it sends back goes through Work.act.
+
+pub const DO_RUN: u32 = 10
+pub const DO_REPEAT: u32 = 11
+pub const DO_CHOOSE: u32 = 12
+pub const DO_SWITCH: u32 = 13
+pub const DO_FROM: u32 = 14
+pub const DO_TO: u32 = 15
+pub const DO_CODE: u32 = 16
+pub const DO_LOAD: u32 = 17
+/// The game looks for a book on the player and answers with `Work.write_program` or `CardEditor.write`.
+pub const DO_BOOK: u32 = 18
+/// The game shows the program files of the player; `DO_FILE` picks one, `DO_FILE_OUT` saves one.
+pub const DO_FILES: u32 = 19
+pub const DO_FILE: u32 = 21
+pub const DO_FILE_OUT: u32 = 22
+pub const DO_SAVE: u32 = 20
+/// The game itself draws it, see `mod/energy_range.blood`.
+pub const DO_SHOW_RANGE: u32 = 90
+
+fn shown_slots(t: Tables, slots: Vec<Stack>, from: u64, to: u64) -> Vec<ic_ui.Stack> {
+    let out: Vec<ic_ui.Stack> = []
+    for i in from..to { out.push(t.shown(slots[i])) }
+    out
+}
+
+fn needs_text(t: Tables, job: JobDef) -> str {
+    let out = ""
+    for i in 0..job.inputs.len() {
+        let input = job.inputs[i]
+        if i > 0 { out.push(" + ") }
+        if input.alts.len() > 0 { out.push("${input.count} ${t.items.name(input.alts[0])}") }
+    }
+    out
+}
+
+/// Everything an ingredient may be.
+fn any_of(t: Tables, i: JobInput) -> str {
+    let names: Vec<str> = []
+    for a in i.alts { if !names.contains(t.items.name(a)) { names.push(t.items.name(a)) } }
+    std.text.join(names, " / ")
+}
+
+const PART_SIZES: [str; 4] = ["S (small)", "M (medium)", "L (large)", "XL (extra large)"]
+const SIZE_TAGS: [str; 4] = ["S", "M", "L", "XL"]
+const INSERTS: [str; 4] = ["none", "carbide or better", "ceramic or better", "CBN"]
+
+/// The cheapest machine of the kind that is big enough, "" when the part fits here.
+fn too_big(t: Tables, kind: u32, job: u32) -> str {
+    if sizing_fits(t, kind, job) { return "" }
+    let best: Option<(i64, str)> = .None
+    for k in 0..t.machines.len() {
+        let m = t.machines[k]
+        if m.role != .Machine || m.kind != t.machines[kind.to_u64()].kind || !can_run(t, k.to_u32(), job) || !sizing_fits(t, k.to_u32(), job) { continue }
+        if (match best { .Some(b) => m.price < b.0, .None => true }) { best = .Some((m.price, m.display.clone())) }
+    }
+    match best { .Some(b) => "Too big for this machine: needs a ${b.1} or larger.", .None => "Too big for this machine: ${SIZE_TAGS[t.jobs[job.to_u64()].size.to_u64()]} part, limit ${SIZE_TAGS[t.machines[kind.to_u64()].max_size.to_u64()]}." }
+}
+
+/// What the chosen part takes.
+fn part_rows(t: Tables, kind: u32, job: u32, mut p: ic_ui.Page) {
+    let big = too_big(t, kind, job)
+    if big != "" { p.text(big, .Bad) }
+    let j = t.jobs[job.to_u64()]
+    for i in j.inputs { p.text("Needs ${i.count} x ${any_of(t, i)}", .Muted) }
+    p.row("Part size", PART_SIZES[j.size.to_u64()], .Plain)
+    p.row("Insert", INSERTS[std.num.min(j.insert_level, 3).to_u64()], .Plain)
+    p.row("Cycle", "${std.f64.round(j.ticks.to_f64() / 20.0 / t.machines[kind.to_u64()].speed).to_i64()} s (before upgrades)", .Plain)
+}
+
+pub fn page_machine(w: Work, idx: u64) -> ic_ui.Page {
+    let m = w.machines[idx]
+    let def = w.t.machines[m.kind.to_u64()]
+    let p = ic_ui.Page.new("${def.display}${match m.trued() { 0 => "", 1 => " - Indicated (crew)", _ => " - Indicated" }}")
+    let job = m.job_of(w.t)
+    p.widgets.push(.Split { shares: [4, 5] })
+    p.grid("Stock", 0, 6, shown_slots(w.t, m.slots, 0, 6))
+    p.grid("", 16, 6, shown_slots(w.t, m.slots, 16, 22))
+    p.grid("Cutting insert, then 3 upgrades", 6, 4, shown_slots(w.t, m.slots, 6, 10))
+    p.grid("Output", 10, 6, shown_slots(w.t, m.slots, 10, 16))
+    p.widgets.push(.Inventory)
+    p.widgets.push(.Next)
+    p.row("Status", status_text(m.status), if m.running && m.status == ST_WORKING { .Good } else if m.status == ST_IDLE { .Muted } else { .Warn })
+    p.row("Part", if job == u32.MAX { "-" } else { w.t.items.name(w.t.jobs[job.to_u64()].output) }, .Plain)
+    if job != u32.MAX { part_rows(w.t, m.kind, job, mut p) }
+    if is_lab_type(w.t, m.kind) { p.text("Put machined parts in Stock and press Start. The probe measures them and stamps their grade: A = +30% at market, B = normal price, C = -25%, not inspected = -10%.", .Muted) }
+    if m.lot_rank < def.lot_rank { p.text(def.lot_text, .Warn) }
+    if m.moved(w.t) { p.text("Now made on: ${machine_for(w.t, job)}", .Warn) }
+    p.bar("Progress", m.progress.to_i64(), m.total.to_i64(), .Accent)
+    p.button_if(DO_RUN, 0, 0, if m.running { "Stop" } else { "Start" }, if !m.running && m.job == 0 && !is_lab_type(w.t, m.kind) { "Pick a part first" } else { "" })
+    p.button(DO_REPEAT, 0, 0, if m.repeat { "Repeat: on" } else { "Repeat: off" })
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..def.jobs.len() {
+        let other = def.jobs[i]
+        if !can_run(w.t, m.kind, other) { continue }
+        let j = w.t.jobs[other.to_u64()]
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [w.t.items.name(j.output), needs_text(w.t, j)], item: w.t.items.hashes[j.output.to_u64()], chosen: m.job == other + 1 })
+    }
+    for r in 0..w.t.moved_t.len() {
+        let from = w.t.moved_t.text(r, 0)
+        let item = w.t.item(w.t.moved_t.text(r, 1))
+        if from != def.kind && from != def.id || !orderable(w.t, item) { continue }
+        lines.push(ic_ui.Line { a: -1, cells: [w.t.items.name(item), "Made elsewhere: ${machine_for(w.t, w.t.makers[item.to_u64()][0])}"], item: w.t.items.hashes[item.to_u64()], tone: .Muted })
+    }
+    if lines.len() > 5 { p.find("Search parts...") }
+    if lines.len() > 0 { p.widgets.push(.List { verb: DO_CHOOSE, heads: ["Part", "Needs"], widths: [1, 1], lines: lines, show: 5 }) }
+    if m.build != "" { p.row("Built by hand", build_words(w.t, m.build), .Plain) }
+    p.row("Parts made", "${m.parts_made}", .Plain)
+    p.row("Insert level", "${m.insert_level(w.t)}", .Plain)
+    p.row("Power", if m.powered { "On: 10% faster" } else { "None: normal speed" }, if m.powered { .Good } else { .Muted })
+    p.widgets.push(.End)
+    p
+}
+
+const METALS: [(str, str, str); 6] = [
+    ("Steel", "Iron ore at height -64 to 72, any biome", "Crucible or Arc. Tools, plates"),
+    ("Aluminum", "Bauxite at height -16 to 112, on top in hot red land", "Crucible or Arc. Frames, parts"),
+    ("Nickel", "Nickel ore at height -56 to 56 (iron pick)", "Crucible or Arc. For Inconel"),
+    ("Chromium", "Chromite at height -64 to 8, rare (iron pick)", "Arc only. Needed for Inconel"),
+    ("Titanium", "Ore at height -64 to 16, rare; in peaks from 40 up", "Vacuum only. Aircraft, armor"),
+    ("Inconel", "Made of 2 nickel, 1 chromium and 1 iron", "Vacuum only. Engines, top gear"),
+]
+
+/// What a furnace does, or what it still needs for the melt that somebody seems to be filling.
+pub fn smelter_says(t: Tables, s: Smelter) -> str {
+    if s.units > 0 { return "Smelting ${s.units} at once... ${if s.cycle > 0 { s.progress * 100 / s.cycle } else { 0 }}%" }
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for r in 0..t.smelts.len() {
+        if t.smelts[r].kind != s.kind { continue }
+        let have: u64 = 0
+        for i in t.smelts[r].inputs { if count_smelter(t, s, i) > 0 { have += 1 } }
+        if have > most {
+            most = have
+            best = .Some(r)
+        }
+    }
+    let .Some(r) = best else { return "Put ore or metal in the input slots." }
+    for i in t.smelts[r].inputs {
+        let have = count_smelter(t, s, i)
+        if have < i.count && i.alts.len() > 0 { return "Needs ${i.count - have} more ${t.items.name(i.alts[0]).split("(")[0].trim().lower().replace("raw ", "").replace(" ingot", "")}" }
+    }
+    if !s.grid && s.heat < t.smelt_heat[s.kind.to_u64()] && (s.slots[3].is_empty() || vanilla_burn(t, s.slots[3].id) <= 0) { return "Needs fuel (coal) in the fuel slot" }
+    let out = s.slots[4]
+    if !out.is_empty() && out.count >= t.items.max_stack[out.id.to_u64()] { return "Output is full. Take the metal out." }
+    "Ready."
+}
+
+pub fn page_smelter(w: Work, idx: u64, tab: u32) -> ic_ui.Page {
+    let s = w.smelters[idx]
+    let p = ic_ui.Page.new(w.t.machines[s.type_idx.to_u64()].display)
+    p.tabs = ["Smelter", "All metals", "Recipes"]
+    p.tab = tab
+    if tab == 1 {
+        let lines: Vec<ic_ui.Line> = []
+        for (metal, from, by) in METALS { lines.push(ic_ui.Line { a: 0, cells: [metal.clone(), from.clone(), by.clone()] }) }
+        p.widgets.push(.List { verb: 0, heads: ["Metal", "Where it is", "Smelter, and what for"], widths: [2, 5, 5], lines: lines, show: 8 })
+        return p
+    }
+    if tab == 2 {
+        for r in w.t.smelts {
+            if r.kind != s.kind { continue }
+            p.heading("Makes ${r.count} x ${w.t.items.name(r.output)}")
+            for i in r.inputs { p.text("Needs ${i.count} x ${any_of(w.t, i)}", .Plain) }
+            p.text("Up to ${w.t.smelt_batch[s.kind.to_u64()]} at a time, about ${r.ticks / 20} s for a full batch", .Muted)
+        }
+        return p
+    }
+    let known = s.active >= 0 && s.active.to_u64() < w.t.smelts.len()
+    p.widgets.push(.Split { shares: [4, 5] })
+    p.grid("Inputs", 0, 3, shown_slots(w.t, s.slots, 0, 3))
+    p.grid("Fuel", 3, 1, shown_slots(w.t, s.slots, 3, 4))
+    p.grid("Output", 4, 1, shown_slots(w.t, s.slots, 4, 5))
+    p.widgets.push(.Inventory)
+    p.widgets.push(.Next)
+    p.row("Status", smelter_says(w.t, s), if s.running { .Good } else { .Warn })
+    // A crucible runs on fuel alone.
+    if s.kind != 0 { p.row("Power", if s.grid { "Grid connected" } else { "None (using fuel)" }, if s.grid { .Good } else { .Muted }) }
+    p.row("Recipe", if known { w.t.items.name(w.t.smelts[s.active.to_u64()].output) } else { "-" }, .Plain)
+    p.row("Batch", "${s.units}", .Plain)
+    p.bar("Progress", s.progress, if s.units > 0 { s.cycle } else { 0 }, .Accent)
+    p.bar("Heat", s.heat, s.heat_max, .Warn)
+    let lines: Vec<ic_ui.Line> = []
+    for r in w.t.smelts {
+        if r.kind != s.kind { continue }
+        let needs = ""
+        for i in r.inputs { if i.alts.len() > 0 { needs.push("${if needs.len() > 0 { " + " } else { "" }}${i.count} ${w.t.items.name(i.alts[0])}") } }
+        lines.push(ic_ui.Line { a: 0, cells: ["${if r.count > 1 { "${r.count} " } else { "" }}${w.t.items.name(r.output)}", needs, "${r.ticks / 20} s"], item: w.t.items.hashes[r.output.to_u64()] })
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Makes", "Needs", "Batch"], widths: [4, 5, 2], lines: lines, show: 5 })
+    p.text("Put up to three materials in the inputs and something that burns in the fuel slot.", .Muted)
+    p.widgets.push(.End)
+    p
+}
+
+// Why a generator that is switched on stands still.
+fn gen_why(g: Generator, def: GenDef) -> str {
+    if g.enabled && g.running { "Running" }
+    else if !g.enabled { "Switched off" }
+    else if def.id == GEN_SOLAR { "No sun and the battery is empty" }
+    else if def.id == GEN_WIND { "No open sky above, or a thunderstorm" }
+    else if def.water && g.water <= 0 { if g.fuel <= 0 { "Needs fuel and water" } else { "Needs water (bucket)" } }
+    else if def.water { "Needs fuel" }
+    else { "Out of fuel" }
+}
+
+pub fn page_generator(w: Work, idx: u64) -> ic_ui.Page {
+    let g = w.gens[idx]
+    let def = w.t.gens[g.def.to_u64()]
+    let cap = gen_cap(w.t, g)
+    let p = ic_ui.Page.new(def.title)
+    if !def.free {
+        p.widgets.push(.Split { shares: [4, 5] })
+        p.grid("Fuel", 0, 1, [ic_ui.Stack {}])
+        p.widgets.push(.Inventory)
+        p.widgets.push(.Next)
+    }
+    p.row("State", gen_why(g, def), if g.running { .Good } else if g.enabled { .Warn } else { .Muted })
+    if g.kw > 0 && w.own_grid(g.dim, g.pos) is .Some(o) {
+        let all = w.grids[o].covers()
+        p.text(if all { "Powers the whole site, no range" } else { "Not enough for the whole site yet" }, if all { .Good } else { .Warn })
+        p.text(w.grid_line(w.grids[o]), .Plain)
+    } else {
+        let n = lights_of(w, g)
+        p.row("Range", "${w.gen_reach(g)} blocks (all directions)", .Plain)
+        p.row("Powering", "${n} light${if n == 1 { "" } else { "s" }} now", .Plain)
+    }
+    if def.id == GEN_SOLAR {
+        p.row("Battery", if g.batteries == 0 { "No Battery Bank: runs in daylight only" } else { "${g.batteries} bank${if g.batteries > 1 { "s" } else { "" }}, ${time_text(g.charge)} stored" }, .Plain)
+        p.bar("Stored", g.charge, cap, .Good)
+        p.text("Put Battery Banks touching the array.", .Muted)
+    } else if def.free {
+        p.text("Needs no fuel. Open sky above it, and it stops in thunderstorms.", .Muted)
+    } else {
+        p.row("Fuel left", time_text(g.fuel), .Plain)
+        p.bar("Fuel", g.fuel, cap, .Warn)
+        if def.water {
+            p.row("Water left", time_text(g.water), .Plain)
+            p.bar("Water", g.water, cap, .Accent)
+        }
+        p.text("Refill: put it in the slot, or use it on the generator: ${def.fuel_text}.", .Muted)
+        if w.t.wear_on && def.wears {
+            let kit = w.t.items.name(w.t.item(def.kit))
+            let late = g.service_ticks >= w.t.service_ticks
+            p.row("Service", if late { "Overdue: fuel use is doubled. Use a ${kit} on it." } else { "Due after ${time_text(w.t.service_ticks - g.service_ticks)} of running" }, if late { .Bad } else { .Plain })
+        }
+    }
+    p.button(DO_SWITCH, 0, 0, if g.enabled { "Switch off" } else { "Switch on" })
+    p.button(DO_SHOW_RANGE, 0, 0, "Show range")
+    if !def.free { p.widgets.push(.End) }
+    p
+}
+
+/// The screen of whatever stands there.
+pub fn Work.page(w: Work, c: Cell, tab: u32) -> ic_ui.Page {
+    match c.role {
+        .Machine => page_machine(w, c.idx),
+        .Smelter => page_smelter(w, c.idx, tab),
+        .Generator => page_generator(w, c.idx),
+        .Cnc => page_cnc(w, c.idx, tab),
+        .Arm => page_arm(w, c.idx),
+        .Pump => page_pump(w, c),
+        .Refinery => page_refinery(w, c),
+        .Node => page_node(w, c.idx),
+        .Store | .Tank | .Belt | .Battery | .Light | .Switch | .Panel => page_plain(w, c),
+    }
+}
+
+/// Does what a player clicked there and gives the line to tell them.
+pub fn Work.act(mut w: Work, c: Cell, act: ic_ui.Action) -> str {
+    match c.role {
+        .Machine => {
+            let said = act_machine(w.t, mut w.machines[c.idx], act)
+            // Stopped by hand while a robot had it: robots keep off until somebody starts it again.
+            if act.verb == DO_RUN && !w.machines[c.idx].running && w.machines[c.idx].held_until > w.time { w.machines[c.idx].off_orders = true }
+            said
+        },
+        .Generator => if act.verb == DO_SWITCH { switch_generator(mut w, c.idx) } else { "" },
+        .Cnc => act_cnc(mut w, c.idx, act),
+        .Arm => act_arm(mut w, c.idx, act),
+        .Node => act_node(mut w, c.idx, act),
+        .Refinery => {
+            if act.verb != DO_SWITCH { return "" }
+            w.refineries[c.idx].jet = !w.refineries[c.idx].jet
+            w.refineries[c.idx].progress = 0
+            if w.refineries[c.idx].jet { "Refinery product: JET FUEL (slower, sells for more)" } else { "Refinery product: FUEL" }
+        },
+        .Smelter | .Store | .Belt | .Tank | .Pump | .Battery | .Light | .Switch | .Panel => "",
+    }
+}
+
+fn act_machine(t: Tables, mut m: Machine, act: ic_ui.Action) -> str {
+    if act.verb == DO_RUN {
+        m.toggle_running(t)
+        m.hand = if m.running { 1 } else { 0 }
+        if m.running { m.off_orders = false }
+        status_text(m.status)
+    } else if act.verb == DO_REPEAT {
+        m.repeat = !m.repeat
+        if m.repeat { "Repeat: on" } else { "Repeat: off" }
+    } else if act.verb == DO_CHOOSE && act.a >= 0 && act.a < u32.MAX.to_i64() {
+        if m.select_index(t, act.a.to_u32()) { "Selected" } else { "Cannot select now" }
+    } else {
+        ""
+    }
+}
+
+fn switch_generator(mut w: Work, i: u64) -> str {
+    w.gens[i].enabled = !w.gens[i].enabled
+    w.gens[i].running = w.gens[i].running && w.gens[i].enabled
+    w.power_dirty = true
+    w.power_ver += 1
+    if w.gens[i].enabled { "Switched on" } else { "Switched off" }
+}
+
+fn Work.title(w: Work, c: Cell) -> str {
+    if w.chest_of(c) is .Some(n) { return w.chests[n].name.clone() }
+    w.t.machines[w.place_of(c).kind.to_u64()].display.clone()
+}
+
+fn Work.shown_grid(w: Work, c: Cell, from: u64, to: u64) -> Vec<ic_ui.Stack> {
+    let out: Vec<ic_ui.Stack> = []
+    for i in from..to { out.push(w.t.shown(w.slot(c, i))) }
+    out
+}
+
+// Slots over the player's own, for what is only opened to put things in and take them out.
+fn page_plain(w: Work, c: Cell) -> ic_ui.Page {
+    let p = ic_ui.Page.new(w.title(c))
+    let n = w.slot_count(c)
+    if c.role == .Tank {
+        let tank = w.tanks[c.idx]
+        p.row("Holds", if tank.kind < 0 { "Nothing yet" } else { w.t.items.name(barrel_item(w.t, tank.kind)) }, .Plain)
+        p.bar("Barrels", tank.amount.to_i64(), TANK_CAP.to_i64(), .Accent)
+    } else if c.role == .Battery {
+        p.text("Stores power for a solar array that it touches, for the night.", .Muted)
+    }
+    if w.is_pad(c) { p.text(w.pad_line(c), .Muted) }
+    if n == 0 { return p }
+    if c.role == .Store && n > 1 {
+        let used: u64 = 0
+        for i in 0..n { if !w.slot(c, i).is_empty() { used += 1 } }
+        p.row("Used", "${used} of ${n}", .Muted)
+        p.find("Search...")
+    }
+    p.grid("", 0, if n > 108 { 18 } else if n > 54 { 12 } else { 9 }, w.shown_grid(c, 0, n))
+    p.widgets.push(.Inventory)
+    p
+}
+
+fn page_pump(w: Work, c: Cell) -> ic_ui.Page {
+    let pump = w.pumps[c.idx]
+    let p = ic_ui.Page.new(w.title(c))
+    let dry = pump.rich < 0.2
+    p.row("Oil field", if dry { "NO OIL under this well (survey first)" } else { oil_label(pump.rich) }, if dry { .Bad } else { .Good })
+    p.row("Status", if pump.running { "1 barrel every ${pump_ticks_per_barrel(pump.rich) / 20} s" } else if dry { "Idle" } else { "Full: take the barrels or put a storage tank against it" }, if pump.running { .Good } else { .Warn })
+    p.bar("Crude oil", pump.buf.to_i64(), WELL_CAP.to_i64(), .Accent)
+    p.grid("Barrels", 0, 1, w.shown_grid(c, 0, 1))
+    p.widgets.push(.Inventory)
+    p
+}
+
+fn page_refinery(w: Work, c: Cell) -> ic_ui.Page {
+    let r = w.refineries[c.idx]
+    let p = ic_ui.Page.new(w.title(c))
+    let full = (if r.jet { r.jet_out } else { r.fuel }) >= PRODUCT_CAP
+    p.widgets.push(.Split { shares: [4, 5] })
+    p.grid("Crude oil", 0, 1, w.shown_grid(c, 0, 1))
+    p.grid("Gasoline, jet fuel", 1, 2, w.shown_grid(c, 1, 3))
+    p.widgets.push(.Inventory)
+    p.widgets.push(.Next)
+    p.row("Status", if r.running { "Running" } else if full { "Full: take the barrels or put a storage tank against it" } else { "Needs crude oil barrels, by hand or from a touching tank" }, if r.running { .Good } else { .Warn })
+    p.bar("Progress", r.progress, r.cycle(), .Accent)
+    p.bar("Crude oil", r.crude.to_i64(), CRUDE_CAP.to_i64(), .Plain)
+    p.bar("Gasoline", r.fuel.to_i64(), PRODUCT_CAP.to_i64(), .Plain)
+    p.bar("Jet fuel", r.jet_out.to_i64(), PRODUCT_CAP.to_i64(), .Plain)
+    p.button(DO_SWITCH, 0, 0, if r.jet { "Product: jet fuel (slower, sells for more)" } else { "Product: gasoline" })
+    p.widgets.push(.End)
+    p
+}
+
+// ---- robot arm ----
+
+const SPAN: i64 = 11
+
+// A place near the arm as one number, so that a click still means the same block when others came or went.
+fn near_code(arm: Pos, p: Pos) -> i64 { ((p.y - arm.y + 5) * SPAN + p.z - arm.z + 5) * SPAN + p.x - arm.x + 5 }
+
+fn near_place(arm: Pos, code: i64) -> Pos { arm.offset(code % SPAN - 5, code / SPAN / SPAN - 5, code / SPAN % SPAN - 5) }
+
+fn where_text(from: Pos, to: Pos) -> str {
+    let out = ""
+    for (n, more, less) in [(to.x - from.x, "east", "west"), (to.z - from.z, "south", "north"), (to.y - from.y, "up", "down")] {
+        if n != 0 { out.push("${if out.len() > 0 { ", " } else { "" }}${std.num.max(n, -n)} ${if n > 0 { more } else { less }}") }
+    }
+    out
+}
+
+/// Why the arm does nothing, or what it does.
+fn arm_state(w: Work, i: u64) -> (str, ic_ui.Tone) {
+    let arm = w.arms[i]
+    if arm.t >= 0 { return ("Moving ${w.t.items.name(if arm.held.is_empty() { arm.filter.id } else { arm.held.id })}", .Good) }
+    if arm.src is .None { return ("Choose where it takes from", .Warn) }
+    if arm.tgt is .None { return ("Choose where it puts things", .Warn) }
+    let .Some(from) = w.arm_end(i, arm.src) else { return ("What it took from is gone", .Bad) }
+    if w.arm_end(i, arm.tgt) is .None { return ("What it put things into is gone", .Bad) }
+    if !arm.held.is_empty() { return ("No room for the ${w.t.items.name(arm.held.id)} it holds", .Warn) }
+    let (first, end) = w.outlets(from)
+    for s in first..end {
+        let offer = w.on_offer(from, s)
+        if !offer.is_empty() && (arm.filter.is_empty() || offer.same(arm.filter)) { return ("No room or no use for it at the target", .Warn) }
+    }
+    ("Nothing there to take", .Muted)
+}
+
+fn page_arm(w: Work, i: u64) -> ic_ui.Page {
+    let arm = w.arms[i]
+    let p = ic_ui.Page.new(w.title(Cell { role: .Arm, idx: i }))
+    let (state, tone) = arm_state(w, i)
+    p.row("Status", state, tone)
+    p.row("Moves", if arm.filter.is_empty() { "any item" } else { "only ${w.t.items.name(arm.filter.id)}" }, .Plain)
+    let choices = w.arm_choices(i)
+    if choices.len() == 0 {
+        p.text("Put a machine, a chest, a belt or a tank within 4 blocks of the arm.", .Warn)
+        return p
+    }
+    p.widgets.push(.Split { shares: [1, 1, 1] })
+    for (verb, head, end) in [(DO_FROM, "Take from", arm.src), (DO_TO, "Put into", arm.tgt)] {
+        let lines: Vec<ic_ui.Line> = []
+        for at in choices {
+            let .Some(c) = w.cell_at(arm.at.dim, at) else { continue }
+            let chosen = w.arm_end(i, end) == .Some(c)
+            lines.push(ic_ui.Line { a: near_code(arm.at.pos, at), cells: [w.title(c), where_text(arm.at.pos, at)], chosen: chosen })
+        }
+        p.widgets.push(.List { verb: verb, heads: [head.clone(), ""], widths: [3, 2], lines: lines, show: 8 })
+        p.widgets.push(.Next)
+    }
+    let lines: Vec<ic_ui.Line> = [ic_ui.Line { a: 0, cells: ["Any item"], chosen: arm.filter.is_empty() }]
+    if w.arm_end(i, arm.src) is .Some(from) {
+        let (first, end) = w.outlets(from)
+        for s in first..end {
+            let offer = w.on_offer(from, s)
+            let known = false
+            for l in lines { if l.item == w.t.items.hashes[offer.id.to_u64()] { known = true } }
+            if !offer.is_empty() && !known {
+                lines.push(ic_ui.Line { a: s.to_i64() + 1, cells: [w.t.items.name(offer.id)], item: w.t.items.hashes[offer.id.to_u64()], chosen: offer.same(arm.filter) })
+            }
+        }
+    }
+    p.widgets.push(.List { verb: DO_CHOOSE, heads: ["Moves"], widths: [1], lines: lines, show: 8 })
+    p.widgets.push(.End)
+    p
+}
+
+fn act_arm(mut w: Work, i: u64, act: ic_ui.Action) -> str {
+    let arm = w.arms[i].at
+    if act.verb == DO_CHOOSE {
+        w.arms[i].filter = Stack.empty()
+        if act.a > 0 && w.arm_end(i, w.arms[i].src) is .Some(from) && act.a.to_u64() <= w.slot_count(from) {
+            let some = w.on_offer(from, act.a.to_u64() - 1)
+            if !some.is_empty() { w.arms[i].filter = some.with_count(1) }
+        }
+        return if w.arms[i].filter.is_empty() { "Arm filter cleared" } else { "Arm filter: ${w.t.items.name(w.arms[i].filter.id)}" }
+    }
+    if act.verb != DO_FROM && act.verb != DO_TO || act.a < 0 || act.a >= SPAN * SPAN * SPAN { return "" }
+    w.arm_link(i, near_place(arm.pos, act.a), act.verb == DO_FROM)
+}
+
+/// Where an arm takes `from`, or else puts things into.
+pub fn Work.arm_link(mut w: Work, i: u64, at: Pos, from: bool) -> str {
+    let arm = w.arms[i].at
+    if at.dist_sqr(arm.pos).to_f64() > ARM_REACH * ARM_REACH { return "Too far for the arm to reach." }
+    let .Some(c) = w.cell_at(arm.dim, at) else { return "That block has no inventory." }
+    let (first, end) = w.outlets(c)
+    if first == end { return "That block has no inventory." }
+    if from {
+        w.arms[i].src = .Some(at)
+        "Arm picks from the ${w.title(c)}"
+    } else {
+        w.arms[i].tgt = .Some(at)
+        "Arm places into the ${w.title(c)}"
+    }
+}
+
+// ---- desktop CNC ----
+
+fn page_cnc(w: Work, i: u64, tab: u32) -> ic_ui.Page {
+    let cnc = w.cncs[i]
+    let c = Cell { role: .Cnc, idx: i }
+    let p = ic_ui.Page.new(w.title(c))
+    p.tabs = ["Machine", "Program", "Wizard"]
+    p.tab = std.num.min(tab, 2)
+    if tab == 1 { return page_program(w, i, move p) }
+    if tab >= 2 { return wizard_view(w.t, cnc.kind, cnc.template, move p) }
+    let running = cnc.state == CNC_RUNNING
+    let ready = w.program_on(cnc.slots[1]) is .Some(_) || cnc.program.len() > 0
+    p.widgets.push(.Split { shares: [4, 5] })
+    p.grid("Stock, program card", 0, 2, w.shown_grid(c, 0, 2))
+    p.grid("Part", 3, 1, w.shown_grid(c, 3, 4))
+    p.widgets.push(.Inventory)
+    p.widgets.push(.Next)
+    p.row("Status", if running { "Cutting line ${cnc.line}" } else if cnc.state == CNC_DONE { "Done" } else { "Idle" }, if running { .Good } else { .Muted })
+    p.bar("Progress", cnc.progress_pm.to_i64(), 1000, .Accent)
+    if cnc.prog_name.len() > 0 { p.row("Program", cnc.prog_name, .Plain) }
+    if cnc.working.count > 0 { p.row("Cutting", material_name(cnc.material), .Plain) }
+    if cnc.message.len() > 0 { p.text(cnc.message, if cnc.message == "Done." { .Good } else { .Warn }) }
+    if running {
+        p.button(DO_RUN, 0, 0, "Stop")
+    } else {
+        p.button_if(DO_RUN, 0, 0, "Run", if !ready && cnc.draft.text.trim().len() > 0 { "Press Run on the Program tab, or save the program to a card" } else if !ready { "Put a program card in, or write a program" } else if cnc.slots[0].is_empty() { "Put stock in the Stock slot (a metal ingot or block)." } else { "" })
+    }
+    p.widgets.push(.End)
+    p
+}
+
+// The templates of this kind of machine, as rows of the wizard table.
+fn wizard_rows(t: Tables, kind: u8) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in 0..t.wiz_t.len() { if (t.wiz_t.text(r, 0) == "LATHE") == (kind == CNC_LATHE) { out.push(r) } }
+    out
+}
+
+// "key:label:default" for every setting of a template.
+fn wizard_settings(t: Tables, row: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let spec = t.wiz_t.text(row, 3).to_owned()
+    for one in split_list(spec) {
+        if one == "-" { continue }
+        let fields: Vec<str> = []
+        for part in one.split(":") { fields.push(part.clone()) }
+        out.push(fields)
+    }
+    out
+}
+
+/// The wizard for one kind of machine, at the machine or on a card in the hand.
+fn wizard_view(t: Tables, kind: u8, template: u32, move p: ic_ui.Page) -> ic_ui.Page {
+    let rows = wizard_rows(t, kind)
+    let chosen = std.num.min(template.to_u64(), rows.len() - 1)
+    let lines: Vec<ic_ui.Line> = []
+    for k in 0..rows.len() { lines.push(ic_ui.Line { a: k.to_i64(), cells: [t.wiz_t.text(rows[k], 1).to_owned()], chosen: k == chosen }) }
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.widgets.push(.List { verb: DO_CHOOSE, heads: ["Program wizard"], widths: [1], lines: lines, show: 8 })
+    p.widgets.push(.Next)
+    let settings = wizard_settings(t, rows[chosen])
+    // Each field has a number of its own, or they would share what is typed; Enter in any of them generates.
+    for k in 0..settings.len() {
+        p.heading(settings[k][1])
+        p.field(DO_SAVE, k.to_i64() + 1, settings[k][1], settings[k][2], 60)
+    }
+    if settings.len() == 0 { p.text("No settings - just generate.", .Muted) }
+    p.button(DO_SAVE, 1, 0, "Generate")
+    p.widgets.push(.End)
+    p
+}

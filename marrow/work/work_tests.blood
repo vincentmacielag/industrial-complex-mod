@@ -1,0 +1,2933 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn pos(x: i64, y: i64, z: i64) -> Pos {
+    Pos.new(x, y, z)
+}
+
+fn stack_of(work: Work, id: str, count: u32) -> Stack {
+    Stack.of(work.t.item(id), count)
+}
+
+fn item_id(work: Work, id: str) -> u32 {
+    work.t.item(id)
+}
+
+fn try_tables(root: str) -> Option<Tables> needs { std.sys.Fs } {
+    try {
+        Option.Some(Tables.load(root)?)
+    } catch {
+        std.sys.IoError {
+            ..
+        } => Option.None,
+        std.Malformed {
+            ..
+        } => Option.None,
+    }
+}
+
+// Work tests use real tables and oracle fixtures, plus property checks.
+pub fn test_tables() -> Tables needs { std.sys.Fs } {
+    match try_tables("ic/data") {
+        Option.Some(tables) => tables,
+        Option.None => try_tables("../../../ic/data") ?? {
+            assert false
+            Tables.load("nope") ?? test_tables()
+        },
+    }
+}
+
+pub fn new_work(seed: i64) -> Work needs { std.sys.Fs } {
+    let t = test_tables()
+    Work.new(move t, seed)
+}
+
+fn opt_has(option: Option<str>, needle: str) -> bool {
+    if option is .Some(value) {
+        value.contains(needle)
+    } else {
+        false
+    }
+}
+
+fn opt_eq(option: Option<str>, needle: str) -> bool {
+    if option is .Some(value) {
+        value == needle
+    } else {
+        false
+    }
+}
+
+fn ok_has(result: Result<str, str>, needle: str) -> bool {
+    match result {
+        Result.Ok(value) => value.contains(needle),
+        Result.Err(_) => false
+    }
+}
+
+fn ok_text(result: Result<str, str>) -> str {
+    match result {
+        Result.Ok(value) => value.clone(),
+        Result.Err(_) => ""
+    }
+}
+
+fn err_has(result: Result<str, str>, needle: str) -> bool {
+    match result {
+        Result.Ok(_) => false,
+        Result.Err(message) => message.contains(needle)
+    }
+}
+
+fn mach_at(work: Work, machine_id: str, job_name: str, seed: i64) -> Machine {
+    let machine = Machine.new(work.t, work.t.machine(machine_id), pos(0, 64, 0), 2, 0, seed)
+    machine.job = work.t.job(job_name) + 1
+    machine
+}
+
+/// Puts one down and gives its number among its kind.
+fn stand(mut w: Work, id: str, at: Pos, dim: i32) -> u64 {
+    let kind = w.t.machine(id)
+    w.put(Place { kind: kind, pos: at, face: 0, dim: dim }).idx
+}
+
+/// `n` ticks for everything within `r` blocks of a place.
+fn run_near(mut w: Work, dim: i32, at: Pos, r: i64, n: u64) {
+    for _i in 0..n {
+        w.tick({ d, p => d == dim && p.dist_sqr(at) <= r * r }, { _d, _p => true }, { _d, _p => true }, { _d, _p, _h => true }, { _t, _x, _z => 1.0 })
+        w.time += 1
+    }
+}
+
+fn click(verb: u32, a: i64, text: str) -> ic_ui.Action { ic_ui.Action { screen: 0, verb: verb, a: a, text: text.clone() } }
+
+fn bare() -> Hand { Hand { who: "1", key: 1, held: Stack.empty(), sneak: false } }
+
+fn holding(st: Stack) -> Hand { Hand { who: "1", key: 1, held: st, sneak: false } }
+
+fn run(mut w: Work, n: u64) { run_near(mut w, 0, pos(0, 64, 0), 100000, n) }
+
+fn tick_generators(mut w: Work) { for i in 0..w.gens.len() { tick_generator_at(mut w, i) } }
+
+fn gen_of(tables: Tables, machine_id: str) -> Generator {
+    Generator.new(tables, machine_id, pos(0, 64, 0), 1) ?? gen_default(0, pos(0, 64, 0))
+}
+
+test "multiblocks footprint rotation placement and break checks" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        let machine_def = w.t.machines[w.t.machine("cnc_lathe").to_u64()]
+        let origin = pos(0, 64, 0)
+        assert machine_def.w == 3 && machine_def.d == 2 && machine_def.h == 2
+        assert cell_pos(machine_def, origin, 2, 1, 0, 2) == pos(1, 64, -2)
+        assert cell_pos(machine_def, origin, 0, 1, 0, 2) == pos(-1, 64, 2)
+        assert cells(machine_def, origin, 2).len() == 12 && cell_index(machine_def, origin, 2, pos(1, 64, -1)) == 4
+        assert fit_message(machine_def).contains("3 wide x 2 deep x 2 tall")
+        assert can_fit(machine_def, origin, 2, { y => y >= 0 && y < 256 }, { _x, _y, _z => true })
+        assert !can_fit(machine_def, origin, 2, { y => y >= 0 && y < 256 },
+            { x, y, z => !(x == 2 && y == 64 && z == -1) })
+    }
+}
+
+test "everything that can stand is found at each of its blocks, and gives those and its contents back" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(2)
+        for kind in 0..w.t.machines.len().to_u32() {
+            let _ = w.put(Place { kind: kind, pos: pos(kind.to_i64() * 40, 64, 0), face: (kind % 4).to_u8(), dim: 1 })
+        }
+        let first = w.save()
+        for kind in 0..w.t.machines.len().to_u32() {
+            let def = w.t.machines[kind.to_u64()].clone()
+            let at = Place { kind: kind, pos: pos(kind.to_i64() * 40, 64, 0), face: (kind % 4).to_u8(), dim: 1 }
+            let room = cells(def, at.pos, at.face)
+            assert w.cell_at(0, at.pos) is .None
+            let .Some(c) = w.cell_at(1, room[room.len() - 1]) else { assert false; return }
+            assert c.role == def.role && w.place_of(c) == at
+            // Whatever a slot takes comes back out when it is taken away.
+            let given: u32 = 0
+            for i in 0..w.slot_count(c) {
+                for id in ["steel_ingot", "minecraft:coal", "crude_oil_barrel", "carbide_insert"] {
+                    let some = stack_of(w, id, 1)
+                    if w.slot(c, i).is_empty() && w.slot_room(c, i, some) > 0 {
+                        w.set_slot(c, i, some)
+                        given += 1
+                    }
+                }
+            }
+            assert def.role != .Store || given.to_u64() == def.slots
+            assert (w.look(1, at.pos) ?? "").starts_with(def.id)
+            let gone = w.take_down(c)
+            assert gone.blocks == room && w.cell_at(1, at.pos) is .None
+            let back: u32 = 0
+            for st in gone.drops { back += st.count }
+            assert back == given
+            let _ = w.put(at)
+        }
+        assert Work.load(move test_tables(), move first)?.machines.len() == w.machines.len()
+    }
+}
+
+test "job engine runs the manual lathe example and wear" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(3)
+        let job_index = w.t.job("shaft")
+        let m = mach_at(w, "manual_lathe", "shaft", 7)
+        assert m.job_of(w.t) == job_index
+        m.slots[0] = stack_of(w, "steel_ingot", 1)
+        m.slots[6] = stack_of(w, "carbide_insert", 1)
+        m.running = true
+        m.repeat = false
+        m.hand = 1
+        assert can_start(w.t, m, job_index) == ST_WORKING
+        assert std.f64.round(w.t.jobs[job_index.to_u64()].ticks.to_f64()
+            / speed_mult(w.t, m, job_index, 0)).to_u32() == 200
+        tick_machine(w.t, mut m, 0, false)
+        assert m.in_process && m.total == 200 && m.batch == 1
+        for i in 1..200 {
+            tick_machine(w.t, mut m, i.to_i64(), false)
+        }
+        assert m.progress == 199 && m.slots[10].is_empty()
+        tick_machine(w.t, mut m, 200, false)
+        assert !m.in_process && !m.running && m.status == ST_IDLE && m.parts_made == 1
+        assert m.cycle_no == 1 && m.slots[6].wear == 1
+        assert m.slots[10].id == item_id(w, "shaft") && m.slots[10].count == 1
+        assert m.slots[6].grade == -1 || m.slots[10].grade >= 0
+        let oxbow_brand = w.t.brands[5]
+        assert brand_batch_for(oxbow_brand, 1) == 1 && brand_batch_for(oxbow_brand, 2) == 3
+            && oxbow_brand.batch_mult > 1.0
+        let spindle_machine = mach_at(w, "manual_lathe", "shaft", 1)
+        spindle_machine.slots[7] = stack_of(w, "spindle_upgrade_2", 1)
+        let base_speed = speed_mult(w.t, m, job_index, 0)
+        let spindle_speed = speed_mult(w.t, spindle_machine, job_index, 0)
+        assert spindle_machine.spindle(w.t) == 2.0 && spindle_speed > base_speed * 1.9
+            && spindle_speed < base_speed * 2.1
+        assert w.t.jobs[job_index.to_u64()].insert_level == 1
+        for job_name in ["die_insert", "ground_plate", "hull_plate"] {
+            assert w.t.jobs[w.t.job(job_name).to_u64()].insert_level == 0
+        }
+    }
+}
+
+test "insert breaks after its durability and batches repeat" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(4)
+        let job_index = w.t.job("shaft")
+        let m = mach_at(w, "manual_lathe", "shaft", 3)
+        m.slots[6] = stack_of(w, "carbide_insert", 1)
+        for _k in 0..40 {
+            finish_cycle(mut m, w.t, job_index)
+        }
+        assert m.slots[6].is_empty()
+        let oxbow_machine = mach_at(w, "manual_lathe", "shaft", 5)
+        oxbow_machine.brand = w.t.brand("oxbow")
+        oxbow_machine.slots[0] = stack_of(w, "steel_ingot", 64)
+        oxbow_machine.slots[6] = stack_of(w, "carbide_insert", 1)
+        oxbow_machine.cycle_no = 2
+        assert batch_size(w.t, oxbow_machine, job_index) == 2
+    }
+}
+
+test "medicine gets a clean room grade and output fitting respects it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(5)
+        let job_index = w.t.job("painkillers")
+        let m = mach_at(w, "pharma_clean_room", "painkillers", 11)
+        finish_cycle(mut m, w.t, job_index)
+        assert w.t.jobs[job_index.to_u64()].kind == "PHARMA" && w.t.jobs[job_index.to_u64()].graded == false
+        assert m.slots[10].id == item_id(w, "painkillers") && m.slots[10].grade == 1 && m.last_grade == -1
+        assert fits_cycle(w.t, m, job_index, 1)
+        assert can_start(w.t, m, job_index) == ST_NO_INPUT
+        m.slots[0] = stack_of(w, "sealed_med_batch", 1)
+        m.slots[1] = stack_of(w, "aluminum_plate", 1)
+        assert can_start(w.t, m, job_index) == ST_WORKING
+        let shaft_job = w.t.job("shaft")
+        let lathe = mach_at(w, "manual_lathe", "shaft", 1)
+        lathe.slots[0] = stack_of(w, "steel_ingot", 1)
+        assert can_start(w.t, lathe, shaft_job) == ST_NO_INSERT
+        lathe.slots[6] = stack_of(w, "carbide_insert", 1)
+        assert can_start(w.t, lathe, shaft_job) == ST_WORKING
+    }
+}
+
+test "goods made with chips of the own fab carry the mark, a bought chip among them ends it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(5)
+        let job = w.t.job("circuit_board_smt")
+        assert w.t.chip_kind(item_id(w, "logic_chip")) == 2 && w.t.chip_kind(item_id(w, "motherboard")) == 1 && w.t.chip_kind(item_id(w, "circuit_board")) == 0
+        for (grade, mark) in [(1i8, ic_ui.OWN_CHIPS), (-1i8, 0u16)] {
+            let m = mach_at(w, "manual_lathe", "shaft", 11)
+            m.used.push(Stack { grade: grade, ..stack_of(w, "logic_chip", 1) })
+            finish_cycle(mut m, w.t, job)
+            assert m.slots[10].id == item_id(w, "circuit_board") && m.slots[10].wear == mark
+        }
+        // A board with the mark is one, a bought motherboard next to it is not.
+        let m = mach_at(w, "manual_lathe", "shaft", 11)
+        m.used.push(Stack { wear: ic_ui.OWN_CHIPS, ..stack_of(w, "circuit_board", 1) })
+        assert from_own_chips(w.t, m)
+        m.used.push(stack_of(w, "motherboard", 1))
+        assert !from_own_chips(w.t, m)
+    }
+}
+
+test "fab machines need grid power" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(6)
+        let job_index = w.t.job("sawn_wafer")
+        let m = mach_at(w, "wafer_line", "sawn_wafer", 12)
+        m.slots[0] = stack_of(w, "silicon_ingot", 1)
+        m.slots[1] = stack_of(w, "fab_chemicals", 1)
+        assert can_start(w.t, m, job_index) == ST_NO_POWER
+        m.powered = true
+        assert can_start(w.t, m, job_index) == ST_WORKING
+    }
+}
+
+test "a machine with a feeder stocks itself from what stands beside it and hands its parts over" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(7)
+        let job_index = w.t.job("shaft")
+        let m = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let bin = stand(mut w, "part_bin", pos(1, 64, 0), 0)
+        w.machines[m].job = job_index + 1
+        w.containers[bin].items[0] = stack_of(w, "steel_ingot", 64)
+        w.containers[bin].items[1] = stack_of(w, "carbide_insert", 1)
+        w.containers[bin].items[2] = stack_of(w, "minecraft:coal", 3)
+        run(mut w, 40)
+        assert w.machines[m].slots[0].is_empty()
+        w.machines[m].slots[7] = stack_of(w, "automation_module", 1)
+        run(mut w, 40)
+        let steel = w.t.jobs[job_index.to_u64()].inputs[0].count
+        assert count_input(w.t, w.machines[m], w.t.jobs[job_index.to_u64()].inputs[0]) == steel * 4
+        assert w.machines[m].slots[6].id == item_id(w, "carbide_insert") && w.containers[bin].items[2].count == 3
+        w.machines[m].slots[10] = stack_of(w, "shaft", 2)
+        run(mut w, 20)
+        assert w.machines[m].slots[10].is_empty() && w.containers[bin].items[1] .same(stack_of(w, "shaft", 1))
+        // Belts and arms go further than the feeder: to eight cycles, and never into slots another ingredient needs.
+        assert short_of(w.t, w.machines[m], stack_of(w, "steel_ingot", 1), 8) == steel * 4
+        assert w.takes(Cell { role: .Machine, idx: m }, stack_of(w, "minecraft:coal", 1), 0.0) == 0
+        // Another part needs a better insert: it is changed for the one in the store, but not while the old one cuts.
+        w.machines[m].job = w.t.job("nozzle") + 1
+        w.machines[m].in_process = true
+        w.containers[bin].items[5] = stack_of(w, "cbn_insert", 1)
+        let beside = Cell { role: .Store, idx: bin }
+        feed_from(mut w, m, beside)
+        assert w.machines[m].slots[6].id == item_id(w, "carbide_insert")
+        w.machines[m].in_process = false
+        feed_from(mut w, m, beside)
+        assert w.machines[m].slots[6].id == item_id(w, "cbn_insert") && held(w, bin, "carbide_insert") == 1 && held(w, bin, "cbn_insert") == 0
+    }
+}
+
+test "parts of another grade join a stack when no slot is left, and the stack counts as the worse grade" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(7)
+        let m = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let me = Cell { role: .Machine, idx: m }
+        w.machines[m].job = w.t.job("nozzle") + 1
+        for k in 1..12 { w.machines[m].slots[stock_slot(k)] = stack_of(w, "minecraft:coal", 1) }
+        w.machines[m].slots[stock_slot(0)] = Stack { grade: 0, inspected: true, ..stack_of(w, "inconel_ingot", 1) }
+        let poor = Stack { grade: 2, ..stack_of(w, "inconel_ingot", 9) }
+        assert w.give(me, poor, 0.0).count == 7
+        let mixed = w.machines[m].slots[stock_slot(0)]
+        assert mixed.count == 3 && mixed.grade == 2 && !mixed.inspected && w.takes(me, poor, 0.0) == 0
+        // The last free slot is kept for the ingredient that is not here at all.
+        let two: Option<u64> = .None
+        for j in 0..w.t.jobs.len() {
+            let inputs = w.t.jobs[j].inputs
+            if two is .None && inputs.len() == 2 && inputs[0].count > 1 && !inputs[0].inspected && !inputs[1].alts.contains(inputs[0].alts[0])
+                && !inputs[0].alts.contains(item_id(w, "minecraft:coal")) && !inputs[1].alts.contains(item_id(w, "minecraft:coal")) { two = .Some(j) }
+        }
+        assert two is .Some(_)
+        let j = two ?? 0
+        w.machines[m].job = j.to_u32() + 1
+        let good = Stack { grade: 0, ..Stack.of(w.t.jobs[j].inputs[0].alts[0], 1) }
+        w.machines[m].slots[stock_slot(0)] = good
+        w.machines[m].slots[stock_slot(1)] = Stack.empty()
+        assert w.give(me, Stack { grade: 1, ..good }, 0.0).is_empty()
+        assert w.machines[m].slots[stock_slot(0)].count == 2 && w.machines[m].slots[stock_slot(1)].is_empty()
+    }
+}
+
+test "a line of belts and an arm carries stock from a store into a machine" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(7)
+        let from = stand(mut w, "part_bin", pos(0, 64, 0), 0)
+        w.containers[from].items[5] = stack_of(w, "steel_ingot", 10)
+        let kind = w.t.machine("conveyor_belt")
+        for x in 1i64..4 { let _ = w.put(Place { kind: kind, pos: pos(x, 64, 0), face: 1, dim: 0 }) }
+        let to = stand(mut w, "part_bin", pos(4, 64, 0), 0)
+        run(mut w, 60)
+        let seen: u32 = 0
+        for b in w.belts { for tray in b.items { assert tray.stack.count <= TRAY; seen += tray.stack.count } }
+        assert seen > 0 && seen + w.containers[from].items[5].count + w.containers[to].items[0].count == 10
+        run(mut w, 200)
+        assert w.containers[to].items[0].count == 10 && w.containers[from].items[5].is_empty()
+        // At the open end of a belt things fall off, unless there is a wall.
+        let _ = w.take_down(Cell { role: .Store, idx: to })
+        let end = Cell { role: .Belt, idx: 2 }
+        assert w.give(end, stack_of(w, "shaft", 3), 0.0).is_empty()
+        run(mut w, 40)
+        assert w.dropped.len() == 1 && w.dropped[0].pos == pos(4, 64, 0) && w.dropped[0].stack.count == 3
+
+        let m = stand(mut w, "manual_lathe", pos(10, 64, 0), 0)
+        w.machines[m].job = w.t.job("shaft") + 1
+        let store = stand(mut w, "part_bin", pos(14, 64, 3), 0)
+        w.containers[store].items[0] = stack_of(w, "minecraft:coal", 9)
+        w.containers[store].items[1] = stack_of(w, "steel_ingot", 64)
+        let arm = Cell { role: .Arm, idx: stand(mut w, "robot_arm", pos(12, 64, 2), 0) }
+        assert w.page(arm, 0).value("Status") == "Choose where it takes from"
+        assert w.arm_choices(arm.idx).len() == 2
+        assert w.act(arm, click(DO_FROM, near_code(pos(12, 64, 2), pos(14, 64, 3)), "")) == "Arm picks from the Part Bin"
+        assert w.act(arm, click(DO_TO, near_code(pos(12, 64, 2), pos(10, 65, 0)), "")) == "Arm places into the Manual Lathe"
+        assert w.act(arm, click(DO_TO, near_code(pos(12, 64, 2), pos(12, 64, 3)), "")) == "That block has no inventory."
+        run(mut w, 100)
+        assert w.containers[store].items[0].count == 9 && w.machines[m].slots[0].id == item_id(w, "steel_ingot")
+        let per = w.t.jobs[w.t.job("shaft").to_u64()].inputs[0].count
+        run(mut w, 400)
+        assert w.machines[m].slots[0].count == per * 8 && w.containers[store].items[1].count == 64 - per * 8
+        assert w.page(arm, 0).value("Status") == "No room or no use for it at the target"
+    }
+}
+
+test "smelting crucible steel and grid mode" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(8)
+        let iron = item_id(w, "minecraft:iron_ingot")
+        let coal = item_id(w, "minecraft:coal")
+        let steel = item_id(w, "steel_ingot")
+        let s = Smelter.new(0)
+        s.slots[0] = Stack.of(iron, 1)
+        s.slots[3] = Stack.of(coal, 1)
+        for i in 0..200 {
+            tick_smelter(w.t, mut s, i.to_i64())
+        }
+        assert s.slots[4].id == steel && s.slots[4].count == 1 && s.heat == 1380
+        assert !s.running && s.units == 0
+        let empty = Smelter.new(0)
+        for i in 0..20 {
+            tick_smelter(w.t, mut empty, i.to_i64())
+        }
+        assert !empty.running && empty.active == -1 && empty.units == 0
+        let grid_smelter = Smelter.new(0)
+        grid_smelter.grid = true
+        grid_smelter.slots[0] = Stack.of(iron, 1)
+        for i in 0..200 {
+            tick_smelter(w.t, mut grid_smelter, i.to_i64())
+        }
+        assert grid_smelter.slots[4].id == steel && grid_smelter.heat == 0 && grid_smelter.heat_max == 1600
+        let origin = pos(40, 64, 0)
+        assert stand(mut w, "crucible_furnace", origin, 2) == 0 && stand(mut w, "crucible_furnace", pos(200, 64, 0), 0) == 1
+        w.smelters[0].slots[0] = Stack.of(iron, 2)
+        w.smelters[0].slots[3] = Stack.of(coal, 1)
+        run_near(mut w, 2, origin, 16, 12)
+        assert w.smelters[0].units == 2 && w.smelters[0].running && w.smelters[1].check == 0
+        let page = page_smelter(w, 0, 0)
+        assert page.title == "Crucible Furnace" && page.value("Recipe") == "Steel Ingot"
+        assert listed(page, "Steel Ingot").len() == 1 && listed(page_smelter(w, 0, 1), "Bauxite").len() == 1
+        // What left a machine is listed under its own parts, with the machine that makes it now.
+        let bay = page_machine(w, stand(mut w, "assembly_bay", pos(300, 64, 0), 0))
+        assert listed(bay, "Fighter Jet")[0].starts_with("Fighter Jet Made elsewhere: ") && listed(bay, "Heavy Revolver").len() == 1
+        assert bay.widgets.any({ x => x is .Field { verb, .. } && verb == ic_ui.VERB_FIND })
+        let store = Cell { role: .Store, idx: stand(mut w, "part_bin", pos(310, 64, 0), 0) }
+        w.containers[store.idx].items[3] = Stack.of(coal, 5)
+        assert w.page(store, 0).value("Used").starts_with("1 of ")
+    }
+}
+
+test "cnc parser, stock removal and result encoding" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(9)
+        let lathe_head = "(STOCK D20 L30)\n(T1 OD TURNING NOSE R0.4)\nG21 G18 G90 G7\nT0101 M3\n"
+        let lathe_tail = "G0 X22 Z2\nG1 X10 Z2 F0.2\nG1 X10 Z-10\nG0 X22\nM5 M30\n"
+        let s = Sim.new(w.t, CNC_LATHE, "${lathe_head}${lathe_tail}")
+        assert s.errors.len() == 0 && s.warnings.len() == 0 && s.total > 10.0
+        s.step(1000.0)
+        let enc = encode_lathe(s.lathe)
+        let dec = match decode_lathe(enc) {
+            Result.Ok(decoded) => decoded,
+            Result.Err(_) => LatheProfile.new(0.0, 1.0),
+        }
+        assert s.done() && s.lathe.outer[20] < 10.0 && enc.len() == 206
+        assert dec.outer[20] < 10.0
+        let mill_head = "(STOCK X40 Y40 Z10 ORIGIN CENTER)\n(T1 D6.0 FLAT 6 mm endmill)\nG21 G17 G90\n"
+        let mill_tail = "T1 M3\nG0 X0 Y0\nG1 Z-1 F100\nG1 X5 Y0\nG1 X5 Y5\nG0 Z5\nM5 M30\n"
+        let mill_sim = Sim.new(w.t, CNC_MILL, "${mill_head}${mill_tail}")
+        mill_sim.step(1000.0)
+        let mdec = match decode_mill(encode_mill(mill_sim.mill)) {
+            Result.Ok(decoded) => decoded,
+            Result.Err(_) => MillField.new(1.0, 1.0, 1.0),
+        }
+        assert mill_sim.errors.len() == 0 && mill_sim.done() && mdec.top[32 * 64 + 32] < 10.0
+        // A boring bar wants a hole to start in.
+        let bore = "T0202 M3\nG0 X5 Z2\nG1 X5 Z-5 F0.2\nG0 Z5\nM5 M30\n"
+        for (drill, warns) in [("", true), ("T0101 M3\nG0 X0 Z2\nG1 Z-8 F0.1\nG0 Z5\n", false)] {
+            let hole = Sim.new(w.t, CNC_LATHE, "(STOCK D20 L30)\n(T1 D8.0 DRILL)\n(T2 BORING BAR NOSE R0.4)\nG21 G18 G90 G7\n${drill}${bore}")
+            hole.step(1000.0)
+            assert hole.errors.len() == 0 && hole.warnings.contains("Boring bar T2 cutting solid material (no pilot hole drilled)") == warns
+        }
+        let bad = Sim.new(w.t, CNC_LATHE, "(STOCK D20 L30)\nG0 X10 A5 Y#1\nM7\nG1 X5 Z-1\n")
+        assert bad.warnings.len() > 0
+        let rot = Sim.new(w.t, CNC_LATHE, "(STOCK D20 L30)\nG0 X10 A5\nG1 X5 Z-1\nM30\n")
+        assert rot.warnings.contains("L2: rotary axes A/B/C are ignored")
+        let rot_c = Sim.new(w.t, CNC_LATHE, "(STOCK D20 L30)\nG0 X10 C5\nG1 X5 Z-1\nM30\n")
+        assert !rot_c.warnings.contains("L2: rotary axes A/B/C are ignored")
+        let rot2 = Sim.new(w.t, CNC_MILL, "(STOCK X20 Y20 Z10)\nG0 X10 A5\nG0 Z2\n")
+        assert rot2.warnings.contains("L2: rotary axes A/B/C are ignored")
+    }
+}
+
+test "desktop cnc checks, run and stop" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(10)
+        let live: Option<Sim> = .None
+        let parts: Vec<PartData> = []
+        let c = DesktopCnc.new(Place { kind: 0, pos: pos(0, 64, 0), face: 0, dim: 0 }, CNC_LATHE)
+        c.slots[0] = stack_of(w, "steel_ingot", 2)
+        let start_message = c.start(w.t, mut live, "   ", "p", 0)
+        assert opt_eq(start_message, "No program loaded. Put a program card or book in, or use the editor.")
+        assert opt_has(c.start(w.t, mut live, "(STOCK X20 Y20 Z10)\nG0 Z5", "p", 0), "This program is for a mill")
+        assert opt_has(c.start(w.t, mut live, "(STOCK D20 L30)\nG21 G90", "p", 0), "no moves")
+        let prog = "(STOCK D20 L30)\nT0101 M3\nG0 X22 Z2\nG1 X10 Z2 F0.2\nG1 X10 Z-10\nG0 X22\nM5 M30\n"
+        assert c.start(w.t, mut live, prog, "Pawn", 0) is .None && c.state == CNC_RUNNING
+        assert c.working.count == 1 && c.slots[0].count == 1
+        assert opt_eq(c.start(w.t, mut live, prog, "Pawn", 0), "Already running. Press Stop first.")
+        for _i in 0..2500 {
+            tick_cnc(w.t, mut c, mut live, mut parts)
+        }
+        assert c.state == CNC_DONE && c.slots[3].id == item_id(w, "machined_part")
+        assert c.slots[3].wear == 1 && parts[0].name == "Pawn" && parts[0].material == "steel" && parts[0].result == c.result
+        assert c.message.starts_with("Done.")
+        c.slots[3] = Stack.empty()
+        c.state = CNC_RUNNING
+        c.program = prog
+        c.served = 0.0
+        c.working = stack_of(w, "steel_ingot", 1)
+        c.stop(mut live)
+        assert c.slots[0].count == 2
+    }
+}
+
+test "a program is made with the wizard, changed, kept on a card and cut on another machine" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(10)
+        let c = Cell { role: .Cnc, idx: stand(mut w, "desktop_cnc_lathe", pos(0, 64, 0), 0) }
+        assert w.act(c, click(DO_RUN, 0, "")).starts_with("No program loaded")
+        let _ = w.act(c, click(DO_CHOOSE, 2, ""))
+        assert w.act(c, click(DO_SAVE, 1, "30")) == "Wizard program generated"
+        let made = w.cncs[0].draft.text.clone()
+        let first = w.stamp(0)
+        run(mut w, 200)
+        assert made.contains("STOCK D32 L") && w.cncs[0].checked.starts_with("No errors")
+        assert w.previews[0].note.ends_with("mm long") && w.previews[0].result.contains(shade(1.0)) && w.previews[0].path.contains(SHOT_CUT)
+        // Nothing a player writes is an error in the original, only a warning.
+        assert w.act(c, click(DO_CODE, 0, "G1 X[1+2]\n$made")) == "" && w.stamp(0) == first
+        run(mut w, 1)
+        assert w.cncs[0].checked.contains("warning") && w.previews[0].result.len() == 0
+        assert w.previews[0].marks[0].line == 1 && w.previews[0].marks[0].text.contains("not supported") && w.previews[0].marks[0].tone == .Warn
+        let _ = w.act(c, click(DO_CODE, 0, made))
+        run(mut w, 200)
+        assert w.cncs[0].draft.text == made && w.cncs[0].checked.starts_with("No errors")
+        assert w.act(c, click(DO_CODE, 0, "x".repeat(MAX_PROGRAM + 1))).starts_with("Program too long") && w.cncs[0].draft.text == made
+        assert w.act(c, click(DO_SAVE, 0, "My knob")).starts_with("Saved")
+        let card = w.slot(c, 1)
+        assert card.wear == 1 && w.page(c, 1).tab == 1
+
+        let other = Cell { role: .Cnc, idx: stand(mut w, "desktop_cnc_lathe", pos(2, 64, 0), 0) }
+        assert w.slot_room(other, 1, card) == 1 && w.slot_room(other, 1, stack_of(w, "steel_ingot", 1)) == 0
+        // The game's own iron and copper are stock too, its gold is not.
+        for (id, n) in [("minecraft:iron_ingot", 64u32), ("minecraft:copper_block", 64), ("minecraft:raw_gold", 0)] { assert w.slot_room(other, 0, stack_of(w, id, 1)) == n }
+        w.set_slot(other, 1, card)
+        w.set_slot(other, 0, stack_of(w, "aluminum_ingot", 2))
+        assert w.act(other, click(DO_RUN, 0, "")) == ""
+        run(mut w, 100)
+        assert w.page(other, 0).value("Program") == "My knob" && w.cncs[1].progress_pm > 0
+        // A save in the middle of a cut goes on where it was.
+        let again = Work.load(move test_tables(), w.save())?
+        run(mut w, 2000)
+        run(mut again, 2000)
+        assert w.slot(other, 3).wear == 1 && w.parts[0].material == "aluminum" && w.parts[0].name == "My knob"
+        assert again.slot(other, 3) .same(w.slot(other, 3)) && again.parts == w.parts
+    }
+}
+
+test "a card in the hand is written, checked and kept without a machine" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(10)
+        let c = CardEditor.new(.None, 7)
+        assert c.page(w.t, 0).value("Machine") == "Lathe" && c.act(w.t, click(DO_SWITCH, 0, "")) == ""
+        assert c.act(w.t, click(DO_CODE, 0, "(STOCK X60 Y40 Z20)\nG21 G90\nT1 M6\nS3000 M3\nG0 X10 Y10 Z5\nG1 Z-4 F200\nG1 X50 F400\nG0 Z5\nM30")) == ""
+        for _i in 0..200 { c.step(w.t) }
+        assert c.page(w.t, 0).value("Check") == "No errors" && c.page(w.t, 0).value("Machine") == "Mill" && c.seen.note == "deepest cut 4.0 mm"
+        assert c.act(w.t, click(DO_CODE, 0, "x".repeat(MAX_PROGRAM + 1))).starts_with("Program too long")
+        // The wizard is there without a machine too, for the kind the program is for, and each setting is a field of its own.
+        let stamp = c.stamp
+        let hand = CardEditor.new(.None, 9)
+        assert hand.act(w.t, click(DO_CHOOSE, 4, "")) == "" && hand.page(w.t, 1).tabs == ["Program", "Wizard"]
+        let fields: Vec<i64> = []
+        for f in hand.page(w.t, 1).widgets { if f is .Field { a, .. } { fields.push(a) } }
+        assert fields == [1, 2, 3]
+        assert hand.act(w.t, click(DO_SAVE, 1, "30\n20\n")) == "Wizard program generated" && hand.draft.text == wizard_ring(30.0, 20.0, 8.0) && hand.draft.name == "program"
+        assert hand.stamp != 9 && !is_generate(click(DO_SAVE, 0, "")) && c.stamp == stamp
+        for _i in 0..200 { hand.step(w.t) }
+        assert hand.page(w.t, 0).value("Check").starts_with("No errors")
+        assert c.page(w.t, 1).widgets.any({ x => x is .List { lines, .. } && lines[0].cells[0] == w.t.wiz_t.text(wizard_rows(w.t, CNC_MILL)[0], 1).to_owned() })
+        let .Some(card) = w.write_card(c.named(" Slot ")) else {
+            assert false
+            return
+        }
+        assert card.wear == 1
+        let .Some(kept) = w.program_on(card) else {
+            assert false
+            return
+        }
+        assert kept.name == "Slot" && kept.kind == CNC_MILL && kept.text.ends_with("M30")
+        // Opened again it shows what is on it.
+        assert CardEditor.new(.Some(kept.clone()), 8).draft.name == "Slot"
+    }
+}
+
+test "wizard templates all generate and simulate" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(11)
+        let lathe_names = ["Chess pawn", "Chess rook", "Knob", "Stepped shaft", "Ring", "Bullet", "Rocket"]
+        let mill_names = ["Engrave text", "Rect pocket", "Star pocket", "Gear", "Nameplate"]
+        let no_params: Vec<Param> = []
+        for template_name in lathe_names {
+            let result = wizard_generate(w.t, template_name, no_params)
+            assert ok_has(result, "STOCK D") && Sim.new(w.t, CNC_LATHE, ok_text(result)).errors.len() == 0
+        }
+        for template_name in mill_names {
+            let result = wizard_generate(w.t, template_name, no_params)
+            assert ok_has(result, "STOCK X") && Sim.new(w.t, CNC_MILL, ok_text(result)).errors.len() == 0
+        }
+        assert ok_has(wizard_generate(w.t, "Ring", no_params), "(T3 DRILL D6)")
+        assert err_has(wizard_generate(w.t, "Unknown", no_params), "unknown template")
+        let dia: Vec<Param> = [Param { key: "dia", value: "30" }]
+        assert ok_has(wizard_generate(w.t, "Knob", dia), "STOCK D32 L")
+    }
+}
+
+test "power generators fuel range lights and switches" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(12)
+        let portable_generator = gen_of(w.t, "gen_portable")
+        assert portable_generator.def == 0 && gen_add_fuel(mut portable_generator, w.t, stack_of(w, "minecraft:coal",
+            1)) == 1
+        assert portable_generator.fuel == 3200
+        assert stand(mut w, "gen_portable", pos(0, 64, 0), 0) == 0 && stand(mut w, "gen_portable", pos(100, 64, 0), 0) == 1
+        w.gens[0].fuel = 1000
+        w.gens[1].fuel = 500
+        run_near(mut w, 0, pos(0, 64, 0), 16, 1)
+        assert w.gens[0].running && w.gens[0].fuel == 999 && w.gens[1].fuel == 500
+        let _ = stand(mut w, "light_panel", pos(10, 64, 0), 0)
+        let _ = stand(mut w, "light_tube", pos(20, 64, 0), 0)
+        power_sync(mut w)
+        let recomputes_before = w.power_recomputes
+        power_sync(mut w)
+        assert w.lights[0].lit && !w.lights[1].lit && w.power_recomputes == recomputes_before
+        assert w.look(0, pos(10, 64, 0)) == .Some("light_panel[alt=false,facing=north,lit=true,off=false]")
+        w.turn_tube(Cell { role: .Light, idx: 0 }, true)
+        w.turn_tube(Cell { role: .Light, idx: 1 }, true)
+        assert !w.lights[0].alt && w.lights[1].alt
+        let page = page_generator(w, 0)
+        assert page.title == "Portable Generator" && page.value("State") == "Running" && page.value("Powering") == "1 light now"
+        assert w.take_down(Cell { role: .Generator, idx: 0 }).blocks.len() == 1 && w.gens.len() == 1
+        power_sync(mut w)
+        assert !w.lights[0].lit
+        let civic = stand(mut w, "light_wall", pos(5, 64, 0), 0)
+        w.lights[civic].civic = true
+        let switch = Cell { role: .Switch, idx: stand(mut w, "light_switch", pos(0, 64, 0), 0) }
+        power_sync(mut w)
+        assert w.lights[civic].lit
+        w.stale = []
+        assert w.touch(switch, bare()).said == "Switch OFF: 2 lights" && w.stale.len() == 3
+        power_sync(mut w)
+        assert !w.lights[civic].lit && w.lights[0].off && w.lights[civic].off && !w.lights[1].off
+        assert w.look(0, pos(0, 64, 0)) == .Some("light_switch[facing=north,on=false]")
+        assert w.touch(switch, bare()).said == "Switch ON: 2 lights"
+    }
+}
+
+test "street lights burn at night only and change by themselves at dusk" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(12)
+        let _ = stand(mut w, "street_light", pos(5, 64, 0), 0)
+        w.lights[0].civic = true
+        assert w.day_time == 0 && !light_wants(w, w.lights[0])
+        assert w.look(0, pos(5, 64, 0)) == .Some("street_light[facing=north,lit=false,off=false,part=base]")
+        assert w.look(0, pos(5, 70, 0)) == .Some("street_light[facing=north,lit=false,off=false,part=head]")
+        let changes: u32 = 0
+        for _i in 0..24000 {
+            w.day_time += 1
+            let was = w.lights[0].lit
+            power_sync(mut w)
+            assert w.lights[0].lit == ic_core.is_night(ic_core.tod(w.day_time))
+            if w.lights[0].lit != was {
+                changes += 1
+            }
+        }
+        assert changes == 2
+    }
+}
+
+test "a generator is filled, watered and poured into from the hand" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(12)
+        let steam = Cell { role: .Generator, idx: stand(mut w, "gen_steam", pos(0, 64, 0), 0) }
+        assert w.touch(steam, bare()).then == .Open && w.page(steam, 0).value("State") == "Needs fuel and water"
+        let coal = w.touch(steam, holding(stack_of(w, "minecraft:coal", 20)))
+        assert coal.then == .Done && coal.take == 15 && coal.said == "Added 15 to the Steam Turbine: 1 h 0 min of fuel."
+        assert w.page(steam, 0).value("State") == "Needs water (bucket)"
+        let water = w.touch(steam, holding(stack_of(w, "minecraft:water_bucket", 1)))
+        assert water.take == 1 && water.back.id == item_id(w, "minecraft:bucket") && w.gens[0].water == 12000
+        run(mut w, 1)
+        assert w.gens[0].running && w.page(steam, 0).value("State") == "Running"
+        let can = Stack { wear: 20, ..stack_of(w, "jerrycan", 1) }
+        assert w.touch(steam, holding(can)).said == "The tank is full."
+        w.gens[0].fuel = 72000 - 900 * 5
+        let poured = w.touch(steam, holding(can))
+        assert poured.take == 1 && poured.back.wear == 15 && w.gens[0].fuel == 72000
+        let wind = Cell { role: .Generator, idx: stand(mut w, "gen_wind", pos(40, 64, 0), 0) }
+        assert w.touch(wind, holding(stack_of(w, "minecraft:coal", 1))).then == .Open
+        // Under a roof a wind turbine stands still.
+        w.tick({ _d, _p => true }, { _d, _p => true }, { _d, _p => false }, { _d, _p, _h => true }, { _t, _x, _z => 1.0 })
+        assert !w.gens[1].running && w.page(wind, 0).value("State") == "No open sky above, or a thunderstorm"
+        let tank = Cell { role: .Tank, idx: stand(mut w, "storage_tank", pos(60, 64, 0), 0) }
+        assert w.touch(tank, holding(stack_of(w, "fuel_barrel", 16))).take == 16 && w.tanks[0].amount == 16
+        assert w.touch(tank, holding(stack_of(w, "crude_oil_barrel", 16))).take == 0
+    }
+}
+
+/// One tick in which a room for a machine of 3 blocks each way is clean or not.
+fn room_tick(mut w: Work, clean: bool) {
+    w.tick({ _d, _p => true }, { _d, _p => true }, { _d, _p => true }, { _d, p, far => clean && far == p.offset(-2, 2, 2) }, { _t, _x, _z => 1.0 })
+    w.time += 1
+}
+
+test "a clean room machine waits for its room, which is looked at every 5 seconds and only when it could start" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(5)
+        let i = stand(mut w, "pharma_reactor", pos(0, 64, 0), 0)
+        let blend = w.t.job("lab_powder_blend")
+        w.machines[i].slots[0] = stack_of(w, "formula_drum", 2)
+        w.time = 1000
+        room_tick(mut w, false)
+        assert w.machines[i].clean_at < 0
+        w.machines[i].job = blend + 1
+        w.machines[i].running = true
+        for _i in 0..50 { room_tick(mut w, false) }
+        assert w.machines[i].status == ST_NOT_CLEAN && !w.machines[i].in_process
+        let seen = w.machines[i].clean_at
+        for _i in 0..40 { room_tick(mut w, true) }
+        assert w.machines[i].status == ST_NOT_CLEAN && w.machines[i].clean_at == seen
+        for _i in 0..20 { room_tick(mut w, true) }
+        assert w.machines[i].in_process && w.machines[i].clean_at == seen + 100
+        // A cycle that began in a clean room ends in any.
+        for _i in 0..500 { room_tick(mut w, false) }
+        assert w.machines[i].status == ST_NOT_CLEAN && w.machines[i].slots[10].count == 2
+    }
+}
+
+test "what is packed and what the QC lab tested is told once, with its count and grade" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(5)
+        let line = stand(mut w, "pharma_blister_line", pos(0, 64, 0), 0)
+        let lab = stand(mut w, "pharma_qc_lab", pos(20, 64, 0), 0)
+        w.machines[line].slots[0] = stack_of(w, "coated_tablet_lot", 1)
+        w.machines[line].slots[1] = stack_of(w, "pack_stock", 1)
+        w.machines[line].job = w.t.job("lab_pack_allergy_tablets") + 1
+        w.machines[lab].slots[0] = stack_of(w, "allergy_tablets_unreleased", 8)
+        w.machines[lab].job = w.t.job("lab_release_allergy_tablets") + 1
+        for i in [line, lab] { w.machines[i].running = true }
+        for _i in 0..500 {
+            for i in [line, lab] {
+                w.machines[i].powered = true
+                w.machines[i].power_at = w.time
+            }
+            run(mut w, 1)
+        }
+        assert w.lab_runs.len() == 2
+        for r in w.lab_runs {
+            assert w.t.jobs[r.job.to_u64()].lot == "allergy_tablets" && r.count == 8
+            assert if r.pos.x == 0 { r.grade == -1 } else { r.grade >= 0 && r.grade <= 2 }
+        }
+        assert w.owner_at(0, pos(0, 64, 0)) == 0
+        w.belongs(0, pos(0, 64, 0), 77)
+        assert w.owner_at(0, pos(0, 64, 0)) == 77
+    }
+}
+
+test "arc furnace melts on the grid without fuel, the crucible never does" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(12)
+        let _ = stand(mut w, "gen_wind", pos(0, 64, 0), 0)
+        let _ = stand(mut w, "electric_arc_furnace", pos(10, 64, 0), 0)
+        let _ = stand(mut w, "crucible_furnace", pos(20, 64, 0), 0)
+        for i in 0..2 {
+            for r in 0..w.t.smelts.len() {
+                if w.t.smelts[r].kind == w.smelters[i].kind && w.t.smelts[r].research.len() == 0 {
+                    for k in 0..w.t.smelts[r].inputs.len() {
+                        let inp = w.t.smelts[r].inputs[k]
+                        w.smelters[i].slots[k] = Stack.of(inp.alts[0], inp.count)
+                    }
+                    break
+                }
+            }
+        }
+        run(mut w, 11)
+        assert w.smelters[0].grid && w.smelters[0].running && w.smelters[0].heat == 0
+        assert !w.smelters[1].grid && !w.smelters[1].running
+    }
+}
+
+test "solar batteries wind and wear service" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(13)
+        let solar_generator = gen_of(w.t, "gen_solar")
+        solar_generator.timer = ((pos_hash(0, 64, 0) & 31) - 1).to_u16()
+        w.gens.push(solar_generator)
+        let _ = stand(mut w, "battery_bank", pos(0, 66, 0), 0)
+        for i in 0..120 {
+            w.time = i.to_i64()
+            tick_generators(mut w)
+        }
+        assert w.gens[0].batteries == 1 && w.gens[0].charge > 0 && w.gens[0].running
+        w.day_time = 18000
+        let charge_before = w.gens[0].charge
+        tick_generators(mut w)
+        assert w.gens[0].charge == charge_before - 1
+        let wind_work = Work.new(move test_tables(), 14)
+        let wind_generator = gen_of(wind_work.t, "gen_wind")
+        wind_generator.timer = 1
+        wind_work.gens.push(wind_generator)
+        wind_work.thundering = true
+        tick_generators(mut wind_work)
+        assert !wind_work.gens[0].running
+        wind_work.thundering = false
+        tick_generators(mut wind_work)
+        assert wind_work.gens[0].running
+        w.t.wear_on = true
+        w.t.service_ticks = 5
+        let diesel_generator = gen_of(w.t, "gen_diesel")
+        diesel_generator.fuel = 100
+        diesel_generator.timer = 1
+        assert opt_has(gen_service(w.t, mut diesel_generator, item_id(w, "fuel_barrel")), "takes a ")
+        diesel_generator.service_ticks = 1000
+        assert opt_has(gen_service(w.t, mut diesel_generator, item_id(w, "service_kit_s")), "just serviced")
+        diesel_generator.service_ticks = 2000
+        assert gen_service(w.t, mut diesel_generator, item_id(w, "service_kit_s")) == Option.Some("")
+        assert diesel_generator.service_ticks == 0
+        w.gens.clear()
+        diesel_generator.service_ticks = 4
+        w.gens.push(diesel_generator)
+        tick_generators(mut w)
+        assert w.gens[0].service_ticks == 5
+        tick_generators(mut w)
+        assert w.gens[0].service_ticks == 6 && w.gens[0].fuel == 96
+    }
+}
+
+test "substations blackouts sabotage and town power accounts" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(15)
+        let panel = pos(0, 64, 0)
+        // One that somebody put up themselves is on no grid.
+        let bought = Cell { role: .Panel, idx: stand(mut w, "substation_panel", panel, 0) }
+        assert !blackout(mut w, panel, 0, "the substation was blown up") && w.take_down(bought).blocks == [panel] && w.subs.is_empty() && w.notices.is_empty()
+        w.map_substation(panel, "tarnfell")
+        let sub = Cell { role: .Panel, idx: 0 }
+        assert town_grid_on(w, pos(1, 64, 0), "tarnfell")
+        let sneak = Hand { who: "p1", held: Stack.empty(), sneak: true }
+        assert w.touch(sub, sneak).said.starts_with("Sabotaging") && w.sabs.len() == 1
+        // Walking off ends it.
+        w.time = 10
+        assert sabotage_tick(mut w, { _who => .Some((0, pos(5, 64, 0))) }).is_empty()
+        assert w.sabs.len() == 0 && w.notices[0].text == "Sabotage interrupted."
+        w.time = 0
+        let _ = w.touch(sub, sneak)
+        let cuts: u64 = 0
+        for _i in 0..80 {
+            w.time += 1
+            cuts += sabotage_tick(mut w, { _who => .Some((0, pos(3, 64, 0))) }).len()
+        }
+        assert cuts == 1
+        assert w.notices[1].text == "Sabotaging... 12%" && w.notices[8].text.starts_with("POWER CUT in Tarnfell")
+        assert w.subs[0].until == 12080 && minutes_left(w, panel, 0) == 10
+        assert w.touch(sub, sneak).said == "The power is already out."
+        assert !blackout(mut w, panel, 0, "the substation was sabotaged")
+        w.time = 12080
+        w.notices = []
+        town_grid_tick(mut w)
+        assert w.notices.len() == 1 && w.notices[0].text.contains("repair crew finished") && w.subs[0].until == 0
+        // A broken panel is a cut too, and the crew puts it back.
+        w.stale = []
+        assert w.take_down(sub).drops.len() == 0 && w.subs.len() == 1 && w.touch(sub, bare()).said.contains("OUT")
+        w.time = 30000
+        town_grid_tick(mut w)
+        assert w.stale == [(0, panel)]
+        w.claims.push(Claim { key: "LOT:1", owner: "player", holder: "player", x0: 0, z0: 0, x1: 9, z1: 9, name: "Lot 1" })
+        w.balances.insert("player", 200)
+        w.notices = []
+        w.time = 7
+        town_power_tick(mut w, { _owner => true })
+        assert w.notices.len() == 0 && w.town_power("LOT:1") == TownPower { on: true, free: 3, ordered: false }
+        w.time = 3 * 24000 + 7
+        town_power_tick(mut w, { _owner => false })
+        assert w.notices.len() == 0 && !town_power_powered(w, 3, 3, 3)
+        town_power_tick(mut w, { _owner => true })
+        town_power_tick(mut w, { _owner => true })
+        assert w.notices.len() == 1 && w.notices[0].to == "player" && w.notices[0].text.contains("free days are over")
+        // Ordering pays at once, whatever the time.
+        w.time += 11
+        assert set_subscribed(mut w, "LOT:1", true).contains(": $$14 a day from your bank")
+        assert w.town_power("LOT:1") == TownPower { on: true, free: 0, ordered: true } && (w.balances.lookup_str("player") ?? 0) == 186
+        assert town_powered(w, 0, pos(3, 64, 3)) && !town_powered(w, 1, pos(3, 64, 3)) && !town_powered(w, 0, pos(13, 64, 3))
+        w.time = 4 * 24000 + 7
+        town_power_tick(mut w, { _owner => false })
+        assert (w.balances.lookup_str("player") ?? 0) == 186 && !w.town_power("LOT:1").on
+        town_power_tick(mut w, { _owner => true })
+        assert (w.balances.lookup_str("player") ?? 0) == 172 && w.town_power("LOT:1").on
+        // A country without a plant that runs has no town power, a building on it decides the fee.
+        w.set_nation((0, 0), "tarnfell")
+        w.set_nation_power("tarnfell", false)
+        assert !town_powered(w, 0, pos(3, 64, 3))
+        w.set_nation_power("tarnfell", true)
+        assert town_powered(w, 0, pos(3, 64, 3))
+        w.claims[0].billed = 50
+        assert claim_fee(w.claims[0]) == 12
+        // Given to the owner's company it keeps its order; whoever else gets it starts anew.
+        w.acct_moved("LOT:1", "b:firm")
+        town_power_tick(mut w, { _owner => true })
+        assert w.town_power("LOT:1") == TownPower { on: true, free: 0, ordered: true }
+        w.claims[0].owner = "p:9"
+        town_power_tick(mut w, { _owner => true })
+        assert w.town_power("LOT:1") == TownPower { on: true, free: 3, ordered: false }
+    }
+}
+
+test "oil deposits surveys pumpjack refinery tanks and fuel price" {
+    provide { std.sys.SystemFs } {
+        let t = test_tables()
+        assert biome_factor(t, "minecraft:desert") == 2.4 && biome_factor(t, "minecraft:ocean") == 1.3
+        assert biome_factor(t, "minecraft:deep_ocean") == 0.0
+        assert biome_factor(t, "minecraft:snowy_plains") == 0.25 && biome_factor(t, "minecraft:plains") == 1.5
+        let deposit_a = deposit_cell(t, 0, 0, 0, { _t, _x, _z => 2.4 })
+        let deposit_b = deposit_cell(t, 0, 0, 0, { _t, _x, _z => 2.4 })
+        assert deposit_a.exists == deposit_b.exists && deposit_a.x == deposit_b.x && deposit_a.z == deposit_b.z
+            && deposit_a.r == deposit_b.r && deposit_a.peak == deposit_b.peak
+        let w = new_work(16)
+        w.oil.forced.push(Deposit { exists: true, x: 100, z: 100, r: 30, peak: 1.0 })
+        assert richness_at(w.t, mut w.oil, 0, 100, 100, { _t, _x, _z => 2.4 }) == 1.0
+        assert oil_label(0.6) == "rich" && oil_label(0.21) == "fair" && oil_label(0.2) ==
+            "fair" && oil_label(0.1) == "none"
+        let msg = w.survey(100, 100, { _t, _x, _z => 2.4 })
+        assert msg.starts_with("Survey: oil here: rich") && msg.contains("You are on the field")
+        assert pump_ticks_per_barrel(0.2) == 1029 && pump_ticks_per_barrel(1.0) == 350
+        let _ = stand(mut w, "oil_pumpjack", pos(100, 64, 100), 0)
+        for _i in 0..351 {
+            tick_pump_at(mut w, 0, { _t, _x, _z => 2.4 })
+        }
+        assert w.pumps[0].buf >= 1
+        let _ = stand(mut w, "refinery", pos(0, 64, 0), 0)
+        w.refineries[0].crude = 1
+        for _i in 0..400 {
+            tick_refinery_at(mut w, 0)
+        }
+        assert w.refineries[0].fuel == 1 && w.refineries[0].crude == 0
+        w.refineries[0].crude = 1
+        w.refineries[0].jet = true
+        w.refineries[0].progress = 0
+        for _i in 0..600 {
+            tick_refinery_at(mut w, 0)
+        }
+        assert w.refineries[0].jet_out == 1
+        // Barrels come from and go to the tanks and stores that touch it.
+        let full = stand(mut w, "storage_tank", pos(1, 64, 0), 0)
+        let store = stand(mut w, "part_bin", pos(1, 65, 0), 0)
+        w.tanks[full].kind = 0
+        w.tanks[full].amount = 40
+        for _i in 0..40 {
+            tick_refinery_at(mut w, 0)
+        }
+        assert w.tanks[full].amount == 8 && w.refineries[0].crude == 32 && w.refineries[0].jet_out == 0
+        assert w.containers[store].items[0].same(stack_of(w, "fuel_barrel", 1)) && w.containers[store].items[1].same(stack_of(w, "jet_fuel_barrel", 1))
+        let tank = Tank { at: w.tanks[full].at, kind: -1, amount: 0 }
+        assert tank_insert(mut tank, 0, 70) == 64 && tank.amount == 64 && tank.kind == 0
+        assert tank_insert(mut tank, 1, 1) == 0
+        assert tank.amount == 64 && barrel_kind(w.t, item_id(w, "fuel_barrel")) == 1
+        // Four wars make fuel two fifths dearer, and so does a fifth. The first look at the price is no news.
+        assert ic_core.war_fuel_factor(0) == 1.0 && ic_core.war_fuel_factor(1) == 1.1 && ic_core.war_fuel_factor(4) == 1.4 && ic_core.war_fuel_factor(5) == 1.4
+        assert fuel_tick(mut w, 0) is .None && fuel_tick(mut w, 1) is .None
+        let calm = fuel_per_barrel(w, fuel_day(w))
+        let said = fuel_tick(mut w, 4) ?? ""
+        assert said == "Fuel jumps to ${fuel_per_litre_text(w, fuel_day(w))} cr/L (${fuel_situation(w, fuel_day(w))})" && fuel_per_barrel(w, fuel_day(w)) > calm
+        assert fuel_tick(mut w, 4) is .None && (fuel_tick(mut w, 0) ?? "").starts_with("Fuel drops to ")
+        let calendar = new_work(19)
+        calendar.time = 3 * 24000 + 7
+        calendar.day_time = 24000 + 5
+        assert fuel_day(calendar) == 1 && calendar.time / 24000 == 3
+        calendar.day_time = 4 * 24000
+        assert fuel_day(calendar) == 4
+    }
+}
+
+test "a purchase flies to the buyer's own pad, and what has no room falls beside it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(17)
+        let i = stand(mut w, "drone_pad", pos(100, 64, 0), 0)
+        let c = Cell { role: .Store, idx: i }
+        w.belongs(0, pos(100, 64, 0), 1)
+        let goods: Vec<Stack> = [stack_of(w, "steel_ingot", 40), stack_of(w, "carbide_insert", 2)]
+        let from = pos(0, 64, 0)
+        assert w.fly(1, 0, from, goods.clone(), { _d, _p => true }).len() == 2
+        assert page_texts(w.page(c, 0)).contains("No drone is docked")
+        assert w.touch(c, Hand { who: "2", key: 2, held: Stack.empty(), sneak: false }).said == "This is not yours to use here."
+        assert w.touch(c, bare()).then == .Open
+        for n in 1..4 { std.test.assert_eq("docked", w.touch(c, holding(stack_of(w, "cargo_drone", 1))).said, "Drone docked. Drones on this pad: $n") }
+        let full = w.touch(c, holding(stack_of(w, "cargo_drone", 1)))
+        assert full.take == 0 && full.said.contains("already has 3")
+        // Too far, somebody else's, or not loaded: by hand.
+        assert w.fly(1, 0, pos(700, 64, 0), goods.clone(), { _d, _p => true }).len() == 2
+        assert w.fly(2, 0, from, goods.clone(), { _d, _p => true }).len() == 2
+        assert w.fly(1, 0, from, goods.clone(), { _d, _p => false }).len() == 2
+        w.notices.clear()
+        for n in 0..3 { assert w.fly(1, 0, from, goods.clone(), { _d, _p => true }).len() == 0; w.time += 1 }
+        // The first is told by itself, the others in one line a minute later.
+        assert w.notices.len() == 1 && w.notices[0].text.contains("is bringing 2 stack(s) to your pad at 100 64 0")
+        w.time += 1200
+        w.tell_bundles()
+        assert w.notices.len() == 2 && w.notices[1].text == "[Delivery] 2 more cargo drones brought 4 stack(s) to your pad at 100 64 0." && w.bundles.is_empty()
+        assert w.fly(1, 0, from, goods.clone(), { _d, _p => true }).len() == 2
+        for k in 1..w.containers[i].items.len() { w.containers[i].items[k] = stack_of(w, "aluminum_ingot", 64) }
+        for _k in 0..60 { drones_tick(mut w, { _d, _p => true }) }
+        let again = Work.load(test_tables(), w.save())?
+        assert again.drones.len() == 3 && again.drones[0].at == w.drones[0].at
+        let ticks: i64 = 60
+        while again.drones.len() > 0 { drones_tick(mut again, { _d, _p => true }); ticks += 1 }
+        // As long as the original's own steps take with three drones docked.
+        std.test.assert_eq("a flight of 160 ticks, not ${ticks}", ticks, 160i64)
+        let fell: u32 = 0
+        for d in again.dropped { fell += d.stack.count }
+        std.test.assert_eq("on the pad and beside it", held(again, i, "steel_ingot") + fell, 126u32)
+        std.test.assert_eq("steel", held(again, i, "steel_ingot"), 64u32)
+        assert again.take_down(c).drops.len() == 27 && again.pad_drones.len() == 0
+    }
+}
+
+test "a drone for a contract comes to its owner's pad empty, leaves with a crate and drops nothing" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(17)
+        let i = stand(mut w, "drone_pad", pos(100, 64, 0), 0)
+        w.belongs(0, pos(100, 64, 0), 1)
+        assert !w.fetch_crate(1, 0, pos(0, 64, 0), { _d, _p => true })
+        let _ = w.touch(Cell { role: .Store, idx: i }, holding(stack_of(w, "cargo_drone", 1)))
+        assert !w.fetch_crate(2, 0, pos(0, 64, 0), { _d, _p => true }) && w.fetch_crate(1, 0, pos(0, 64, 0), { _d, _p => true })
+        let loaded: [bool; 5] = [false; 5]
+        while w.drones.len() > 0 {
+            loaded[w.drones[0].leg.to_u64()] = w.drones[0].loaded()
+            drones_tick(mut w, { _d, _p => true })
+        }
+        assert loaded == [false, false, true, true, true]
+        assert w.dropped.is_empty() && w.containers[i].items.all({ st => st.is_empty() })
+    }
+}
+
+test "a site with work stays awake for its owner, and for a manager only on their own land" {
+    provide { std.sys.SystemFs } {
+        let w = staffed_shop(86, 10600)
+        assert w.awake({ _who => true }).len() == 0
+        assert w.order_new(1, item_id(w, "shaft"), 6) == ""
+        run_bots(mut w, 41)
+        let mine = w.awake({ who => who == 1 })
+        // Every chunk within 4 blocks of the shop, and no other.
+        assert mine.len() == 4 && mine.contains(Chunk { x: -1, z: 0 }) && mine.contains(Chunk { x: 0, z: 0 })
+        assert w.awake({ _who => false }).len() == 0
+        w.office.crews[0].rate = 1.0
+        let _ = staff_turn(mut w, 1, 0)
+        assert w.on_shift("p:1") && w.awake({ _who => false }).len() == 0
+        w.claims.push(Claim { key: "lot", owner: "p:1", holder: "p:1", x0: 0, z0: 0, x1: 15, z1: 15 })
+        std.test.assert_eq("own land", w.awake({ _who => false }).len(), 1u64)
+        // A far robot does not wake everything on the way.
+        w.bots[0].dock = .Some(pos(900, 64, 0))
+        assert w.awake({ _who => true }).len() <= 8
+        w.orders[0].paused = true
+        assert w.awake({ _who => true }).len() == 0
+    }
+}
+
+test "cabinets chips and labs" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(17)
+        let t = w.t
+        let steel_hash = t.item_hash(t.item("steel_ingot"))
+        let coal_hash = t.item_hash(t.item("minecraft:coal"))
+        let full: [u8] = "indcomplex:steel_ingot"
+        let full2: [u8] = "minecraft:coal"
+        assert steel_hash == std.hash.xxh64(full, 0) && coal_hash == std.hash.xxh64(full2, 0)
+        assert t.item_hash(0) == 0 && orderable(t, t.item("shaft"))
+        assert !orderable(t, t.item("manpads"))
+        let med = stack_of(w, "painkillers", 1)
+        med.grade = 1
+        assert cabinet_cut_ticks(0, "thermal_drill") == 60 && cabinet_cut_ticks(1, "bolt_cutters") == -1
+        w.cabinets.push(Cabinet { pos: pos(0, 64, 0), dim: 0, kind: 0, open: false, due: 0, hq: false })
+        assert cabinet_can_loot(w, 0) && cabinet_open(mut w, 0, t).len() > 0
+        assert !cabinet_can_loot(w, 0) && cabinet_minutes_left(w, 0) == 30
+        // A safe holds a data stick at least and money, a till only money, at the houses of the makers always the same.
+        w.cabinets.push(Cabinet { pos: pos(1, 64, 0), dim: 0, kind: 2, open: false, due: 0, hq: true })
+        w.cabinets.push(Cabinet { pos: pos(2, 64, 0), dim: 0, kind: 3, open: false, due: 0, hq: false })
+        w.cabinets.push(Cabinet { pos: pos(3, 64, 0), dim: 0, kind: 3, open: false, due: 0, hq: true })
+        let cash = t.item("cash_bundle")
+        let safe = cabinet_open(mut w, 1, t)
+        assert cash != 0 && safe.any({ s => s.id == t.item("hot_pharma_data") }) && safe.any({ s => s.id == cash && s.count >= 2000 && s.count < 6000 })
+        let till = cabinet_open(mut w, 2, t)
+        assert till.len() == 1 && till[0].id == cash && till[0].count >= 400 && till[0].count < 1500
+        let rich = cabinet_open(mut w, 3, t)
+        assert rich.len() == 1 && rich[0].id == cash && rich[0].count == 1500
+    }
+}
+
+test "original lathe arcs, groove part-off and insert levels" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(32)
+        let t = w.t
+        let oracle = oracle_table("oracle_gcode.tsv")?
+        let sim = Sim.new(t, CNC_LATHE, "(STOCK D40 L30)\nT0101 M3\nG0 X20 Z0\nG3 X20 Z0 I20 K0\nM30\n")
+        let arc_want = std.f64.to_bits(raw_f64(oracle, oracle.row("arc_ijk_diam") ?? 0, "total_path"))
+        std.test.assert_eq("arc total_path", "${std.f64.to_bits(sim.total)}", "${arc_want}")
+        sim.step(1.0e9)
+        assert sim.errors.len() == 0 && !sim.result_empty()
+        let pawn_sim = Sim.new(t, CNC_LATHE, ok_text(wizard_generate(t, "Chess pawn", [])))
+        pawn_sim.step(1.0e9)
+        assert pawn_sim.errors.len() == 0 && pawn_sim.warnings.len() == 0
+        let pawn_want = std.f64.to_bits(raw_f64(oracle, oracle.row("pawn") ?? 0, "total_path"))
+        std.test.assert_eq("pawn total_path", "${std.f64.to_bits(pawn_sim.total)}", "${pawn_want}")
+        let prof = LatheProfile.new(20.0, 30.0)
+        let gtool = Tool { num: 2, kind: 5, diameter: 2.0, nose: 0.0 }
+        assert cut_lathe(mut prof, 0.0, -5.0, gtool, true) && prof.cutoff_at == f32r(5.0)
+        assert cut_lathe(mut prof, 0.0, -15.0, gtool, true) && prof.cutoff_at == f32r(5.0)
+        for j in t.jobs {
+            if j.metal.len() > 0 && j.kind != "TURNING" && j.kind != "MILLING" && j.kind != "SPECIAL" {
+                assert j.insert_level == 0
+            }
+        }
+        assert t.jobs[t.job("shaft").to_u64()].insert_level == 1
+        assert t.jobs[t.job("gimbal_mount").to_u64()].insert_level == 2
+        assert t.jobs[t.job("turbine_main_shaft").to_u64()].insert_level == 3
+    }
+}
+
+fn count_items(machine: Machine) -> u64 {
+    let total: u64 = 0
+    for slot_index in 0..22 {
+        total += machine.slots[slot_index].count.to_u64()
+    }
+    for s in machine.used { total += s.count.to_u64() }
+    for s in machine.waiting { total += s.count.to_u64() }
+    total + machine.inspecting.count.to_u64()
+}
+
+fn work_count(work: Work) -> u64 {
+    let total: u64 = 0
+    for i in 0..work.machines.len() {
+        total += count_items(work.machines[i])
+    }
+    total
+}
+
+fn drops_count(stacks: Vec<Stack>) -> u64 {
+    let total: u64 = 0
+    for stack in stacks {
+        total += stack.count.to_u64()
+    }
+    total
+}
+
+fn same_machine(left: Machine, right: Machine) -> bool {
+    if left.kind != right.kind || left.pos != right.pos || left.face != right.face {
+        return false
+    }
+    if left.brand != right.brand || left.job != right.job || left.powered != right.powered {
+        return false
+    }
+    if left.running != right.running || left.repeat != right.repeat || left.in_process != right.in_process {
+        return false
+    }
+    if left.progress != right.progress || left.total != right.total || left.batch != right.batch {
+        return false
+    }
+    if left.status != right.status || left.parts_made != right.parts_made || left.last_grade != right.last_grade {
+        return false
+    }
+    if left.cycles_left != right.cycles_left || left.cycle_no != right.cycle_no {
+        return false
+    }
+    if left.inspect_id != right.inspect_id || left.power_at != right.power_at || left.rng_draws != right.rng_draws {
+        return false
+    }
+    if left.used.len() != right.used.len() || left.waiting.len() != right.waiting.len() {
+        return false
+    }
+    for i in 0..22 {
+        if !left.slots[i].same(right.slots[i]) {
+            return false
+        }
+    }
+    for i in 0..left.used.len() {
+        if !left.used[i].same(right.used[i]) {
+            return false
+        }
+    }
+    for i in 0..left.waiting.len() {
+        if !left.waiting[i].same(right.waiting[i]) {
+            return false
+        }
+    }
+    left.inspecting.same(right.inspecting)
+}
+
+fn add_stock_for(mut rng: ic_core.Rng, mut machine: Machine, tables: Tables, job_index: u32, batches: u32) -> u64 {
+    let added: u64 = 0
+    let job = tables.jobs[job_index.to_u64()]
+    for inp in job.inputs {
+        if inp.alts.len() > 0 {
+            let count = inp.count * batches
+            let alt = inp.alts[rng.next_int(inp.alts.len())]
+            added += (count - machine.add_stock(tables, Stack.of(alt, count))).to_u64()
+        }
+    }
+    if job.insert_level > 0 && machine.slots[6].is_empty() {
+        let lvl = job.insert_level
+        let insert_id = if lvl >= 3 {
+            tables.item("cbn_insert")
+        } else if lvl == 2 {
+            tables.item("ceramic_insert")
+        } else {
+            tables.item("carbide_insert")
+        }
+        machine.slots[6] = Stack.of(insert_id, 1)
+        added += 1
+    }
+    added
+}
+
+fn pick_job(tables: Tables, machine_index: u32, mut rng: ic_core.Rng) -> u32 {
+    let candidates: Vec<u32> = []
+    for job in tables.machines[machine_index.to_u64()].jobs {
+        if can_run(tables, machine_index, job) {
+            candidates.push(job)
+        }
+    }
+    if candidates.len() == 0 {
+        u32.MAX
+    } else {
+        candidates[rng.next_int(candidates.len())]
+    }
+}
+
+fn sum_inputs(job: JobDef) -> i64 {
+    let total: i64 = 0
+    for inp in job.inputs {
+        total += inp.count.to_i64()
+    }
+    total
+}
+
+// Random actions across all machines/jobs conserve item count, including insert wear.
+test "property: random actions conserve items across all machines and jobs" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1000 + seed.to_i64())
+        let rng = ic_core.Rng.new(seed.to_i64() * 7919 + 13)
+        let expected: u64 = 0
+        let loose: u64 = 0
+        for step in 0..3000 {
+            let act = rng.next_int(8)
+            if act == 0 && w.machines.len() < 48 {
+                let machine_index = rng.next_int(w.t.machines.len()).to_u32()
+                let job_index = pick_job(w.t, machine_index, mut rng)
+                if job_index != u32.MAX {
+                    let idx = w.put(Place { kind: machine_index, pos: pos(step.to_i64() * 12, 64, 0), face: 2, dim: 0 }).idx
+                    w.machines[idx].brand = rng.next_int(8).to_u8()
+                    w.machines[idx].job = job_index + 1
+                    let machine = w.machines[idx].clone()
+                    expected += add_stock_for(mut rng, mut machine, w.t, job_index, 1 + rng.next_int(4).to_u32())
+                    w.machines[idx] = machine
+                }
+            } else if act == 0 || act == 1 || act == 7 {
+                if w.machines.len() > 0 {
+                    let idx = rng.next_int(w.machines.len())
+                    let job_index = w.machines[idx].job_of(w.t)
+                    if job_index != u32.MAX {
+                        let machine = w.machines[idx].clone()
+                        expected += add_stock_for(mut rng, mut machine, w.t, job_index, 1 + rng.next_int(3).to_u32())
+                        w.machines[idx] = machine
+                    }
+                }
+            } else if act == 2 {
+                if w.machines.len() > 0 {
+                    let idx = rng.next_int(w.machines.len())
+                    let verb = DO_RUN + rng.next_int(2).to_u32()
+                    let _ = w.act(Cell { role: .Machine, idx: idx }, ic_ui.Action { screen: 0, verb: verb })
+                }
+            } else if act == 3 {
+                if w.machines.len() > 0 {
+                    let idx = rng.next_int(w.machines.len())
+                    let job_index = w.machines[idx].job_of(w.t)
+                    let before = count_items(w.machines[idx])
+                    let had_insert = !w.machines[idx].slots[6].is_empty()
+                    let parts_before = w.machines[idx].parts_made
+                    tick_machine(w.t, mut w.machines[idx], w.time, false)
+                    let after = count_items(w.machines[idx])
+                    if job_index != u32.MAX {
+                        let job = w.t.jobs[job_index.to_u64()]
+                        let d = w.machines[idx].parts_made - parts_before
+                        let cyc = if job.out_count > 0 {
+                            d / job.out_count.to_i64()
+                        } else {
+                            0
+                        }
+                        assert d == cyc * job.out_count.to_i64()
+                        let insert_removed = if had_insert && w.machines[idx].slots[6].is_empty() {
+                            1
+                        } else {
+                            0
+                        }
+                        let delta = d - cyc * sum_inputs(job) - insert_removed
+                        assert delta == after.to_i64() - before.to_i64()
+                        expected = (expected.to_i64() + delta).to_u64()
+                    } else {
+                        assert before == after
+                    }
+                }
+            } else if act == 4 {
+                if w.machines.len() > 0 {
+                    let idx = rng.next_int(w.machines.len())
+                    let ticked_machine = w.machines[idx].clone()
+                    let advanced_machine = ticked_machine.clone()
+                    let elapsed = 1 + rng.next_int(400).to_i64()
+                    let base = w.time
+                    for k in 0..elapsed.to_u64() {
+                        tick_machine(w.t, mut ticked_machine, base + k.to_i64(), false)
+                    }
+                    tick_or_idle(w.t, mut advanced_machine, base, elapsed)
+                    assert same_machine(ticked_machine, advanced_machine)
+                }
+            } else if act == 5 {
+                if w.machines.len() > 0 {
+                    let before = work_count(w) + loose
+                    let gone = w.take_down(Cell { role: .Machine, idx: rng.next_int(w.machines.len()) })
+                    loose += drops_count(gone.drops) + drops_count(gone.lasting)
+                    assert work_count(w) + loose == before
+                }
+            } else if act == 6 {
+                w.time += rng.next_int(20).to_i64()
+            }
+            if step % 100 == 99 {
+                assert work_count(w) + loose == expected
+            }
+        }
+        assert work_count(w) + loose == expected
+    }
+}
+
+// The short tick of a machine that only counts or waits must leave it as the whole one does.
+fn tick_or_idle(t: Tables, mut m: Machine, base: i64, ticks: i64) {
+    for k in 0..ticks { if !idle_tick(mut m, base + k) { tick_machine(t, mut m, base + k, false) } }
+}
+
+test "property: a machine that counts or waits ends up as one that gets whole ticks" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let w = new_work(2000 + seed.to_i64())
+        let rng = ic_core.Rng.new(seed.to_i64() * 104729 + 7)
+        for i in 0..24 {
+            let machine_index = rng.next_int(w.t.machines.len()).to_u32()
+            let job_index = pick_job(w.t, machine_index, mut rng)
+            if job_index != u32.MAX {
+                let idx = w.put(Place { kind: machine_index, pos: pos(i.to_i64() * 12, 64, 0), face: 2, dim: 0 }).idx
+                w.machines[idx].brand = rng.next_int(8).to_u8()
+                w.machines[idx].job = job_index + 1
+                let machine = w.machines[idx].clone()
+                let _ = add_stock_for(mut rng, mut machine, w.t, job_index, 4)
+                machine.running = true
+                machine.repeat = true
+                w.machines[idx] = machine
+            }
+        }
+        for _trial in 0..600 {
+            if w.machines.len() == 0 {
+                break
+            }
+            let idx = rng.next_int(w.machines.len())
+            let original = w.machines[idx].clone()
+            let elapsed = 1 + rng.next_int(600).to_i64()
+            let base = rng.next_int(5000).to_i64()
+            let ticked_machine = original.clone()
+            for k in 0..elapsed.to_u64() {
+                tick_machine(w.t, mut ticked_machine, base + k.to_i64(), false)
+            }
+            let advanced_machine = original.clone()
+            tick_or_idle(w.t, mut advanced_machine, base, elapsed)
+            assert same_machine(ticked_machine, advanced_machine)
+            w.machines[idx] = ticked_machine
+        }
+    }
+}
+
+// A machine that rests must begin the moment a tick that looks at everything would.
+test "property: resting machines start as soon as ones that look every tick" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let w = new_work(4000 + seed.to_i64())
+        let rng = ic_core.Rng.new(seed.to_i64() * 6151 + 3)
+        let begun: u64 = 0
+        for i in 0..40 {
+            let machine_index = rng.next_int(w.t.machines.len()).to_u32()
+            let job_index = pick_job(w.t, machine_index, mut rng)
+            if job_index == u32.MAX {
+                continue
+            }
+            let m = Machine.new(w.t, machine_index, pos(i.to_i64() * 3, 64, 0), 2, 0, i.to_i64())
+            m.job = job_index + 1
+            m.running = true
+            let always = m.clone()
+            for now in 0..600 {
+                if rng.next_int(12) == 0 {
+                    let what = rng.next_int(6)
+                    if what == 0 {
+                        m.running = !m.running
+                    } else if what == 1 {
+                        m.licensed = !m.licensed
+                    } else if what == 2 {
+                        m.clean = !m.clean
+                    } else if what == 3 {
+                        m.slots[rng.next_int(22)] = Stack.empty()
+                    } else {
+                        let _ = add_stock_for(mut rng, mut m, w.t, job_index, 1)
+                    }
+                    always = m.clone()
+                }
+                always.resting = 0
+                let grid = now > 300
+                tick_machine(w.t, mut m, now.to_i64(), grid)
+                tick_machine(w.t, mut always, now.to_i64(), grid)
+                assert same_machine(m, always) && m.dirty == always.dirty && m.status == always.status
+            }
+            begun += m.parts_made.to_u64()
+        }
+        assert begun > 0
+    }
+}
+
+// Save/load roundtrips must produce identical bytes after random edits.
+test "property: save and load give the same state under random edits" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let w = new_work(3000 + seed.to_i64())
+        let rng = ic_core.Rng.new(seed.to_i64() * 15485863 + 11)
+        for i in 0..12 {
+            let machine_index = rng.next_int(w.t.machines.len()).to_u32()
+            let job_index = pick_job(w.t, machine_index, mut rng)
+            if job_index != u32.MAX {
+                let idx = w.put(Place { kind: machine_index, pos: pos(i.to_i64() * 12, 64, 0), face: 2, dim: 0 }).idx
+                w.machines[idx].brand = rng.next_int(8).to_u8()
+                w.machines[idx].job = job_index + 1
+            }
+        }
+        for id in ["crucible_furnace", "gen_diesel", "storage_tank", "oil_pumpjack", "refinery", "part_bin", "conveyor_belt", "robot_arm", "desktop_cnc_mill", "battery_bank"] {
+            let _ = stand(mut w, id, pos((w.cells.len() * 12).to_i64(), 64, 100), 0)
+        }
+        w.smelters[0].slots[0] = stack_of(w, "minecraft:iron_ingot", 2)
+        w.refineries[0].crude = 2
+        w.refineries[0].fuel = 1
+        w.containers[0].items[3] = stack_of(w, "shaft", 7)
+        w.arms[0].src = .Some(pos(1, 2, 3))
+        w.belts[0].lay(stack_of(w, "shaft", 3), 0.4)
+        let _ = stand(mut w, "server_rack", pos(5, 64, 5), 0)
+        w.deals.push(Deal { owner: "player", offer: 1, days: 3, today: 5, met: 4, misses: 1, pot: 2.5 })
+        w.cabinets.push(Cabinet { pos: pos(6, 64, 6), dim: 0, kind: 1, open: true, due: 99999, hq: true })
+        w.claims.push(Claim { key: "LOT:1", owner: "player", holder: "player", x0: 0, z0: 0, x1: 9, z1: 9 })
+        w.balances.insert("player", 500)
+        for id in ["light_panel", "light_switch", "substation_panel"] {
+            let _ = stand(mut w, id, pos((w.cells.len() * 12).to_i64(), 64, 200), 0)
+        }
+        for step in 0..240 {
+            let action_kind = rng.next_int(5)
+            if action_kind == 0 && w.machines.len() > 0 {
+                tick_machine(w.t, mut w.machines[rng.next_int(w.machines.len())], w.time, false)
+            } else if action_kind == 1 {
+                w.time += rng.next_int(50).to_i64()
+                power_sync(mut w)
+            } else if action_kind == 2 {
+                tick_smelter(w.t, mut w.smelters[0], w.time)
+                tick_refinery_at(mut w, 0)
+            } else if action_kind == 3 {
+                w.time += rng.next_int(10000).to_i64()
+                hosting_tick(mut w, { _who => true }, { _d, _p => true })
+                town_power_tick(mut w, { _owner => true })
+            } else {
+                let verb = DO_RUN + rng.next_int(2).to_u32()
+                let _ = w.act(Cell { role: .Machine, idx: 0 }, ic_ui.Action { screen: 0, verb: verb })
+            }
+            if step % 20 == 19 {
+                let bytes = w.save()
+                let check = bytes.clone()
+                let loaded_work = Work.load(move test_tables(), move check)?
+                assert bytes == loaded_work.save()
+                w = loaded_work
+            }
+        }
+        let bytes = w.save()
+        let check = bytes.clone()
+        assert bytes == Work.load(move test_tables(), move check)?.save()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn budget_tick(mut work: Work) {
+    work.tick({ dim, p => dim == 0 && p.dist_sqr(Pos { x: 0, y: 0, z: 0 }) <= 128 * 128 }, { _d, _p => true }, { _d, _p => true }, { _d, _p, _h => true }, { _t, _x, _z => 1.0 })
+}
+
+// A lathe, a mill, a press and a printer in turn, all cutting, each with stock for a long run, on a live grid.
+fn busy_hall(count: u64) -> Work needs { std.sys.Fs } {
+    let w = new_work(21)
+    let rng = ic_core.Rng.new(5)
+    let kinds: Vec<(u32, u32)> = []
+    for i in 0..w.t.machines.len() {
+        if w.t.machines[i].role == .Machine && !w.t.machines[i].lab && w.t.machines[i].kind != "PHARMA" {
+            let job_index = pick_job(w.t, i.to_u32(), mut rng)
+            if job_index != u32.MAX {
+                kinds.push((i.to_u32(), job_index))
+            }
+        }
+    }
+    assert kinds.len() > 40
+    for i in 0..count {
+        let (machine_index, job_index) = kinds[i % kinds.len()]
+        let at = pos((i % 100).to_i64() * 2 - 100, 64, (i / 100).to_i64() * 2 - 50)
+        let m = Machine.new(w.t, machine_index, at, 2, 0, i.to_i64())
+        m.job = job_index + 1
+        let _ = add_stock_for(mut rng, mut m, w.t, job_index, 60)
+        m.running = true
+        w.machines.push(m)
+    }
+    for i in 0..4 {
+        let g = stand(mut w, "gen_diesel", pos(i.to_i64() * 40 - 60, 70, 60), 0)
+        w.gens[g].fuel = 1000000
+    }
+    w
+}
+
+test "every free place beside a machine that feeds itself is named once in its turn, also after something was put there" {
+    provide { std.sys.SystemFs } {
+        let w = busy_hall(200)
+        with_parts_made(mut w)
+        for round in 0..2 {
+            let named: u64 = 0
+            for _i in 0..20 {
+                let due = w.chests_due({ _d, _p => true })
+                let want: Vec<(i32, Pos)> = []
+                for m in w.machines {
+                    if (block_hash(m.pos) & 15) != w.time % 20 || !feeds_itself(w.t, m) { continue }
+                    for p in neighbors(w.t.machines[m.kind.to_u64()], m.pos, m.face) { if w.cell_at(m.dim, p) is .None && !want.contains((m.dim, p)) { want.push((m.dim, p)) } }
+                }
+                assert due == want
+                named += due.len()
+                w.time += 1
+            }
+            assert named > 100
+            if round == 0 {
+                // a generator beside the first one that feeds itself
+                let i = w.machines.find_index({ m => feeds_itself(w.t, m) }) ?? 0
+                let p = neighbors(w.t.machines[w.machines[i].kind.to_u64()], w.machines[i].pos, w.machines[i].face)[0]
+                let _ = stand(mut w, "gen_diesel", p, 0)
+            }
+        }
+    }
+}
+
+/// Every machine has something to hand over.
+fn with_parts_made(mut w: Work) { for i in 0..w.machines.len() { w.machines[i].slots[10] = Stack.of(w.t.item("steel_ingot"), 1) } }
+
+/// How often machine `i` opens the chest beside it in eighty ticks.
+fn times_opened(mut w: Work, i: u64) -> u64 {
+    let n: u64 = 0
+    w.know_rounds()
+    for _i in 0..80 {
+        w.with_chest[i] = true
+        if !w.chests_due({ _d, _p => true }).is_empty() { n += 1 }
+        w.time += 1
+    }
+    n
+}
+
+test "a machine opens its chest every four seconds, and every second while it has a part to hand over or lacks an insert or stock" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        let i = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let job = w.t.job("shaft")
+        let full = Stack.of(w.t.item("steel_ingot"), w.t.jobs[job.to_u64()].inputs[0].count * 4)
+        let insert = Stack.of(w.t.item("carbide_insert"), 1)
+        w.machines[i].job = job + 1
+        w.machines[i].slots[7] = Stack.of(w.t.item("automation_module"), 1)
+        for (stock, tool, made, times) in [(full, insert, Stack.empty(), 1u64), (full.with_count(full.count - 1), insert, Stack.empty(), 4),
+            (full, Stack.empty(), Stack.empty(), 4), (full, insert, Stack.of(w.t.item("shaft"), 1), 4)] {
+            w.machines[i].slots[0] = stock
+            w.machines[i].slots[6] = tool
+            w.machines[i].slots[10] = made
+            assert times_opened(mut w, i) == times
+        }
+    }
+}
+
+test "a machine without a chest asks for one every four seconds, and in its next turn once something was put beside it" {
+    provide { std.sys.SystemFs } {
+        let w = busy_hall(200)
+        let i = stand(mut w, "manual_lathe", pos(0, 64, 300), 0)
+        w.machines[i].slots[7] = Stack.of(w.t.item("automation_module"), 1)
+        with_parts_made(mut w)
+        let all: u64 = 0
+        for _i in 0..20 {
+            all += w.chests_due({ _d, _p => true }).len()
+            w.time += 1
+        }
+        run_near(mut w, 0, pos(0, 64, 0), 2000, 20)
+        assert !w.with_chest[i]
+        let (asked, lathe) = (0u64, 0u64)
+        for _i in 0..80 {
+            let due = w.chests_due({ _d, _p => true })
+            asked += due.len()
+            if due.contains((0, w.free_beside[i][0])) { lathe += 1 }
+            w.time += 1
+        }
+        // two machines that share a place ask for it at different times now, so it is a little more than once each
+        assert lathe == 1 && asked >= all && asked < all * 2
+        for _i in 0..4 {
+            w.placed_at(0, w.free_beside[i][0])
+            let seen = false
+            for _j in 0..20 {
+                if w.chests_due({ _d, _p => true }).contains((0, w.free_beside[i][0])) { seen = true }
+                w.time += 1
+            }
+            assert seen
+            w.with_chest[i] = false
+        }
+    }
+}
+
+@budget(max_heap_allocs: 1000)
+fn budget_save(w: Work) -> Vec<u8> { w.save() }
+
+test "a save of 5000 machines is written straight from the game, without a copy of each first" {
+    provide { std.sys.SystemFs } {
+        let w = busy_hall(5000)
+        let bytes = budget_save(w)
+        // An empty slot is one byte; an autosave writes all of this within one tick.
+        assert bytes.len() > 500000 && bytes.len() < 1000000 && Work.load(test_tables(), bytes.clone())?.save() == bytes
+    }
+}
+
+test "a save keeps every mark of a stack, and what a machine has taken and could not lay out" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(4)
+        let i = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let steel = item_id(w, "steel_ingot")
+        let odd: [Stack; 6] = [Stack { id: steel, count: 3, wear: 0, grade: -1, inspected: true }, Stack { id: steel, count: 1, wear: 700, grade: 2, inspected: false },
+            Stack { id: steel, count: 0, wear: 0, grade: -1, inspected: false }, Stack { id: 0, count: 0, wear: 0, grade: 0, inspected: false },
+            Stack { id: 0, count: 0, wear: 9, grade: -1, inspected: false }, Stack { id: 0, count: 0, wear: 0, grade: -1, inspected: true }]
+        for k in 0..6 { w.machines[i].slots[k] = odd[k] }
+        w.machines[i].used.push(odd[0])
+        w.machines[i].waiting.push(odd[1])
+        let m = Work.load(test_tables(), w.save())?.machines[i].clone()
+        for k in 0..6 { assert m.slots[k].same(odd[k]) && m.slots[k].count == odd[k].count }
+        assert m.slots.len() == 22 && m.used.len() == 1 && m.used[0].same(odd[0]) && m.waiting.len() == 1 && m.waiting[0].same(odd[1])
+    }
+}
+
+test "5000 running machines tick without allocating" {
+    provide { std.sys.SystemFs } {
+        let w = busy_hall(5000)
+        // What stands beside each machine is looked up once, in its first 20 ticks.
+        run_near(mut w, 0, pos(0, 0, 0), 128, 20)
+        // Has grown to the most lots that end in one tick, and is cleared by the game each tick.
+        w.lab_runs = Vec.with_capacity(1024)
+        for _i in 0..1000 {
+            budget_tick(mut w)
+            w.lab_runs.clear()
+            w.time += 1
+        }
+        let working: u64 = 0
+        for m in w.machines {
+            if m.in_process || m.parts_made > 0 {
+                working += 1
+            }
+        }
+        assert working > 4000
+    }
+}
+
+test "only what is near ticks, in its own dimension, and a big machine catches up when someone comes back" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(31)
+        let here = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let below = stand(mut w, "manual_lathe", pos(0, 64, 0), -1)
+        let far = stand(mut w, "manual_lathe", pos(200, 64, 0), 0)
+        for i in [here, below, far] {
+            w.machines[i].job = w.t.job("shaft") + 1
+            w.machines[i].slots[0] = stack_of(w, "steel_ingot", 8)
+            w.machines[i].slots[6] = stack_of(w, "carbide_insert", 1)
+            w.machines[i].running = true
+        }
+        run_near(mut w, 0, pos(0, 64, 0), 8, 3)
+        assert w.machines[here].progress == 2 && w.machines[below].progress == 0 && w.machines[far].progress == 0
+        run_near(mut w, 1, pos(0, 64, 0), 8, 50)
+        assert w.machines[here].progress == 2
+        run_near(mut w, 0, pos(0, 64, 0), 8, 1)
+        assert w.machines[here].progress == 3
+        // Tier three and up go on while nobody is there.
+        assert w.t.machines[w.machines[here].kind.to_u64()].tier < 3
+        w.machines[here].kind = w.t.machine("five_axis_mill")
+        w.machines[here].total = 1000
+        run_near(mut w, 1, pos(0, 64, 0), 8, 50)
+        run_near(mut w, 0, pos(0, 64, 0), 8, 1)
+        assert w.machines[here].progress >= 53 && w.machines[here].progress <= 55
+    }
+}
+
+// Every table with its rows upside down, as if a later version numbered everything differently.
+fn upside_down(text: str) -> str {
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    let out = "${lines[0]}\n"
+    for k in 1..lines.len() { out.push("${lines[lines.len() - k]}\n") }
+    out
+}
+
+test "a save keeps its items, machines and jobs when a new version numbers them differently" {
+    provide { std.sys.SystemFs } {
+        let old = Work.new(test_tables(), 7)
+        let steel = old.t.item("steel_ingot")
+        let i = stand(mut old, "manual_lathe", pos(0, 64, 0), 0)
+        let _ = stand(mut old, "robot_arm", pos(4, 64, 0), 0)
+        old.machines[i].slots[0] = Stack.of(steel, 5)
+        old.machines[i].job = old.t.job("shaft") + 1
+        let _ = stand(mut old, "electric_arc_furnace", pos(9, 64, 0), 0)
+        let data = old.save()
+        let files: Map<str, str> = Map.new()
+        let root = if std.sys.Fs.exists("ic/data")? { "ic/data" } else { "../../../ic/data" }
+        for rel in TABLE_FILES {
+            let text = std.sys.Fs.read_text("${root}/${rel}")?
+            files.insert(rel.clone(), if rel == "registry/items.tsv" || rel == "machines/machines.tsv" || rel == "machines/jobs.tsv" { upside_down(text) } else { text })
+        }
+        assert Tables.parse(files, [])?.item("steel_ingot") != steel
+        let w = Work.load(Tables.parse(files, saved_items(data)?)?, move data)?
+        assert w.t.machine("manual_lathe") != old.t.machine("manual_lathe")
+        assert w.t.machines[w.machines[0].kind.to_u64()].id == "manual_lathe"
+        assert w.t.jobs[w.machines[0].job.to_u64() - 1].id == "shaft"
+        assert w.t.items.ids[w.machines[0].slots[0].id.to_u64()] == "steel_ingot" && w.machines[0].slots[0].count == 5
+        assert w.t.items.max_stack[steel.to_u64()] == old.t.items.max_stack[steel.to_u64()]
+        assert w.t.machines[w.smelters[0].type_idx.to_u64()].id == "electric_arc_furnace"
+        assert w.t.machines[w.arms[0].at.kind.to_u64()].id == "robot_arm" && w.cell_at(0, pos(4, 64, 0)) is .Some(_)
+    }
+}
+
+test "every job of the tables is made on every machine that lists it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(3)
+        let insert = w.t.item("carbide_insert")
+        for i in 1..w.t.items.ids.len() { if w.t.items.is_insert[i] && w.t.items.ins_lvl[i] > w.t.items.ins_lvl[insert.to_u64()] { insert = i.to_u32() } }
+        let made: Vec<bool> = []
+        for _j in 0..w.t.jobs.len() { made.push(false) }
+        let bad: Vec<str> = []
+        for k in 0..w.t.machines.len() {
+            let def = w.t.machines[k].clone()
+            if def.role != .Machine { continue }
+            for j in def.jobs {
+                if !sizing_fits(w.t, k.to_u32(), j) { continue }
+                let job = w.t.jobs[j.to_u64()].clone()
+                let m = Machine.new(w.t, k.to_u32(), pos(0, 64, 0), 2, 0, 7)
+                m.job = j + 1
+                m.licensed = true
+                m.clean = true
+                m.powered = true
+                m.lot_rank = def.lot_rank
+                m.slots[6] = Stack.of(insert, 1)
+                let stock: Vec<u64> = [0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20, 21]
+                for inp in job.inputs {
+                    let left = inp.count
+                    while left > 0 {
+                        let n = std.num.min(left, w.t.items.max_stack[inp.alts[0].to_u64()])
+                        let slot = stock.pop() ?? 21
+                        if !m.slots[slot].is_empty() { bad.push("${job.id}: no room for its inputs") }
+                        m.slots[slot] = Stack { inspected: inp.inspected, ..Stack.of(inp.alts[0], n) }
+                        left -= n
+                    }
+                }
+                let now = can_start(w.t, m, j)
+                if now != ST_WORKING { bad.push("${def.id} ${job.id}: ${status_text(now)}") }
+                // Once each to the end; the rest only has to be ready to start.
+                if now != ST_WORKING || made[j.to_u64()] { continue }
+                made[j.to_u64()] = true
+                m.running = true
+                m.repeat = false
+                m.hand = 1
+                for t in 0..job.ticks.to_i64() * 3 { if t > 0 && !m.running { break }; tick_machine(w.t, mut m, t, true) }
+                let got = m.slots[10]
+                // What does not stack, such as jerrycans, lies in several slots.
+                let count: u32 = 0
+                for s in 10..16 { if m.slots[s].same(got) { count += m.slots[s].count } }
+                let left: u32 = 0
+                for s in stock { left += m.slots[s].count }
+                if got.id != job.output || count < job.out_count || (got.grade >= 0) != (job.graded || job.mark_grade >= 0) || m.running { bad.push("${def.id} ${job.id}: made ${count} ${w.t.items.ids[got.id.to_u64()]} grade ${got.grade}, ${status_text(m.status)}") }
+                for s in 0..22 { if s < 6 || s >= 16 { left += m.slots[s].count } }
+                if left > 0 { bad.push("${job.id}: ${left} left over") }
+            }
+        }
+        for j in 0..made.len() { if !made[j] { bad.push("${w.t.jobs[j].id}: no machine") } }
+        // Told as a count and the list, since only the two sides of a comparison are printed.
+        let told = "${bad.len()} jobs do not work: ${std.text.join(bad, "; ")}"
+        assert told == "0 jobs do not work: "
+    }
+}
+
+test "every item has a name to show" {
+    provide { std.sys.SystemFs } {
+        let t = test_tables()
+        for i in 1..t.items.names.len() {
+            assert !t.items.names[i].starts_with("minecraft:")
+        }
+        assert t.items.name(t.item("minecraft:redstone")) == "Redstone Dust"
+    }
+}
+
+const OWNER: str = "p:7"
+
+fn boss() -> Viewer { Viewer { pays: OWNER, member: true, manages: true } }
+
+fn press(mut w: Work, row: u64, verb: u32, a: i64, b: i64) -> str {
+    w.plot_act(row, boss(), ic_ui.Action { screen: 0, verb: verb, a: a, b: b })
+}
+
+// Runs the plots alone, `n` steps of 360 ticks.
+fn run_plots(mut w: Work, here: bool, n: i64) {
+    for _i in 0..n * PLOT_TICKS {
+        w.time += 1
+        for i in 0..w.oil.plots.len() { if w.oil.plots[i].ordered { w.built_up(i, COLUMNS) } }
+        plots_tick(mut w, { _who => here }, { _who => 0.5 })
+    }
+}
+
+test "an oil plot is bought, built, manned and sells its barrels" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        let refused = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+        assert refused.contains("cannot pay") && w.oil.plots.len() == 0
+        // A partner's limit is named as what it is, and nothing is taken.
+        w.balances.insert(OWNER.clone(), 1000)
+        w.limits.insert(OWNER.clone(), 1000)
+        assert press(mut w, 0, DO_BUY_PLOT, 0, 0) == "Your limit is $$1,000 a time; this needs ${ic_core.money(PLOT_PRICE)}. Nothing was charged." && w.oil.plots.is_empty() && w.booked.is_empty()
+        w.limits.insert(OWNER.clone(), 0)
+        w.balances.insert(OWNER.clone(), 5000000)
+        assert press(mut w, 0, DO_BUY_PLOT, 0, 0).starts_with("Bought")
+        assert press(mut w, 0, DO_BUY_PLOT, 0, 0).contains("already sold")
+        assert press(mut w, 0, DO_BUY_GEAR, 0, 1).contains("building first")
+        assert press(mut w, 0, DO_ORDER, 0, 0).starts_with("Ordered")
+        for g in 0..GEAR_COUNT { assert press(mut w, 0, DO_BUY_GEAR, g.to_i64(), GEAR[g].start).contains("once built") }
+        assert w.oil.plots[0].units.len() == 0
+        run_plots(mut w, true, 2)
+        assert w.oil.plots[0].ready() && w.oil.plots[0].units.len() == 5 && w.gear_have(0, TANK) == 5
+        assert w.gear_due(0, PUMP) == 14
+        for _k in 0..14 {
+            let (x, z) = w.pump_choices(0)[0]
+            let _ = stand(mut w, "oil_pumpjack", pos(x, 64, z), 0)
+            w.pump_done(0, true)
+        }
+        assert w.gear_due(0, PUMP) == 0 && w.gear_have(0, PUMP) == 14
+        for k in 0..POSTS.len() { assert press(mut w, 0, DO_HIRE, k.to_i64(), 0).starts_with("Hired") }
+        let before = w.balances.lookup_str(OWNER) ?? 0
+        run_plots(mut w, true, 60)
+        assert (w.balances.lookup_str(OWNER) ?? 0) > before && w.oil.plots[0].last_sale.len() > 0
+        // Everything that changed the account is booked for the market.
+        let booked: i64 = 0
+        for b in w.booked { booked += b.amount }
+        assert 5000000 + booked == (w.balances.lookup_str(OWNER) ?? 0)
+        for tab in 0..4 {
+            let page = w.plot_page(0, boss(), tab.to_u32())
+            assert page.title == "Ostrand refinery" && page.widgets.len() > 3
+        }
+        // A stranger sees that it is sold and can do nothing.
+        let other = Viewer { pays: "p:8", member: false, manages: false }
+        assert w.plot_page(0, other, 0).tabs.len() == 0
+        assert w.plot_act(0, other, ic_ui.Action { screen: 0, verb: DO_SELL }) == "That is not your refinery."
+    }
+}
+
+test "crude without room in the tanks goes to the pipeline from the ninth pumpjack on" {
+    provide { std.sys.SystemFs } {
+        for pumps in [8i64, 9, 48] {
+            let w = new_work(1)
+            w.balances.insert(OWNER.clone(), 9000000)
+            let _ = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+            for _k in 0..pumps {
+                let (x, z) = w.pump_choices(0)[0]
+                let _ = stand(mut w, "oil_pumpjack", pos(x, 64, z), 0)
+            }
+            assert w.gear_free(0, PUMP) == MAX_PUMPS - pumps
+            w.oil.plots[0].stock[CRUDE].tank = w.oil.plots[0].capacity(CRUDE)
+            w.booked = []
+            run_plots(mut w, true, 5)
+            assert (w.booked.len() > 0) == (pumps > PIPE_AFTER)
+            for b in w.booked { assert b.amount % 10 == 0 && b.why == "Crude pipeline" }
+        }
+    }
+}
+
+test "away a refinery runs at half speed with a manager and stands still without" {
+    provide { std.sys.SystemFs } {
+        let made: Vec<i64> = []
+        for (here, manager) in [(true, true), (false, true), (false, false)] {
+            let w = new_work(1)
+            w.balances.insert(OWNER.clone(), 9000000)
+            let _ = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+            let _ = press(mut w, 0, DO_ORDER, 0, 0)
+            let _ = press(mut w, 0, DO_BUY_GEAR, 0, 1)
+            run_plots(mut w, true, 2)
+            let _ = press(mut w, 0, DO_HIRE, OPERATOR.to_i64(), 0)
+            if manager { let _ = press(mut w, 0, DO_HIRE, MANAGER.to_i64(), 0) }
+            w.oil.plots[0].stock[CRUDE].tank = 500000
+            run_plots(mut w, here, 20)
+            made.push(w.oil.plots[0].stock[REFINED].tank)
+            let told = w.plots_told(OWNER)
+            assert if here { told == "" } else if manager { told.contains("wages") } else { told.contains("stood still") }
+            assert w.plots_told(OWNER) == ""
+        }
+        assert made[0] == 20 * 12000 && made[1] == made[0] / 2 && made[2] == 0
+    }
+}
+
+test "a refinery's barrels wait for the owner's trucks once 64 are there" {
+    provide { std.sys.SystemFs } {
+        for here in [true, false] {
+            let w = new_work(1)
+            w.balances.insert(OWNER.clone(), 9000000)
+            let _ = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+            let _ = press(mut w, 0, DO_ORDER, 0, 0)
+            run_plots(mut w, true, 2)
+            for post in [DRIVER, MANAGER] { assert press(mut w, 0, DO_HIRE, post.to_i64(), 0).starts_with("Hired") }
+            assert press(mut w, 0, DO_SHIP, SHIP_OWN.to_i64(), 0) == "Depot barrels go: your trucks store them at a port or airport. They are not sold."
+            w.oil.plots[0].stock[DIESEL].depot = 63
+            run_plots(mut w, here, 2)
+            assert w.oil_trucks.is_empty() && crew_status(w, 0, DRIVER) == "Not selling (own trucks). A truck comes when 64 barrels wait."
+            w.oil.plots[0].stock[JET].depot = 70
+            run_plots(mut w, here, 2)
+            // Away it works every other step.
+            assert w.oil_trucks.len() == (if here { 2 } else { 1 }) && w.oil_trucks[0] == (0, !here)
+            assert w.oil.plots[0].stock[DIESEL].depot == 63 && w.oil.plots[0].last_sale == ""
+            // The best goes first, and only so many stacks.
+            assert w.oil.plots[0].truck_load(2, 64) == [(JET, 64), (JET, 6)] && w.oil.plots[0].truck_load(9, 64).len() == 3
+            w.notices = []
+            for _k in 0..2 { w.truck_went(0, [], 0, !here, "Needs a driver. Hire one at the desk.") }
+            assert w.notices.len() == 1 && w.notices[0].text == "[Refinery] Your shipping company has not picked up: Needs a driver. Hire one at the desk."
+            assert crew_status(w, 0, DRIVER) == "Not selling (own trucks). Needs a driver. Hire one at the desk."
+            w.truck_went(0, [(JET, 64), (JET, 6)], 900, !here, "A truck is taking your barrels to Port Ostrand.")
+            assert w.oil.plots[0].stock[JET].depot == 0 && w.oil.plots[0].stock[DIESEL].depot == 63
+            assert w.plots_told(OWNER).contains("your trucks took 70 barrels (trips $$900), wages") == !here
+            assert press(mut w, 0, DO_SHIP, SHIP_KEEP.to_i64(), 0) == "Barrels stay in the depot. They are not sold." && press(mut w, 0, DO_SHIP, SHIP_SELL.to_i64(), 0) == "The Shipping Driver sells your barrels."
+        }
+    }
+}
+
+test "a refinery's buttons say why they are grey and its state survives a save" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(1)
+        w.balances.insert(OWNER.clone(), 1000000)
+        let _ = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+        for x in w.plot_page(0, boss(), 1).widgets { if x is .Button { why, .. } { assert why == "Order the refinery building first." } }
+        let _ = press(mut w, 0, DO_ORDER, 0, 0)
+        for x in w.plot_page(0, boss(), 3).widgets { if x is .Button { verb, why, .. } && verb != DO_GUARDS { assert why == "The refinery building is not up yet." } }
+        let paid = w.balances.lookup_str(OWNER) ?? 0
+        let _ = press(mut w, 0, DO_BUY_GEAR, 4, 1)
+        // The builders keep a tenth of what is not built, and going on later costs only that part.
+        w.oil.plots[0].built = COLUMNS / 2
+        let rest = building_price(w.oil.plots[0])
+        assert press(mut w, 0, DO_CANCEL, 0, 0).contains("Refund") && (w.balances.lookup_str(OWNER) ?? 0) == paid + (rest * 9 + 5) / 10
+        let _ = press(mut w, 0, DO_ORDER, 0, 0)
+        assert (w.balances.lookup_str(OWNER) ?? 0) == paid + (rest * 9 + 5) / 10 - rest
+        w.oil.plots[0].built = 0
+        run_plots(mut w, true, 2)
+        w.oil.plots[0].stock[DIESEL].depot = 100
+        assert w.take_barrels(0, boss(), 3).count == 64 && w.oil.plots[0].stock[DIESEL].depot == 36
+        let raw = w.save()
+        let again = Work.load(test_tables(), raw.clone())?
+        assert again.save() == raw && again.oil.plots[0].stock[DIESEL].depot == 36
+    }
+}
+
+// A refinery that stands, for the buttons of its desk.
+fn desk_work() -> Work needs { std.sys.Fs } {
+    let w = new_work(1)
+    w.balances.insert(OWNER.clone(), 9000000)
+    let _ = press(mut w, 0, DO_BUY_PLOT, 0, 0)
+    let _ = press(mut w, 0, DO_ORDER, 0, 0)
+    run_plots(mut w, true, 2)
+    w
+}
+
+test "a double click on Sell now sells one load of barrels, not two" {
+    provide { std.sys.SystemFs } {
+        let w = desk_work()
+        w.oil.plots[0].stock[DIESEL].depot = 2 * LOAD
+        assert press(mut w, 0, DO_SELL, 0, 0).starts_with("Sold 200 diesel")
+        assert press(mut w, 0, DO_SELL, 0, 0) == "That sale is done. Wait a moment before the next one." && w.oil.plots[0].stock[DIESEL].depot == LOAD
+        w.time += SALE_GAP
+        assert press(mut w, 0, DO_SELL, 0, 0).starts_with("Sold 200 diesel") && w.oil.plots[0].stock[DIESEL].depot == 0
+    }
+}
+
+test "the limit of a product stops at both ends, and depot barrels go where they are sent at once" {
+    provide { std.sys.SystemFs } {
+        let w = desk_work()
+        for (more, limit) in [(1i64, -1i64), (0, 2000), (0, 500), (0, 100), (0, 0), (0, 0), (1, 100)] {
+            let _ = press(mut w, 0, DO_LIMIT, DIESEL.to_i64(), more)
+            assert w.oil.plots[0].stock[DIESEL].limit == limit
+        }
+        for way in [SHIP_KEEP, SHIP_OWN, SHIP_SELL, SHIP_KEEP] {
+            let _ = press(mut w, 0, DO_SHIP, way.to_i64(), 0)
+            assert w.oil.plots[0].shipping == way
+            // Its own button is grey, and what earns nothing asks first.
+            let seen: i64 = 0
+            for x in w.plot_page(0, boss(), 0).widgets { if x is .Button { verb, a, why, ask, .. } && verb == DO_SHIP {
+                assert (why != "") == (a == way.to_i64()) && ask == (a != SHIP_SELL.to_i64())
+                seen += 1
+            } }
+            assert seen == 3
+        }
+        assert press(mut w, 0, DO_SHIP, 3, 0) == "Choose one of the three." && w.oil.plots[0].shipping == SHIP_KEEP
+    }
+}
+
+// A lot of its own for player 7, with a console on line and a rack that has a switch.
+fn data_center() -> Work needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let w = new_work(17)
+    w.claims.push(Claim { key: "LOT:1", owner: OWNER.clone(), holder: OWNER.clone(), x0: 0, z0: 0, x1: 40, z1: 40 })
+    let console = stand(mut w, "dc_console", pos(20, 64, 20), 0)
+    assert w.touch(Cell { role: .Node, idx: console }, holding(stack_of(w, "fiber_cable", 12))).take == 8
+    let rack = stand(mut w, "server_rack", pos(21, 64, 20), 0)
+    assert w.touch(Cell { role: .Node, idx: rack }, holding(stack_of(w, "network_switch", 1))).take == 1
+    w
+}
+
+fn rack_in(mut w: Work, i: u64, id: str) -> Touched { w.touch(Cell { role: .Node, idx: i }, holding(stack_of(w, id, 1))) }
+
+fn host(mut w: Work, steps: i64) {
+    for _i in 0..steps {
+        w.time += 100
+        hosting_tick(mut w, { _who => true }, { _d, _p => true })
+    }
+}
+
+test "a coolant unit lets the room coolers of its lot do more, and does nothing without them" {
+    provide { std.sys.SystemFs } {
+        let w = data_center()?
+        for _k in 0..6 { assert rack_in(mut w, 1, "ai_server").take == 1 }
+        let unit = stand(mut w, "coolant_unit", pos(24, 64, 20), 0)
+        assert page_texts(w.page(Cell { role: .Node, idx: unit }, 0)).contains("no room cooler here yet")
+        assert w.sites({ _d, _p => true })[0].cooled[AI] == 0
+        // One cooler: 18 kilowatts and not 10, so three AI servers and not one.
+        let _ = stand(mut w, "room_cooler", pos(22, 64, 20), 0)
+        assert w.sites({ _d, _p => true })[0].cooled[AI] == 3
+        assert page_texts(w.page(Cell { role: .Node, idx: unit }, 0)).contains("1 coolant units, 1 room coolers: 8 kW more")
+        // A chiller counts as before.
+        let _ = stand(mut w, "chiller_plant", pos(26, 64, 20), 0)
+        let s = w.sites({ _d, _p => true })[0]
+        let still = Site { owner: s.owner.clone(), holder: s.holder.clone(), lot: s.lot }
+        assert w.site_duties(still)[0].alert.starts_with("No server is working: check") && !w.site_duties(s)[0].alert.starts_with("No server")
+        assert s.cold() == 78.0 && s.cooled[AI] == 6
+        // One unit serves four coolers.
+        for k in 0..5 { let _ = stand(mut w, "room_cooler", pos(20 + k.to_i64(), 64, 26), 0) }
+        assert w.sites({ _d, _p => true })[0].extra() == 32.0
+    }
+}
+
+test "what a closed company is owed for hosting goes to who holds the land" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(18)
+        w.claims.push(Claim { key: "LOT:1", owner: "b:b1", holder: OWNER.clone(), x0: 0, z0: 0, x1: 9, z1: 9 })
+        w.hosting_due.insert("b:b1", 700.0)
+        w.company_passes("b:b1", "p:99")
+        assert (w.hosting_due.lookup_str("b:b1") ?? 0.0) == 0.0 && (w.hosting_due.lookup_str(OWNER) ?? 0.0) == 700.0
+    }
+}
+
+test "a manager takes the hosting contracts that the servers carry, one after the other" {
+    provide { std.sys.SystemFs } {
+        let w = data_center()?
+        for _k in 0..4 { assert rack_in(mut w, 1, "compute_server").take == 1 }
+        let _ = stand(mut w, "room_cooler", pos(22, 64, 20), 0)
+        host(mut w, 3)
+        assert w.deals.len() == 0
+        let i = w.crew_of(OWNER)
+        w.office.crews[i].staff.push(Hire { id: 1, role: RUNS_IT, name: "Ada", last_day: 0 })
+        w.office.crews[i].auto = false
+        host(mut w, 1)
+        assert w.deals.len() == 0
+        w.office.crews[i].auto = true
+        host(mut w, 5)
+        // The other contracts need more servers than there are.
+        assert w.deals.len() == 1 && OFFERS[w.deals[0].offer.to_u64()].name == "Web hosting" && w.deals[0].owner == OWNER
+        assert std.text.join(w.office.crews[i].log, " ").contains("Manager took the hosting contract Web hosting.")
+    }
+}
+
+test "a data center earns with power and cooling, wears its servers and stops at its limits" {
+    provide { std.sys.SystemFs } {
+        let w = data_center()?
+        for _k in 0..6 { assert rack_in(mut w, 1, "compute_server").take == 1 }
+        assert rack_in(mut w, 1, "compute_server").said == "This rack is full."
+        let at = Cell { role: .Node, idx: 0 }
+        assert page_texts(w.page(at, 0)).contains("Some servers are not cooled")
+        let _ = stand(mut w, "room_cooler", pos(22, 64, 20), 0)
+        w.balances.insert(OWNER.clone(), 0)
+        host(mut w, 12)
+        // Town power: six servers at $1,000 an hour less 6 kilowatts at $90, for a minute.
+        assert (w.balances.lookup_str(OWNER) ?? 0) == (6000 - 540) / 60
+        assert page_texts(w.page(at, 0)).contains("you get $5,460")
+        host(mut w, 240 * 30)
+        assert condition(w.nodes[1].slots[0]) < 60
+        w.nodes[1].slots[0] = w.nodes[1].slots[0].worn(5, true)
+        assert rack_in(mut w, 1, "storage_drive").said.contains("repaired") && !is_broken(w.nodes[1].slots[0])
+        assert rack_in(mut w, 1, "server_service_kit").said.contains("serviced")
+        // Off the lot nothing counts.
+        w.claims = []
+        assert w.sites({ _d, _p => true }).len() == 0 && page_texts(w.page(at, 0)).contains("land that you own")
+    }
+}
+
+test "an owner has at most 24 servers, 8 of them AI, and four contracts to choose from" {
+    provide { std.sys.SystemFs } {
+        let w = data_center()?
+        for r in 0..4 { let _ = stand(mut w, "server_rack", pos(23 + r.to_i64(), 64, 20), 0) }
+        for n in 0..8 { assert rack_in(mut w, 1 + n / 6, "ai_server").take == 1 }
+        assert rack_in(mut w, 2, "ai_server").said.contains("8 AI servers")
+        for n in 8..24 { assert rack_in(mut w, 1 + n / 6, "storage_server").take == 1 }
+        let full = rack_in(mut w, 5, "storage_server")
+        assert full.take == 0 && full.said.contains("24 servers")
+        assert w.slot_room(Cell { role: .Node, idx: 5 }, 0, stack_of(w, "storage_server", 1)) == 0
+        let at = Cell { role: .Node, idx: 0 }
+        for k in 0..3 { assert w.act(at, ic_ui.Action { screen: 0, verb: DO_TAKE_DEAL, a: k.to_i64() }).starts_with("Contract taken") }
+        // Its generator stands in land that is not loaded.
+        let gen = stand(mut w, "gen_diesel", pos(20, 64, 28), 0)
+        w.gens[gen].running = true
+        assert !page_texts(w.page(at, 0)).contains("not loaded")
+        w.time = HOSTING_TICKS
+        hosting_tick(mut w, { _o => false }, { _d, _p => false })
+        assert page_texts(w.page(at, 0)).contains("not loaded: no pay")
+        assert w.act(at, ic_ui.Action { screen: 0, verb: DO_TAKE_DEAL, a: 3 }).contains("3 contracts at once")
+        assert w.act(at, ic_ui.Action { screen: 0, verb: DO_DROP_DEAL, a: 0 }).contains("cancelled")
+    }
+}
+
+test "a contract kept all day pays its bonus, a missed one half and ends after three" {
+    let d = Deal { owner: OWNER, offer: 0, days: 5, today: 0, met: 0, misses: 0, pot: 0.0 }
+    let paid: f64 = 0.0
+    for _i in 0..240 { paid += d.step(100, true, 600.0) }
+    assert std.f64.round(paid) == 200.0 && d.days == 4 && d.misses == 0
+    for _i in 0..720 { let _ = d.step(100, false, 600.0) }
+    assert d.misses == 3 && d.over()
+}
+
+test "backup batteries carry the servers for half a day" {
+    provide { std.sys.SystemFs } {
+        let w = data_center()?
+        assert rack_in(mut w, 1, "compute_server").take == 1
+        let _ = stand(mut w, "room_cooler", pos(22, 64, 20), 0)
+        let _ = stand(mut w, "ups_unit", pos(24, 64, 20), 0)
+        host(mut w, 200)
+        assert w.nodes[0].charge == 12000
+        // The free days of town power are over and nobody pays.
+        w.accts.push(Account { key: "LOT:1", owner: OWNER.clone(), free_until: 0, paid_until: 0, subscribed: false, notified: true })
+        let s = w.sites({ _d, _p => true })
+        assert s[0].backup && s[0].gross == 1000.0 && s[0].bill == 0.0
+        host(mut w, 121)
+        assert w.nodes[0].charge == 0 && !w.sites({ _d, _p => true })[0].power
+    }
+}
+
+/// Everything written on a page, to look for a sentence in.
+/// The list lines of a page that hold `word`.
+fn listed(p: ic_ui.Page, word: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in p.widgets { if x is .List { lines, .. } { for l in lines {
+        let text = std.text.join(l.cells, " ")
+        if text.contains(word) { out.push(text) }
+    } } }
+    out
+}
+
+fn page_texts(p: ic_ui.Page) -> str {
+    let out = ""
+    for x in p.widgets {
+        if x is .Text { text, .. } { out.push("${text}\n") }
+        if x is .Row { key, value, .. } { out.push("${key}: ${value}\n") }
+        if x is .Button { label, why, .. } { out.push("${label} ${why}\n") }
+    }
+    out
+}
+
+// ---- robots ----
+
+/// A flat floor at 64 where nothing passes what stands on it.
+fn run_bots(mut w: Work, n: u64) {
+    let walls: Vec<Pos> = []
+    for m in w.machines { for p in cells(w.t.machines[m.kind.to_u64()], m.pos, m.face) { walls.push(p) } }
+    for b in w.containers { if w.t.machines[b.at.kind.to_u64()].kind != "DOCK" { walls.push(b.at.pos) } }
+    for _i in 0..n {
+        robots_tick(mut w, { _d, _p => true }, { _d, p => if p.y >= 64 && !walls.contains(p) { Way.Room } else { Way.Solid } }, { _who => .None })
+        let _ = w.parcels_tick()
+        run_near(mut w, 0, pos(0, 64, 0), 100, 1)
+    }
+}
+
+fn robot(mut w: Work, id: str, at: Pos) -> u64 {
+    let n = w.place_robot(stack_of(w, id, 1), 1, "Ann", 0, at) ?? 0
+    w.bot_at(n) ?? 0
+}
+
+fn held(w: Work, bin: u64, id: str) -> u32 {
+    let n: u32 = 0
+    for st in w.containers[bin].items { if st.id == item_id(w, id) { n += st.count } }
+    n
+}
+
+test "a robot hauls between two stores and says when there is nothing left" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(71)
+        let a = stand(mut w, "part_bin", pos(0, 64, 0), 0)
+        let b = stand(mut w, "part_bin", pos(9, 64, 0), 0)
+        w.containers[a].items[0] = stack_of(w, "steel_ingot", 50)
+        let i = robot(mut w, "agv_robot", pos(4, 64, 3))
+        assert w.bot_text(i).contains("press Auto")
+        assert page_texts(w.bot_page(i, 1)).contains("Choose a pickup and a drop-off store first.")
+        assert w.bot_act(i, 2, click(DO_AUTO, 0, "")).contains("somebody else")
+        for (n, at) in [(1i64, pos(0, 64, 0)), (2, pos(9, 64, 0))] { assert w.bot_act(i, 1, click(DO_LINK, far_code(w.bots[i].home, at) * 3 + n, "")) == "Set." }
+        let _ = w.bot_act(i, 1, click(DO_MODE, MODE_HAUL.to_i64(), ""))
+        run_bots(mut w, 5)
+        std.test.assert_eq("on its way", w.bot_text(i), "Going to Part Bin")
+        run_bots(mut w, 600)
+        assert held(w, a, "steel_ingot") == 0 && held(w, b, "steel_ingot") == 50
+        assert w.bot_text(i).contains("is empty") && w.bots[i].battery < w.t.robots[0].battery_max
+        // One that keeps its own part running waits for an order, and says what its machine lacks.
+        let m = stand(mut w, "manual_lathe", pos(0, 64, 20), 0)
+        let k = robot(mut w, "shop_robot", pos(4, 64, 23))
+        w.set_mode(k, MODE_TEND)
+        w.bots[k].keeps_part = true
+        w.bots[k].machines = [pos(0, 64, 20)]
+        w.bots[k].a = .Some(pos(0, 64, 0))
+        w.bots[k].resting = true
+        std.test.assert_eq("nothing runs", w.bot_text(k), "Waiting for an order")
+        w.machines[m].running = true
+        std.test.assert_eq("its machine lacks something", w.bot_text(k), "Waiting for an order (${w.machine_trouble(m)})")
+    }
+}
+
+test "a robot on Auto makes an order from raw stock and puts it in the crate" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(72)
+        let _ = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let store = stand(mut w, "part_bin", pos(6, 64, 0), 0)
+        w.containers[store].items[0] = stack_of(w, "steel_ingot", 40)
+        w.containers[store].items[1] = stack_of(w, "carbide_insert", 2)
+        let i = robot(mut w, "shop_robot", pos(3, 64, 4))
+        let shaft = item_id(w, "shaft")
+        assert w.order_new(1, item_id(w, "manpads"), 1).len() > 0 && w.order_new(3, shaft, 1).contains("a hired machinist or hauler")
+        assert w.order_new(1, shaft, 6) == ""
+        run_bots(mut w, 41)
+        assert w.orders[0].note.contains("not on Auto")
+        let _ = w.bot_act(i, 1, click(DO_AUTO, 0, ""))
+        // Without a crate it makes the parts and then asks for one.
+        run_bots(mut w, 400)
+        assert w.orders[0].state == O_MAKING && w.machines[0].running
+        assert w.machines[0].held_until > w.time && w.orders[0].bot == w.bots[i].id
+        run_bots(mut w, 6000)
+        std.test.assert_eq("asks for a crate", w.orders[0].note, "Needs a Shipping Crate: craft it (4 oak planks + 4 iron ingots make 2). Place it within 32 blocks of the machines.")
+        let crate_i = stand(mut w, "ship_crate", pos(6, 64, 6), 0)
+        run_bots(mut w, 1200)
+        assert held(w, crate_i, "shaft") == 6 && w.orders[0].state == O_DONE && !w.machines[0].running
+        // What it takes up with it, it still knows when it is put down again.
+        let back = w.pick_up(i)
+        assert w.bots[i].packed && w.place_robot(back[0], 1, "Ann", 0, pos(3, 64, 4)) == .Some(w.bots[i].id)
+        assert w.bots.len() == 1 && !w.bots[i].packed
+    }
+}
+
+test "a stuck order says what is missing and where to put it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(73)
+        let _ = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let _ = stand(mut w, "part_bin", pos(6, 64, 0), 0)
+        let _ = stand(mut w, "ship_crate", pos(6, 64, 6), 0)
+        let i = robot(mut w, "shop_robot", pos(3, 64, 4))
+        let said = w.start_auto(i)
+        assert said.contains("Stock from 6 64 0, parts to 6 64 6. Tip: place a Charging Dock near it.")
+        assert w.order_new(1, item_id(w, "shaft"), 4) == ""
+        run_bots(mut w, 41)
+        assert w.orders[0].state == O_BLOCKED && w.orders[0].note.contains("Need 4 more ") && w.orders[0].note.contains("at 6 64 0.")
+        // Nobody else's store counts, and a part no machine here makes names the machine.
+        assert w.order_new(1, item_id(w, "turbine_main_shaft"), 1) == ""
+        run_bots(mut w, 41)
+        assert w.orders[1].note.contains("No machine of yours makes")
+        let page = page_texts(w.shop_page(1, 1, 0))
+        assert page.contains("Stuck") && page.contains("Need 4 more")
+        let _ = w.shop_act(1, click(DO_ORDER_CANCEL, 1, ""))
+        assert w.orders[0].state == O_CANCELLED
+    }
+}
+
+test "an order says where its parts lie, can be cancelled, and stands still while nothing can ship it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(75)
+        let _ = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let store = stand(mut w, "part_bin", pos(6, 64, 0), 0)
+        let _ = stand(mut w, "ship_crate", pos(6, 64, 6), 0)
+        w.containers[store].items[0] = stack_of(w, "shaft", 5)
+        let _ = w.start_auto(robot(mut w, "shop_robot", pos(3, 64, 4)))
+        let shaft = item_id(w, "shaft")
+        // Any number goes, typed in.
+        assert w.shop_act(1, ic_ui.Action { b: 8, ..click(DO_ORDER_NEW, shaft.to_i64(), "641") }).contains("1 to 640")
+        assert w.shop_act(1, click(DO_ORDER_NEW, shaft.to_i64(), "37\n")) == "Ordered." && w.orders[0].qty == 37
+        // Before the robot has them in its hands.
+        run_bots(mut w, 3)
+        assert w.check_text(1).contains("| Finished ${w.t.items.name(shaft)}: 5 in the Part Bin at 6 64 0. (")
+        assert w.order_word(2, 1, "cancel", "") == "You have no order #1."
+        w.notices = []
+        assert w.order_word(1, 1, "cancel", "") == "Order #1 cancelled." && w.orders[0].state == O_CANCELLED
+        assert w.notices[0].text.starts_with("[Robots] Order #1 cancelled. Finished ")
+        w.containers[store].items[0] = stack_of(w, "steel_ingot", 40)
+        w.containers[store].items[1] = stack_of(w, "carbide_insert", 2)
+        let won = ShopOrder { id: 0, owner: 1, contract: 7, item: shaft, qty: 3 }
+        assert w.order_contract(won.clone())
+        w.order_way(1, false, "Nothing can ship this")
+        run_bots(mut w, 600)
+        assert w.orders[1].note == "Nothing can ship this" && w.orders[1].state == O_BLOCKED && !w.machines[0].running
+        w.order_way(1, false, "")
+        run_bots(mut w, 600)
+        assert w.machines[0].parts_made > 0
+        // Once its goods are on the way nothing more is made for it, whatever the robot does.
+        w.order_shipped(1, "")
+        for mode in [MODE_TEND, MODE_IDLE] {
+            w.bots[0].mode = mode
+            run_bots(mut w, 60)
+            std.test.assert_eq("on the way", "${w.orders[1].state} ${w.orders[1].note}", "$O_SHIPPING Shipping")
+            assert w.view_of(1) is .Some(v) && !v.need.any({ n => n.order == w.orders[1].id })
+        }
+        w.bots[0].mode = MODE_TEND
+        w.order_way(1, false, "")
+        assert w.orders[1].state == O_PLANNING
+        // A cancelled contract is not opened again, and one that is lost says so.
+        let _ = w.order_word(1, 2, "cancel", "")
+        assert !w.order_contract(won.clone()) && w.order_contract(ShopOrder { contract: 8, ..won.clone() })
+        w.order_lost(2)
+        assert w.notices[w.notices.len() - 1].text.starts_with("[Robots] Order #3 stopped: contract #8 is lost or expired. The material stays yours.")
+    }
+}
+
+/// Which of the four stores in a row this player's robots take from.
+fn takes_of(w: Work, who: u64) -> str {
+    let out = ""
+    for x in [0i64, 2, 4, 6] { out.push(if w.may_take(who, 0, pos(x, 64, 0)) { "y" } else { "n" }) }
+    out
+}
+
+test "on shared land robots take only from chests on record as their owner's, and the record can be changed" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(78)
+        for (x, by) in [(0i64, 1u64), (2, 2), (4, 0)] {
+            let _ = stand(mut w, "part_bin", pos(x, 64, 0), 0)
+            w.belongs(0, pos(x, 64, 0), by)
+        }
+        w.chest_known(0, pos(6, 64, 0), .None)
+        // Free land: never from another person's.
+        assert takes_of(w, 1) == "ynyy" && takes_of(w, 2) == "nyyy"
+        w.claims.push(Claim { key: "7", owner: "p:1", holder: "p:1", x0: 0, z0: 0, x1: 15, z1: 15, partners: [2], shared: true, name: "Lot 7" })
+        assert takes_of(w, 1) == "ynnn" && takes_of(w, 2) == "nynn" && takes_of(w, 3) == "nnnn"
+        assert w.mark_store(3, 0, [pos(4, 64, 0)], true) == "That is not on a lot you belong to."
+        assert w.mark_store(1, 0, [pos(2, 64, 0)], true) == "Somebody else is on record for that one."
+        assert w.mark_store(2, 0, [pos(0, 64, 0)], false) == "That one is not on record as yours."
+        assert w.mark_lot(2, "Ben", 0, pos(5, 64, 5)).starts_with("Marked 2 old chests as yours, at 4 64 0, 6 64 0.")
+        assert takes_of(w, 2) == "nyyy" && w.letters.len() == 1 && w.letters[0].0 == 1 && w.letters[0].1.starts_with("Ben marked 2 old chests on Lot 7 for their robots.")
+        // What was marked by the lot anybody there can take back.
+        assert w.mark_store(1, 0, [pos(4, 64, 0)], false) == "Not marked as yours any more." && takes_of(w, 2) == "nyny"
+        w.nag([1])
+        assert w.letters.is_empty() && w.notices[w.notices.len() - 1].text.starts_with("Ben marked")
+        w.chest_gone(0, pos(6, 64, 0))
+        assert w.game_chests.len() == 0 && w.put_down_by(0, pos(6, 64, 0)) == 0
+        // A stranger's own chest is out of reach once it stands on their lot, on record or not.
+        w.belongs(0, pos(9, 64, 9), 3)
+        assert !w.may_take(3, 0, pos(9, 64, 9))
+        w.claims = []
+        assert w.may_take(3, 0, pos(9, 64, 9))
+    }
+}
+
+test "a machinist on shared land takes from the stores beside the machine that are on record as their owner's, and from no other" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(84)
+        let m = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let beside = neighbors(w.t.machines[w.machines[m].kind.to_u64()], pos(0, 64, 0), w.machines[m].face)
+        for k in 0..3 {
+            let _ = stand(mut w, "part_bin", beside[k], 0)
+            if k < 2 { w.belongs(0, beside[k], k + 1) }
+        }
+        // Free land: never from another person's. Shared: not from one that is on nobody's record either.
+        std.test.assert_eq("free land", "${w.stores_beside(1, m).len()} ${w.stores_beside(2, m).len()}", "2 2")
+        w.claims.push(Claim { key: "7", owner: "p:1", holder: "p:1", x0: -16, z0: -16, x1: 15, z1: 15, partners: [2], shared: true, name: "Lot 7" })
+        std.test.assert_eq("shared land", "${w.stores_beside(1, m).len()} ${w.stores_beside(2, m).len()}", "1 1")
+    }
+}
+
+test "a stuck order says who sells what is missing and which other chest has it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(79)
+        let _ = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let _ = stand(mut w, "part_bin", pos(6, 64, 0), 0)
+        let other = stand(mut w, "part_bin", pos(8, 64, 0), 0)
+        w.sides = [Side { who: 1, account: "b:b1" }, Side { who: 2, account: "b:b1" }]
+        w.belongs(0, pos(8, 64, 0), 2)
+        w.containers[other].items[0] = stack_of(w, "steel_ingot", 2)
+        let _ = w.start_auto(robot(mut w, "shop_robot", pos(3, 64, 4)))
+        assert w.order_new(1, item_id(w, "shaft"), 4) == "" && w.order_new(1, item_id(w, "turbine_main_shaft"), 1) == ""
+        run_bots(mut w, 41)
+        let steel = item_id(w, "steel_ingot")
+        assert w.sellers_asked.contains((1, steel)) && w.sellers_asked.contains((1, item_id(w, "ship_crate")))
+        assert w.orders[0].note.contains("2 are in the Part Bin at 8 64 0. The robot doesn't use that one.")
+        for (_who, item) in w.sellers_asked { w.sellers.push(Seller { who: 1, item: item, buy: "on the phone's Market from X", shop: "X", price: 500 + item.to_i64() % 7 }) }
+        run_bots(mut w, 40)
+        assert w.orders[0].note.contains("You can buy it on the phone's Market from X.") && w.orders[0].note.contains("Shipping Crate: buy it on the phone's Market from X or craft it (")
+        assert w.orders[1].note.contains("You need a ") && w.orders[1].note.contains(" for order #2: X sells it for $50")
+        // A lathe that could make it stands too far from the robot on Auto, beside one that is not: nobody has to buy a second.
+        let _ = stand(mut w, "cnc_lathe", pos(50, 64, 0), 0)
+        let _ = robot(mut w, "shop_robot", pos(53, 64, 4))
+        assert w.order_new(1, item_id(w, "rifled_barrel"), 1) == ""
+        run_bots(mut w, 41)
+        assert w.orders[2].note.contains("Your CNC Turning Center at 50 64 0 isn't assigned to your robot. Switch a robot to Auto, or add it with +/- machine (Shop floor > Crew).") && !w.orders[2].note.contains("You need a ")
+        w.bots[1].auto_at = .Some(pos(53, 64, 4))
+        run_bots(mut w, 41)
+        assert w.orders[2].note.contains("isn't assigned to your robot. It is in reach: the robot cannot use it right now.")
+    }
+}
+
+test "a foreman takes one insert for an empty slot, from their own chest near the machine only" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(82)
+        let m = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let near = stand(mut w, "part_bin", pos(-3, 64, 0), 0)
+        let far = stand(mut w, "part_bin", pos(-7, 64, 0), 0)
+        for b in [near, far] { w.containers[b].items[0] = stack_of(w, "carbide_insert", 2) }
+        w.belongs(0, pos(-3, 64, 0), 2)
+        assert !w.fill_insert(2, m)
+        w.machines[m].job = w.t.job("shaft") + 1
+        assert !w.fill_insert(1, m) && w.fill_insert(2, m) && !w.fill_insert(2, m)
+        assert w.machines[m].slots[6].count == 1 && held(w, near, "carbide_insert") == 1 && held(w, far, "carbide_insert") == 2
+    }
+}
+
+test "hosting contracts are taken and cancelled by command, for the land the player stands on" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(83)
+        w.claims.push(Claim { key: "7", owner: "b:b1", holder: "p:1", x0: 0, z0: 0, x1: 15, z1: 15, name: "Lot 7" })
+        w.sides = [Side { who: 1, account: "b:b1" }]
+        assert w.deal_word(1, .Some((5, 5)), "accept", "web") == "Contract taken: Web hosting." && w.deals[0].owner == "b:b1"
+        // Somebody else there, or the same person elsewhere, has contracts of their own.
+        assert w.deal_word(2, .Some((5, 5)), "cancel", "web") == "You do not have that contract: web." && w.deal_word(1, .None, "cancel", "web").starts_with("You do not") && w.deals.len() == 1
+        assert w.deal_word(1, .Some((5, 5)), "accept", "web") == "That contract cannot be taken: web." && w.deal_word(1, .Some((5, 5)), "accept", "x").contains("cannot be taken")
+        assert w.deal_word(1, .Some((5, 5)), "contracts", "").contains("/datacenter cancel web") && w.deal_word(1, .Some((5, 5)), "contracts", "").contains("/datacenter accept bank")
+        let _ = w.deal_word(1, .Some((5, 5)), "accept", "backup")
+        let _ = w.deal_word(1, .Some((5, 5)), "accept", "bank")
+        assert w.deal_word(1, .Some((5, 5)), "accept", "training") == "You can run 3 contracts at once."
+        assert w.deal_word(1, .Some((5, 5)), "cancel", "web") == "Contract cancelled: Web hosting. Today's bonus is gone." && w.deals.len() == 2
+    }
+}
+
+test "a researched reactor burns a fifth less and reaches half as far again" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(80)
+        for def in w.t.gens {
+            if def.id < GEN_REACTOR { continue }
+            let a = gen_of(w.t, def.machine_id)
+            a.enabled = true
+            a.fuel = 1000
+            let b = a.clone()
+            b.saves = true
+            for n in 0..100i64 { let _ = run_generator(w.t, mut a, n, true, false); let _ = run_generator(w.t, mut b, n, true, false) }
+            assert a.fuel == 900 && b.fuel == 920
+            b.far = true
+            assert w.gen_reach(a) == def.range && w.gen_reach(b) == def.range * 3 / 2
+        }
+    }
+}
+
+test "the page of a machine says what the chosen part takes, and which machine is big enough for it" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(82)
+        let c = Cell { role: .Machine, idx: stand(mut w, "manual_lathe", pos(0, 64, 0), 0) }
+        w.machines[c.idx].job = w.t.job("shaft") + 1
+        let page = page_texts(w.page(c, 0))
+        // 120 ticks on a machine of speed 0.6.
+        for line in ["Needs 1 x Steel Ingot\n", "Part size: M (medium)\n", "Insert: carbide or better\n", "Cycle: 10 s (before upgrades)\n"] { assert page.contains(line) }
+        assert !page.contains("Too big")
+        w.machines[c.idx].job = w.t.job("turbine_main_shaft") + 1
+        assert page_texts(w.page(c, 0)).contains("Too big for this machine: needs a Big-Bore Heavy Lathe or larger.")
+        // Where no machine is big enough, the sizes.
+        for k in 0..w.t.machines.len() { w.t.machines[k].max_size = 1 }
+        assert page_texts(w.page(c, 0)).contains("Too big for this machine: XL part, limit M.")
+        let lab = Cell { role: .Machine, idx: stand(mut w, "quality_lab", pos(9, 64, 0), 0) }
+        assert page_texts(w.page(lab, 0)).contains("A = +30% at market, B = normal price, C = -25%, not inspected = -10%")
+    }
+}
+
+test "a furnace says what it still needs" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(81)
+        let c = Cell { role: .Smelter, idx: stand(mut w, w.t.machines[w.t.machines.find_index({ m => m.role == .Smelter && m.smelt_kind == 2 }) ?? 0].id.clone(), pos(0, 64, 0), 0) }
+        assert smelter_says(w.t, w.smelters[c.idx]) == "Put ore or metal in the input slots." && page_texts(w.page(c, 0)).contains("None (using fuel)")
+        w.smelters[c.idx].slots[0] = stack_of(w, "inconel_blend", 1)
+        assert smelter_says(w.t, w.smelters[c.idx]) == "Needs 1 more inconel blend"
+        let r = w.t.smelts.find_index({ r => r.kind == w.smelters[c.idx].kind && r.inputs.len() == 1 }) ?? 0
+        let need = w.t.smelts[r].inputs[0].clone()
+        w.smelters[c.idx].slots[0] = Stack.of(need.alts[0], need.count)
+        assert smelter_says(w.t, w.smelters[c.idx]) == "Needs fuel (coal) in the fuel slot"
+        w.smelters[c.idx].grid = true
+        assert smelter_says(w.t, w.smelters[c.idx]) == "Ready."
+        w.smelters[c.idx].slots[4] = Stack.of(w.t.smelts[r].output, w.t.items.max_stack[w.t.smelts[r].output.to_u64()])
+        assert smelter_says(w.t, w.smelters[c.idx]) == "Output is full. Take the metal out."
+    }
+}
+
+test "a customer gets the faster circuit boards, and shop medicine is named when it does not count" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(76)
+        let (job, chip) = smt_job(w.t) ?? (0, 0)
+        let kind = w.t.machines.find_index({ m => m.role == .Machine && m.jobs.contains(job) }) ?? 0
+        let m = stand(mut w, w.t.machines[kind].id, pos(0, 64, 0), 0)
+        let board = w.t.jobs[job.to_u64()].output
+        for wanted in [false, true] {
+            let l = Ledger.new()
+            for inp in w.t.jobs[job.to_u64()].inputs { l.stock.insert(inp.alts[0], 64) }
+            if wanted { l.smt = .Some((job, chip)) }
+            let used: Vec<Pos> = []
+            let p = plan_order(w.t, Shop { order: 1, spots: [w.spot_of(m, true, false)] }, board, 4, -1, mut l, mut used)
+            assert p.tasks.any({ x => x.job == job }) == wanted
+        }
+        // A machine that may not make a part there says why.
+        let used: Vec<Pos> = []
+        let barred: Vec<Barred> = [Barred { who: 1, item: board, at: .Some((0, pos(0, 64, 0))), why: "Need a licence" }]
+        let l = Ledger.new()
+        for inp in w.t.jobs[job.to_u64()].inputs { l.stock.insert(inp.alts[0], 64) }
+        l.smt = .Some((job, chip))
+        let p = plan_order(w.t, Shop { order: 1, spots: [w.spot_of(m, true, false)], barred: barred }, board, 4, -1, mut l, mut used)
+        assert p.tasks.is_empty() && p.problems.contains("Need a licence")
+        // However many steps down: nothing a machine makes is called raw material.
+        let none = Ledger.new()
+        let deep = plan_order(w.t, Shop { order: 1, spots: [] }, item_id(w, "gaming_desktop"), 1, -1, mut none, mut used)
+        assert deep.missing.len() > 10 && deep.missing.all({ x => w.t.makers[x.0.to_u64()].is_empty() })
+        let _ = stand(mut w, "manual_lathe", pos(0, 64, 9), 0)
+        let store = stand(mut w, "part_bin", pos(6, 64, 0), 0)
+        w.containers[store].items[0] = stack_of(w, "shaft", 1)
+        let _ = w.start_auto(robot(mut w, "shop_robot", pos(3, 64, 4)))
+        assert w.order_contract(ShopOrder { id: 0, owner: 1, contract: 7, item: item_id(w, "shaft"), qty: 3, min_grade: 2, medicine: true })
+        run_bots(mut w, 41)
+        assert w.orders[0].note.ends_with("; clean room made only, the shop medicine here does not count")
+    }
+}
+
+test "stuck orders are told in one line, again when the trouble is another one, after ten minutes and after a login" {
+    let said = "[Robots] 1 order needs something. Type /robots check"
+    let n = Nag { who: 1 }
+    let steel: Vec<str> = ["o:1:material"]
+    let lathe: Vec<str> = ["o:1:machine"]
+    assert n.step(steel, 0) == "" && n.step(steel, 60) == "" && n.step(steel, 100) == said && n.step(steel, 200) == ""
+    assert n.step(lathe, 240) == "" && n.step(lathe, 340) == said
+    // The first trouble again soon after is no news.
+    assert n.step(steel, 500) == "" && n.step(steel, 700) == ""
+    for t in 18..309i64 { assert n.step(steel, t * 40) == "" }
+    assert n.step(steel, 12360) == said
+    provide { std.sys.SystemFs } {
+        let w = new_work(77)
+        let _ = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        let _ = w.start_auto(robot(mut w, "shop_robot", pos(3, 64, 4)))
+        let told: Vec<u64> = []
+        for word in ["few", "off", "all"] {
+            assert w.set_chat(1, word).starts_with("Robot chat: ")
+            w.notices = []
+            assert w.order_new(1, item_id(w, "shaft"), 4) == ""
+            for _i in 0..10 {
+                run_bots(mut w, 40)
+                w.nag([1])
+            }
+            told.push(w.notices.len())
+            // Gone and back: it is said once more.
+            w.nag([])
+        }
+        assert told == [1, 0, 1]
+    }
+}
+
+test "a robot with an empty battery goes to its dock and comes back to work" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(74)
+        let _ = stand(mut w, "charging_dock", pos(5, 64, 5), 0)
+        let i = robot(mut w, "agv_robot", pos(0, 64, 0))
+        w.set_mode(i, MODE_DOCK)
+        w.bots[i].battery = 10
+        run_bots(mut w, 200)
+        assert w.bots[i].block() == pos(5, 64, 5) && w.bots[i].battery > 10 && w.bot_text(i).starts_with("Charging")
+        assert w.look(0, pos(5, 64, 5)) == .Some("charging_dock[charging=true,facing=north]")
+        // A robot walled in says so instead of standing there.
+        w.set_mode(i, MODE_IDLE)
+        w.bots[i].charging = false
+        w.bots[i].battery = 1000
+        let a = stand(mut w, "part_bin", pos(12, 64, 5), 0)
+        let b = stand(mut w, "part_bin", pos(12, 64, 9), 0)
+        w.containers[a].items[0] = stack_of(w, "steel_ingot", 5)
+        w.bots[i].a = .Some(pos(12, 64, 5))
+        w.bots[i].b = .Some(pos(12, 64, 9))
+        w.set_mode(i, MODE_HAUL)
+        for _k in 0..100 {
+            robots_tick(mut w, { _d, _p => true }, { _d, p => if p.y >= 64 && p.x < 9 { Way.Room } else { Way.Solid } }, { _who => .None })
+            w.time += 1
+        }
+        assert w.bot_text(i).contains("Can't walk to the Part Bin at 12 64 5") && held(w, b, "steel_ingot") == 0
+    }
+}
+
+test "a robot opens what is shut only where its owner may, waits until it is open, and a cart fits through no wooden door" {
+    provide { std.sys.SystemFs } {
+        let door = pos(4, 64, 0)
+        // What stands in the wall, whose lot it is on, and whether the goods get through.
+        for (what, lot, through) in [("gate", "p:1", true), ("gate", "p:2", false), ("door", "p:1", false), ("garage", "", false), ("garage", "p:1", true)] {
+            let w = new_work(75)
+            let a = stand(mut w, "part_bin", pos(0, 64, 0), 0)
+            let b = stand(mut w, "part_bin", pos(9, 64, 0), 0)
+            w.containers[a].items[0] = stack_of(w, "steel_ingot", 5)
+            if lot != "" { w.claims.push(Claim { key: "1", owner: lot.clone(), holder: lot.clone(), x0: 4, z0: -99, x1: 4, z1: 99, name: "", billed: 0 }) }
+            let i = robot(mut w, "agv_robot", pos(2, 64, 0))
+            w.bots[i].a = .Some(pos(0, 64, 0))
+            w.bots[i].b = .Some(pos(9, 64, 0))
+            w.set_mode(i, MODE_HAUL)
+            let open = false
+            for k in 0..900 {
+                robots_tick(mut w, { _d, _p => true }, { _d, p =>
+                    if p == door && !open { if what == "gate" { Way.Gate } else if what == "door" { Way.Door } else { Way.Garage([2]) } }
+                    else if p.y < 64 || p.x == 4 && p != door && p.y < 67 && p != pos(4, 65, 0) || p == pos(0, 64, 0) || p == pos(9, 64, 0) { Way.Solid } else { Way.Room }
+                }, { _who => .None })
+                assert open || w.bots[i].x < 4.0
+                if !w.knocks.is_empty() && k % 20 == 0 { open = true }
+                w.time += 1
+            }
+            assert open == through && (held(w, b, "steel_ingot") == 5) == through
+            assert w.notices.any({ n => n.text.contains("The cart is too wide for the door at 4 64 0.") }) == (what == "door")
+        }
+    }
+}
+
+// ---- staff ----
+
+/// One turn of the first crew at a shop that sells steel for $10 and carbide inserts for $50.
+fn staff_turn(mut w: Work, day: i64, boss: u64) -> bool {
+    w.staff_round(0, Turn { day: day, day_left: 12000, boss: boss, rate: 0.5, parts: [80, 40] }, { _who, t, item, n =>
+        let id = t.items.ids[item.to_u64()]
+        let each: i64 = if id == "steel_ingot" { 10 } else if id == "carbide_insert" { 50 } else { 0 }
+        if each == 0 { Priced { price: 0, shop: "No shop on the Market sells ${t.items.name(item)}." } } else { Priced { price: each * n, shop: "Steelworks" } }
+    })
+}
+
+/// A lathe, an empty bin and a crate with a robot on Auto, an account with money and a hired manager.
+fn staffed_shop(seed: i64, money: i64) -> Work needs { std.sys.Fs } {
+    let w = new_work(seed)
+    let _ = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+    let _ = stand(mut w, "part_bin", pos(6, 64, 0), 0)
+    let _ = stand(mut w, "ship_crate", pos(6, 64, 6), 0)
+    let i = robot(mut w, "shop_robot", pos(3, 64, 4))
+    let _ = w.start_auto(i)
+    w.balances.insert("p:1", money)
+    assert w.staff_act("p:1", click(DO_HIRE_STAFF, 0, ""), 1).contains("hired")
+    w
+}
+
+fn money_of(w: Work) -> i64 { w.balances.lookup_str("p:1") ?? 0 }
+fn on_way(w: Work, id: str) -> i64 {
+    let n: i64 = 0
+    for p in w.office.parcels { if p.item == id { n += p.count } }
+    n
+}
+
+test "the manager buys exactly what an order lacks, once, and the robot finishes it" {
+    provide { std.sys.SystemFs } {
+        let w = staffed_shop(81, 10600)
+        // Amounts can be typed.
+        assert w.staff_act("p:1", click(DO_BUDGET, 0, "$1,234"), 1) == "Supplies budget: $1,234 a game day." && w.staff_act("p:1", click(DO_BUDGET, 0, "much"), 1) == "Type a number."
+        assert w.staff_act("p:1", click(DO_RESERVE, 0, "50"), 1) == "He keeps at least $50 in the account." && w.staff_act("p:1", click(DO_RESERVE, 0, "0"), 1).contains("$0 ")
+        assert w.staff_act("p:1", click(DO_BUDGET, 0, "25000"), 1).contains("$25,000")
+        assert money_of(w) == 10000 && w.staff_act("p:1", click(DO_HIRE_STAFF, 0, ""), 1).contains("the most")
+        assert w.order_new(1, item_id(w, "shaft"), 6) == ""
+        w.containers[0].items[0] = stack_of(w, "carbide_insert", 2)
+        run_bots(mut w, 41)
+        std.test.assert_eq("still to order", w.orders[0].note, "Waiting for delivery: Your manager still has to order 6x Steel Ingot.")
+        // Not while nobody can look into a chest of the shop: the steel may lie there.
+        w.unread = [(0, pos(6, 64, 3))]
+        let _ = staff_turn(mut w, 1, 1)
+        assert w.office.parcels.is_empty()
+        w.unread = []
+        let _ = staff_turn(mut w, 1, 1)
+        let steel = on_way(w, "steel_ingot")
+        assert steel == 6 && w.office.parcels.len() == 1
+        let paid = 10000 - money_of(w)
+        std.test.assert_eq("paid", paid, 60i64)
+        // A second look buys nothing, also after a reload, and the order says when it comes.
+        let _ = staff_turn(mut w, 1, 1)
+        let again = Work.load(w.t.clone(), w.save())?
+        assert again.office.parcels.len() == w.office.parcels.len() && again.office.crews[0].bought.len() == w.office.crews[0].bought.len()
+        assert 10000 - money_of(w) == paid
+        run_bots(mut w, 41)
+        assert w.orders[0].state == O_PLANNING && w.orders[0].note.contains("here in about 2 min")
+        assert page_texts(w.staff_page("p:1", "Ann", true, 1)).contains("Arrives in 2 min.")
+        run_bots(mut w, 2500)
+        assert w.office.parcels.len() == 0
+        for _k in 0..40 {
+            if w.orders[0].over() { break }
+            run_bots(mut w, 200)
+            let _ = staff_turn(mut w, 1, 1)
+        }
+        std.test.assert_eq("done", w.orders[0].state, O_DONE)
+        assert 10000 - money_of(w) == paid && held(w, 1, "shaft") == 6
+    }
+}
+
+test "budget, reserve, approval, a full store and a missing one bound what the manager buys" {
+    provide { std.sys.SystemFs } {
+        let w = staffed_shop(82, 10600)
+        let shaft = item_id(w, "shaft")
+        assert w.order_new(1, shaft, 60) == ""
+        w.containers[0].items[0] = stack_of(w, "carbide_insert", 2)
+        run_bots(mut w, 41)
+        w.office.crews[0].budget = 105
+        let _ = staff_turn(mut w, 1, 1)
+        std.test.assert_eq("within the budget", (money_of(w), on_way(w, "steel_ingot")), (9900i64, 10i64))
+        let _ = staff_turn(mut w, 1, 1)
+        assert money_of(w) == 9900 && w.why_unbought(w.orders[0]).contains("cannot buy") == false
+        w.office.crews[0].budget = 100000
+        w.office.crews[0].reserve = 9800
+        let _ = staff_turn(mut w, 1, 1)
+        assert money_of(w) == 9800 && w.why_unbought(w.orders[0]).contains("no money above the $$9,800")
+        // One that pays less than its material costs waits until the player says so.
+        w.order_end(0, O_CANCELLED, "")
+        w.office.parcels = []
+        w.office.crews[0].reserve = 0
+        w.balances.insert("p:1", 10000)
+        assert w.order_contract(ShopOrder { id: 0, owner: 1, contract: 5, item: shaft, qty: 4, pay: 15, deadline: w.time + 90000 })
+        run_bots(mut w, 41)
+        let _ = staff_turn(mut w, 1, 1)
+        assert money_of(w) == 10000 && w.orders[1].ask && page_texts(w.staff_page("p:1", "Ann", true, 1)).contains("the order pays $$15.")
+        assert page_texts(w.staff_page("p:1", "Bob", false, 1)).contains("Buy anyway ${NOT_BOSS}")
+        assert w.staff_act("p:1", click(DO_APPROVE, w.orders[1].id.to_i64(), ""), 1).starts_with("Approved")
+        let _ = staff_turn(mut w, 1, 1)
+        assert money_of(w) < 10000 && w.office.parcels.len() == 1
+        // No room: it waits, and nothing is bought twice; room again and it goes in once.
+        let coming = on_way(w, "steel_ingot")
+        for k in 1..w.containers[0].items.len() { w.containers[0].items[k] = stack_of(w, "aluminum_ingot", 64) }
+        run_bots(mut w, 2500)
+        let has = money_of(w)
+        let _ = staff_turn(mut w, 1, 1)
+        assert on_way(w, "steel_ingot") == coming && money_of(w) == has && w.notices.any({ n => n.text.contains("No room for supplies") })
+        assert page_texts(w.staff_page("p:1", "Ann", true, 1)).contains("Waiting for room")
+        w.containers[0].items[3] = Stack.empty()
+        w.time += 40 - w.time % 40 + 13
+        let _ = w.parcels_tick()
+        assert on_way(w, "steel_ingot") == 0 && held(w, 0, "steel_ingot").to_i64() == coming
+        // Material that lies in the crate goes to the store.
+        w.containers[0].items[4] = Stack.empty()
+        w.containers[1].items[0] = stack_of(w, "aluminum_ingot", 9)
+        w.clear_crate(1)
+        assert held(w, 1, "aluminum_ingot") == 0 && w.containers[0].items[4].count == 9
+        // What is promised to somebody stays, and what an order of one's own that is over has left there.
+        w.containers[1].items[0] = stack_of(w, "aluminum_ingot", 9)
+        w.promised = [item_id(w, "aluminum_ingot")]
+        w.clear_crate(1)
+        assert held(w, 1, "aluminum_ingot") == 9
+        w.promised = []
+        w.orders[0].item = item_id(w, "aluminum_ingot")
+        w.clear_crate(1)
+        assert w.orders[0].over() && held(w, 1, "aluminum_ingot") == 9
+    }
+}
+
+test "buying parts by hand names the price first and takes the money once" {
+    provide { std.sys.SystemFs } {
+        let w = staffed_shop(83, 10600)
+        assert w.order_new(1, item_id(w, "shaft"), 6) == ""
+        w.containers[0].items[0] = stack_of(w, "carbide_insert", 2)
+        run_bots(mut w, 41)
+        for round in 0..3 {
+            let said = w.buy_parts(0, 1, { _who, _t, _item, n => Priced { price: n * 10, shop: "Steelworks" } })
+            if round == 0 { assert said.contains("Press Pay to buy.") && money_of(w) == 10000 && w.parts_label(w.orders[0], 1) == "Pay $$60 for parts" }
+            if round == 1 { assert said.starts_with("Bought 6x ") && money_of(w) == 9940 }
+            if round == 2 { assert said.contains("lacks no parts") && money_of(w) == 9940 }
+        }
+        // Twelve parts nobody in this shop can make: each is brought whole, and nothing for the inside of one.
+        let bare = new_work(88)
+        let sentry = item_id(bare, "sentry_robot")
+        let job = bare.t.makers[sentry.to_u64()][0]
+        let bay: u64 = 0
+        for k in 0..bare.t.machines.len() { if bay == 0 && bare.t.machines[k].role == .Machine && runs(bare.t, k.to_u32(), job) { bay = k } }
+        let _ = stand(mut bare, bare.t.machines[bay].id.clone(), pos(0, 64, 0), 0)
+        let _ = stand(mut bare, "part_bin", pos(9, 64, 0), 0)
+        let tender = robot(mut bare, "shop_robot", pos(6, 64, 6))
+        let _ = bare.start_auto(tender)
+        assert bare.order_new(1, sentry, 1) == ""
+        bare.balances.insert("p:1", 1000000)
+        run_bots(mut bare, 41)
+        for press in 0..2 {
+            let said = bare.buy_parts(0, 1, { _who, _t, _item, n => Priced { price: n * 10, shop: "Steelworks" } })
+            std.test.assert_msg(if press == 0 { said.contains("Press Pay to buy.") } else { said.starts_with("Bought ") }, said)
+        }
+        let inputs = bare.t.jobs[job.to_u64()].inputs.clone()
+        std.test.assert_eq("parts", bare.office.parcels.len(), inputs.len())
+        for x in inputs { assert on_way(bare, bare.t.items.ids[x.alts[0].to_u64()]) == x.count.to_i64() }
+    }
+}
+
+test "wages are taken once a day; unpaid staff leave on the second day" {
+    provide { std.sys.SystemFs } {
+        let w = staffed_shop(84, 1300)
+        assert staff_turn(mut w, 1, 1) && money_of(w) == 700
+        let _ = staff_turn(mut w, 2, 1)
+        let _ = staff_turn(mut w, 2, 1)
+        assert money_of(w) == 100
+        let _ = staff_turn(mut w, 3, 1)
+        assert money_of(w) == 100 && w.office.crews[0].staff.len() == 1 && w.notices.any({ n => n.text.contains("One more unpaid day") })
+        let _ = staff_turn(mut w, 4, 1)
+        assert w.office.crews[0].staff.len() == 0 && w.office.crews[0].log[0].contains("left: wages not paid")
+        assert !staff_turn(mut w, 5, 1)
+        let p = page_texts(w.staff_page("p:1", "Ann", true, 0))
+        assert p.contains("Hire You need $$600 for the first day's wage.") && p.contains("Let go Nobody has that job.")
+    }
+}
+
+fn free_couriers(w: Work, account: str) -> Vec<(u32, str)> { w.staff_of(account, COURIER).filter { h => w.courier_run(h.0) == .Some(RUN_FREE) } }
+
+test "a courier does one thing at a time, and keeps at it through a save" {
+    provide { std.sys.SystemFs } {
+        let w = staffed_shop(87, 10600)
+        for _i in 0..2 { assert w.staff_act("p:1", click(DO_HIRE_STAFF, 2, ""), 1).contains("Courier hired") }
+        let all = free_couriers(w, "p:1")
+        assert all.len() == 2 && free_couriers(w, "p:2").len() == 0
+        let (ann, bob) = (all[0].0, all[1].0)
+        assert w.courier_go(ann, RUN_GUNS) && !w.courier_go(ann, RUN_FENCE) && free_couriers(w, "p:1").len() == 1 && free_couriers(w, "p:1")[0].0 == bob
+        // Being back from another run does not end this one.
+        w.courier_home(ann, RUN_FENCE)
+        let again = Work.load(w.t.clone(), w.save())?
+        assert again.courier_run(ann) == .Some(RUN_GUNS) && again.courier_run(bob) == .Some(RUN_FREE)
+        assert page_texts(w.staff_page("p:1", "Ann", true, 0)).contains("out with your guns")
+        w.courier_home(ann, RUN_GUNS)
+        assert free_couriers(w, "p:1").len() == 2
+        // Whoever was let go is nobody any more, and a manager was never a courier.
+        let _ = w.let_go_staff(0, COURIER)
+        assert w.courier_run(bob) == .None && !w.courier_go(bob, RUN_FENCE) && !w.courier_go(w.office.crews[0].staff[0].id, RUN_FENCE)
+    }
+}
+
+test "away the staff work every other shift at double wages, and the login says so" {
+    provide { std.sys.SystemFs } {
+        let w = staffed_shop(85, 10600)
+        let worked: i64 = 0
+        for _i in 0..240 {
+            w.time += STAFF_ROUND
+            if staff_turn(mut w, 1 + w.time / 24000, 0) { worked += 1 }
+        }
+        assert worked == 120 && w.on_shift("p:1") == (w.time / 1200 % 2 == 0)
+        w.away_money("p:1", 500)
+        let home = w.welcome_back(Turn { day: 3, day_left: 12000, boss: 1, rate: 0.5, parts: [0, 0] }, { a => a == "p:1" })
+        // Two days at half speed and double pay, and the rest of the day that began away.
+        assert home.text.contains("40 min of server time") && home.text.contains("earned $$500, wages $$1,200.") && home.nets.len() == 1
+        std.test.assert_eq("left", money_of(w), 10000 - 1200 - (if w.office.crews[0].new_day == 3 { 300 } else { 0 }))
+        assert w.welcome_back(Turn { day: 3, day_left: 0, boss: 1, rate: 0.5, parts: [0, 0] }, { _a => true }).text == ""
+        // Without a manager nothing goes on, and it is said why.
+        let _ = w.let_go_staff(0, RUNS_IT)
+        assert w.hire_staff(0, TECHNICIAN, 3).contains("hired")
+        for _i in 0..7 { assert !staff_turn(mut w, 3, 0) }
+        assert w.welcome_back(Turn { day: 3, day_left: 0, boss: 1, rate: 0.5, parts: [0, 0] }, { _a => true }).text.contains("no Manager")
+        // A manager gets a tenth of what he took, not of what the player took, and nothing once he was let go.
+        let before = money_of(w)
+        w.contract_taken(6, "p:1", false)
+        w.contract_paid(6, 1000)
+        assert money_of(w) == before && w.hire_staff(0, RUNS_IT, 3).contains("hired")
+        before = money_of(w)
+        w.contract_taken(7, "p:1", false)
+        w.contract_taken(8, "p:1", true)
+        w.contract_paid(8, 1000)
+        assert money_of(w) == before
+        w.contract_paid(7, 1000)
+        assert money_of(w) == before - 100 && w.managed("p:1") == 0
+    }
+}
+
+test "a trued up machine makes better parts if it is simple, and is off again with another job" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(74)
+        for (kind, simple) in [("manual_lathe", true), ("cnc_lathe", false)] {
+            let better: u64 = 0
+            for seed in 0..60i64 {
+                let plain = mach_at(w, kind, "shaft", seed)
+                let trued = mach_at(w, kind, "shaft", seed)
+                trued.cycle_true = 2
+                let a = roll_grade(mut plain, w.t).to_i64()
+                let b = roll_grade(mut trued, w.t).to_i64()
+                assert b == (if simple { std.num.max(0i64, a - 1) } else { a })
+                if b < a { better += 1 }
+            }
+            assert (better > 0) == simple
+        }
+        let m = mach_at(w, "manual_lathe", "shaft", 1)
+        assert m.trued() == 0 && m.can_be_trued(w.t) && !mach_at(w, "part_bin", "shaft", 1).can_be_trued(w.t)
+        m.set_indicated(2)
+        // A crew does not undo what a player did.
+        m.set_indicated(1)
+        assert m.trued() == 2
+        m.job = w.t.job("bushing") + 1
+        assert m.trued() == 0 && m.indicated() == 0
+    }
+}
+
+test "a robot trues up its lathe with the gauges in its supply" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(75)
+        let l = stand(mut w, "manual_lathe", pos(0, 64, 0), 0)
+        w.machines[l].job = w.t.job("shaft") + 1
+        let store = stand(mut w, "part_bin", pos(6, 64, 0), 0)
+        w.containers[store].items[0] = stack_of(w, "dial_indicator", 1)
+        let i = robot(mut w, "shop_robot", pos(3, 64, 4))
+        w.bots[i].machines = [pos(0, 64, 0)]
+        w.bots[i].a = .Some(pos(6, 64, 0))
+        w.bots[i].mode = MODE_TEND
+        assert !w.plan_bot(i) && w.machines[l].trued() == 0 && page_machine(w, l).title == "Manual Lathe"
+        w.containers[store].items[1] = stack_of(w, "magnetic_base", 1)
+        let _ = w.plan_bot(i)
+        assert w.machines[l].trued() == 1 && page_machine(w, l).title == "Manual Lathe - Indicated (crew)"
+        w.machines[l].set_indicated(2)
+        assert page_machine(w, l).title == "Manual Lathe - Indicated"
+        assert held(w, store, "dial_indicator") == 1 && held(w, store, "magnetic_base") == 1
+    }
+}
+
+test "a written card and a cut part say what they are, a blank card and a shaft say nothing" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(76)
+        let .Some(card) = w.write_card(Program { kind: CNC_MILL, name: "Slot", text: "G21\r\nG0 X1\nM30\n\n" }) else {
+            assert false
+            return
+        }
+        assert w.about(card) == ["Program: Slot", "Mill program, 3 lines", "Right-click to edit. Put it in a desktop CNC machine to run it."]
+        let pin = LatheProfile.new(20.0, 40.0)
+        w.parts.push(PartData { kind: CNC_LATHE, material: "steel", name: "Pin", result: encode_lathe(pin) })
+        w.parts.push(PartData { kind: CNC_MILL, material: "steel", name: "Plate", result: encode_mill(MillField.new(60.0, 40.0, 20.0)) })
+        let part = stack_of(w, "machined_part", 1)
+        assert w.about(Stack { wear: 1, ..part })[1] == "Turned: 40.0 mm long, up to Ø20.0 mm" && w.about(Stack { wear: 1, ..part })[0].starts_with("Pin (")
+        assert w.about(Stack { wear: 2, ..part })[1] == "Milled: 60 x 40 x 20 mm"
+        assert w.about(stack_of(w, "program_card", 1)).len() == 0 && w.about(stack_of(w, "shaft", 1)).len() == 0 && w.about(Stack { wear: 3, ..part }).len() == 0
+    }
+}

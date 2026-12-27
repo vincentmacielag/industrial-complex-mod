@@ -1,0 +1,115 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The edge of the war to its supplies: ammo dumps, runners who feed the sentries, rounds and the Guard Radio.
+
+const AMMO_DUMP: str = "ammo_dump"
+
+/// A gun that is put up, or a ring of low walls.
+fn war_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    ring_item(g, ev) || gun_item(mut g, ev)
+}
+
+/// The points a player clicked with the Guard Radio go into what they look at.
+fn war_route(mut g: Game, key: u64) -> u64 {
+    let l = g.camp.look(key)
+    let route: Vec<ic_war.Spot> = []
+    // guards work in the overworld only
+    for p in radio_route(g, key) { if p.dim == 0 { route.push(ic_war.Spot { x: p.x.to_i64(), y: p.y.to_i64(), z: p.z.to_i64() }) } }
+    g.camp.looks[l].route = route
+    l
+}
+
+/// The Guard Radio on somebody of ours; false when that is none of the player's guards.
+fn war_radio(mut g: Game, player: u32, key: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if key % 2 == FIGHTER { return false }
+    let me = g.trade.account(player)
+    let b = war_boss(mut g, player, me)
+    let l = war_route(mut g, me)
+    let had = g.camp.looks[l].route.len()
+    let sneaks = ic_host.motion(player) is .Some(m) && m.sneaking
+    war_spots(mut g, b)
+    let said = g.camp.war.radio(mut g.camp.looks[l], b, key / 2, sneaks)
+    if had > 0 && g.camp.looks[l].route.is_empty() { radio_clear(mut g, me) }
+    ic_host.say_bar(player, said)
+    true
+}
+
+/// The sentries and mounted guns of a player and what they want.
+fn war_gun_list(g: Game, key: u64) -> Vec<ic_war.Gun> {
+    let out: Vec<ic_war.Gun> = []
+    let t = g.combat.rules.t
+    for o in g.combat.posts.all {
+        if o.s.owner != key || o.s.dim != 0 { continue }
+        let kind = t.sentry_kinds[o.s.kind.to_u64()].clone()
+        let rounds = o.s.rounds(t)
+        let wants: Vec<ic_war.Want> = []
+        for r in gun_rounds(kind) {
+            let slots: [i32; 4] = [0; 4]
+            for i in 0..4 { slots[i] = if o.s.slots[i].count == 0 { 0 } else if o.s.slots[i].round == r { o.s.slots[i].count } else { -1 } }
+            let item = ic_fight.round_item(t, o.s.kind, r)
+            let room = ic_fight.sentry_ammo_space(t, o.s.kind, item, o.s.store, rounds, slots)
+            wants.push(ic_war.Want { item: item.clone(), room: room.to_i64(), most: ic_war.armful(item) })
+        }
+        out.push(ic_war.Gun { at: post_spot(o.s), name: kind.title.clone(), fill: ic_fight.sentry_ammo_fill(t, o.s.kind, rounds).to_f64(),
+            works: ic_fight.sentry_working(o.s.mode, rounds, g.camp.war.knocked(post_spot(o.s))), wants: wants })
+    }
+    for e in g.camp.war.book.guns {
+        if e.owner != key { continue }
+        let gun = t.fortify_guns[e.kind.row()].clone()
+        let wants: Vec<ic_war.Want> = []
+        for item in e.kind.takes(t) { wants.push(ic_war.Want { item: item.clone(), room: e.room(t, item), most: ic_war.armful(item) }) }
+        out.push(ic_war.Gun { at: e.at, name: gun.title.clone(), fill: ic_fight.emplaced_ammo_fill(gun.max, e.rounds.to_i32()).to_f64(), works: e.rounds > 0 && !g.camp.war.knocked(e.at), wants: wants })
+    }
+    out
+}
+
+fn gun_rounds(kind: ic_fight.SentryKindData) -> Vec<ic_fight.Round> {
+    if kind.store > 0 { [.Can] } else if kind.id == "sentry_heavy" { [.Rifle, .Sniper] } else { [.Pistol, .Rifle] }
+}
+
+/// Puts what a runner brought into the sentry or gun there.
+fn war_feed(mut g: Game, at: ic_war.Spot, item: str, count: i64) {
+    if g.camp.war.gun_at(at) is .Some(i) {
+        let _ = g.camp.war.book.guns[i].load(g.combat.rules.t, item, count)
+        return
+    }
+    let .Some(i) = g.combat.posts.at(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()) else { return }
+    let kind = g.combat.rules.t.sentry_kinds[g.combat.posts.all[i].s.kind.to_u64()].clone()
+    if kind.store > 0 {
+        g.combat.posts.all[i].s.store += count.to_i32() * kind.per
+        g.combat.posts.all[i].s.changed = true
+        return
+    }
+    for r in gun_rounds(kind) {
+        if ic_fight.round_item(g.combat.rules.t, g.combat.posts.all[i].s.kind, r) == item { let _ = g.combat.posts.all[i].s.load(g.combat.rules.t, r, count.to_i32(), 64) }
+    }
+}
+
+/// One second of the runners of a boss and of their guards on a round, as far as somebody sees them.
+fn war_rounds(mut g: Game, b: u64, mut turn: ic_war.Turn) {
+    let key = g.camp.war.bosses[b].who.key
+    let looked = false
+    for i in 0..g.camp.war.book.guards.len() {
+        if g.camp.war.book.guards[i].owner != key || !(g.camp.war.book.guards[i].duty is .Here) { continue }
+        let runner = g.camp.war.book.guards[i].tier == ic_war.RUNNER
+        if !runner && g.camp.war.book.guards[i].task != .Patrol { continue }
+        let .Some(at) = war_body(g.folk, g.camp.war.book.guards[i].id * 2) else { continue }
+        if !runner {
+            g.camp.war.walk(i, at, ic_war.STEP)
+            continue
+        }
+        if !looked { g.camp.war.bosses[b].guns = war_gun_list(g, key) }
+        looked = true
+        g.camp.war.run(b, i, at, mut turn)
+    }
+}
+
+/// The place itself when one can stand there, else one beside it.
+fn war_beside(mut g: Game, s: ic_war.Spot) -> ic_war.Spot needs { marrow.WorldRead } {
+    for dy in [0i64, 1, -1] {
+        for (dx, dz) in [(0i64, 0i64), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+            if can_stand(mut g, ic_people.block(0, (s.x + dx).to_i32(), (s.y + dy).to_i32(), (s.z + dz).to_i32())) { return ic_war.Spot { x: s.x + dx, y: s.y + dy, z: s.z + dz } }
+        }
+    }
+    s
+}

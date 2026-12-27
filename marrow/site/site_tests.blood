@@ -1,0 +1,176 @@
+namespace ic_site
+fn pack_bytes() -> Vec<u8> needs { std.sys.Fs } {
+    let a = std.sys.Fs.read("ic/site/pack.bin") ?? Vec.new()
+    if a.len() > 0 { return a }
+    std.sys.Fs.read("../../../ic/site/pack.bin") ?? Vec.new()
+}
+fn same_packed(a: Packed, b: Packed) -> bool {
+    if a.w != b.w || a.h != b.h || a.d != b.d || a.ground_y != b.ground_y ||
+        a.pos.len() != b.pos.len() { return false }
+    for i in 0..a.pos.len() {
+        if a.pos[i] != b.pos[i] { return false }
+        if a.pal[a.idx[i].to_u64()] != b.pal[b.idx[i].to_u64()] { return false }
+    }
+    true
+}
+test "pack decodes captured structures and all templates compactly" {
+    provide { std.sys.SystemFs } {
+        let pack = Pack.parse(pack_bytes())
+        assert Pack.has(pack, "capital_ostrand")
+        assert Pack.has(pack, "north_district")
+        assert Pack.has(pack, "tpl:arch/ostrand/home/worker_palace")
+        assert Pack.has(pack, "tpl:fort/watchtower_t1")
+        let cap = Pack.load(pack, "capital_ostrand") ?? Packed { w: 0, h: 0, d: 0, ground_y: 0, pal: Vec.new(),
+            pos: Vec.new(), idx: Vec.new(), block_entity: Vec.new(), spawns: Vec.new() }
+        assert cap.w == 208 && cap.d == 208 && cap.pos.len() > 100000
+        let camp = Pack.load(pack, "insurgent_camp") ?? cap
+        assert camp.w == 64 && camp.h == 15 && camp.d == 64 && camp.ground_y == -1
+        assert camp.spawns.len() > 3
+        let shop = Pack.load(pack, "shop_bakery_l0") ?? cap
+        assert shop.w == 17 && shop.d == 17 && shop.pos.len() > 100
+        let world_test = Pack.load(pack, "tpl:fort/watchtower_t1") ?? cap
+        assert world_test.pos.len() > 20
+        // every captured index row is in the pack
+        let local_idx = std.sys.Fs.read_text("ic/data/structures/index.tsv") ?? ""
+        let fallback_idx = std.sys.Fs.read_text("../../../ic/data/structures/index.tsv") ?? ""
+        let idx_text = if local_idx.len() > 0 { local_idx } else { fallback_idx }
+        let item_ref = ic_core.Table.parse(idx_text)
+        assert item_ref.len() >= 219
+        let have: u64 = 0
+        for r in 0..item_ref.len() {
+            if Pack.has(pack, item_ref.text(r, 0)) { have += 1 }
+        }
+        assert have == item_ref.len()
+        assert pack.entries.len() > 700
+    }
+}
+test "the pack that goes out with the mod has every house the game raises, block for block, with the words on its signs" {
+    provide { std.sys.SystemFs } {
+        let (all, out) = (Pack.parse(pack_bytes()), Pack.parse(std.sys.Fs.read("ic/mod/assets/indcomplex/data/site/pack.bin") ?? []))
+        let houses = ic_core.Table.parse(std.sys.Fs.read_text("ic/data/law/hideouts.tsv") ?? "")
+        assert houses.len() == 23 && out.entries.len() == 23
+        for r in 0..houses.len() {
+            let (gang, tier) = (houses.text(r, 0).to_owned(), houses.int(r, 1))
+            let own = gang.starts_with("ledger_") || gang.starts_with("lab_")
+            let id = if own { gang.clone() } else if tier == 0 { "insurgent_camp" } else { "stash_${gang}_t$tier" }
+            let .Some(a) = Pack.load(all, id) else { assert false; return }
+            let .Some(b) = Pack.load(out, id) else { assert false; return }
+            assert same_packed(a, b) && a.block_entity.len() == b.block_entity.len() && a.spawns.len() == b.spawns.len()
+        }
+        let words: Vec<str> = []
+        for id in ["insurgent_camp", "ledger_front", "ledger_hideout"] {
+            let .Some(s) = Pack.load(out, id) else { assert false; return }
+            for e in s.block_entity {
+                let .Some(l) = sign_lines(e.data) else { continue }
+                words.push("${l[0]}/${l[1]}/${l[2]}/${l[3]}")
+                // It is a sign that stands there.
+                let at = e.pos
+                let k = s.pos.find_index({ p => p == at }) ?? 0
+                assert s.pos[k] == at && s.pal[s.idx[k].to_u64()].contains("sign[")
+            }
+        }
+        assert words == ["THE DUST/RECKONING//KEEP OUT", "NO TRESPASS/ARMED CAMP//", "No entry/past this wall//", "TRANSFER/Step on the/yellow plate/",
+            "/LOCKERS/Members only/", "/THE VAN//", "/CHOP SHOP//", "PRIVATE/Members only//"]
+        assert sign_lines("{\"Items\":[],\"id\":\"minecraft:barrel\"}") is .None
+    }
+}
+test "property: four rotations and double mirror return the original structure" {
+    provide { std.sys.SystemFs } {
+        let pack = Pack.parse(pack_bytes())
+        let names = ["shop_bakery_l0", "village_compound_market", "tpl:arch/ostrand/home/worker_palace",
+            "insurgent_camp"]
+        for node_index in 0..names.len() {
+            let name = names[node_index]
+            let .Some(a) = Pack.load(pack, name) else { assert false
+                return }
+            let r = transform_packed(transform_packed(transform_packed(transform_packed(a, 0, 1), 0, 1), 0, 1), 0, 1)
+            let .Some(b) = Pack.load(pack, name) else { assert false
+                return }
+            assert same_packed(r, b)
+            let mark_one = transform_packed(a, MIRROR_FB, 0)
+            let mark_two = transform_packed(mark_one, MIRROR_FB, 0)
+            assert same_packed(mark_two, b)
+            let list_one = transform_packed(a, MIRROR_LR, 0)
+            let list_two = transform_packed(list_one, MIRROR_LR, 0)
+            assert same_packed(list_two, b)
+            // seeded random rotation sequence of four steps
+            let rng = ic_core.Rng.new(node_index.to_i64() * 17 + 5)
+            let acc = a
+            for k in 0..4 {
+                let row_range = rng.next_int(4).to_u8()
+                acc = transform_packed(acc, 0, row_range)
+            }
+            let _ = r
+            assert acc.pos.len() == b.pos.len()
+        }
+    }
+}
+test "property: rotating spawns and signs follows the structure" {
+    provide { std.sys.SystemFs } {
+        let pack = Pack.parse(pack_bytes())
+        let .Some(s) = Pack.load(pack, "insurgent_camp") else { assert false
+            return }
+        assert s.spawns.len() > 3
+        let spot_point = s.spawns[0]
+        let r = transform_packed(s, 0, 1)
+        assert r.spawns.len() == s.spawns.len()
+        let reserved_point = r.spawns[0]
+        assert reserved_point.x == s.d.to_f64() - 1.0 - spot_point.z && reserved_point.z == spot_point.x
+        assert nearf(reserved_point.yaw, (spot_point.yaw + 90.0) % 360.0, 0.01)
+        assert reserved_point.entity == spot_point.entity && reserved_point.role == spot_point.role && reserved_point.data == spot_point.data
+        let m = transform_packed(s, MIRROR_FB, 0)
+        let map_point = m.spawns[0]
+        assert map_point.z == s.d.to_f64() - 1.0 - spot_point.z && map_point.x == spot_point.x
+        assert nearf(map_point.yaw, (180.0 - spot_point.yaw + 360.0) % 360.0, 0.01)
+        // pick an entry with block entities and check positions move, data stays
+        let .Some(shop) = Pack.load(pack, "shop_bakery_l0") else { assert false
+            return }
+        if shop.block_entity.len() > 0 {
+            let result_state = transform_packed(shop, 0, 1)
+            assert result_state.block_entity.len() == shop.block_entity.len()
+            let be0 = shop.block_entity[0]
+            let start_x_x = (be0.pos % shop.w.to_u64()).to_i64()
+            let start_z_x = ((be0.pos / shop.w.to_u64()) % shop.d.to_u64()).to_i64()
+            let next_x = shop.d - 1 - start_z_x
+            let next_z = start_x_x
+            let layer = be0.pos / (shop.w.to_u64() * shop.d.to_u64())
+            let row = layer * result_state.d.to_u64() + next_z.to_u64()
+            let want = row * result_state.w.to_u64() + next_x.to_u64()
+            let found = false
+            for j in 0..result_state.block_entity.len() {
+                if result_state.block_entity[j].pos == want && result_state.block_entity[j].data == be0.data { found = true }
+            }
+            assert found
+        }
+    }
+}
+test "property: seeded random structures keep rotations, mirrors and signs through transforms" {
+    provide { std.sys.SystemFs } {
+        let pack = Pack.parse(pack_bytes())
+        let names = ["shop_bakery_l0", "shop_grocery_l1", "village_compound_market", "village_roadside_plain",
+            "tpl:arch/ostrand/home/worker_palace", "tpl:fort/watchtower_t2", "bank_west", "substation"]
+        let r = ic_core.Rng.new(424242)
+        for step in 0..8 {
+            let idx = r.next_int(names.len())
+            let name = names[idx]
+            let .Some(orig) = Pack.load(pack, name) else { assert false
+                return }
+            let four = transform_packed(transform_packed(transform_packed(transform_packed(orig, 0, 1), 0, 1), 0, 1),
+                0, 1)
+            assert same_packed(four, orig)
+            let mir = if r.next_int(2) == 0 { MIRROR_FB } else { MIRROR_LR }
+            let twice = transform_packed(transform_packed(orig, mir, 0), mir, 0)
+            assert same_packed(twice, orig)
+            let rot = r.next_int(4).to_u8()
+            let four_r = transform_packed(transform_packed(transform_packed(transform_packed(orig, 0, rot), 0, rot),
+                0, rot), 0, rot)
+            assert same_packed(four_r, orig)
+            let be_n = orig.block_entity.len()
+            let sp_n = orig.spawns.len()
+            let t = transform_packed(orig, mir, rot)
+            assert t.block_entity.len() == be_n && t.spawns.len() == sp_n
+            let _ = step
+        }
+    }
+}
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only

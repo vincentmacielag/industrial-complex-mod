@@ -1,0 +1,518 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const LB_PAD: u32 = 9130
+const LB_SHELF: u32 = 9131
+const LB_SHELF_OPEN: u32 = 9132
+const LB_CASH: u32 = 9133
+
+fn lb_states(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    ft_state(sim, LB_PAD, "indcomplex:transfer_pad")
+    ft_state(sim, LB_SHELF, "indcomplex:ledger_door[open=false]")
+    ft_state(sim, LB_SHELF_OPEN, "indcomplex:ledger_door[open=true]")
+    ft_state(sim, LB_CASH, HIJACK_CRATE)
+}
+
+fn lb_spot(x: i64, z: i64) -> ic_realm.Spot3 { ic_realm.Spot3 { x: x, y: 64, z: z } }
+
+/// A front where player 1 stands, another 400 blocks east and a hideout north of them.
+fn lb_network(mut g: Game) -> (i64, i64, i64) {
+    (g.folk.people.network.add_loc("Here Pawn Shop", "front", "ostrand", ledger_place(lb_spot(0, 0))),
+        g.folk.people.network.add_loc("There Pawn Shop", "front", "ostrand", ledger_place(lb_spot(400, 0))),
+        g.folk.people.network.add_loc("Hideout Ostrand 1", "hideout", "ostrand", ledger_place(lb_spot(0, 900))))
+}
+
+/// The screen of somebody of the Ledger who stands there.
+fn lb_talk(mut g: Game, role: str, at: ic_realm.Spot3) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(v) = ledger_meet(mut g, 1, role, "Mo", at) else { return false }
+    let _ = g.open(1, v)
+    true
+}
+
+/// Takes the van to a place, from the pad at 0 0: the page closes and the screen goes dark.
+fn lb_ride(mut g: Game, to: i64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.sessions[g.session(1)].view is .None { assert g.open(1, View { area: .Realm, kind: REALM_PAD, id: g.folk.people.network.locs[0].id, dim: 0, x: 0, y: 64, z: 0 }) }
+    let i = g.session(1)
+    assert g.apply_action(1, g.sessions[i].rev, ic_ui.Action { screen: g.sessions[i].screen, verb: ic_realm.DO_RIDE, a: to, b: 0, text: "" })
+    assert g.sessions[i].view is .None && g.builders.contacts.rides.len() == 1
+}
+
+/// Whether player 1 carries this item under this name.
+fn lb_named(g: Game, item: str, name: str) -> bool needs { marrow.WorldRead } {
+    for s in g.trade.held(1) { if s.item == item { return ic_host.item_says(ic_host.player_stack_get(1, s.slot.to_u16()).meta, "minecraft:custom_name", name) } }
+    false
+}
+
+test "the Ledger's people turn strangers away; after an introduction they have work, packages and tips" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let (here, there, den) = lb_network(mut g)
+        let at = lb_spot(0, 0)
+        for (role, line) in [("enforcer", "Keep walking."), ("dealer", "Not your counter."), ("smuggler", "I don't know you."), ("fence", "Who let you back here?")] {
+            assert !lb_talk(mut g, role, at) && gt_chat_has(sim, line)
+        }
+        // The fence at a hideout talks to a stranger too.
+        assert lb_talk(mut g, "fence", lb_spot(0, 899)) && gt_seen(g, 1).title == "Fence"
+        // The fixer has nothing for a stranger, whatever their client asks for.
+        assert lb_talk(mut g, "fixer", at) && tt_click(mut g, 1, ic_realm.DO_WORK, 0, 0, "") == "" && g.lands.realm.work_of(me) is .None
+        assert lb_talk(mut g, "clerk", at) && gt_seen(g, 1).title == "Behind the counter"
+        let money = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_realm.DO_INTRO, 0, 0, "").starts_with("Welcome to the Ledger") && tt_money(g, 1) == money - 500
+        assert g.lands.realm.ledger_rep(me) == 10 && g.folk.people.network.knows(me, here) && !g.folk.people.network.knows(me, there)
+        // The fence takes the gold and leaves the marked cash, which is the launderer's business.
+        g.trade.give(1, ic_market.Gift { item: "gold_bar", count: 1, piece: ic_market.Piece {} })
+        g.trade.give(1, ic_market.Gift { item: "cash_bundle", count: 1, piece: ic_market.Piece { paid: 500 } })
+        money = tt_money(g, 1)
+        assert lb_talk(mut g, "fence", at) && tt_click(mut g, 1, ic_realm.DO_SELL_LOOT, 0, 0, "").starts_with("1 items, $$5600")
+        assert tt_money(g, 1) == money + 5600 && tt_count(g, 1, "gold_bar") == 0 && tt_count(g, 1, "cash_bundle") == 1
+        assert tt_click(mut g, 1, ic_realm.DO_SELL_LOOT, 0, 0, "").contains("Cash goes to the launderer") && tt_count(g, 1, "cash_bundle") == 1
+        // A package to the only other front, 400 blocks away.
+        assert lb_talk(mut g, "fixer", at) && tt_click(mut g, 1, ic_realm.DO_RUN, 0, 0, "").contains("to There Pawn Shop")
+        assert tt_count(g, 1, "sealed_package") == 1 && g.folk.people.network.knows(me, there) && lb_named(g, "sealed_package", "Sealed package for There Pawn Shop")
+        assert tt_click(mut g, 1, ic_realm.DO_PACKAGE, 0, 0, "") == "" && tt_count(g, 1, "sealed_package") == 1
+        money = tt_money(g, 1)
+        gt_move(1, 0, 398.5)
+        assert lb_talk(mut g, "fixer", lb_spot(398, 0)) && tt_click(mut g, 1, ic_realm.DO_PACKAGE, 0, 0, "").starts_with("Right on time")
+        assert tt_count(g, 1, "sealed_package") == 0 && tt_money(g, 1) == money + 500 && g.lands.realm.ledger_rep(me) == 18
+        gt_move(1, 0, 0.5)
+        // The smuggler tells of the last place they do not know, and then of none.
+        g.trade.market.deposit(me, 5000, "test", 0, "")
+        money = tt_money(g, 1)
+        assert lb_talk(mut g, "smuggler", at) && tt_click(mut g, 1, ic_realm.DO_TIP_PLACE, 0, 0, "").starts_with("Hideout Ostrand 1, at 0 900")
+        assert g.folk.people.network.knows(me, den) && tt_money(g, 1) == money - 300
+        // The note they get points there while it is in the hand.
+        for s in g.trade.held(1) { if s.item == "tip_note" { marrow.sim_set_player_selected_slot(sim, 1, s.slot.to_u32()) } }
+        ht_tick(mut g, 12)
+        assert kt_bar(sim, "Hideout Ostrand 1") && kt_bar(sim, " 900 m")
+        // A clean slate costs 5000, and half of that for a made man.
+        g.lands.realm.set_ledger_rep(me, 70)
+        let _ = g.lands.realm.raise_stars(me, 2, 1)
+        money = tt_money(g, 1)
+        assert lb_talk(mut g, "fixer", at) && tt_click(mut g, 1, ic_realm.DO_SLATE, 0, 0, "").starts_with("Done.")
+        assert g.lands.realm.stars(me) == 0 && tt_money(g, 1) == money - 2500
+        // The good shelf is shown on the next tick.
+        assert lb_talk(mut g, "dealer", at)
+        let _ = tt_click(mut g, 1, ic_realm.DO_SHELF, 1, 0, "")
+        assert g.builders.contacts.shelves.len() == 1
+        ht_tick(mut g, 1)
+        assert g.builders.contacts.shelves.len() == 0 && gt_seen(g, 1).title != "Back-room dealer" && !gt_chat_has(sim, "The shelf is empty")
+    }
+}
+
+test "a pad asks members where to, takes the fare and puts them there, and hideouts only for the trusted" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lb_states(sim)
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let (here, there, den) = lb_network(mut g)
+        ic_host.set_block(0, 0, 64, 0, LB_PAD)
+        gt_move(1, 0, 0.5)
+        ht_tick(mut g, 12)
+        assert g.sessions[g.session(1)].view is .None && g.builders.contacts.on_pad == [1u32]
+        g.lands.realm.set_ledger_rep(me, 10)
+        g.folk.people.network.learn(me, there)
+        g.folk.people.network.learn(me, den)
+        // Nobody is asked twice while they stand on it.
+        ht_tick(mut g, 12)
+        assert g.sessions[g.session(1)].view is .None
+        gt_move(1, 0, 5.5)
+        ht_tick(mut g, 12)
+        gt_move(1, 0, 0.5)
+        ht_tick(mut g, 12)
+        assert gt_seen(g, 1).title == "Van driver"
+        assert tt_click(mut g, 1, ic_realm.DO_RIDE, den, 0, "") == ""
+        let money = tt_money(g, 1)
+        marrow.sim_set_chunks_loaded(sim, 0, 24, -1, 26, 1, true)
+        ic_host.set_block(0, 400, 64, 0, LB_PAD)
+        lb_ride(mut g, there)
+        assert tt_money(g, 1) == money && marrow.sim_is_chunk_ticketed_ticking(sim, 0, 25, 0)
+        assert kt_heard(sim).contains(.Fade { ticks: 80, text: "riding in the back of the van..." })
+        // Another click while in the van changes nothing.
+        assert ledger_ride(mut g, 1, me, here, there) == "" && g.builders.contacts.rides.len() == 1
+        ht_tick(mut g, 36)
+        let .Some(before) = ic_host.server_player_pose(1) else { assert false; return }
+        assert before.1 == 0.5
+        ht_tick(mut g, 4)
+        let .Some(after) = ic_host.server_player_pose(1) else { assert false; return }
+        assert after.1 == 400.5 && after.2 == 65.0 && after.3 == 0.5 && tt_money(g, 1) == money - 220
+        g.lands.realm.set_ledger_rep(me, 30)
+        gt_move(1, 0, 5.5)
+        ht_tick(mut g, 110)
+        gt_move(1, 0, 0.5)
+        ht_tick(mut g, 12)
+        lb_ride(mut g, den)
+    }
+}
+
+test "a van ride to a place without its building costs nothing and moves nobody" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lb_states(sim)
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let (_here, there, _den) = lb_network(mut g)
+        g.lands.realm.set_ledger_rep(me, 10)
+        g.folk.people.network.learn(me, there)
+        ic_host.set_block(0, 0, 64, 0, LB_PAD)
+        gt_move(1, 0, 0.5)
+        ht_tick(mut g, 12)
+        let money = tt_money(g, 1)
+        // The ground is there, flat and free, but no pad; the second time a pad with a wall around and above it.
+        marrow.sim_set_chunks_loaded(sim, 0, 24, -1, 26, 1, true)
+        ft_state(sim, 1, "minecraft:stone")
+        marrow.WorldWrite.fill_box(0, 396, 64, -4, 404, 64, 4, 1)
+        for walled in [false, true] {
+            if walled {
+                marrow.WorldWrite.fill_box(0, 396, 65, -4, 404, 67, 4, 1)
+                ic_host.set_block(0, 400, 64, 0, LB_PAD)
+            }
+            lb_ride(mut g, there)
+            ht_tick(mut g, 245)
+            let .Some(p) = ic_host.server_player_pose(1) else { assert false; return }
+            assert p.1 == 0.5 && p.3 == 0.5 && tt_money(g, 1) == money && g.builders.contacts.rides.is_empty()
+        }
+        assert gt_chat_has(sim, "No way through to There Pawn Shop right now. Keep your money.")
+        // With room beside it, it takes them there.
+        marrow.WorldWrite.fill_box(0, 401, 65, 0, 401, 66, 0, 0)
+        lb_ride(mut g, there)
+        ht_tick(mut g, 40)
+        let .Some(p) = ic_host.server_player_pose(1) else { assert false; return }
+        assert p.1 == 401.5 && p.2 == 65.0 && tt_money(g, 1) == money - 220
+    }
+}
+
+test "a hideout of the Ledger built here has its pad where it says, and seven people" {
+    let sim = ht_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (x, z) = ht_spot(st_game(), 90.0, 220.0)
+        let g = ht_game(sim, x, z)
+        lb_states(sim)
+        ft_state(sim, 9134, "indcomplex:wall_blue_base")
+        assert g.ledger_at("ledger_hideout", x, z) == ""
+        while g.raise_step() { }
+        let locs = g.folk.people.network.locs.filter { l => (l.pad.x - x).abs() < 20 && (l.pad.z - z).abs() < 20 }
+        assert locs.len() == 1 && locs[0].kind == "hideout" && locs[0].name.starts_with("Hideout ")
+        assert ic_host.get_block(0, locs[0].pad.x.to_i32(), locs[0].pad.y.to_i32(), locs[0].pad.z.to_i32()) == LB_PAD
+        ct_stand(x + 60, z)
+        ht_tick(mut g, 25)
+        assert ht_guards(g) == 7
+        // Without its pad it is still a hideout while the fence of its yard stands; without both nobody is driven there.
+        let pad = locs[0].pad
+        g.folk.people.network.learn(77, locs[0].id)
+        ic_host.set_block(0, pad.x.to_i32(), pad.y.to_i32(), pad.z.to_i32(), 0)
+        ft_state(sim, 9135, "minecraft:iron_bars")
+        for i in 0..20i64 { ic_host.set_block(0, (pad.x - 10 + i).to_i32(), pad.y.to_i32() + 6, pad.z.to_i32() - 16, 9135) }
+        ht_tick(mut g, 200)
+        assert g.folk.people.network.knows(77, locs[0].id) && ledger_loc(g, locs[0].id) is .Some(_)
+        ic_host.set_block(0, pad.x.to_i32(), pad.y.to_i32() + 6, pad.z.to_i32() - 16, 0)
+        ht_tick(mut g, 200)
+        assert !g.folk.people.network.knows(77, locs[0].id) && ledger_loc(g, locs[0].id) is .None
+        ht_tick(mut g, 25)
+        assert ht_guards(g) == 0
+    }
+}
+
+test "an ordinary world has copies of the Ledger's places: the network knows them, and their people stand as the copy is turned" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let map = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lb_states(sim)
+        let shop = ic_realm.Settlement { nation: "ostrand", kind: "front", name: "Ostrand pawn shop", x: 3000, y: 80, z: 3000, like: "ostrand_front", turn: 1, streets: [] }
+        let den = ic_realm.Settlement { nation: "ostrand", kind: "hideout", name: "Ostrand hideout", x: 3400, y: 90, z: 3000, like: "ledger_hideout_7", turn: 0, streets: [] }
+        g.realty.asked = true
+        g.lands.realm.planning.known = true
+        g.lands.realm.settle([shop.clone(), den.clone()], [])
+        g.built.twins = [pattern(SPAWN_TOWN, TOWN_BOXES, 71, (0, 0)).at((512, 512), 71, 0)]
+        for s in [shop, den] { if copy_of(g.lands.t.nation_places, s, true) is .Some(t) { g.built.twins.push(t) } }
+        assert g.built.twins.len() == 3
+        list_places(mut g)
+        ledger_map(mut g)
+        let locs = g.folk.people.network.locs.clone()
+        assert locs.map({ l => l.name.clone() }) == ["Spawn Town Pawn Shop", "Ostrand Auto Garage", "Hideout Ostrand 3"]
+        // Told again, as after another start or when more places came, they stay the ones they are.
+        ledger_map(mut g)
+        assert g.folk.people.network.locs.len() == 3
+        // Pad and secret door of each shop on the map: the first is turned there already, the second only here.
+        for (i, pad, door) in [(0u64, (-95i64, 71i64, 41i64), (-90i64, 72i64, 33i64)), (1u64, (-811i64, 74i64, -1715i64), (-819i64, 75i64, -1720i64))] {
+            let t = g.built.twins[i].clone()
+            let (at, mark) = (t.here(pad.0, pad.1, pad.2), t.here(door.0, door.1, door.2))
+            let l = locs[i].clone()
+            assert (l.pad.x, l.pad.y, l.pad.z) == at
+            marrow.sim_set_chunk_loaded(sim, 0, (at.0 >> 4).to_i32(), (at.2 >> 4).to_i32(), true)
+            // Nobody is there before the building is.
+            let nobody: Vec<ic_people.Part> = []
+            ledger_parts(mut g, [(at.0, at.2)], mut nobody)
+            assert nobody.is_empty()
+            ic_host.set_block(0, mark.0.to_i32(), mark.1.to_i32(), mark.2.to_i32(), LB_SHELF)
+            let staff: Vec<ic_people.Part> = []
+            ledger_parts(mut g, [(at.0, at.2)], mut staff)
+            assert staff.len() == 9
+            for n in ledger_staff(g, l).npcs {
+                let from = t.there(n.x, n.y, n.z)
+                assert map_name(map.folk, n.role, ic_realm.Spot3 { x: from.0, y: from.1, z: from.2 }) is .Some(_)
+            }
+        }
+    }
+}
+
+test "a copied hideout is on the van's list before it is built, and off it for good once it was torn down" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    for (id, name) in [(9010u32, "minecraft:grass_block"), (9011u32, "minecraft:dirt")] { marrow.sim_register_block_state(sim, id, name, true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = wt_game(sim)
+        g.towns.listed = .Some(1)
+        g.lands.t.crime_shops = ic_core.Table.parse("type\tx\ty\tz\tnation\n")
+        g.lands.t.ledger_places = ic_core.Table.parse("name\tkind\tnation\tx\ty\tz\nHideout Ostrand 7\thideout\tostrand\t5\t55\t5\n")
+        ledger_map(mut g)
+        hideouts_gone(mut g)
+        assert g.folk.people.network.locs.len() == 1 && g.folk.people.network.gone.is_empty()
+        // Its chunk is written now, and there is neither pad nor fence.
+        g.chunk_made(0, 0, 0)
+        assert g.built.is_done(0, 0)
+        hideouts_gone(mut g)
+        assert g.folk.people.network.locs.is_empty() && g.folk.people.network.gone.len() == 1
+        ledger_map(mut g)
+        assert g.folk.people.network.locs.is_empty()
+    }
+}
+
+test "nobody of the map stands twice at a post of the Ledger, and a fence who lives beside one is a townsman" {
+    let g = Game.new()
+    let _ = g.folk.people.network.add_loc("Hideout Ostrand 1", "hideout", "ostrand", ledger_place(lb_spot(100, 0)))
+    let l = g.folk.people.network.locs[0].clone()
+    let rows = "x\ty\tz\tyaw\tentity\trole\tcompany\tname\tskin\tgroup\tnation\thome_x\thome_y\thome_z\n"
+    for turn in 0..4i64 {
+        let n = ledger_plan(g.folk, l, turn).npcs[4].clone()
+        assert n.role == "fence"
+        rows = "$rows${n.x}\t${n.y}\t${n.z}\t0.0\ttown_npc\tfence\t\tTwice $turn\tledger_2\t\tostrand\t${n.x}\t${n.y}\t${n.z}\n"
+    }
+    rows = "${rows}103\t65\t2\t0.0\ttown_npc\tfence\t\tAda Reed\ttown_03\t\tostrand\t103\t65\t2\n"
+    g.folk.people.t.towns = ic_people.TownList.parse(ic_core.Table.parse(rows))
+    let n = ledger_plan(g.folk, l, 2).npcs[4].clone()
+    assert map_name(g.folk, "fence", ic_realm.Spot3 { x: n.x, y: n.y, z: n.z }) == .Some("Twice 2")
+    assert map_name(g.folk, "thug", ic_realm.Spot3 { x: n.x, y: n.y, z: n.z }) is .None
+    assert ledger_takes(mut g) == 4
+    let left = g.folk.people.t.towns.square(ic_people.square_of(103, 2))
+    assert left.len() == 1 && g.folk.people.t.towns.rows[left[0].to_u64()].name == "Ada Reed"
+}
+
+test "the Ledger takes over exactly its 435 people of the nations map" {
+    provide { std.sys.SystemFs } {
+        let g = st_game()
+        g.folk.people.t.towns = ic_people.TownList.parse(ic_core.Table.parse(std.sys.Fs.read_text("ic/data/people/towns.tsv") ?? ""))
+        ledger_map(mut g)
+        assert g.builders.contacts.names.len() == 435
+        // Once more, as after another start: the same, and nobody else.
+        g.folk.people.t.towns = ic_people.TownList.parse(ic_core.Table.parse(std.sys.Fs.read_text("ic/data/people/towns.tsv") ?? ""))
+        assert ledger_takes(mut g) == 435
+    }
+}
+
+test "the staff of a place on the map stand as its building is turned" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lb_states(sim)
+        ft_state(sim, 9134, "indcomplex:wall_blue_base")
+        let (here, _there, den) = lb_network(mut g)
+        for (id, state, x, z) in [(here, LB_SHELF, -8i64, -5i64), (den, 9134u32, 0i64, -2i64)] {
+            let .Some(l) = ledger_loc(g, id) else { assert false; return }
+            assert ledger_turn(l) is .None
+            for turn in 0..4i64 {
+                let mark = ic_people.plot_wp(l.pad.x, l.pad.y, l.pad.z, turn, x, 1, z)
+                ic_host.set_block(0, mark.x.to_i32(), mark.y.to_i32(), mark.z.to_i32(), state)
+                assert ledger_turn(l) == .Some(turn)
+                ic_host.set_block(0, mark.x.to_i32(), mark.y.to_i32(), mark.z.to_i32(), 0)
+                // The first of them: a clerk 4 before and 13 beside the pad, a thug 1 beside and 13 behind it.
+                g.builders.contacts.turns.insert(id, turn)
+                let first = ledger_staff(g, l).npcs[0].clone()
+                let want = if id == here { ic_people.plot_wp(l.pad.x, l.pad.y, l.pad.z, turn, -4, 1, -13) } else { ic_people.plot_wp(l.pad.x, l.pad.y, l.pad.z, turn, 1, 1, 13) }
+                assert first.x == want.x && first.y == want.y && first.z == want.z
+            }
+        }
+    }
+}
+
+test "a member's locker is the same everywhere, is saved, and moving it costs; the bookshelf opens for members only" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lb_states(sim)
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let _ = lb_network(mut g)
+        let box = rt_block(1, "ledger_locker", 2, 3)
+        assert g.use_block(box) && g.sessions[g.session(1)].view is .None
+        let shelf = rt_block(1, "ledger_door", 0, 3)
+        for y in 64..67i32 { ic_host.set_block(0, 0, y, 3, LB_SHELF) }
+        assert g.use_block(shelf) && ic_host.get_block(0, 0, 65, 3) == LB_SHELF
+        g.lands.realm.set_ledger_rep(me, 10)
+        let clock = g.lands.realm.now
+        assert g.use_block(shelf) && g.lands.realm.hideouts.ledger.ajar.len() == 3 && g.lands.realm.hideouts.ledger.ajar[0].due == clock + 60
+        for y in 64..67i32 { assert ic_host.get_block(0, 0, y, 3) == LB_SHELF_OPEN }
+        // Whoever opened it is gone and nothing is loaded there: it waits.
+        ht_tick(mut g, 62)
+        assert g.lands.realm.now == clock + 62 && ic_host.get_block(0, 0, 65, 3) == LB_SHELF_OPEN && g.lands.realm.hideouts.ledger.ajar.len() == 3
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        ht_tick(mut g, 1)
+        for y in 64..67i32 { assert ic_host.get_block(0, 0, y, 3) == LB_SHELF }
+        // With somebody near it shuts after three seconds, and not before, also when it had only just shut.
+        assert g.use_block(shelf)
+        ht_tick(mut g, 58)
+        assert ic_host.get_block(0, 0, 65, 3) == LB_SHELF_OPEN
+        ht_tick(mut g, 4)
+        for y in 64..67i32 { assert ic_host.get_block(0, 0, y, 3) == LB_SHELF }
+        // Two ticks after it shut it is looked at once more and forgotten.
+        ht_tick(mut g, 1)
+        assert g.lands.realm.hideouts.ledger.ajar.is_empty()
+        // Anything alive in it holds it open, not only players.
+        let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 3.5 }, 0.45, 1.4, 10.0)
+        marrow.sim_set_entity_flags(sim, cow, marrow.ENTITY_FLAG_LIVING)
+        assert g.use_block(shelf)
+        ht_tick(mut g, 90)
+        for y in 64..66i32 { assert ic_host.get_block(0, 0, y, 3) == LB_SHELF_OPEN }
+        assert marrow.WorldWrite.entity_set_pose(cow, 0.5, 64.0, 12.5, 0.0, 0.0)
+        ht_tick(mut g, 22)
+        assert g.lands.realm.hideouts.ledger.ajar.is_empty()
+        for y in 64..67i32 { assert ic_host.get_block(0, 0, y, 3) == LB_SHELF }
+        let money = tt_money(g, 1)
+        assert g.use_block(box) && gt_seen(g, 1).title == "Ledger locker"
+        let .Some(v) = g.sessions[g.session(1)].view else { assert false; return }
+        assert area_slots(g, v) == 27
+        let art = ic_host.StackInfo { bits: item_bits("hot_art")[0], count: 3, meta: ic_host.marks_write(marks_of(ic_market.Piece { paid: 777 })) ?? 0 }
+        area_set(mut g, 1, v, 5, art)
+        assert area_get(g, 1, v, 5).count == 3 && area_get(g, 1, v, 5).bits == art.bits && area_get(g, 1, v, 4).count == 0 && area_get(g, 2, v, 5).count == 0
+        let data = area_save(g, .Realm)
+        let back = Game.new()
+        assert (try area_load(mut back, .Realm, data.clone())) is .Ok(_)
+        assert back.lands.realm.locker_get(me, 5) is .Some(s) && s.item == "hot_art" && s.count == 3 && s.data != ""
+        // Again here is free, at another place it is not.
+        assert g.use_block(box) && tt_money(g, 1) == money
+        assert g.use_block(ic_host.Event { x: 402, ..box }) && tt_money(g, 1) == money - 25
+        let .Some(w) = g.sessions[g.session(1)].view else { assert false; return }
+        assert area_get(g, 1, w, 5).count == 3
+        area_set(mut g, 1, w, 5, ic_host.StackInfo {})
+        assert area_get(g, 1, w, 5).count == 0
+    }
+}
+
+test "jobs put a thief and a guarded truck into the world, pay for a haul, and are cleared away" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lb_states(sim)
+        ft_state(sim, HT_GRASS, "minecraft:grass_block[snowy=false]")
+        marrow.sim_set_chunks_loaded(sim, 0, -11, -11, 10, 10, true)
+        marrow.WorldWrite.fill_box(0, -160, 64, -160, 160, 64, 160, HT_GRASS)
+        for x in -160..161i32 { for z in -160..161i32 { marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_WORLD_SURFACE, x, z, 65) } }
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let _ = lb_network(mut g)
+        let at = lb_spot(0, 0)
+        g.lands.realm.set_ledger_rep(me, 10)
+        assert lb_talk(mut g, "fixer", at) && tt_click(mut g, 1, ic_realm.DO_WORK, 2, 0, "").starts_with("One of our runners")
+        let thief = g.lands.realm.hideouts.ledger.pieces[0].clone()
+        let far = std.f64.sqrt((thief.at.x * thief.at.x + thief.at.z * thief.at.z).to_f64())
+        assert thief.at.y == 65 && far > 77.0 && far < 141.0
+        // One job at a time.
+        assert tt_click(mut g, 1, ic_realm.DO_WORK, 0, 0, "") == "" && g.lands.realm.hideouts.ledger.pieces.len() == 1
+        gt_move(1, 0, 0.5)
+        ht_tick(mut g, 25)
+        assert ht_guards(g) == 1
+        let m: u64 = 0
+        for i in 0..g.folk.cast.members.len() { if g.folk.cast.members[i].area == HIDEOUT_CAST { m = i } }
+        assert g.folk.cast.members[m].name.ends_with("(Syndicate Thief)") && g.folk.cast.members[m].color == 0xAAAAAAFF && ht_clothes(g, g.folk.cast.members[m].id) != 0
+        g.folk.cast.died(mut g.folk.crowd, g.folk.cast.members[m].id)
+        ht_tick(mut g, 45)
+        assert ht_guards(g) == 0 && g.lands.realm.hideouts.ledger.pieces[0].dead == [0i64]
+        // Too little, then enough: three bundles of a thousand pay nine tenths.
+        assert lb_talk(mut g, "fixer", at)
+        let _ = tt_click(mut g, 1, ic_realm.DO_DROP_WORK, 0, 0, "")
+        assert tt_click(mut g, 1, ic_realm.DO_WORK, 0, 0, "").starts_with("Hit any jewelry store")
+        g.trade.give(1, ic_market.Gift { item: "cash_bundle", count: 2, piece: ic_market.Piece { paid: 1000 } })
+        assert tt_click(mut g, 1, ic_realm.DO_HAND_IN, 0, 0, "").contains("I said $3,000") && tt_count(g, 1, "cash_bundle") == 2
+        g.trade.give(1, ic_market.Gift { item: "cash_bundle", count: 1, piece: ic_market.Piece { paid: 1000 } })
+        gt_move(2, 0, 100.5)
+        let money = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_realm.DO_HAND_IN, 0, 0, "").starts_with("Clean work") && tt_money(g, 1) == money + 2700
+        assert tt_count(g, 1, "cash_bundle") == 0 && g.lands.realm.work_of(me) is .None
+        // The truck, its crate and two guards; all gone when their time is up.
+        let cars = g.garage.m.v.len()
+        assert tt_click(mut g, 1, ic_realm.DO_WORK, 1, 0, "").starts_with("A cash truck is parked")
+        let truck = g.lands.realm.hideouts.ledger.pieces[1].clone()
+        let (x, z) = (truck.at.x.to_i32(), truck.at.z.to_i32())
+        assert ic_host.get_block(0, x, 65, z) == LB_CASH && g.garage.m.v.len() == cars + 1
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: x.to_f64() + 20.0, y: 65.0, z: z.to_f64() }, 0.0, 0.0)
+        ht_tick(mut g, 25)
+        assert ht_guards(g) == 2
+        for m in g.folk.cast.members { if m.area == HIDEOUT_CAST { assert m.name == "Ironclad Guard" && m.look.contains("+guard_") } }
+        for i in 0..2 { g.lands.realm.hideouts.ledger.pieces[i].due = g.lands.realm.now }
+        ht_tick(mut g, 420)
+        assert g.lands.realm.hideouts.ledger.pieces.len() == 0 && ht_guards(g) == 0 && ic_host.get_block(0, x, 65, z) == 0 && g.garage.m.v.len() == cars
+    }
+}
+
+test "a front built here joins the network, and its nine people come and talk" {
+    let sim = ht_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (x, z) = ht_spot(st_game(), 90.0, 220.0)
+        let g = ht_game(sim, x, z)
+        lb_states(sim)
+        assert g.ledger_at("ledger_front", x, z) == ""
+        while g.raise_step() { }
+        let locs = g.folk.people.network.locs.filter { l => (l.pad.x - x).abs() < 20 && (l.pad.z - z).abs() < 20 }
+        assert locs.len() == 1 && locs[0].kind == "front" && locs[0].name.ends_with("Pawn Shop")
+        assert ic_host.get_block(0, locs[0].pad.x.to_i32(), locs[0].pad.y.to_i32(), locs[0].pad.z.to_i32()) == LB_PAD
+        // The signs in it say what they say in the original.
+        let said = Vec.filled<u8>(512, 0)
+        let signs: u64 = 0
+        for sx in x - 14..x + 15 { for sz in z - 14..z + 15 { for sy in 60i64..80 {
+            let n = marrow.WorldRead.block_entity_nbt(0, sx.to_i32(), sy.to_i32(), sz.to_i32(), 0, mut said)
+            if n > 0 && std.text.from_utf8_lossy(said[0..n.to_u64()]).contains("TRANSFER") { signs += 1 }
+        } } }
+        assert signs == 1
+        ct_stand(x + 60, z)
+        ht_tick(mut g, 25)
+        assert ht_guards(g) == 9
+        // The clerk is dressed as one, all others as the syndicate.
+        for m in g.folk.cast.members { if m.area == HIDEOUT_CAST { assert m.look.contains(if m.name.ends_with("Shop clerk") { "+clerk_" } else { "+syndicate_v" }) && ht_clothes(g, m.id) != 0 } }
+        let clerk: u32 = 0
+        for m in g.folk.cast.members { if m.area == HIDEOUT_CAST && m.name.ends_with("Shop clerk") { clerk = m.id } }
+        assert clerk != 0 && ledger_click(mut g, 1, clerk) is .Some(.Some(v)) && v.kind == REALM_LEDGER
+        // An enforcer warns a stranger who stays, and goes for them after ten seconds; a member he lets be.
+        let staff = ledger_staff(g, locs[0]).npcs
+        for i in 0..staff.len() { assert thug_key(g, STAFF_KEYS + (locs[0].id * POSTS_A_SITE).to_u64() + i) == ic_people.role_armed(g.folk.people.t, staff[i].role) }
+        let post = staff[7].clone()
+        g.lands.realm.set_ledger_rep(g.trade.account(1), 10)
+        ct_stand(post.x + 1, post.z)
+        ht_tick(mut g, 230)
+        assert !gt_chat_has(sim, "Turn around.") && !g.builders.contacts.thugs.any({ t => t.foe != 0 }) && g.desk.blows.is_empty()
+        g.lands.realm.set_ledger_rep(g.trade.account(1), 0)
+        ht_tick(mut g, 90)
+        assert gt_chat_has(sim, "Turn around.") && !g.builders.contacts.thugs.any({ t => t.foe != 0 })
+        ht_tick(mut g, 140)
+        assert gt_chat_has(sim, "Last warning.") && g.builders.contacts.thugs.any({ t => t.foe == 1 })
+        // The hit lands after the tick, so that armor and what a death costs count for it.
+        assert !g.desk.blows.is_empty() && g.desk.blows.all({ b => b.player == 1 && b.kind == "minecraft:mob_attack" && b.amount == 9.0f32 && b.from == .Nobody && b.by == 0 })
+        // Everybody stands on a floor inside the building with room for a body.
+        for n in ledger_staff(g, locs[0]).npcs {
+            assert (n.x - x).abs() <= 10 && (n.z - z).abs() <= 12
+        }
+    }
+}

@@ -1,0 +1,171 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Cars and a convoy on Marrow's pretend server.
+
+/// A game with a highway due east along z = 20.5, and a player beside it.
+fn tt_game() -> Game {
+    let g = Game.new()
+    let points: Vec<(f64, f64, f64, u8)> = [(-300.5, 64.0, 20.5, 0), (300.5, 64.0, 20.5, 0)]
+    assert g.streets.roads.add(ic_rail.HIGHWAY, "ostrand", "highway", 3.0, points) == .Some(0)
+    g
+}
+
+test "a car drives, stops behind a vehicle, is wrecked by a player and leaves the road" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = tt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let day: i64 = 1000
+        rt_stand(0.5, 64.0, 40.5)
+        rt_tick(sim, mut g, mut day)
+        // the car comes from the west, 60 blocks before the player
+        assert g.new_car(0, 240.0, true, .Some(0))
+        assert g.streets.cars.len() == 1
+        let prop = street_prop(g.streets.cars[0].id)
+        let from = g.streets.cars[0].v.x
+        for _i in 0..40 { rt_tick(sim, mut g, mut day) }
+        // east is three quarters of a turn, in the steps the scene keeps
+        assert g.scene.get(prop) is .Some(p) && std.f64.abs(p.yaw - 0.75) < 1.0e-4
+        assert g.streets.cars[0].v.x > from + 5.0
+        assert g.streets.cars[0].v.speed > 0.2
+        // Blocks on the road hold it up.
+        for x in -44..-36i32 { for z in 18..24i32 { ic_host.set_block(0, x, 65, z, MT_STONE) } }
+        for _i in 0..160 { if g.streets.cars[0].v.speed >= 0.3 { rt_tick(sim, mut g, mut day) } }
+        assert g.streets.cars[0].v.x < -44.0
+        assert g.streets.cars[0].v.speed < 0.3
+        // The third blow finishes it, and the town talks of it.
+        let key = g.trade.account(1)
+        let car = g.streets.car_of(prop) ?? 99
+        assert car == 0
+        rt_stand(g.streets.cars[0].v.x, 64.0, 26.5)
+        for _i in 0..3 { rt_tick(sim, mut g, mut day) }
+        let seat = rt_seat(g, prop)
+        assert seat != 0
+        assert area_hurt(mut g, ic_host.Hurt { target: seat, player: 1, amount: 25.0 })
+        assert g.streets.cars[0].v.health < 60.0
+        let stars = g.lands.realm.stars(key)
+        assert stars >= 1
+        // Both lines come at once, and what the witnesses saw is the one that stays.
+        let bars = [m.text.clone() for m in marrow.sim_player_messages(sim) if m.player_id == 1 && m.kind == marrow.MSG_KIND_ACTIONBAR]
+        assert bars.len() >= 2 && bars[bars.len() - 2].contains("WANTED ★") && bars[bars.len() - 1].contains("Witnesses saw you")
+        assert area_hurt(mut g, ic_host.Hurt { target: seat, player: 1, amount: 100.0 })
+        assert g.streets.car_of(prop) is .None
+        assert g.scene.get(prop) is .None
+        let story = g.trade.market.news.stories[g.trade.market.news.stories.len() - 1]
+        assert story.headline.ends_with("wrecked a civilian sedan")
+    }
+}
+
+test "a convoy is escorted for pay, robbed, and comes back from a save" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = tt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let day: i64 = 1000
+        rt_stand(-20.5, 64.0, 24.5)
+        rt_tick(sim, mut g, mut day)
+        let _ = g.trade.account(1)
+        let said = launch_convoy(mut g, "ostrand", ic_host.rider(1))
+        assert said.starts_with("convoy 1 of ostrand test start -> highway (")
+        for _i in 0..80 { rt_tick(sim, mut g, mut day) }
+        assert g.streets.units.len() >= 2
+        assert g.streets.units[0].v.kind == ESCORT_KIND
+        assert g.scene.get(unit_prop(g.streets.units[0])) is .Some(_)
+        let v = g.streets.units[0].v
+        rt_stand(v.x + 4.0, 64.0, 24.5)
+        for _i in 0..3 { rt_tick(sim, mut g, mut day) }
+        let seat = rt_seat(g, unit_prop(g.streets.units[0]))
+        assert seat != 0
+        assert g.use_item(rt_click(seat, false))
+        assert gt_chat_has(sim, "Ostrand Union escort contract: protect ")
+        assert g.streets.fronts.columns[0].c.contract == g.trade.account(1)
+        assert g.streets.fronts.columns[0].c.reward > 2500
+        let truck: Option<u64> = .None
+        for i in 0..g.streets.units.len() { if g.streets.units[i].v.kind == SUPPLY_KIND { truck = .Some(i) } }
+        let t = truck ?? 0
+        assert t != 0
+        // the last truck is far behind the first car
+        rt_stand(g.streets.units[t].v.x, 64.0, 24.5)
+        for _i in 0..3 { rt_tick(sim, mut g, mut day) }
+        let bed = rt_seat(g, unit_prop(g.streets.units[t]))
+        assert bed != 0
+        assert g.use_item(rt_click(bed, true))
+        assert g.streets.units[t].v.looted == 1
+        assert g.streets.fronts.columns[0].c.hostile_to == g.trade.account(1)
+        let data = area_save(g, .Rail)
+        let h = Game.new()
+        assert (try area_load(mut h, .Rail, data.clone())) is .Ok(_)
+        assert area_save(h, .Rail) == data
+        assert h.streets.fronts.columns.len() == 1
+        assert h.streets.roads.roads.len() == 1
+        // The escort shoots at the robber. The shot lands only after the tick, where the hooks for hits and deaths hear of it.
+        let _ = g.desk.blows_due()
+        rt_stand(g.streets.units[0].v.x, 64.0, 30.5)
+        for _i in 0..30 { if g.desk.blows.is_empty() { g.tick() } }
+        assert g.desk.blows.len() == 1
+        assert g.desk.blows[0].player == 1
+        assert g.desk.blows[0].kind == "minecraft:generic"
+        assert g.desk.blows[0].amount == 2.5
+        assert g.desk.blows[0].from == .Nobody
+        // Plates stop bullets and blasts; to the original this shot is neither, so all of it gets through.
+        let set = ["tactical_helmet", "tactical_carrier", "tactical_pants", "tactical_boots"]
+        for i in 0..4u64 { assert ic_host.set_player_stack_meta(1, body_slot(i), item_bits(set[i])[0], 1, 0) }
+        assert g.combat.worn(1).any()
+        let hit = ic_host.HitInfo { target: marrow.player_entity(1).bits, player: 1, weapon: marrow.damage_type_hash("minecraft:generic"), amount: 2.5, direct: true, projectile: false, by: 0, natural: false }
+        assert g.combat.hurt_on(hit) is .Keep
+        let shot = ic_host.HitInfo { projectile: true, weapon: marrow.damage_type_hash("indcomplex:bullet"), ..hit }
+        assert g.combat.hurt_on(shot) is .Now { amount } && amount < 2.5
+    }
+}
+
+test "raiders stop a convoy, shoot at it, and turn on the player who hits one of them" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = tt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        rt_ground(sim, -300, 310)
+        let day: i64 = 1000
+        rt_stand(-20.5, 64.0, 24.5)
+        rt_tick(sim, mut g, mut day)
+        let _ = g.trade.account(1)
+        assert launch_convoy(mut g, "ostrand", ic_host.rider(1)).starts_with("convoy 1 of ostrand")
+        for _i in 0..80 { rt_tick(sim, mut g, mut day) }
+        assert g.streets.units.len() >= 2
+        rt_stand(g.streets.units[0].v.x, 64.0, 30.5)
+        g.streets.fronts.columns[0].c.ambush_done = false
+        g.streets.fronts.columns[0].c.ambush_s = std.f64.max(0.1, g.streets.fronts.columns[0].c.s)
+        for _i in 0..3 { rt_tick(sim, mut g, mut day) }
+        assert g.streets.fronts.columns[0].c.ambush_done
+        let n = g.gunmen.raiders.len()
+        assert n >= 3
+        assert n <= 4
+        assert g.streets.fronts.columns[0].c.hold_until > day
+        assert gt_chat_has(sim, "Convoy ambushed! ")
+        let mine = Area.Rail.number()
+        let there: u64 = 0
+        for m in g.folk.cast.members { if m.area == mine && m.raider && !m.guard { there += 1 } }
+        assert there == n
+        // They shoot at the vehicles, not at who only looks on.
+        let had = g.streets.units[0].v.health
+        for _i in 0..45 { rt_tick(sim, mut g, mut day) }
+        assert g.streets.units[0].v.health < had
+        // The escort hits back, and that too lands only after the tick.
+        for _i in 0..25 { if g.gunmen.hits.is_empty() { g.tick() } }
+        assert !g.gunmen.hits.is_empty()
+        assert g.gunmen.hits[0].amount == 5.5
+        assert g.folk.actors.any({ a => a.entity == g.gunmen.hits[0].body })
+        assert !g.gunmen.raiders.any({ p => p.fighter is .Some(_) })
+        area_struck(mut g, .Rail, g.gunmen.raiders[0].key, 1, false)
+        assert g.gunmen.raiders[0].fighter is .Some(_)
+        assert g.gunmen.raiders[1].fighter is .Some(_)
+        // With their convoy gone and nobody left to fight, so are they.
+        for i in 0..g.gunmen.raiders.len() { g.gunmen.raiders[i].fighter = .None }
+        g.streets.fronts.columns = []
+        raiders_leave(mut g)
+        assert g.gunmen.raiders.is_empty()
+        assert !g.folk.cast.members.any({ m => m.area == mine })
+    }
+}

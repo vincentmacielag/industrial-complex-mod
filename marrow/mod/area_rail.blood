@@ -1,0 +1,1005 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The railway. When trains go and how they run are ic_rail's rules; here they are drawn, boarded, driven and hit, they
+// run into what stands in their way, and stations sell tickets. The desks and screens are in rail_station.blood.
+
+const RAIL_SAVE: u16 = 1
+/// The lines the original built in the nations world, made by tools/rail_lines.py.
+const LINES_FILE: str = "assets/indcomplex/data/rail/nations.bin"
+
+// From how far a train is watched for things on its rails, appears and goes away again.
+const WATCH_BLOCKS: f64 = 250.8
+const SHOW_BLOCKS: f64 = 223.6
+const HIDE_BLOCKS: f64 = 344.8
+const CAR_FAR: f64 = 256.0
+/// Metres a wheel rolls in one turn.
+const WHEEL_TURN: f64 = 2.890265
+const COACH_SEATS: u64 = 8
+/// The driver's seat among those of data\move\seat_offsets.tsv.
+const CAB_SEAT: u64 = 8
+const CAR_WIDE: f64 = 2.8
+const CAR_HIGH: f64 = 3.6
+/// Who logs in again gets back on their train within this many ticks.
+const BACK_TICKS: i64 = 900
+const DISABLED_SECONDS: f64 = 300.0
+const HELD_SECONDS: f64 = 90.0
+
+/// Models by the kind of car, and what stands in until the drawing code has them.
+const CAR_MODELS: [(str, str); 7] = [("rail_loco", "train"), ("rail_coach", "train_wagon"), ("rail_boxcar", "train_wagon"), ("rail_tank_car", "train_wagon"),
+    ("rail_flatcar", "train_wagon"), ("rail_guard_van", "train_wagon"), ("rail_loco", "train")]
+const TRACK_MODEL: str = "rail_track"
+
+/// Somebody with a seat in a coach. `from` is the station they got on at, 0 between stations.
+@derive(Copy)
+struct Passenger { key: u64, line: u32, from: u32, away: bool = false, until: i64 = 0 }
+
+/// What the game shows of a line now; nothing of it is saved.
+struct OnRails {
+    line: u32
+    /// The cars stand in the scene.
+    on: bool = false
+    /// Somebody changed how a car looks, so a standing train is drawn again at once.
+    stale: bool = false
+    /// Who drives, in which car, and until when they may be out of their seat to change ends.
+    driver: u64 = 0
+    cab: u64 = 0
+    settle: i64 = 0
+    /// Crossings whose signals flash.
+    lit: Vec<bool>
+    /// The stretches of its track that stand in the scene.
+    laid: Vec<bool>
+}
+
+pub struct Rails {
+    pub net: ic_rail.Net
+    /// The lines the mod brings, until it is known whether this is their world.
+    brought: Option<ic_rail.Net>
+    joined: bool
+    passengers: Vec<Passenger>
+    /// Who got off by hand is not pulled back in before they walked away from that line's coach.
+    left: Vec<(u64, u32)>
+    shown: Vec<OnRails>
+    models: Vec<u32>
+    /// 0 while there is no model of rails.
+    track: u32
+    /// Stations whose departure board stands.
+    boards: Vec<u32>
+    /// What each player's client was told of the boards around them.
+    told: Vec<(u32, Vec<u8>)>
+    /// Signal states: which, flashing, its lamp, and what it then becomes.
+    signals: Vec<(u32, bool, bool, u32)>
+    /// How many stations the market has been told of.
+    known: u64
+    /// The line being planned, who builds the one that is not ready, and what came of the last plan. Not saved.
+    plan: Option<ic_rail.Plan>
+    toil: Toil
+    hands: Option<ic_rail.Works>
+    /// How far that line is, while nobody has begun to build since the world was entered, and how far its stations are: which one,
+    /// 2 and 3 for their clerks, 4 when all stands, and the steps of that one. Both are saved.
+    laying: ic_rail.Laying
+    pad: (u64, u64)
+    said: str
+    /// In an ordinary world: links between two places that no way leads along, the one being planned with the number of places that stood
+    /// then, and whether nothing is left to try. Only the first is saved.
+    tried: Vec<str>
+    link: Option<(str, u64)>
+    linked: bool
+}
+
+fn has_model(name: str) -> bool { ic_mesh.model_number(name) is .Some(_) 
+}
+
+pub fn Rails.new() -> Rails {
+    let models: Vec<u32> = []
+    for m in CAR_MODELS { models.push(ic_scene.model_key(if has_model(m.0) { m.0 } else { m.1 })) }
+    Rails { net: ic_rail.Net.new(), brought: .None, joined: false, passengers: [], left: [], shown: [], models: models,
+        track: if has_model(TRACK_MODEL) { ic_scene.model_key(TRACK_MODEL) } else { 0 }, boards: [], told: [], signals: [], known: 0, plan: .None, toil: Toil {}, hands: .None, laying: ic_rail.Laying.new(), pad: (0, 0), said: "", tried: [], link: .None, linked: false }
+}
+
+/// Reads the lines of the nations world out of the mod's own files.
+fn Rails.open_lines(mut r: Rails) needs { marrow.Core, marrow.Assets } {
+    let .Some(data) = read_asset_file(LINES_FILE) else {
+        ic_host.warn("the file of railway lines is missing: no trains run in the nations world")
+        return
+    }
+    match try ic_rail.Net.load(move data) {
+        .Ok { value } => r.brought = .Some(value),
+        .Err { .. } => ic_host.warn("the file of railway lines is broken"),
+    }
+}
+
+// ---- cars ----
+
+fn car_prop(line: u32, car: u64) -> u64 { ic_scene.prop_id(Area.Rail.number(), line.to_u64() << 8 | car) }
+
+/// The line and the car a prop of ours is.
+fn Rails.car_of(r: Rails, prop: u64) -> Option<(u64, u64)> {
+    if (prop >> 56).to_u8() != Area.Rail.number() || prop & (TRACK_BIT | COASTER_BIT | RING_BIT | CAR_BIT | CONVOY_BIT) != 0 { return .None }
+    let car = prop & 255
+    let .Some(i) = r.net.line(((prop >> 8) & 0xFFFF_FFFF).to_u32()) else { return .None }
+    if car < r.net.lines[i].train.cars.len() { .Some((i, car)) } else { .None }
+}
+
+fn Rails.view(mut r: Rails, line: u32) -> u64 {
+    for i in 0..r.shown.len() { if r.shown[i].line == line { return i } }
+    r.shown.push(OnRails { line: line, lit: [], laid: [] })
+    r.shown.len() - 1
+}
+
+/// The car passengers ride in: the first coach, or else the first car without an engine.
+fn coach_of(l: ic_rail.Line) -> u64 {
+    for k in 0..l.train.cars.len() { if l.train.cars[k] == ic_rail.COACH { return k } }
+    for k in 0..l.train.cars.len() { if !is_engine(l, k) { return k } }
+    0
+}
+
+fn is_engine(l: ic_rail.Line, car: u64) -> bool { ic_rail.CARS[l.train.cars[car].to_u64()].engine }
+
+/// A place beside a car's middle: `out` to its right, `along` towards its front.
+fn beside_car(c: ic_rail.CarPlace, out: f64, along: f64) -> (f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(c.yaw * 0.017453292519943295)
+    (c.x + cos * out - sin * along, c.z + sin * out + cos * along)
+}
+
+/// How far to the right of a car's middle a place is, and how far towards its front.
+fn from_car(c: ic_rail.CarPlace, x: f64, z: f64) -> (f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(c.yaw * 0.017453292519943295)
+    let (dx, dz) = (x - c.x, z - c.z)
+    (dx * cos + dz * sin, dz * cos - dx * sin)
+}
+
+/// How far the nearest player in the overworld is from a place, as the bird flies.
+fn nearest_player(crowd: Crowd, x: f64, z: f64) -> f64 {
+    let best = 1.0e18f64
+    for p in 0..crowd.count {
+        if crowd.dims[p] != 0 { continue }
+        let (dx, dz) = (crowd.xs[p].to_f64() + 0.5 - x, crowd.zs[p].to_f64() + 0.5 - z)
+        best = std.f64.min(best, dx * dx + dz * dz)
+    }
+    ic_core.sqrt(best)
+}
+
+/// A sound at the front of the train.
+fn train_sound(l: ic_rail.Line, name: str, volume: f64, pitch: f64) needs { marrow.WorldWrite } {
+    let (x, y, z) = l.track.at(l.train.engine.leading(l.train.long))
+    ic_host.noise(name, 0, x, y + 3.0, z, volume * 3.0, pitch, .Neutral)
+}
+
+fn Rails.show_cars(mut r: Rails, mut scene: ic_scene.Scene, mut garage: Garage, i: u64, day: i64) {
+    let l = r.net.lines[i]
+    let e = l.train.engine
+    let dead = e.state == ic_rail.DISABLED
+    let t = (day % DAY + DAY) % DAY
+    let flags = (if e.brake || e.blocked { ic_mesh.MF_BRAKE } else { 0 }) | (if dead { ic_mesh.MF_WRECK } else { ic_mesh.MF_ENGINE })
+        | (if t >= 13000 && t < 23000 { ic_mesh.MF_HEAD } else { 0 })
+    let paint: u32 = if l.owner is .Some(o) && o.paint is .Some(p) { p.to_u32() + 1 } else { 0 }
+    for k in 0..l.train.cars.len() {
+        let c = l.car(k)
+        let kind = l.train.cars[k].to_u64()
+        // The rear engine looks the other way, and so do its wheels.
+        let back = l.train.cars[k] == ic_rail.REAR_LOCO
+        let way = if back { -1.0f64 } else { 1.0 }
+        // Only the leading engine is the player's own.
+        let look = if ic_rail.CARS[kind].engine { if k == l.front() { paint } else { 0 } } else { (l.train.looted >> k.to_u32()) & 1 }
+        scene.put(car_prop(l.id, k), ic_scene.Prop { model: r.models[kind], look: look, flags: flags, x: c.x, y: c.y, z: c.z,
+            yaw: c.yaw / 360.0 + (if back { 0.5 } else { 0.0 }), pitch: c.pitch * -way / 360.0, phase: c.s / WHEEL_TURN * way,
+            spin: e.v * e.dir.to_f64() / WHEEL_TURN * way, far: CAR_FAR })
+        if !r.shown_on(l.id) {
+            garage.long_bench(car_prop(l.id, k), "train", LongBench { long: ic_rail.CARS[kind].len,
+                first: if ic_rail.CARS[kind].engine { CAB_SEAT } else { 0 }, seats: if ic_rail.CARS[kind].engine { 1 } else if k == coach_of(l) { COACH_SEATS } else { 0 } })
+        }
+    }
+}
+
+/// From how far the name on an engine is read, which also tells it from a sign that hangs over something.
+const LOCO_SIGN: u8 = 255
+
+/// The name of a player's locomotive goes along on the leading engine.
+fn name_engines(mut n: Names, l: ic_rail.Line, seen: bool) {
+    for k in [0u64, l.train.cars.len() - 1] {
+        let c = l.car(k)
+        if seen && k == l.front() && l.owner is .Some(o) && o.title != "" {
+            n.carry(HungName { tag: NameTag { prop: car_prop(l.id, k), town: false, name: o.title.clone(), job: "", far: LOCO_SIGN }, dim: 0, x: c.x, y: c.y, z: c.z })
+        } else { n.unhang(car_prop(l.id, k)) }
+    }
+}
+
+/// On both sides of the long hood, over the cream band.
+fn loco_name(name: str, p: ic_scene.Prop, mut words: ic_host.FloatWords) {
+    let way = anim.quat_mul(turned(1, (p.yaw * -360.0).to_f32()), turned(0, (p.pitch * 360.0).to_f32()))
+    let size = std.f64.min(0.03, 4.5 / std.f64.max(1.0, ic_host.world_text_width(name).to_f64()))
+    for side in [-1.0f32, 1.0] {
+        let at = in_world(way, [side * 1.3, 2.84375, -4.125])
+        let q = anim.quat_mul(way, turned(1, side * 90.0))
+        words.add_turned(name, (p.x + at[0].to_f64(), p.y + at[1].to_f64(), p.z + at[2].to_f64()), [q.x, q.y, q.z, q.w], size, 0xF4E8C8FF, false)
+    }
+}
+
+fn Rails.shown_on(r: Rails, line: u32) -> bool {
+    for s in r.shown { if s.line == line { return s.on } }
+    false
+}
+
+// ---- time ----
+
+fn rail_tick(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    coaster_tick(mut g, crowd)
+    laps_tick(mut g)
+    if ic_host.world_time(0) is .Some((time, today)) {
+        traffic_tick(mut g, crowd, today, time)
+        gunmen_tick(mut g, crowd, time)
+    }
+    if g.rails.brought is .Some(_) && g.realty.asked {
+        if g.realty.open && !g.rails.joined && std.mem.take(mut g.rails.brought) is .Some(net) {
+            g.rails.net.join(move net)
+            g.rails.joined = true
+        }
+        g.rails.brought = .None
+    }
+    let .Some((now, day)) = ic_host.world_time(0) else { return }
+    if g.clock % 20 == 5 { tend_boards(mut g, crowd, day) }
+    if now % 20 == 5 { tell_rides(mut g, day) }
+    works_tick(mut g, crowd)
+    if g.rails.net.lines.is_empty() { return }
+    g.rails.net.clock_moves(day)
+    mind_passengers(mut g, now)
+    for i in 0..g.rails.net.lines.len() { if g.rails.net.lines[i].runs() { run_line(mut g, crowd, i, day, now) } }
+    if now % 5 == 0 { signals_flash(mut g, now) }
+    if !g.freight.doors.is_empty() { boxcar_doors_tick(mut g, now) }
+    if now % 10 == 0 { walk_in(mut g, day, now) }
+    if now % 20 == 5 { send_reminders(mut g, day) }
+    if now % 20 == 5 && g.rails.brought is .None && g.rails.known != g.rails.net.stations.len() { tell_stations(mut g) }
+}
+
+/// Once a second the market hears which freight trains leave next, and what the clock of the day shows.
+fn tell_rides(mut g: Game, day: i64) {
+    let rides = std.mem.replace(mut g.trade.market.rides, [])
+    rides.clear()
+    for l in g.rails.net.lines {
+        let (.Some(a), .Some(b)) = (g.rails.net.station(l.a), g.rails.net.station(l.b)) else { continue }
+        for at_a in [true, false] {
+            let .Some(r) = l.next_freight(at_a, day) else { continue }
+            let (s, e) = if at_a { (a, b) } else { (b, a) }
+            rides.push(ic_market.TrainRide { x0: g.rails.net.stations[s].x, z0: g.rails.net.stations[s].z, x1: g.rails.net.stations[e].x, z1: g.rails.net.stations[e].z,
+                leaves: r.leaves, secs: r.secs, out: r.out, due: r.due })
+        }
+    }
+    g.trade.market.know_rides(move rides, day)
+}
+
+/// Goods can go by train where a station is near both ends on the same land.
+fn tell_stations(mut g: Game) {
+    for k in 0..g.rails.net.stations.len() {
+        let (x, z) = (g.rails.net.stations[k].x, g.rails.net.stations[k].z)
+        g.trade.market.know_stop(ic_market.Stop { kind: "station", name: g.rails.net.stations[k].name.clone(), nation: g.rails.net.stations[k].nation.clone(), x: x, z: z,
+            land: land_mass_at(g.realty.map, x, z) })
+    }
+    g.rails.known = g.rails.net.stations.len()
+}
+
+fn run_line(mut g: Game, crowd: Crowd, i: u64, day: i64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    let (mx, _my, mz) = g.rails.net.lines[i].track.at(g.rails.net.lines[i].train.engine.s)
+    let far = nearest_player(crowd, mx, mz)
+    let v = g.rails.view(id)
+    // It does not leave while somebody works on one of its doors.
+    let w = ic_rail.Sight { alone: far >= WATCH_BLOCKS, forced: g.freight.doors.any({ d => d.line == id }) }
+    if g.rails.net.lines[i].train.driver is .Some(_) && still_drives(mut g, i, v, now) is .Some(r) {
+        let keys = ic_host.stick(r.id)
+        w.along = keys.forward
+        w.side = keys.left
+    }
+    if !w.alone && g.rails.net.lines[i].train.engine.state == ic_rail.RUN && now % 4 == (id % 4).to_i64() { w.obstacle = .Some(rails_blocked(g, i)) }
+    let s = g.rails.net.lines[i].tick(day, now, w)
+    if s.cab == .Horn { train_sound(g.rails.net.lines[i], "indcomplex:rail_horn", 2.0, 1.0) }
+    if s.cab == .HandedOver {
+        if g.garage.rider_of(g.rails.shown[v].driver) is .Some(r) { ic_host.say_bar(r.id, "Autodrive has taken over.") }
+        g.garage.put_off(car_prop(id, g.rails.shown[v].cab), g.rails.shown[v].driver, g.clock)
+        g.rails.shown[v].driver = 0
+    }
+    if s.what == .Left { train_left(mut g, i, v, day, now) }
+    if s.what == .Arrived { train_came(mut g, i, v, s.run) }
+    if g.rails.net.lines[i].train.driver is .Some(d) && g.garage.rider_of(g.rails.shown[v].driver) is .Some(r) { tell_cab(g.rails.net.lines[i], d, r.id, s, now) }
+    if now % 20 == (id % 20).to_i64() && g.rails.track != 0 { g.rails.lay_track(mut g.scene, crowd, i, v) }
+    if g.rails.shown[v].on && far > HIDE_BLOCKS && g.rails.shown[v].driver == 0 && !g.rails.passengers.any({ p => p.line == id && !p.away }) {
+        for k in 0..g.rails.net.lines[i].train.cars.len() {
+            g.scene.remove(car_prop(id, k))
+            if is_engine(g.rails.net.lines[i], k) { ic_host.hum(ic_host.hash_of("indcomplex:rail_engine_loop"), engine_voice(id, k), 0, mx, 0.0, mz, 0.0, 1.0, true) }
+        }
+        name_engines(mut g.folk.names, g.rails.net.lines[i], false)
+        g.rails.shown[v].on = false
+    }
+    if !g.rails.shown[v].on && far >= SHOW_BLOCKS { return }
+    // A train that stands still needs nothing but its lamps.
+    let e = g.rails.net.lines[i].train.engine
+    if e.v > 0.0 || s.what != .None || !g.rails.shown[v].on || g.rails.shown[v].stale || now % 20 == 0 {
+        g.rails.show_cars(mut g.scene, mut g.garage, i, day)
+        // Players are told of names no oftener.
+        if now % NAMES_TICKS.to_i64() == 0 { name_engines(mut g.folk.names, g.rails.net.lines[i], true) }
+        g.rails.shown[v].on = true
+        g.rails.shown[v].stale = false
+    }
+    if e.v > 2.5 && now % 2 == 0 { run_over(mut g, i) }
+    train_noise(g.rails.net.lines[i], now)
+    if e.state == ic_rail.DWELL && g.rails.net.lines[i].train.stood > ic_rail.DOORS { get_off(mut g, i) }
+}
+
+fn engine_voice(line: u32, car: u64) -> u64 { 0x2C00_0000 + line.to_u64() * 64 + car }
+
+fn train_noise(l: ic_rail.Line, now: i64) needs { marrow.WorldWrite } {
+    let e = l.train.engine
+    if e.state == ic_rail.DISABLED && now % 3 == 0 {
+        let c = l.car(0)
+        ic_host.puff("minecraft:large_smoke", 0, (c.x, c.y + 4.4, c.z), (0.4, 0.3, 0.4), 0.02, 2)
+    } else if e.v > 0.5 && now % 6 == 0 {
+        for k in 0..l.train.cars.len() {
+            if !is_engine(l, k) { continue }
+            let c = l.car(k)
+            ic_host.puff("minecraft:campfire_cosy_smoke", 0, (c.x, c.y + 4.3, c.z), (0.0, 0.12, 0.0), 1.0, 0)
+        }
+    }
+    if now % HUM_TICKS.to_i64() == 0 {
+        let v = std.f64.min(1.0, e.v / 24.0)
+        for k in 0..l.train.cars.len() {
+            if !is_engine(l, k) { continue }
+            let c = l.car(k)
+            ic_host.hum(ic_host.hash_of("indcomplex:rail_engine_loop"), engine_voice(l.id, k), 0, c.x, c.y + 2.0, c.z, 0.6 + v * 0.9, 0.7 + v * 0.5, e.state == ic_rail.DISABLED)
+        }
+    }
+    if e.v > 3.0 && now % std.num.max(4, (22.0 - e.v * 0.6).to_i64()) == 0 {
+        let c = l.car(l.front())
+        ic_host.noise("indcomplex:rail_clack", 0, c.x, c.y, c.z, 0.7, 0.9 + e.v / 80.0, .Neutral)
+    }
+}
+
+fn announce(g: Game, st: ic_rail.Station, text: str, leaving: bool) needs { marrow.WorldWrite } {
+    for r in g.garage.riders {
+        if r.dim == 0 && ic_core.hypot(r.x - st.x.to_f64(), r.z - st.z.to_f64()) <= 40.0 && std.f64.abs(r.y - st.y.to_f64()) < 30.0 { let _ = ic_host.tell(r.id, "[${st.name}] $text") }
+    }
+    ic_host.noise("indcomplex:rail_bell", 0, st.x.to_f64() + 0.5, st.y.to_f64() + 3.0, st.z.to_f64() + 0.5, 1.6, if leaving { 0.8 } else { 1.2 }, .Neutral)
+}
+
+/// Every passenger pays with a ticket, and the driver goes to the engine in front.
+fn train_left(mut g: Game, i: u64, v: u64, day: i64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    let coach = car_prop(id, coach_of(g.rails.net.lines[i]))
+    for key in g.garage.aboard(coach) {
+        let .Some(r) = g.garage.rider_of(key) else { continue }
+        let .Some(slot) = ticket_slot(g, r.id, id) else {
+            g.garage.put_off(coach, key, g.clock)
+            g.rails.passengers = g.rails.passengers.filter { p => p.key != key }
+            g.rails.left.push((key, id))
+            ic_host.say_bar(r.id, "No ticket, no ride.")
+            continue
+        }
+        let _ = take_stack(r.id, slot, 1)
+        ic_host.say_bar(r.id, "Ticket punched. You get off at the next station.")
+    }
+    for p in mut g.rails.passengers { if p.line == id { p.from = 0 } }
+    train_sound(g.rails.net.lines[i], "indcomplex:rail_horn", 4.0, 1.0)
+    let from = g.rails.net.lines[i].other_end(g.rails.net.lines[i].bound_for())
+    if g.rails.net.station(from) is .Some(s) {
+        let t = g.rails.net.lines[i].train
+        let to = g.rails.net.name_of(g.rails.net.lines[i].bound_for())
+        announce(g, g.rails.net.stations[s], "Platform 1: the ${ic_rail.clock_text(ic_rail.clock(day) - t.late)} ${if t.freight { "freight and passenger train" } else { "passenger train" }} to $to is leaving. Doors closing.", true)
+    }
+    if g.rails.shown[v].driver != 0 { take_cab(mut g, i, v, g.rails.net.lines[i].front(), now) }
+    guards_leave(mut g, i)
+    if !g.freight.escorts.is_empty() { escorts_leave(mut g, i) }
+}
+
+fn train_came(mut g: Game, i: u64, v: u64, run: ic_rail.Run) needs { marrow.WorldRead, marrow.WorldWrite } {
+    train_sound(g.rails.net.lines[i], "indcomplex:rail_brake", 1.6, 1.0)
+    let here = g.rails.net.lines[i].bound_for()
+    if g.rails.net.station(here) is .Some(s) {
+        announce(g, g.rails.net.stations[s], "Platform 1: the train from ${g.rails.net.name_of(g.rails.net.lines[i].other_end(here))} has arrived. Boarding now.", false)
+    }
+    if !g.freight.escorts.is_empty() { escorts_arrive(mut g, i, here) }
+    siege_ends(mut g, g.rails.net.lines[i].id)
+    guards_leave(mut g, i)
+    let pay = run.pay()
+    let key = g.rails.shown[v].driver
+    if key == 0 || pay == 0 { return }
+    g.trade.market.deposit(key, pay, "Driving run", market_day(g), "")
+    if g.garage.rider_of(key) is .Some(r) {
+        let _ = ic_host.tell(r.id, "Run complete: ${ic_core.money(pay)}${match run { .OnTime => " (on time)", .Overruled => " (no bonus: automatic brake)", _ => " (late)" }}")
+    }
+}
+
+// ---- what is in the way ----
+
+/// Whether something stands on the rails `s` metres along; `.None` where nothing is loaded.
+fn rails_full(track: ic_rail.Path, s: f64) -> Option<bool> needs { marrow.WorldRead } {
+    let boxes: [f32; 6] = [0.0; 6]
+    let (x, y, z) = track.at(s)
+    let (bx, by, bz) = (cell(x).to_i32(), cell(y).to_i32(), cell(z).to_i32())
+    if !ic_host.is_loaded(0, bx, bz) { return .None }
+    for up in 1..4i32 {
+        let state = ic_host.get_block(0, bx, by + up, bz)
+        if state != 0 && state != ic_host.UNLOADED && ic_host.block_shape(state, mut boxes).1 > 0 { return .Some(true) }
+    }
+    .Some(false)
+}
+
+/// Whether something stands on the rails as far ahead as the train looks.
+fn rails_blocked(g: Game, i: u64) -> bool needs { marrow.WorldRead } {
+    let l = g.rails.net.lines[i]
+    let e = l.train.engine
+    let (head, way) = (e.leading(l.train.long), e.dir.to_f64())
+    let far = ic_rail.look_ahead(e.v)
+    // A barrier is one block thick, and a look every six metres mostly misses it.
+    for b in g.gunmen.sieges {
+        let d = (b.h.s - head) * way
+        if b.stands && b.h.line == l.id && d > 0.0 && d <= far && rails_full(l.track, b.h.s) == .Some(true) { return true }
+    }
+    let d = 8.0f64
+    while d <= far {
+        let s = head + way * d
+        if s < 1.0 || s > l.track.len().to_f64() - 2.0 { break }
+        let .Some(full) = rails_full(l.track, s) else { return false }
+        if full { return true }
+        d += 6.0
+    }
+    let (x, y, z) = l.track.at(head + way * std.f64.min(far, 60.0))
+    let ids: [u64; 32] = [0; 32]
+    let n = ic_host.living_in(0, (x - 2.0, y, z - 2.0), (x + 2.0, y + 3.0, z + 2.0), g.garage.hulls[0..g.garage.hulls.len()], mut ids)
+    for id in ids[0..n] { if !rides_line(g, i, id) { return true } }
+    false
+}
+
+/// The player an entity is, 0 for anything else.
+fn Garage.player_with(g: Garage, entity: u64) -> u32 {
+    for r in g.riders { if marrow.player_entity(r.id).bits == entity { return r.id } }
+    0
+}
+
+/// Whether an entity is a player who sits on this train.
+fn rides_line(g: Game, i: u64, entity: u64) -> bool {
+    let player = g.garage.player_with(entity)
+    if player == 0 { return false }
+    let id = g.rails.net.lines[i].id
+    for r in g.garage.riders {
+        if r.id != player { continue }
+        if g.rails.passengers.any({ p => p.key == r.key && p.line == id }) { return true }
+        for s in g.rails.shown { if s.line == id && s.driver == r.key { return true } }
+    }
+    false
+}
+
+fn run_over(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v = g.rails.net.lines[i].train.engine.v
+    let ids: [u64; 32] = [0; 32]
+    for k in 0..g.rails.net.lines[i].train.cars.len() {
+        let c = g.rails.net.lines[i].car(k)
+        let half = ic_rail.CARS[g.rails.net.lines[i].train.cars[k].to_u64()].len / 2.0
+        let n = ic_host.living_in(0, (c.x - half - 2.0, c.y - 1.0, c.z - half - 2.0), (c.x + half + 2.0, c.y + CAR_HIGH + 0.2, c.z + half + 2.0), g.garage.hulls[0..g.garage.hulls.len()], mut ids)
+        for id in ids[0..n] {
+            let .Some((x, _y, z)) = ic_host.entity_at(id) else { continue }
+            let (out, along) = from_car(c, x, z)
+            if std.f64.abs(out) > CAR_WIDE / 2.0 + 0.5 || std.f64.abs(along) > half + 0.5 || rides_line(g, i, id) { continue }
+            // thrown away from the nearest part of the car
+            let (nx, nz) = beside_car(c, 0.0, along)
+            let flat = std.f64.max(0.01, ic_core.hypot(x - nx, z - nz))
+            let push = 0.8 + v * 0.05
+            let (player, harm) = (g.garage.player_with(id), (4.0 + v * 0.9).to_f32())
+            ic_host.fling(id, player, (x - nx) / flat * push, 0.4, (z - nz) / flat * push)
+            if player != 0 { g.desk.blows.push(Blow { player: player, kind: "minecraft:fly_into_wall", amount: harm, from: .Nobody }) }
+            else { g.gunmen.hits.push(Hit { body: id, kind: "minecraft:fly_into_wall", amount: harm }) }
+        }
+    }
+}
+
+/// Whether there is no train, coaster or car that could be hit or clicked.
+fn Game.nothing_of_ours(g: Game) -> bool { g.rails.net.lines.is_empty() && g.coasters.trains.is_empty() && g.streets.cars.is_empty() && g.streets.units.is_empty() }
+
+/// True when the hit was on one of our cars.
+fn rail_hurt(mut g: Game, h: ic_host.Hurt) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.nothing_of_ours() { return false }
+    let .Some(prop) = g.garage.prop_under(h.target) else { return false }
+    if traffic_hurt(mut g, prop, h) { return true }
+    if g.coasters.car_of(prop) is .Some((i, car)) {
+        if h.amount > 0.0 { hurt_coaster(mut g, i, car, h) }
+        return true
+    }
+    let .Some((i, car)) = g.rails.car_of(prop) else { return false }
+    if !is_engine(g.rails.net.lines[i], car) || h.amount <= 0.0 { return true }
+    if h.player != 0 { guards_come(mut g, i) }
+    if g.rails.net.lines[i].train.engine.state == ic_rail.DISABLED { return true }
+    ic_host.puff("minecraft:crit", 0, (h.x, h.y + 2.0, h.z), (0.3, 0.3, 0.3), 0.1, 4)
+    g.rails.net.lines[i].train.engine.health -= h.amount
+    if g.rails.net.lines[i].train.engine.health > 0.0 { return true }
+    g.rails.net.lines[i].train.engine.state = ic_rail.DISABLED
+    g.rails.net.lines[i].train.engine.timer = DISABLED_SECONDS
+    g.rails.net.lines[i].train.engine.brake = true
+    train_sound(g.rails.net.lines[i], "indcomplex:rail_brake", 1.6, 0.9)
+    if h.player != 0 { ic_host.say_bar(h.player, "Locomotive disabled! It will be towed away in a few minutes.") }
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "rail", headline: "${g.rails.net.lines[i].name} Freight halted: locomotive disabled by gunfire",
+        flags: 2, x: cell(h.x), y: cell(h.y), z: cell(h.z) }, g.trade.market.now)
+    true
+}
+
+// ---- passengers ----
+
+/// The first ticket for a line among what a player carries.
+fn ticket_slot(g: Game, player: u32, line: u32) -> Option<u64> needs { marrow.WorldRead } {
+    for h in g.trade.held(player) { if h.item == "rail_ticket" && h.piece.damage == line.to_i64() { return .Some(h.slot) } }
+    .None
+}
+
+/// Takes a seat. At a station the ticket is used when the train leaves, between stations at once.
+fn get_on(mut g: Game, i: u64, r: ic_host.Rider, slot: u64, day: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    let coach = car_prop(id, coach_of(g.rails.net.lines[i]))
+    if g.garage.aboard(coach).contains(r.key) { return }
+    if !g.garage.board(coach, r, g.clock) {
+        if g.garage.aboard(coach).len() >= COACH_SEATS { ic_host.say_bar(r.id, "Train is full.") }
+        return
+    }
+    let here = g.rails.net.lines[i].stands_at() ?? 0
+    g.rails.left = g.rails.left.filter { l => l.0 != r.key }
+    g.rails.passengers = g.rails.passengers.filter { p => p.key != r.key }
+    g.rails.passengers.push(Passenger { key: r.key, line: id, from: here })
+    if here == 0 {
+        let _ = take_stack(r.id, slot, 1)
+        ic_host.say_bar(r.id, "Ticket punched. You get off at the next station.")
+        return
+    }
+    let when = ""
+    for d in g.rails.net.departures(here, day, 1) { when = if d.row.off <= 0.0 { " Leaves in a few seconds." } else { " Leaves by ${ic_rail.clock_text(d.row.minute.to_f64())}." } }
+    let said = "On board to ${g.rails.net.name_of(g.rails.net.lines[i].other_end(here))}.$when Stay seated, your ticket is used when it leaves."
+    ic_host.say_bar(r.id, said)
+    let _ = ic_host.tell(r.id, said)
+}
+
+/// Whoever stands beside the coach of a waiting train with a ticket gets on.
+fn walk_in(mut g: Game, day: i64, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.rails.net.lines.len() {
+        let id = g.rails.net.lines[i].id
+        if !g.rails.net.lines[i].runs() || !g.rails.shown_on(id) || g.rails.net.lines[i].stands_at() is .None { continue }
+        let k = coach_of(g.rails.net.lines[i])
+        let c = g.rails.net.lines[i].car(k)
+        let half = ic_rail.CARS[g.rails.net.lines[i].train.cars[k].to_u64()].len / 2.0
+        for at in 0..g.garage.riders.len() {
+            let r = g.garage.riders[at]
+            if r.dim != 0 || r.vehicle != 0 || r.watching || std.f64.abs(r.y - c.y) > 4.0 { continue }
+            let (out, along) = from_car(c, r.x, r.z)
+            let was_here = g.rails.left.any({ l => l.0 == r.key && l.1 == id })
+            if std.f64.abs(along) > half + 1.0 || std.f64.abs(out) > 5.2 {
+                if was_here && (std.f64.abs(along) > half + 3.0 || std.f64.abs(out) > 7.0) { g.rails.left = g.rails.left.filter { l => l.0 != r.key || l.1 != id } }
+                continue
+            }
+            if was_here || g.garage.aboard(car_prop(id, k)).len() >= COACH_SEATS || g.rails.passengers.any({ p => p.key == r.key }) { continue }
+            match ticket_slot(g, r.id, id) {
+                .Some(slot) => get_on(mut g, i, r, slot, day),
+                .None => if now % 100 == 0 { ic_host.say_bar(r.id, "Passenger coach. You need a ticket for this line (ticket desk or the Tablet).") },
+            }
+        }
+    }
+}
+
+/// The train has stood a moment: those who came with it step onto the platform beside their coach.
+fn get_off(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = g.rails.net.lines[i].id
+    if !g.rails.passengers.any({ p => p.line == id }) { return }
+    let here = g.rails.net.lines[i].bound_for()
+    let .Some(s) = g.rails.net.station(here) else { return }
+    let k = coach_of(g.rails.net.lines[i])
+    let c = g.rails.net.lines[i].car(k)
+    let (lx, lz) = g.rails.net.stations[s].across()
+    let (sin, cos) = ic_core.sin_cos(c.yaw * 0.017453292519943295)
+    let nth = 0.0f64
+    for key in g.garage.aboard(car_prop(id, k)) {
+        if g.rails.passengers.any({ p => p.key == key && p.from == here }) { continue }
+        let .Some(r) = g.garage.rider_of(key) else { continue }
+        g.garage.put_off(car_prop(id, k), key, g.clock)
+        g.rails.passengers = g.rails.passengers.filter { p => p.key != key }
+        let along = (nth - 0.5) * 1.6
+        nth += 1.0
+        ic_host.put_player(r, c.x + lx.to_f64() * 5.6 - sin * along, g.rails.net.stations[s].y.to_f64() + 0.05, c.z + lz.to_f64() * 5.6 + cos * along)
+        ic_host.say_bar(r.id, "Arrived at ${g.rails.net.stations[s].name}, platform 1")
+    }
+}
+
+/// Finds out who got off by hand, and brings back those who left the game while they rode.
+fn mind_passengers(mut g: Game, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at: u64 = 0
+    while at < g.rails.passengers.len() {
+        let p = g.rails.passengers[at]
+        let line = g.rails.net.line(p.line)
+        let .Some(r) = g.garage.rider_of(p.key) else {
+            g.rails.passengers[at].away = true
+            at += 1
+            continue
+        }
+        let stays = false
+        if line is .Some(i) {
+            let k = coach_of(g.rails.net.lines[i])
+            let coach = car_prop(p.line, k)
+            let c = g.rails.net.lines[i].car(k)
+            if g.garage.aboard(coach).contains(p.key) {
+                g.rails.passengers[at].away = false
+                // Until the game says they sit, whoever came back is seated again when it did not work.
+                if r.vehicle != 0 { g.rails.passengers[at].until = 0 }
+                stays = true
+            } else {
+                if p.away {
+                    g.rails.passengers[at].away = false
+                    g.rails.passengers[at].until = now + BACK_TICKS
+                }
+                if g.rails.passengers[at].until > now && r.dim == 0 {
+                    stays = true
+                    let gap = ic_core.hypot(r.x - c.x, r.z - c.z)
+                    if gap > 6.0 && ic_host.is_loaded(0, cell(c.x).to_i32(), cell(c.z).to_i32()) { ic_host.put_player(r, c.x, c.y + 1.0, c.z) }
+                    else if gap <= 6.0 && g.garage.board(coach, r, g.clock) { ic_host.say_bar(r.id, "You are back on the train.") }
+                } else {
+                    g.rails.left.push((p.key, p.line))
+                    // not under the wheels
+                    if ic_core.hypot(r.x - c.x, r.z - c.z) < 14.0 {
+                        let (out, along) = from_car(c, r.x, r.z)
+                        let (x, z) = beside_car(c, step_down(g, i, c, out), along)
+                        ic_host.put_player(r, x, c.y + 0.6, z)
+                    }
+                }
+            }
+        }
+        if stays { at += 1 } else { let _ = g.rails.passengers.swap_remove(at) ?? return }
+    }
+}
+
+/// How far to the right of a car one steps off it: to the platform where there is one.
+fn step_down(g: Game, i: u64, c: ic_rail.CarPlace, out: f64) -> f64 {
+    let .Some(here) = g.rails.net.lines[i].stands_at() else { return if out < 0.0 { -2.6 } else { 2.6 } }
+    let .Some(s) = g.rails.net.station(here) else { return 2.6 }
+    let (lx, lz) = g.rails.net.stations[s].across()
+    let (right, _along) = from_car(c, c.x + lx.to_f64(), c.z + lz.to_f64())
+    if right < 0.0 { -5.6 } else { 5.6 }
+}
+
+// ---- the cab ----
+
+/// The driver of a line, unless they got up. One who changes ends is brought there first.
+fn still_drives(mut g: Game, i: u64, v: u64, now: i64) -> Option<ic_host.Rider> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.rails.shown[v].driver
+    let cab = car_prop(g.rails.net.lines[i].id, g.rails.shown[v].cab)
+    if key != 0 && g.garage.rider_of(key) is .Some(r) {
+        if g.garage.aboard(cab).contains(key) {
+            g.rails.shown[v].settle = 0
+            return .Some(r)
+        }
+        let c = g.rails.net.lines[i].car(g.rails.shown[v].cab)
+        if now < g.rails.shown[v].settle && r.dim == 0 {
+            if ic_core.hypot(r.x - c.x, r.z - c.z) > 6.0 { ic_host.put_player(r, c.x, c.y + 1.0, c.z) } else { let _ = g.garage.board(cab, r, g.clock) }
+            return .Some(r)
+        }
+        let (out, along) = from_car(c, r.x, r.z)
+        if std.f64.abs(out) < 2.6 && std.f64.abs(along) < 11.0 {
+            let (x, z) = beside_car(c, step_down(g, i, c, out), along)
+            ic_host.put_player(r, x, c.y + 0.6, z)
+        }
+    }
+    g.rails.shown[v].driver = 0
+    g.rails.net.lines[i].train.driver = .None
+    .None
+}
+
+/// Sends the driver to the engine that leads.
+fn take_cab(mut g: Game, i: u64, v: u64, car: u64, now: i64) needs { marrow.WorldWrite } {
+    if g.rails.shown[v].cab == car { return }
+    g.garage.put_off(car_prop(g.rails.net.lines[i].id, g.rails.shown[v].cab), g.rails.shown[v].driver, g.clock)
+    g.rails.shown[v].cab = car
+    g.rails.shown[v].settle = now + 60
+}
+
+fn tell_cab(l: ic_rail.Line, d: ic_rail.Driver, player: u32, s: ic_rail.Step, now: i64) needs { marrow.WorldWrite } {
+    if s.waits && now % 20 == 0 { ic_host.say_bar(player, "Time to leave: press W") }
+    if l.train.engine.state != ic_rail.RUN || now % 10 != 0 { return }
+    let (v, most) = (nearest(l.train.engine.v * 3.6), nearest(s.ticked.allowed * 3.6))
+    ic_host.say_bar(player, "${if s.ticked.overruled { "AUTO BRAKE  " } else { "" }}Notch ${d.notch}  $v km/h (limit $most)  station ${nearest(std.f64.max(0.0, s.ticked.left))} m")
+}
+
+fn nearest(v: f64) -> i64 { cell(v + 0.5) }
+
+// ---- clicks ----
+
+fn rail_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.entity == 0 || g.nothing_of_ours() { return false }
+    let .Some(prop) = g.garage.prop_under(ev.entity) else { return false }
+    if g.streets.car_of(prop) is .Some(_) { return true }
+    if g.streets.unit_of(prop) is .Some(u) {
+        let .Some(r) = ic_host.rider(ev.player_id) else { return true }
+        if ev.flags & OFF_HAND_USE != 0 || r.watching { return true }
+        let said = click_unit(mut g, u, r, ev.flags & SNEAKING_USE != 0)
+        if said != "" { ic_host.say_bar(r.id, said) }
+        return true
+    }
+    if g.coasters.car_of(prop) is .Some((i, car)) {
+        let .Some(r) = ic_host.rider(ev.player_id) else { return true }
+        if ev.flags & (OFF_HAND_USE | SNEAKING_USE) != 0 || r.watching { return true }
+        let said = click_coaster(mut g, i, car, r)
+        if said != "" { ic_host.say_bar(r.id, said) }
+        return true
+    }
+    let .Some((i, car)) = g.rails.car_of(prop) else { return false }
+    let .Some(r) = ic_host.rider(ev.player_id) else { return true }
+    if ev.flags & OFF_HAND_USE != 0 || r.watching { return true }
+    let said = click_car(mut g, i, car, r, ev.flags & SNEAKING_USE != 0)
+    if said != "" { ic_host.say_bar(r.id, said) }
+    true
+}
+
+/// A right click on a car, and what the player is told.
+fn click_car(mut g: Game, i: u64, car: u64, r: ic_host.Rider, sneaks: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let kind = g.rails.net.lines[i].train.cars[car]
+    let e = g.rails.net.lines[i].train.engine
+    let v = g.rails.view(g.rails.net.lines[i].id)
+    // A click from the cab must not pull the emergency brake.
+    if g.rails.shown[v].driver == r.key { return "" }
+    let stack = ic_host.player_stack_get(r.id, r.slot)
+    let held = g.trade.name_of(stack.bits)
+    if is_engine(g.rails.net.lines[i], car) {
+        if own_engine(mut g, i, v, r, stack, held, sneaks) is .Some(said) {
+            g.rails.shown[v].stale = true
+            return said
+        }
+    }
+    if held == "rail_ticket" {
+        if e.v > 1.0 { return "Wait for the train to stop." }
+        let (_grade, _inspected, line) = ic_host.stack_meta_read(stack.meta) ?? (-1, false, 0)
+        if line.to_u32() != g.rails.net.lines[i].id { return "That ticket is for a different line." }
+        let (_now, day) = ic_host.world_time(0) ?? (0, 0)
+        get_on(mut g, i, r, r.slot.to_u64(), day)
+        return ""
+    }
+    if is_engine(g.rails.net.lines[i], car) && e.state != ic_rail.DISABLED {
+        if e.v <= 0.5 { return if e.state == ic_rail.DWELL { "The driver is waiting for the departure time on the board." } else { "Locomotive." } }
+        g.rails.net.lines[i].train.engine.brake = true
+        g.rails.net.lines[i].train.engine.state = ic_rail.HELD
+        g.rails.net.lines[i].train.engine.timer = HELD_SECONDS
+        train_sound(g.rails.net.lines[i], "indcomplex:rail_brake", 1.4, 1.0)
+        return "Emergency brake pulled."
+    }
+    if kind == ic_rail.COACH { return "Passenger coach - hold a ticket to board (buy it at the station ticket desk)." }
+    if kind == ic_rail.BOX && (held == "thermal_drill" || held == "bolt_cutters") { return force_door(mut g, i, car, r, if held == "thermal_drill" { ic_rail.DRILL_DOOR } else { ic_rail.CUT_DOOR }) }
+    let label = ic_rail.car_label(kind)
+    if kind == ic_rail.BOX { return "Boxcar: hold a thermal drill or bolt cutters to force the door." }
+    "${label[0..1].upper()}${label[1..label.len()]}."
+}
+
+/// Players run a line with their own locomotive, paint it, name it and drive it. `.None` when the click was for something else.
+fn own_engine(mut g: Game, i: u64, v: u64, r: ic_host.Rider, stack: ic_host.StackInfo, held: str, sneaks: bool) -> Option<str> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let e = g.rails.net.lines[i].train.engine
+    let owner: u64 = if g.rails.net.lines[i].owner is .Some(o) { o.key } else { 0 }
+    let slot = r.slot.to_u64()
+    if held == "locomotive" {
+        if e.v > 0.5 { return .Some("Wait for the train to stop.") }
+        if g.rails.net.lines[i].owner is .Some(o) { return .Some(if owner == r.key { "Your locomotive already runs this line." } else { "${o.name}'s locomotive already runs this line." }) }
+        let (_grade, _inspected, note) = ic_host.stack_meta_read(stack.meta) ?? (-1, false, 0)
+        let (paint, title) = g.rails.net.loco_of(note)
+        let named = ic_host.stack_title(r.id, r.slot)
+        g.rails.net.lines[i].owner = .Some(ic_rail.Owner { key: r.key, name: ic_host.player_name(r.id), paint: paint, title: if named != "" { ic_rail.first_18(named) } else { title } })
+        if !r.creative { let _ = take_stack(r.id, slot, 1) }
+        return .Some("Your locomotive now runs this line. Right-click the engine with an empty hand to drive; sneak and right-click to take it back.")
+    }
+    if owner != r.key { return .None }
+    for d in 0..DYES.len() {
+        if held != "minecraft:${DYES[d]}_dye" && !is_item(stack.bits, content.id_hash("minecraft", "${DYES[d]}_dye")) { continue }
+        if std.mem.take(mut g.rails.net.lines[i].owner) is .Some(o) { g.rails.net.lines[i].owner = .Some(ic_rail.Owner { paint: .Some(d.to_u8()), ..o }) }
+        if !r.creative { let _ = take_stack(r.id, slot, 1) }
+        return .Some("Painted ${DYES[d].replace("_", " ")}.")
+    }
+    if is_item(stack.bits, content.id_hash("minecraft", "name_tag")) {
+        let title = ic_rail.first_18(ic_host.stack_title(r.id, r.slot))
+        if title == "" { return .Some("Name the tag on an anvil first.") }
+        if std.mem.take(mut g.rails.net.lines[i].owner) is .Some(o) { g.rails.net.lines[i].owner = .Some(ic_rail.Owner { title: title.clone(), ..o }) }
+        if !r.creative { let _ = take_stack(r.id, slot, 1) }
+        return .Some("Your locomotive is now called $title.")
+    }
+    if stack.count != 0 { return .None }
+    if sneaks {
+        if e.v > 0.5 { return .Some("Wait for the train to stop.") }
+        let id = g.rails.net.lines[i].id
+        if g.rails.shown[v].driver != 0 { g.garage.put_off(car_prop(id, g.rails.shown[v].cab), g.rails.shown[v].driver, g.clock) }
+        g.rails.shown[v].driver = 0
+        g.rails.net.lines[i].train.driver = .None
+        if g.rails.net.lines[i].owner is .Some(o) {
+            let note = g.rails.net.loco_note(o)
+            g.trade.give(r.id, ic_market.Gift { item: "locomotive", count: 1, piece: ic_market.Piece { damage: note.to_i64() } })
+        }
+        g.rails.net.lines[i].owner = .None
+        return .Some("You took your locomotive off the line.")
+    }
+    if e.v > 0.5 || e.state == ic_rail.DISABLED || g.rails.shown[v].driver != 0 { return .None }
+    let (now, _day) = ic_host.world_time(0) ?? (0, 0)
+    // One drives from the end the train leaves by.
+    let ahead = if e.state == ic_rail.DWELL { e.s < (g.rails.net.lines[i].from + g.rails.net.lines[i].to) / 2.0 } else { e.dir > 0 }
+    g.rails.shown[v].driver = r.key
+    g.rails.shown[v].cab = if ahead { 0 } else { g.rails.net.lines[i].train.cars.len() - 1 }
+    g.rails.shown[v].settle = now + 60
+    g.rails.net.lines[i].train.driver = .Some(ic_rail.Driver.new(now))
+    .Some("Driver's seat. W faster, S slower or brake, A or D horn, sneak to get off.")
+}
+
+// ---- crossings and track ----
+
+fn signals_flash(mut g: Game, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.rails.net.lines.len() {
+        let n = g.rails.net.lines[i].crossings.len()
+        if n == 0 || !g.rails.net.lines[i].runs() { continue }
+        let v = g.rails.view(g.rails.net.lines[i].id)
+        while g.rails.shown[v].lit.len() < n { g.rails.shown[v].lit.push(false) }
+        for k in 0..n {
+            let on = g.rails.net.lines[i].guards(g.rails.net.lines[i].crossings[k])
+            if !on && !g.rails.shown[v].lit[k] { continue }
+            g.rails.shown[v].lit[k] = on
+            flash(mut g, i, k, on, now)
+        }
+    }
+}
+
+/// Sets the two signals of a crossing, one on either side of the track; their lamps take turns.
+fn flash(mut g: Game, i: u64, k: u64, on: bool, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = g.rails.net.lines[i].crossings[k].at.to_u64()
+    let .Some((ax, az)) = g.rails.net.lines[i].track.aside(at) else { return }
+    let first = (now / 10) % 2 == 0
+    for side in [-1.0f64, 1.0] {
+        let x = cell(g.rails.net.lines[i].track.x[at] + ax * 3.9 * side).to_i32()
+        let z = cell(g.rails.net.lines[i].track.z[at] + az * 3.9 * side).to_i32()
+        if !ic_host.is_loaded(0, x, z) { continue }
+        let .Some(top) = ic_host.top_free(0, x, z) else { continue }
+        for down in 0..6i32 {
+            let y = top + 2 - down
+            let state = ic_host.get_block(0, x, y, z)
+            let .Some(to) = g.rails.signal_state(state, on, on && first == (side > 0.0)) else { continue }
+            if to != state { ic_host.set_block(0, x, y, z, to) }
+            if on && side > 0.0 && first && now % 10 == 0 { ic_host.noise("indcomplex:rail_bell", 0, x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, 0.7, 1.0) }
+            break
+        }
+    }
+}
+
+/// What a signal becomes; `.None` when the block is none. Remembers every block it was asked about.
+fn Rails.signal_state(mut r: Rails, state: u32, on: bool, lamp: bool) -> Option<u32> needs { marrow.WorldRead } {
+    if state == 0 || state == ic_host.UNLOADED { return .None }
+    for s in r.signals { if s.0 == state && s.1 == on && s.2 == lamp { return if s.3 == 0 { .None } else { .Some(s.3) } } }
+    let name = ic_host.state_name(state)
+    let to: u32 = 0
+    if name.starts_with("indcomplex:crossing_signal") {
+        let want = name.replace("active=${!on}", "active=$on").replace("phase=${!lamp}", "phase=$lamp")
+        to = ic_host.state_id(want) ?? state
+    }
+    if r.signals.len() < 256 { r.signals.push((state, on, lamp, to)) }
+    if to == 0 { .None } else { .Some(to) }
+}
+
+/// Track is drawn in pieces of four metres, a stretch of sixteen at a time, only around players.
+const PIECE: u64 = 4
+const STRETCH: u64 = 64
+const TRACK_FAR: f64 = 150.0
+const TRACK_BIT: u64 = 1 << 48
+
+fn track_prop(line: u32, piece: u64) -> u64 { ic_scene.prop_id(Area.Rail.number(), TRACK_BIT | line.to_u64() << 16 | piece) }
+
+fn Rails.lay_track(mut r: Rails, mut scene: ic_scene.Scene, crowd: Crowd, i: u64, v: u64) {
+    let n = r.net.lines[i].track.len()
+    // while it is being built, only the whole stretches that lie
+    let stretches = if r.net.lines[i].runs() { (n + STRETCH - 1) / STRETCH } else { r.net.lines[i].laid / STRETCH }
+    while r.shown[v].laid.len() < stretches { r.shown[v].laid.push(false) }
+    for s in 0..stretches {
+        let mid = std.num.min(s * STRETCH + STRETCH / 2, n - 1)
+        let far = nearest_player(crowd, r.net.lines[i].track.x[mid], r.net.lines[i].track.z[mid])
+        let was = r.shown[v].laid[s]
+        let on = far < TRACK_FAR + (if was { 100.0 } else { 60.0 })
+        if on == was { continue }
+        r.shown[v].laid[s] = on
+        for p in s * STRETCH / PIECE..(s + 1) * STRETCH / PIECE {
+            if p * PIECE + PIECE >= n { break }
+            let id = track_prop(r.net.lines[i].id, p)
+            if !on {
+                scene.remove(id)
+                continue
+            }
+            let (ax, ay, az) = r.net.lines[i].track.at((p * PIECE).to_f64())
+            let (bx, by, bz) = r.net.lines[i].track.at((p * PIECE + PIECE).to_f64())
+            let (yaw, pitch) = ic_rail.turned(bx - ax, by - ay, bz - az)
+            scene.put(id, ic_scene.Prop { model: r.track, x: (ax + bx) / 2.0, y: (ay + by) / 2.0, z: (az + bz) / 2.0, yaw: yaw / 360.0, pitch: -pitch / 360.0, far: TRACK_FAR })
+        }
+    }
+}
+
+// ---- saves ----
+
+fn rail_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(RAIL_SAVE).finish()
+    // Room for all tracks at once: growing step by step copies all of it again and again.
+    let points: u64 = 0
+    for l in g.rails.net.lines { points += l.track.len() }
+    out.reserve(50_000 + points * 13)
+    bind.Pack.pack(g.rails.joined, mut out.items)
+    bind.Pack.pack([(p.key, p.line, p.from) for p in g.rails.passengers], mut out.items)
+    bind.Pack.pack(g.rails.boards, mut out.items)
+    bind.Pack.pack(g.rails.tried, mut out.items)
+    bind.Pack.pack(g.coasters.next, mut out.items)
+    bind.Pack.pack(g.coasters.laid, mut out.items)
+    bind.Pack.pack(g.coasters.trains, mut out.items)
+    bind.Pack.pack(g.laps.book, mut out.items)
+    bind.Pack.pack(g.laps.picked, mut out.items)
+    g.streets.roads.save(mut out.items, g.streets.roads.brought)
+    bind.Pack.pack(g.streets.fronts, mut out.items)
+    bind.Pack.pack(g.streets.park.refill, mut out.items)
+    bind.Pack.pack(g.streets.park.live, mut out.items)
+    bind.Pack.pack(g.freight.escorts, mut out.items)
+    bind.Pack.pack(g.freight.guards, mut out.items)
+    bind.Pack.pack(g.freight.guards_out, mut out.items)
+    bind.Pack.pack(g.freight.next_guard, mut out.items)
+    let litter = g.gunmen.litter.clone()
+    for s in g.gunmen.sieges { for b in s.blocks { litter.push(b) } }
+    bind.Pack.pack(litter, mut out.items)
+    if g.rails.hands is .Some(h) { bind.Pack.pack(h.laying, mut out.items) } else { bind.Pack.pack(g.rails.laying, mut out.items) }
+    bind.Pack.pack(g.rails.pad, mut out.items)
+    bind.Pack.pack(g.rails.net, mut out.items)
+    out
+}
+
+fn rail_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let saved = ic_core.SaveReader.new(move data, RAIL_SAVE)?
+    let raw = saved.rest()
+    try { rail_read(mut g, raw)? } catch { _ => fail .Short }
+}
+
+/// Reads all of it before it changes anything, so that a damaged save changes nothing.
+fn rail_read(mut g: Game, bytes: [u8]) fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader(bytes)?
+    let joined: bool = bind.Pack.unpack(bytes, mut r)?
+    let riders: Vec<(u64, u32, u32)> = bind.Pack.unpack(bytes, mut r)?
+    let boards: Vec<u32> = bind.Pack.unpack(bytes, mut r)?
+    let tried: Vec<str> = bind.Pack.unpack(bytes, mut r)?
+    let coasters = Coasters.new()
+    coasters.next = bind.Pack.unpack(bytes, mut r)?
+    coasters.laid = bind.Pack.unpack(bytes, mut r)?
+    coasters.trains = bind.Pack.unpack(bytes, mut r)?
+    for c in mut coasters.trains { c.wakes()? }
+    coasters.shown = Vec.filled<bool>(coasters.trains.len(), false)
+    coasters.dents = Vec.filled<f64>(coasters.trains.len(), 0.0)
+    let book: ic_rail.Laps = bind.Pack.unpack(bytes, mut r)?
+    let picked: Vec<(u64, u32)> = bind.Pack.unpack(bytes, mut r)?
+    let own: Vec<ic_rail.Road> = bind.Pack.unpack(bytes, mut r)?
+    let roads = ic_rail.Roads.new()
+    roads.load(own)
+    let fronts: ic_rail.Fronts = bind.Pack.unpack(bytes, mut r)?
+    fronts.wakes()?
+    let refill: Vec<i64> = bind.Pack.unpack(bytes, mut r)?
+    let live: Vec<(u64, u32)> = bind.Pack.unpack(bytes, mut r)?
+    let freight = Freight.new()
+    freight.escorts = bind.Pack.unpack(bytes, mut r)?
+    freight.guards = bind.Pack.unpack(bytes, mut r)?
+    freight.guards_out = bind.Pack.unpack(bytes, mut r)?
+    freight.next_guard = bind.Pack.unpack(bytes, mut r)?
+    let gunmen = Gunmen.new()
+    gunmen.litter = bind.Pack.unpack(bytes, mut r)?
+    let laying: ic_rail.Laying = bind.Pack.unpack(bytes, mut r)?
+    let pad: (u64, u64) = bind.Pack.unpack(bytes, mut r)?
+    let net: ic_rail.Net = bind.Pack.unpack(bytes, mut r)?
+    net.wakes()?
+    bind.finished(bytes, r)?
+    g.coasters = coasters
+    g.laps.book = book
+    g.laps.picked = picked
+    g.laps.runs = []
+    g.streets.roads = roads
+    g.streets.fronts = fronts
+    g.streets.park.live = live.filter { l => l.0 < refill.len() }
+    g.streets.park.refill = refill
+    g.freight = freight
+    g.gunmen = gunmen
+    g.rails.net = net
+    g.rails.hands = .None
+    g.rails.laying = laying
+    g.rails.pad = pad
+    g.rails.joined = joined
+    // everybody is away when the world opens
+    g.rails.passengers = [Passenger { key: p.0, line: p.1, from: p.2, away: true } for p in riders]
+    g.rails.boards = boards
+    g.rails.tried = tried
+}
+
+fn rail_leave(mut g: Game, player: u32) { g.rails.told = g.rails.told.filter { t => t.0 != player } }

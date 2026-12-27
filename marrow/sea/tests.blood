@@ -1,0 +1,173 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn oracle(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    let table = ic_core.Table.parse(std.sys.Fs.read_text("ic/data/oracle/$name") ?? (std.sys.Fs.read_text("../../../ic/data/oracle/$name") ?? ""))
+    assert table.len() > 0
+    table
+}
+
+priv fn at(t: ic_core.Table, row: u64, from: u64) -> Pos { Pos { x: t.int(row, from), y: t.int(row, from + 1), z: t.int(row, from + 2) } }
+
+priv fn close(a: f64, b: f64, by: f64) -> bool { a - b <= by && b - a <= by }
+
+test "a port has the name, the hour and the places of the original" {
+    let t = provide { std.sys.Host } { oracle("sea_ports.tsv") }
+    for row in 0..t.len() {
+        let origin = at(t, row, 1)
+        let l = Layout { origin: origin, sea: SIDES[t.int(row, 4).to_u64()] }
+        assert port_name(origin) == t.text(row, 5)
+        assert ship_hour(origin) == t.int(row, 6)
+        assert l.at(DOCK) == at(t, row, 7)
+        assert l.at(DESK) == at(t, row, 10)
+        assert layout_from(at(t, row, 10), DESK, l.sea) == l
+        let (bx, bz) = l.berth()
+        assert bx == t.num(row, 13) && bz == t.num(row, 14)
+        let crane = l.at((0, CRANES[0], BOOM_HIGH))
+        assert crane.x.to_f64() + 0.5 == t.num(row, 15) && crane.y.to_f64() == t.num(row, 16) && crane.z.to_f64() + 0.5 == t.num(row, 17)
+    }
+}
+
+priv fn ports_of(text: str) -> Sea {
+    let s = Sea.new()
+    for one in text.split(",") {
+        let n = one.split(":")
+        let _ = s.port_at(Pos { x: std.num.parse_i64(n[0]) ?? 0, y: std.num.parse_i64(n[1]) ?? 0, z: std.num.parse_i64(n[2]) ?? 0 })
+    }
+    s
+}
+
+test "every port offers the original's freight on every day" {
+    let t = provide { std.sys.Host } { oracle("sea_offers.tsv") }
+    for row in 0..t.len() {
+        let s = ports_of(t.text(row, 1))
+        s.days.day = t.int(row, 2)
+        let offers = s.offers(0)
+        assert offers.len() == 5
+        let o = offers[t.int(row, 3).to_u64()]
+        assert o.item == t.text(row, 4) && o.count == t.int(row, 5) && o.dest.x == t.int(row, 6) && o.dest.z == t.int(row, 7)
+        assert o.dest_name == t.text(row, 8) && o.reward == t.int(row, 9) && o.distance == t.int(row, 10)
+    }
+}
+
+priv fn some_job(count: i64) -> Job {
+    Job { player: 5, item: "minecraft:coal", count: count, from: Pos { x: 0, y: 63, z: 0 }, dest: Pos { x: 900, y: 63, z: 0 }, dest_name: "Port Gull Bay", reward: 4000, ship: 3 }
+}
+
+test "missing cargo costs what the original asks" {
+    let t = provide { std.sys.Host } { oracle("sea_missing.tsv") }
+    for row in 0..t.len() {
+        let q = cancel_quote(some_job(t.int(row, 3)), .None, t.num(row, 4), t.int(row, 5))
+        assert q.cost == t.int(row, 6) && q.missing == t.int(row, 3)
+    }
+}
+
+test "the container ship sails the original's way on all four coasts" {
+    let t = provide { std.sys.Host } { oracle("sea_visit.tsv") }
+    let row: u64 = 0
+    for side in SIDES {
+        let v = Visit.new(1, Layout { origin: Pos { x: t.int(row, 1), y: 63, z: t.int(row, 2) }, sea: side }, 200.0)
+        let gone = false
+        let left: u64 = 0
+        while !gone {
+            let step = v.step()
+            gone = step == .Gone
+            if step == .Leaves { left += 1 }
+            if row >= t.len() || t.int(row, 3) != side.number().to_i64() || t.int(row, 4) != v.life { continue }
+            assert t.int(row, 5) == v.phase.number().to_i64() && (t.int(row, 6) == 1) == gone
+            assert close(v.x, t.num(row, 7), 0.02) && close(v.z, t.num(row, 8), 0.02) && close(v.y, 200.0, 0.0)
+            assert close(half_turn(v.yaw - t.num(row, 9).to_f32()).to_f64(), 0.0, 0.02)
+            row += 1
+        }
+        assert left == 1
+    }
+    assert row == t.len()
+}
+
+test "a ship comes once a day, at its hour, and only one lies at a quay" {
+    let s = Sea.new()
+    let l = Layout { origin: Pos { x: -5448, y: 63, z: -1580 }, sea: .East }
+    let desk = s.port_at(l.at(DESK))
+    assert s.register(l, true) == desk && s.register(l, true) == desk && s.ports.len() == 1
+    assert s.ports[0].name == "Puerto Esmeral Harbor"
+    let hour = ship_hour(l.origin)
+    s.days.update(hour, 100)
+    assert s.ships_due(hour - 1).is_empty()
+    assert s.ships_due(hour) == [0] && s.ships_due(hour + 500).is_empty()
+    s.days.update(24000 + hour, 24100)
+    assert s.ships_due(hour) == [0]
+    assert s.send(0, 60.0) && !s.send(0, 60.0)
+    // A port of another name, and one that only has a desk, which no ship can find.
+    let far = Layout { origin: Pos { x: 900, y: 63, z: 0 }, sea: .North }
+    assert s.register(far, false) == 1 && s.ports[1].name == port_name(far.origin)
+    assert s.port_at(Pos { x: 3000, y: 70, z: 3000 }) == 2 && !s.send(2, 60.0)
+}
+
+test "a clock that jumps ends one day at most every 6000 ticks" {
+    let d = Days {}
+    d.update(10, 0)
+    assert d.day == 0
+    d.update(24000 * 5, 50)
+    assert d.day == 1
+    d.update(24000 * 6, 60)
+    assert d.day == 1
+    d.update(24000 * 7, 6050)
+    assert d.day == 2
+}
+
+test "one job at a time, with a freighter that has room for it" {
+    let s = Sea.new()
+    let home = s.port_at(Pos { x: 0, y: 63, z: 0 })
+    let _ = s.port_at(Pos { x: 900, y: 63, z: 0 })
+    let offer = s.offers(home)[0]
+    assert s.refuses(5, offer, .None).starts_with("Bring a cargo freighter")
+    assert s.refuses(5, offer, .Some(offer.count - 1)).starts_with("Not enough room")
+    assert s.refuses(5, offer, .Some(offer.count)) == ""
+    s.accept(5, home, offer, 3)
+    assert s.refuses(5, offer, .Some(9999)).starts_with("You already have")
+    assert s.refuses(6, offer, .Some(9999)) == ""
+    assert s.jobs[0].ends_at(Pos { x: 800, y: 63, z: 40 }) && !s.jobs[0].ends_at(Pos { x: 700, y: 63, z: 0 })
+}
+
+test "a save gives everything back, and a cut one is refused" {
+    let s = Sea.new()
+    let l = Layout { origin: Pos { x: 10, y: 63, z: -7 }, sea: .West }
+    let _ = s.register(l, false)
+    let _ = s.port_at(Pos { x: 900, y: 63, z: 0 })
+    s.jobs.push(some_job(256))
+    s.days.update(48000, 48000)
+    assert s.send(0, 61.0)
+    for _t in 0..200 { let _ = s.visits[0].step() }
+    let none = Cargo.new(Atlas.none(), 1)
+    let data = save_all(s, none)
+    let (back, _c) = load_all(data.clone(), none)?
+    assert save_all(back, none) == data && back.visits[0].x == s.visits[0].x && back.jobs[0].dest_name == "Port Gull Bay"
+    for cut in 2..data.len() { assert (try load_all(data.slice(0, cut), none)) is .Err(_) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sail_on(mut v: Visit) -> bool {
+    let left = false
+    for _t in 0..5200 { if v.step() == .Leaves { left = true } }
+    left
+}
+
+test "a ship under way allocates nothing" {
+    let v = Visit.new(1, Layout { origin: Pos { x: 0, y: 63, z: 0 }, sea: .South }, 60.0)
+    assert sail_on(mut v) && !v.owes()
+}
+
+test "the desk shows today's jobs, then the job taken, and asks before it takes money" {
+    let s = Sea.new()
+    let desk = Pos { x: 0, y: 64, z: 0 }
+    let home = s.port_at(desk)
+    let empty = s.page_port(home, desk, 5, 0, Pier {}, { id => id.clone() })
+    assert empty.widgets.any({ w => w is .Heading { text } && text == "No other ports known yet" })
+    let _ = s.port_at(Pos { x: 900, y: 63, z: 0 })
+    let board = s.page_port(home, desk, 5, 0, Pier { room: .Some(3456) }, { id => id.clone() })
+    assert board.widgets.any({ w => w is .Button { verb, why, .. } && verb == DO_LOAD && why == "" })
+    s.accept(5, home, s.offers(home)[0], 3)
+    let job = s.page_port(home, desk, 5, 0, Pier { there: .Some(1), list: 10.0 }, { id => id.clone() })
+    assert job.value("Pays") == ic_core.money(s.jobs[0].reward)
+    assert job.widgets.any({ w => w is .Button { verb, ask, a, .. } && verb == DO_CANCEL && ask && a > 0 })
+    assert !job.widgets.any({ w => w is .Button { verb, .. } && verb == DO_DELIVER })
+}

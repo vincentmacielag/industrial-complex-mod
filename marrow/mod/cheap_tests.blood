@@ -1,0 +1,262 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How much is asked and done, not how long it takes: what once grew with every machine in one tick must not come back.
+
+/// What the game was asked since the last look: whether a chunk is loaded, which block stands somewhere, what is in a slot.
+struct WorldAsked { loaded: u64 = 0, blocks: u64 = 0, slots: u64 = 0 }
+
+priv layer CountedWorld(seen: std.sync.Shared<std.sync.Mutex<WorldAsked>>): marrow.WorldRead needs { marrow.WorldRead } {
+    fn is_loaded(dim: i32, cx: i32, cz: i32) -> bool {
+        std.sync.Shared.with_mutex<WorldAsked, ()>(seen, |mut a: WorldAsked| -> () { a.loaded += 1 })
+        marrow.WorldRead.is_loaded(dim, cx, cz)
+    }
+    fn get_block(dim: i32, x: i32, y: i32, z: i32) -> u32 {
+        std.sync.Shared.with_mutex<WorldAsked, ()>(seen, |mut a: WorldAsked| -> () { a.blocks += 1 })
+        marrow.WorldRead.get_block(dim, x, y, z)
+    }
+    fn player_slot_get(player_id: u32, slot: u16) -> marrow.StackHandle {
+        std.sync.Shared.with_mutex<WorldAsked, ()>(seen, |mut a: WorldAsked| -> () { a.slots += 1 })
+        marrow.WorldRead.player_slot_get(player_id, slot)
+    }
+    ..
+}
+
+/// (chunks, blocks, slots) asked for since the last look.
+fn asked_now(seen: std.sync.Shared<std.sync.Mutex<WorldAsked>>) -> (u64, u64, u64) {
+    std.sync.Shared.with_mutex<WorldAsked, (u64, u64, u64)>(seen, |mut a: WorldAsked| -> (u64, u64, u64) {
+        let was = (a.loaded, a.blocks, a.slots)
+        a = WorldAsked {}
+        was
+    })
+}
+
+test "blocks that wait for their chunk cost one question a chunk, wait once each, and are drawn when it comes" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let seen = std.sync.Shared.new_mutex<WorldAsked>(WorldAsked {})
+    provide { marrow.SimHost(sim), CountedWorld(seen) } {
+        let g = Game.new()
+        marrow.sim_set_chunk_loaded(sim, 0, 100, 0, false)
+        marrow.sim_set_chunk_loaded(sim, 0, 101, 0, false)
+        for i in 0..32i64 { let _ = gt_put(mut g, "part_bin", 1600 + i, 0) }
+        repaint(mut g)
+        let waits: u64 = 0
+        for p in 0..32i64 { if g.unpainted.get_view((0, ic_work.chunk_of(gt_at(1600 + p)))) is .Some(w) && w.contains(gt_at(1600 + p)) { waits += 1 } }
+        assert waits == 32 && g.unpainted.len() == 2
+        // Their looks change again and again while nobody is there.
+        for _n in 0..5 {
+            for i in 0..32i64 { g.work.stale.push((0, gt_at(1600 + i))) }
+            repaint(mut g)
+        }
+        assert g.unpainted.get_view((0, ic_work.chunk_of(gt_at(1600)))) is .Some(w) && w.len() == 16
+        let _ = asked_now(seen)
+        paint_loaded(mut g)
+        assert asked_now(seen).0 == 2 && g.work.stale.is_empty()
+        marrow.sim_set_chunk_loaded(sim, 0, 101, 0, true)
+        paint_loaded(mut g)
+        assert g.work.stale.len() == 16 && g.unpainted.len() == 1
+    }
+    std.sync.Shared.release_mutex<WorldAsked>(move seen)
+}
+
+test "machines that feed themselves are fed by `work`: the office asks the world for none of their places, also with a Loading Bay far away" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let seen = std.sync.Shared.new_mutex<WorldAsked>(WorldAsked {})
+    provide { marrow.SimHost(sim), CountedWorld(seen) } {
+        let g = Game.new()
+        for _i in 0..20 { g.tick() }
+        let key = g.trade.account(1)
+        for k in 0..40i64 {
+            let i = gt_lathe(mut g, k * 4, 0)
+            g.work.machines[i].slots[7] = ic_work.Stack.of(feeder_item(g.work.t), 1)
+            assert g.work.feeds_itself(i)
+            g.trade.owned.push(Owned { owner: key, dim: 0, x: k * 4, y: 64, z: 0 })
+        }
+        g.waters.company.place_bay(ic_sea.player_account(key), 900, 64, 900)
+        let _ = asked_now(seen)
+        let crowd = pt_one()
+        for _i in 0..20 {
+            g.clock += 1
+            office_tick(mut g, crowd)
+        }
+        std.test.assert_eq("blocks", "${asked_now(seen).1}", "0")
+    }
+    std.sync.Shared.release_mutex<WorldAsked>(move seen)
+}
+
+test "the queues of 200 machines have their turns spread over 40 ticks, and what is queued goes only with its machine" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let seen = std.sync.Shared.new_mutex<WorldAsked>(WorldAsked {})
+    provide { marrow.SimHost(sim), CountedWorld(seen) } {
+        let g = Game.new()
+        for _i in 0..20 { g.tick() }
+        let key = g.trade.account(1)
+        let order = "${g.work.t.jobs[g.work.t.job("shaft").to_u64()].id}:1"
+        for k in 0..200i64 {
+            let at = gt_put(mut g, "manual_lathe", k * 4, 0)
+            let u = ShopUnit { o: Owned { owner: key, dim: 0, x: k * 4, y: 64, z: 0 }, at: at }
+            g.trade.owned.push(u.o)
+            if k == 0 || k == 100 || k == 199 {
+                let m = remote_machine(g, u)
+                m.queue.push(order.clone())
+                let _ = g.folk.people.commerce.add_machine(key, m)
+            }
+        }
+        let crowd = pt_one()
+        // While their chunks are not loaded the orders wait; then all three start within one round.
+        for (there, on) in [(false, 0u64), (true, 3u64)] {
+            marrow.sim_set_chunks_loaded(sim, 0, 0, 0, 49, 0, there)
+            let most: u64 = 0
+            for _i in 0..40 {
+                g.clock += 1
+                let _ = asked_now(seen)
+                office_tick(mut g, crowd)
+                most = std.num.max(most, asked_now(seen).0)
+            }
+            assert most > 0 && most <= 10
+            assert g.work.machines.count({ m => m.running }) == on
+            assert g.folk.people.commerce.owners[0].machines.all({ m => m.queue.is_empty() == there })
+        }
+        for m in mut g.folk.people.commerce.owners[0].machines { m.queue.push(order.clone()) }
+        let .Some(first) = g.work.cell_at(0, ic_work.Pos.new(g.trade.owned[0].x, g.trade.owned[0].y, g.trade.owned[0].z)) else { assert false; return }
+        let _ = g.work.take_down(first)
+        market_forgets(mut g)
+        assert g.folk.people.commerce.owners[0].machines.len() == 2
+        assert g.folk.people.commerce.owners[0].machines.all({ m => m.queue.len() == 1 && m.key != "0|0|64|0" })
+    }
+    std.sync.Shared.release_mutex<WorldAsked>(move seen)
+}
+
+test "the Shop floor is sorted again only when a machine came, went or changed hands" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let g = Game.new()
+        for _i in 0..20 { g.tick() }
+        let key = g.trade.account(1)
+        for (id, x) in [("manual_lathe", 20i64), ("robot_weld_cell", 10), ("manual_lathe", 0)] {
+            let _ = gt_put(mut g, id, x, 0)
+            g.trade.owned.push(Owned { owner: key, dim: 0, x: x, y: 64, z: 0 })
+        }
+        let i = g.offices.sheet(1)
+        sort_floor(mut g, key, i)
+        std.test.assert_eq("the best first", ct_floor(g, i), "10 0 20")
+        // A mark that sorting would wipe out: it stays while the machines only work.
+        g.offices.sheets[i].floor.units.truncate(2)
+        g.work.machines[0].running = true
+        g.trade.owned[0].made = 5
+        sort_floor(mut g, key, i)
+        std.test.assert_eq("not sorted again", ct_floor(g, i), "10 0")
+        let _ = gt_put(mut g, "manual_lathe", 5, 0)
+        g.trade.owned.push(Owned { owner: key, dim: 0, x: 5, y: 64, z: 0 })
+        sort_floor(mut g, key, i)
+        std.test.assert_eq("one came", ct_floor(g, i), "10 0 5 20")
+        g.trade.owned.retain({ o => o.x != 0 })
+        sort_floor(mut g, key, i)
+        std.test.assert_eq("one went", ct_floor(g, i), "10 5 20")
+        assert g.offices.sheets[i].floor.ids.len() == 3 && g.offices.sheets[i].floor.ids[1] == g.offices.sheets[i].floor.units[1].id()
+    }
+}
+
+test "the Shop floor lists 50 machines at a time, turns its pages, and follows whoever loses a machine" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let g = Game.new()
+        for _i in 0..20 { g.tick() }
+        let key = g.trade.account(1)
+        for k in 0i64..120 {
+            let _ = gt_put(mut g, "manual_lathe", k * 4, 0)
+            g.trade.owned.push(Owned { owner: key, dim: 0, x: k * 4, y: 64, z: 0 })
+        }
+        tb_app(mut g, 1, "Shop floor")
+        let first = ot_lines(g, 1, DO_PICK)[0].a
+        assert gt_seen(g, 1).value("Working") == "0 of 120" && gt_seen(g, 1).value("Shown") == "1 to 50 of 120" && ot_lines(g, 1, DO_PICK).len() == 50
+        for want in ["51 to 100 of 120", "101 to 120 of 120", "101 to 120 of 120"] {
+            let _ = tt_click(mut g, 1, DO_TURN, 1, 0, "")
+            std.test.assert_eq("shown", gt_seen(g, 1).value("Shown"), want)
+        }
+        // What is picked stays in sight, and a machine opened from elsewhere brings its page with it.
+        let last = ot_lines(g, 1, DO_PICK)[19].a
+        let _ = tt_click(mut g, 1, DO_PICK, last, 0, "")
+        assert gt_seen(g, 1).value("Shown") == "101 to 120 of 120" && ot_lines(g, 1, DO_PICK)[19].chosen
+        assert g.open(1, View { id: first, ..office_app(FLOORS) })
+        assert gt_seen(g, 1).value("Shown") == "1 to 50 of 120" && ot_lines(g, 1, DO_PICK)[0].chosen
+        // The land under all of them goes to somebody else.
+        g.work.claims.push(ic_work.Claim { key: "7", owner: "p:5", holder: "p:5", x0: -5, z0: -5, x1: 500, z1: 5, name: "Plot 7" })
+        let i = g.offices.sheet(1)
+        assert unit_with(mut g, key, i, first) is .None
+        let _ = tt_click(mut g, 1, DO_TURN, 1, 0, "")
+        assert ot_says(gt_seen(g, 1), "No machines yet.")
+    }
+}
+
+/// Where the machines on the page stand, in its order.
+fn ct_floor(g: Game, i: u64) -> str {
+    let out: Vec<str> = []
+    for u in g.offices.sheets[i].floor.units { out.push("${u.o.x}") }
+    std.text.join(out, " ")
+}
+
+test "the guide reads a player's slots once a round for all its steps, and not at all when no step asks for goods" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let seen = std.sync.Shared.new_mutex<WorldAsked>(WorldAsked {})
+    provide { marrow.SimHost(sim), CountedWorld(seen) } {
+        let g = Game.new()
+        for _i in 0..20 { g.tick() }
+        let who = g.tablet.state.reader(g.trade.account(1))
+        let carry = [s.id.clone() for s in g.tablet.book.steps if s.needs.any({ n => n.what == "has" })]
+        assert carry.len() > 1
+        let _ = asked_now(seen)
+        g.clock = 43
+        tablet_tick(mut g, [1])
+        std.test.assert_eq("slots", "${asked_now(seen).2}", "$HANDS")
+        for id in carry { g.tablet.state.readers[who].done.push(id.clone()) }
+        tablet_tick(mut g, [1])
+        std.test.assert_eq("slots", "${asked_now(seen).2}", "0")
+    }
+    std.sync.Shared.release_mutex<WorldAsked>(move seen)
+}
+
+test "a machine that feeds itself takes its steel from the Loading Bay beside it, once in 20 ticks" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = dt_game()
+        let at = dt_yard(sim, g)
+        let key = g.trade.account(1)
+        let pos = ic_work.Pos.new(at.0 + 2, at.1, at.2)
+        let kind = g.work.t.machine("manual_lathe")
+        let i = g.work.put(ic_work.Place { kind: kind, pos: pos, face: 0, dim: 0 }).idx
+        g.work.machines[i].job = g.work.t.job("shaft") + 1
+        g.work.machines[i].slots[7] = ic_work.Stack.of(feeder_item(g.work.t), 1)
+        g.trade.owned.push(Owned { owner: key, dim: 0, x: pos.x, y: pos.y, z: pos.z })
+        let p = ic_work.neighbors(g.work.t.machines[kind.to_u64()], pos, 0)[0]
+        g.waters.company.place_bay(ic_sea.player_account(key), p.x, p.y, p.z)
+        g.realty.land.deeds.push(ic_site.Deed { id: 901, what: .Chunk, area: ic_site.Area { x0: pos.x - 8, z0: pos.z - 8, x1: pos.x + 8, z1: pos.z + 8 },
+            owner: ic_site.Person { key: key, name: "Ada" }, company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        let steel = ic_host.StackInfo { bits: g.work.t.items.hashes[g.work.t.item("steel_ingot").to_u64()], count: 40, meta: 0 }
+        assert end_put(mut g, block_of(p, 0), steel, false) == 40
+        let crowd = Crowd { count: 1, ids: [1; 1024], dims: [0; 1024], xs: [pos.x; 1024], ys: [pos.y; 1024], zs: [pos.z; 1024] }
+        let turns: Vec<u64> = []
+        for n in 0u64..40 {
+            g.clock += 1
+            office_tick(mut g, crowd)
+            let took = 40u32 - end_get(g, block_of(p, 0), 0).count
+            if took == 0 { continue }
+            turns.push(n)
+            // Emptied again and with a full bay beside it, the machine has room and steel all the time until its next turn.
+            let got: u32 = 0
+            for k in 0..g.work.machines[i].slots.len() {
+                if g.work.machines[i].slots[k].id != g.work.t.item("steel_ingot") { continue }
+                got += g.work.machines[i].slots[k].count
+                g.work.machines[i].slots[k] = ic_work.Stack.empty()
+            }
+            assert got == took && end_put(mut g, block_of(p, 0), ic_host.StackInfo { count: took, ..steel }, false) == took
+        }
+        assert turns.len() == 2 && turns[1] - turns[0] == 20
+    }
+}

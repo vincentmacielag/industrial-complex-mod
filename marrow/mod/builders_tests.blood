@@ -1,0 +1,546 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const BU_BLOCKS: u32 = 41000
+
+/// A field of grass up to y 60 with player 1 at 0.5, 0.5, who has $100,000, and every state of these plans known to the game.
+fn bu_game(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, std.sys.Fs } {
+    let g = Game.new()
+    let plans = std.sys.Fs.read("ic/mod/${ic_build.PLANS_FILE}") ?? []
+    if plans.is_empty() { let _ = dbg("ic/mod/${ic_build.PLANS_FILE} is missing from this copy of the tree") }
+    let plans_are_there = !plans.is_empty()
+    assert plans_are_there
+    g.build.firms.book = ic_build.Book.read(plans)
+    let names: Vec<str> = ["minecraft:grass_block[snowy=false]", "minecraft:dirt", "minecraft:scaffolding[bottom=false,distance=0,waterlogged=false]"]
+    let plans: Vec<ic_build.Plan> = []
+    for tier in 0i64..2i64 { if g.build.firms.book.building("watchtower", tier, 0, 0, 0, 0, .Some(60), { _, _ => 60 }) is .Some(p) { plans.push(p) } }
+    let run = ic_build.WallRun { x1: 0, z1: 0, x2: 19, z2: 0, gate: .None }
+    if g.build.firms.book.wall_plan("fence", 0, run, { _, _ => 60 }) is .Some(p) { plans.push(p) }
+    assert plans.len() == 3
+    for p in plans { for s in p.palette { if !ic_build.is_air(s) && !names.contains(s) { names.push(s.clone()) } } }
+    for i in 0..names.len() {
+        let first = !names[0..i].any({ n => bare_block(n) == bare_block(names[i]) })
+        marrow.sim_register_block_state(sim, BU_BLOCKS + i.to_u32(), names[i], first, marrow.BLOCK_FULL_CUBE, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    }
+    marrow.sim_add_named_tag(sim, 0, "minecraft:substrate_overworld", [std.hash.xxh64("minecraft:grass_block", 0), std.hash.xxh64("minecraft:dirt", 0)])
+    marrow.sim_set_chunks_loaded(sim, 0, -4, -4, 3, 3, true)
+    marrow.WorldWrite.fill_box(0, -48, 50, -48, 47, 59, 47, BU_BLOCKS + 1)
+    marrow.WorldWrite.fill_box(0, -48, 60, -48, 47, 60, 47, BU_BLOCKS)
+    for x in -48i32..48i32 { for z in -48i32..48i32 { marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z, 60) } }
+    for _i in 0..45 { g.tick() }
+    gt_move(1, 0, 0.5)
+    g.trade.market.deposit(g.trade.account(1), 99000, "test", 0, "")
+    g
+}
+
+/// The same on a parcel of player 1's own: crews build nowhere else.
+fn bu_land(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, std.sys.Fs } {
+    let g = bu_game(sim)
+    bu_outline(mut g, 0, g.build.firms.book.piece("watchtower") ?? 999)
+    assert bu_order(mut g) == "The whole footprint (5 x 5) must be on your own deeded land." && g.build.firms.jobs.is_empty() && tt_money(g, 1) == 100000
+    let _ = g.realty.land.sign(who_is(g, 1, g.trade.account(1)), .Parcel { size: .S, nation: "" }, ic_site.Area { x0: -48, z0: -48, x1: 47, z1: 47 }, 1000)
+    g
+}
+
+/// The Builders app with a piece chosen and its outline where the player stands.
+fn bu_outline(mut g: Game, tab: u32, pick: u64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    tb_app(mut g, 1, "Builders")
+    let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, tab.to_i64(), 0, "")
+    let _ = tt_click(mut g, 1, ic_build.PICK, pick.to_i64(), 0, "")
+    let _ = tt_click(mut g, 1, ic_build.OUTLINE, 0, 0, "")
+}
+
+fn bu_order(mut g: Game) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (price, b) = tt_button(gt_seen(g, 1), ic_build.ORDER)
+    tt_click(mut g, 1, ic_build.ORDER, price, b, "")
+}
+
+/// Whether every block of the plan stands there.
+fn bu_stands(g: Game, job: u64) -> bool needs { marrow.WorldRead } {
+    let j = g.build.firms.jobs[job]
+    let .Some(p) = rebuilt(g.build.firms.book, j, j.tier) else { return false }
+    for i in 0..p.cells.len() {
+        if p.cells[i] == ic_build.NOTHING { continue }
+        let at = p.place(i)
+        let name = ic_host.block_name(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+        let want = p.palette[p.cells[i].to_u64()]
+        if ic_build.is_air(want) { if state_at(at) != 0 { return false } } else if bare_block(name) != bare_block(want) { return false }
+    }
+    true
+}
+
+test "a watchtower is ordered on the tablet, goes up block by block, and gets a better tier" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        let tower = g.build.firms.book.piece("watchtower") ?? 999
+        // a machine, a gun and a desk of one block stay; the game itself knows nothing of what is in them
+        bu_names(sim, g, [], ["indcomplex:bench_lathe", "indcomplex:sentry_rifle", "indcomplex:shop_computer", "indcomplex:light_panel"])
+        for (id, name) in [("bench_lathe", "Bench Lathe"), ("sentry_rifle", "Sentry Rifle"), ("shop_computer", "Shop Computer")] {
+            assert ic_host.set_named_block(0, 0, 61, 0, "indcomplex:$id")
+            bu_outline(mut g, 0, tower)
+            assert bu_order(mut g).starts_with("There is a $name at 0, 61, 0. Move it first") && g.build.firms.jobs.is_empty() && tt_money(g, 1) == 100000
+            assert site_bits(ic_host.get_block(0, 0, 61, 0)) & ic_build.HOLDS != 0
+        }
+        // a lamp gives way, as in the original
+        assert ic_host.set_named_block(0, 0, 61, 0, "indcomplex:light_panel") && crew_bits(ic_host.get_block(0, 0, 61, 0)) & ic_build.HOLDS == 0
+        ic_host.put_state(0, 0, 61, 0, 0)
+        bu_outline(mut g, 0, tower)
+        assert gt_seen(g, 1).title == "Place the outline"
+        assert bu_order(mut g) == "Work has started: $5,600."
+        assert g.build.firms.jobs.len() == 1 && tt_money(g, 1) == 100000 - g.build.firms.jobs[0].paid
+        let steps = g.build.firms.jobs[0].steps
+        // as in data\oracle\build_orders.tsv
+        assert steps == 133 && g.build.firms.jobs[0].ticks == 1213 && g.build.firms.jobs[0].scaffold.len() == 16
+        // a save finds its blocks packed already
+        assert !g.build.firms.jobs[0].rolled.is_empty()
+        assert ic_host.block_name(0, -3, 61, -1).starts_with("minecraft:scaffolding")
+        // halfway, and through a save
+        g.build.firms.jobs[0].ticks = 40
+        for _i in 0..20 { g.tick() }
+        let built = g.build.firms.jobs[0].built()
+        assert built > 0 && built < steps && !bu_stands(g, 0)
+        assert g.folk.cast.members.len() == 2
+        let data = build_save(g)
+        assert (try build_load(mut g, move data)) is .Ok(_)
+        assert g.build.firms.jobs[0].built() == built
+        for _i in 0..25 { g.tick() }
+        assert g.build.firms.jobs[0].done && bu_stands(g, 0) && g.folk.cast.members.is_empty()
+        assert ic_host.get_block(0, -3, 61, -1) == 0
+        // the market brings the word round with its mail
+        for _i in 0..GREET_TICKS { g.tick() }
+        assert gt_chat_has(sim, "[Construction] Watchtower is done at 0, 0.")
+        // the next tier costs the difference; taken back at once, 90 of 100 come back and the first tier is left
+        let paid = g.build.firms.jobs[0].paid
+        tb_app(mut g, 1, "Builders")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+        let (id, cost) = tt_button(gt_seen(g, 1), ic_build.UPGRADE)
+        let before = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_build.UPGRADE, id, cost, "").starts_with("Work has started")
+        assert before - tt_money(g, 1) == cost && g.build.firms.jobs[0].tier == 1 && !g.build.firms.jobs[0].done
+        assert tt_click(mut g, 1, ic_build.CANCEL, id, 0, "").starts_with("Cancelled.")
+        assert before - tt_money(g, 1) == cost - cost * 9 / 10
+        assert g.build.firms.jobs[0].tier == 0 && g.build.firms.jobs[0].paid == paid && g.build.firms.jobs[0].done
+        // nobody builds over a finished tower
+        bu_outline(mut g, 0, tower)
+        assert bu_order(mut g).starts_with("That overlaps another of your buildings at")
+        assert g.build.firms.jobs.len() == 1
+    }
+}
+
+test "all crews together change so many blocks in a tick, and every job still gets done" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        bu_outline(mut g, 0, g.build.firms.book.piece("watchtower") ?? 999)
+        assert bu_order(mut g).starts_with("Work has started")
+        // four crews in a hurry: 532 blocks, all of them due at once
+        for k in 1..4u64 {
+            let more = g.build.firms.jobs[0].clone()
+            more.id += k * 100
+            more.scaffold = []
+            g.build.firms.jobs.push(more)
+        }
+        for k in 0..4u64 {
+            g.build.firms.jobs[k].ticks = 1
+            g.build.firms.jobs[k].elapsed = 0
+            g.build.firms.jobs[k].next = 0
+        }
+        g.tick()
+        let built: i64 = 0
+        for j in g.build.firms.jobs { built += j.built() }
+        assert built == CREWS_A_TICK.to_i64() && !g.build.firms.jobs.any({ j => j.done })
+        // the rest of the blocks, then one building after the other is joined and struck off
+        for _i in 0..8 { g.tick() }
+        assert g.build.firms.jobs.all({ j => j.done }) && bu_stands(g, 0) && g.build.firms.endings.is_empty() && g.folk.cast.members.is_empty()
+    }
+}
+
+/// Orders the tower where player 1 stands in a tick that has no room left to measure its ground. `looked`: land, distance and
+/// money were found good once, and what is left of the ground is measured in the next tick.
+fn bu_late(mut g: Game, looked: bool) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    bu_outline(mut g, 0, g.build.firms.book.piece("watchtower") ?? 999)
+    g.build.firms.room.left = 0
+    let had = tt_money(g, 1)
+    assert bu_order(mut g) == MEASURING && g.build.firms.asked.len() == 1 && tt_money(g, 1) == had
+    // the tick after the click has no room of its own for it
+    g.tick()
+    if looked {
+        for _i in 0..50 {
+            if g.build.firms.asked[0].known { break }
+            g.build.firms.room.left = 100
+            g.tick()
+        }
+    }
+    assert g.build.firms.asked.len() == 1 && g.build.firms.asked[0].known == looked && g.build.firms.jobs.is_empty()
+}
+
+test "an order whose ground takes longer to measure costs nothing until then, and ends when the land is sold or the player goes" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        let i = g.session(1)
+        // each of it before the first look at the order, and between that and the start of the work
+        for looked in [false, true] {
+            // the land is sold in between
+            bu_late(mut g, looked)
+            let deeds = g.realty.land.deeds.clone()
+            g.realty.land.deeds = []
+            g.tick()
+            assert g.sessions[i].said == "The whole footprint (5 x 5) must be on your own deeded land."
+            assert g.build.firms.asked.is_empty() && g.build.firms.jobs.is_empty() && tt_money(g, 1) >= 100000
+            g.realty.land.deeds = deeds
+            // the player walks off
+            bu_late(mut g, looked)
+            gt_move(1, 0, 400.5)
+            g.tick()
+            assert g.sessions[i].said == "Too far away: stand closer to the site." && g.build.firms.asked.is_empty() && g.build.firms.jobs.is_empty() && tt_money(g, 1) >= 100000
+            gt_move(1, 0, 0.5)
+            // the money goes elsewhere
+            bu_late(mut g, looked)
+            let all = tt_money(g, 1)
+            assert g.trade.market.charge(g.trade.account(1), all - 100, "test", 0)
+            g.tick()
+            assert g.sessions[i].said.starts_with("That costs $5,600.") && g.build.firms.jobs.is_empty() && tt_money(g, 1) >= 100
+            g.trade.market.deposit(g.trade.account(1), all, "test", 0, "")
+        }
+        // nothing comes in between
+        bu_late(mut g, true)
+        g.tick()
+        assert g.sessions[i].said == "Work has started: $5,600." && g.build.firms.asked.is_empty()
+        assert g.build.firms.jobs.len() == 1 && g.build.firms.jobs[0].paid == 5600 && g.build.firms.jobs[0].steps == 133 && g.build.firms.jobs[0].id > 0
+    }
+}
+
+/// Makes the game know the first two tiers of these pieces and some blocks of ours.
+fn bu_names(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, g: Game, pieces: Vec<str>, ours: Vec<str>) needs { marrow.WorldRead } {
+    let names = ours.clone()
+    for what in pieces {
+        for tier in 0i64..2i64 {
+            let .Some(p) = g.build.firms.book.building(what, tier, 0, 0, 0, 0, .Some(60), { _, _ => 60 }) else { continue }
+            for s in p.palette { if !ic_build.is_air(s) && !names.contains(s) { names.push(s.clone()) } }
+        }
+    }
+    for i in 0..names.len() {
+        if ic_host.state_id(names[i]) is .Some(_) { continue }
+        let first = ic_host.state_id(bare_block(names[i])) is .None
+        marrow.sim_register_block_state(sim, BU_BLOCKS + 2000 + i.to_u32(), names[i], first, marrow.BLOCK_FULL_CUBE, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    }
+}
+
+/// Every crew hurries until its building stands.
+fn bu_hurry(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _i in 0..60 {
+        g.tick()
+        for j in mut g.build.firms.jobs { if !j.done { j.ticks = 1 } }
+    }
+    assert g.build.firms.asked.is_empty() && g.build.firms.jobs.all({ j => j.done })
+}
+
+test "what builders put up for war and for goods belongs to whoever ordered it, and keeps what is in it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        let shelf: Vec<str> = []
+        for n in 0..4 { shelf.push("indcomplex:steel_shelving[facing=north,fill=0,part_3=$n]") }
+        let ours: Vec<str> = ["indcomplex:ammo_dump", "indcomplex:command_post", "indcomplex:barracks", "indcomplex:propellant_tank[company=false,facing=north]"]
+        for s in shelf { ours.push(s.clone()) }
+        bu_names(sim, g, ["ammo_dump", "command_post"], ours)
+        let me = g.trade.account(1)
+        gt_move(1, 0, -20.5)
+        bu_outline(mut g, 0, g.build.firms.book.piece("ammo_dump") ?? 999)
+        let _ = bu_order(mut g)
+        bu_hurry(mut g)
+        assert g.camp.war.book.dumps.len() == 1 && g.camp.war.book.dumps[0].owner == me
+        let at = g.camp.war.book.dumps[0].at
+        assert at.x < 0 && ic_host.block_name(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()) == "indcomplex:ammo_dump"
+        // a better tier leaves it and its stock alone
+        assert g.camp.war.book.dumps[0].put("rifle_ammo", 40) == 40
+        tb_app(mut g, 1, "Builders")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+        let (id, cost) = tt_button(gt_seen(g, 1), ic_build.UPGRADE)
+        let _ = tt_click(mut g, 1, ic_build.UPGRADE, id, cost, "")
+        bu_hurry(mut g)
+        assert g.build.firms.jobs[0].tier == 1 && g.camp.war.book.dumps.len() == 1 && g.camp.war.book.dumps[0].at == at && g.camp.war.book.dumps[0].total() == 40
+        assert ic_host.block_name(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()) == "indcomplex:ammo_dump"
+        // one that nobody has is the first owner's of the land who clicks it
+        g.camp.war.book.dumps = []
+        let _ = g.use_block(st_block(2, "ammo_dump", at.x.to_i32(), at.y.to_i32(), at.z.to_i32()))
+        assert g.camp.war.book.dumps.is_empty()
+        let _ = g.use_block(st_block(1, "ammo_dump", at.x.to_i32(), at.y.to_i32(), at.z.to_i32()))
+        assert g.camp.war.book.dumps.len() == 1 && g.camp.war.book.dumps[0].owner == me
+        gt_move(1, 0, 20.5)
+        bu_outline(mut g, 0, g.build.firms.book.piece("command_post") ?? 999)
+        let _ = bu_order(mut g)
+        bu_hurry(mut g)
+        assert g.camp.war.book.posts.len() == 1 && g.camp.war.book.barracks.len() == 1
+        let hut = g.camp.war.book.barracks[0]
+        let _ = g.break_block(st_block(1, "barracks", hut.x.to_i32(), hut.y.to_i32(), hut.z.to_i32()))
+        assert g.camp.war.book.posts.len() == 1 && g.camp.war.book.barracks.is_empty()
+        // a rack takes goods and a tank counts for the launch site, as if put down by hand
+        let job = g.build.firms.jobs[0].clone()
+        // the plans call it by the original's name, the game by its own
+        let planned: Vec<str> = shelf.map { s => s.replace("part_3=", "part=") }
+        job.palette = [planned[0].clone(), planned[1].clone(), "indcomplex:propellant_tank[company=false,facing=north]", shelf[0].clone(), shelf[3].clone()]
+        job.kinds = [0, 1, 2, 3, 4]
+        job.cells = [0, 1, 2, 3, 4]
+        let things = crew_things(g, job)
+        assert things.len() == 3 && things[0].1 == planned[0] && things[1].1 == job.palette[2] && things[2].1 == shelf[0]
+        // and the racks of a real plan, turned a quarter
+        let racks: Vec<str> = []
+        if g.build.firms.book.building("warehouse", 0, 100, 1, 0, 0, .Some(60), { _, _ => 60 }) is .Some(p) {
+            for s in p.palette { if crew_rack(g, s) is .Some(_) { racks.push(s.clone()) } }
+        }
+        assert racks.any({ s => is_first_part(s) }) && racks.any({ s => !is_first_part(s) })
+        let low = ic_build.Place { x: -40, y: 61, z: -40 }
+        let kind = crew_rack(g, shelf[0]) ?? 0
+        let cells = ic_work.cells(g.work.t.machines[kind.to_u64()], ic_work.Pos.new(low.x, low.y, low.z), 0)
+        assert cells.len() == 4
+        for n in 0..4u64 { assert ic_host.set_named_block(0, cells[n].x.to_i32(), cells[n].y.to_i32(), cells[n].z.to_i32(), planned[n]) }
+        assert ic_host.set_named_block(0, -40, 61, -30, job.palette[2])
+        crew_hands_over(mut g, low, planned[0], me)
+        crew_hands_over(mut g, ic_build.Place { z: -30, ..low }, job.palette[2], me)
+        assert g.work.cell_at(0, cells[3]) is .Some(_) && g.work.put_down_by(0, cells[0]) == me
+        assert ic_host.block_name(0, cells[3].x.to_i32(), cells[3].y.to_i32(), cells[3].z.to_i32()) == shelf[3]
+        assert g.cosmos.space.site.pieces[piece_at(g, spot(-40, 61, -30)) ?? 999].owner == "p:$me"
+    }
+}
+
+fn bu_shown(p: ic_work.Pos) -> str needs { marrow.WorldRead } { ic_host.block_name(0, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) }
+
+test "the lamps a crew hangs burn as the town's, go out by day, in a blackout and when broken, and its substation panel answers" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        let ours: Vec<str> = ["indcomplex:substation_panel"]
+        for lit in [true, false] {
+            for face in ["down", "up", "north"] { for alt in [true, false] { for id in ["light_panel", "light_tube"] { ours.push("indcomplex:$id[alt=$alt,facing=$face,lit=$lit,off=false]") } } }
+            for part in ["base", "pole", "head"] { ours.push("indcomplex:street_light[facing=south,lit=$lit,off=false,part_base=$part]") }
+        }
+        bu_names(sim, g, [], ours)
+        bu_outline(mut g, 0, g.build.firms.book.piece("watchtower") ?? 999)
+        assert bu_order(mut g).starts_with("Work has started")
+        // a panel, a tube, a street light of the lower make, the panel of a substation, and earth where the owner has a lamp
+        let _ = g.build.firms.numbers.remove(g.build.firms.jobs[0].id)
+        g.build.firms.jobs[0].palette = ["indcomplex:light_panel[alt=false,facing=down,lit=true,off=false]", "indcomplex:light_tube[alt=true,facing=up,lit=true,off=false]",
+            "indcomplex:street_light[facing=south,lit=true,off=false,part_base=base]", "indcomplex:street_light[facing=south,lit=true,off=false,part_base=pole]",
+            "indcomplex:street_light[facing=south,lit=true,off=false,part_base=head]", "indcomplex:substation_panel", "minecraft:dirt"]
+        // the plans call it by the original's name, the game by its own
+        g.build.firms.jobs[0].palette = g.build.firms.jobs[0].palette.map { s => s.replace("part_base=", "part=") }
+        g.build.firms.jobs[0].kinds = [0, 1, 2, 3, 3, 3, 3, 4, 5, 6]
+        g.build.firms.jobs[0].cells = [25, 27, 29, 54, 79, 104, 129, 154, 35, 39]
+        g.build.firms.jobs[0].next = 0
+        g.build.firms.jobs[0].steps = 10
+        let at: Vec<ic_work.Pos> = []
+        for n in 0..10u64 {
+            let p = g.build.firms.jobs[0].place(n)
+            at.push(ic_work.Pos.new(p.x, p.y, p.z))
+        }
+        assert at[0].x < 0 && at[0].z < 0 && place_machine(mut g, g.work.t.machine("light_panel"), at[9], 5, 0) && g.work.lights.len() == 1
+        st_hour(sim, 6000)
+        bu_hurry(mut g)
+        assert g.work.lights.len() == 3 && g.work.cell_at(0, at[9]) is .None && bu_shown(at[9]) == "minecraft:dirt"
+        // the owner ordered no power
+        assert g.work.lights.all({ l => l.civic && l.lit != l.street })
+        assert g.work.look(0, at[1]) == .Some("light_tube[alt=true,facing=up,lit=true,off=false]") && bu_shown(at[7]).contains("lit=false")
+        st_hour(sim, 18000)
+        for _i in 0..2 { g.tick() }
+        assert g.work.lights.all({ l => l.lit }) && bu_shown(at[7]).contains("lit=true")
+        // a click on one the crew has not done yet leaves it to the crew
+        let new = ic_work.Pos.new(40, 64, 40)
+        assert ic_host.set_named_block(0, 40, 64, 40, "indcomplex:light_panel[alt=false,facing=down,lit=true,off=false]") && !g.use_block(st_block(1, "light_panel", 40, 64, 40))
+        assert g.work.cell_at(0, new) is .None && bu_shown(new).contains("lit=true")
+        // somebody cuts the town's own substation; a few lamps have a battery
+        let far = ic_work.Pos.new(60, 64, 0)
+        let nation = g.power_nation(-8, -8)
+        g.work.map_substation(far, nation)
+        assert !ic_work.emergency(g.work, at[0]) && ic_work.blackout(mut g.work, far, 0, "a test")
+        for _i in 0..2 { g.tick() }
+        assert g.work.lights.any({ l => l.at.pos == at[0] && !l.lit }) && bu_shown(at[0]).contains("lit=false")
+        // the panel of the building is on no grid, so it says the power is on, and may be tampered with
+        let grab = ic_host.Event { flags: ic_host.FLAG_SNEAK, ..st_block(1, "substation_panel", at[8].x.to_i32(), at[8].y.to_i32(), at[8].z.to_i32()) }
+        // with the tablet that everybody is given in the hand a sneaking player builds against it
+        let held = ic_host.selected_slot(1)
+        assert ic_host.player_stack_get(1, held).count == 1 && !g.use_block(grab) && g.work.sabs.is_empty()
+        assert ic_host.set_player_stack_meta(1, held, 0, 0, 0) && g.use_block(grab)
+        assert g.work.sabs.len() == 1 && g.work.sabs[0].panel == at[8] && g.work.subs.all({ s => s.town == (s.at.pos == far) })
+        let _ = g.break_block(st_block(1, "street_light", at[4].x.to_i32(), at[4].y.to_i32(), at[4].z.to_i32()))
+        assert g.work.lights.len() == 2 && [at[2], at[4], at[7]].all({ p => ic_host.get_block(0, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) == 0 })
+        en_go(1, at[8])
+        for _i in 0..90 { g.tick() }
+        assert g.work.sabs.is_empty() && g.lands.realm.stars(g.trade.account(1)) == 2 && ic_work.minutes_left(g.work, at[8], 0) == 0
+        assert g.trade.market.news.stories.any({ s => s.kind == "crime" && s.headline == "Substation sabotaged: blackout" && s.x == at[8].x })
+    }
+}
+
+test "a cancelled job pays nothing back for sold pieces that are up" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        bu_outline(mut g, 0, g.build.firms.book.piece("watchtower") ?? 999)
+        assert bu_order(mut g).starts_with("Work has started")
+        g.build.firms.jobs[0].ticks = 40
+        for _i in 0..20 { g.tick() }
+        // as if a landing pad of $40,000 were among the first blocks, and a launch mount still to come
+        let kinds = g.build.firms.jobs[0].palette.len().to_u16()
+        g.build.firms.jobs[0].palette.push("indcomplex:landing_pad[facing=north]")
+        g.build.firms.jobs[0].palette.push("indcomplex:launch_mount[facing=north]")
+        g.build.firms.jobs[0].kinds[0] = kinds
+        let last = g.build.firms.jobs[0].kinds.len() - 1
+        g.build.firms.jobs[0].kinds[last] = kinds + 1
+        g.build.firms.jobs[0].paid = 1000000
+        let (steps, built) = (g.build.firms.jobs[0].steps, g.build.firms.jobs[0].built())
+        assert built > 0 && built < steps
+        let back = ic_build.refund(1000000, built, steps, 0) - 40000
+        let before = tt_money(g, 1)
+        tb_app(mut g, 1, "Builders")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+        let id = g.build.firms.jobs[0].id.to_i64()
+        assert tt_click(mut g, 1, ic_build.CANCEL, id, 0, "") == "Cancelled. What is built stays. Refund: ${ic_core.money(back)}."
+        assert tt_money(g, 1) - before == back && g.build.firms.jobs.is_empty()
+    }
+}
+
+test "the refund of a cancelled building goes to the company that paid, and to the owner once it is gone" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        let key = g.trade.account(1)
+        let own = tt_money(g, 1)
+        for closed in [false, true] {
+            g.trade.market.biz.list = [ic_market.Biz { id: "acme", name: "Acme", color: 0, balance: 100000, members: [ic_market.Member { u: key, name: "Ann", role: ic_market.OWNER }] }]
+            g.trade.market.biz.pay_as = [ic_market.Link { u: key, biz: "acme" }]
+            bu_outline(mut g, 0, g.build.firms.book.piece("watchtower") ?? 999)
+            assert bu_order(mut g).starts_with("Work has started")
+            let paid = g.build.firms.jobs[0].paid
+            assert paid > 0 && g.trade.market.biz.list[0].balance == 100000 - paid && tt_money(g, 1) == own
+            // a restart, and the player pays for themselves again
+            let data = build_save(g)
+            assert (try build_load(mut g, move data)) is .Ok(_)
+            g.trade.market.biz.pay_as = []
+            if closed { g.trade.market.biz.list = [] }
+            let id = g.build.firms.jobs[0].id
+            let back = ic_build.refund(paid, 0, g.build.firms.jobs[0].steps, 0)
+            assert back > 0 && cancel_building(mut g, key, id) == "Cancelled. What is built stays. Refund: ${ic_core.money(back)}."
+            if closed { assert tt_money(g, 1) == own + back } else { assert g.trade.market.biz.list[0].balance == 100000 - paid + back && tt_money(g, 1) == own }
+        }
+    }
+}
+
+test "loan credit pays a building firm first, and own money the rest" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        let key = g.trade.account(1)
+        g.trade.market.add_personal(key, 1000 - tt_money(g, 1), "a test", 0)
+        g.trade.market.loans = [ic_market.Loan { u: key, credit: 5000, owed: 6000 }]
+        bu_outline(mut g, 0, g.build.firms.book.piece("watchtower") ?? 999)
+        assert bu_order(mut g) == "Work has started: $5,600."
+        assert tt_money(g, 1) == 400 && g.trade.market.loan(key).credit == 0 && g.trade.market.loan(key).owed == 6000
+    }
+}
+
+test "a fence is drawn, and its gate opens for its owner only" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        gt_move(2, 0, 40.5)
+        bu_outline(mut g, 1, g.build.firms.book.wall("fence") ?? 99)
+        assert gt_seen(g, 1).title == "Draw the wall" && gt_seen(g, 1).value("Length") == "16 blocks"
+        assert bu_order(mut g).starts_with("Work has started")
+        g.build.firms.jobs[0].ticks = 10
+        gt_move(1, 0, -20.5)
+        for _i in 0..12 { g.tick() }
+        assert g.build.firms.jobs[0].done && bu_stands(g, 0) && !g.build.firms.jobs[0].gates.is_empty()
+        let gate = g.build.firms.jobs[0].gates[0].at
+        // a stranger in front of it changes nothing
+        gt_move(2, 0, gate.x.to_f64() + 0.5)
+        for _i in 0..12 { g.tick() }
+        assert state_at(gate) != 0
+        gt_move(1, 0, gate.x.to_f64() + 0.5)
+        for _i in 0..12 { g.tick() }
+        assert state_at(gate) == 0 && g.build.firms.jobs[0].open
+        // with a raider 15 blocks away it shuts in the owner's face, with one 30 blocks away it opens again
+        let far = gate.x.to_i32() + 15
+        g.folk.show(.Work, [wt_person(7, far, 0)])
+        for _i in 0..12 { g.tick() }
+        assert g.build.firms.jobs[0].open
+        g.folk.show(.Work, [ic_people.Part { raider: true, ..wt_person(7, far, 0) }])
+        gt_move(1, 0, gate.x.to_f64() + 3.5)
+        for _i in 0..12 { g.tick() }
+        assert state_at(gate) != 0 && !g.build.firms.jobs[0].open
+        g.folk.show(.Work, [ic_people.Part { raider: true, ..wt_person(8, far + 15, 0) }])
+        for _i in 0..12 { g.tick() }
+        assert state_at(gate) == 0 && g.build.firms.jobs[0].open
+        // it does not shut on somebody
+        let body = bt_body(sim, gate.x.to_f64() + 0.5, gate.y.to_f64())
+        gt_move(1, 0, -30.5)
+        for _i in 0..12 { g.tick() }
+        assert state_at(gate) == 0
+        ic_host.remove_person(body)
+        gt_move(2, 0, 40.5)
+        for _i in 0..12 { g.tick() }
+        assert bu_stands(g, 0) && !g.build.firms.jobs[0].open
+        // A gate block somebody took does not come back by opening and shutting.
+        ic_host.put_state(0, gate.x.to_i32(), gate.y.to_i32(), gate.z.to_i32(), 0)
+        for x in [gate.x.to_f64() + 0.5, -30.5] {
+            gt_move(1, 0, x)
+            for _i in 0..12 { g.tick() }
+        }
+        assert !g.build.firms.jobs[0].open && state_at(gate) == 0
+    }
+}
+
+test "a gate opens for its owner's worker, pet and hired guard, and for nobody else's" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = bu_land(sim)
+        gt_move(2, 0, 40.5)
+        bu_outline(mut g, 1, g.build.firms.book.wall("fence") ?? 99)
+        assert bu_order(mut g).starts_with("Work has started")
+        g.build.firms.jobs[0].ticks = 10
+        gt_move(1, 0, -20.5)
+        for _i in 0..12 { g.tick() }
+        let gate = g.build.firms.jobs[0].gates[0].at
+        let (low, _high) = gate_box(g.build.firms.jobs[0])
+        let spot = ic_people.block(0, low.0.to_i32() - 2, 61, 2)
+        let (me, other) = (g.trade.account(1), g.trade.account(2))
+        for owner in [other, me] {
+            let w = ic_people.worker_new(owner, "sorter", "Ida Fern")
+            w.post = ic_people.Post.new(7, spot)
+            g.folk.people.workers.add(owner, mut w)
+            g.folk.start(7, spot)
+            for _i in 0..12 { g.tick() }
+            assert (state_at(gate) == 0) == (owner == me)
+            g.folk.people.workers = ic_people.worker_book()
+            g.folk.crowd.remove(7)
+            for _i in 0..12 { g.tick() }
+            assert state_at(gate) != 0
+        }
+        for player in [2u32, 1u32] {
+            let pet = bt_body(sim, low.0 - 1.5, 61.0)
+            let (hi, lo) = marrow.WorldRead.player_uuid(player) ?? return
+            marrow.sim_set_entity_details(sim, ai.EntityId { bits: pet }, .Some(marrow.EntityDetails { flags: marrow.ED_FLAG_LIVING | marrow.ED_FLAG_HAS_OWNER, owner_uuid_hi: hi, owner_uuid_lo: lo, ..marrow.entity_details_empty() }))
+            for _i in 0..12 { g.tick() }
+            assert (state_at(gate) == 0) == (player == 1)
+            ic_host.remove_person(pet)
+            for _i in 0..12 { g.tick() }
+            assert state_at(gate) != 0
+        }
+        post_guard(mut g, other, spot)
+        for _i in 0..40 { g.tick() }
+        assert g.combat.guards.hired[0].shown && state_at(gate) != 0
+        g.combat.guards.hired[0].owner = me
+        for _i in 0..12 { g.tick() }
+        assert state_at(gate) == 0 && g.build.firms.jobs[0].open
+    }
+}

@@ -1,0 +1,290 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Sorters carry goods between the chests of a site's buildings: supplies to the machines, finished goods to the warehouse,
+// and the same things together. What goes where is decided here; reaching into the game's chests is the caller's.
+
+pub const SORTERS_MOST: u64 = 8
+/// Chests looked at and stacks carried in one round, for each sorter.
+const CHESTS_A_ROUND: u64 = 64
+const STACKS_A_ROUND: u64 = 8
+/// A building gets supplies for this many runs of each machine's job.
+const SUPPLY_RUNS: i64 = 8
+
+/// A stack in a chest: the game's numbers for it, and what the machines know it as, empty for what they do not.
+@derive(Copy)
+pub struct Pile { pub bits: u64, pub meta: u32, pub count: u32, pub stack: Stack, pub slot: u64 }
+
+/// One storage that may be sorted, both halves of a double chest as one. `store` when it is one of ours.
+pub struct SortChest {
+    pub at: Pos
+    pub store: Option<Cell>
+    pub hall: u64
+    pub piles: Vec<Pile>
+    /// It touches a machine, and a machine without a job or a lab: nothing is hauled out of those.
+    pub feeds: bool
+    pub holds: bool
+    /// Its goods go out with the shipping company: sorters put in what it has sent before and take nothing.
+    pub ship: bool = false
+}
+
+/// What a building should hold: some stock, or a cutting insert this good.
+struct Want { stock: Option<JobInput>, insert: u8, count: i64 }
+
+/// One building. Goods go between two buildings of one company, or when neither keeps `apart`.
+pub struct Hall { pub label: str, pub company: str, pub warehouse: bool, pub apart: bool, wants: Vec<Want> }
+
+pub struct SortRound { pub said: str, pub went: Vec<u64>, pub next: u64 }
+
+/// A round under way: what was done last, what is in the way, and how many stacks may still be carried.
+pub struct SortRun { pub did: str = "", pub stuck: str = "", pub left: u64 = 0, pub went: Vec<u64> = [] }
+
+/// How the caller's chests are reached: how much would go in, or goes in, and taking out.
+pub service Shelves {
+    fn put(at: Pos, pile: Pile, simulate: bool) -> u32
+    fn take(at: Pos, pile: Pile) -> u32
+}
+
+fn Want.is(w: Want, t: Tables, st: Stack) -> bool {
+    if w.stock is .Some(inp) { return matches_input(t, inp, st) }
+    !st.is_empty() && t.items.is_insert[st.id.to_u64()] && t.items.ins_lvl[st.id.to_u64()] >= w.insert
+}
+
+/// A building with what its machines need beyond what they hold.
+pub fn Work.hall(w: Work, label: str, company: str, warehouse: bool, apart: bool, machines: Vec<u64>) -> Hall {
+    let wants: Vec<Want> = []
+    for i in machines {
+        let m = w.machines[i]
+        let job = m.job_of(w.t).to_u64()
+        if is_lab_type(w.t, m.kind) || job >= w.t.jobs.len() { continue }
+        for inp in w.t.jobs[job].inputs {
+            let held: i64 = 0
+            for k in machines { held += count_input(w.t, w.machines[k], inp).to_i64() }
+            let known = false
+            for k in 0..wants.len() {
+                if wants[k].stock is .Some(old) && old.alts == inp.alts && old.inspected == inp.inspected {
+                    wants[k].count += inp.count.to_i64() * SUPPLY_RUNS
+                    known = true
+                }
+            }
+            if !known { wants.push(Want { stock: .Some(inp.clone()), insert: 0, count: inp.count.to_i64() * SUPPLY_RUNS - held }) }
+        }
+        let level = w.t.jobs[job].insert_level
+        if level > 0 && m.slots[6].is_empty() { wants.push(Want { stock: .None, insert: level, count: 1 }) }
+    }
+    Hall { label: label.clone(), company: company.clone(), warehouse: warehouse, apart: apart, wants: wants }
+}
+
+/// Whether nothing is hauled out of a chest at this machine.
+pub fn Work.is_idle(w: Work, i: u64) -> bool { is_lab_type(w.t, w.machines[i].kind) || w.machines[i].job_of(w.t).to_u64() >= w.t.jobs.len() }
+
+/// For every item whether some machine makes it.
+pub fn Tables.made(t: Tables) -> Vec<bool> {
+    let out = Vec.filled<bool>(t.items.ids.len(), false)
+    for j in t.jobs { if j.output.to_u64() < out.len() { out[j.output.to_u64()] = true } }
+    out
+}
+
+fn Hall.shares(a: Hall, b: Hall) -> bool { a.company == b.company || !a.apart && !b.apart }
+fn Hall.needs(h: Hall, t: Tables, st: Stack) -> bool { h.wants.any({ w => w.is(t, st) }) }
+
+fn SortChest.count(c: SortChest, bits: u64) -> i64 {
+    let n: i64 = 0
+    for p in c.piles { if p.bits == bits { n += p.count.to_i64() } }
+    n
+}
+
+pub fn Pile.of(p: Pile, n: u32) -> Pile { Pile { count: n, stack: if p.stack.is_empty() { p.stack } else { p.stack.with_count(n) }, ..p } }
+
+fn Work.fits(w: Work, c: SortChest, p: Pile) -> u32 needs { Shelves } {
+    match c.store { .Some(cell) => w.takes(cell, p.stack, 0.0), .None => Shelves.put(c.at, p, true) }
+}
+
+/// Moves up to `most` of a pile. Asked first, so nothing is taken that has no place; what is refused after all goes back.
+fn Work.haul(mut w: Work, mut chests: Vec<SortChest>, from: u64, k: u64, to: u64, most: u32) -> u32 needs { Shelves } {
+    let p = chests[from].piles[k]
+    let n = w.fits(chests[to], p.of(std.num.min(p.count, most)))
+    if n == 0 { return 0 }
+    let got = w.lift(mut chests, from, k, n)
+    let went = w.lay(chests[to], p.of(got))
+    if went < got { let _ = w.lay(chests[from], p.of(got - went)) }
+    chests[from].piles[k] = p.of(p.count - went)
+    // it counts there from now on, but its slot is only known in the next round
+    chests[to].piles.push(Pile { slot: NO_SLOT, ..p.of(went) })
+    went
+}
+
+/// Of a pile that came in this round.
+pub const NO_SLOT: u64 = 18446744073709551615
+
+/// Takes `n` of a pile out of its chest and says how many came.
+pub fn Work.lift(mut w: Work, mut chests: Vec<SortChest>, from: u64, k: u64, n: u32) -> u32 needs { Shelves } {
+    let p = chests[from].piles[k]
+    let got = match chests[from].store {
+        .Some(cell) => {
+            w.set_slot(cell, p.slot, if p.count == n { Stack.empty() } else { p.stack.with_count(p.count - n) })
+            n
+        },
+        .None => Shelves.take(chests[from].at, p.of(n)),
+    }
+    chests[from].piles[k] = p.of(p.count - got)
+    got
+}
+
+/// Puts goods from elsewhere into a chest, as many as fit, and says how many that were.
+pub fn Work.bring(mut w: Work, mut chests: Vec<SortChest>, to: u64, p: Pile) -> u32 needs { Shelves } {
+    let n = w.fits(chests[to], p)
+    if n == 0 { return 0 }
+    let went = w.lay(chests[to], p.of(n))
+    chests[to].piles.push(Pile { slot: NO_SLOT, ..p.of(went) })
+    went
+}
+
+fn Work.lay(mut w: Work, c: SortChest, p: Pile) -> u32 needs { Shelves } {
+    if p.count == 0 { return 0 }
+    match c.store { .Some(cell) => p.count - w.give(cell, p.stack, 0.0).count, .None => Shelves.put(c.at, p, false) }
+}
+
+pub fn Work.pile_name(w: Work, p: Pile) -> str { if p.stack.is_empty() { "goods" } else { w.t.items.name(p.stack.id) } }
+
+/// Joins part stacks in one chest; only for items whose full stack is known.
+fn Work.join_piles(mut w: Work, mut chests: Vec<SortChest>, c: u64) needs { Shelves } {
+    for j in 1..std.num.max(1, chests[c].piles.len()) {
+        for i in 0..j {
+            let (early, late) = (chests[c].piles[i], chests[c].piles[j])
+            if late.stack.is_empty() || early.bits != late.bits || early.meta != late.meta || early.slot == NO_SLOT || late.slot == NO_SLOT { continue }
+            let full = w.t.items.max_stack[late.stack.id.to_u64()]
+            if early.count == 0 || early.count >= full || late.count == 0 || late.count >= full { continue }
+            let n = std.num.min(full - early.count, late.count)
+            if chests[c].store is .Some(cell) {
+                w.set_slot(cell, late.slot, if late.count == n { Stack.empty() } else { late.stack.with_count(late.count - n) })
+                w.set_slot(cell, early.slot, early.stack.with_count(early.count + n))
+            } else {
+                let got = Shelves.take(chests[c].at, late.of(n))
+                let _ = Shelves.put(chests[c].at, late.of(got), false)
+            }
+            chests[c].piles[i] = early.of(early.count + n)
+            chests[c].piles[j] = late.of(late.count - n)
+        }
+    }
+}
+
+/// The first half of a round for one site: supplies and finished goods. `chests` come in the order of their places, `from`
+/// is where the last round stopped, `made` is `Tables.made`, `sent` what "ship out" chests have sent before.
+pub fn Work.sort_goods(mut w: Work, halls: Vec<Hall>, mut chests: Vec<SortChest>, made: Vec<bool>, sent: Vec<u64>, crew: u64, from: u64) -> SortRun needs { Shelves } {
+    if halls.is_empty() { return SortRun { stuck: "Waiting: there is no finished facility on this plot." } }
+    if chests.is_empty() { return SortRun { stuck: "Waiting: no chests, shelves or racks to sort inside any building (marked ones are left alone)." } }
+    let left = STACKS_A_ROUND * crew
+    let went: Vec<u64> = []
+    let (did, stuck) = ("", "")
+
+    // supplies: to the chests of the building whose machines need them, from the warehouse or from elsewhere in it
+    for h in 0..halls.len() {
+        if halls[h].warehouse { continue }
+        let fed = chests.any({ c => c.hall == h && c.feeds })
+        for want in halls[h].wants {
+            let need = want.count
+            for c in chests { if c.hall == h && (c.feeds || !fed) { for p in c.piles { if want.is(w.t, p.stack) { need -= p.count.to_i64() } } } }
+            for src in 0..chests.len() {
+                if need <= 0 || left == 0 { break }
+                let o = chests[src].hall
+                let stock = halls[o].warehouse && !chests[src].ship && halls[h].shares(halls[o])
+                if !stock && !(o == h && fed && !chests[src].feeds && !chests[src].holds) { continue }
+                for k in 0..chests[src].piles.len() {
+                    let p = chests[src].piles[k]
+                    if need <= 0 || left == 0 { break }
+                    if p.count == 0 || p.slot == NO_SLOT || !want.is(w.t, p.stack) { continue }
+                    let best: Option<u64> = .None
+                    for x in 0..chests.len() {
+                        if chests[x].hall != h || fed && !chests[x].feeds || x == src || w.fits(chests[x], p.of(1)) == 0 { continue }
+                        if best is .None || best is .Some(b) && chests[x].count(p.bits) > chests[b].count(p.bits) { best = .Some(x) }
+                    }
+                    let .Some(dst) = best else {
+                        stuck = "Waiting: the chests at ${halls[h].label} are full."
+                        break
+                    }
+                    let got = w.haul(mut chests, src, k, dst, std.num.min(need, 64).to_u32())
+                    if got == 0 { continue }
+                    need -= got.to_i64()
+                    left -= 1
+                    went.push(dst)
+                    did = "Took $got ${w.pile_name(p)}${if stock { " from the warehouse to " } else { " to the machines in " }}${halls[h].label}."
+                }
+            }
+        }
+    }
+
+    // finished goods: to a warehouse the building shares with, where most of them lie already
+    let looked = std.num.min(CHESTS_A_ROUND * crew, chests.len())
+    for n in 0..looked {
+        let src = (from + n) % chests.len()
+        let h = chests[src].hall
+        if halls[h].warehouse || chests[src].holds { continue }
+        for k in 0..chests[src].piles.len() {
+            let p = chests[src].piles[k]
+            if left == 0 { break }
+            if p.count == 0 || p.slot == NO_SLOT || p.stack.is_empty() || !made[p.stack.id.to_u64()] || halls[h].needs(w.t, p.stack) { continue }
+            let best: Option<u64> = .None
+            let any = false
+            // What a "ship out" chest has sent before goes there first, everything else to the ordinary ones.
+            for out in [true, false] { for x in 0..chests.len() {
+                let o = chests[x].hall
+                if chests[x].ship != out || out && !sent.contains(p.bits) || !halls[o].warehouse || !halls[h].shares(halls[o]) { continue }
+                if !out && best is .Some(b) && chests[b].ship { break }
+                any = true
+                if (best is .None || best is .Some(b) && chests[x].count(p.bits) > chests[b].count(p.bits)) && w.fits(chests[x], p) > 0 { best = .Some(x) }
+            } }
+            let .Some(dst) = best else {
+                if any { stuck = "Waiting: the warehouse is full." }
+                continue
+            }
+            let got = w.haul(mut chests, src, k, dst, p.count)
+            if got == 0 { continue }
+            left -= 1
+            went.push(dst)
+            did = "Carried $got ${w.pile_name(p)} from ${halls[h].label} to the warehouse."
+        }
+    }
+
+    SortRun { did: did, stuck: stuck, left: left, went: went }
+}
+
+/// The second half: the same things together inside one building, always toward the chest that ranks higher, so nothing goes
+/// back and forth. Then what the sorters say.
+pub fn Work.sort_tidy(mut w: Work, halls: Vec<Hall>, mut chests: Vec<SortChest>, crew: u64, from: u64, move run: SortRun) -> SortRound needs { Shelves } {
+    if halls.is_empty() || chests.is_empty() { return SortRound { said: run.stuck, went: [], next: 0 } }
+    let (did, stuck, left, went) = (run.did.clone(), run.stuck.clone(), run.left, run.went.clone())
+    let looked = std.num.min(CHESTS_A_ROUND * crew, chests.len())
+    for n in 0..looked {
+        let src = (from + n) % chests.len()
+        if left == 0 { break }
+        if chests[src].holds || chests[src].ship { continue }
+        w.join_piles(mut chests, src)
+        let h = chests[src].hall
+        for k in 0..chests[src].piles.len() {
+            let p = chests[src].piles[k]
+            if left == 0 { break }
+            if p.count == 0 || p.slot == NO_SLOT || chests[src].feeds && halls[h].needs(w.t, p.stack) { continue }
+            let mine = chests[src].count(p.bits)
+            let best: Option<u64> = .None
+            let most: i64 = 0
+            for x in 0..chests.len() {
+                if x == src || chests[x].hall != h || chests[x].ship { continue }
+                let c = chests[x].count(p.bits)
+                if c <= most || !outranks(c, x, mine, src) || w.fits(chests[x], p) == 0 { continue }
+                best = .Some(x)
+                most = c
+            }
+            let .Some(dst) = best else { continue }
+            if w.haul(mut chests, src, k, dst, p.count) == 0 { continue }
+            left -= 1
+            went.push(dst)
+            if did == "" { did = "Tidying ${halls[h].label}: put ${w.pile_name(p)} with the rest." }
+        }
+    }
+
+    let alone = if halls.any({ h => h.warehouse }) { "" } else { " No warehouse on this plot, so only sorting inside each building." }
+    let said = if did != "" { "$did$alone" } else if stuck != "" { stuck } else { "Nothing to sort: everything is where it belongs.$alone" }
+    SortRound { said: said, went: went, next: if chests.len() <= looked { 0 } else { (from + looked) % chests.len() } }
+}
+
+fn outranks(count: i64, place: u64, over: i64, over_place: u64) -> bool { count > over || count == over && place < over_place }

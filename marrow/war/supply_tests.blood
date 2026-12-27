@@ -1,0 +1,104 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Dumps, runners and rounds, without a world: the test moves the people.
+
+const HERE: Spot = Spot { x: 4, y: 64, z: 4 }
+const DUMP: Spot = Spot { x: 2, y: 64, z: 2 }
+const GUN: Spot = Spot { x: 12, y: 64, z: 12 }
+
+priv fn empty_gun(at: Spot, fill: f64, room: i64) -> Gun { Gun { at: at, name: "Heavy Sentry", fill: fill, works: true, wants: [Want { item: "rifle_ammo", room: room, most: armful("rifle_ammo") }] } }
+
+priv fn staffed() -> Scene needs { std.sys.Fs } {
+    let s = scene()
+    s.w.bosses[0].places = [site(1000000, 6)]
+    let post = s.w.bosses[0].places[0].gate
+    for (id, tier) in [(1u64, RUNNER), (2u64, 1i64)] {
+        s.w.book.guards.push(Guard { id: id, owner: ANN, name: "Sato", tier: tier, post: post, duty: .Here, task: .Post, owed: 0, warned: 0, day: 0, stray: 0, payer: "", paid: 0 })
+    }
+    s.w.book.dumps.push(Dump { at: DUMP, owner: ANN, stock: [("rifle_ammo", 100)] })
+    s
+}
+
+test "a runner feeds the emptiest gun first, brings back what does not fit and never loses a round" {
+    provide { std.sys.SystemFs } {
+        let s = staffed()
+        let other = Spot { x: 20, y: 64, z: 4 }
+        s.w.bosses[0].guns = [empty_gun(other, 0.5, 64), empty_gun(GUN, 0.1, 40), empty_gun(HERE, 0.95, 64)]
+        s.w.run(0, 0, HERE, mut s.turn)
+        assert s.w.book.guards[0].errand == .Fetch { dump: DUMP, gun: GUN } && s.w.goes(0) == DUMP
+        s.w.run(0, 0, GUN, mut s.turn)
+        assert s.w.book.dumps[0].total() == 100
+        s.w.run(0, 0, DUMP, mut s.turn)
+        assert s.w.book.guards[0].errand == .Carry { item: "rifle_ammo", count: 40, dump: DUMP, gun: GUN } && s.w.book.dumps[0].total() == 60
+        // Somebody filled it up a little in the meantime.
+        s.w.bosses[0].guns[1].wants[0].room = 30
+        s.w.run(0, 0, GUN, mut s.turn)
+        assert s.turn.loads == [(GUN, "rifle_ammo", 30)] && s.w.book.guards[0].moved == 30
+        assert s.w.book.guards[0].errand == .Return { item: "rifle_ammo", count: 10, dump: DUMP }
+        // A save keeps what is in their hands.
+        let back = War.new(Tables.read({ name: str => data(name) }), 1)
+        assert back.load(s.w.save()) && back.book.guards[0].errand == s.w.book.guards[0].errand && back.book.dumps[0].stock == s.w.book.dumps[0].stock
+        s.w.run(0, 0, DUMP, mut s.turn)
+        assert s.w.book.dumps[0].total() == 70 && s.w.book.guards[0].errand == .Idle
+        // Without a way there they are counted as there after 20 seconds.
+        s.w.run(0, 0, HERE, mut s.turn)
+        for _i in 0..22 { s.w.run(0, 0, Spot { x: 90, y: 64, z: 90 }, mut s.turn) }
+        assert s.w.book.guards[0].errand is .Carry { .. }
+        // Killed with goods in hand: they lie where the runner fell.
+        s.w.guard_fell(1, HERE, mut s.turn)
+        assert s.turn.drops.len() == 1 && s.turn.drops[0].0 == HERE && s.w.book.guards[0].duty is .Due(_) && s.w.book.guards[0].errand == .Idle
+        // Runners take no orders and are no defence.
+        s.w.book.guards[0].duty = .Here
+        s.w.bosses[0].here = true
+        let guard_only = s.w.defence(s.w.bosses[0].places[0], s.realm, s.rt, LEDGER)
+        s.w.book.guards.truncate(1)
+        assert s.w.defence(s.w.bosses[0].places[0], s.realm, s.rt, LEDGER) == guard_only - 3
+        assert s.w.order(0, 1, .Follow) == "Nobody is there to do it."
+    }
+}
+
+test "a dump takes ammunition only, up to 20,000, and spills it when it is taken down" {
+    provide { std.sys.SystemFs } {
+        let s = staffed()
+        assert is_supply("pistol_ammo") && is_supply("ammo_762_box") && is_supply("tank_shell") && !is_supply("carbine") && !is_supply("shell_casing")
+        let held = [ic_market.Held { slot: 3, item: "rifle_ammo", count: 64, piece: ic_market.Piece {}, plain: true }, ic_market.Held { slot: 4, item: "carbine", count: 1, piece: ic_market.Piece {}, plain: true }]
+        assert s.w.click_dump(0, DUMP, ic_ui.Action { screen: 0, verb: DO_STORE }, held, mut s.turn) == "Stored 64." && s.turn.takes == [(ANN, 3, 64)]
+        assert s.w.book.dumps[0].put("ammo_762_box", 30000) == DUMP_ROOM - 164 && s.w.book.dumps[0].total() == DUMP_ROOM
+        assert s.w.click_dump(0, DUMP, ic_ui.Action { screen: 0, verb: DO_STORE }, held, mut s.turn).starts_with("No ammo to store")
+        s.w.bosses[0].room = 1
+        assert s.w.click_dump(0, DUMP, ic_ui.Action { screen: 0, verb: DO_TAKE, a: 1 }, held, mut s.turn) == ""
+        assert s.turn.gifts.len() == 1 && s.turn.gifts[0].1.count == 16
+        assert s.w.page_dump(0, DUMP, s.market) is .Some(_) && s.w.page_dump(0, GUN, s.market) is .None
+        s.w.dump_gone(DUMP, mut s.turn)
+        let rifle: i64 = 0
+        let cans: i64 = 0
+        for d in s.turn.drops { if d.1.item == "rifle_ammo" { rifle += d.1.count } else { cans += 1 } }
+        assert rifle == 164 && cans == 64 && s.w.book.dumps.len() == 0
+    }
+}
+
+test "a round is walked point by point, on own land only" {
+    provide { std.sys.SystemFs } {
+        let s = staffed()
+        s.w.bosses[0].here = true
+        let land = s.w.bosses[0].places[0].land[0]
+        let a = Spot { x: land.x0 + 1, y: 64, z: land.z0 + 1 }
+        let b = Spot { x: land.x1 - 1, y: 64, z: land.z1 - 1 }
+        let look = WarLook.new(ANN)
+        assert s.w.patrol(0, 2, look.route).starts_with("Patrol: carry a Guard Radio")
+        look.route = [a, Spot { x: 90000, y: 64, z: 0 }]
+        assert s.w.radio(mut look, 0, 2, false).contains("your own land") && look.route.len() == 2
+        look.route = [a, b]
+        assert s.w.radio(mut look, 0, 2, false) == "Sato: 1 guard walks a round of 2 points." && look.route.len() == 0
+        assert s.w.goes(1) == a
+        s.w.walk(1, a, 20)
+        assert s.w.goes(1) == a
+        s.w.walk(1, a, 20)
+        assert s.w.goes(1) == b
+        s.w.walk(1, a, 400)
+        assert s.w.goes(1) == b
+        s.w.walk(1, b, 20)
+        assert s.w.goes(1) == a
+        assert s.w.radio(mut look, 0, 1, false).contains("I carry the ammo")
+    }
+}

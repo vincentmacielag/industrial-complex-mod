@@ -1,0 +1,131 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Everything the sea remembers: ports, freight jobs and the ships that are in sight. Saved as a whole.
+
+pub const SAVE_VERSION: u16 = 1
+
+pub struct Sea {
+    pub ports: Vec<Port>
+    pub jobs: Vec<Job>
+    pub visits: Vec<Visit>
+    pub ships: u64
+    pub days: Days
+    pub hulls: Vec<Hull>
+    /// The shipyards of the nations map and what goes on in each.
+    pub docks: Vec<Dock>
+    pub slips: Vec<Slip>
+}
+
+pub fn Sea.new() -> Sea {
+    let docks = load_docks()
+    let slips = docks.map { _d => Slip {} }
+    Sea { ports: [], jobs: [], visits: [], ships: 0, days: Days {}, hulls: load_hulls(), docks: docks, slips: slips }
+}
+
+/// Sends a ship to port `i`, unless one is there. False when there is.
+pub fn Sea.send(mut s: Sea, i: u64, y: f64) -> bool {
+    let .Some(l) = s.ports[i].layout else { return false }
+    for v in s.visits { if v.port == l { return false } }
+    s.ships += 1
+    s.visits.push(Visit.new(s.ships, l, y))
+    true
+}
+
+// ---- the harbor master's desk
+
+pub const DO_PICK: u32 = 10
+pub const DO_LOAD: u32 = 11
+pub const DO_DELIVER: u32 = 12
+pub const DO_CANCEL: u32 = 13
+
+/// What the desk must know of the world: the room of the nearest freighter and what of the job's load lies at this pier
+/// (none when that freighter is not here), and two prices of one item of that load. `stranger`: only ships of others lie here.
+@derive(Copy)
+pub struct Pier { pub room: Option<i64> = .None, pub there: Option<i64> = .None, pub list: f64 = 0.0, pub shop: i64 = 0, pub stranger: bool = false }
+
+pub const STRANGER: str = "The freighter at this pier belongs to someone else. Bring your own alongside."
+
+/// The board of port `at`, as `player` sees it; `picked` is the offer they chose.
+pub fn Sea.page_port(s: Sea, at: u64, desk: Pos, player: u64, picked: u64, pier: Pier, name_of: (str) -> str) -> ic_ui.Page {
+    let page = ic_ui.Page.new("Harbor Master - ${s.ports[at].name}")
+    if s.job_of(player) is .Some(k) {
+        let job = s.jobs[k]
+        page.heading("Your freight job")
+        page.widgets.push(.Item { stack: ic_ui.Stack { item: icon(job.item), count: 1 }, text: "${job.count} x ${name_of(job.item)}", note: "To ${job.dest_name} (${job.dest.x}, ${job.dest.z})" })
+        page.row("Pays", ic_core.money(job.reward), .Good)
+        if job.ends_at(desk) {
+            page.button_if(DO_DELIVER, 0, 0, "Deliver cargo", if pier.room is .Some(_) || pier.there is .Some(_) { "" } else if pier.stranger { STRANGER } else { "Bring your freighter alongside the pier." })
+        } else {
+            page.row("Still to sail", "${flat(job.dest, desk).to_i64()} blocks", .Plain)
+        }
+        let quote = cancel_quote(job, pier.there, pier.list, pier.shop)
+        page.text(quote.text(), if quote.cost > 0 { .Warn } else { .Muted })
+        page.button_ask(DO_CANCEL, quote.cost, quote.back, if quote.cost > 0 { "Cancel job and pay ${ic_core.money(quote.cost)}" } else { "Cancel job" }, "")
+        return page
+    }
+    page.text("Park your cargo freighter at the pier, take a job and sail it to the other port. A fuller hold pays more for every block.", .Muted)
+    let offers = s.offers(at)
+    if offers.is_empty() {
+        page.heading("No other ports known yet")
+        page.text("Explore the coast to find another port, then come back for jobs.", .Muted)
+        return page
+    }
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..offers.len() {
+        let o = offers[i]
+        lines.push(ic_ui.Line { a: i.to_i64(), item: icon(o.item), chosen: i == picked,
+            cells: ["${o.count} x ${name_of(o.item)}", o.dest_name.clone(), "${o.distance} blocks", ic_core.money(o.reward)] })
+    }
+    page.heading("Freight jobs today")
+    page.widgets.push(.List { verb: DO_PICK, heads: ["Cargo", "To", "Distance", "Pays"], widths: [4, 4, 2, 2], lines: lines, show: 5 })
+    if picked < offers.len() {
+        let o = offers[picked]
+        page.row("Sail to", "${o.dest_name} (${o.dest.x}, ${o.dest.z})", .Plain)
+        page.button_if(DO_LOAD, picked.to_i64(), s.days.day, "Load it onto your freighter", if pier.stranger { STRANGER } else { s.refuses(player, o, pier.room) })
+    }
+    page
+}
+
+// ---- save
+
+/// A dock with something in it. Dock and hull go by name: their lists may change.
+@derive(bind.Pack)
+struct SavedSlip { dock: str, hull: str, slip: Slip }
+
+fn Sea.save(s: Sea, mut out: Vec<u8>) {
+    bind.Pack.pack(s.days, mut out.items)
+    bind.Pack.pack(s.ships, mut out.items)
+    bind.Pack.pack(s.ports, mut out.items)
+    bind.Pack.pack(s.jobs, mut out.items)
+    bind.Pack.pack(s.visits, mut out.items)
+    let used: Vec<SavedSlip> = []
+    for i in 0..s.slips.len() {
+        if !s.slips[i].is_used() { continue }
+        let slip = s.slips[i].clone()
+        slip.cells = []
+        used.push(SavedSlip { dock: s.docks[i].id.clone(), hull: if slip.ship is .Some(at) { s.hulls[at].id.clone() } else { "" }, slip: slip })
+    }
+    bind.Pack.pack(used, mut out.items)
+}
+
+fn Sea.load(bytes: [u8], mut r: bind.Reader) -> Sea fails { std.Malformed, ic_core.SaveError } {
+    let s = Sea.new()
+    s.days = bind.Pack.unpack(bytes, mut r)?
+    s.ships = bind.Pack.unpack(bytes, mut r)?
+    s.ports = bind.Pack.unpack(bytes, mut r)?
+    s.jobs = bind.Pack.unpack(bytes, mut r)?
+    s.visits = bind.Pack.unpack(bytes, mut r)?
+    let used: Vec<SavedSlip> = bind.Pack.unpack(bytes, mut r)?
+    for u in used {
+        let slip = u.slip.clone()
+        slip.ship = s.hulls.find_index({ h => h.id == u.hull })
+        let .Some(at) = s.docks.find_index({ d => d.id == u.dock }) else { fail ic_core.SaveError.Short }
+        if slip.stage > STAGES || (u.hull != "" && slip.ship is .None) { fail ic_core.SaveError.Short }
+        if slip.ship is .Some(hull) && slip.stage < STAGES {
+            slip.cells = s.hulls[hull].cells(slip.stage)
+            if slip.laid > slip.cells.len() { fail ic_core.SaveError.Short }
+        }
+        s.slips[at] = slip
+    }
+    s
+}

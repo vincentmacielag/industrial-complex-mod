@@ -1,0 +1,670 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Data centers: racks with servers, consoles with an internet line, coolers and backup batteries. All that stands
+// on one owned lot works together and earns for the account that owns the lot.
+
+/// A block of a data center. What it is follows from the kind of its row; `slots` are six servers and a switch in
+/// a rack, the cables in a console.
+@derive(bind.Pack)
+pub struct Node {
+    pub at: Place,
+    pub is: u8,
+    pub slots: Vec<Stack>,
+    /// Ticks its servers earned that they are not worn by yet.
+    pub worked: i64,
+    /// Of a console: ticks its backup batteries still last.
+    pub charge: i64,
+    /// Of a robot: the machine it helps, whether it leaves idle ones alone, and whether its arm moves.
+    pub target: Option<Pos> = .None,
+    pub idle: bool = false,
+    pub busy: bool = false,
+    /// Of a build bench: the machine it builds, in the order of `build_frames`.
+    pub frame: u8 = 0
+}
+
+pub const RACK: u8 = 0
+pub const CONSOLE: u8 = 1
+pub const COOLER: u8 = 2
+pub const UPS: u8 = 3
+pub const CHILLER: u8 = 4
+pub const LIQUID: u8 = 5
+const NODE_KINDS: [str; 9] = ["RACK", "CONSOLE", "COOLER", "UPS", "CHILLER", "LIQUID", "WELD_ROBOT", "FIT_ROBOT", "BENCH"]
+
+struct ServerDef { item: str, name: str, pay: f64, kw: f64 }
+const AI: u64 = 0
+const COMPUTE: u64 = 1
+const STORAGE: u64 = 2
+// The best paying are cooled first.
+const SERVERS: [ServerDef; 3] = [
+    ServerDef { item: "ai_server", name: "AI", pay: 5500.0, kw: 6.0 },
+    ServerDef { item: "compute_server", name: "compute", pay: 1000.0, kw: 1.0 },
+    ServerDef { item: "storage_server", name: "storage", pay: 1400.0, kw: 1.2 },
+]
+pub const MAX_SERVERS: i64 = 24
+const MAX_AI: i64 = 8
+const MAX_PER_HOUR: f64 = 80000.0
+const COOLER_KW: f64 = 10.0
+const CHILLER_COOLERS: i64 = 6
+// A coolant unit lets so many room coolers of its lot move so much each; it does nothing for chillers.
+const LIQUID_SERVES: i64 = 4
+const LIQUID_KW: f64 = 18.0
+const UPS_KW: f64 = 10.0
+const BACKUP_TICKS: i64 = 12000
+const KW_HOUR: f64 = 90.0
+const SWITCH: u64 = 6
+const CABLES: u32 = 8
+const HOUR: f64 = 72000.0
+const HOSTING_TICKS: i64 = 100
+const PAY_TICKS: i64 = 1200
+const GAME_DAY: i64 = 24000
+
+// Wear: a day of work takes 2 of 100, and under 60 a server may break. Kept in the item's wear, with a mark for broken.
+const BROKEN: u16 = 128
+const FAILS_BELOW: i64 = 60
+const KIT: i64 = 40
+
+fn condition(s: Stack) -> i64 { 100 - (s.wear & 127).to_i64() }
+fn is_broken(s: Stack) -> bool { s.wear & BROKEN != 0 }
+fn Stack.worn(s: Stack, cond: i64, broken: bool) -> Stack {
+    Stack { wear: std.num.clamp(100 - cond, 0, 100).to_u16() | (if broken { BROKEN } else { 0 }), ..s }
+}
+
+fn server_kind(t: Tables, s: Stack) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let id = t.items.ids[s.id.to_u64()]
+    for k in 0..SERVERS.len() { if SERVERS[k].item == id { return .Some(k) } }
+    .None
+}
+
+fn Node.new(at: Place, kind: str) -> Node {
+    let is = RACK
+    for k in 0..NODE_KINDS.len() { if NODE_KINDS[k] == kind { is = k.to_u8() } }
+    Node { at: at, is: is, slots: Vec.filled(if is == RACK || is == BENCH { 7 } else if is == CONSOLE { 1 } else { 0 }, Stack.empty()), worked: 0, charge: 0 }
+}
+
+// How many servers of a kind work in it, or are broken.
+fn Node.servers(n: Node, t: Tables, kind: u64, broken: bool) -> i64 {
+    let sum: i64 = 0
+    if n.is == RACK { for i in 0..SWITCH { if server_kind(t, n.slots[i]) == .Some(kind) && is_broken(n.slots[i]) == broken { sum += 1 } } }
+    sum
+}
+
+/// Everything on one lot, worked out.
+pub struct Site {
+    pub owner: str,
+    pub holder: str,
+    pub lot: i64,
+    pub console: i64 = -1,
+    pub gen: i64 = -1,
+    /// The land's own grid, and whether the servers are fed from it instead of by the one generator in reach.
+    pub grid: Option<u64> = .None,
+    pub by_grid: bool = false,
+    pub racks: Vec<u64> = [],
+    pub have: [i64; 3] = [0; 3],
+    pub cooled: [i64; 3] = [0; 3],
+    pub coolers: i64 = 0,
+    pub room_coolers: i64 = 0,
+    pub liquid: i64 = 0,
+    pub ups_kw: f64 = 0.0,
+    pub rating: f64 = 0.0,
+    pub load: f64 = 0.0,
+    pub gross: f64 = 0.0,
+    pub bill: f64 = 0.0,
+    pub power: bool = false,
+    pub generator: bool = false,
+    pub mains: bool = false,
+    pub backup: bool = false,
+    pub hot: bool = false,
+    pub away: bool = false,
+}
+
+/// Kilowatts that liquid cooling adds, and all it can cool.
+fn Site.extra(s: Site) -> f64 { std.num.min(s.room_coolers, s.liquid * LIQUID_SERVES).to_f64() * (LIQUID_KW - COOLER_KW) }
+fn Site.cold(s: Site) -> f64 { s.coolers.to_f64() * COOLER_KW + s.extra() }
+fn Site.net(s: Site) -> f64 { std.num.max(s.gross - s.bill, 0.0) }
+fn Site.cooled_all(s: Site) -> i64 { s.cooled[AI] + s.cooled[COMPUTE] + s.cooled[STORAGE] }
+
+/// Pay, cooling and bill. `allowed` is how many servers still count for this owner; the others stay off and draw nothing.
+pub fn Site.reckon(mut s: Site, town: bool, allowed: i64, allowed_ai: i64) {
+    let left = allowed
+    for k in 0..SERVERS.len() {
+        let on = std.num.clamp(std.num.min(s.have[k], if k == AI { allowed_ai } else { left }), 0, std.num.max(left, 0))
+        left -= on
+        for _i in 0..on { s.load += SERVERS[k].kw }
+    }
+    s.generator = s.rating > 0.0 && s.rating >= s.load
+    s.power = s.generator || town
+    let cold = s.cold()
+    for k in 0..SERVERS.len() {
+        for _i in 0..s.have[k] {
+            if s.cooled_all() >= allowed || k == AI && s.cooled[AI] >= allowed_ai { continue }
+            if cold + 1.0e-6 < SERVERS[k].kw {
+                s.hot = true
+                continue
+            }
+            cold -= SERVERS[k].kw
+            s.cooled[k] += 1
+            s.gross += SERVERS[k].pay
+        }
+    }
+    if !s.power { s.gross = 0.0 }
+    s.bill = if s.generator { 0.0 } else { s.load * KW_HOUR }
+}
+
+/// The lot a node stands on, if somebody owns it.
+fn Work.lot_of(w: Work, at: Place) -> Option<u64> {
+    let i = if at.dim == 0 { claim_at(w, at.pos.x, at.pos.z) } else { -1 }
+    if i >= 0 && w.claims[i.to_u64()].owner.len() > 0 { .Some(i.to_u64()) } else { .None }
+}
+
+/// Every lot with a console on line. `loaded` tells whether a place is in the world now.
+pub fn Work.sites(w: Work, loaded: (i32, Pos) -> bool) -> Vec<Site> {
+    let out: Vec<Site> = []
+    for i in 0..w.nodes.len() {
+        let n = w.nodes[i]
+        let lot = w.lot_of(n.at) ?? continue
+        let at = out.len()
+        for k in 0..out.len() { if out[k].lot == lot.to_i64() { at = k } }
+        if at == out.len() { out.push(Site { owner: w.claims[lot].owner.clone(), holder: w.claims[lot].holder.clone(), lot: lot.to_i64() }) }
+        if n.is == RACK && !n.slots[SWITCH].is_empty() {
+            for k in 0..SERVERS.len() { out[at].have[k] += n.servers(w.t, k, false) }
+            out[at].racks.push(i)
+        } else if n.is == COOLER {
+            out[at].coolers += 1
+            out[at].room_coolers += 1
+        } else if n.is == LIQUID { out[at].liquid += 1 }
+        else if n.is == CHILLER { out[at].coolers += CHILLER_COOLERS }
+        else if n.is == UPS { out[at].ups_kw += UPS_KW }
+        else if n.is == CONSOLE && n.slots[0].count >= CABLES && out[at].console < 0 { out[at].console = i.to_i64() }
+    }
+    out.retain({ s => s.console >= 0 })
+    for k in 0..out.len() {
+        let node = w.nodes[out[k].console.to_u64()]
+        let pos = node.at.pos
+        let gen = generator_for(w, 0, pos)
+        out[k].gen = gen
+        let used: i64 = 0
+        let used_ai: i64 = 0
+        let taken: f64 = 0.0
+        let grid_taken: f64 = 0.0
+        let grid = w.own_grid(0, pos)
+        let gen_grid: Option<u64> = if gen >= 0 { w.own_grid(0, w.gens[gen.to_u64()].pos) } else { .None }
+        out[k].grid = grid
+        for j in 0..k {
+            if out[j].owner == out[k].owner {
+                used += out[j].cooled_all()
+                used_ai += out[j].cooled[AI]
+            }
+            if !out[j].generator { continue }
+            if if out[j].by_grid { gen_grid is .Some(o) && out[j].grid == .Some(o) } else { out[j].gen == gen } { taken += out[j].load }
+            let theirs: Option<u64> = if out[j].by_grid || out[j].gen < 0 { .None } else { w.own_grid(0, w.gens[out[j].gen.to_u64()].pos) }
+            if grid is .Some(o) && (out[j].grid == .Some(o) || theirs == .Some(o)) { grid_taken += out[j].load }
+        }
+        if gen >= 0 {
+            let g = w.gens[gen.to_u64()]
+            out[k].away = !loaded(g.dim, g.pos)
+            if !out[k].away { out[k].rating = std.f64.floor(std.num.max((if g.kw >= 0 { g.kw } else { gen_kw(g.def, false) }).to_f64() - taken, 0.0)) }
+        }
+        // The equipment comes first, the servers get what it leaves.
+        if grid is .Some(o) {
+            let spare = std.f64.floor(std.num.max((w.grids[o].supply - w.grids[o].demand).to_f64() - grid_taken, 0.0))
+            if spare > 0.0 && spare >= out[k].rating {
+                out[k].by_grid = true
+                out[k].rating = spare
+                out[k].away = false
+            }
+        }
+        let load: f64 = 0.0
+        for s in 0..SERVERS.len() { load += out[k].have[s].to_f64() * SERVERS[s].kw }
+        let town = town_powered(w, node.at.dim, pos)
+        out[k].mains = town || out[k].rating > 0.0 && out[k].rating >= load
+        out[k].backup = !out[k].mains && load > 0.0 && out[k].ups_kw >= load && node.charge > 0
+        let powered = town || out[k].backup
+        out[k].reckon(powered, MAX_SERVERS - used, MAX_AI - used_ai)
+        if out[k].backup { out[k].bill = 0.0 }
+        // The generator's place is not loaded: no pay, and no money taken.
+        if out[k].away {
+            out[k].gross = 0.0
+            out[k].bill = 0.0
+        }
+    }
+    out
+}
+
+fn per_hour(sites: Vec<Site>, owner: str) -> f64 {
+    let sum: f64 = 0.0
+    for s in sites { if s.owner == owner { sum += s.net() } }
+    std.num.min(sum, MAX_PER_HOUR)
+}
+
+/// Every server in the racks of one owner, broken ones too.
+fn Work.racked(w: Work, owner: str, only_ai: bool, only_broken: bool) -> i64 {
+    let sum: i64 = 0
+    for n in w.nodes {
+        let lot = w.lot_of(n.at) ?? continue
+        if w.claims[lot].owner != owner { continue }
+        for k in 0..SERVERS.len() {
+            if only_ai && k != AI { continue }
+            sum += n.servers(w.t, k, true) + (if only_broken { 0 } else { n.servers(w.t, k, false) })
+        }
+    }
+    sum
+}
+
+// ---- contracts ----
+
+struct Offer { name: str, need: [i64; 3], days: i64, uptime: i64, bonus: f64, ups: bool }
+const OFFERS: [Offer; 4] = [
+    Offer { name: "Web hosting", need: [0, 4, 0], days: 5, uptime: 95, bonus: 15.0, ups: false },
+    Offer { name: "Backup archive", need: [0, 0, 6], days: 7, uptime: 95, bonus: 15.0, ups: false },
+    Offer { name: "Bank ledger", need: [0, 8, 4], days: 7, uptime: 99, bonus: 25.0, ups: true },
+    Offer { name: "Model training", need: [4, 0, 0], days: 5, uptime: 90, bonus: 20.0, ups: false },
+]
+/// What they are called after /datacenter.
+const OFFER_WORDS: [str; 4] = ["web", "backup", "bank", "training"]
+const MAX_DEALS: u64 = 3
+const MAX_MISSES: i64 = 3
+
+/// A running contract of an account: days left, and how much of today it was kept.
+@derive(bind.Pack)
+pub struct Deal { pub owner: str, pub offer: u8, pub days: i64, pub today: i64, pub met: i64, pub misses: i64, pub pot: f64 }
+
+fn Offer.per_hour(o: Offer) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..SERVERS.len() { sum += o.need[k].to_f64() * SERVERS[k].pay }
+    sum * o.bonus / 100.0
+}
+
+fn Deal.over(d: Deal) -> bool { d.days <= 0 || d.misses >= MAX_MISSES }
+
+/// So many ticks went by, kept or not. Gives the money for a day that ended just now.
+fn Deal.step(mut d: Deal, ticks: i64, up: bool, rate: f64) -> f64 {
+    d.today += ticks
+    if up {
+        d.met += ticks
+        d.pot += rate * ticks.to_f64() / HOUR
+    }
+    if d.today < GAME_DAY { return 0.0 }
+    let good = d.met * 100 >= d.today * OFFERS[d.offer.to_u64()].uptime
+    let pay = if good { d.pot } else { d.pot / 2.0 }
+    if !good { d.misses += 1 }
+    d.days -= 1
+    d.today = 0
+    d.met = 0
+    d.pot = 0.0
+    pay
+}
+
+/// An owner's servers that can earn now, by kind, and whether a battery backup carries them.
+fn servers_up(sites: Vec<Site>, owner: str) -> ([i64; 3], bool) {
+    let free: [i64; 3] = [0; 3]
+    let ups = false
+    for s in sites {
+        if s.owner != owner || s.away || !s.power { continue }
+        for k in 0..SERVERS.len() { free[k] += s.cooled[k] }
+        if s.ups_kw > 0.0 && s.ups_kw >= s.load { ups = true }
+    }
+    (free, ups)
+}
+
+/// With one of its people here, an account's manager takes the first contract that the servers left over can carry.
+fn Work.manager_deal(mut w: Work, sites: Vec<Site>, owner: str) {
+    let i = w.crew_at(owner) ?? return
+    if !w.office.crews[i].auto || w.office.crews[i].has(RUNS_IT) == 0 || w.no_deal(owner).len() > 0 { return }
+    let (free, ups) = servers_up(sites, owner)
+    let has: [bool; 8] = [false; 8]
+    for d in w.deals {
+        if d.owner != owner { continue }
+        has[d.offer.to_u64()] = true
+        for k in 0..SERVERS.len() { free[k] -= OFFERS[d.offer.to_u64()].need[k] }
+    }
+    for k in 0..OFFERS.len() {
+        let o = OFFERS[k]
+        if has[k] || o.ups && !ups || free[AI] < o.need[AI] || free[COMPUTE] < o.need[COMPUTE] || free[STORAGE] < o.need[STORAGE] { continue }
+        w.take_deal(owner, k)
+        w.office.crews[i].note("Manager took the hosting contract ${o.name}.")
+        return
+    }
+}
+
+fn Work.take_deal(mut w: Work, owner: str, k: u64) {
+    w.deals.push(Deal { owner: owner.clone(), offer: k.to_u8(), days: OFFERS[k].days, today: 0, met: 0, misses: 0, pot: 0.0 })
+}
+
+/// One step of an owner's contracts, each with servers of its own. `most` is what may still be paid per hour.
+fn step_deals(mut deals: Vec<Deal>, sites: Vec<Site>, owner: str, most: f64) -> f64 {
+    let room = most
+    let (free, ups) = servers_up(sites, owner)
+    let pay: f64 = 0.0
+    for d in mut deals {
+        if d.owner != owner { continue }
+        let o = OFFERS[d.offer.to_u64()]
+        let up = free[AI] >= o.need[AI] && free[COMPUTE] >= o.need[COMPUTE] && free[STORAGE] >= o.need[STORAGE] && (!o.ups || ups)
+        let rate = std.num.min(o.per_hour(), std.num.max(room, 0.0))
+        if up {
+            for k in 0..SERVERS.len() { free[k] -= o.need[k] }
+            room -= rate
+        }
+        pay += d.step(HOSTING_TICKS, up, rate)
+    }
+    deals.retain({ d => !d.over() })
+    pay
+}
+
+// ---- time ----
+
+/// Racks are worn by whole days of earning.
+fn Node.settle(mut n: Node, t: Tables, seed: i64) {
+    while n.worked >= GAME_DAY {
+        n.worked -= GAME_DAY
+        for i in 0..SWITCH {
+            let s = n.slots[i]
+            if server_kind(t, s) is .None || is_broken(s) { continue }
+            let c = std.num.max(condition(s) - 2, 0)
+            let roll = (unit(oil_mix((seed + n.worked).to_u64() ^ (i + 1))) * 100.0).to_i64()
+            n.slots[i] = s.worn(c, c < FAILS_BELOW && roll < FAILS_BELOW - c)
+        }
+    }
+}
+
+/// What a company that closes is still owed goes to who holds its land, else to its heir, who gets its contracts.
+fn Work.hosting_passes(mut w: Work, from: str, to: str) {
+    let due = w.hosting_due.remove(from) ?? 0.0
+    let payee = if w.claims.find_index({ l => l.owner == from }) is .Some(i) { w.claims[i].holder.clone() } else { to.clone() }
+    if due > 0.0 { w.hosting_due.insert(payee.clone(), (w.hosting_due.lookup_str(payee) ?? 0.0) + due) }
+    for d in mut w.deals { if d.owner == from { d.owner = to.clone() } }
+}
+
+/// A step of earning, and once a minute of paying out. `here` tells whether somebody of an account is in the game.
+pub fn hosting_tick(mut w: Work, here: (str) -> bool, loaded: (i32, Pos) -> bool) {
+    if w.time % HOSTING_TICKS != 0 || w.nodes.len() == 0 && w.hosting_due.len() == 0 { return }
+    w.away_gens.clear()
+    for g in w.gens { if !loaded(g.dim, g.pos) { w.away_gens.push((g.dim, g.pos)) } }
+    let sites = w.sites(loaded)
+    let taken: Map<str, f64> = Map.new()
+    let step = HOSTING_TICKS.to_f64() / HOUR
+    for first in 0..sites.len() {
+        let owner = sites[first].owner.clone()
+        let seen = false
+        for j in 0..first { if sites[j].owner == owner { seen = true } }
+        if seen { continue }
+        let on = here(owner)
+        for s in sites {
+            if s.owner != owner || s.ups_kw <= 0.0 || s.away { continue }
+            let had = w.nodes[s.console.to_u64()].charge
+            w.nodes[s.console.to_u64()].charge = if s.mains { std.num.min(BACKUP_TICKS, had + HOSTING_TICKS) } else if s.backup && on { std.num.max(0, had - HOSTING_TICKS) } else { had }
+        }
+        if !on && !w.on_shift(owner) { continue }
+        let holder = sites[first].holder.clone()
+        let before = taken.lookup_str(holder) ?? 0.0
+        let room = std.num.max(MAX_PER_HOUR - before, 0.0)
+        let h = std.num.min(per_hour(sites, owner), room)
+        let bonus: f64 = 0.0
+        let held: f64 = 0.0
+        if on {
+            w.manager_deal(sites, owner)
+            for d in w.deals { if d.owner == owner { held += OFFERS[d.offer.to_u64()].per_hour() } }
+            if sites.any({ s => s.owner == owner && !s.away }) { bonus = step_deals(mut w.deals, sites, owner, room - h) }
+        }
+        taken.insert(holder, before + h + std.num.min(held, room - h))
+        let due = w.hosting_due.lookup_str(owner) ?? 0.0
+        w.hosting_due.insert(owner.clone(), due + h * step + bonus)
+        for s in sites {
+            if s.owner != owner || s.gross <= 0.0 { continue }
+            for r in s.racks {
+                w.nodes[r].worked += HOSTING_TICKS
+                w.nodes[r].settle(w.t, w.seed + w.time + block_hash(w.nodes[r].at.pos))
+            }
+        }
+    }
+    if w.time % PAY_TICKS != 0 { return }
+    for i in 0..w.hosting_due.len() {
+        let owner = w.hosting_due.keys_view()[i].clone()
+        let due = w.hosting_due.lookup_str(owner) ?? 0.0
+        let whole = std.f64.floor(due)
+        // What came in while nobody was there is booked once a day.
+        if whole < 1.0 || !here(owner) && w.time % GAME_DAY != 0 { continue }
+        w.hosting_due.insert(owner.clone(), due - whole)
+        w.book(owner, whole.to_i64(), "Hosting")
+    }
+}
+
+// ---- from the hand ----
+
+/// What may lie in a slot; the limits of an owner count here too.
+fn Work.node_room(w: Work, i: u64, slot: u64, st: Stack) -> u32 {
+    let n = w.nodes[i]
+    let id = w.t.items.ids[st.id.to_u64()]
+    if n.is == BENCH { return w.bench_room(i, slot, id) }
+    if n.is == CONSOLE { return if id == "fiber_cable" { CABLES } else { 0 } }
+    if n.is != RACK { return 0 }
+    if slot == SWITCH { return if id == "network_switch" { 1 } else { 0 } }
+    if server_kind(w.t, st) is .Some(_) && w.rack_limit(i, st).len() == 0 { 1 } else { 0 }
+}
+
+// Why no more servers may be racked here, or "".
+fn Work.rack_limit(w: Work, i: u64, st: Stack) -> str {
+    let lot = w.lot_of(w.nodes[i].at) ?? return ""
+    let owner = w.claims[lot].owner
+    if w.racked(owner, false, false) >= MAX_SERVERS { return "You already have ${MAX_SERVERS} servers. That is the most that can earn money." }
+    if server_kind(w.t, st) == .Some(AI) && w.racked(owner, true, false) >= MAX_AI { return "You already have ${MAX_AI} AI servers. That is the most that can earn money." }
+    ""
+}
+
+fn Work.touch_node(mut w: Work, i: u64, held: Stack) -> Touched {
+    let is = w.nodes[i].is
+    if held.is_empty() || is != RACK && is != CONSOLE { return Touched { then: .Open } }
+    let id = w.t.items.ids[held.id.to_u64()].clone()
+    if is == CONSOLE {
+        if id != "fiber_cable" { return Touched { then: .Open } }
+        let have = w.nodes[i].slots[0].count
+        let n = std.num.min(held.count, CABLES - have)
+        if n == 0 { return done(0, "The internet line is already connected.") }
+        w.nodes[i].slots[0] = held.with_count(have + n)
+        return done(n, "Internet line: ${have + n} of ${CABLES} fiber cables.")
+    }
+    let part = id == "storage_drive" || id == "power_supply"
+    if part || id == "server_service_kit" { return w.mend(i, part) }
+    if id == "network_switch" {
+        if !w.nodes[i].slots[SWITCH].is_empty() { return done(0, "This rack already has a network switch.") }
+        w.nodes[i].slots[SWITCH] = held.with_count(1)
+        return done(1, "Network switch put in.")
+    }
+    if server_kind(w.t, held) is .None { return Touched { then: .Open } }
+    for s in 0..SWITCH {
+        if !w.nodes[i].slots[s].is_empty() { continue }
+        let no = w.rack_limit(i, held)
+        if no.len() > 0 { return done(0, no) }
+        w.nodes[i].slots[s] = held.with_count(1)
+        let lot = w.lot_of(w.nodes[i].at) ?? return done(1, "Server put in. A data center only works on land that you own.")
+        let n = w.racked(w.claims[lot].owner, false, false)
+        return done(1, "Server put in. You have ${n} of ${MAX_SERVERS} servers.${if n == MAX_SERVERS { " Do not buy more, extra servers earn nothing." } else { "" }}")
+    }
+    done(0, "This rack is full.")
+}
+
+/// A drive or power supply mends the worst broken server, a service kit freshens up the most worn one.
+fn Work.mend(mut w: Work, i: u64, part: bool) -> Touched {
+    let worst: i64 = -1
+    for s in 0..SWITCH {
+        let one = w.nodes[i].slots[s]
+        if server_kind(w.t, one) is .None || (if part { !is_broken(one) } else { condition(one) >= 100 }) { continue }
+        if worst < 0 || condition(one) < condition(w.nodes[i].slots[worst.to_u64()]) { worst = s.to_i64() }
+    }
+    if worst < 0 { return done(0, if part { "No server in this rack is broken." } else { "No server in this rack is worn." }) }
+    let one = w.nodes[i].slots[worst.to_u64()]
+    let c = if part { std.num.max(condition(one), FAILS_BELOW) } else { std.num.min(condition(one) + KIT, 100) }
+    w.nodes[i].slots[worst.to_u64()] = one.worn(c, !part && is_broken(one))
+    done(1, "Server ${if part { "repaired" } else { "serviced" }}. Condition ${c}%.")
+}
+
+// ---- the screen ----
+
+const DO_TAKE_DEAL: u32 = 50
+const DO_DROP_DEAL: u32 = 51
+
+fn page_node(w: Work, i: u64) -> ic_ui.Page {
+    let n = w.nodes[i]
+    if n.is == BENCH { return page_bench(w, i) }
+    let c = Cell { role: .Node, idx: i }
+    let p = ic_ui.Page.new(w.title(c))
+    if n.is == RACK {
+        p.grid("Servers", 0, 6, w.shown_grid(c, 0, SWITCH))
+        p.grid("Network switch", SWITCH.to_i64(), 1, w.shown_grid(c, SWITCH, SWITCH + 1))
+        for s in 0..SWITCH {
+            let one = n.slots[s]
+            if one.is_empty() { continue }
+            let bad = is_broken(one)
+            p.row("${s + 1}: ${w.t.items.name(one.id)}", if bad { "Broken: use a solid state drive or power supply on the rack" } else { "Condition ${condition(one)}%" }, if bad { .Bad } else if condition(one) < FAILS_BELOW { .Warn } else { .Plain })
+        }
+        if n.slots[SWITCH].is_empty() { p.text("No network switch, so its servers are offline.", .Warn) }
+    } else if n.is == CONSOLE {
+        p.grid("Internet line: ${n.slots[0].count} of ${CABLES} fiber cables", 0, 1, w.shown_grid(c, 0, 1))
+    } else if n.is == UPS {
+        p.text("Holds ${UPS_KW.to_i64()} kilowatts of servers when the power is gone. It charges while there is power.", .Muted)
+    } else if n.is == LIQUID {
+        p.text("Up to ${LIQUID_SERVES} room coolers on this property each move ${LIQUID_KW.to_i64()} kW of heat instead of ${COOLER_KW.to_i64()}. The server limit stays the same.", .Muted)
+        liquid_rows(w, n, mut p)
+    } else {
+        p.text("Cools ${(if n.is == CHILLER { CHILLER_COOLERS } else { 1 }) * COOLER_KW.to_i64()} kilowatts of servers on this land.", .Muted)
+    }
+    site_rows(w, n, mut p)
+    if n.is == RACK || n.is == CONSOLE { p.widgets.push(.Inventory) }
+    p
+}
+
+/// What the coolant units of this lot add, with or without a console.
+fn liquid_rows(w: Work, n: Node, mut p: ic_ui.Page) {
+    let lot = w.lot_of(n.at) ?? return
+    let s = Site { owner: "", holder: "", lot: 0 }
+    for m in w.nodes {
+        if (m.is != COOLER && m.is != LIQUID) || w.lot_of(m.at) != .Some(lot) { continue }
+        if m.is == COOLER { s.room_coolers += 1 } else { s.liquid += 1 }
+    }
+    p.row("On this property", "${s.liquid} coolant units, ${s.room_coolers} room coolers: ${s.extra().to_i64()} kW more", .Plain)
+    if s.room_coolers == 0 { p.text("There is no room cooler here yet, so the coolant unit has nothing to add to.", .Warn) }
+}
+
+// What the whole data center earns and what is wrong with it.
+fn site_rows(w: Work, n: Node, mut p: ic_ui.Page) {
+    let .Some(lot) = w.lot_of(n.at) else {
+        p.text("A data center only works on land that you own.", .Bad)
+        return
+    }
+    let owner = w.claims[lot].owner.clone()
+    let racked = w.racked(owner, false, false)
+    let down = w.racked(owner, false, true)
+    p.row("Servers", "${racked} of ${MAX_SERVERS}${if down > 0 { ", ${down} broken" } else { "" }}", if down > 0 { .Bad } else { .Plain })
+    let sites = w.sites({ d, p => !w.away_gens.contains((d, p)) })
+    let gross: f64 = 0.0
+    let bill: f64 = 0.0
+    let load: f64 = 0.0
+    let cold: f64 = 0.0
+    let any = false
+    for s in sites {
+        if s.owner != owner { continue }
+        any = true
+        gross += s.gross
+        bill += s.bill
+        load += s.load
+        cold += s.cold()
+        let charge = w.nodes[s.console.to_u64()].charge
+        if s.backup { p.text("Power is gone. Running on the UPS battery for ${charge / 20} more seconds.", .Bad) }
+        else if s.ups_kw > 0.0 { p.row("UPS battery", "${charge * 100 / BACKUP_TICKS}% charged, holds ${s.ups_kw.to_i64()} kilowatts", .Plain) }
+        if s.away { p.text("Your generator is in a part of the world that is not loaded: no pay, and no money is taken, until it is.", .Bad) }
+        else if !s.power && s.load > 0.0 {
+            p.text(if s.gen >= 0 || s.by_grid { "The generator here has ${s.rating.to_i64()} kilowatts left for this land, the racks need ${one_place(s.load)}. The servers are stopped." } else { "No power: connect town power or a generator that is strong enough." }, .Bad)
+        }
+        if s.hot { p.text("Some servers are not cooled and earn nothing. Add a room cooler.", .Warn) }
+        if s.have[AI] > s.cooled[AI] && s.cooled[AI] >= MAX_AI { p.text("Only ${MAX_AI} AI servers count for one owner. The others are switched off.", .Warn) }
+    }
+    if !any {
+        p.text("Nothing earns yet: this land needs a data center console with its internet line.", .Warn)
+        return
+    }
+    let net = per_hour(sites, owner)
+    p.row("Power", "servers use ${one_place(load)} kilowatts, coolers can cool ${cold.to_i64()}", .Plain)
+    p.row("An hour", "hosting ${dollars(gross)}, power bill ${dollars(bill)}, you get ${dollars(net)}", if net > 0.0 { .Good } else { .Warn })
+    if net >= MAX_PER_HOUR { p.text("Limit reached: hosting pays at most ${dollars(MAX_PER_HOUR)} an hour per person, your companies together.", .Muted) }
+    if n.is != CONSOLE { return }
+    p.heading("Contracts")
+    for k in 0..OFFERS.len() {
+        let o = OFFERS[k]
+        let running = false
+        for d in w.deals {
+            if d.owner != owner || d.offer.to_u64() != k { continue }
+            running = true
+            p.row(o.name, "${d.days} days left, days missed ${d.misses} of ${MAX_MISSES}, ${dollars(d.pot)} earned today", .Good)
+            p.button(DO_DROP_DEAL, k.to_i64(), 0, "Cancel it: today's bonus is lost")
+        }
+        if running { continue }
+        let need = ""
+        for s in 0..SERVERS.len() { if o.need[s] > 0 { need.push("${if need.len() > 0 { ", " } else { "" }}${o.need[s]} ${SERVERS[s].name}") } }
+        p.row(o.name, "${need} servers for ${o.days} days at ${o.uptime}% uptime${if o.ups { ", needs a UPS" } else { "" }}", .Plain)
+        p.button_if(DO_TAKE_DEAL, k.to_i64(), 0, "Take it for ${dollars(o.per_hour())} more an hour", w.no_deal(owner))
+    }
+}
+
+fn Work.no_deal(w: Work, owner: str) -> str {
+    let n: u64 = 0
+    for d in w.deals { if d.owner == owner { n += 1 } }
+    if n >= MAX_DEALS { "You can run ${MAX_DEALS} contracts at once." } else { "" }
+}
+
+/// /datacenter contracts, accept NAME and cancel NAME, for the land the player stands on or else for their own.
+pub fn Work.deal_word(mut w: Work, who: u64, at: Option<(i64, i64)>, what: str, name: str) -> str {
+    let owner = "p:$who"
+    if at is .Some(p) {
+        let lot = claim_at(w, p.0, p.1)
+        if lot >= 0 && w.member(who, w.claims[lot.to_u64()].owner) { owner = w.claims[lot.to_u64()].owner.clone() }
+    }
+    if what == "contracts" {
+        let out: Vec<str> = []
+        for d in w.deals {
+            if d.owner == owner { out.push("${OFFERS[d.offer.to_u64()].name}: ${d.days} days left, days missed ${d.misses} of ${MAX_MISSES}, ${dollars(d.pot)} earned today. /datacenter cancel ${OFFER_WORDS[d.offer.to_u64()]}") }
+        }
+        for k in 0..OFFERS.len() {
+            let o = OFFERS[k]
+            if w.deals.any({ d => d.owner == owner && d.offer.to_u64() == k }) { continue }
+            out.push("${o.name}: ${o.need[COMPUTE]} compute, ${o.need[STORAGE]} storage, ${o.need[AI]} AI servers for ${o.days} days at ${o.uptime}% uptime, ${dollars(o.per_hour())} more an hour.${if o.ups { " Needs a UPS." } else { "" }} /datacenter accept ${OFFER_WORDS[k]}")
+        }
+        return std.text.join(out, "\n")
+    }
+    if what != "accept" && what != "cancel" || name == "" { return "/datacenter contracts, accept NAME, cancel NAME" }
+    let take = what == "accept"
+    let none = if take { "That contract cannot be taken: $name." } else { "You do not have that contract: $name." }
+    let k = OFFER_WORDS.find_index({ o => o == name }) ?? return none
+    if w.deals.any({ d => d.owner == owner && d.offer.to_u64() == k }) == take { return none }
+    if !take {
+        w.deals.retain({ d => d.owner != owner || d.offer.to_u64() != k })
+        return "Contract cancelled: ${OFFERS[k].name}. Today's bonus is gone."
+    }
+    let no = w.no_deal(owner)
+    if no != "" { return no }
+    w.take_deal(owner, k)
+    "Contract taken: ${OFFERS[k].name}."
+}
+
+fn dollars(x: f64) -> str { ic_core.money(std.f64.round(x).to_i64()) }
+fn one_place(x: f64) -> str {
+    let n = std.f64.round(x * 10.0).to_i64()
+    "${n / 10}.${n % 10}"
+}
+
+fn act_node(mut w: Work, i: u64, act: ic_ui.Action) -> str {
+    if w.nodes[i].is == BENCH { return if act.verb == DO_FRAME { w.choose_frame(i, act.a) } else { "" } }
+    let lot = w.lot_of(w.nodes[i].at) ?? return ""
+    if w.nodes[i].is != CONSOLE || act.a < 0 || act.a >= OFFERS.len().to_i64() { return "" }
+    let owner = w.claims[lot].owner.clone()
+    let name = OFFERS[act.a.to_u64()].name.clone()
+    let had = w.deals.any({ d => d.owner == owner && d.offer.to_i64() == act.a })
+    if act.verb == DO_DROP_DEAL && had {
+        w.deals.retain({ d => d.owner != owner || d.offer.to_i64() != act.a })
+        return "Contract cancelled: ${name}. Today's bonus is gone."
+    }
+    if act.verb != DO_TAKE_DEAL || had { return "" }
+    let no = w.no_deal(owner)
+    if no.len() > 0 { return no }
+    w.take_deal(owner, act.a.to_u64())
+    "Contract taken: ${name}."
+}

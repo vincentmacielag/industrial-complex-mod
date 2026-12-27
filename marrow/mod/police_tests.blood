@@ -1,0 +1,308 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Flat stone from -40 to 40 and up to `far` along +z, and what a roadblock is made of.
+fn lt_ground(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, far: i32) needs { marrow.WorldWrite } {
+    marrow.sim_set_chunks_loaded(sim, 0, -12, -12, 12, 12, true)
+    ft_state(sim, 1, "minecraft:stone")
+    for face in [(20u32, "north"), (21u32, "east"), (22u32, "south"), (23u32, "west")] { ft_state(sim, face.0, "indcomplex:police_barrier[facing=${face.1}]") }
+    for x in (-40i32)..41i32 { for z in (-40i32)..far { marrow.WorldWrite.set_block(0, x, 63, z, 1) } }
+}
+
+fn lt_spot(x: i64, z: i64) -> ic_realm.Spot3 { ic_realm.Spot3 { x: x, y: 64, z: z } }
+
+/// A station east of the player with a desk, six bays and a pad.
+fn lt_station(mut g: Game) -> i64 {
+    let bays: Vec<ic_realm.Bay> = []
+    for i in 0..6i64 { bays.push(ic_realm.Bay { at: lt_spot(-15 + i * 6, 32), yaw: 180.0 }) }
+    g.lands.realm.add_station(ic_realm.Station { id: 0, name: "Test Station", nation: "ostrand", front: lt_spot(20, 10), desk: .Some(lt_spot(22, 10)),
+        pad: .Some(ic_realm.Bay { at: lt_spot(-25, -25), yaw: 0.0 }), bays: bays, cells: [], field: .None })
+}
+
+fn lt_parked(p: Police) -> u64 {
+    let n = 0u64
+    for c in p.cars { if c.c.drive == .Parked { n += 1 } }
+    n
+}
+
+test "a station is manned while somebody is near, a car comes from it for three stars, and its officers arrest" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        let id = lt_station(mut g)
+        for _t in 0..45 { g.tick() }
+        assert g.combat.police.cops.len() == 1 && g.combat.police.cops[0].o.role == .Desk
+        assert g.combat.police.cars.len() == 6 && lt_parked(g.combat.police) == 6 && g.combat.police.copters.len() == 1
+        let vans: i64 = 0
+        for c in g.combat.police.cars { if c.c.van { vans += 1 } }
+        // a desk officer and parked cars look at nobody, not even at who stands among them
+        assert police_view(g, g.combat.police, 0, ft_crowd(), false).is_empty() && police_view(g, g.combat.police, 0, ft_crowd(), true).len() == 1
+        assert vans == 1 && g.folk.cast.id_of(Area.Fight.number(), g.combat.police.cops[0].key).is_some()
+
+        let me = g.trade.account(1)
+        let _ = g.lands.realm.raise_stars(me, 3, 0)
+        let (came, got_out, jailed, heard) = (false, false, false, false)
+        for t in 0..4000 {
+            // the call that starts the chase
+            if t < 400 && t % 60 == 0 { police_saw(mut g, 1) }
+            g.tick()
+            if g.combat.police.units(1).cars > 0 { came = true }
+            // the engine is heard while a car drives, never when it is parked
+            for c in g.combat.police.cars {
+                heard = heard || c.loud
+                assert !c.loud || c.c.drive != .Parked
+            }
+            if g.combat.police.cops.len() >= 3 {
+                got_out = true
+                // another one who goes for the same block gets one beside it
+                let place = g.combat.police.cops[1].order.place
+                assert !ic_people.same_block(g.combat.police.place_beside(2, place), place)
+            }
+            if g.lands.realm.jail_of(me).is_some() {
+                jailed = true
+                break
+            }
+        }
+        assert came && heard
+        assert got_out
+        assert jailed
+        // the cars go again, the desk stays manned; officers only go home once no player is near, as in the original
+        for _t in 0..1500 { g.tick() }
+        let desk: i64 = 0
+        for c in g.combat.police.cops { if c.station == id { desk += 1 } }
+        assert desk == 1
+        assert g.combat.police.units(1).cars == 0 && !g.combat.police.cars.any({ c => c.loud })
+    }
+}
+
+test "a station misses its officer and its cars for ten minutes, also when the player leaves and returns" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        let _ = lt_station(mut g)
+        for _t in 0..45 { g.tick() }
+        assert g.combat.police.cops.len() == 1 && g.combat.police.cars.len() == 6 && g.combat.police.copters.len() == 1
+        g.combat.police.cops = []
+        g.combat.police.cars = []
+        for _t in 0..1300 { g.tick() }
+        assert g.combat.police.cops.len() == 0 && g.combat.police.cars.len() == 0 && g.combat.police.copters.len() == 1
+        // the station forgets who was near it, not what it lost
+        g.combat.police.yards = []
+        for _t in 0..45 { g.tick() }
+        assert g.combat.police.cops.len() == 0 && g.combat.police.cars.len() == 0
+        g.lands.realm.now += 12000
+        for _t in 0..625 { g.tick() }
+        assert g.combat.police.cops.len() == 1 && g.combat.police.cars.len() >= 2
+    }
+}
+
+test "a parked police car that is shot drives after whoever did it, and a wreck is gone" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        let _ = lt_station(mut g)
+        for _t in 0..45 { g.tick() }
+        let me = g.trade.account(1)
+        let car = patrol_prop(g.combat.police.cars[0].id)
+        let body = 0u64
+        for b in g.garage.benches { if b.prop == car { body = b.entity } }
+        assert body != 0
+        let full = g.combat.police.cars[0].c.health
+        let blow = ic_host.Hurt { target: body, player: 1, amount: 5.0 }
+        assert police_struck(mut g, blow)
+        assert g.combat.police.cars[0].c.health == full - 5.0 && g.combat.police.cars[0].c.drive == .Respond
+        assert g.lands.realm.stars(me) == 2
+        blow.amount = 1000.0
+        assert police_struck(mut g, blow)
+        assert g.combat.police.cars.len() == 5 && g.lands.realm.stars(me) == 4
+        // a blow at something else is none of the police's business
+        blow.target = ft_zombie(sim, 5.5)
+        assert !police_struck(mut g, blow)
+    }
+}
+
+test "a roadblock stands across the road, and its barriers go even after a restart" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 115)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        for _t in 0..5 { g.tick() }
+        assert g.combat.police.build_block(1, ic_fight.vec3(0.5, 64.0, 0.5), 0.0, .None)
+        let p = g.combat.police.units(1)
+        assert p.block_cars == 2 && p.cars == 0 && g.combat.police.cops.len() == 2
+        let set = g.combat.police.barriers.len()
+        assert set >= 4
+        let b = g.combat.police.barriers[0]
+        assert ic_host.block_name(0, b.x, b.y, b.z).starts_with("indcomplex:police_barrier")
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        assert h.combat.police.barriers.len() == set
+        h.combat.police.sweep()
+        assert h.combat.police.barriers.len() == 0 && !ic_host.block_name(0, b.x, b.y, b.z).starts_with("indcomplex:police_barrier")
+        // on the road ahead when there is one, even off to the side
+        g.combat.police.cars = []
+        assert g.combat.police.build_block(1, ic_fight.vec3(0.5, 64.0, 0.5), 0.0, .Some((20, 64, 70)))
+        for c in g.combat.police.cars { assert std.f64.abs(c.c.at.x - 20.5) < 3.0 && std.f64.abs(c.c.at.z - 70.5) < 3.0 }
+        // where there is only a hole ahead there is no roadblock
+        assert !g.combat.police.build_block(1, ic_fight.vec3(0.5, 64.0, 0.5), 180.0, .None)
+    }
+}
+
+test "the searchlight of a helicopter lights one block at a time and leaves none behind" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_state(sim, 30, "minecraft:light[level=13]")
+        g.combat.police.copters.push(Copter { id: 1, h: ic_fight.Chopper.new(ic_fight.vec3(0.0, 90.0, 0.0), 0.0, true) })
+        g.combat.police.shine(0, .Some([2, 65, 2]))
+        assert ic_host.get_block(0, 2, 65, 2) == 30
+        g.combat.police.shine(0, .Some([3, 65, 2]))
+        assert ic_host.get_block(0, 2, 65, 2) == 0 && ic_host.get_block(0, 3, 65, 2) == 30
+        // it takes no block of anybody, and one that is still lit when the game stops goes at the next start
+        g.combat.police.shine(0, .Some([3, 63, 2]))
+        assert ic_host.get_block(0, 3, 63, 2) == 1 && ic_host.get_block(0, 3, 65, 2) == 0
+        g.combat.police.shine(0, .Some([4, 65, 2]))
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        h.combat.police.sweep()
+        assert ic_host.get_block(0, 4, 65, 2) == 0
+    }
+}
+
+fn lt_riders(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 { std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 { st.ride_links.len() }) }
+
+test "a taser throws a player off what they ride with sparks, and hit police cars and helicopters smoke before they burn" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let cart = marrow.sim_add_entity(sim, "minecraft:minecart", 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 }, 0.49, 0.7, 20.0).bits
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        ic_host.seat_mount(1, cart, 0)
+        assert lt_riders(sim) == 1
+        // who was tased a moment ago is let be
+        for now in 100..103i64 { g.combat.police.stun(1, ic_fight.vec3(0.5, 64.0, 0.5), now) }
+        assert lt_riders(sim) == 0 && rt_puffs(sim, "minecraft:electric_spark") == [24]
+
+        let p = Police.new()
+        let seen: Vec<Sought> = []
+        p.cars.push(Patrol { id: 1, c: ic_fight.Cruiser.new(true, .Parked, ic_fight.vec3(0.5, 64.0, 20.5), 0.0) })
+        for (health, smokes, burns) in [(45.0f32, false, false), (44.0, true, false), (21.0, true, true)] {
+            p.cars[0].c.health = health
+            let (smoke, fire) = (rt_puffs(sim, "minecraft:smoke").len(), rt_puffs(sim, "minecraft:flame").len())
+            for t in 1..61i64 { cars_step(mut g, mut p, t, seen) }
+            assert (rt_puffs(sim, "minecraft:smoke").len() > smoke) == smokes && (rt_puffs(sim, "minecraft:flame").len() > fire) == burns
+        }
+        p.copters.push(Copter { id: 2, h: ic_fight.Chopper.new(ic_fight.vec3(0.5, 90.0, 0.5), 0.0, false) })
+        for (health, smokes) in [(60.0f32, false), (59.0, true)] {
+            p.copters[0].h.health = health
+            for t in 1..41i64 { copters_step(mut g, mut p, t, seen, ft_nobody(), []) }
+            assert (rt_puffs(sim, "minecraft:large_smoke").len() > 0) == smokes
+        }
+        // both can be clicked and hit, a van like a car
+        let bodies: Vec<(u64, u64)> = [(b.prop, b.kind) for b in g.garage.benches]
+        assert bodies == [(patrol_prop(1), our("police_car")), (patrol_prop(2), our("police_helicopter"))]
+    }
+}
+
+test "every body that the police, crime, the armies and the traffic ask for by name is there, and an unknown name is told" {
+    let g = Game.new()
+    let n = 0u64
+    let types: Vec<str> = [POLICE_CAR, POLICE_HELICOPTER, "train", "coaster_car"]
+    for id in GUN_TYPES { types.push(id.clone()) }
+    for kind in 0..8u8 { types.push(ic_rail.traffic_kind_id(kind)) }
+    for id in types {
+        n += 1
+        g.garage.long_bench(n, id, LongBench {})
+    }
+    for id in ["pickup_truck", SHIP_MODEL] {
+        n += 1
+        g.garage.bench(n, id, false)
+    }
+    assert g.garage.bodiless.is_empty() && g.garage.benches.len() == n
+    // as big as in the original
+    let sizes: Vec<(f32, f32)> = [(b.width.to_f32(), b.height.to_f32()) for b in g.garage.benches]
+    assert sizes[0] == (2.1f32, 1.7f32) && sizes[1] == (3.0f32, 3.0f32)
+
+    // what is put down with a crew, or parked
+    let rides: Vec<str> = ["apc", "tank", "helicopter", "attack_helicopter", "fighter_jet", "pickup_truck"]
+    for c in ic_realm.read_camps(g.lands.t) { for p in c.cars { if !rides.contains(p.kind) { rides.push(p.kind.clone()) } } }
+    let waves = ic_core.Table.parse(war_table("war/waves.tsv"))
+    for i in 0..waves.len() {
+        let id = waves.text(i, 4).to_owned()
+        if !rides.contains(id) { rides.push(id) }
+    }
+    for id in rides { assert g.garage.enlist(id, "valemont", 0, 0.5, 64.0, 0.5, 0.0) != 0 }
+    assert g.garage.bodiless.is_empty()
+
+    for _k in 0..2 {
+        g.garage.long_bench(n + 1, "police_van", LongBench {})
+        g.garage.bench(n + 1, "police_vans", false)
+        assert g.garage.enlist("police_wagon", "valemont", 0, 0.5, 64.0, 0.5, 0.0) == 0
+    }
+    assert g.garage.bodiless == ["police_van", "police_vans", "police_wagon"] && g.garage.benches.len() == n
+}
+
+/// A car after player 1, one that leaves, and a helicopter that leaves.
+fn lt_chase() -> Police {
+    let p = Police.new()
+    p.cars.push(Patrol { id: 1, c: ic_fight.Cruiser.new(false, .Respond, ic_fight.vec3(0.5, 64.0, 30.5), 180.0), after: 1 })
+    p.cars[0].c.dispatch(0)
+    p.cars.push(Patrol { id: 2, c: ic_fight.Cruiser.new(false, .Leave, ic_fight.vec3(-30.5, 64.0, 0.5), 90.0) })
+    p.copters.push(Copter { id: 3, h: ic_fight.Chopper.new(ic_fight.vec3(260.5, 110.0, 0.5), 0.0, true) })
+    p.copters[0].h.dispatch(0)
+    p
+}
+
+test "police look only at players who are near or hunted, and drive and fly just as if they looked at all" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        // the hunted, one near the cars, one far away but the nearest to the helicopter, and one far from everything
+        let who = ft_nobody()
+        for (player, x) in [(1u32, 0i64), (2, 60), (3, 420), (4, 900)] {
+            let at = marrow.Vec3d { x: x.to_f64() + 0.5, y: 64.0, z: 0.5 }
+            // the first two are there already
+            if player > 2 { let _ = marrow.sim_add_player(sim, player, 0, at) }
+            let v = marrow.player_vitals_empty()
+            v.health = 20.0
+            marrow.sim_set_player_vitals(sim, player, .Some(v))
+            assert marrow.WorldWrite.player_teleport(player, 0, at, 0.0, 0.0)
+            let _ = g.trade.account(player)
+            who.ids[who.count] = player
+            who.xs[who.count] = x
+            who.ys[who.count] = 64
+            who.count += 1
+        }
+        let _ = g.lands.realm.raise_stars(g.trade.account(1), 3, 0)
+        let (p, q) = (lt_chase(), lt_chase())
+        for t in 1..400i64 {
+            let (some, all) = (police_view(g, p, t, who, false), police_view(g, q, t, who, true))
+            if t < 40 { assert some.len() == 2 && some[0].player == 1 && some[1].player == 2 && all.len() == 4 }
+            cars_step(mut g, mut p, t, some)
+            cars_step(mut g, mut q, t, all)
+            copters_step(mut g, mut p, t, some, who, [])
+            copters_step(mut g, mut q, t, all, who, [])
+            assert p.cars.len() == q.cars.len() && p.copters.len() == q.copters.len() && p.cops.len() == q.cops.len()
+            for i in 0..p.cars.len() { assert ic_fight.vec_dist_sqr(p.cars[i].c.at, q.cars[i].c.at) == 0.0 && p.cars[i].c.yaw == q.cars[i].c.yaw }
+            for i in 0..p.copters.len() { assert ic_fight.vec_dist_sqr(p.copters[i].h.at, q.copters[i].h.at) == 0.0 }
+        }
+        // nobody was near the helicopter, so it is gone
+        assert p.copters.len() == 0
+    }
+}

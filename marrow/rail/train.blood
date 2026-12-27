@@ -1,0 +1,230 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Trains on a Path: what cars they have, where each stands, and how the engine gets from one end to the other.
+
+@derive(Copy)
+pub struct CarKind {
+    pub len: f64
+    /// From the middle of the car to the middle of each of its bogies.
+    pub bogie: f64
+    pub engine: bool = false
+    /// Has goods that can be stolen.
+    pub cargo: bool = false
+}
+
+pub const LOCO: u8 = 0
+pub const COACH: u8 = 1
+pub const BOX: u8 = 2
+pub const TANK: u8 = 3
+pub const FLAT: u8 = 4
+pub const VAN: u8 = 5
+/// An engine that looks the other way.
+pub const REAR_LOCO: u8 = 6
+
+pub const CARS: [CarKind; 7] = [
+    CarKind { len: 20.5, bogie: 6.3, engine: true },
+    CarKind { len: 21.0, bogie: 7.4 },
+    CarKind { len: 15.2, bogie: 5.2, cargo: true },
+    CarKind { len: 14.6, bogie: 5.0 },
+    CarKind { len: 16.5, bogie: 5.8 },
+    CarKind { len: 11.5, bogie: 3.6 },
+    CarKind { len: 20.5, bogie: 6.3, engine: true },
+]
+
+pub fn car_label(kind: u8) -> str {
+    match kind { COACH => "passenger coach", BOX => "boxcar", TANK => "tank car", FLAT => "flatcar", VAN => "guard van", _ => "locomotive" }
+}
+/// What every line runs.
+pub const CONSIST: [u8; 8] = [LOCO, COACH, BOX, BOX, TANK, FLAT, BOX, REAR_LOCO]
+pub const CAR_GAP: f64 = 1.2
+
+pub const DWELL: u8 = 0
+pub const RUN: u8 = 1
+/// Somebody pulled the emergency brake.
+pub const HELD: u8 = 2
+pub const DISABLED: u8 = 3
+pub const PARKED: u8 = 4
+
+/// Seconds that pass each tick.
+pub const DT: f64 = 0.05
+/// A waiting train's timer: the timetable lets it go, not the clock.
+pub const HOLD: f64 = 1.0e7
+pub const ENGINE_HEALTH: f64 = 160.0
+pub const ENGINE_SPEED: f64 = 24.0
+const CAR_SPEED: f64 = 18.0
+const SPEED_UP: f64 = 0.5 * DT
+const SERVICE: f64 = 0.8
+const EMERGENCY: f64 = 2.6
+/// Twice the braking a train plans its stops with.
+const PLANNED: f64 = 1.4
+/// Nobody holds the throttle.
+pub const AUTO: i32 = -9
+
+pub fn train_length(cars: [u8]) -> f64 {
+    let total = 0.0f64
+    for c in cars { total += CARS[c.to_u64()].len }
+    // as the original adds them up: all cars first, then all gaps
+    if cars.len() > 0 { total + (cars.len() - 1).to_f64() * CAR_GAP } else { 0.0 }
+}
+
+/// Where a car stands: between its two bogies, each of them on the rails.
+@derive(Copy)
+pub struct CarPlace { pub x: f64, pub y: f64, pub z: f64, pub yaw: f64, pub pitch: f64, pub s: f64 }
+
+pub fn car_place(track: Path, middle: f64, cars: [u8], k: u64) -> CarPlace {
+    let off = 0.0f64
+    for i in 0..k { off += CARS[cars[i].to_u64()].len + CAR_GAP }
+    let kind = CARS[cars[k].to_u64()]
+    let s = middle + train_length(cars) / 2.0 - off - kind.len / 2.0
+    let a = track.at(s + kind.bogie)
+    let b = track.at(s - kind.bogie)
+    let (yaw, pitch) = turned(a.0 - b.0, a.1 - b.1, a.2 - b.2)
+    CarPlace { x: (a.0 + b.0) / 2.0, y: (a.1 + b.1) / 2.0, z: (a.2 + b.2) / 2.0, yaw: yaw, pitch: pitch, s: s }
+}
+
+/// The curve through a point, as the radius of its circle.
+pub fn radius_at(track: Path, index: i64) -> f64 {
+    let n = track.len().to_i64()
+    let i = (if index < 2 { 2 } else if index > n - 3 { n - 3 } else { index }).to_u64()
+    let before = ic_core.atan2(round_f32(track.z[i] - track.z[i - 2]), round_f32(track.x[i] - track.x[i - 2]))
+    let after = ic_core.atan2(round_f32(track.z[i + 2] - track.z[i]), round_f32(track.x[i + 2] - track.x[i]))
+    let d = after - before
+    while d > PI { d -= PI * 2.0 }
+    while d < -PI { d += PI * 2.0 }
+    let k = std.f64.abs(d) / 2.0
+    if k < 1.0e-6 { 1.0e9 } else { 1.0 / k }
+}
+
+const PI: f64 = 3.141592653589793
+
+/// How fast each metre may be taken: slow in curves, and slowing down in time for them.
+pub fn speed_limits(track: Path, fastest: f64) -> Vec<f64> {
+    let n = track.len()
+    let most = round_f32(fastest)
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(round_f32(std.f64.min(most, ic_core.sqrt(1.8 * radius_at(track, i.to_i64()))))) }
+    for back in 1..n {
+        let i = n - 1 - back
+        out[i] = round_f32(std.f64.min(out[i], ic_core.sqrt(round_f32(out[i + 1] * out[i + 1]) + PLANNED)))
+    }
+    for i in 1..n { out[i] = round_f32(std.f64.min(out[i], ic_core.sqrt(round_f32(out[i - 1] * out[i - 1]) + PLANNED))) }
+    if out[0] < 1.0 { out[0] = 1.0 }
+    out
+}
+
+@derive(Copy, bind.Pack)
+pub struct Engine {
+    pub dir: i32 = 1
+    pub state: u8 = DWELL
+    /// The middle of the train along the line, and its speed in metres a second.
+    pub s: f64 = 0.0
+    pub v: f64 = 0.0
+    pub timer: f64 = HOLD
+    pub brake: bool = false
+    /// Something was seen on the rails ahead.
+    pub blocked: bool = false
+    pub health: f64 = ENGINE_HEALTH
+    pub departures: u32 = 0
+}
+
+/// What the world and the timetable say to a train this tick.
+@derive(Copy)
+pub struct Orders {
+    pub from: f64
+    pub to: f64
+    pub fastest: f64
+    /// `.None` when nobody looked ahead this tick.
+    pub obstacle: Option<bool> = .None
+    /// Too far away for anybody to have put something on the rails.
+    pub alone: bool = false
+    pub may_leave: bool = false
+    /// Somebody is at a boxcar's door, and the clock stands still for them.
+    pub forced: bool = false
+    /// The driver's throttle, -1 to 5, or AUTO.
+    pub notch: i32 = AUTO
+}
+
+@derive(Copy, Eq)
+pub enum Moment { None, Left, Arrived }
+
+/// What a driver sees, and whether the train had to brake for them.
+@derive(Copy)
+pub struct Ticked { pub what: Moment = .None, pub allowed: f64 = 0.0, pub left: f64 = 0.0, pub overruled: bool = false }
+
+pub fn Engine.leading(e: Engine, long: f64) -> f64 { e.s + e.dir.to_f64() * long / 2.0 }
+
+fn Engine.roll(mut e: Engine, slower: f64) {
+    e.v = std.f64.max(0.0, e.v - slower)
+    e.s += e.dir.to_f64() * e.v * DT
+}
+
+/// One tick. `limits` are those of the line at `Orders.fastest`.
+pub fn Engine.tick(mut e: Engine, long: f64, limits: [f64], o: Orders) -> Ticked {
+    if e.state == DWELL || e.state == PARKED {
+        e.v = 0.0
+        if !o.forced { e.timer -= DT }
+        if e.state == PARKED || (e.timer > 0.0 && (o.forced || !o.may_leave)) { return Ticked {} }
+        e.dir = if e.s < (o.from + o.to) / 2.0 { 1 } else { -1 }
+        e.state = RUN
+        e.departures += 1
+        return Ticked { what: .Left }
+    }
+    if e.state == HELD {
+        e.roll(EMERGENCY * DT)
+        if e.v == 0.0 { e.timer -= DT }
+        if e.v == 0.0 && e.timer <= 0.0 {
+            e.state = RUN
+            e.brake = false
+        }
+        return Ticked {}
+    }
+    if e.state == DISABLED {
+        e.roll(1.2 * DT)
+        e.timer -= DT
+        if e.timer <= 0.0 && e.v == 0.0 {
+            e.health = ENGINE_HEALTH
+            e.state = RUN
+            e.brake = false
+        }
+        return Ticked {}
+    }
+    let stop = if e.dir > 0 { o.to } else { o.from }
+    let left = (stop - e.s) * e.dir.to_f64()
+    let most = std.f64.min(o.fastest, ic_core.sqrt(std.f64.max(0.0, PLANNED * (left - 0.3))))
+    let ahead = std.f64.floor(e.leading(long) + 0.5).to_i64()
+    let target = std.f64.min(most, limits[std.num.clamp(ahead, 0, limits.len().to_i64() - 1).to_u64()])
+    let slower = SERVICE
+    if !o.alone && o.obstacle is .Some(seen) { e.blocked = seen }
+    if e.brake || (e.blocked && !o.alone) {
+        target = 0.0
+        slower = EMERGENCY
+    }
+    let out = Ticked { allowed: target, left: left }
+    if o.notch != AUTO {
+        let wish = if o.notch <= 0 { 0.0 } else { o.notch.to_f64() * o.fastest / 5.0 }
+        out.overruled = wish > target + 6.0 && e.v > target
+        // Rolling with the throttle shut is gentle, the driver's own brake is firmer.
+        if e.v <= target { slower = if o.notch == 0 { 0.15 } else { std.f64.max(slower, 0.5) } }
+        target = std.f64.min(target, wish)
+    }
+    e.v = if e.v < target { std.f64.min(target, e.v + SPEED_UP) } else { std.f64.max(target, e.v - slower * DT) }
+    e.s += e.dir.to_f64() * e.v * DT
+    if (left < 0.5 && e.v < 0.4) || left < -2.0 {
+        e.v = 0.0
+        e.s = stop
+        e.state = DWELL
+        e.timer = HOLD
+        e.brake = false
+        e.blocked = false
+        out.what = .Arrived
+    }
+    out
+}
+
+/// How fast a train may go on a line: no faster than its first car.
+pub fn train_speed(cars: [u8], line: f64) -> f64 {
+    std.f64.min(line, if cars.len() > 0 && CARS[cars[0].to_u64()].engine { ENGINE_SPEED } else { CAR_SPEED })
+}
+
+/// How far ahead a train looks for something on the rails.
+pub fn look_ahead(v: f64) -> f64 { std.f64.min(170.0, v * v / 5.0 + 55.0) }

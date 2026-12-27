@@ -1,0 +1,434 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// From what the server sent (ic_scene.Stage) to what is drawn. Beside that the client only remembers the
+// light, the model's number and since when a prop is on or off.
+//
+// A machine's prop stands on its controller, yaw is its face in quarter turns, flag 1 means it works and the
+// fraction of `phase` is how far its cycle is. `look` is its brand and, from bit 3 on, what a 3D printer makes (`print_number`). People are told of in people.blood. Any other prop is a vehicle: it stands on its middle, `flags`
+// are MF_*, `phase` counts the turns of its wheels or rotor, `aim_*` is where its turret points, `look` its cargo: of a car
+// it is the number of its paint instead, of a motorcycle or a train's engine the dye it was painted with, counted from 1. Front wheels turn by
+// how the vehicle itself turns.
+//
+// Rockets and landers: `look` has a bit for each engine that burns, `flags` hold the phase of the flight (PH_*), from bit 4
+// on how often it flew before and in bit 8 engine 32. `aim_yaw`, `aim_pitch` and `phase` are how far legs, grid fins and
+// flaps are out, a quarter turn being all the way. A tower's arms: `look` is how many pixels the rocket's middle is away
+// from the tower's, `pitch` how far each arm is open in turns; without a `look` they are parked.
+//
+// Pieces of a launch site stand on the middle of their block. `flags`: the lowest two bits are the lamps (0 green, 1 amber,
+// 2 red), 4 is a tank that lets off cold gas. The mount: `look` is how many pixels wide what it holds is, half of it, `pitch` how
+// far its clamps are open, a quarter turn being all the way. The dish looks at `aim_yaw` and `aim_pitch`, up being more,
+// and `phase` turns it on.
+// The `look` of a flag and of a cargo plane is its owner's colour, RRGGBB. A helicopter has stripes in that colour, 0 for its own.
+
+const TIME_WRAP: f64 = 1200.0
+/// How long a machine takes to get going.
+const START_SECONDS: f32 = 1.6f32
+/// Someone who comes along later finds things as if they had been like that for a while.
+const LONG_AGO: f64 = 100.0
+
+pub const PH_STANDS: u8 = 0u8
+pub const PH_COUNTDOWN: u8 = 1u8
+pub const PH_HELD: u8 = 2u8
+pub const PH_ASCENT: u8 = 3u8
+pub const PH_STAGED: u8 = 4u8
+pub const PH_DESCENT: u8 = 5u8
+pub const PH_DOWN: u8 = 6u8
+pub const PH_BROKEN: u8 = 7u8
+pub const PH_OVER: u8 = 8u8
+
+/// Pixels: how far out the arms' hinges are, how long an arm is modelled, and where the arms wait.
+const ARM_HINGE: f32 = 48.0f32
+const PARKED_REACH: f32 = 176.0f32
+const PARKED_OPEN: f32 = 40.0f32
+
+@derive(Copy)
+priv struct Known {
+    id: u64, key: u32, model: u16, on: bool,
+    /// Nobody made a model of that name: it is not drawn.
+    dull: bool,
+    since: f64,
+    /// Seconds of the last run, for the way a spindle runs down.
+    ran: f32,
+    light_blk: u8, light_sky: u8,
+    /// Of a vehicle: where it faced last, and its front wheels in degrees.
+    yaw: f64, steer: f32,
+    /// What is under a burning rocket.
+    ground: f64,
+    /// Its light was looked up.
+    lit: bool,
+    /// What the stage said last when the view was made of a prop at rest; 0 if it has to be made anew.
+    word: u64,
+    /// A gun: whether it fired when last seen, and when it began to.
+    firing: bool, fired: f64
+}
+
+pub struct Cast {
+    pub views: Vec<MachineView>
+    known: Vec<Known>
+    numbers: Map<u32, u16>
+    /// By model.
+    paints: Vec<u8>
+    last: f64
+}
+
+pub fn Cast.new(lib: MeshLib) -> Cast {
+    let numbers: Map<u32, u16> = Map.new()
+    for i in 0..lib.models.len() { numbers.insert(ic_scene.model_key(lib.models[i].ident_id), i.to_u16()) }
+    numbers.insert(ic_scene.model_key(PERSON), PERSON_MODEL)
+    let paints: Vec<u8> = []
+    for m in lib.models { paints.push(paint_kind(m.ident_id)) }
+    Cast { views: [], known: [], numbers: numbers, paints: paints, last: 0.0 }
+}
+
+/// Brings `views` up to the moment `now`, in seconds. Allocates only when there are more props than ever before.
+pub fn Cast.follow(mut c: Cast, lib: MeshLib, stage: ic_scene.Stage, now: f64) {
+    let past = std.f64.clamp(now - c.last, 0.0, 0.25)
+    c.last = now
+    for i in 0..stage.len() {
+        let id = stage.id(i)
+        let word = stage.rests(i, now)
+        if word != 0 && i < c.known.len() && c.known[i].word == word && c.known[i].id == id {
+            c.views[i].tick_on(c.known[i], now)
+            continue
+        }
+        let p = stage.at(i, now)
+        let model = c.numbers.lookup(p.model) ?? u16.MAX
+        let kind = if model.to_u64() < lib.models.len() { lib.models[model.to_u64()].kind } else { MK_THING }
+        let on = if kind == MK_ROCKET || kind == MK_LANDER { lit_of(p) != 0u64 } else { (p.flags & 1u32) != 0u32 }
+        if i >= c.known.len() || c.known[i].id != id {
+            // The stage fills a gap with its last prop, so that is where it was.
+            let k = Known { id: id, key: 0, model: u16.MAX, on: on, dull: false, since: now - LONG_AGO, ran: 0.0f32, light_blk: 0u8, light_sky: 240u8, yaw: p.yaw, steer: 0.0f32, lit: false, word: 0, firing: false, fired: now - LONG_AGO, ground: NO_GROUND }
+            let from = c.known.len()
+            while from > i {
+                from -= 1
+                if c.known[from].id == id {
+                    k = c.known[from]
+                    break
+                }
+            }
+            if i < c.known.len() {
+                c.known[i] = k
+            } else {
+                c.known.push(k)
+                c.views.push(machine_view())
+            }
+        }
+        if c.known[i].key != p.model {
+            c.known[i].key = p.model
+            c.known[i].model = model
+        }
+        c.known[i].dull = model.to_u64() >= lib.models.len() && !is_person(model)
+        if c.known[i].on != on {
+            if c.known[i].on { c.known[i].ran = (now - c.known[i].since).to_f32() }
+            c.known[i].on = on
+            c.known[i].since = now
+        }
+        let paint = c.paints.get(model.to_u64()) ?? PAINT_NONE
+        if paint != PAINT_NONE && past > 0.0 {
+            c.known[i].steer = steered(c.known[i].steer, (c.known[i].yaw - p.yaw) / past, p.spin, past)
+            c.known[i].yaw = p.yaw
+        }
+        c.views[i] = view_of(lib, p, c.known[i], now)
+        if paint != PAINT_NONE {
+            c.views[i].paint = paint_of(paint, p.look)
+            c.views[i].motion.steer_deg = c.known[i].steer
+            if paint == PAINT_LINE { c.views[i].motion.dmg = cargo_of(p.flags, p.look) }
+        }
+        let firing = kind == MK_THING && !is_person(model) && (p.flags & MF_FIRE) != 0u32
+        if firing && !c.known[i].firing { c.known[i].fired = now }
+        c.known[i].firing = firing
+        let back = recoil_of(now - c.known[i].fired)
+        c.views[i].motion.recoil = back
+        // An arm moves by the clock alone, and so does a barrel on its way back.
+        c.known[i].word = if kind == MK_REACH || now - c.known[i].fired < RECOIL_SECONDS { 0 } else { word }
+    }
+    c.known.truncate(stage.len())
+    c.views.truncate(stage.len())
+}
+
+/// Has to be said before another stage is followed: what is known goes by the words of one.
+pub fn Cast.forget(mut c: Cast) {
+    c.known.clear()
+    c.views.clear()
+}
+
+const KICK_SECONDS: f64 = 0.04
+const RECOIL_SECONDS: f64 = 0.5
+
+/// How far a barrel is back so long after its shot: at once, and slowly out again.
+priv fn recoil_of(past: f64) -> f32 {
+    if past < 0.0 || past >= RECOIL_SECONDS { 0.0f32 } else if past < KICK_SECONDS { (past / KICK_SECONDS).to_f32() }
+    else { 1.0f32 - smooth01(((past - KICK_SECONDS) / (RECOIL_SECONDS - KICK_SECONDS)).to_f32()) }
+}
+
+pub fn Cast.id_of(c: Cast, i: u64) -> u64 { c.known[i].id }
+
+pub fn Cast.set_light(mut c: Cast, i: u64, block: u8, sky: u8) {
+    c.known[i].lit = true
+    if c.known[i].light_blk == block && c.known[i].light_sky == sky { return }
+    c.known[i].light_blk = block
+    c.known[i].light_sky = sky
+    c.known[i].word = 0
+}
+
+/// Whether the light of prop `i` was looked up yet; from now on it was.
+pub fn Cast.first_light(mut c: Cast, i: u64) -> bool {
+    let first = !c.known[i].lit
+    c.known[i].lit = true
+    first
+}
+
+pub fn Cast.set_ground(mut c: Cast, i: u64, y: f64) {
+    c.known[i].ground = y
+    c.known[i].word = 0
+}
+
+const PAINT_NONE: u8 = 0u8
+const PAINT_CAR: u8 = 1u8
+const PAINT_ROAD_BIKE: u8 = 2u8
+const PAINT_DIRT_BIKE: u8 = 3u8
+const PAINT_ARMY: u8 = 4u8
+const PAINT_PLAIN: u8 = 5u8
+const PAINT_TRAFFIC: u8 = 6u8
+const PAINT_BUS: u8 = 7u8
+const PAINT_TRAIN: u8 = 8u8
+const PAINT_OWNER: u8 = 9u8
+const PAINT_LINE: u8 = 10u8
+/// Only stripes: a helicopter's.
+const PAINT_RED_STRIPES: u8 = 11u8
+const PAINT_DARK_STRIPES: u8 = 12u8
+const PAINT_BLUE_STRIPES: u8 = 13u8
+
+const CAR_COLOURS: [u32; 8] = [0xB3242BFFu32, 0x2A5FA8FFu32, 0x2F6B3FFFu32, 0xE2B52CFFu32, 0xE9EAECFFu32, 0x3A3D42FFu32, 0xA6ABB2FFu32, 0xD6702AFFu32]
+/// Of those that drive by themselves.
+const TRAFFIC_COLOURS: [u32; 10] = [0xC4452BFFu32, 0x2F6DB5FFu32, 0xE8E9ECFFu32, 0x3F8A52FFu32, 0x2E3238FFu32, 0xE0A81EFFu32, 0x8A8F96FFu32, 0x6B2D5CFFu32, 0x1F3A5FFFu32, 0xD97B2BFFu32]
+/// Shipping lines.
+const LINE_COLOURS: [u32; 8] = [0xB0452FFFu32, 0x2D5FA0FFu32, 0xD9A82AFFu32, 0x3E8A55FFu32, 0xD8DADDFFu32, 0x34466BFFu32, 0xC26A26FFu32, 0x7A3B6EFFu32]
+const BUS_COLOURS: [u32; 3] = [0xE0A81EFFu32, 0x2F6DB5FFu32, 0xD84A3AFFu32]
+/// The game's sixteen dyes.
+const DYES: [u32; 16] = [0xF9FFFEFFu32, 0xF9801DFFu32, 0xC74EBDFFu32, 0x3AB3DAFFu32, 0xFED83DFFu32, 0x80C71FFFu32, 0xF38BAAFFu32, 0x474F52FFu32,
+    0x9D9D97FFu32, 0x169C9CFFu32, 0x8932B8FFu32, 0x3C44AAFFu32, 0x835432FFu32, 0x5E7C16FFu32, 0xB02E26FFu32, 0x1D1D21FFu32]
+
+/// How a model on wheels is painted; the others have their colours in the model.
+priv fn paint_kind(name: str) -> u8 {
+    match name {
+        "car_sedan" | "car_hatchback" | "car_pickup" | "car_van" | "car_sports" => PAINT_CAR,
+        "motorcycle" => PAINT_ROAD_BIKE,
+        "dirt_bike" => PAINT_DIRT_BIKE,
+        "traffic_sedan" | "traffic_hatchback" | "traffic_pickup" | "traffic_box_truck" | "traffic_semi" => PAINT_TRAFFIC,
+        "traffic_bus" => PAINT_BUS,
+        "rail_loco" => PAINT_TRAIN,
+        "cargo_turboprop" | "cargo_jet" | "oil_unit_tank" => PAINT_OWNER,
+        "container_ship" => PAINT_LINE,
+        "attack_helicopter" => PAINT_RED_STRIPES,
+        "helicopter" => PAINT_BLUE_STRIPES,
+        "transport_helicopter" | "heavy_lift_helicopter" => PAINT_DARK_STRIPES,
+        "mil_truck" | "escort" | "apc" | "supply_truck" | "escort_car" => PAINT_ARMY,
+        "car_police" | "car_box_truck" | "semi" | "bus" | "armored_truck" | "pickup_truck" | "go_kart" | "electric_kart" | "race_car" | "forklift" | "jet_ski" | "moon_rover" => PAINT_PLAIN,
+        _ => PAINT_NONE,
+    }
+}
+
+priv fn paint_of(kind: u8, look: u32) -> u32 {
+    if kind == PAINT_OWNER { return (look << 8u32) | 255u32 }
+    if kind == PAINT_RED_STRIPES || kind == PAINT_DARK_STRIPES || kind == PAINT_BLUE_STRIPES {
+        if look != 0u32 { return (look << 8u32) | 255u32 }
+        return if kind == PAINT_RED_STRIPES { 0xB03028FFu32 } else if kind == PAINT_BLUE_STRIPES { 0x2F6DB5FFu32 } else { 0x3A4026FFu32 }
+    }
+    if kind == PAINT_CAR { return CAR_COLOURS[look.to_u64() % 8] }
+    if kind == PAINT_TRAFFIC { return TRAFFIC_COLOURS[look.to_u64() % 10] }
+    if kind == PAINT_BUS { return BUS_COLOURS[look.to_u64() % 3] }
+    if kind == PAINT_LINE { return LINE_COLOURS[look.to_u64() % 8] }
+    if kind == PAINT_ARMY { return 0x6E7450FFu32 }
+    if kind == PAINT_PLAIN { return 0xE9EAECFFu32 }
+    if look > 0u32 && look <= 16u32 { return DYES[look.to_u64() - 1] }
+    if kind == PAINT_TRAIN { return 0x8E1F2BFFu32 }
+    if kind == PAINT_ROAD_BIKE { 0xB02028FFu32 } else { 0xE87A18FFu32 }
+}
+
+/// A container ship tells with its lowest bits what is to be seen of it (see its model): a gangway on the right or on the left, the
+/// broken hold, few boxes.
+priv fn cargo_of(flags: u32, look: u32) -> u32 {
+    let side = if (flags & 1u32) == 0u32 { 0u32 } else if (flags & 2u32) == 0u32 { 4u32 } else { 8u32 }
+    side | (flags & 4u32) << 2u32 | (look & 8u32) << 2u32
+}
+
+/// Where front wheels point, in degrees, for something that turns `rate` times a second while its wheels turn `spin` times:
+/// a circle twice as tight needs twice the angle. They follow in a tenth of a second, and stay when it stands.
+priv fn steered(from: f32, rate: f64, spin: f64, past: f64) -> f32 {
+    if std.f64.abs(spin) < 0.3 { return from }
+    let whole = rate * past
+    let turn = (whole - std.f64.floor(whole + 0.5)) / past
+    let want = std.f64.clamp(turn / spin * 440.0, -32.0, 32.0).to_f32()
+    from + (want - from) * std.f64.min(1.0, past * 10.0).to_f32()
+}
+
+const NO_GROUND: f64 = -100000.0
+priv fn lit_of(p: ic_scene.Prop) -> u64 { p.look.to_u64() | ((p.flags >> 8u32) & 1u32).to_u64() << 32 }
+
+/// Where an arm's hinge is sideways so that, closed, the arm passes just outside the hull.
+priv fn hinge_x(reach: f32) -> f32 { math.clamp_f32(44.0f32 - (reach - 40.0f32) * 0.0874887f32, 14.0f32, 42.0f32) }
+
+/// When (as a part of the round) a port crane's trolley is how far out over the sea, and its spreader how far below the boom, in blocks.
+const RIG_ROUND: [[f32; 3]; 10] = [[0.0f32, 16.0f32, 6.0f32], [0.1f32, 16.0f32, 6.0f32], [0.2f32, 16.0f32, 17.0f32], [0.25f32, 16.0f32, 17.0f32], [0.35f32, 16.0f32, 8.0f32],
+    [0.55f32, 3.0f32, 8.0f32], [0.65f32, 3.0f32, 19.0f32], [0.7f32, 3.0f32, 19.0f32], [0.8f32, 3.0f32, 8.0f32], [1.0f32, 16.0f32, 6.0f32]]
+
+/// The same in pixels, and the bit of the box that hangs there: four colours take turns.
+priv fn rig_of(phase: f64) -> (f32, f32, u32) {
+    let round = std.f64.floor(phase)
+    let at = (phase - round).to_f32()
+    let i = 0u64
+    while i < 8 && at > RIG_ROUND[i + 1][0] { i += 1 }
+    let (a, b) = (RIG_ROUND[i], RIG_ROUND[i + 1])
+    let part = smooth_from(at, a[0], b[0])
+    let box = if at >= 0.25f32 && at < 0.7f32 { 4u32 << (round.to_i64() & 3).to_u32() } else { 0u32 }
+    ((a[1] + (b[1] - a[1]) * part) * 16.0f32, (a[2] + (b[2] - a[2]) * part) * 16.0f32, box)
+}
+
+/// A builders' crane's round: how far its arm has turned from where it rests, in degrees, how far out the trolley is and how deep the hook, in blocks.
+/// Deep only where it rests: everywhere else there may be a roof below.
+const TOWER_ROUND: [[f32; 4]; 11] = [[0.0f32, 0.0f32, 10.0f32, 1.5f32], [0.1f32, 0.0f32, 10.0f32, 6.0f32], [0.18f32, 0.0f32, 10.0f32, 6.0f32], [0.28f32, 0.0f32, 10.0f32, 1.5f32],
+    [0.46f32, 115.0f32, 6.0f32, 1.5f32], [0.52f32, 115.0f32, 6.0f32, 2.2f32], [0.6f32, 115.0f32, 6.0f32, 2.2f32], [0.65f32, 115.0f32, 6.0f32, 1.5f32], [0.8f32, 40.0f32, 11.5f32, 1.5f32],
+    [0.95f32, 0.0f32, 10.0f32, 1.5f32], [1.0f32, 0.0f32, 10.0f32, 1.5f32]]
+
+/// Its turn in degrees, trolley and hook in pixels, and the bit of its load.
+priv fn tower_of(phase: f64) -> (f32, f32, f32, u32) {
+    let at = (phase - std.f64.floor(phase)).to_f32()
+    let i = 0u64
+    while i < 9 && at > TOWER_ROUND[i + 1][0] { i += 1 }
+    let (a, b) = (TOWER_ROUND[i], TOWER_ROUND[i + 1])
+    let part = smooth_from(at, a[0], b[0])
+    (a[1] + (b[1] - a[1]) * part, (a[2] + (b[2] - a[2]) * part) * 16.0f32, (a[3] + (b[3] - a[3]) * part) * 16.0f32, if at >= 0.15f32 && at < 0.56f32 { 4u32 } else { 0u32 })
+}
+
+priv fn clock_of(now: f64) -> f32 { (now - std.f64.floor(now / TIME_WRAP) * TIME_WRAP).to_f32() }
+
+/// All that changes of a prop at rest.
+priv fn MachineView.tick_on(mut v: MachineView, k: Known, now: f64) {
+    v.time_t = clock_of(now)
+    v.age_val = std.f64.max(0.0, now - k.since).to_f32()
+    if k.on && k.model.to_u64() < MACHINE_COUNT {
+        v.run = v.age_val
+        if v.age_val >= START_SECONDS { v.state = ST_RUNNING }
+    }
+}
+
+priv fn view_of(lib: MeshLib, p: ic_scene.Prop, k: Known, now: f64) -> MachineView {
+    let v = machine_view()
+    let age = std.f64.max(0.0, now - k.since).to_f32()
+    v.model = k.model
+    v.dim = 0
+    v.x = p.x
+    v.y = p.y
+    v.z = p.z
+    v.light_blk = k.light_blk
+    v.light_sky = k.light_sky
+    v.seed = (k.id % 65521).to_u32()
+    v.time_t = clock_of(now)
+    v.age_val = age
+    // No mesh of ours: an area draws it itself, like the guns on a rack.
+    if k.dull || k.model == u16.MAX { return v }
+    if is_person(k.model) {
+        v.seed = (k.id % 65521 * 7 % 65521).to_u32()
+        v.name_yaw = (p.yaw * -360.0).to_f32()
+        v.motion.flags = p.flags
+        // A person's own: the look, and turns instead of degrees.
+        v.motion.dmg = p.look
+        v.motion.speed = p.spin.to_f32()
+        v.motion.wheel_deg = (p.phase - std.f64.floor(p.phase)).to_f32()
+        v.motion.turret_yaw = ((p.aim_yaw - std.f64.floor(p.aim_yaw + 0.5)) * -360.0).to_f32()
+        v.motion.gun_pitch = ((p.aim_pitch - std.f64.floor(p.aim_pitch + 0.5)) * 360.0).to_f32()
+    } else if k.model.to_u64() < MACHINE_COUNT {
+        let m = k.model.to_u64()
+        v.brand = (p.look & 7u32).to_u8()
+        v.part = ((p.look >> 3u32) & 255u32).to_u8()
+        v.state = if !k.on { ST_IDLE } else if age < START_SECONDS { ST_STARTING } else { ST_RUNNING }
+        v.run = if k.on { age } else { k.ran }
+        v.progress = (p.phase - std.f64.floor(p.phase)).to_f32()
+        v.done = v.progress
+        if v.part != 0u8 || k.on { v.show_made(lib.models[m].ident_id) }
+        v.name_yaw = 180.0f32 - (p.yaw * 360.0).to_f32()
+        // The model's corner is left of the controller and as far behind its front as it is deep.
+        let to_corner = 0.5f32 - lib.models[m].depth_d.to_f32()
+        let corner = qrot(rotq(1u8, v.name_yaw), -0.5f32, 0.0f32, to_corner)
+        v.x += corner[0].to_f64()
+        v.z += corner[2].to_f64()
+    } else if lib.models[k.model.to_u64()].kind == MK_ARMS {
+        let reach = if p.look == 0u32 { PARKED_REACH } else { p.look.to_f32() }
+        v.name_yaw = (p.yaw * -360.0).to_f32()
+        v.far_seen = true
+        v.motion.gun_pitch = if p.look == 0u32 { PARKED_OPEN } else { (p.pitch * 360.0).to_f32() }
+        v.motion.cargo = hinge_x(reach)
+        v.motion.speed = (reach - ARM_HINGE) * 1.0038198f32 + 60.0f32
+        v.motion.flags = MF_FLYING
+    } else if lib.models[k.model.to_u64()].kind == MK_PIECE {
+        let lamp = p.flags & 3u32
+        v.state = if lamp == 0u32 { ST_RUNNING } else if lamp == 1u32 { ST_STARTING } else { ST_BROKEN }
+        v.name_yaw = (p.yaw * -360.0).to_f32()
+        v.flown = if (p.flags & 4u32) != 0u32 { 0u8 } else { 1u8 }
+        v.paint = (p.look << 8u32) | 255u32
+        // The big booster is wider than the clamps' own place.
+        let held = if p.look == 0u32 || p.look > 60u32 { 17.0f32 } else { p.look.to_f32() + 0.6f32 }
+        v.motion.cargo = if held > 30.0f32 { 14.0f32 } else { 0.0f32 }
+        v.motion.speed = held - v.motion.cargo
+        v.motion.gun_pitch = (p.pitch * 152.0 + p.aim_pitch * 360.0).to_f32()
+        let around = p.aim_yaw + p.phase
+        v.motion.turret_yaw = ((around - std.f64.floor(around)) * -360.0).to_f32()
+    } else if lib.models[k.model.to_u64()].kind == MK_REACH {
+        let pose = arm_pose(p.look, k.on, p.phase, now)
+        v.state = if k.on { ST_RUNNING } else { ST_IDLE }
+        v.motion.turret_yaw = pose.turn
+        v.motion.gun_pitch = pose.upper
+        v.motion.steer_deg = pose.fore
+        v.motion.throttle = pose.open
+    } else if lib.models[k.model.to_u64()].kind == MK_RIG {
+        let (out, down, box) = rig_of(p.phase)
+        v.name_yaw = (p.yaw * -360.0).to_f32()
+        v.far_seen = true
+        v.motion.speed = out
+        v.motion.cargo = down
+        v.motion.dmg = box
+        if p.look == 1 {
+            let (turn, along, deep, load) = tower_of(p.phase)
+            v.name_yaw -= turn
+            v.motion.speed = along
+            v.motion.cargo = deep
+            v.motion.dmg = load
+        }
+    } else if lib.models[k.model.to_u64()].kind != MK_THING {
+        v.name_yaw = (p.yaw * -360.0).to_f32()
+        v.pitch = (p.pitch * 360.0).to_f32()
+        v.roll = (p.roll * 360.0).to_f32()
+        v.far_seen = true
+        v.lit = lit_of(p)
+        v.phase = (p.flags & 15u32).to_u8()
+        v.flown = ((p.flags >> 4u32) & 15u32).to_u8()
+        v.ground = k.ground
+        v.state = if k.on { ST_RUNNING } else { ST_IDLE }
+        if k.on { v.light_blk = std.num.max(v.light_blk, 176u8) }
+        v.motion.turret_yaw = (p.aim_yaw * 360.0).to_f32()
+        v.motion.gun_pitch = (p.aim_pitch * 360.0).to_f32()
+        v.motion.wheel_deg = (p.phase * 360.0).to_f32()
+        let stands = lib.models[k.model.to_u64()].kind == MK_LANDER && (v.phase == PH_STANDS || v.phase == PH_DOWN)
+        v.motion.flags = if stands { 0u32 } else { MF_FLYING }
+    } else {
+        v.state = if (p.flags & (MF_ENGINE | MF_WRECK)) != 0u32 { ST_RUNNING } else { ST_IDLE }
+        v.name_yaw = (p.yaw * -360.0).to_f32()
+        v.pitch = (p.pitch * 360.0).to_f32()
+        v.roll = (p.roll * 360.0).to_f32()
+        let turned = ((p.phase - std.f64.floor(p.phase / 1024.0) * 1024.0) * 360.0).to_f32()
+        v.ground = k.ground
+        v.motion.flags = p.flags & 0xFFFFu32
+        v.motion.dmg = (p.flags >> 16u32) & 0xFFu32
+        v.motion.speed = p.spin.to_f32()
+        v.motion.wheel_deg = turned
+        v.motion.rotor_deg = turned
+        v.motion.rotor_spool = std.f32.min(1.0f32, std.f32.abs(p.spin.to_f32()) * 0.25f32)
+        v.motion.turret_yaw = (p.aim_yaw * 360.0).to_f32()
+        v.motion.gun_pitch = (p.aim_pitch * 360.0).to_f32()
+        v.motion.cargo = (p.look & 15u32).to_f32()
+        v.motion.gun_fire = if (p.flags & MF_FIRE) != 0u32 { 1.0f32 } else { 0.0f32 }
+        v.motion.gear = if (p.flags & MF_FLYING) != 0u32 { 0.0f32 } else { 1.0f32 }
+    }
+    v
+}

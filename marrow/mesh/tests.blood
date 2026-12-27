@@ -1,0 +1,1229 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// These read the packed models that ship with the mod. What can be checked on a model alone (floating
+// parts, faces in the same place, parts moving through walls) is checked when it is built: tools/mesh/audit.py.
+
+/// All models, with mesh ids handed out as Marrow would, and the class of the part behind each id.
+priv struct Shown { lib: MeshLib, classes: Vec<u8>, triangles: Vec<u64> }
+
+priv fn packed_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inside = "ic/mod/assets/indcomplex/data/mesh/$name"
+    let out = inflated(std.sys.Fs.read(if std.sys.Fs.exists(inside)? { inside } else { "../../../$inside" })?)
+    assert out.len() > 0
+    out
+}
+
+priv fn shown() -> Shown needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Shown { lib: MeshLib.new(), classes: [255u8], triangles: [0] }
+    for i in 0..8u64 {
+        s.classes.push(254u8)
+        s.triangles.push(2)
+        s.lib.fx_meshes[i] = i.to_u32() + 1
+    }
+    for m in 0..s.lib.models.len() {
+        let raw = packed_file("${s.lib.models[m].file}.bin")?
+        let packed = Model.read(mut s.lib.models[m], raw)
+        let ids: Vec<u32> = []
+        for k in 0..packed.len() + 1 {
+            let empty = k < packed.len() && packed[k].indices == 0
+            ids.push(if empty { 0u32 } else { s.classes.len().to_u32() })
+            if !empty {
+                s.classes.push(s.lib.models[m].draw_parts[k / 2].class)
+                s.triangles.push(if k < packed.len() { packed[k].indices / 3 } else { 2 })
+            }
+        }
+        ids.push(0u32)
+        Model.set_meshes(mut s.lib.models[m], ids)
+    }
+    s
+}
+
+priv fn model_no(lib: MeshLib, name: str) -> u16 { lib.model_map.lookup_str(name) ?? u16.MAX }
+
+priv fn running(model: u16) -> MachineView {
+    let v = machine_view()
+    v.model = model
+    v.state = ST_RUNNING
+    v.time_t = 2.3f32
+    v.age_val = 4.0f32
+    v.run = 8.0f32
+    v.progress = 0.4f32
+    v
+}
+
+/// Looks north to the origin from `back` blocks away.
+priv fn from_afar(back: f64) -> View {
+    let v = View.default()
+    v.cam_y = 2.0f64
+    v.cam_z = -back
+    v.max_dist = 300.0f32
+    v
+}
+
+priv fn drawn(lib: MeshLib, machine: MachineView, view: View) -> Vec<DrawItem> {
+    let out: Vec<DrawItem> = []
+    let n = draw_frame(lib, [machine], [], view, { item => out.push(item) })
+    assert n.to_u64() == out.len()
+    out
+}
+
+priv fn count_class(s: Shown, items: [DrawItem], class: u8) -> u64 {
+    let n: u64 = 0
+    for item in items { if s.classes[item.mesh.to_u64()] == class { n += 1 } }
+    n
+}
+
+test "every packed model reads back whole" {
+    provide { std.sys.SystemFs } {
+        let lib = MeshLib.new()
+        assert lib.models.len() == MACHINE_COUNT + THING_COUNT
+        for m in 0..lib.models.len() {
+            let raw = packed_file("${lib.models[m].file}.bin")?
+            let packed = Model.read(mut lib.models[m], raw)
+            assert packed.len() > 0 && packed.len() + 2 == lib.models[m].draw_parts.len() * 2
+            assert lib.models[m].scale > 0.0f32 && lib.models[m].radius > 0.0f32
+            assert lib.models[m].far_part.to_u64() < lib.models[m].draw_parts.len()
+            for c in lib.models[m].channels { assert c.joint_j.to_u64() < lib.models[m].joints.len() && c.kind <= CH_LINK }
+            for i in 0..lib.models[m].joints.len() {
+                let parent = lib.models[m].joints[i].parent.to_u64()
+                assert parent == 255 || parent < i
+            }
+            // Places are kept in 32767 steps up to the model's farthest corner.
+            let step = 0.012f32
+            for a in 0..3u64 { step = std.f32.max(step, 0.01f32 + (lib.models[m].max_p[a] - lib.models[m].min_p[a]) / 32767.0f32) }
+            let end: u64 = 0
+            for p in packed {
+                let g = unpack(raw, p)
+                assert g.verts.len() == p.verts * 32 && g.indices.len() % 3 == 0
+                for i in g.indices { assert i.to_u64() < p.verts }
+                for k in 0..p.verts {
+                    let .Some(v) = mesh.read_vertex32_le(g.verts, k * 32) else { assert false; return }
+                    for a in 0..3u64 { assert v.pos[a] > lib.models[m].min_p[a] - step && v.pos[a] < lib.models[m].max_p[a] + step }
+                }
+                end = p.at + p.verts * 12 + p.indices * 2
+            }
+            assert end == raw.len()
+        }
+    }
+}
+
+test "a damaged file gives a model without parts, not a crash" {
+    provide { std.sys.SystemFs } {
+        let raw = packed_file("cnc_mill.bin")?
+        let lib = MeshLib.new()
+        let m = model_no(lib, "cnc_mill").to_u64()
+        for len in [0u64, 3, 47, 48, 400, raw.len() / 2, raw.len() - 1] {
+            assert Model.read(mut lib.models[m], raw[0..len]).len() == 0
+            assert lib.models[m].loaded && lib.models[m].draw_parts.len() == 0
+        }
+        assert atlas_size(raw) is .None
+        assert drawn(lib, running(m.to_u16()), from_afar(8.0)).len() == 0
+    }
+}
+
+test "the atlas has one page for each brightness" {
+    provide { std.sys.SystemFs } {
+        let raw = packed_file("atlas.bin")?
+        let .Some((w, h)) = atlas_size(raw) else { assert false; return }
+        assert w == 1024 && h == 2048 && 512 % ATLAS_STRIP == 0
+        let bright = atlas_rows(raw, 0, 4)
+        let dim = atlas_rows(raw, 3 * 512, 4)
+        assert bright.len() == 4 * 1024 * 4 && dim.len() == bright.len()
+        let lit: u64 = 0
+        let dark: u64 = 0
+        for i in 0..4096u64 {
+            lit += bright[i * 4].to_u64()
+            dark += dim[i * 4].to_u64()
+        }
+        assert dark * 2 < lit + lit / 10
+    }
+}
+
+test "machines move with their state and repeat exactly" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let lathe = running(model_no(s.lib, "manual_lathe"))
+        let later = lathe
+        later.time_t += 0.4f32
+        later.run += 0.4f32
+        let a = drawn(s.lib, lathe, from_afar(6.0))
+        let b = drawn(s.lib, lathe, from_afar(6.0))
+        let c = drawn(s.lib, later, from_afar(6.0))
+        let moved = false
+        for i in 0..a.len() {
+            assert a[i].quat_q.x == b[i].quat_q.x && a[i].x == b[i].x
+            if a[i].quat_q.x != c[i].quat_q.x || a[i].quat_q.w != c[i].quat_q.w { moved = true }
+        }
+        assert moved
+        // The oven's door stands open while idle and is shut while it works.
+        let oven = s.lib.models[model_no(s.lib, "heat_treat_oven").to_u64()]
+        let pose = PoseBuf.new()
+        for c in oven.channels {
+            if c.kind != CH_DOOR { continue }
+            sample_pose(mut pose, oven, ST_IDLE, 1.0f32, 3.0f32, 4.0f32, 0.2f32, Motion.default())
+            assert std.f32.abs(pose.name_wq[c.joint_j.to_u64()].w) < 0.99f32
+            sample_pose(mut pose, oven, ST_RUNNING, 1.0f32, 3.0f32, 4.0f32, 0.2f32, Motion.default())
+            assert std.f32.abs(pose.name_wq[c.joint_j.to_u64()].w) > 0.999f32
+        }
+    }
+}
+
+test "an arm's elbow stays as far from its shoulder as it is long" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let pose = PoseBuf.new()
+        let arms: u64 = 0
+        for model in s.lib.models {
+            for c in model.channels {
+                if c.kind != CH_IK2 { continue }
+                arms += 1
+                sample_pose(mut pose, model, ST_RUNNING, 2.0f32, 3.0f32, 6.0f32, 0.5f32, Motion.default())
+                let ends: [[f32; 3]; 2] = [[0.0f32; 3]; 2]
+                for i in 0..2u64 {
+                    let joint = if i == 0 { c.name_j2.to_u64() } else { c.name_j3.to_u64() }
+                    let p = model.joints[joint].pivot
+                    let r = qrot(pose.name_wq[joint], p[0], p[1], p[2])
+                    for a in 0..3u64 { ends[i][a] = r[a] + pose.name_wt[joint][a] }
+                }
+                let sum = 0.0f32
+                for a in 0..3u64 { sum += (ends[1][a] - ends[0][a]) * (ends[1][a] - ends[0][a]) }
+                assert std.f32.abs(std.f32.sqrt(sum) - c.array_a[0] / 16.0f32) < 0.002f32
+            }
+        }
+        assert arms >= 3
+    }
+}
+
+test "what is behind the camera, too far or in another dimension is not drawn" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let lathe = running(model_no(s.lib, "manual_lathe"))
+        lathe.brand = 2u8
+        let near = drawn(s.lib, lathe, from_afar(6.0))
+        assert near.len() > 3
+        let painted: u64 = 0
+        for item in near { if item.tint == BRAND_BODY[2] || item.tint == BRAND_ACCENT[2] { painted += 1 } }
+        assert painted >= 2
+        assert count_class(s, near, DC_FAR) == 0 && count_class(s, near, DC_SHADOW) == 1
+        assert drawn(s.lib, lathe, from_afar(-6.0)).len() == 0
+        assert drawn(s.lib, lathe, from_afar(400.0)).len() == 0
+        let away = lathe
+        away.dim = 1
+        assert drawn(s.lib, away, from_afar(6.0)).len() == 0
+    }
+}
+
+test "far away a model is one mesh of few triangles" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let wrong = ""
+        for m in 0..s.lib.models.len() {
+            let v = running(m.to_u16())
+            v.far_seen = s.lib.models[m].kind != MK_THING && s.lib.models[m].kind != MK_PIECE
+            let view = from_afar(if v.far_seen { 2000.0 } else { std.num.max(110.0, s.lib.models[m].far_dist.to_f64() + 1.0) + s.lib.models[m].radius.to_f64() })
+            let far = drawn(s.lib, v, view)
+            if far.len() != 1 || (far[0].flags & DI_FAR_LOD) == 0u16 {
+                wrong = "$wrong ${s.lib.models[m].ident_id}: ${far.len()} parts;"
+                continue
+            }
+            let near: u64 = 0
+            for part in s.lib.models[m].draw_parts { if part.class != DC_FAR { near += s.triangles[part.mesh_hi.to_u64()] } }
+            let few = s.triangles[far[0].mesh.to_u64()]
+            if few > std.num.max(600u64, near / 2) { wrong = "$wrong ${s.lib.models[m].ident_id}: $few triangles of $near;" }
+        }
+        assert wrong == ""
+    }
+}
+
+test "far away a machine shows what it makes, an empty one nothing" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        for (name, most) in [("aircraft_final_assembly_jig", 5u8), ("vehicle_assembly_line", 10u8), ("munitions_assembly_cell", 8u8)] {
+            let m = model_no(s.lib, name)
+            let v = running(m)
+            let view = from_afar(110.0 + s.lib.models[m.to_u64()].radius.to_f64())
+            for n in 1..most.to_u64() + 1 {
+                v.flown = n.to_u8()
+                v.progress = 0.5f32
+                let far = drawn(s.lib, v, view)
+                assert far.len() == 2 && far[0].mesh != far[1].mesh && s.triangles[far[1].mesh.to_u64()] > 20
+                v.progress = 0.0f32
+                assert drawn(s.lib, v, view).len() == 1
+            }
+        }
+    }
+}
+
+test "the model of the nearest thing is opened first, and none twice" {
+    let lib = MeshLib.new()
+    let views: Vec<MachineView> = []
+    for i in 0..4u64 {
+        let v = machine_view()
+        v.model = (i % 3).to_u16()
+        v.x = 40.0 - i.to_f64() * 10.0
+        views.push(v)
+    }
+    let people = machine_view()
+    people.model = u16.MAX
+    views.push(people)
+    assert nearest_missing(lib, views, [0.0, 0.0, 0.0]) == .Some(0)
+    let _ = Model.read(mut lib.models[0], [])
+    assert nearest_missing(lib, views, [0.0, 0.0, 0.0]) == .Some(2)
+    assert nearest_missing(lib, views, [30.0, 0.0, 0.0]) == .Some(1)
+    for i in 1..3u64 { let _ = Model.read(mut lib.models[i], []) }
+    assert nearest_missing(lib, views, [0.0, 0.0, 0.0]) is .None
+    assert inflated([1u8, 2u8]).len() == 0 && inflated([4u8, 0u8, 0u8, 0u8, 255u8, 255u8]).len() == 0
+}
+
+test "one status lamp is lit, and the inside only while working" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let v = running(model_no(s.lib, "cnc_mill"))
+        let cases: [(u8, f32, u8, u64); 9] = [
+            (ST_IDLE, 0.2f32, DC_LAMP_AMBER, 0), (ST_STARTING, 0.0f32, DC_LAMP_AMBER, 1), (ST_STARTING, 0.3f32, 255u8, 1),
+            (ST_RUNNING, 0.2f32, DC_LAMP_GREEN, 1), (ST_CHANGING, 0.0f32, DC_LAMP_AMBER, 1), (ST_FINISHED, 0.1f32, DC_LAMP_GREEN, 1),
+            (ST_FINISHED, 0.6f32, 255u8, 1), (ST_BROKEN, 0.1f32, DC_LAMP_RED, 0), (ST_NO_POWER, 0.0f32, DC_LAMP_RED, 0),
+        ]
+        for c in cases {
+            v.state = c.0
+            v.time_t = c.1
+            let items = drawn(s.lib, v, from_afar(10.0))
+            let lamps: u64 = 0
+            for lamp in [DC_LAMP_GREEN, DC_LAMP_AMBER, DC_LAMP_RED] {
+                let n = count_class(s, items, lamp)
+                assert n == 0 || lamp == c.2
+                lamps += n
+            }
+            assert lamps == (if c.2 == 255u8 { 0u64 } else { 1u64 })
+            assert (count_class(s, items, DC_INSIDE) > 0) == (c.3 == 1)
+        }
+    }
+}
+
+test "fire burns only while working" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let burning: u64 = 0
+        for m in 0..MACHINE_COUNT {
+            let v = running(m.to_u16())
+            let hot: u64 = 0
+            for item in drawn(s.lib, v, from_afar(12.0)) {
+                let class = s.classes[item.mesh.to_u64()]
+                if (class == DC_ACTIVE || class == DC_HOT) && item.emissive >= 200u8 { hot += 1 }
+            }
+            if hot > 0 { burning += 1 }
+            v.state = ST_IDLE
+            for item in drawn(s.lib, v, from_afar(12.0)) {
+                let class = s.classes[item.mesh.to_u64()]
+                assert class != DC_ACTIVE && class != 254u8 && !(class == DC_HOT && item.emissive > 64u8)
+            }
+        }
+        assert burning >= 9
+    }
+}
+
+test "vehicle lights, crew, damage, cargo and rotors follow the vehicle" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let car = machine_view()
+        car.model = model_no(s.lib, "car_sedan")
+        let dark = drawn(s.lib, car, from_afar(8.0))
+        assert count_class(s, dark, DC_DRIVER) == 0 && count_class(s, dark, DC_TAIL_OFF) == 1
+        car.motion.flags = MF_DRIVER | MF_BRAKE | MF_REVERSE | MF_HEAD
+        let lit = drawn(s.lib, car, from_afar(8.0))
+        assert count_class(s, lit, DC_DRIVER) == 1 && count_class(s, lit, DC_REVERSE) == 1 && count_class(s, lit, DC_TAIL_OFF) == 0
+        for item in lit {
+            // Red over green over blue: a brake light is red and not see-through.
+            if s.classes[item.mesh.to_u64()] == DC_BRAKE { assert item.tint >> 24 == 255u32 && ((item.tint >> 16) & 255u32) < 80u32 && (item.tint & 255u32) == 255u32 }
+        }
+        let heli = machine_view()
+        heli.model = model_no(s.lib, "helicopter")
+        assert count_class(s, drawn(s.lib, heli, from_afar(8.0)), DC_BLUR) == 0
+        heli.motion.rotor_spool = 1.0f32
+        heli.motion.flags = MF_FLYING
+        let up = drawn(s.lib, heli, from_afar(8.0))
+        assert count_class(s, up, DC_BLUR) >= 1 && count_class(s, up, DC_BLADE) == 0 && count_class(s, up, DC_SHADOW) == 0
+        let ship = machine_view()
+        ship.model = model_no(s.lib, "cargo_freighter")
+        let empty = drawn(s.lib, ship, from_afar(8.0)).len()
+        ship.motion.cargo = 4.0f32
+        assert drawn(s.lib, ship, from_afar(8.0)).len() == empty + 4
+        let tank = machine_view()
+        tank.model = model_no(s.lib, "tank")
+        tank.state = ST_RUNNING
+        let quiet = drawn(s.lib, tank, from_afar(8.0))
+        assert count_class(s, quiet, 254u8) == 0 && count_class(s, quiet, DC_GUNFIRE) == 0
+        tank.motion.flags = MF_ENGINE
+        tank.motion.gun_fire = 1.0f32
+        let loud = drawn(s.lib, tank, from_afar(8.0))
+        assert count_class(s, loud, 254u8) > 0 && count_class(s, loud, DC_GUNFIRE) == 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_frame(lib: MeshLib, machines: [MachineView], view: View, mut out: Vec<DrawItem>) {
+    out.clear()
+    let _n: u32 = draw_frame(lib, machines, [], view, { item => out.push(item) })
+}
+
+/// 300 machines in a grid in front of the camera, 1,700 out of sight.
+priv fn hall() -> Vec<MachineView> {
+    let machines: Vec<MachineView> = []
+    for i in 0..2000u64 {
+        let v = running((i % MACHINE_COUNT).to_u16())
+        v.x = if i < 300 { (i % 30).to_f64() * 2.0 - 30.0 } else { (i % 50).to_f64() * 40.0 - 1000.0 }
+        v.z = if i < 300 { 8.0 + (i / 30).to_f64() * 3.0 } else { 400.0 + (i / 50).to_f64() * 40.0 }
+        v.time_t += i.to_f32() * 0.01f32
+        v.seed = i.to_u32()
+        machines.push(v)
+    }
+    machines
+}
+
+priv fn hall_view() -> View {
+    let view = View.default()
+    view.cam_y = 4.0
+    view.max_dist = 80.0f32
+    view
+}
+
+test "a frame of 2000 machines draws little and allocates nothing" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let out = Vec.with_capacity<DrawItem>(20000)
+        budget_frame(s.lib, hall(), hall_view(), mut out)
+        assert out.len() > 300 && out.len() < 2600
+    }
+}
+
+test "a crowd that does not fit keeps what is near" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let machines: Vec<MachineView> = []
+        // The farthest come first in the list.
+        for i in 0..2500u64 {
+            let v = running(model_no(s.lib, "cnc_mill"))
+            v.x = (i % 25).to_f64() * 2.0 - 24.0
+            v.z = 210.0 - (i / 25).to_f64() * 2.0
+            machines.push(v)
+        }
+        let view = from_afar(0.0)
+        view.lod_dist = 1000.0f32
+        view.far_lod_dist = 1000.0f32
+        for m in 0..s.lib.models.len() { s.lib.models[m].far_dist = 1000.0f32 }
+        let order: Vec<u32> = []
+        nearest_first(machines, view, mut order)
+        let whole: f32 = 0.0f32
+        let nearest_far: f32 = 1000.0f32
+        let n = draw_frame(s.lib, machines, order, view, { item =>
+            if (item.flags & DI_FAR_LOD) != 0u16 { nearest_far = std.f32.min(nearest_far, item.z) } else { whole = std.f32.max(whole, item.z) }
+        })
+        assert n >= SOFT_INSTANCE_CAP && n <= HARD_INSTANCE_CAP && n.to_u64() < MOST_PARTS
+        assert nearest_far < 1000.0f32 && whole < nearest_far + 8.0f32
+    }
+}
+
+test "parts that do not fit are the farthest ones, and the first stay" {
+    let items: Vec<DrawItem> = []
+    for i in 0..1000u64 { items.push(DrawItem { mesh: 1u32, x: 0.0f32, y: 0.0f32, z: (999 - i).to_f32() * 0.25f32, quat_q: anim.quat_identity(), scale: 1.0f32, tint: 0u32, light_blk: 0u8, light_sky: 0u8, emissive: 0u8, flags: 0u16 }) }
+    cut_far(mut items, 0, 2000)
+    assert items.len() == 1000
+    cut_far(mut items, 2, 300)
+    assert items.len() == 300 && items[0].z > 249.0f32 && items[1].z > 249.0f32
+    for i in 2..300u64 { assert items[i].z < 76.0f32 }
+    // Room for 700 kinds of meshes, the bones and 20 KiB of others.
+    assert MOST_PARTS * 112 + 700 * 168 + 12288 + 20480 <= 1048576
+}
+
+priv fn staged(props: [(u64, ic_scene.Prop)], tick: u64, mut scene: ic_scene.Scene, mut stage: ic_scene.Stage) {
+    for p in props { scene.put(p.0, p.1) }
+    while scene.packet(1u32, tick, 0, 0.0, 64.0, 0.0) { assert stage.take(scene.out, tick.to_f64() * 0.05) }
+}
+
+test "a machine's model covers exactly the blocks the machine stands on" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        for m in 0..MACHINE_COUNT {
+            let model = s.lib.models[m]
+            for face in 0..4u8 {
+                let scene = ic_scene.Scene.new()
+                let stage = ic_scene.Stage.new()
+                staged([(1, ic_scene.Prop { model: ic_scene.model_key(model.ident_id), x: 10.5, y: 64.0, z: 20.5, yaw: face.to_f64() / 4.0 })], 1, mut scene, mut stage)
+                let cast = Cast.new(s.lib)
+                cast.follow(s.lib, stage, 1.0)
+                let v = cast.views[0]
+                assert v.model.to_u64() == m
+                // The middles of the footprint's first and last block, as ic_work.cell_pos places them.
+                let right: [(f64, f64); 4] = [(-1.0, 0.0), (0.0, -1.0), (1.0, 0.0), (0.0, 1.0)]
+                let back: [(f64, f64); 4] = [(0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)]
+                let r = right[face.to_u64()]
+                let b = back[face.to_u64()]
+                let w = model.w.to_f64() - 1.0
+                let d = model.depth_d.to_f64() - 1.0
+                let front = qrot(rotq(1u8, v.name_yaw), 0.5f32, 0.0f32, model.depth_d.to_f32() - 0.5f32)
+                let last = qrot(rotq(1u8, v.name_yaw), model.w.to_f32() - 0.5f32, 0.0f32, 0.5f32)
+                assert std.f64.abs(v.x + front[0].to_f64() - 10.5) < 0.001 && std.f64.abs(v.z + front[2].to_f64() - 20.5) < 0.001
+                assert std.f64.abs(v.x + last[0].to_f64() - (10.5 + r.0 * w + b.0 * d)) < 0.001
+                assert std.f64.abs(v.z + last[2].to_f64() - (20.5 + r.1 * w + b.1 * d)) < 0.001
+            }
+        }
+    }
+}
+
+test "props keep their light and their clock when others come and go" {
+    let lib = MeshLib.new()
+    let key = ic_scene.model_key("cnc_mill")
+    let scene = ic_scene.Scene.new()
+    let stage = ic_scene.Stage.new()
+    let off = ic_scene.Prop { model: key, y: 64.0 }
+    staged([(1, off), (2, off), (3, off)], 1, mut scene, mut stage)
+    let cast = Cast.new(lib)
+    cast.follow(lib, stage, 0.05)
+    cast.set_light(2, 50u8, 60u8)
+    let third = stage.id(2)
+    staged([(third, ic_scene.Prop { flags: 1, spin: 0.5, ..off })], 2, mut scene, mut stage)
+    cast.follow(lib, stage, 0.1)
+    assert cast.views[2].state == ST_STARTING && cast.views[2].light_blk == 50u8
+    scene.remove(stage.id(0))
+    staged([(9, off)], 4, mut scene, mut stage)
+    cast.follow(lib, stage, 3.1)
+    assert cast.views.len() == 3
+    let .Some(at) = stage.find(third) else { assert false; return }
+    assert cast.views[at].state == ST_RUNNING && cast.views[at].light_sky == 60u8 && std.f32.abs(cast.views[at].run - 3.0f32) < 0.01f32
+    staged([(third, off)], 6, mut scene, mut stage)
+    cast.follow(lib, stage, 4.1)
+    assert cast.views[at].state == ST_IDLE && std.f32.abs(cast.views[at].run - 4.0f32) < 0.01f32
+    cast.follow(lib, stage, 5.1)
+    assert std.f32.abs(cast.views[at].run - 4.0f32) < 0.01f32 && std.f32.abs(cast.views[at].age_val - 1.0f32) < 0.01f32
+}
+
+test "a prop at rest looks the same as one made anew each frame" {
+    let lib = MeshLib.new()
+    let scene = ic_scene.Scene.new()
+    let stage = ic_scene.Stage.new()
+    let names: [str; 7] = ["cnc_mill", "tank", "person", "car_sedan", "robot_arm", "container_ship", "argosy_ship"]
+    let props: Vec<(u64, ic_scene.Prop)> = []
+    for i in 0..names.len() {
+        props.push((i + 1, ic_scene.Prop { model: ic_scene.model_key(names[i]), x: i.to_f64() * 9.0, y: 64.0, yaw: 0.2, flags: 1, look: 2, phase: 0.3, aim_yaw: 0.1 }))
+    }
+    staged(props, 1, mut scene, mut stage)
+    let quick = Cast.new(lib)
+    let slow = Cast.new(lib)
+    for step in 1..90u64 {
+        let now = 0.05 + step.to_f64() * 0.05
+        if step == 30 { staged([(2, ic_scene.Prop { x: 12.0, yaw: 0.4, ..props[1].1 }), (1, ic_scene.Prop { flags: 0, ..props[0].1 })], 31, mut scene, mut stage) }
+        if step == 50 { quick.set_light(1, 90u8, 30u8); slow.set_light(1, 90u8, 30u8) }
+        if step == 60 { scene.remove(3); staged([(9, props[4].1)], 61, mut scene, mut stage) }
+        // For a while the client knows better where one of them aims.
+        if step >= 70 && step < 80 { stage.show(stage.id(1), ic_scene.Prop { aim_yaw: step.to_f64() * 0.01, ..stage.at(1, now) }) }
+        if step == 80 { stage.as_told() }
+        for i in 0..slow.known.len() { slow.known[i].word = 0 }
+        quick.follow(lib, stage, now)
+        slow.follow(lib, stage, now)
+        assert quick.views.len() == slow.views.len()
+        for i in 0..slow.views.len() {
+            let (a, b) = (quick.views[i], slow.views[i])
+            assert a.model == b.model && a.x == b.x && a.z == b.z && a.name_yaw == b.name_yaw && a.state == b.state
+            assert a.time_t == b.time_t && a.age_val == b.age_val && a.run == b.run && a.progress == b.progress
+            assert a.light_blk == b.light_blk && a.light_sky == b.light_sky && a.paint == b.paint && a.seed == b.seed
+            assert a.motion.turret_yaw == b.motion.turret_yaw && a.motion.steer_deg == b.motion.steer_deg && a.motion.dmg == b.motion.dmg && a.motion.flags == b.motion.flags
+        }
+    }
+    let rest: u64 = 0
+    for k in quick.known { if k.word != 0 { rest += 1 } }
+    assert rest == stage.len() - 2
+}
+
+test "a prop that has no mesh is let through and breaks nothing" {
+    let lib = MeshLib.new()
+    let scene = ic_scene.Scene.new()
+    let stage = ic_scene.Stage.new()
+    staged([(1, ic_scene.Prop { model: ic_scene.model_key("rack_item"), look: 3, y: 64.0 }), (2, ic_scene.Prop { model: ic_scene.model_key("cnc_mill"), y: 64.0 })], 1, mut scene, mut stage)
+    let cast = Cast.new(lib)
+    cast.follow(lib, stage, 0.05)
+    assert cast.views.len() == 2
+}
+
+test "a car has its paint and steers the way it turns" {
+    let lib = MeshLib.new()
+    let scene = ic_scene.Scene.new()
+    let stage = ic_scene.Stage.new()
+    let cast = Cast.new(lib)
+    let car = ic_scene.Prop { model: ic_scene.model_key("car_sedan"), look: 9, y: 64.0, spin: 3.0 }
+    let bike = ic_scene.Prop { model: ic_scene.model_key("motorcycle"), y: 64.0 }
+    for t in 1..40u64 {
+        staged([(1, ic_scene.Prop { yaw: t.to_f64() * 0.005, ..car }), (2, bike), (3, ic_scene.Prop { look: 15, ..bike })], t, mut scene, mut stage)
+        cast.follow(lib, stage, t.to_f64() * 0.05)
+    }
+    // A tenth of a turn a second at three turns of its wheels: about fifteen degrees, the way the model itself turns.
+    let v = cast.views[0]
+    assert v.motion.steer_deg < -12.0f32 && v.motion.steer_deg > -17.0f32 && v.name_yaw < 0.0f32
+    assert v.paint == 0x2A5FA8FFu32 && cast.views[1].paint == 0xB02028FFu32 && cast.views[2].paint == 0xB02E26FFu32
+}
+
+test "a helicopter has stripes in its nation's colour, and its own without one" {
+    let lib = MeshLib.new()
+    let scene = ic_scene.Scene.new()
+    let stage = ic_scene.Stage.new()
+    let cast = Cast.new(lib)
+    let red = ic_scene.Prop { model: ic_scene.model_key("attack_helicopter"), y: 64.0 }
+    let dark = ic_scene.Prop { model: ic_scene.model_key("transport_helicopter"), y: 64.0 }
+    let civil = ic_scene.Prop { model: ic_scene.model_key("helicopter"), y: 64.0 }
+    staged([(1, red), (2, ic_scene.Prop { look: 0x2A5FA8, ..red }), (3, dark), (4, ic_scene.Prop { look: 0x2A5FA8, ..dark }), (5, civil)], 1, mut scene, mut stage)
+    cast.follow(lib, stage, 0.05)
+    assert cast.views[0].paint == 0xB03028FFu32 && cast.views[1].paint == 0x2A5FA8FFu32
+    assert cast.views[2].paint == 0x3A4026FFu32 && cast.views[3].paint == 0x2A5FA8FFu32 && cast.views[4].paint == 0x2F6DB5FFu32
+}
+
+/// Every way to stand and walk, with a long gun, a pistol and nothing.
+priv fn each_mood(check: (Mood) -> ()) {
+    for act in 0..12u32 { for gait in 0..3u64 { for gun in 0..3u8 { for k in 0..24u64 {
+        check(Mood { act: act, walking: gait > 0, run: if gait == 2 { 1.0f32 } else { 0.0f32 }, phase: k.to_f32() / 24.0f32, time_t: k.to_f32() * 0.37f32,
+            seed: k.to_u32() * 13u32, look_yaw: 0.0f32, look_pitch: 0.0f32, gun: gun, grip: if gun == 2u8 { [-0.5f32, -1.0f32, 0.1f32] } else { [0.0f32, 2.7f32, 9.5f32] } })
+    } } } }
+}
+
+/// Where a point of the resting body is when a bone has it.
+priv fn moved(b: Bones, bone: u64, p: [f32; 3]) -> [f32; 3] {
+    let out: [f32; 3] = [0.0f32; 3]
+    for r in 0..3u64 {
+        let o = bone * 12 + r * 4
+        out[r] = b.rows[o] * p[0] + b.rows[o + 1] * p[1] + b.rows[o + 2] * p[2] + b.rows[o + 3]
+    }
+    out
+}
+
+test "a person stays in one piece in every stance" {
+    let b = Bones.new()
+    each_mood({ m =>
+        Bones.set_mood(mut b, m, stance(m))
+        for v in b.rows { assert std.f32.is_finite(v) }
+        for bone in 0..BONES {
+            // Unit axes that stand upright on each other: a bone turns but never stretches or mirrors.
+            let o = moved(b, bone, [0.0f32; 3])
+            let x = sub(moved(b, bone, [1.0f32, 0.0f32, 0.0f32]), o)
+            let y = sub(moved(b, bone, [0.0f32, 1.0f32, 0.0f32]), o)
+            let z = sub(moved(b, bone, [0.0f32, 0.0f32, 1.0f32]), o)
+            assert std.f32.abs(dot(x, x) - 1.0f32) < 0.01f32 && std.f32.abs(dot(y, y) - 1.0f32) < 0.01f32
+            assert std.f32.abs(dot(x, y)) < 0.01f32 && dot(cross(x, y), z) > 0.98f32
+        }
+        for side in 0..2u64 {
+            let x = if side == 0 { -1.0f32 } else { 1.0f32 }
+            let elbow: [f32; 3] = [x * 6.0f32, 17.5f32, 0.0f32]
+            let knee: [f32; 3] = [x * 2.0f32, 6.0f32, 0.0f32]
+            let shoulder: [f32; 3] = [x * 6.0f32, 22.0f32, 0.0f32]
+            let hip: [f32; 3] = [x * 2.0f32, 12.0f32, 0.0f32]
+            assert apart(moved(b, ARM_R + side * 2, elbow), moved(b, FORE_R + side * 2, elbow)) < 0.02f32
+            assert apart(moved(b, LEG_R + side * 2, knee), moved(b, LEG_R + 1 + side * 2, knee)) < 0.02f32
+            assert apart(moved(b, ARM_R + side * 2, shoulder), moved(b, CHEST, shoulder)) < 0.02f32
+            assert apart(moved(b, LEG_R + side * 2, hip), moved(b, HIPS, hip)) < 0.02f32
+        }
+    })
+}
+
+test "feet stand on the ground and stay where they stand" {
+    let b = Bones.new()
+    let sole: [f32; 3] = [-2.0f32, 0.0f32, 0.0f32]
+    each_mood({ m =>
+        Bones.set_mood(mut b, m, stance(m))
+        let low: f32 = 99.0f32
+        for side in 0..2u64 { low = std.num.min(low, moved(b, LEG_R + 1 + side * 2, [sole[0] + side.to_f32() * 4.0f32, 0.0f32, 0.0f32])[1]) }
+        let off = m.act == DO_LIE || m.act == DO_DEAD || ((m.act == DO_SIT || m.act == DO_DRIVE) && !m.walking)
+        if !off { assert low > -0.6f32 && low < (if m.run > 0.5f32 { 4.5f32 } else { 1.8f32 }) }
+    })
+    // While a foot is down it goes back exactly as fast as the body goes on.
+    let long = PERSON_STRIDE.to_f32() * 16.0f32 / 0.9375f32
+    let a = step_of(0.1f32, 0.0f32, 1.0f32)
+    let c = step_of(0.5f32, 0.0f32, 1.0f32)
+    assert std.f32.abs((a[2] - c[2]) - long * 0.4f32) < 0.01f32
+}
+
+test "both hands reach a long gun" {
+    let b = Bones.new()
+    each_mood({ m =>
+        Bones.set_mood(mut b, m, stance(m))
+        if m.gun == 1u8 && shows_gun(m) && !m.walking {
+            let right = moved(b, FORE_R, [-6.0f32, 13.0f32, 0.0f32])
+            let left = moved(b, ARM_L + 1, [6.0f32, 13.0f32, 0.0f32])
+            assert apart(right, b.hand.at) < 0.8f32
+            let nearest: f32 = 99.0f32
+            for k in 6..21u64 { nearest = std.num.min(nearest, apart(left, add(b.hand.at, turned(b.hand.q, [0.0f32, m.grip[1], m.grip[2] * k.to_f32() * 0.05f32])))) }
+            assert nearest < 1.0f32
+        }
+    })
+}
+
+test "who works with a pickaxe digs, with a jackhammer drills, and both hands stay on it" {
+    let raw = provide { std.sys.SystemFs } { packed_file("people.bin")? }
+    let .Some(w) = Wardrobe.open(raw) else { return }
+    let folk = Folk.new()
+    folk.wardrobe = move w
+    let b = Bones.new()
+    let cases: [(str, u32); 4] = [("iron_pickaxe", DO_DIG), ("iron_shovel", DO_DIG), ("jackhammer", DO_DRILL), ("carbine", DO_WORK)]
+    for (name, act) in cases {
+        let v = machine_view()
+        v.motion.dmg = person_look("dust_03", "", name, "")
+        v.motion.flags = DO_WORK
+        let highest: f32 = -99.0f32
+        let lowest: f32 = 99.0f32
+        for k in 0..40u64 {
+            v.time_t = k.to_f32() * 0.05f32
+            let m = mood_of(folk.wardrobe, folk.tools, v)
+            assert m.act == act && shows_gun(m) == (act != DO_WORK)
+            if act == DO_WORK { continue }
+            Bones.set_mood(mut b, m, stance(m))
+            assert apart(moved(b, FORE_R, [-6.0f32, 13.0f32, 0.0f32]), b.hand.at) < 0.8f32
+            let left = moved(b, ARM_L + 1, [6.0f32, 13.0f32, 0.0f32])
+            let nearest: f32 = 99.0f32
+            for s in 5..21u64 { nearest = std.num.min(nearest, apart(left, add(b.hand.at, turned(b.hand.q, [m.grip[0], m.grip[1], m.grip[2] * s.to_f32() * 0.05f32])))) }
+            assert nearest < 0.8f32
+            let tip = add(b.hand.at, turned(b.hand.q, [if act == DO_DRILL { 3.0f32 } else { 0.0f32 }, 0.0f32, if act == DO_DRILL { 16.2f32 } else { 9.5f32 }]))
+            highest = std.num.max(highest, tip[1])
+            lowest = std.num.min(lowest, tip[1])
+        }
+        // A pick goes from over the head down before the feet; a jackhammer stays on the ground.
+        if act == DO_DIG { assert highest > 31.0f32 && lowest < 10.0f32 }
+        if act == DO_DRILL { assert highest < 2.0f32 && lowest > -2.0f32 }
+        // On the way they have it in hand, with a load they do not.
+        v.motion.speed = 1.0f32
+        v.motion.flags = DO_STAND
+        assert shows_gun(mood_of(folk.wardrobe, folk.tools, v))
+        v.motion.flags = DO_CARRY
+        assert !shows_gun(mood_of(folk.wardrobe, folk.tools, v))
+    }
+    assert folk.ore < folk.wardrobe.shapes.len() && folk.ore > SH_GUN
+}
+
+test "every skin, outfit, gun and armor is in the file and by its name" {
+    let raw = provide { std.sys.SystemFs } { packed_file("people.bin")? }
+    let .Some(w) = Wardrobe.open(raw) else { return }
+    assert w.skins == 223 && w.outfits == 197 && w.shapes.len() == 36
+    assert person_look("brinehold_01", "", "", "") == 0u32
+    assert person_look("dust_03", "nobody", "carbine", "exo") == person_look("dust_03", "", "carbine", "exo")
+    assert armor_of(person_look("spawn_01", "", "", "exo")) == 4 && armor_sheet(with_camo(person_look("spawn_01", "", "", "tactical"), 2u32)) == 5 && armor_sheet(person_look("spawn_01", "", "", "space")) == 10
+    let folk = Folk.new()
+    folk.wardrobe = move w
+    // A page holds 64; a skin worn again is not painted again.
+    let first = Folk.dress(mut folk, person_look("dust_03", "worker_dust", "", ""), 1.0, true)
+    assert folk.sewn
+    folk.sewn = false
+    assert Folk.dress(mut folk, person_look("dust_03", "worker_dust", "smg", "eod"), 2.0, true) == first && !folk.sewn
+    let painted: u64 = 0
+    for i in 0..4096u64 { if folk.table[i * 4 + 3] == 255u8 { painted += 1 } }
+    assert painted > 1500
+    // Nobody is seen in the magenta that marks bare skin in an outfit.
+    let bare = Folk.new()
+    bare.wardrobe = move folk.wardrobe
+    for n in 0..197u32 {
+        let _ = Folk.dress(mut bare, n | ((n + 1u32) << 9u32), 1.0 + n.to_f64(), true)
+        for i in 0..4096u64 { assert bare.table[i * 4 + 3] == 0u8 || bare.table[i * 4] <= 120u8 || bare.table[i * 4 + 1] >= 20u8 || bare.table[i * 4 + 2] <= 120u8 }
+    }
+    folk.wardrobe = move bare.wardrobe
+    let last: u64 = 0
+    for i in 0..300u32 { last = std.num.max(last, Folk.dress(mut folk, i % 223u32 | ((i % 197u32) << 9u32), 3.0 + i.to_f64(), true).0) }
+    assert last == 3
+    for s in folk.wardrobe.shapes {
+        for i in s.indices { assert i.to_u64() < s.corners.len() }
+        for c in s.corners { assert c.bone.to_u64() < BONES && c.second.to_u64() < BONES }
+    }
+}
+
+/// Where a spot of a joint is, in pixels.
+priv fn spot(p: PoseBuf, m: Model, joint: u64, x: f32, y: f32, z: f32) -> [f32; 3] {
+    let at = spot_on(p, joint, [x / 16.0f32, y / 16.0f32, z / 16.0f32 * p.long[joint]])
+    [at[0] * 16.0f32, at[1] * 16.0f32, at[2] * 16.0f32]
+}
+
+priv fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) < by }
+
+test "a rocket's legs come down to where they stand, and their struts stretch along" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        for (name, foot, first) in [("cricket", 38.0f32, 45.0f32), ("heron_booster", 80.0f32, 0.0f32)] {
+            let m = s.lib.models[model_no(s.lib, name).to_u64()]
+            assert m.kind == MK_ROCKET
+            // side, leg, foot, ram and rod follow the root.
+            let pose = PoseBuf.new()
+            let motion = Motion.default()
+            motion.turret_yaw = 90.0f32
+            sample_pose(mut pose, m, ST_IDLE, 0.0f32, 0.0f32, 0.0f32, 0.0f32, motion)
+            let pad = m.joints[3].pivot
+            let at = spot(pose, m, 3, pad[0] * 16.0f32, pad[1] * 16.0f32, pad[2] * 16.0f32)
+            let a = first * DEG2RAD
+            assert close(at[1], -16.0f32, 0.1f32) && close(at[0], std.f32.sin(a) * (foot + 0.9f32), 1.0f32) && close(at[2], std.f32.cos(a) * (foot + 0.9f32), 1.0f32)
+            let down = pose.long[4]
+            motion.turret_yaw = 0.0f32
+            sample_pose(mut pose, m, ST_IDLE, 0.0f32, 0.0f32, 0.0f32, 0.0f32, motion)
+            let up = spot(pose, m, 3, pad[0] * 16.0f32, pad[1] * 16.0f32, pad[2] * 16.0f32)
+            assert up[1] > 90.0f32 && down > pose.long[4]
+        }
+    }
+}
+
+test "a tower's arms close beside the hull at the reach they are told, and park without one" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let cast = Cast.new(s.lib)
+        for reach in [0u32, 176u32, 240u32] {
+            let scene = ic_scene.Scene.new()
+            scene.put(5, ic_scene.Prop { model: ic_scene.model_key("tower_arms"), look: reach, pitch: 5.0 / 360.0, far: 500.0 })
+            let stage = ic_scene.Stage.new()
+            while scene.packet(1u32, 20, 0, 0.0, 0.0, 0.0) { let _ = stage.take(scene.out, 0.0) }
+            cast.forget()
+            cast.follow(s.lib, stage, 1.0)
+            let v = cast.views[0]
+            let m = s.lib.models[v.model.to_u64()]
+            let pose = PoseBuf.new()
+            sample_pose(mut pose, m, v.state, 0.0f32, 0.0f32, 0.0f32, 0.0f32, v.motion)
+            // The end of the arm at +x: as modelled it is 180 long from its hinge.
+            let end = spot(pose, m, 4, 0.0f32, 0.0f32, 228.0f32)
+            if reach == 0u32 {
+                assert end[0] > 100.0f32
+            } else {
+                assert close(end[2], reach.to_f32() + 60.0f32, 1.5f32) && end[0] > 41.0f32 && end[0] < 60.0f32
+            }
+        }
+    }
+}
+
+test "a burning rocket has a flame per engine and one of all together, soot when it flew, and is seen from afar" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        for i in 0..6u64 { s.lib.flames[i] = 9000u32 + i.to_u32() }
+        let v = machine_view()
+        v.model = model_no(s.lib, "heron_booster")
+        v.far_seen = true
+        v.lit = 0x1FFu64
+        v.phase = PH_ASCENT
+        v.flown = 3u8
+        v.age_val = 5.0f32
+        v.motion.flags = MF_FLYING
+        let view = from_afar(40.0)
+        let near = drawn(s.lib, v, view)
+        assert count_class(s, near, DC_FROST) == 0 && count_class(s, near, DC_FLOWN) == 1 && count_class(s, near, DC_LANDED) == 0
+        let fire: Vec<DrawItem> = []
+        draw_flames(s.lib, [v], view, mut fire)
+        assert fire.len() == 10
+        // On the ground the fire spreads.
+        v.ground = v.y - 2.0
+        fire.clear()
+        draw_flames(s.lib, [v], view, mut fire)
+        assert fire.len() == 11 && fire[9].scale * fire[9].long < 2.6f32
+        let far = drawn(s.lib, v, from_afar(5000.0))
+        assert far.len() == 1 && far[0].scale < 0.07f32
+        let smoke = Smoke.new()
+        for i in 0..200u64 { smoke.follow(s.lib, [v], i.to_f64() * 0.05) }
+        fire.clear()
+        smoke.draw(s.lib, view, 10.0, 240u8, mut fire)
+        assert fire.len() > 100 && fire.len() <= PUFFS
+    }
+}
+
+test "the searchlight of a police helicopter shines from its lamp to the ground it is turned to" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        for i in 0..7u64 { s.lib.flames[i] = 9000u32 + i.to_u32() }
+        // It flies 20 blocks up looking south, and what it follows is 15 blocks west of it.
+        let v = machine_view()
+        v.model = model_no(s.lib, "police_helicopter")
+        v.y = 84.0
+        v.ground = 64.0
+        v.motion.turret_yaw = 90.0f32
+        v.motion.gun_pitch = 53.130102f32
+        let view = View.default()
+        let out: Vec<DrawItem> = []
+        draw_searchlights(s.lib, [v], view, mut out)
+        assert out.is_empty()
+        v.motion.flags = MF_FLYING | MF_HEAD
+        draw_searchlights(s.lib, [v], view, mut out)
+        assert out.len() == 1 && out[0].mesh == 9006u32
+        let end = qrot(out[0].quat_q, 0.0f32, 0.0f32, out[0].scale * out[0].long)
+        let at = [out[0].x + end[0] + view.cam_x.to_f32(), out[0].y + end[1] + view.cam_y.to_f32(), out[0].z + end[2] + view.cam_z.to_f32()]
+        assert close(at[0], -15.0f32, 0.05f32) && close(at[1], 64.0f32, 0.05f32) && close(at[2], 0.0f32, 0.05f32)
+        // The ground is not known yet, and an ordinary helicopter only has lamps.
+        out.clear()
+        v.ground = -100000.0
+        draw_searchlights(s.lib, [v], view, mut out)
+        v.ground = 64.0
+        v.model = model_no(s.lib, "helicopter")
+        draw_searchlights(s.lib, [v], view, mut out)
+        assert out.is_empty()
+    }
+}
+
+fn written(lines: Vec<ScreenLine>) -> str { std.text.join(lines.map({ l => l.text.clone() }), "|") }
+
+test "the screens of big machines tell what they make and how far they are" {
+    let jig = made_number("jig_fighter_jet").to_u8()
+    assert jig > 0u8 && made_number("bread") == 0u32
+    assert written(screen_lines("aircraft_final_assembly_jig", jig, true, 0.425f32)) == "FINAL: FIGHTER|ASSEMBLY 42%"
+    assert written(screen_lines("aircraft_final_assembly_jig", 0u8, false, 0.0f32)) == "SELECT STAGE|IDLE"
+    assert written(screen_lines("aerostructure_hall", 0u8, true, 0.071f32)) == "RIVETING 7%"
+    let engine = made_number("turbofan_cf_engine").to_u8()
+    assert written(screen_lines("engine_test_cell", engine, true, 0.5f32)) == "TEST CELL  TURBOFAN_CF|THRUST  360 kN|EGT     940 C|N1     100 %|RUN AT MAX POWER"
+    let end = screen_lines("engine_test_cell", engine, true, 0.96f32)
+    assert end[4].text == "RESULT: PASS - CERTIFIED" && end[4].ink == PASSED
+    assert screen_lines("engine_test_cell", engine, true, 0.1f32)[4].text == "SPOOL UP" && screen_lines("engine_test_cell", engine, false, 0.0f32)[1].text == "THRUST    0 kN"
+    // It rises slowly at first, and falls evenly at the end.
+    assert written(screen_lines("engine_test_cell", engine, true, 0.1f32)).contains("THRUST  126 kN|EGT     603 C|N1      35 %|SPOOL UP")
+    assert written(screen_lines("engine_test_cell", engine, true, 0.945f32)).contains("THRUST  247 kN|") && screen_lines("engine_test_cell", engine, true, 0.945f32)[4].text == "SPOOL DOWN"
+    assert written(screen_lines("static_fire_stand", made_number("vacuum_rocket_engine").to_u8(), true, 0.5f32)) == "STATIC FIRE VACUUM|THRUST 1100 kN|Pc     240 bar|MFLOW  330 kg/s|MAIN STAGE"
+    assert written(screen_lines("vehicle_assembly_line", made_number("forklift").to_u8(), true, 0.705f32)) == "FORKLIFT|MAST + GUARD|70%"
+    assert written(screen_lines("munitions_assembly_cell", made_number("frag_grenade").to_u8(), false, 0.0f32)) == "GRENADES|IDLE"
+    assert screen_lines("lathe", 0u8, true, 0.5f32).is_empty()
+}
+
+fn made(model: str, job: str, state: u8, done: f32) -> (u8, f32) {
+    let v = machine_view()
+    v.part = made_number(job).to_u8()
+    v.state = state
+    v.done = done
+    v.show_made(model)
+    (v.flown, v.progress)
+}
+
+test "big machines show what they make, as far as it is" {
+    assert made("aircraft_final_assembly_jig", "jig_stealth_jet", ST_RUNNING, 0.5f32) .0 == 5u8 && std.f32.abs(made("aircraft_final_assembly_jig", "jig_stealth_jet", ST_RUNNING, 0.5f32).1 - 0.85f32) < 0.001f32
+    // Between two stages the airframe of the last one stands there, and an empty jig has none.
+    assert made("aircraft_final_assembly_jig", "airframe_systems", ST_IDLE, 0.0f32) == (1u8, 0.4f32)
+    assert made("aircraft_final_assembly_jig", "helicopter", ST_RUNNING, 0.5f32) == (0u8, 0.0f32)
+    assert made("vehicle_assembly_line", "apc", ST_RUNNING, 0.5f32) == (10u8, 0.5f32)
+    assert made("munitions_assembly_cell", "cannon_shell", ST_RUNNING, 0.25f32).0 == 8u8
+    assert made("pharma_clean_room", "painkillers", ST_RUNNING, 0.25f32).0 == 1u8 && made("pharma_clean_room", "centrifuge", ST_RUNNING, 0.25f32).0 == 2u8
+    assert made("pharma_clean_room", "antidote", ST_RUNNING, 0.25f32).0 == 0u8
+    // Bars and gauges have a piece for rest and one for each sixteenth of the work.
+    assert made("autoclave", "", ST_IDLE, 0.5f32).0 == 0u8 && made("autoclave", "", ST_RUNNING, 0.0f32).0 == 1u8
+    assert made("wafer_saw", "", ST_RUNNING, 0.5f32).0 == 9u8 && made("wafer_saw", "", ST_RUNNING, 1.0f32).0 == 17u8
+}
+
+test "Marrow turns smoke and steam to the camera, and nothing else" {
+    let items: Vec<DrawItem> = []
+    draw_fog(MeshLib.new(), [Fog { x: 1.0, y: 2.0, z: 3.0, size: 1.0f32, tint: 0xFFFFFFFFu32, hot: false }], View.default(), mut items)
+    let puff = instance_of(items[0])
+    assert puff.meta[2] & marrow.MESH_FLAG_BILLBOARD != 0u16 && puff.quat == [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    assert host_flags(DI_CUTOUT | DI_TRANSLUCENT | DI_UNSHADED | DI_FAR_LOD) & (marrow.MESH_FLAG_BILLBOARD | marrow.MESH_FLAG_BILLBOARD_Y) == 0u16
+}
+
+test "flames are closed shapes that face out" {
+    for which in 0..7u64 {
+        let g = flame_shape(which)
+        assert g.verts.len() % 32 == 0 && g.indices.len() % 3 == 0 && g.indices.len() > 100
+        for i in g.indices { assert i.to_u64() < g.verts.len() / 32 }
+        if which == 5 || which == 0 { continue }
+        for t in 0..g.indices.len() / 3 {
+            let p: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+            for k in 0..3u64 { p[k] = vec3_at(g.verts, g.indices[t * 3 + k].to_u64() * 32) }
+            let ux = p[1][0] - p[0][0]
+            let uy = p[1][1] - p[0][1]
+            let uz = p[1][2] - p[0][2]
+            let wx = p[2][0] - p[0][0]
+            let wy = p[2][1] - p[0][1]
+            let wz = p[2][2] - p[0][2]
+            let nx = uy * wz - uz * wy
+            let ny = uz * wx - ux * wz
+            assert nx * (p[0][0] + p[1][0] + p[2][0]) + ny * (p[0][1] + p[1][1] + p[2][1]) > -0.00001f32
+        }
+    }
+    assert flame_pixels().len() == 64 * 64 * 4
+}
+
+test "a prop whose model nobody made is left out, and the rest is drawn" {
+    let lib = MeshLib.new()
+    let scene = ic_scene.Scene.new()
+    scene.put(1, ic_scene.Prop { model: ic_scene.model_key("no_such_thing"), far: 100.0 })
+    scene.put(2, ic_scene.Prop { model: ic_scene.model_key("car_sedan"), far: 100.0 })
+    let stage = ic_scene.Stage.new()
+    while scene.packet(1u32, 20, 0, 0.0, 0.0, 0.0) { assert stage.take(scene.out, 0.0) }
+    let cast = Cast.new(lib)
+    cast.follow(lib, stage, 1.0)
+    assert cast.views.len() == 2
+    let known: u64 = 0
+    for v in cast.views { if v.model.to_u64() < lib.models.len() { known += 1 } }
+    assert known == 1
+}
+
+test "a mount holds what stands on it, lets go of it, and a dish looks where it is told" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        for (model, look, pitch, aim) in [("launch_mount", 17u32, 0.0f64, 0.0f64), ("launch_mount", 17u32, 0.25f64, 0.0f64), ("launch_mount", 12u32, 0.0f64, 0.0f64), ("tracking_dish", 0u32, 0.0f64, 0.2f64)] {
+            let scene = ic_scene.Scene.new()
+            scene.put(5, ic_scene.Prop { model: ic_scene.model_key(model), look: look, pitch: pitch, aim_pitch: aim, aim_yaw: 0.25, far: 500.0 })
+            let stage = ic_scene.Stage.new()
+            while scene.packet(1u32, 20, 0, 0.0, 0.0, 0.0) { let _ = stage.take(scene.out, 0.0) }
+            let cast = Cast.new(s.lib)
+            cast.follow(s.lib, stage, 1.0)
+            let v = cast.views[0]
+            assert s.lib.models[v.model.to_u64()].kind == MK_PIECE && close(v.motion.turret_yaw, -90.0f32, 0.1f32)
+            if model == "launch_mount" { assert close(v.motion.speed + v.motion.cargo, look.to_f32() + 0.6f32, 0.1f32) && close(v.motion.gun_pitch, (pitch * 152.0).to_f32(), 0.1f32) }
+            else { assert close(v.motion.gun_pitch, 72.0f32, 0.1f32) }
+        }
+    }
+}
+
+test "the planet is a ball that faces out, lit from one side, below the station and above the Moon" {
+    for which in 0..4u64 {
+        let g = planet_shape(which)
+        assert g.indices.len() == GLOBE_RINGS * GLOBE_SIDES * 6
+        for t in 0..g.indices.len() / 3 {
+            let p: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+            for k in 0..3u64 { p[k] = vec3_at(g.verts, g.indices[t * 3 + k].to_u64() * 32) }
+            let (a, b, c) = (p[0], p[1], p[2])
+            assert a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0]) > -0.000001f32
+        }
+    }
+    let shade = shade_pixels()
+    assert shade[3] > 210u8 && shade[(SHADE_H - 1) * SHADE_W * 4 + 3] == 0u8
+    assert globe_pixels().len() == GLOBE_W * GLOBE_H * 4
+    for (sky, sign) in [(SKY_ORBIT, -1.0f32), (SKY_MOON, 1.0f32)] {
+        let items: Vec<DrawItem> = []
+        draw_planet([1u32, 2u32, 3u32, 4u32, 5u32], sky, 100.0, mut items)
+        assert items.len() == (if sky == SKY_ORBIT { 5 } else { 3 }) && items[0].y * sign > 0.0f32
+        // The rim looks at the camera.
+        let rim = items[items.len() - 1]
+        let to = qrot(rim.quat_q, 0.0f32, 0.0f32, 1.0f32)
+        assert to[0] * rim.x + to[1] * rim.y + to[2] * rim.z < -0.99f32 * std.f32.sqrt(rim.x * rim.x + rim.y * rim.y + rim.z * rim.z)
+    }
+    let none: Vec<DrawItem> = []
+    draw_planet([1u32, 2u32, 3u32, 4u32, 5u32], SKY_NONE, 100.0, mut none)
+    assert none.len() == 0
+    // The finer picture reaches past the edge that the station sees, and every row of it is painted once.
+    assert FINE_UP > std.f32.acos(ORBIT_SKY.radius / 130.0f32)
+    let seen = Vec.filled<bool>(FINE_H, false)
+    let row: Vec<u8> = []
+    for n in 0..FINE_H {
+        let y = if n % 160 == 0 { fine_row(n, n / 160 % 2, mut row) } else if n % 2 == 0 { FINE_H / 2 + n / 2 } else { FINE_H / 2 - 1 - n / 2 }
+        assert !seen[y]
+        seen[y] = true
+    }
+    assert row.len() == FINE_W * 4
+}
+
+test "a light bar flashes red and blue in turn, and is dark without its siren" {
+    let red: u64 = 0
+    let blue: u64 = 0
+    for i in 0..120u64 {
+        let t = i.to_f32() * 0.05f32 + 0.01f32
+        let (r, b) = (siren_lit(true, true, t, 1u32), siren_lit(false, true, t, 1u32))
+        assert !(r && b) && !siren_lit(true, false, t, 1u32) && !siren_lit(false, false, t, 1u32)
+        if r { red += 1 }
+        if b { blue += 1 }
+    }
+    assert red > 30 && blue > 30 && red + blue < 90
+}
+
+test "an officer has the taser in one hand and the baton in the other, which costs others nothing" {
+    let plain = person_look("spawn_03", "police_spawn", "police_taser", "")
+    assert armor_of(with_camo(person_look("spawn_01", "", "", "tactical"), 2u32)) == armor_of(person_look("spawn_01", "", "", "tactical"))
+    let both = person_left(plain, "police_baton")
+    assert person_left(plain, "") == plain && person_left(both, "") == plain && person_left(both, "nothing known") == plain
+    assert with_camo(both, 3u32) >> 28u32 == both >> 28u32 && person_gear(both, "", "") >> 28u32 == 0u32
+    let raw = provide { std.sys.SystemFs } { packed_file("people.bin")? }
+    let .Some(w) = Wardrobe.open(raw) else { assert false; return }
+    let folk = Folk.new()
+    folk.wardrobe = move w
+    for (look, act, shown) in [(both, DO_STAND, true), (both, DO_AIM, true), (both, DO_CARRY, false), (plain, DO_STAND, false)] {
+        let v = machine_view()
+        v.motion.dmg = look
+        v.motion.flags = act
+        let m = mood_of(folk.wardrobe, folk.tools, v)
+        assert folk.left_of(m, look) is .Some(_) == shown
+        Bones.set_mood(mut folk.bones, m, stance(m))
+        // It is in that hand, not in the one with the taser.
+        if shown { assert apart(moved(folk.bones, ARM_L + 1, [6.0f32, 13.0f32, 0.0f32]), folk.bones.other.at) < 1.0f32 && apart(folk.bones.hand.at, folk.bones.other.at) > 4.0f32 }
+    }
+}
+
+test "the ground of a webcast looks up, is solid in the middle and gone at its edge" {
+    let g = floor_shape()
+    for t in 0..2u64 {
+        let p: [[f32; 3]; 3] = [[0.0f32; 3]; 3]
+        for k in 0..3u64 { p[k] = vec3_at(g.verts, g.indices[t * 3 + k].to_u64() * 32) }
+        assert (p[1][2] - p[0][2]) * (p[2][0] - p[0][0]) - (p[1][0] - p[0][0]) * (p[2][2] - p[0][2]) > 0.0f32
+    }
+    let land = floor_pixels(false)
+    assert land.len() == LAND_PIXELS * LAND_PIXELS * 4
+    assert land[(128 * LAND_PIXELS + 128) * 4 + 3] == 255u8 && land[(0 * LAND_PIXELS + 0) * 4 + 3] == 0u8 && land[(128 * LAND_PIXELS + 0) * 4 + 3] == 0u8 && land[(128 * LAND_PIXELS + 30) * 4 + 3] < land[(128 * LAND_PIXELS + 50) * 4 + 3]
+    assert floor_pixels(true)[3] == 255u8
+    let items: Vec<DrawItem> = []
+    let view = View { cam_x: 100.0, cam_y: 70.0, ..View.default() }
+    draw_floor([4u32, 5u32], [Patch { x: 110.0, y: 64.0, z: 0.0, half: LAND_HALF }, Patch { x: 100.0, y: 64.0, z: 0.0, half: 9.5f32, paved: true }], view, mut items)
+    assert items.len() == 2 && items[0].x == 10.0f32 && items[0].y == -6.0f32 && items[1].mesh == 5u32 && items[1].scale == 9.5f32
+}
+
+test "an arm's halves meet its wrist, and its fingers are in the container when it takes and puts down" {
+    let look = arm_look([-2, 0, 1], [2, 1, -1], false)
+    for (phase, at) in [(ARM_TAKES, [-2.0f64, 0.9875, 1.0]), (ARM_PUTS, [2.0f64, 1.9875, -1.0])] {
+        let grip = arm_grip(ic_scene.Prop { model: 1, look: look, flags: 1, phase: phase }, 5.0)
+        for i in 0..3u64 { assert std.f64.abs(grip[i] - at[i]) < 0.02 }
+    }
+    for step in 0..65u64 {
+        let p = arm_pose(look, true, step.to_f64() / 64.0, 5.0)
+        let (a, b, turn) = (p.upper / 57.29578f32, p.fore / 57.29578f32, p.turn / 57.29578f32)
+        let out = 30.0f32 * (std.f32.cos(a) + std.f32.cos(b))
+        assert close(out * std.f32.sin(turn), p.wrist[0], 0.6f32) && close(out * std.f32.cos(turn), p.wrist[2], 0.6f32)
+        assert close(19.0f32 + 30.0f32 * (std.f32.sin(a) + std.f32.sin(b)), p.wrist[1], 0.6f32)
+        assert p.open >= 0.0f32 && p.open <= 1.0f32
+    }
+}
+
+test "a builders' crane lowers its hook only where it rests, and comes round to where it began" {
+    let (turn, out, down, load) = tower_of(3.14)
+    assert turn == 0.0f32 && close(out, 160.0f32, 0.1f32) && close(down, 96.0f32, 0.1f32) && load == 0u32
+    for step in 0..200u64 {
+        let (t, o, d, _) = tower_of(step.to_f64() / 200.0)
+        assert t >= 0.0f32 && o <= 184.0f32 && (t == 0.0f32 || d < 36.0f32)
+    }
+    assert tower_of(0.4).3 == 4u32 && tower_of(0.9999).0 < 0.1f32
+}
+
+test "a crane's trolley takes a box from the ship to the quay, in another colour each round" {
+    let (out, down, box) = rig_of(0.22)
+    assert close(out, 256.0f32, 0.1f32) && close(down, 272.0f32, 0.1f32) && box == 0u32
+    let (near, low, held) = rig_of(1.68)
+    assert close(near, 48.0f32, 0.1f32) && close(low, 304.0f32, 0.1f32) && held == 8u32
+    assert rig_of(2.5).2 == 16u32 && rig_of(2.75).2 == 0u32
+}
+
+test "a base of 5000 machines, 150 vehicles and 500 people is drawn nearest first and fits into a frame" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let scene = ic_scene.Scene.new()
+        for i in 0..5650u64 {
+            let model = if i < 5000 { s.lib.models[i % MACHINE_COUNT].ident_id } else if i < 5150 { "car_sedan" } else { PERSON }
+            scene.put(i + 1, ic_scene.Prop { model: ic_scene.model_key(model), look: if i < 5150 { 1u32 } else { person_look("spawn_03", "worker_spawn", "", "") }, flags: if i < 5000 { 1u32 } else if i < 5150 { MF_ENGINE | MF_DRIVER } else { 0u32 },
+                x: (i % 71).to_f64() * 4.0 - 140.0, z: (i / 71).to_f64() * 4.0 - 40.0, phase: 0.4, far: 400.0 })
+        }
+        let stage = ic_scene.Stage.new()
+        while scene.packet(1u32, 20, 0, 0.0, 0.0, 0.0) { let _ = stage.take(scene.out, 0.0) }
+        assert stage.len() == 5650
+        let cast = Cast.new(s.lib)
+        let order: Vec<u32> = []
+        let view = from_afar(60.0)
+        for now in [0.0f64, 0.02, 1.7] {
+            cast.follow(s.lib, stage, now)
+            nearest_first(cast.views.view_of(), view, mut order)
+            assert order.len() == 5650
+            let items: Vec<DrawItem> = []
+            let _ = draw_frame(s.lib, cast.views.view_of(), order.view_of(), view, { item => items.push(item) })
+            let near = items[0].x * items[0].x + items[0].z * items[0].z
+            let most = items.len()
+            assert most > 1000 && most < MOST_PARTS
+            cut_far(mut items, 0, 1000)
+            assert items.len() == 1000
+            for item in items { assert item.x * item.x + item.z * item.z < 90000.0f32 }
+            assert near < 10000.0f32
+        }
+    }
+}
+
+test "the vault's wheel draws the bolts before the door swings" {
+    let (yaw, bolts, _wheel) = vault_pose(0.3)
+    assert yaw == 0.0 && std.f64.abs(bolts - 0.25) < 0.0001
+    assert std.f64.abs(vault_pose(1.0).0 * 360.0 - 105.0) < 0.01 && vault_pose(0.0).1 == 0.0
+}
+
+test "a gun on a mount flashes while it fires and shows its missile while one is loaded" {
+    provide { std.sys.SystemFs } {
+        let s = shown()?
+        let counts: Vec<u64> = []
+        for (look, flags) in [(0u32, 0u32), (0u32, MF_FIRE), (1u32, 0u32)] {
+            let scene = ic_scene.Scene.new()
+            scene.put(1, ic_scene.Prop { model: ic_scene.model_key("mount_tow"), look: look, flags: flags, far: 200.0 })
+            let stage = ic_scene.Stage.new()
+            while scene.packet(1u32, 20, 0, 0.0, 0.0, 0.0) { let _ = stage.take(scene.out, 0.0) }
+            let cast = Cast.new(s.lib)
+            cast.follow(s.lib, stage, 0.0)
+            let n: u64 = 0
+            let _ = draw_frame(s.lib, cast.views.view_of(), [], from_afar(8.0), { _item => n += 1 })
+            counts.push(n)
+        }
+        assert counts[0] > 0 && counts[1] == counts[0] + 1 && counts[2] == counts[0] + 1
+    }
+}
+
+test "a barrel jerks back once for each shot and is out again half a second later" {
+    let lib = MeshLib.new()
+    let scene = ic_scene.Scene.new()
+    let stage = ic_scene.Stage.new()
+    let gun = ic_scene.Prop { model: ic_scene.model_key("ship_gun"), y: 64.0 }
+    staged([(1, gun)], 1, mut scene, mut stage)
+    let cast = Cast.new(lib)
+    let back = [0.0f32; 60]
+    for step in 2..60u64 {
+        // The flag stays on longer than the barrel needs, and comes a second time.
+        if step == 5 || step == 40 { staged([(1, ic_scene.Prop { flags: MF_FIRE, ..gun })], step, mut scene, mut stage) }
+        if step == 30 { staged([(1, gun)], step, mut scene, mut stage) }
+        cast.follow(lib, stage, step.to_f64() * 0.05)
+        back[step] = cast.views[0].motion.recoil
+    }
+    assert back[4] == 0.0f32 && back[6] > 0.9f32 && back[10] < back[6] && back[10] > 0.0f32 && back[16] == 0.0f32
+    assert back[29] == 0.0f32 && back[39] == 0.0f32 && back[41] > 0.9f32 && back[51] == 0.0f32
+    assert cast.known[0].word != 0
+}
+
+test "a crowd with more looks than there is room for is not sewn anew every frame" {
+    provide { std.sys.SystemFs } {
+        let folk = Folk.new()
+        let .Some(w) = Wardrobe.open(packed_file("people.bin")?) else { assert false; return }
+        folk.wardrobe = move w
+        let most: u64 = 0
+        let last: u64 = 0
+        for frame in 0..40u64 {
+            folk.sews = 0
+            let now = 5.0 + frame.to_f64() * 0.016
+            for i in 0..500u32 { let _ = Folk.dress(mut folk, i % 143u32 | ((i % 12u32) << 9u32), now, false) }
+            most = std.num.max(most, folk.sews)
+            last = folk.sews
+        }
+        assert most == 24 && last == 0
+    }
+}
+
+test "a shot of two ticks is seen by whoever stands near and far" {
+    let gun = ic_scene.Prop { model: ic_scene.model_key("ship_gun"), y: 64.0, far: 400.0 }
+    for away in [10.0f64, 100.0, 300.0] {
+        for start in 41..51u64 {
+            let scene = ic_scene.Scene.new()
+            let stage = ic_scene.Stage.new()
+            let seen: u64 = 0
+            for tick in 1..70u64 {
+                scene.put(1, ic_scene.Prop { flags: if tick >= start && tick < start + 2 { MF_FIRE } else { 0u32 }, ..gun })
+                while scene.packet(1u32, tick, 0, away, 64.0, 0.0) { assert stage.take(scene.out, tick.to_f64() * 0.05) }
+                if stage.len() > 0 && stage.at(0, tick.to_f64() * 0.05).flags == MF_FIRE { seen += 1 }
+            }
+            assert stage.len() == 1 && seen == 2
+        }
+    }
+}
+
+test "a portrait shows a whole person who turns and nods where they are told" {
+    let folk = Folk.new()
+    let .Some(w) = Wardrobe.open(provide { std.sys.SystemFs } { packed_file("people.bin")? }) else { assert false; return }
+    folk.wardrobe = move w
+    let p = Portrait.new()
+    p.wear(mut folk, person_look("dust_03", "worker_dust", "", ""))
+    // The middle of the face, right and down.
+    let seen: Vec<(f32, f32)> = []
+    for (yaw, pitch) in [(0.0f32, 0.0f32), (25.0f32, 0.0f32), (-25.0f32, 0.0f32), (0.0f32, 25.0f32), (0.0f32, -25.0f32)] {
+        p.paint(folk.wardrobe.shapes[SH_BODY], yaw, pitch, 1.0f32)
+        let (x, y, n) = (0.0f32, 0.0f32, 0.0f32)
+        for i in 0..p.spots.len() {
+            let c = folk.wardrobe.shapes[SH_BODY].corners[i]
+            if c.bone.to_u64() != HEAD || c.uv.0 < 8192u16 || c.uv.0 > 16384u16 || c.uv.1 < 8192u16 || c.uv.1 > 16384u16 { continue }
+            x += p.spots[i][0]
+            y += p.spots[i][1]
+            n += 1.0f32
+        }
+        assert n > 0.0f32
+        seen.push((x / n, y / n))
+        let (count, high, low): (u64, u64, u64) = (0, PORTRAIT_H, 0)
+        for at in 0..PORTRAIT_W * PORTRAIT_H { if p.pixels[at * 4 + 3] == 255u8 {
+            count += 1
+            high = std.num.min(high, at / PORTRAIT_W)
+            low = std.num.max(low, at / PORTRAIT_W)
+        } }
+        assert count > 4000 && high > 20 && high < 90 && low > 185 && low < 250
+    }
+    assert seen[1].0 > seen[0].0 + 5.0f32 && seen[2].0 < seen[0].0 - 5.0f32
+    assert seen[3].1 > seen[0].1 + 3.0f32 && seen[4].1 < seen[0].1 - 3.0f32
+}

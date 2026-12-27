@@ -1,0 +1,423 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Works an order out on the ground: which blocks change for a plan. It goes on for as many ticks as it takes, so that a
+// hall of 700,000 places holds up none of them, and a tower is through in the tick it is ordered in.
+
+/// What all surveys together do in a tick, counted in places of a box passed over. Spent on questions alone it is 2 ms; on
+/// places alone up to 1 ms was measured, without what the game takes to hand them over.
+pub const SURVEY_ROOM: u64 = 80000
+/// What one question to the game counts for: 1.16 µs were measured.
+pub const ASK: u64 = 46
+/// The height of the ground takes five: the height map, the block there and what it is made of.
+pub const HEIGHT: u64 = 5 * ASK
+/// To know a new state takes its tags and its name.
+const asks_a_state: u64 = 10
+/// So many places of a plan are inflated in the time one is passed over. This alone cannot be parted.
+const inflated: u64 = 16
+
+/// What is left of a tick.
+pub struct Budget { pub left: u64, pub all: u64 }
+
+pub fn Budget.new(all: u64) -> Budget { Budget { left: all, all: all } }
+
+pub fn Budget.spend(mut r: Budget, n: u64) { r.left -= std.num.min(r.left, n) }
+
+/// Whether something that cannot be parted may be done now. What is too much for any tick gets one of its own.
+fn Budget.takes(mut r: Budget, n: u64) -> bool {
+    if n > r.left && r.left < r.all { return false }
+    r.spend(n)
+    true
+}
+
+// ---- a plan in the making ----
+
+@derive(Copy, Eq)
+enum SketchStage { Load, Unpack, Floor, Turn, Sum, Ready, Missing }
+
+pub struct Sketch {
+    what: str, tier: i64, look: i64, rot: i64, x: i64, z: i64
+    /// The height of its ground; without one it is measured.
+    floor: Option<i64>
+    file: ic_site.Unpacking
+    heights: Vec<i64>
+    kinds: Vec<u16>
+    next: u64
+    /// Whether the number of its design is wanted too.
+    sums: bool
+    pub sum: u64
+    stage: SketchStage
+    pub plan: Plan
+}
+
+pub fn Sketch.new(what: str, tier: i64, look: i64, rot: i64, x: i64, z: i64, floor: Option<i64>, sums: bool = false) -> Sketch {
+    let nowhere = Place { x: 0, y: 0, z: 0 }
+    Sketch { what: what.clone(), tier: tier, look: look, rot: rot, x: x, z: z, floor: floor, file: ic_site.Unpacking.none(), heights: [], kinds: [], next: 0, sums: sums, sum: 0, stage: .Load, plan: Plan.room(nowhere, nowhere) }
+}
+
+/// One that is there already, or that there is none of.
+pub fn Sketch.of(move plan: Option<Plan>) -> Sketch {
+    let d = Sketch.new("", 0, 0, 0, 0, 0, .None)
+    d.stage = .Missing
+    if plan is .Some(p) {
+        d.plan = p.clone()
+        d.stage = .Ready
+    }
+    d
+}
+
+pub fn Sketch.is_missing(d: Sketch) -> bool { d.stage == .Missing }
+
+/// Finds where it stands and how large it is. True once that is known, or there is no such plan.
+pub fn Sketch.lay(mut d: Sketch, b: Book, mut room: Budget) -> bool needs { Ground } {
+    let turn = (d.rot & 3).to_u8()
+    if d.stage == .Load {
+        let (w, deep, high) = b.size(d.what, d.tier, d.look) ?? (0, 0, 0)
+        if !room.takes((w * deep * high).to_u64() / inflated) { return false }
+        let .Some(file) = b.pack.open(plan_key("piece", d.what, d.tier, d.look)) else {
+            d.stage = .Missing
+            return true
+        }
+        d.file = file
+        d.stage = .Unpack
+    }
+    if d.stage == .Unpack {
+        let had = d.file.got.pos.len()
+        let whole = d.file.step(room.left)
+        room.spend(d.file.got.pos.len() - had)
+        if !whole { return false }
+        d.stage = .Floor
+    }
+    if d.stage != .Floor { return true }
+    if d.floor is .None {
+        let (w, deep) = ic_site.rot_dims(d.file.got.w, d.file.got.d, turn)
+        let (x0, z0) = (d.x - w / 2, d.z - deep / 2)
+        // every third block each way
+        let (long, wide) = ((w + 2) / 3, (deep + 2) / 3)
+        while d.heights.len().to_i64() < long * wide {
+            if room.left == 0 { return false }
+            let n = d.heights.len().to_i64()
+            d.heights.push(Ground.top(x0 + n % long * 3, z0 + n / long * 3))
+            room.spend(HEIGHT)
+        }
+        d.heights.sort()
+        d.floor = .Some(d.heights[d.heights.len() / 2])
+    }
+    let (plan, kinds) = b.blank_plan(plan_key("piece", d.what, d.tier, d.look), d.file.got, turn, d.x, d.z, d.floor ?? 0)
+    d.plan = plan
+    d.kinds = kinds
+    d.stage = .Turn
+    true
+}
+
+/// Goes on with it. True once it is all there, or there is no such plan.
+pub fn Sketch.step(mut d: Sketch, b: Book, mut room: Budget) -> bool needs { Ground } {
+    if !d.lay(b, mut room) { return false }
+    if d.stage == .Turn {
+        let to = std.num.min(d.file.got.pos.len(), d.next + room.left)
+        d.plan.fill(d.file.got, d.kinds, (d.rot & 3).to_u8(), d.next, to)
+        room.spend(to - d.next)
+        d.next = to
+        if to < d.file.got.pos.len() { return false }
+        d.file = ic_site.Unpacking.none()
+        d.next = 0
+        d.sum = d.plan.design_head()
+        d.stage = if d.sums { .Sum } else { .Ready }
+    }
+    if d.stage == .Sum {
+        let to = std.num.min(d.plan.cells.len(), d.next + room.left)
+        d.sum = d.plan.design_on(d.sum, d.next, to)
+        room.spend(to - d.next)
+        d.next = to
+        if to < d.plan.cells.len() { return false }
+        d.stage = .Ready
+    }
+    true
+}
+
+// ---- the survey ----
+
+@derive(Copy, Eq)
+enum SurveyStage { Plans, Read, Fill, Earth, Old, Numbers, Weigh, File, Over }
+
+pub struct Survey {
+    pub sketch: Sketch
+    /// The same building one tier lower, if it is rebuilt.
+    olds: Vec<Sketch>
+    /// What stands on the same ground.
+    others: Vec<Sketch>
+    wall: bool
+    hall: bool
+    bottom: i64
+    stage: SurveyStage
+    next: u64
+    want: Plan
+    /// The states of the box `want`, as they were read.
+    pub now: Vec<u32>
+    known: Map<u32, u32>
+    air: u16
+    grass: u16
+    dirt: u16
+    numbers: Vec<u32>
+    soft: Vec<bool>
+    ties: Vec<bool>
+    digs: Vec<u32>
+    solid: Vec<u32>
+    hung: Vec<u32>
+    /// What is in the way; the survey ends with it.
+    pub why: str
+}
+
+pub fn Survey.new(move sketch: Sketch, move olds: Vec<Sketch>, job: Job, bottom: i64) -> Survey {
+    let nowhere = Place { x: 0, y: 0, z: 0 }
+    Survey { sketch: sketch, olds: olds, others: [], wall: job.is_wall(), hall: is_hall(job.what), bottom: bottom, stage: .Plans, next: 0, want: Plan.room(nowhere, nowhere), now: [], known: Map.new(),
+        air: 0, grass: 0, dirt: 0, numbers: [], soft: [], ties: [], digs: [], solid: [], hung: [], why: "" }
+}
+
+pub fn Survey.among(mut s: Survey, move others: Vec<Sketch>) { s.others = others }
+
+/// Goes on with the plans. True once all are there.
+pub fn Survey.load(mut s: Survey, b: Book, mut room: Budget) -> bool needs { Ground } {
+    if s.stage != .Plans { return true }
+    if !s.sketch.step(b, mut room) { return false }
+    for i in 0..s.olds.len() { if !s.olds[i].step(b, mut room) { return false } }
+    for i in 0..s.others.len() { if !s.others[i].step(b, mut room) { return false } }
+    true
+}
+
+/// Goes on once the plans are there. True when it is through; `why` then says what is in the way.
+pub fn Survey.step(mut s: Survey, mut room: Budget) -> bool needs { Ground } {
+    if s.stage == .Plans { s.open() }
+    while s.stage != .Over && s.why == "" {
+        if room.left == 0 { return false }
+        let went = match s.stage {
+            .Read => s.read(mut room),
+            .Fill => s.fill(mut room),
+            .Earth => s.shore_up(mut room),
+            .Old => s.clear_old(mut room),
+            .Numbers => s.number(mut room),
+            .Weigh => s.weigh(mut room),
+            _ => s.file(mut room),
+        }
+        if !went { return false }
+    }
+    true
+}
+
+fn Survey.turn_to(mut s: Survey, stage: SurveyStage) {
+    s.stage = stage
+    s.next = 0
+}
+
+/// The box of the world it is about.
+fn Survey.open(mut s: Survey) {
+    s.olds.retain({ d => d.stage == .Ready })
+    let (low, high, floor) = (s.sketch.plan.low, s.sketch.plan.high(), s.sketch.plan.floor)
+    if !s.wall { high.y = std.num.max(high.y, floor + clear_above) }
+    for o in s.olds {
+        let top = o.plan.high()
+        low = Place { x: std.num.min(low.x, o.plan.low.x), y: std.num.min(low.y, o.plan.low.y), z: std.num.min(low.z, o.plan.low.z) }
+        high = Place { x: std.num.max(high.x, top.x), y: std.num.max(high.y, top.y), z: std.num.max(high.z, top.z) }
+    }
+    if !s.wall { low.y = std.num.min(low.y, floor + 1) }
+    low.y -= footing_deep
+    s.want = Plan.room(low, high)
+    s.want.palette = s.sketch.plan.palette.clone()
+    s.air = s.want.kind("minecraft:air")
+    s.grass = s.want.kind("minecraft:grass_block[snowy=false]")
+    s.dirt = s.want.kind("minecraft:dirt")
+    s.now = Vec.with_capacity(s.want.cells.len())
+    s.turn_to(.Read)
+}
+
+/// Reads whole layers, one at least.
+fn Survey.read(mut s: Survey, mut room: Budget) -> bool needs { Ground } {
+    let layer = (s.want.wide * s.want.deep).to_u64()
+    let tall = s.want.tall.to_u64()
+    if !room.takes(layer) { return false }
+    let more = std.num.min(tall - s.next - 1, room.left / layer)
+    room.spend(more * layer + ASK)
+    let low = Place { y: s.want.low.y + s.next.to_i64(), ..s.want.low }
+    for state in Ground.states(low, s.want.wide, (1 + more).to_i64(), s.want.deep) { s.now.push(state) }
+    s.next += 1 + more
+    if s.next >= tall { s.turn_to(.Fill) }
+    true
+}
+
+/// The blocks of the plan, and air over its ground where it has none.
+fn Survey.fill(mut s: Survey, mut room: Budget) -> bool {
+    let to = std.num.min(s.want.cells.len(), s.next + room.left)
+    let (box, floor) = (s.sketch.plan.area(), s.sketch.plan.floor)
+    let top = std.num.max(s.sketch.plan.high().y, floor + clear_above)
+    for i in s.next..to {
+        let at = s.want.place(i)
+        let kind = s.sketch.plan.at(at)
+        if kind == NOTHING && !s.wall && at.y > floor && at.y <= top && box.has(at.x, at.z) { kind = s.air }
+        s.want.cells[i] = kind
+    }
+    room.spend(to - s.next)
+    s.next = to
+    if to == s.want.cells.len() { s.turn_to(.Earth) }
+    true
+}
+
+/// Earth under whatever would hang in the air.
+fn Survey.shore_up(mut s: Survey, mut room: Budget) -> bool needs { Ground } {
+    let (box, floor, bottom) = (s.sketch.plan.area(), s.sketch.plan.floor, s.sketch.plan.low.y)
+    let top = if s.wall { s.sketch.plan.high().y } else { floor + 1 }
+    let all = (box.width() * box.depth()).to_u64()
+    while s.next < all && room.left > 0 {
+        let (x, z) = (box.x0 + s.next.to_i64() % box.width(), box.z0 + s.next.to_i64() / box.width())
+        s.next += 1
+        let y = bottom
+        while y <= top {
+            let kind = s.sketch.plan.at(Place { x: x, y: y, z: z })
+            if kind != NOTHING && kind != s.air { break }
+            y += 1
+        }
+        room.spend((y - bottom + footing_deep).to_u64())
+        if y > top {
+            if s.wall { continue }
+            y = top
+        }
+        for k in 1..footing_deep + 1 {
+            let at = Place { x: x, y: y - k, z: z }
+            let .Some(i) = s.want.index(at) else { break }
+            if s.want.cells[i] != NOTHING { continue }
+            if !has(s.bits(s.now[i], mut room), LOOSE | AIR) { break }
+            s.want.cells[i] = if at.y == floor { s.grass } else { s.dirt }
+        }
+    }
+    if s.next == all { s.turn_to(.Old) }
+    true
+}
+
+/// What the lower tier had elsewhere goes.
+fn Survey.clear_old(mut s: Survey, mut room: Budget) -> bool needs { Ground } {
+    let all = if s.olds.is_empty() { 0 } else { s.olds[0].plan.cells.len() }
+    while s.next < all && room.left > 0 {
+        let n = s.next
+        s.next += 1
+        room.spend(1)
+        let kind = s.olds[0].plan.cells[n]
+        if kind == NOTHING { continue }
+        let .Some(i) = s.want.index(s.olds[0].plan.place(n)) else { continue }
+        if s.want.cells[i] != NOTHING || is_air(s.olds[0].plan.palette[kind.to_u64()]) { continue }
+        room.spend(ASK)
+        if Ground.block(s.now[i]) == ic_site.state_ns_block(s.olds[0].plan.palette[kind.to_u64()]) { s.want.cells[i] = s.air }
+    }
+    if s.next == all { s.turn_to(.Numbers) }
+    true
+}
+
+fn Survey.number(mut s: Survey, mut room: Budget) -> bool needs { Ground } {
+    if !room.takes(s.want.palette.len() * ASK) { return false }
+    s.numbers = s.want.palette.map { p => Ground.number(p) }
+    s.soft = s.want.palette.map { p => is_delicate(p) }
+    s.ties = s.want.palette.map { p => joins(p) }
+    s.turn_to(.Weigh)
+    true
+}
+
+/// What the crew knows of a state it met.
+fn Survey.bits(mut s: Survey, state: u32, mut room: Budget) -> u32 needs { Ground } {
+    if s.known.lookup(state) is .Some(b) { return b }
+    let b = Ground.bits(state)
+    room.spend(asks_a_state * ASK)
+    s.known.insert(state, b)
+    b
+}
+
+/// Whether one of the other plans has a solid block there.
+fn Survey.is_taken(s: Survey, at: Place) -> bool {
+    for o in s.others {
+        let kind = o.plan.at(at)
+        if kind != NOTHING && !is_air(o.plan.palette[kind.to_u64()]) { return true }
+    }
+    false
+}
+
+/// First air, then solid blocks, then what hangs on them.
+fn Survey.sort_in(mut s: Survey, i: u64, kind: u16) {
+    if kind == s.air { s.digs.push(i.to_u32()) } else if s.soft[kind.to_u64()] { s.hung.push(i.to_u32()) } else { s.solid.push(i.to_u32()) }
+}
+
+/// Compares what stands there with what is wanted, and finds what is in the way.
+fn Survey.weigh(mut s: Survey, mut room: Budget) -> bool needs { Ground } {
+    while s.next < s.want.cells.len() && room.left > 0 {
+        let i = s.next
+        s.next += 1
+        room.spend(1)
+        let kind = s.want.cells[i]
+        if kind == NOTHING { continue }
+        if s.now[i] == s.numbers[kind.to_u64()] {
+            // bars that stand there already still have to be joined
+            if s.ties[kind.to_u64()] { s.sort_in(i, kind) }
+            continue
+        }
+        let at = s.want.place(i)
+        let state = s.now[i]
+        let bits = s.bits(state, mut room)
+        if has(bits, HOLDS) {
+            // the ammo dump and the like stay, with what is in them
+            if s.olds.any({ o => o.plan.marks.any({ m => m.1 == at }) }) { continue }
+            s.why = "There is a ${Ground.label(state)} at ${place_text(at)}. Move it first; the crew won't build over containers or machines."
+            return true
+        }
+        if s.hall && has(bits, ROCK | LOG) { room.spend(4 * ASK) }
+        if s.hall && !is_natural(at, bits, s.bottom) {
+            s.why = "There is ${Ground.label(state)} at ${place_text(at)}. The crew only builds this on open, natural ground: pick another spot or clear it yourself."
+            return true
+        }
+        if has(bits, FIXED) {
+            s.why = "Something unbreakable is in the way at ${place_text(at)}."
+            return true
+        }
+        if !has(bits, AIR) && s.is_taken(at) {
+            s.why = "That overlaps another of your buildings at ${place_text(at)}."
+            return true
+        }
+        s.sort_in(i, kind)
+    }
+    if s.next == s.want.cells.len() { s.turn_to(.File) }
+    true
+}
+
+/// `give` goes through all changes at once: this keeps the room for it.
+fn Survey.file(mut s: Survey, mut room: Budget) -> bool {
+    if !room.takes(s.digs.len() + s.solid.len() + s.hung.len()) { return false }
+    s.stage = .Over
+    true
+}
+
+/// Writes what was found into the job.
+pub fn Survey.give(s: Survey, mut j: Job) {
+    let layer = (s.want.wide * s.want.deep).to_u64()
+    j.cells = Vec.with_capacity(s.digs.len() + s.solid.len() + s.hung.len())
+    // air goes layer by layer from the top
+    let end = s.digs.len()
+    while end > 0 {
+        let from = end - 1
+        while from > 0 && s.digs[from - 1].to_u64() / layer == s.digs[end - 1].to_u64() / layer { from -= 1 }
+        for i in from..end { j.cells.push(s.digs[i]) }
+        end = from
+    }
+    for i in s.solid { j.cells.push(i) }
+    for i in s.hung { j.cells.push(i) }
+    j.kinds = j.cells.map { i => s.want.cells[i.to_u64()] }
+    j.palette = s.want.palette.clone()
+    j.low = s.want.low
+    j.wide = s.want.wide
+    j.deep = s.want.deep
+    j.next = 0
+    j.steps = j.cells.len().to_i64()
+    j.elapsed = 0
+    j.done = false
+    j.floor = s.sketch.plan.floor
+    j.area = s.sketch.plan.area()
+    j.grounds = s.sketch.plan.grounds.clone()
+    j.gates = []
+    for g in s.sketch.plan.gates {
+        let kind = s.sketch.plan.at(g)
+        if kind != NOTHING && kind != s.air { j.gates.push(GateBlock { at: g, state: s.want.palette[kind.to_u64()].clone() }) }
+    }
+}

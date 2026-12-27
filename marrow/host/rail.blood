@@ -1,0 +1,109 @@
+namespace ic_host
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What trains need of the game: who is in their way, and words that lie flat on a board.
+
+fn is_among(all: [u64], one: u64) -> bool {
+    for a in all { if a == one { return true } }
+    false
+}
+
+/// The living things that touch a box, players too; how many of them were written to `out`. To the game every entity of
+/// a mod is alive, so those of the kinds in `hulls`, hashes of their type, are left out.
+pub fn living_in(dim: i32, lo: (f64, f64, f64), hi: (f64, f64, f64), hulls: [u64], mut out: [u64]) -> u64 needs { marrow.WorldRead } {
+    let ids: [ai.EntityId; 64] = [ai.EntityId { bits: 0 }; 64]
+    let n = marrow.WorldRead.entity_query_box(dim, marrow.Vec3d { x: lo.0, y: lo.1, z: lo.2 }, marrow.Vec3d { x: hi.0, y: hi.1, z: hi.2 }, mut ids).to_u64()
+    let got: u64 = 0
+    for id in ids[0..std.num.min(n, 64)] {
+        if got == out.len() { break }
+        let .Some(e) = marrow.WorldRead.entity_get(id) else { continue }
+        if e.flags & marrow.ENTITY_FLAG_LIVING == 0 || is_among(hulls, e.type_hash) { continue }
+        out[got] = id.bits
+        got += 1
+    }
+    got
+}
+
+/// Throws something that way, in blocks a tick. `player` is who it is, 0 for anything but a player: the id
+/// alone does not tell, for in the game every entity has one that could be a player's.
+pub fn fling(entity: u64, player: u32, vx: f64, vy: f64, vz: f64) needs { marrow.WorldWrite } {
+    if player != 0 { let _ = marrow.player_set_velocity(player, vx.to_f32(), vy.to_f32(), vz.to_f32()) }
+    else { let _ = marrow.WorldWrite.entity_set_velocity(ai.EntityId { bits: entity }, vx.to_f32(), vy.to_f32(), vz.to_f32()) }
+}
+
+/// The first free height above the ground, or above the ground of the sea.
+pub fn top_free(dim: i32, x: i32, z: i32) -> Option<i32> needs { marrow.WorldRead } { marrow.WorldRead.heightmap_y(dim, 1, x, z) }
+
+/// The same for land that is not loaded, as it was made.
+pub fn land_height(dim: i32, x: i32, z: i32) -> i32 needs { marrow.WorldRead } {
+    if top_free(dim, x, z) is .Some(y) { return y }
+    made_height(dim, x, z)
+}
+
+/// The first free height above the ground as it was made, whatever stands there now.
+pub fn made_height(dim: i32, x: i32, z: i32) -> i32 needs { marrow.WorldRead } { made_land(dim, x, z, marrow.GEN_SAMPLE_FLAG_SKIP_BIOME).height }
+
+pub fn sea_level(dim: i32) -> i32 needs { marrow.WorldRead } { made_land(dim, 0, 0, marrow.GEN_SAMPLE_FLAG_SKIP_BIOME | marrow.GEN_SAMPLE_FLAG_SKIP_HEIGHT).sea_level }
+
+fn made_land(dim: i32, x: i32, z: i32, flags: u8) -> marrow.GenColumnSample needs { marrow.WorldRead } {
+    let out = [marrow.gen_column_sample_empty()]
+    let _ = marrow.WorldRead.sample_gen_columns(dim, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, flags, [x, z], mut out)
+    out[0]
+}
+
+/// Writes the four lines on the front of a sign.
+pub fn write_sign(dim: i32, x: i32, y: i32, z: i32, lines: [str; 4]) needs { marrow.WorldWrite } {
+    let out: Vec<u8> = [10, 0, 0, 10]
+    nbt_text(mut out, "front_text")
+    out.push(9)
+    nbt_text(mut out, "messages")
+    for b in [8u8, 0, 0, 0, 4] { out.push(b) }
+    for l in lines { nbt_text(mut out, l) }
+    out.push(0)
+    out.push(0)
+    let _ = marrow.WorldWrite.set_block_entity_nbt(dim, x, y, z, 0, out)
+}
+
+/// What a player wrote on a stack at an anvil, "" when nothing.
+pub fn stack_title(player_id: u32, slot: u16) -> str needs { marrow.WorldRead } {
+    let raw: [u8; 256] = [0; 256]
+    let n = marrow.WorldRead.player_item_text(player_id, slot, marrow.ITEM_TEXT_CUSTOM_NAME, 0, mut raw).to_u64()
+    if n == 0 || n > 256 { "" } else { std.text.from_utf8_lossy(raw[0..n].to_vec()) }
+}
+
+/// A line that lies flat and shines by itself; its top left corner is there, and it is read by who looks at `yaw`, as
+/// the game turns what faces that way. `size` is blocks per pixel of the font.
+pub fn FloatWords.lay_flat(mut w: FloatWords, text: str, x: f64, y: f64, z: f64, yaw: f64, size: f64, rgba: u32) {
+    let raw: [u8] = text
+    if raw.len() == 0 { return }
+    let (sin, cos) = ic_core.sin_cos(yaw * -0.008726646259971648)
+    w.cmds.push(marrow.WorldTextCmd { pos: [x, y, z], quat: [0.0, sin.to_f32(), 0.0, cos.to_f32()], scale: size.to_f32(), rgba: rgba, bg_rgba: 0,
+        text_off: w.text.len().to_u32(), text_len: raw.len().to_u16(), block_light: 15, sky_light: 15,
+        flags: marrow.WORLD_TEXT_ALIGN_LEFT | marrow.WORLD_TEXT_FLAG_FULLBRIGHT, pad: 0 })
+    for b in raw { w.text.push(b) }
+}
+
+/// More would leave no room for the letters of the frame.
+const MOST_PLATES: u64 = 3000
+
+/// A plain field that shines by itself: its top left corner is there, `right` is one block to the right for who reads it.
+/// The game draws one only behind a text, ten pixels high and from one pixel before the first letter to the end of the
+/// last, so it stands behind spaces of four pixels each. What is higher than wide is laid on its side.
+pub fn FloatWords.lay_plate(mut w: FloatWords, corner: (f64, f64, f64), right: (f64, f64), yaw: f64, wide: f64, high: f64, rgba: u32) {
+    if wide <= 0.0 || high <= 0.0 { return }
+    let tall = high > wide
+    let (long, size) = if tall { (high, wide / 10.0) } else { (wide, high / 10.0) }
+    let spaces = std.num.min(std.f64.floor((long / size - 1.0) / 4.0 + 0.000001).to_i64(), 500)
+    let part = (spaces * 4 + 1).to_f64() * size
+    let (sin, cos) = ic_core.sin_cos(yaw * -0.008726646259971648)
+    let turn: [f32; 4] = if tall { [(sin * -0.7071067811865476).to_f32(), (sin * 0.7071067811865476).to_f32(), (cos * -0.7071067811865476).to_f32(), (cos * 0.7071067811865476).to_f32()] } else { [0.0, sin.to_f32(), 0.0, cos.to_f32()] }
+    let from: f64 = 0.0
+    while from < long - size * 0.001 && w.cmds.len() < MOST_PLATES {
+        // the last one ends where the field does
+        let at = std.f64.min(from, long - part) + size
+        let (across, down) = if tall { (wide - size, at) } else { (at, size) }
+        w.cmds.push(marrow.WorldTextCmd { pos: [corner.0 + right.0 * across, corner.1 - down, corner.2 + right.1 * across], quat: turn, scale: size.to_f32(), rgba: rgba, bg_rgba: rgba,
+            text_off: w.text.len().to_u32(), text_len: spaces.to_u16(), block_light: 15, sky_light: 15, flags: marrow.WORLD_TEXT_ALIGN_LEFT | marrow.WORLD_TEXT_FLAG_FULLBRIGHT, pad: 0 })
+        for _i in 0..spaces { w.text.push(32) }
+        from += part
+    }
+}

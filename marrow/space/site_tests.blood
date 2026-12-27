@@ -1,0 +1,412 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const MINE: str = "p:me"
+const THEIRS: str = "p:other"
+const HERE: Pos = Pos { x: 10, y: 64, z: -20 }
+
+priv fn pos_of(text: str) -> Pos {
+    let n = text.split(",")
+    Pos { x: number(n[0]), y: number(n[1]), z: number(n[2]) }
+}
+
+priv fn number(text: str) -> i64 { std.num.parse_i64(text) ?? 0 }
+
+priv fn pos_text(pos: Option<Pos>) -> str { if pos is .Some(p) { "${p.x},${p.y},${p.z}" } else { "" } }
+
+priv fn state_of(name: str) -> RocketState {
+    match name {
+        "BUILDING" => .Building,
+        "READY" => .Ready,
+        "FLYING" => .Flying,
+        _ => .NeedsService,
+    }
+}
+
+priv fn state_text(state: RocketState) -> str {
+    match state {
+        .Building => "BUILDING",
+        .Ready => "READY",
+        .Flying => "FLYING",
+        .NeedsService => "NEEDS_SERVICE",
+    }
+}
+
+fn whole(needs: [Need]) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for need in needs { out.push(Part { item: need.item.clone(), count: need.count, grade: .None, bought: true }) }
+    out
+}
+
+/// A rocket of `space_sites.tsv`.
+priv fn put_rocket(mut space: Space, catalog: Catalog, text: str) {
+    if text == "" { return }
+    let n = text.split(",")
+    let kind = kind_named(n[0])
+    let fuel = if kind is .Anvil | .Argosy { number(n[8]) } else { number(n[7]) }
+    let rocket = Rocket {
+        id: space.next_id,
+        owner: MINE,
+        kind,
+        mount: HERE,
+        state: state_of(n[1]),
+        ready_at: number(n[2]),
+        oxygen: number(n[6]),
+        fuel,
+        fired: n[9] == "1",
+        in_orbit: n[10] == "1",
+    }
+    if n[3] == "1" { rocket.body = whole(catalog.kit(kind, .Body)) }
+    if n[4] == "1" { rocket.upper = whole(catalog.kit(kind, .Upper)) }
+    if n[5] != "" { rocket.upper.push(Part { item: n[5].clone(), count: 1, grade: .None, bought: true }) }
+    space.next_id += 1
+    space.rockets.push(move rocket)
+}
+
+test "launch sites: towers, pads, test sites and every reason a rocket may not fly are the original's" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let rows = oracle("space_sites.tsv")
+        for i in 0..rows.len() {
+            let space = Space.new()
+            let last = HERE
+            let last_owner = MINE
+            let all = rows.text(i, 1).to_owned()
+            for word in all.split(";") {
+                let n = word.split(",")
+                last = Pos { x: number(n[1]), y: number(n[2]), z: number(n[3]) }
+                last_owner = if n[4] == "1" { MINE } else { THEIRS }
+                space.site.place(last, piece_named(n[0]) ?? .Pad, last_owner)
+            }
+            if rows.text(i, 2) != "" { assert space.site.bend(pos_of(rows.text(i, 2).to_owned()), MINE) }
+            put_rocket(mut space, catalog, rows.text(i, 3).to_owned())
+            put_rocket(mut space, catalog, rows.text(i, 4).to_owned())
+            assert space.launch_problem(catalog, HERE, MINE, .None) == rows.text(i, 5)
+            let tower = if space.site.tower(HERE, MINE) is .Some(t) {
+                "Tower[base={x=${t.base.x}, y=${t.base.y}, z=${t.base.z}}, sections=${t.sections}, arms=${t.arms}, damaged=${t.bent}]"
+            } else {
+                ""
+            }
+            assert tower == rows.text(i, 6)
+            assert space.site.tower_problem(catalog, HERE, MINE) == rows.text(i, 7)
+            let needs: Vec<str> = []
+            let kinds: [Kind; 3] = [.Cricket, .Heron, .Anvil]
+            for kind in kinds {
+                for need in space.site.needs(catalog, HERE, MINE, kind) {
+                    needs.push("${need.label}:${need.need}:${need.have}:${need.reach}")
+                }
+            }
+            assert std.text.join(needs, "|") == rows.text(i, 8)
+            assert pos_text(space.site.pad(HERE, MINE)) == rows.text(i, 9)
+            assert space.site.placed(catalog, last, last_owner) == rows.text(i, 10)
+            if rows.text(i, 11) == "" { continue }
+            let deflector = pos_of(rows.text(i, 11).to_owned())
+            let partner = space.site.test_partner(deflector, MINE)
+            assert pos_text(partner) == rows.text(i, 12)
+            if partner is .Some(other) { assert pos_text(.Some(test_spot(deflector, other))) == rows.text(i, 13) }
+            assert space.site.test_problem(catalog, deflector, MINE) == rows.text(i, 14)
+        }
+    }
+}
+
+/// The tower the oracle puts beside its mount: some of its pieces may stand on other land.
+priv fn oracle_tower(mut space: Space) -> Pos {
+    let rng = ic_core.Rng.new(1)
+    let base = Pos { x: HERE.x + 9, y: HERE.y + rng.next_int(5).to_i64() - 2, z: HERE.z + 2 }
+    for i in 0..8 { space.site.place(above(base, i.to_i64()), .Tower, oracle_owner(mut rng)) }
+    let sides = beside(above(base, 7))
+    for i in 0..2 { space.site.place(sides[i], .Arm, oracle_owner(mut rng)) }
+    base
+}
+
+priv fn oracle_owner(mut rng: ic_core.Rng) -> str { if rng.next_int(14) == 0 { THEIRS } else { MINE } }
+
+priv fn counts(parts: Vec<Part>, needs: [Need]) -> str {
+    let words: Vec<str> = []
+    for need in needs { words.push("${have(parts, need.item)}") }
+    std.text.join(words, "/")
+}
+
+/// Every rocket on record as `space_mounts.tsv` writes it.
+priv fn records(space: Space, catalog: Catalog, now: i64) -> str {
+    let out = ""
+    let kinds: [Kind; 4] = [.Cricket, .Heron, .Anvil, .Argosy]
+    for kind in kinds {
+        for r in space.rockets {
+            if r.kind != kind { continue }
+            let left = std.num.max(0, r.ready_at - now)
+            out.push("${catalog.rocket(kind).id},${state_text(r.state)},${flag(r.built)},$left,${r.oxygen},${r.fuel},")
+            out.push("${flag(r.serviced)},${flag(r.fired)},${r.flights},${counts(r.body, catalog.kit(kind, .Body))},")
+            out.push("${counts(r.upper, catalog.kit(kind, .Upper))},${r.grade},${r.bought_value(catalog)},")
+            out.push("${r.due(catalog)};")
+        }
+    }
+    out
+}
+
+priv fn stock_of(text: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if text == "" { return out }
+    for word in text.split(";") {
+        let n = word.split(":")
+        let grade = number(n[2])
+        out.push(Part { item: n[0].clone(), count: number(n[1]), grade: if grade < 0 { .None } else { .Some(grade) }, bought: false })
+    }
+    out
+}
+
+priv fn press(mut space: Space, catalog: Catalog, op: str, kind: Kind, item: str, stage: str, shown: i64, mut deal: Deal) -> str {
+    match op {
+        "order" => {
+            let part: KitPart = if stage == "upper" { .Upper } else { .Body }
+            let into: Kind = if stage == "ship" { .Argosy } else { kind }
+            space.order(catalog, HERE, MINE, Order { kind: into, part, item: item.clone(), shown }, "", mut deal)
+        },
+        "deliver" => space.deliver(catalog, HERE, MINE, kind, "", mut deal),
+        "build" => space.build(catalog, HERE, MINE, kind, mut deal),
+        "load" => space.load_fuel(catalog, HERE, MINE, kind, mut deal),
+        "service" => space.service(catalog, HERE, MINE, kind, mut deal),
+        "repair" => space.repair_tower(catalog, HERE, MINE, mut deal),
+        _ => "",
+    }
+}
+
+/// What a flight leaves behind, for every rocket that stands ready.
+priv fn fly_all(mut space: Space) {
+    for rocket in mut space.rockets {
+        if !(rocket.state is .Ready) { continue }
+        rocket.state = .NeedsService
+        rocket.flights += 1
+        rocket.landings += 1
+        rocket.serviced = false
+        rocket.fired = false
+        rocket.oxygen = 0
+        rocket.fuel = 0
+        rocket.upper.clear()
+    }
+}
+
+test "whole sessions at the mount give the original's words, bills, leftovers and records after every press" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let rows = oracle("space_mounts.tsv")
+        let now: i64 = 500
+        let space = Space.new()
+        let base = HERE
+        for i in 0..rows.len() {
+            if rows.int(i, 1) == 0 {
+                space = Space.new()
+                space.site.place(HERE, .Mount, MINE)
+                base = oracle_tower(mut space)
+            }
+            let op = rows.text(i, 3).to_owned()
+            let deal = Deal {
+                now,
+                stock: stock_of(rows.text(i, 7).to_owned()),
+                money: if yes(rows, i, 8) { 1_000_000_000 } else { 0 },
+                person: if yes(rows, i, 9) { .Some(7) } else { .None },
+            }
+            space.claim(HERE, MINE)
+            let kind = kind_named(rows.text(i, 2))
+            let said = press(mut space, catalog, op, kind, rows.text(i, 4).to_owned(), rows.text(i, 5).to_owned(), rows.int(i, 6), mut deal)
+            match op {
+                "bend" => { let _ = space.site.bend(base, MINE) },
+                "finish" => { let _ = space.finish_due(catalog, now + 1_000_000) },
+                "fired" => { for rocket in mut space.rockets { rocket.fired = true } },
+                "flown" => fly_all(mut space),
+                "apart" => space.drop_apart(HERE, MINE),
+                _ => {},
+            }
+            assert said == rows.text(i, 10)
+            assert deal.cost == rows.int(i, 11)
+            let left: Vec<str> = []
+            for part in deal.stock { left.push("${part.count}") }
+            assert std.text.join(left, ";") == rows.text(i, 12)
+            assert records(space, catalog, now) == rows.text(i, 13)
+            if rows.text(i, 14) != "" {
+                let mask: i64 = 0
+                for at in space.apart(HERE, MINE) { mask += if space.rockets[at].kind is .Argosy { 2 } else { 1 } }
+                let words = space.apart_text(catalog, HERE, MINE, now + 3000)
+                assert "$mask,${space.build_cost(catalog, HERE, MINE)},$words" == rows.text(i, 14)
+            }
+            assert space.launch_problem(catalog, HERE, MINE, .None) == rows.text(i, 15)
+        }
+    }
+}
+
+priv fn nation_name(id: str) -> str {
+    match id {
+        "meridia" => "Meridia",
+        "norhaven" => "Norhaven",
+        "kestrel" => "Kestrel",
+        "solvane" => "Solvane",
+        _ => "Tarn",
+    }
+}
+
+priv fn offers_text(jobs: Jobs, owner: str) -> str {
+    let rows: Vec<str> = []
+    for board in jobs.boards {
+        if board.owner != owner { continue }
+        for o in board.offers {
+            let state = if o.state is .Open { "OPEN" } else { "ACCEPTED" }
+            rows.push("${o.id}~${o.kind}~${o.nation}~${o.customer}~${o.vehicle}~${o.fee}~${o.expended}~${o.propellant}~${o.pay}~${o.satellite}~$state~${o.day}~${o.supply}")
+        }
+    }
+    std.text.join(rows, "|")
+}
+
+test "every day's offers for 120 owners, their pay and the limit on jobs a day are the original's" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let rows = oracle("space_offers.tsv")
+        let jobs = Jobs.new()
+        for i in 0..rows.len() {
+            if rows.int(i, 1) == 0 { jobs = Jobs.new() }
+            let owner = rows.text(i, 2).to_owned()
+            let day = rows.int(i, 3)
+            let nations: Vec<Nation> = []
+            let names = rows.text(i, 5).to_owned()
+            if names != "" {
+                for id in names.split(",") { nations.push(Nation { id: id.clone(), name: nation_name(id) }) }
+            }
+            let has = rows.int(i, 6)
+            let _ = jobs.refresh(catalog, owner, day, nations, rows.int(i, 4))
+            let _ = jobs.daily(catalog, owner, day, nations, "heavy", has & 1 != 0)
+            let _ = jobs.daily(catalog, owner, day, nations, "crew_orbit", has & 2 != 0)
+            let _ = jobs.daily(catalog, owner, day, nations, "crew_moon", has & 4 != 0)
+            let _ = jobs.daily(catalog, owner, day, nations, "moon_cargo", has & 8 != 0)
+            assert offers_text(jobs, owner) == rows.text(i, 7)
+            let held = jobs.accepted(owner).is_some()
+            assert held == yes(rows, i, 9)
+            let id = rows.int(i, 8).to_u64()
+            if id == 0 { continue }
+            if held {
+                assert jobs.take(owner).is_some()
+                continue
+            }
+            let counted = jobs.count("p:me", day, 2)
+            assert counted == yes(rows, i, 10)
+            if !counted { continue }
+            let at = jobs.board(owner)
+            for offer in mut jobs.boards[at].offers { if offer.id == id { offer.state = .Accepted } }
+        }
+    }
+}
+
+test "space pay goes out at the original's pace, and one person's companies share the hourly limit" {
+    provide { std.sys.Host } {
+        let rows = oracle("space_ledger.tsv")
+        let ledger = Ledger.new()
+        for i in 0..rows.len() {
+            if rows.int(i, 1) == 0 { ledger = Ledger.new() }
+            let owner = rows.text(i, 3).to_owned()
+            let now = rows.int(i, 2)
+            ledger.add(owner, rows.int(i, 4))
+            assert ledger.take(owner, "p:one", now, 1_000_000) == rows.int(i, 5)
+            assert ledger.waiting(owner) == rows.int(i, 6)
+            assert ledger.used("p:one", now) == rows.int(i, 7)
+        }
+    }
+}
+
+// ---- a whole job, from the desk to the money
+
+/// A Heron ready to fly from a complete site.
+fn heron_site(catalog: Catalog, owner: str) -> Space {
+    let space = Space.new()
+    space.site.place(HERE, .Mount, owner)
+    space.site.place(Pos { x: 50, ..HERE }, .Pad, owner)
+    space.site.place(Pos { x: 14, ..HERE }, .Console, owner)
+    space.site.place(Pos { x: 16, ..HERE }, .Dish, owner)
+    space.site.place(Pos { x: 18, ..HERE }, .Tank, owner)
+    let kind = catalog.rocket(.Heron)
+    space.rockets.push(Rocket {
+        id: 1, owner: owner.clone(), kind: .Heron, mount: HERE, state: .Ready, built: true, fired: true,
+        body: whole(catalog.kit(.Heron, .Body)), upper: whole(catalog.kit(.Heron, .Upper)), oxygen: kind.oxygen, fuel: kind.fuel,
+    })
+    space.next_id = 2
+    space
+}
+
+/// The rows of My Businesses about its rockets, satellites and what they were paid.
+fn business(space: Space, catalog: Catalog, owner: str, used: i64) -> str {
+    let out: Vec<str> = []
+    for (d, _at) in space.duties(catalog, owner, Hired {}, used, 5000) {
+        for word in ["Heron", "running now", " launched.", "last hour"] { if d.title.contains(word) { out.push("${d.title} ${d.detail}") } }
+    }
+    std.text.join(out, "|")
+}
+
+fn fly_out(mut space: Space, catalog: Catalog, now: i64) {
+    let happened: Vec<(u64, u64)> = []
+    for i in 0..4200 { let _ = space.fly(catalog, now + i.to_i64(), { _ => false }, { _ => true }, { _ => .Offline }, mut happened) }
+}
+
+test "a government job is taken once, paid once when the satellite deploys, and cannot be given up in flight" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let space = heron_site(catalog, "b:orbital")
+        let nations: Vec<Nation> = [Nation { id: "tarn", name: "Tarn" }]
+        let first = Visitor { player: 1, person: "p:1", day: 0 }
+        let second = Visitor { player: 2, person: "p:2", day: 0 }
+        assert space.list_jobs(catalog, "b:orbital", 0, nations, Means {})
+        let offer = space.jobs.boards[0].offers[0].clone()
+        assert space.accept_job(catalog, "b:orbital", offer.id, first, { _ => -21 }) == catalog.say("job_standing", ["Tarn", "-20"])
+        assert space.accept_job(catalog, "b:orbital", offer.id, first, { _ => 0 }) == catalog.say("job_heron", [])
+        // a partner who presses the same row a moment later gets nothing
+        assert space.accept_job(catalog, "b:orbital", offer.id, second, { _ => 0 }) == catalog.say("job_gone", [])
+        assert space.poll(catalog, HERE, "b:orbital", space.wanted(catalog, "b:orbital")) == ""
+        let flight = space.launch(catalog, HERE, "b:orbital", 1, Conditions { now: 100, seed: 5 })
+        assert flight.is_some()
+        std.test.assert_eq("under way", business(space, catalog, "b:orbital", 0), "Heron: flying 0 flights|A launch is running now. ")
+        space.flights[0].fault = Fault {}
+        assert space.poll(catalog, HERE, "b:orbital", .None) == catalog.say("launch_running", [])
+        assert space.drop_job(catalog, "b:orbital") == catalog.say("drop_flying", [])
+        fly_out(mut space, catalog, 100)
+        assert space.flights[0].phase is .Done && space.flights[0].paid
+        assert space.ledger.waiting("b:orbital") == offer.pay && offer.pay > offer.fee
+        assert space.jobs.accepted("b:orbital") is .None
+        assert space.satellites.len() == 1 && space.firsts.len() == 2
+        assert space.rockets[0].state is .NeedsService && space.rockets[0].upper.is_empty()
+        std.test.assert_eq("landed", business(space, catalog, "b:orbital", 5000), "Heron: needs service 1 flights|1 satellite launched. |Satellite pay in the last hour: $5,000 of ${ic_core.money(catalog.rules.hour_cap)}. ")
+        std.test.assert_eq("somebody else", business(space, catalog, "b:other", 5000), "")
+        for owner in ["b:orbital", "b:other"] { space.satellites.push(InOrbit { flight: 9, owner: owner.clone(), name: "", customer: "", day: 1 }) }
+        std.test.assert_eq("a second one", business(space, catalog, "b:orbital", 0), "Heron: needs service 1 flights|2 satellites launched. ")
+    }
+}
+
+test "a job whose rocket breaks up pays nothing and costs standing, and a job nobody flies lapses after three days" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let space = heron_site(catalog, MINE)
+        let nations: Vec<Nation> = [Nation { id: "tarn", name: "Tarn" }]
+        let me = Visitor { player: 1, person: "p:1", day: 0 }
+        let _ = space.list_jobs(catalog, MINE, 0, nations, Means {})
+        let offers = [offer.id for offer in space.jobs.boards[0].offers]
+        let _ = space.accept_job(catalog, MINE, offers[0], me, { _ => 0 })
+        let _ = space.launch(catalog, HERE, MINE, 1, Conditions { now: 100, seed: 5 })
+        space.flights[0].fault = Fault { kind: .Breakup, at: 500 }
+        fly_out(mut space, catalog, 100)
+        assert space.flights[0].phase is .Failed && space.rockets.is_empty()
+        assert space.ledger.waiting(MINE) == 0 && standing_change(space) == -2
+        let _ = space.accept_job(catalog, MINE, offers[1], me, { _ => 0 })
+        // A day without its taker does not count; the first time little is left, it is made ten minutes, but only once.
+        assert space.takers() == [1u64]
+        space.jobs_wait(24000, 24000, [2u64])
+        space.jobs_wait(24000, 24000, [1u64])
+        space.expire_jobs(catalog, 4 * 24000 - 1)
+        assert space.jobs.accepted(MINE).is_some()
+        space.jobs_wait(4 * 24000 - 100, 0, [1u64])
+        space.jobs_wait(4 * 24000 + 11000, 0, [1u64])
+        space.expire_jobs(catalog, 4 * 24000 + 11899)
+        assert space.jobs.accepted(MINE).is_some()
+        space.expire_jobs(catalog, 4 * 24000 + 11900)
+        assert space.jobs.accepted(MINE) is .None && standing_change(space) == -4
+    }
+}
+
+priv fn standing_change(space: Space) -> i64 {
+    let sum: i64 = 0
+    for notice in space.notices { if notice is .Standing(_, _, change, _) { sum += change } }
+    sum
+}

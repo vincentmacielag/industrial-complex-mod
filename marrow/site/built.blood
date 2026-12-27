@@ -1,0 +1,404 @@
+namespace ic_site
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What the original built on the nation map, as tools/map_cut.py packed it: one file for 128 by 128 chunks, in it
+// groups of 4 by 4 chunks, and for each chunk only the blocks that are not the ground's own.
+
+pub const MAP_FOLDER: str = "assets/indcomplex/data/site/map/"
+/// A cell is y << 8 | z << 4 | x, with y counted from the bottom of the world.
+pub const CHUNK_TALL: u64 = 384
+
+pub struct MapSign { pub cell: u64, pub colour: u8, pub glows: bool, pub text: str }
+
+const COLOURS: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+
+fn nbt_text(mut out: Vec<u8>, text: str) {
+    let bytes = std.bytes.of_str(text)
+    out.push((bytes.len() >> 8).to_u8())
+    out.push((bytes.len() & 255).to_u8())
+    for b in bytes { out.push(b) }
+}
+
+fn nbt_tag(mut out: Vec<u8>, kind: u8, name: str) {
+    out.push(kind)
+    nbt_text(mut out, name)
+}
+
+/// The front of the sign as the game saves it: a compound of its colour, whether it glows, and always four lines.
+pub fn MapSign.nbt(s: MapSign) -> Vec<u8> {
+    let out: Vec<u8> = []
+    nbt_tag(mut out, 10, "")
+    nbt_tag(mut out, 10, "front_text")
+    nbt_tag(mut out, 8, "color")
+    nbt_text(mut out, COLOURS[(s.colour & 15).to_u64()])
+    nbt_tag(mut out, 1, "has_glowing_text")
+    out.push(if s.glows { 1 } else { 0 })
+    nbt_tag(mut out, 9, "messages")
+    for b in [8u8, 0, 0, 0, 4] { out.push(b) }
+    let lines = s.text.split("\n")
+    for i in 0..4 { nbt_text(mut out, if i < lines.len() { lines[i] } else { "" }) }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+const PER_LITRE: str = "\ncr / L\n"
+
+/// The middle sign over the pumps of a filling station: what fuel costs there changes.
+pub fn MapSign.is_price(s: MapSign) -> bool { s.text.ends_with(PER_LITRE) }
+
+/// What such a sign says while a litre costs `price`.
+pub fn price_sign(price: str) -> Vec<u8> { MapSign { cell: 0, colour: 4, glows: true, text: "\n$price$PER_LITRE" }.nbt() }
+
+/// The work done on one chunk.
+pub struct Built {
+    /// Changed cells, lowest first, and what each is now, as a line of states.txt.
+    pub cells: Vec<u64>
+    pub states: Vec<u32>
+    /// A bit for each column (z << 4 | x) whose lowest block was put on firm ground.
+    pub stands: Vec<u8>
+    pub signs: Vec<MapSign>
+}
+
+pub struct MapSquare {
+    pub x: i32
+    pub z: i32
+    data: Vec<u8>
+    /// The group unpacked last: chunks come in the order of a spiral, so the next is often in it too.
+    slot: Option<u64>
+    group: Vec<u8>
+}
+
+pub fn map_square_file(x: i32, z: i32) -> str { "$MAP_FOLDER${x}_$z.bin" }
+
+pub fn MapSquare.new(x: i32, z: i32, move data: Vec<u8>) -> MapSquare { MapSquare { x: x, z: z, data: data, slot: .None, group: [] } }
+
+fn low_u16(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 }
+
+fn low_u32(b: [u8], at: u64) -> u64 { low_u16(b, at) | low_u16(b, at + 2) << 16 }
+
+fn MapSquare.unpack(mut s: MapSquare, slot: u64) {
+    if s.slot == .Some(slot) { return }
+    s.slot = .Some(slot)
+    s.group = []
+    if s.data.len() < 2 { return }
+    let n = low_u16(s.data, 0)
+    if s.data.len() < 2 + 6 * n { return }
+    let start = 2 + 6 * n
+    for i in 0..n {
+        let end = low_u32(s.data, 4 + 6 * i)
+        if low_u16(s.data, 2 + 6 * i) == slot {
+            if start < end && end <= s.data.len() {
+                s.group = std.compress.deflate.inflate_zlib(s.data[start..end], std.compress.deflate.Options.default()) ?? []
+            }
+            return
+        }
+        start = end
+    }
+}
+
+/// The first chunk of each group of 4 by 4 the file has.
+pub fn MapSquare.groups(s: MapSquare) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    if s.data.len() < 2 { return out }
+    let n = low_u16(s.data, 0)
+    if s.data.len() < 2 + 6 * n { return out }
+    for i in 0..n {
+        let slot = low_u16(s.data, 2 + 6 * i).to_i32()
+        out.push((s.x * 128 + (slot & 31) * 4, s.z * 128 + (slot >> 5) * 4))
+    }
+    out
+}
+
+/// What stands where `top` was built over it.
+pub fn Built.under(b: Built, top: Built) -> Built {
+    let out = Built { cells: [], states: [], stands: b.stands.clone(), signs: [] }
+    let k: u64 = 0
+    for i in 0..b.cells.len() {
+        while k < top.cells.len() && top.cells[k] < b.cells[i] {
+            out.cells.push(top.cells[k])
+            out.states.push(top.states[k])
+            k += 1
+        }
+        if k < top.cells.len() && top.cells[k] == b.cells[i] { continue }
+        out.cells.push(b.cells[i])
+        out.states.push(b.states[i])
+    }
+    while k < top.cells.len() {
+        out.cells.push(top.cells[k])
+        out.states.push(top.states[k])
+        k += 1
+    }
+    for s in b.signs { if top.state_at(s.cell) is .None { out.signs.push(MapSign { cell: s.cell, colour: s.colour, glows: s.glows, text: s.text.clone() }) } }
+    for s in top.signs { out.signs.push(MapSign { cell: s.cell, colour: s.colour, glows: s.glows, text: s.text.clone() }) }
+    out
+}
+
+/// The line of states.txt that was built into a cell.
+pub fn Built.state_at(b: Built, cell: u64) -> Option<u32> {
+    let (low, high): (u64, u64) = (0, b.cells.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if b.cells[mid] < cell { low = mid + 1 } else { high = mid }
+    }
+    if low < b.cells.len() && b.cells[low] == cell { .Some(b.states[low]) } else { .None }
+}
+
+/// What was built on the chunk; `.None` when nothing was.
+pub fn MapSquare.built(mut s: MapSquare, cx: i32, cz: i32) -> Option<Built> {
+    s.unpack((cx & 127).to_u64() >> 2 | (cz & 127).to_u64() >> 2 << 5)
+    if s.group.is_empty() { return .None }
+    let r = Rd.new(std.mem.take(mut s.group))
+    let out = read_built(mut r, (cx & 3).to_u64() | (cz & 3).to_u64() << 2)
+    s.group = std.mem.take(mut r.b)
+    out
+}
+
+fn read_built(mut r: Rd, chunk: u64) -> Option<Built> {
+    let palette: Vec<u32> = []
+    for _i in 0..r.var() { palette.push(r.var().to_u32()) }
+    let mask = r.u8().to_u64() | r.u8().to_u64() << 8
+    if mask >> chunk & 1 == 0 { return .None }
+    for i in 0..chunk {
+        if mask >> i & 1 == 1 {
+            let skip = r.var()
+            r.at += skip
+        }
+    }
+    let _ = r.var()
+    let out = Built { cells: [], states: [], stands: r.bytes(32), signs: [] }
+    let n = r.var()
+    let gaps: Vec<u64> = Vec.with_capacity(n)
+    for _i in 0..n { gaps.push(r.var()) }
+    let at: u64 = 0
+    for i in 0..n {
+        at += gaps[i]
+        for _k in 0..r.var() + 1 {
+            out.cells.push(at)
+            at += 1
+        }
+    }
+    let kinds = r.var()
+    let ids: Vec<u64> = Vec.with_capacity(kinds)
+    for _i in 0..kinds { ids.push(r.var()) }
+    for i in 0..kinds {
+        let state = palette[ids[i]]
+        for _k in 0..r.var() + 1 { out.states.push(state) }
+    }
+    for _i in 0..r.var() {
+        let cell = r.var()
+        let look = r.u8()
+        let long = r.var()
+        out.signs.push(MapSign { cell: cell, colour: look & 15, glows: look >= 128, text: std.text.from_utf8(r.bytes(long)) ?? "" })
+    }
+    .Some(out)
+}
+
+// ---- putting it into a world ----
+
+@derive(Copy, Eq)
+pub enum Stuff { Air, Fluid, Grown, Solid }
+
+/// What the generator would have grown or poured there, by the name of the block.
+pub fn stuff_of(state: str) -> Stuff {
+    let end = state.find("[") ?? state.len()
+    let name = state[0..end]
+    if !name.starts_with("minecraft:") { return .Solid }
+    let block = name[10..name.len()]
+    for n in ["air", "cave_air", "void_air"] { if block == n { return .Air } }
+    for n in ["water", "lava", "bubble_column"] { if block == n { return .Fluid } }
+    for tail in ["_leaves", "_log", "_sapling", "_mushroom_block", "mushroom_stem", "vine", "bee_nest", "_tulip", "seagrass", "grass", "fern", "_mushroom", "_litter", "_bush", "_roots"] {
+        if block.ends_with(tail) { return .Grown }
+    }
+    for n in ["snow", "cocoa", "sugar_cane", "bamboo", "cactus", "pumpkin", "melon", "kelp", "kelp_plant", "sea_pickle", "lily_pad", "dandelion",
+        "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower", "lily_of_the_valley", "sunflower", "lilac", "peony",
+        "pink_petals", "wildflowers", "moss_carpet", "pale_moss_carpet", "pale_hanging_moss", "glow_lichen", "firefly_bush", "bush", "leaf_litter"] {
+        if block == n { return .Grown }
+    }
+    .Solid
+}
+
+/// Whether it would fall off if what it hangs on or stands on came later.
+pub fn needs_support(state: str) -> bool {
+    for part in ["torch", "sign", "button", "lever", "ladder", "rail", "carpet", "door", "_bed", "lantern", "redstone_wire", "repeater",
+        "comparator", "banner", "tripwire", "pressure_plate", "bell", "scaffolding"] {
+        if state.contains(part) { return true }
+    }
+    stuff_of(state) == .Grown
+}
+
+/// How far trees reach over what was built, and how deep a hole under it is filled.
+pub const TREES_TALL: u64 = 32
+pub const FOOTING: u64 = 8
+pub const NOTHING: u32 = 0xFFFF_FFFF
+
+/// The layers of a chunk one has to know to build there: the first, and how many.
+pub fn Built.layers(b: Built) -> (u64, u64) {
+    let first = std.num.max(b.cells[0] >> 8, FOOTING) - FOOTING
+    let last = std.num.min((b.cells[b.cells.len() - 1] >> 8) + TREES_TALL, CHUNK_TALL - 1)
+    (first, last - first + 1)
+}
+
+/// What has to change in the chunk, as (cell, state), state by state of `ids` (`NOTHING` for one this game lacks).
+/// `now` holds the layers `Built.layers` names, `stuff` says what a state is. Whole when it is asked again: what is
+/// right already is left out. What is `late` comes after all that could hold it.
+pub fn Built.changes(b: Built, now: [u32], ids: [u32], late: [bool], air: u32, ground: u32, stuff: (u32) -> Stuff) -> Vec<(u64, u32)> {
+    let (first, tall) = b.layers()
+    let base = first << 8
+    let want = Vec.filled<u32>(tall << 8, NOTHING)
+    let low: [u64; 256] = [0; 256]
+    let high: [u64; 256] = [0; 256]
+    for i in 0..b.cells.len() {
+        let state = ids[b.states[i].to_u64()]
+        if state == NOTHING { continue }
+        let at = b.cells[i] - base
+        want[at] = state
+        high[at & 255] = at >> 8
+        // Layer 0 lies FOOTING under the lowest block unless the world ends there.
+        if low[at & 255] == 0 && state != air { low[at & 255] = at >> 8 }
+    }
+    let out: Vec<(u64, u32)> = []
+    // Trees go from 4 by 4 columns where something was built up to the open, not where a tunnel runs far below them.
+    let open: [u64; 256] = [0; 256]
+    let clear: [bool; 16] = [false; 16]
+    for c in 0..256 {
+        let y = tall
+        while y > 0 {
+            let kind = stuff(now[(y - 1) << 8 | c])
+            if kind == .Solid || kind == .Fluid { break }
+            y -= 1
+        }
+        open[c] = y
+        if high[c] > 0 && high[c] + 1 >= y && y < tall { clear[c >> 6 << 2 | (c & 15) >> 2] = true }
+    }
+    for c in 0..256 {
+        if !clear[c >> 6 << 2 | (c & 15) >> 2] { continue }
+        for y in open[c]..tall {
+            let at = y << 8 | c
+            if want[at] == NOTHING && stuff(now[at]) == .Grown { out.push((at + base, air)) }
+        }
+    }
+    for c in 0..256 {
+        if b.stands[c >> 3] >> (c & 7).to_u8() & 1 == 0 || low[c] == 0 { continue }
+        let y = low[c]
+        for _i in 0..FOOTING {
+            if y == 0 { break }
+            y -= 1
+            if stuff(now[y << 8 | c]) == .Solid { break }
+            out.push(((y << 8 | c) + base, ground))
+        }
+    }
+    for hung in [false, true] {
+        for i in 0..b.cells.len() {
+            let at = b.cells[i] - base
+            if late[b.states[i].to_u64()] == hung && want[at] != NOTHING && want[at] != now[at] { out.push((b.cells[i], want[at])) }
+        }
+    }
+    out
+}
+
+// ---- tests ----
+
+/// A square with one chunk at (`cx`, 0): the bytes tools/map_cut.py would write.
+fn test_square(cx: i32, body: [u8], palette: [u8]) -> MapSquare {
+    let raw: Vec<u8> = [palette.len().to_u8()]
+    for p in palette { raw.push(p) }
+    let bit = 1u64 << (cx & 3).to_u64()
+    raw.push(bit.to_u8())
+    raw.push(0)
+    raw.push(body.len().to_u8())
+    for x in body { raw.push(x) }
+    let packed = std.compress.deflate.deflate_zlib(raw)
+    let end = 8 + packed.len()
+    let data: Vec<u8> = [1, 0, ((cx & 127) >> 2).to_u8(), 0, (end & 255).to_u8(), (end >> 8).to_u8(), 0, 0]
+    for x in packed { data.push(x) }
+    MapSquare.new(cx >> 7, 0, data)
+}
+
+/// Three blocks on the ground at height 20 in column 5 and a sign over them.
+fn test_body() -> Vec<u8> {
+    let body = Vec.filled<u8>(32, 0)
+    body[0] = 32
+    // Runs: one of a single cell in each of four layers.
+    body.push(4)
+    for gap in [133u8, 40, 255, 1, 255, 1, 255, 1] { body.push(gap) }
+    for _i in 0..4 { body.push(0) }
+    body.push(2)
+    for x in [1u8, 0, 2, 0] { body.push(x) }
+    // The sign: cell 23 << 8 | 5, yellow and glowing.
+    for x in [1u8, 133, 46, 132, 5] { body.push(x) }
+    for x in std.bytes.of_str("A\nBCD") { body.push(x) }
+    body
+}
+
+test "a chunk of the map comes back as it was packed" {
+    let s = test_square(-3, test_body(), [7, 9])
+    assert s.x == -1 && map_square_file(s.x, s.z) == "assets/indcomplex/data/site/map/-1_0.bin"
+    let .Some(b) = s.built(-3, 0) else { assert false }
+    assert b.cells == [5125u64, 5381, 5637, 5893] && b.states == [9u32, 9, 9, 7]
+    assert b.signs.len() == 1 && b.signs[0].cell == 5893 && b.signs[0].colour == 4 && b.signs[0].glows && b.signs[0].text == "A\nBCD"
+    let nbt = b.signs[0].nbt()
+    // compound "", compound "front_text", string "color": 3 + 13 + 8 bytes, then the colour itself
+    assert nbt[0..5] == [10u8, 0, 0, 10, 0] && nbt[24..32] == [0u8, 6, 121, 101, 108, 108, 111, 119]
+    assert !b.signs[0].is_price() && MapSign { cell: 0, colour: 4, glows: true, text: "\n0.50\ncr / L\n" }.is_price()
+    assert price_sign("0.63").len() == nbt.len() + 6
+    let tail = nbt[nbt.len() - 14..nbt.len()]
+    assert tail == [0u8, 1, 65, 0, 3, 66, 67, 68, 0, 0, 0, 0, 0, 0]
+    assert s.built(-4, 0) is .None && s.built(-3, 1) is .None && s.built(-3, 4) is .None
+    assert s.built(-3, 0) is .Some(_)
+}
+
+fn test_stuff(s: u32) -> Stuff { if s == 0 { .Air } else if s == 2 { .Grown } else if s == 3 { .Fluid } else { .Solid } }
+
+test "building fills holes under it, takes the trees above it and leaves the rest" {
+    let s = test_square(0, test_body(), [7, 9])
+    let .Some(b) = s.built(0, 0) else { assert false }
+    let (first, tall) = b.layers()
+    assert first == 12 && tall == 44
+    // 1 is stone up to height 16 and at 19, 2 leaves, 3 water; the states 7 and 9 of the file are 70 and 90 here.
+    let now = Vec.filled<u32>(tall << 8, 0)
+    for i in 0..now.len() { if i >> 8 <= 4 || i >> 8 == 7 && i & 255 != 5 { now[i] = 1 } }
+    now[6 << 8 | 5] = 3
+    now[14 << 8 | 7] = 2
+    now[14 << 8 | 9] = 2
+    let ids = Vec.filled<u32>(10, NOTHING)
+    ids[7] = 70
+    ids[9] = 90
+    let late = Vec.filled<bool>(10, false)
+    late[9] = true
+    let todo = b.changes(now, ids, late, 0, 1, { s => test_stuff(s) })
+    // The leaves in the same 4 by 4 columns, the three empty cells under the block, the four blocks, those that hang last.
+    assert todo == [(6663u64, 0u32), (4869, 1), (4613, 1), (4357, 1), (5893, 70), (5125, 90), (5381, 90), (5637, 90)]
+    for t in todo { now[t.0 - (first << 8)] = t.1 }
+    assert b.changes(now, ids, late, 0, 1, { s => test_stuff(s) }).is_empty()
+}
+
+// The time of this one is what a chunk costs whose group nobody has asked for yet, 1,024 times, in the fullest square there is:
+// `tools/t.ps1 site test ic_site --release --slowest 9 -k "fullest square"`.
+test "every group of the fullest square of the map unpacks" {
+    provide { std.sys.SystemFs } {
+        let s = MapSquare.new(0, -1, std.sys.Fs.read("ic/mod/assets/indcomplex/data/site/map/0_-1.bin") ?? [])
+        // git gets the map with its final cut
+        if s.data.is_empty() { return }
+        let (groups, cells): (u64, u64) = (0, 0)
+        for i in 0..1024 {
+            let got = s.built((i & 31).to_i32() * 4, (i >> 5).to_i32() * 4 - 128)
+            // The first of its 16 chunks may be empty; the group is unpacked all the same.
+            if !s.group.is_empty() { groups += 1 }
+            if got is .Some(b) {
+                assert b.cells.len() == b.states.len()
+                cells += b.cells.len()
+            }
+        }
+        assert groups == low_u16(s.data, 0) && cells > 0
+    }
+}
+
+test "one building over another: its cells win, its signs come, and the groups of a file are known" {
+    let old = Built { cells: [3, 5, 9], states: [1, 1, 1], stands: [], signs: [MapSign { cell: 5, colour: 0, glows: false, text: "old" }, MapSign { cell: 9, colour: 0, glows: false, text: "stays" }] }
+    let new = Built { cells: [1, 5, 10], states: [2, 2, 2], stands: [], signs: [MapSign { cell: 10, colour: 0, glows: false, text: "new" }] }
+    let both = old.under(new)
+    assert both.cells == [1u64, 3, 5, 9, 10] && both.states == [2u32, 1, 2, 1, 2]
+    assert both.signs.len() == 2 && both.signs[0].text == "stays" && both.signs[1].text == "new"
+    assert both.state_at(9) == .Some(1) && both.state_at(4) is .None && both.state_at(11) is .None
+    assert test_square(0, test_body(), [0, 1]).groups() == [(0i32, 0i32)]
+}

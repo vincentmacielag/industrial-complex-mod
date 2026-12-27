@@ -1,0 +1,523 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Garage doors of any size, and the gates that shut by themselves. A garage door is found from its panels
+// whenever somebody touches it; only doors that are moving, or waiting to shut, are kept and cost time.
+
+/// Where in the list the first one is that passes the test.
+pub fn index_by<T>(list: Vec<T>, fits: (T) -> bool) -> Option<u64> {
+    for i in 0..list.len() { if fits(list[i]) { return .Some(i) } }
+    .None
+}
+
+@derive(Copy, Eq, Hash, bind.Pack)
+pub struct Spot { pub dim: i32, pub x: i32, pub y: i32, pub z: i32 }
+
+pub fn Spot.by(s: Spot, x: i32, y: i32, z: i32) -> Spot { Spot { dim: s.dim, x: s.x + x, y: s.y + y, z: s.z + z } }
+
+/// Directions run clockwise from north, like everywhere else.
+pub const SIDES: [str; 4] = ["north", "east", "south", "west"]
+pub const STEP_X: [i32; 4] = [0, 1, 0, -1]
+pub const STEP_Z: [i32; 4] = [-1, 0, 1, 0]
+
+pub const STYLES: [str; 5] = ["steel", "white", "red", "wood", "glass"]
+pub const STYLES_7X5: u64 = 3
+
+/// What one panel's block shows, the same numbers as in tools/assets/garage_doors.py. 1 to 3: the curtain ends in this
+/// cell, that many quarters up. OPEN and the next seven: open, plus LEFT, RIGHT and TOP where the frame is. COVERED and
+/// the two before: covered, with the curtain's lines as many quarters up.
+pub const SHUT: u8 = 0
+pub const OPEN: u8 = 4
+const LEFT: u8 = 1
+const RIGHT: u8 = 2
+const TOP: u8 = 4
+const COVERED: u8 = 11
+pub const SHOWS: u8 = 15
+
+/// From shut to open.
+pub const RUN_TICKS: i32 = 24
+const CHAIN_TICKS: i32 = 6
+/// How long a door stays open for a robot, and how long until it tries again with something in the way.
+const PASSAGE_TICKS: u64 = 160
+const AGAIN_TICKS: u64 = 40
+const WAIT_STEP: u64 = 10
+/// The curtain of an open door still hangs this far below the lintel.
+pub const LIP: f64 = 0.5
+const MOST_CELLS: u64 = 128
+const FEEL_EACH_TICK: u64 = 64
+
+@derive(Copy, Eq)
+pub struct Panel { pub style: u8, pub facing: u8, pub shows: u8 }
+
+pub struct Door {
+    /// The lowest cell, and of those the one at the left of somebody outside.
+    pub origin: Spot
+    pub style: u8
+    /// Which way is outside.
+    pub facing: u8
+    pub width: i32
+    pub height: i32
+    pub cells: Vec<Spot>
+}
+
+@derive(Copy)
+pub struct Room { pub x0: f64, pub y0: f64, pub z0: f64, pub x1: f64, pub y1: f64, pub z1: f64 }
+
+/// The right hand of somebody who stands outside and looks at the door.
+pub fn right_of(facing: u8) -> u64 { ((facing + 3) % 4).to_u64() }
+
+fn column(d: Door, s: Spot) -> i32 {
+    let r = right_of(d.facing)
+    (s.x - d.origin.x) * STEP_X[r] + (s.z - d.origin.z) * STEP_Z[r]
+}
+
+/// The door a panel belongs to: every panel of its style and facing joined to it in one plane.
+pub fn Door.find(at: Spot, look: (Spot) -> Option<Panel>) -> Option<Door> {
+    let .Some(first) = look(at) else { return .None }
+    let r = right_of(first.facing)
+    let d = Door { origin: at, style: first.style, facing: first.facing, width: 0, height: 0, cells: [at] }
+    let next: u64 = 0
+    while next < d.cells.len() && d.cells.len() < MOST_CELLS {
+        let c = d.cells[next]
+        next += 1
+        for n in [c.by(0, 1, 0), c.by(0, -1, 0), c.by(STEP_X[r], 0, STEP_Z[r]), c.by(-STEP_X[r], 0, -STEP_Z[r])] {
+            if look(n) is .Some(p) && p.style == d.style && p.facing == d.facing && !d.cells.contains(n) { d.cells.push(n) }
+        }
+    }
+    let low = at
+    for c in d.cells { if c.y < low.y || c.y == low.y && column(d, c) < column(d, low) { low = c } }
+    d.origin = low
+    let left: i32 = 0
+    let right: i32 = 0
+    let top: i32 = 0
+    for c in d.cells {
+        left = std.num.min(left, column(d, c))
+        right = std.num.max(right, column(d, c))
+        top = std.num.max(top, c.y - low.y)
+    }
+    d.width = right - left + 1
+    d.height = top + 1
+    .Some(d)
+}
+
+/// What a cell shows with the curtain `at` ticks up, 0 being shut and RUN_TICKS open.
+pub fn Door.shows(d: Door, cell: Spot, at: i32) -> u8 {
+    let row = cell.y - d.origin.y
+    if at < RUN_TICKS {
+        let up = std.f64.round(curtain(d, at) * 4.0).to_i32()
+        let quarters = up - row * 4
+        if quarters <= 0 { return if up % 4 == 0 { SHUT } else { COVERED + (up % 4).to_u8() } }
+        if quarters < 4 { return quarters.to_u8() }
+    }
+    let shows = OPEN
+    if column(d, cell) == 0 { shows += LEFT }
+    if column(d, cell) == d.width - 1 { shows += RIGHT }
+    if row == d.height - 1 { shows += TOP }
+    shows
+}
+
+/// How high the lower edge of the curtain hangs above the door's threshold.
+pub fn curtain(d: Door, at: i32) -> f64 { at.to_f64() / RUN_TICKS.to_f64() * (d.height.to_f64() - LIP) }
+
+/// The room around the whole door, and `out` and `back` blocks before and behind its plane.
+pub fn Door.swept(d: Door, out: f64, back: f64) -> Room {
+    let r = Room { x0: 1.0e9, y0: 1.0e9, z0: 1.0e9, x1: -1.0e9, y1: -1.0e9, z1: -1.0e9 }
+    for c in d.cells {
+        r.x0 = std.f64.min(r.x0, c.x.to_f64())
+        r.y0 = std.f64.min(r.y0, c.y.to_f64())
+        r.z0 = std.f64.min(r.z0, c.z.to_f64())
+        r.x1 = std.f64.max(r.x1, c.x.to_f64() + 1.0)
+        r.y1 = std.f64.max(r.y1, c.y.to_f64() + 1.0)
+        r.z1 = std.f64.max(r.z1, c.z.to_f64() + 1.0)
+    }
+    match d.facing {
+        0 => Room { x0: r.x0 + 0.05, x1: r.x1 - 0.05, z0: r.z0 - out, z1: r.z0 + back, ..r },
+        2 => Room { x0: r.x0 + 0.05, x1: r.x1 - 0.05, z0: r.z1 - back, z1: r.z1 + out, ..r },
+        1 => Room { z0: r.z0 + 0.05, z1: r.z1 - 0.05, x0: r.x1 - back, x1: r.x1 + out, ..r },
+        _ => Room { z0: r.z0 + 0.05, z1: r.z1 - 0.05, x0: r.x0 - out, x1: r.x0 + back, ..r },
+    }
+}
+
+/// How far outside the door's plane something is; behind it the number is negative.
+pub fn Door.side(d: Door, x: f64, z: f64) -> f64 {
+    match d.facing {
+        0 => d.origin.z.to_f64() - z,
+        2 => z - d.origin.z.to_f64() - 1.0,
+        1 => x - d.origin.x.to_f64() - 1.0,
+        _ => d.origin.x.to_f64() - x,
+    }
+}
+
+/// Behind the door and within its width: from there everybody may let themselves out.
+pub fn Door.is_inside(d: Door, x: f64, y: f64, z: f64) -> bool {
+    let side = d.side(x, z)
+    if side > -0.05 || side < -6.0 { return false }
+    let r = d.swept(0.0, 0.0)
+    let across = if d.facing % 2 == 0 { x >= r.x0 - 0.05 && x <= r.x1 + 0.05 } else { z >= r.z0 - 0.05 && z <= r.z1 + 0.05 }
+    across && y >= r.y0 - 1.0 && y < r.y1
+}
+
+// ---- putting one up ----
+
+/// The cells of a whole door whose bottom middle is `base`.
+pub fn door_cells(base: Spot, facing: u8, width: i32, height: i32) -> Vec<Spot> {
+    let r = right_of(facing)
+    let out: Vec<Spot> = []
+    for row in 0..height {
+        for c in 0..width {
+            let along = c - (width - 1) / 2
+            out.push(base.by(STEP_X[r] * along, row, STEP_Z[r] * along))
+        }
+    }
+    out
+}
+
+/// Why a whole door cannot go there, or "".
+pub fn door_problem(cells: Vec<Spot>, panel: Panel, width: i32, height: i32, look: (Spot) -> Option<Panel>, free: (Spot) -> bool, may: (Spot) -> bool) -> str {
+    let r = right_of(panel.facing)
+    for c in cells {
+        if !free(c) { return "Not enough room: this door needs a free space $width wide and $height high." }
+        if !may(c) { return "You can't build there." }
+    }
+    for c in cells {
+        for n in [c.by(0, 1, 0), c.by(0, -1, 0), c.by(STEP_X[r], 0, STEP_Z[r]), c.by(-STEP_X[r], 0, -STEP_Z[r])] {
+            if look(n) is .Some(p) && p.style == panel.style && p.facing == panel.facing && !cells.contains(n) {
+                return "Too close to another door of this kind: leave a frame block between them."
+            }
+        }
+    }
+    ""
+}
+
+const SIZES: [(str, i32, i32); 3] = [("3x3", 3, 3), ("5x4", 5, 4), ("7x5", 7, 5)]
+
+/// The style a test on its name picks.
+pub fn style_of(named: (str) -> bool) -> Option<u64> {
+    for s in 0..STYLES.len() { if named(STYLES[s]) { return .Some(s) } }
+    .None
+}
+
+/// The size in an item's name, "garage_door_steel_5x4".
+pub fn door_item(id: str) -> Option<(u8, i32, i32)> {
+    for s in 0..STYLES.len() {
+        for (name, w, h) in SIZES {
+            if id == "garage_door_${STYLES[s]}_$name" && (h < 5 || s < STYLES_7X5) { return .Some((s.to_u8(), w, h)) }
+        }
+    }
+    .None
+}
+
+/// What a door that is taken down gives back: itself when it has a size that is sold, else its panels.
+pub fn door_drop(d: Door) -> (str, i32) {
+    let panel = "garage_door_${STYLES[d.style.to_u64()]}"
+    let whole = "${panel}_${d.width}x${d.height}"
+    if door_item(whole) is .Some(_) && d.cells.len() == (d.width * d.height).to_u64() { (whole, 1) } else { (panel, d.cells.len().to_i32()) }
+}
+
+// ---- moving ----
+
+@derive(Copy, Eq)
+pub enum Way { Opening, Closing, Waiting }
+
+pub struct Run {
+    pub door: Door
+    pub way: Way
+    pub at: i32
+    /// When an open door shuts by itself, 0 when it stays.
+    shut_at: u64
+}
+
+/// What happened to a door this tick, for the noise it makes.
+@derive(Copy, Eq)
+pub enum DoorNews { None, Starts, Chain, Opened, Shut }
+
+@derive(bind.Pack)
+struct Owner { at: Spot, key: u64 }
+
+@derive(bind.Pack)
+struct Code { at: Spot, key: u64, code: str }
+
+@derive(Copy)
+struct Tries { key: u64, wrong: u32, until: u64 }
+
+const MOST_WRONG: u32 = 5
+const LOCKED_TICKS: u64 = 600
+
+pub struct Doors {
+    /// Who placed a panel; one that nobody placed is open to all.
+    owners: Map<Spot, u64>
+    codes: Map<Spot, Code>
+    pub runs: Vec<Run>
+    pub latches: Vec<Latch>
+    /// Where gates have been opened, for a crash may keep an open one and lose its latch, and nobody can click on one that is open.
+    pub known: Vec<Spot>
+    tries: Vec<Tries>
+    wires: Vec<Wire>
+    felt: u64
+}
+
+pub fn Doors.new() -> Doors { Doors { owners: Map.new(), codes: Map.new(), runs: [], latches: [], known: [], tries: [], wires: [], felt: 0 } }
+
+fn Doors.run_of(s: Doors, origin: Spot) -> Option<u64> {
+    for i in 0..s.runs.len() { if s.runs[i].door.origin == origin { return .Some(i) } }
+    .None
+}
+
+/// Somebody placed a panel or a button there.
+pub fn Doors.own(mut s: Doors, at: Spot, key: u64) {
+    s.watch(at)
+    s.owners.insert(at, key)
+}
+
+/// Feels from now on whether that panel or button has power, whoever put it there.
+pub fn Doors.watch(mut s: Doors, at: Spot) { if !s.watches(at) { s.wires.push(Wire { at: at, lit: false }) } }
+
+/// Whether anybody ever put a panel or a button up.
+pub fn Doors.any_put_up(s: Doors) -> bool { !s.wires.is_empty() }
+
+pub fn Doors.watches(s: Doors, at: Spot) -> bool { s.wires.any({ w => w.at == at }) }
+
+pub fn Doors.disown(mut s: Doors, at: Spot) {
+    let _ = s.owners.remove(at)
+    if s.watches(at) { s.wires = s.wires.filter { w => w.at != at } }
+}
+
+/// Whether somebody may work the door. `land` is what the land it stands on says, `.None` when it says nothing;
+/// `with` whether the one who placed it lets them.
+pub fn Doors.may_use(s: Doors, d: Door, key: u64, land: Option<bool>, with: (u64) -> bool) -> bool {
+    if land is .Some(yes) { return yes }
+    let by = s.placers(d)
+    by.is_empty() || by.any({ k => k == key || with(k) })
+}
+
+/// Who put its panels up.
+pub fn Doors.placers(s: Doors, d: Door) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in d.cells { if s.owners.lookup(c) is .Some(by) { out.push(by) } }
+    out
+}
+
+pub fn Doors.is_open(s: Doors, d: Door, look: (Spot) -> Option<Panel>) -> bool {
+    if s.run_of(d.origin) is .Some(i) { return s.runs[i].way != .Closing }
+    look(d.origin) is .Some(p) && p.shows >= OPEN && p.shows <= COVERED
+}
+
+/// Sets a door moving, or gives the reason why not.
+pub fn Doors.go(mut s: Doors, d: Door, open: bool, look: (Spot) -> Option<Panel>, blocked: (Door) -> bool) -> str {
+    let was = s.is_open(d, look)
+    let run = s.run_of(d.origin)
+    if was != open && !open && blocked(d) { return "Something is in the way." }
+    if run is .Some(i) {
+        s.runs[i].shut_at = 0
+        if s.runs[i].way == .Waiting && open {
+            let _ = s.runs.swap_remove(i) ?? return ""
+        } else if was != open {
+            s.runs[i].way = if open { .Opening } else { .Closing }
+        }
+        return ""
+    }
+    // A door that already is as asked still goes through one tick, which evens out a new panel among old ones.
+    let at = if was { RUN_TICKS } else { 0 }
+    s.runs.push(Run { door: d.clone(), way: if open { .Opening } else { .Closing }, at: at, shut_at: 0 })
+    ""
+}
+
+/// Opens a shut door for a robot or a worker on the way through; it shuts again by itself.
+pub fn Doors.passage(mut s: Doors, d: Door, now: u64, look: (Spot) -> Option<Panel>) {
+    if s.run_of(d.origin) is .Some(_) || s.is_open(d, look) { return }
+    s.runs.push(Run { door: d.clone(), way: .Opening, at: 0, shut_at: now + RUN_TICKS.to_u64() + PASSAGE_TICKS })
+}
+
+/// One tick of every moving door. `ready` says whether its place is loaded; `tell` hears of each door that changed.
+pub fn Doors.tick(mut s: Doors, now: u64, ready: (Spot) -> bool, blocked: (Door) -> bool, tell: (Run, DoorNews) -> ()) {
+    let i: u64 = 0
+    while i < s.runs.len() {
+        if !ready(s.runs[i].door.origin) {
+            i += 1
+            continue
+        }
+        if s.runs[i].way == .Waiting {
+            if now >= s.runs[i].shut_at && now % WAIT_STEP == 0 {
+                if blocked(s.runs[i].door) { s.runs[i].shut_at = now + AGAIN_TICKS } else { s.runs[i].way = .Closing }
+            }
+            i += 1
+            continue
+        }
+        if s.runs[i].way == .Closing && s.runs[i].at % 2 == 0 && blocked(s.runs[i].door) { s.runs[i].way = .Opening }
+        let up = s.runs[i].way == .Opening
+        let starts = s.runs[i].at == (if up { 0 } else { RUN_TICKS })
+        s.runs[i].at = std.num.clamp(s.runs[i].at + (if up { 1 } else { -1 }), 0, RUN_TICKS)
+        let ends = s.runs[i].at == (if up { RUN_TICKS } else { 0 })
+        let news: DoorNews = if ends { if up { .Opened } else { .Shut } } else if starts { .Starts }
+            else if s.runs[i].at % CHAIN_TICKS == 0 { .Chain } else { .None }
+        tell(s.runs[i], news)
+        if !ends {
+            i += 1
+        } else if up && s.runs[i].shut_at > 0 {
+            s.runs[i].way = .Waiting
+            i += 1
+        } else {
+            let _ = s.runs.swap_remove(i) ?? return
+        }
+    }
+}
+
+// ---- redstone ----
+
+/// A panel or a button that is watched, and whether it had power when it was last looked at.
+struct Wire { at: Spot, lit: bool }
+
+/// Looks at a few of the watched panels and buttons; `turned` hears of each whose power went on or off.
+pub fn Doors.feel(mut s: Doors, near: (Spot) -> bool, power: (Spot) -> bool, turned: (Spot, bool) -> ()) {
+    for _i in 0..std.num.min(FEEL_EACH_TICK, s.wires.len()) {
+        s.felt = (s.felt + 1) % s.wires.len()
+        let at = s.wires[s.felt].at
+        if near(at) && power(at) != s.wires[s.felt].lit {
+            s.wires[s.felt].lit = !s.wires[s.felt].lit
+            turned(at, s.wires[s.felt].lit)
+        }
+    }
+}
+
+/// How many of these cells have power.
+pub fn Doors.lit(s: Doors, cells: Vec<Spot>) -> u64 {
+    let n: u64 = 0
+    for w in s.wires { if w.lit && cells.contains(w.at) { n += 1 } }
+    n
+}
+
+/// Everything known of a door that is gone.
+pub fn Doors.forget(mut s: Doors, d: Door) {
+    for c in d.cells { s.disown(c) }
+    s.runs = s.runs.filter { r => r.door.origin != d.origin }
+}
+
+// ---- keypads ----
+
+pub fn is_code(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    text.len() >= 3 && text.len() <= 8
+}
+
+/// The code set on a keypad. It counts only while whoever set it may still use the door.
+pub fn Doors.code(s: Doors, at: Spot, still: (u64) -> bool) -> str {
+    if s.codes.get_view(at) is .Some(c) && still(c.key) { c.code.clone() } else { "" }
+}
+
+pub fn Doors.set_code(mut s: Doors, at: Spot, key: u64, code: str) {
+    s.codes.insert(at, Code { at: at, key: key, code: code.clone() })
+}
+
+pub fn Doors.drop_code(mut s: Doors, at: Spot) { let _ = s.codes.remove(at) }
+
+/// "" when the code is right, else what the player is told.
+pub fn Doors.try_code(mut s: Doors, key: u64, right: str, typed: str, now: u64) -> str {
+    let i = index_by(s.tries, { t => t.key == key }) ?? s.tries.len()
+    if i == s.tries.len() { s.tries.push(Tries { key: key, wrong: 0, until: 0 }) }
+    if now < s.tries[i].until { return "Keypad locked for a moment." }
+    if right != "" && right == typed {
+        s.tries[i].wrong = 0
+        return ""
+    }
+    s.tries[i].wrong += 1
+    if s.tries[i].wrong >= MOST_WRONG { s.tries[i] = Tries { key: key, wrong: 0, until: now + LOCKED_TICKS } }
+    "Wrong code."
+}
+
+pub const KEY_ENTER: u32 = 10
+pub const KEY_SET: u32 = 11
+
+pub fn keypad_page(owner: bool, code: str) -> ic_ui.Page {
+    let p = ic_ui.Page.new(if owner { "Set the door code" } else { "Enter the door code" })
+    let verb = if owner { KEY_SET } else { KEY_ENTER }
+    p.text(if owner && code != "" { "Now: $code" } else { "3 to 8 digits" }, .Muted)
+    p.field(verb, 0, "Code", "", 8)
+    p.widgets.push(.Keys { verb: verb, least: 3 })
+    p
+}
+
+// ---- gates that shut by themselves ----
+
+/// The gate of a casino's VIP room: a column that opens for VIP_STAY ticks, and VIP_AGAIN more while somebody stands in it.
+pub const VIP_GATE: str = "vip_gate"
+const VIP_STAY: u64 = 120
+const VIP_AGAIN: u64 = 20
+
+@derive(Copy)
+pub struct Latch { pub at: Spot, until: u64 }
+
+/// Gates are up to three blocks high, and any of them may have been clicked.
+fn one_gate(a: Spot, b: Spot) -> bool { a.dim == b.dim && a.x == b.x && a.z == b.z && a.y >= b.y - 1 && a.y <= b.y + 1 }
+
+/// Holds a gate open from now on. One that was held open there already may be gone and replaced by this one.
+pub fn Doors.unlatch(mut s: Doors, at: Spot, now: u64) {
+    s.known = s.known.filter { k => !one_gate(k, at) }
+    s.known.push(at)
+    s.latches = s.latches.filter { l => !one_gate(l.at, at) }
+    s.latches.push(Latch { at: at, until: now + VIP_STAY })
+}
+
+/// `shut` tells whether a gate still stands there. One that is late, because its land was not loaded, is looked at once a second.
+pub fn Doors.tick_latches(mut s: Doors, now: u64, ready: (Spot) -> bool, blocked: (Spot) -> bool, shut: (Spot) -> bool) {
+    let i: u64 = 0
+    while i < s.latches.len() {
+        let l = s.latches[i]
+        if now < l.until || (now - l.until) % 20 != 0 || !ready(l.at) {
+            i += 1
+        } else if blocked(l.at) {
+            s.latches[i].until = now + VIP_AGAIN
+            i += 1
+        } else {
+            if !shut(l.at) { s.known = s.known.filter { k => !one_gate(k, l.at) } }
+            let _ = s.latches.swap_remove(i) ?? return
+        }
+    }
+}
+
+// ---- saves ----
+
+@derive(bind.Pack)
+struct SavedRun { at: Spot, up: bool, shut_in: u64 }
+
+/// What is saved of the doors. `watched` are those nobody placed.
+@derive(bind.Pack)
+pub struct SavedDoors { owners: Vec<Owner>, codes: Vec<Code>, runs: Vec<SavedRun>, gates: Vec<Spot>, pub watched: Vec<Spot> }
+
+pub fn Doors.save(s: Doors, now: u64) -> SavedDoors {
+    let out = SavedDoors { owners: [], codes: [], runs: [], gates: s.known.clone(), watched: [] }
+    s.owners.for_each { at, key => out.owners.push(Owner { at: at, key: key }) }
+    for w in s.wires { if s.owners.lookup(w.at) is .None { out.watched.push(w.at) } }
+    s.codes.for_each { _at, c => out.codes.push(c.clone()) }
+    for r in s.runs { out.runs.push(SavedRun { at: r.door.origin, up: r.way != .Closing, shut_in: if r.shut_at > now { r.shut_at - now } else { 0 } }) }
+    out
+}
+
+/// A door that was moving is in `runs` without its panels until `wake`.
+pub fn Doors.load(mut s: Doors, v: SavedDoors, now: u64) {
+    for o in v.owners { s.own(o.at, o.key) }
+    for at in v.watched { s.watch(at) }
+    for c in v.codes { s.codes.insert(c.at, c.clone()) }
+    for r in v.runs {
+        let door = Door { origin: r.at, style: 0, facing: 0, width: 0, height: 0, cells: [] }
+        s.runs.push(Run { door: door, way: if r.up { .Opening } else { .Closing }, at: if r.up { 0 } else { RUN_TICKS }, shut_at: if r.shut_in > 0 { now + r.shut_in } else { 0 } })
+    }
+    for at in v.gates {
+        s.known.push(at)
+        // Shut it once its land is loaded, should it still be open.
+        s.latches.push(Latch { at: at, until: now })
+    }
+}
+
+/// Finds the panels of doors that were moving when the game was saved, once their place is loaded.
+pub fn Doors.wake(mut s: Doors, ready: (Spot) -> bool, look: (Spot) -> Option<Panel>) {
+    let i: u64 = 0
+    while i < s.runs.len() {
+        if s.runs[i].door.width > 0 || !ready(s.runs[i].door.origin) {
+            i += 1
+        } else if Door.find(s.runs[i].door.origin, look) is .Some(d) {
+            s.runs[i].door = d
+            i += 1
+        } else {
+            let _ = s.runs.swap_remove(i) ?? return
+        }
+    }
+}

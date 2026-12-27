@@ -1,0 +1,419 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Land: the realty desk, the boards before lots, land deeds, and nobody building on what is not theirs. The rules
+// and the screens are ic_site's; here money moves and refusals reach the player.
+
+const SITE_BLOCKS: [str; 2] = ["realty_desk", "for_sale_sign"]
+const LAND_DEED: str = "land_deed"
+const MAP_FILE: str = "assets/indcomplex/data/site/natmap.bin"
+const PLACES_FILE: str = "assets/indcomplex/data/site/places.tsv"
+/// Banks, their branches and casinos; from tools/heist_sites.py.
+const HEIST_SITES_FILE: str = "assets/indcomplex/data/site/heist_sites.tsv"
+// A player who keeps hitting a wall that is not theirs is told once in this many ticks.
+const REFUSE_TICKS: u64 = 40
+const FIRMS_TICKS: u64 = 100
+
+/// The land screen of one player, and the page as last worked out.
+struct Office { player: u32, look: ic_site.LandLook, page: Option<ic_ui.Page>, view: View, until: u64 }
+
+pub struct Realty {
+    pub land: ic_site.Land
+    pub map: ic_site.NatMap
+    /// What the map has for sale: in an ordinary world copied places bring theirs along (`list_places`).
+    left: ic_site.MapLots
+    /// Whether this is a world made from the nation map.
+    pub open: bool
+    /// Whether it was already looked at which world this is. From then on land is sold and protected, in any world.
+    pub asked: bool
+    offices: Vec<Office>
+    told: Vec<(u32, u64)>
+    /// Who is in each company.
+    members: Map<str, Vec<ic_site.Person>>
+    rng: ic_core.Rng
+    pub launches: LaunchSites
+    pub stations: ic_site.Stations
+    pub places: ic_site.Places
+    /// The airports an operator opened.
+    pub fields: ic_site.Airfields
+    pub works: AirWorks
+    heist_sites: ic_core.Table
+    /// Lamps and windows that are not the map's.
+    pub lights: SetLights
+}
+
+pub fn Realty.new() -> Realty {
+    let kinds = ic_site.SiteTables.load_text(site_table)
+    let land = ic_site.Land.new(move kinds, site_table("property/lots.tsv"), site_table("property/kept.tsv"))
+    land.add_lots(site_table("property/park_plots.tsv"))
+    Realty { land: land, map: ic_site.NatMap.none(), left: ic_site.MapLots { lots: [], park: .None }, open: false, asked: false, offices: [], told: [], members: Map.new(), rng: ic_core.Rng.new(7), launches: LaunchSites.new(), fields: ic_site.Airfields.new(), works: AirWorks.new(), stations: ic_site.Stations.parse(site_table("world/stations.tsv")), places: ic_site.Places.parse(""), heist_sites: ic_core.Table.parse(""), lights: SetLights.new() }
+}
+
+/// Reads the nation map out of the mod's own files.
+fn Realty.open_map(mut r: Realty) needs { marrow.Core, marrow.Assets } {
+    let .Some(data) = read_asset_file(MAP_FILE) else {
+        ic_host.warn("the nation map is missing: no land is for sale")
+        return
+    }
+    r.map = ic_site.NatMap.load(move data)
+    r.places = ic_site.Places.parse(std.text.from_utf8(read_asset_file(PLACES_FILE) ?? []) ?? "")
+    r.heist_sites = ic_core.Table.parse(std.text.from_utf8(read_asset_file(HEIST_SITES_FILE) ?? []) ?? "")
+}
+
+/// The nations world is told by its lowest layer, see tools/worldgen_pack.py. Looked at below the first player.
+fn Realty.know_world(mut r: Realty, crowd: Crowd) needs { marrow.WorldRead } {
+    if r.asked { return }
+    for i in 0..crowd.count {
+        let (x, z) = (crowd.xs[i].to_i32(), crowd.zs[i].to_i32())
+        if crowd.dims[i] != 0 || !marrow.WorldRead.is_loaded(0, x >> 4, z >> 4) { continue }
+        r.asked = true
+        r.open = marrow.WorldRead.block_state_id(NATIONS_FLOOR) is .Some(floor) && marrow.WorldRead.get_block(0, x, WORLD_FLOOR, z) == floor
+        if !r.open { r.leave_map() }
+        return
+    }
+}
+
+fn Realty.leave_map(mut r: Realty) {
+    r.left = r.land.leave_map()
+    r.map.leave()
+}
+
+/// The map ends at 16,384 blocks, its border at 16,000. One that somebody made smaller stays where they put it.
+const BORDER_WIDE: f64 = 32000.0
+
+fn map_border(now: marrow.WorldBorderInfo) -> Vec<str> {
+    if now.size <= BORDER_WIDE { return [] }
+    ["/execute in minecraft:overworld run worldborder center 0 0", "/execute in minecraft:overworld run worldborder set 32000"]
+}
+
+fn site_blocks() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in SITE_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    out
+}
+
+// ---- who asks ----
+
+fn who_is(g: Game, player: u32, key: u64) -> ic_site.Who needs { marrow.WorldRead } {
+    let who = who_of(g, key)
+    who.admin = ic_host.operator_in_creative(player)
+    who
+}
+
+/// The same with what each nation thinks of them, for whoever may buy: it decides who is sold to, and the price.
+fn who_buys(g: Game, player: u32, key: u64) -> ic_site.Who needs { marrow.WorldRead } {
+    let who = who_is(g, player, key)
+    let nations = g.trade.market.t.nations
+    for i in 0..nations.len() { who.standing.insert(nations.text(i, 0).to_owned(), g.lands.realm.standing(g.lands.t, key, nations.text(i, 0))) }
+    who
+}
+
+/// The same for somebody who may not be here.
+fn who_of(g: Game, key: u64) -> ic_site.Who {
+    let m = g.trade.market
+    let who = ic_site.Who { key: key, name: m.player_name(key), admin: false }
+    if m.payer(key) is .Some(at) { who.company = m.biz.list[at].id.clone() }
+    for at in m.companies_of(key) {
+        let biz = m.biz.list[at]
+        who.companies.push(biz.id.clone())
+        if biz.role(key) == ic_market.OWNER { who.boss_of.push(biz.id.clone()) }
+        for mate in biz.members { if mate.u != key { who.mates.push(mate.u) } }
+    }
+    let t = g.lands.t
+    for r in 0..t.nations.len() {
+        let nation = t.nations.text(r, 0).to_owned()
+        who.standing.insert(nation.clone(), g.lands.realm.standing(t, key, nation))
+    }
+    who
+}
+
+fn person_named(g: Game, name: str) -> Option<ic_site.Person> {
+    let acct = g.trade.market.acct
+    let typed = name.lower()
+    for i in 0..acct.p_ids.len() {
+        if typed != "" && acct.p_names[i].lower() == typed { return .Some(ic_site.Person { key: acct.p_ids[i], name: acct.p_names[i].clone() }) }
+    }
+    .None
+}
+
+/// Stops a player from changing or opening what stands on someone else's land.
+pub fn land_refused(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 { return false }
+    let x = ev.x.to_i64()
+    let z = ev.z.to_i64()
+    let project = g.trade.market.on_big_site(x, z, x, z)
+    if !project && (!g.realty.asked || g.realty.land.at(x, z) == .Free) { return false }
+    let key = g.trade.account(ev.player_id)
+    if key == 0 { return false }
+    let why = if project { "This ground belongs to a company's project." } else { land_why(g, who_is(g, ev.player_id, key), x, z) }
+    if why == "" { return false }
+    let clock = g.clock
+    let fresh = !g.realty.told.any({ t => t.0 == ev.player_id && clock < t.1 })
+    if fresh {
+        g.realty.told = g.realty.told.filter { t => t.0 != ev.player_id }
+        g.realty.told.push((ev.player_id, clock + REFUSE_TICKS))
+        let _ = ic_host.hint(ev.player_id, why)
+    }
+    true
+}
+
+/// The places whose ground comes within `reach` blocks, none in a world without the nation map. Goes through some 2,000 of them.
+pub fn Game.places_near(g: Game, x: i64, z: i64, reach: i64) -> Vec<ic_site.Place> {
+    if g.realty.open { g.realty.places.near(x, z, reach) } else { [] }
+}
+
+/// Whether the airport with this id (as in airports.tsv and `Place.id`) is open now. Never in a world without the nation map.
+pub fn Game.airport_open(g: Game, id: str) -> bool { g.realty.open && (g.realty.places.airport_open(id) || g.realty.fields.stage(id) == .Some(.Stands)) }
+
+/// Whether an operator opened it, its ground was free, and not all of it stands yet. Nothing flies there in that time.
+pub fn Game.airport_building(g: Game, id: str) -> bool { g.realty.open && g.realty.fields.stage(id) == .Some(.Building) }
+
+/// The police station nearest to a place, .None in a world without the towns of the map.
+pub fn Game.police_station(g: Game, x: i64, z: i64) -> Option<ic_site.Station> {
+    if !g.has_towns() || g.built.names.is_empty() { return .None }
+    let .Some(i) = g.realty.stations.nearest(x, z) else { return .None }
+    .Some(g.realty.stations.all[i].clone())
+}
+
+/// Why this player may not build on this ground, "" when they may. For those who order whole buildings.
+pub fn Game.ground_refused(mut g: Game, player: u32, dim: i32, area: ic_site.Area) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.asked || dim != 0 { return "" }
+    g.realty.land.refuses_area(who_is(g, player, g.trade.account(player)), area)
+}
+
+/// Blocks on someone else's land that are still for everybody.
+fn land_open_to_all(ev: ic_host.Event) -> bool {
+    for b in SITE_BLOCKS { if ev.block_hash == content.id_hash("indcomplex", b) { return true } }
+    for b in MINE_BLOCKS { if ev.block_hash == content.id_hash("indcomplex", b) { return true } }
+    is_counter(ev.block_hash) || is_door(ev.block_hash) || ev.block_hash == our(SHIP_BOARD)
+}
+
+// ---- screens ----
+
+fn Realty.office(mut r: Realty, player: u32, x: i64, z: i64) -> u64 {
+    for i in 0..r.offices.len() { if r.offices[i].player == player { return i } }
+    r.offices.push(Office { player: player, look: ic_site.LandLook.at(x, z), page: .None, view: View { area: .Site }, until: 0 })
+    r.offices.len() - 1
+}
+
+fn site_apps(g: Game, mut out: Vec<App>) {
+    if g.realty.asked { out.push(App { order: 61, label: "Buy land", item: "indcomplex:land_deed", color: 0x65A30DFF, badge: 0, view: View { area: .Site, anchored: false } }) }
+}
+
+fn site_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.asked { return .None }
+    let v = View { area: .Site, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    let i = g.realty.office(ev.player_id, ev.x.to_i64(), ev.z.to_i64())
+    g.realty.offices[i].page = .None
+    if ev.block_hash == content.id_hash("indcomplex", SITE_BLOCKS[1]) {
+        let .Some(lot) = g.realty.land.board_at(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64()) else { return .None }
+        g.realty.offices[i].look.show_lot(g.realty.land, lot)
+    }
+    .Some(v)
+}
+
+fn whole(v: f64) -> i64 { std.f64.floor(v).to_i64() }
+
+fn site_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return .None }
+    let key = g.trade.account(player)
+    let who = who_buys(g, player, key)
+    let i = g.realty.office(player, whole(x), whole(z))
+    if g.realty.offices[i].page is .None || g.realty.offices[i].view != v || g.clock >= g.realty.offices[i].until {
+        let balance = g.trade.market.balance(key)
+        if v.tab == ic_site.TAB_GROUND {
+            let a = g.realty.offices[i].look.square()
+            g.realty.offices[i].look.about = empty_lines(mut g, a.width(), a)
+            if g.realty.offices[i].look.quote is .None { know_square(mut g, who, g.realty.offices[i].look.size, a) }
+        }
+        if v.tab == ic_site.TAB_LOTS { g.realty.offices[i].look.builds = yard_builds(g.waters.sea, g.realty.offices[i].look.chosen(g.realty.land)) }
+        g.realty.offices[i].page = .Some(g.realty.land.page(mut g.realty.map, mut g.realty.offices[i].look, who, v.tab, (whole(x), whole(z)), balance))
+        g.realty.offices[i].view = v
+        g.realty.offices[i].until = g.clock + PAGE_TICKS.to_u64()
+    }
+    g.realty.offices[i].page.clone()
+}
+
+/// One click on the land screen, paid by whoever the player pays as.
+fn Realty.deal(mut r: Realty, mut t: Trade, i: u64, who: ic_site.Who, act: ic_ui.Action, here: (i64, i64), mut errand: ic_site.Errand, friend: Option<ic_site.Person>) -> str {
+    r.land.act(mut r.map, mut r.offices[i].look, who, act, here, mut errand, friend) { n, why => t.market.charge(who.key, n, why, t.market.now / 24000) }
+}
+
+fn Realty.claim(mut r: Realty, mut t: Trade, who: ic_site.Who, x: i64, z: i64, grant: bool) -> (bool, str) {
+    if grant { return r.land.claim_grant(r.map, who, x >> 4, z >> 4) { n, why => t.market.charge(who.key, n, why, t.market.now / 24000) } }
+    r.land.claim_chunk(r.map, who, x >> 4, z >> 4) { n, why => t.market.charge(who.key, n, why, t.market.now / 24000) }
+}
+
+fn site_act(mut g: Game, player: u32, _v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    let key = g.trade.account(player)
+    let who = who_buys(g, player, key)
+    for shut in [mine_gate(g, key, act), move_gate(g, key, who, act)] { if shut != "" { return shut.clone() } }
+    let day = g.trade.market.now / 24000
+    if act.verb == ic_site.LAND_MOVERS {
+        g.go(player, View { kind: MOVERS_PAGE, ..estate_view(act.a) })
+        return ""
+    }
+    if act.verb == ic_site.LAND_GUARDS {
+        let v = guards_view(mut g, player, act.a)
+        g.go(player, v)
+        return ""
+    }
+    if act.verb == ic_site.LAND_SITE {
+        g.go(player, estate_view(act.a))
+        return ""
+    }
+    let held = estate_holds(mut g, act)
+    if held != "" { return held }
+    let friend = person_named(g, ic_site.typed_name(act))
+    let i = g.realty.office(player, whole(x), whole(z))
+    if act.verb == ic_site.LAND_EDGES {
+        let a = g.realty.offices[i].look.square()
+        mark_edges(mut g, player, [a])
+        return "The edges are marked for five minutes. Walk to ${a.middle().0}, ${a.middle().1} to see them."
+    }
+    if act.verb == ic_site.LAND_PARCEL { know_square(mut g, who, g.realty.offices[i].look.size, g.realty.offices[i].look.square()) } else { know_ground(mut g) }
+    let had = g.realty.land.deeds.len()
+    let errand = ic_site.Errand.new()
+    let said = g.realty.deal(mut g.trade, i, who, act, (whole(x), whole(z)), mut errand, friend)
+    for p in errand.payments {
+        match g.trade.market.biz_find(p.company) {
+            .Some(at) => g.trade.market.biz_income(at, p.to, p.amount, p.why, day),
+            .None => g.trade.market.pay(p.to, p.amount, p.why, day),
+        }
+        if p.tell != "" { g.trade.market.tell(p.to, p.tell) }
+    }
+    if errand.way is .Some(goal) { point_to(player, goal) }
+    if errand.bought is .Some(lot) { story_sale(mut g, player, lot) }
+    mine_sold(mut g, player, errand.sold)
+    if act.verb == ic_site.LAND_HAND { for d in g.realty.land.deeds { if d.id.to_i64() == act.a { g.work.acct_moved("${d.id}", deed_account(d)) } } }
+    if errand.deeds > 0 { g.trade.give(player, ic_market.Gift { item: LAND_DEED, count: errand.deeds.to_i64(), piece: ic_market.Piece {} }) }
+    for o in mut g.realty.offices { o.page = .None }
+    if g.realty.land.deeds.len() < had { sale_told(g, player, said, errand.sold, g.realty.offices[i].look.left_inside()) }
+    park_order(mut g, errand.bought, false)
+    park_order(mut g, errand.sold, true)
+    land_changed(mut g, player, had)
+    sale_look(mut g, player, act)
+    said
+}
+
+// ---- the land deed ----
+
+fn site_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let bits = item_bits(LAND_DEED).to_vec()
+    let grant = item_bits("land_grant").to_vec().contains(ev.item_hash)
+    if grant { bits = item_bits("land_grant").to_vec() }
+    if !bits.contains(ev.item_hash) { return false }
+    let player = ev.player_id
+    let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    let key = g.trade.account(player)
+    let who = who_is(g, player, key)
+    if !g.realty.asked { return true }
+    if dim != 0 {
+        let _ = ic_host.hint(player, "§cLand ${if grant { "grants" } else { "deeds" }} only work in the overworld.")
+        return true
+    }
+    know_ground(mut g)
+    for slot in [ic_host.selected_slot(player), OFF_HAND] {
+        let h = ic_host.player_stack_get(player, slot)
+        if h.count == 0 || !bits.contains(h.bits) { continue }
+        let (done, said) = g.realty.claim(mut g.trade, who, whole(x), whole(z), grant)
+        if done {
+            let _ = take_stack(player, slot.to_u64(), 1)
+            let _ = ic_host.tell(player, "§a$said")
+        } else { let _ = ic_host.hint(player, "§c$said") }
+        return true
+    }
+    true
+}
+
+// ---- time and saves ----
+
+/// Hands on every company launch site that a player comes near to, once each.
+fn launch_sites(mut g: Game, crowd: Crowd) needs { marrow.WorldRead } {
+    if !g.has_towns() { return }
+    for site in g.realty.launches.found(g.built, crowd) {
+        g.company_site(site.company, ic_space.Pos { x: site.mount.x, y: site.mount.y, z: site.mount.z }, ic_space.Pos { x: site.pad.x, y: site.pad.y, z: site.pad.z })
+        g.realty.launches.known.push(site.clone())
+    }
+}
+
+/// Tells robbery and the mending of towns where the map has banks and casinos. They are saved, so each is told of once.
+fn heist_sites(mut g: Game) {
+    let t = g.realty.heist_sites.clone()
+    for r in 0..t.len() {
+        let (x, z) = (t.int(r, 3), t.int(r, 5))
+        if g.lands.realm.heist.sites.any({ s => s.x == x && s.z == z }) { continue }
+        g.lands.realm.heist_add_site(t.text(r, 0).to_owned(), t.text(r, 1).to_owned(), t.text(r, 2).to_owned(), x, t.int(r, 4), z, t.int(r, 6), t.int(r, 7), t.int(r, 8))
+    }
+}
+
+fn site_tick(mut g: Game, crowd: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.asked {
+        g.realty.know_world(crowd)
+        if g.realty.open { heist_sites(mut g) } else if g.realty.asked && !g.lands.realm.planning.done { g.lands.realm.sites = [] }
+        if g.realty.open && marrow.WorldRead.world_border(0) is .Some(now) {
+            for line in map_border(now) { g.cosmos.commands.push(line.clone()) }
+        }
+    }
+    launch_sites(mut g, crowd)
+    nations_tick(mut g)
+    g.realty.lights.turn()
+    if g.clock % FIRMS_TICKS != 1 { return }
+    g.realty.land.drift(g.trade.market.now, mut g.realty.rng)
+    watch_companies(mut g)
+}
+
+fn site_leave(mut g: Game, player: u32) {
+    g.realty.offices = g.realty.offices.filter { o => o.player != player }
+    g.realty.told = g.realty.told.filter { t => t.0 != player }
+}
+
+fn site_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(ic_site.LAND_VERSION).finish()
+    // Room for all of it at once: growing step by step copies what is there again and again.
+    out.reserve(20_000 + g.realty.land.deeds.len() * 200 + g.built.done.len() * 2060 + g.built.begun.len() * 80)
+    g.realty.land.save(mut out)
+    bind.Pack.pack(g.realty.launches.known, mut out.items)
+    bind.Pack.pack(g.built.done, mut out.items)
+    bind.Pack.pack(g.built.twins, mut out.items)
+    bind.Pack.pack(g.built.begun, mut out.items)
+    bind.Pack.pack(g.realty.fields, mut out.items)
+    bind.Pack.pack(g.realty.lights.all, mut out.items)
+    out
+}
+
+/// What `site_save` writes, in its order: read as a whole before anything of the game changes.
+@derive(bind.Pack)
+struct SiteSave { land: ic_site.LandSave, known: Vec<LaunchSite>, done: Map<u64, DoneSquare>, twins: Vec<ic_site.Twin>, begun: Map<u64, Begun>, fields: ic_site.Airfields, lights: Vec<SetLight> }
+
+fn site_read(bytes: [u8]) -> SiteSave fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader(bytes)?
+    let saved: SiteSave = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    saved
+}
+
+fn site_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let r = ic_core.SaveReader.new(move data, ic_site.LAND_VERSION)?
+    let raw = r.rest()
+    let read: Option<SiteSave> = try site_read(raw)
+    let .Some(saved) = read else { fail .Short }
+    // A chunk is looked up by its bit: without all of them it counts as not done.
+    for key in saved.done.keys_view().to_vec() {
+        let whole = if saved.done.get_view(key) is .Some(square) { square.bits.len() == 2048 } else { false }
+        if !whole { let _ = saved.done.remove(key) }
+    }
+    for key in saved.begun.keys_view().to_vec() {
+        let whole = if saved.begun.lookup(key) is .Some(half) { half.bits.len() == 64 } else { false }
+        if !whole { let _ = saved.begun.remove(key) }
+    }
+    g.realty.land.restore(move saved.land)
+    g.realty.launches.known = move saved.known
+    g.realty.fields = move saved.fields
+    g.realty.lights.all = move saved.lights
+    g.built.done = move saved.done
+    g.built.twins = move saved.twins
+    g.built.begun = move saved.begun
+    g.lay_airfields()
+    g.sell_air_lots()
+}

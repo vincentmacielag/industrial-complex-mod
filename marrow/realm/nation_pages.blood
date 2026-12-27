@@ -1,0 +1,662 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The nations as screens: the overview on the tablet, from which a player meddles in their affairs, and
+// the desk of a nation's quartermaster, where goods, papers and crates change hands. Also the minute by
+// minute news of the world.
+
+pub const DO_FIRST: u32 = 40
+pub const DO_SECOND: u32 = 41
+pub const DO_REQUEST: u32 = 42
+pub const DO_DELIVER: u32 = 43
+pub const DO_NAVAL: u32 = 44
+pub const DO_SMUGGLE: u32 = 45
+pub const DO_CRATE: u32 = 46
+pub const DO_GIFT: u32 = 47
+pub const DO_ENVOY_DEAL: u32 = 48
+pub const DO_PART: u32 = 49
+pub const DO_FAVOUR: u32 = 50
+pub const DO_SIGN: u32 = 51
+pub const DO_SUPPLY: u32 = 52
+pub const DO_CANCEL: u32 = 53
+pub const DO_CITIZEN: u32 = 54
+pub const DO_RENOUNCE: u32 = 55
+/// The way to the capital, all the nation sells, and the land office: the game does these.
+pub const DO_WAY: u32 = 56
+pub const DO_MARKET: u32 = 57
+pub const DO_LAND: u32 = 58
+/// Ends the waypoint; then the map: a place picked, the view moved by hand, nearer or wider, to the player, the way there, the world map.
+pub const DO_STOP: u32 = 80
+pub const DO_PLACE: u32 = 81
+pub const DO_ROAM: u32 = 82
+pub const DO_ZOOM: u32 = 83
+pub const DO_ME: u32 = 84
+pub const DO_GOAL: u32 = 85
+pub const DO_ATLAS: u32 = 86
+
+const CRATE_ITEM: str = "contraband_crate"
+const MINUTE: i64 = 1200
+/// Crates remembered at most; the oldest are long too late.
+const MAX_CRATES: u64 = 256
+
+/// The two nations a player has picked on their tablet, the one they stand in, and where they stand. On the map the place picked, the middle
+/// of the view and how wide it is (0: all of it), and a number that changes when the page moves the view.
+pub struct NationLook {
+    pub player: u64, pub first: str, pub second: str, pub here: str = "", pub x: i64 = 0, pub z: i64 = 0
+    pub place: str = "", pub map_x: i64 = 0, pub map_z: i64 = 0, pub wide: i64 = 0, pub turn: u32 = 0
+}
+
+pub fn NationLook.new(player: u64) -> NationLook { NationLook { player: player, first: "ostrand", second: "valemont" } }
+
+/// The day, the ticks this world has run and the time of day, 0 to 23999.
+@derive(Copy)
+pub struct Clock { pub day: i64, pub now: i64, pub time: i64 }
+
+/// What a player carries, and which slot is in their hand.
+pub struct Hands { pub held: Vec<ic_market.Held>, pub hand: u64 }
+
+/// What came of something a player asked: a line for them, stacks to take from and give to them,
+/// what everyone hears, and what only they are told besides.
+pub struct Errand {
+    pub said: str
+    pub takes: Vec<(u64, i64)>
+    pub gifts: Vec<ic_market.Gift>
+    pub told: Vec<str>
+    pub mine: Vec<str> = []
+}
+
+const SUNREACH_PAYS: str = "Sunreach Federation pays you a $$400 bonus for working on peace."
+
+fn Errand.new() -> Errand { Errand { said: "", takes: [], gifts: [], told: [] } }
+
+/// The market's name for an item: ours go without a namespace there.
+fn bare(id: str) -> str { if id.starts_with("indcomplex:") { id.split(":")[1].clone() } else { id.clone() } }
+
+fn Hands.count(h: Hands, item: str) -> i64 {
+    let id = bare(item)
+    let sum: i64 = 0
+    for s in h.held { if s.item == id { sum += s.count } }
+    sum
+}
+
+fn Errand.take(mut e: Errand, h: Hands, item: str, count: i64) {
+    let id = bare(item)
+    let left = count
+    for s in h.held {
+        if left <= 0 || s.item != id { continue }
+        let n = std.num.min(left, s.count)
+        e.takes.push((s.slot, n))
+        left -= n
+    }
+}
+
+/// The first crate of a nation the player carries: its slot and its place in `crates`.
+pub fn Realm.crate_held(realm: Realm, h: Hands) -> Option<(u64, u64)> {
+    for s in h.held {
+        if s.item != CRATE_ITEM { continue }
+        for i in 0..realm.crates.len() { if realm.crates[i].id == s.piece.paid { return .Some((s.slot, i)) } }
+    }
+    .None
+}
+
+fn Realm.pack_crate(mut realm: Realm, tables: Tables, mut e: Errand, move crate_new: Crate) {
+    let id: i64 = 1
+    for c in realm.crates { id = std.num.max(id, c.id + 1) }
+    if realm.crates.len() >= MAX_CRATES { let _ = realm.crates.remove(0) ?? return }
+    crate_new.id = id
+    let about = "Deliver to: ${nation_name(tables, crate_new.dest)}\nAny officer at their outposts or capital\nPays $$${crate_new.reward} on delivery"
+    realm.crates.push(crate_new)
+    e.gifts.push(ic_market.Gift { item: CRATE_ITEM.clone(), count: 1, piece: ic_market.Piece { paid: id }, about: about })
+}
+
+/// Capitals and outposts where the nation map has them; the ground that is built may move them later.
+pub fn Realm.know_sites(mut realm: Realm, tables: Tables) {
+    if realm.sites.len() > 0 { return }
+    let t = tables.nation_sites
+    for r in 0..t.len() {
+        realm.sites.push(Site { nation: t.text(r, 1).to_owned(), capital: t.text(r, 2) == "yes", x: t.int(r, 3), y: t.int(r, 4), z: t.int(r, 5), name: t.text(r, 6).to_owned() })
+    }
+}
+
+// ---- words ----
+
+fn party(tables: Tables, id: str) -> str { if id == DUST { "The Dust Reckoning" } else { nation_name(tables, id) } }
+
+fn feeling(value: i64) -> (str, ic_ui.Tone) {
+    if value >= 60 { ("Allies", .Good) } else if value >= 20 { ("Friendly", .Good) } else if value > -20 { ("Neutral", .Plain) }
+    else if value > -50 { ("Tense", .Warn) } else { ("Hostile", .Bad) }
+}
+
+fn signed(value: i64) -> str { if value > 0 { "+$value" } else { "$value" } }
+
+/// What a visitor should know about a nation, one line each.
+pub fn house_rules(tables: Tables, id: str) -> Vec<str> {
+    if id == DUST {
+        return ["Easy to anger: guns drawn, theft or trading with its enemy turns the place hostile.",
+            "Black market stalls sell what nobody else will. Gifts calm them down.", "Always at war with Red Mesa."]
+    }
+    let p = policy_of(tables, id)
+    let below = hostile_below(tables, id)
+    let out: Vec<str> = ["Shop tax: everything in their shops costs ${(p.tax * 100.0 + 0.5).to_i64()}% more.",
+        "Guards stay angry for ${provoke_ticks(tables, id) / 1200} min after a fight, and attack on sight below standing $below."]
+    out.push(if p.gun_law == "BANNED" { "Guns are banned in the open: a warning, a last warning, then their soldiers attack." }
+        else if p.gun_law == "LICENSED" { "You need their gun licence from a gun shop. Without it: warnings, then a fine of ${if id == "kaldera" { "$$500" } else { "$$300" }}." }
+        else { "Carry guns openly, nobody cares." })
+    if id == "tarnfell" {
+        out.push("Never joins a war. Papers are checked on entry: a $$120 fee below standing 20, free above.")
+        out.push("Its banks freeze anyone at -60 or worse with another nation.")
+    }
+    if id == "sunreach" { out.push("No war contracts. Peace letters, truces and trade deals that involve them pay you $$400 and standing +4.") }
+    if has_curfew(id) { out.push("Curfew at night: a warning, then a $$${curfew_fine(tables, id)} fine again and again. Never an attack.") }
+    if p.aggression >= 60 { out.push("Warlike: goes to war sooner.") }
+    if p.aggression <= 25 { out.push("Peaceful: offers truces in wars, and trade deals cost half.") }
+    if sells_to_both(tables, id) { out.push("Sells to both sides of a war, and never sanctions you.") }
+    else if id != "tarnfell" && id != "sunreach" { out.push("Sanctions: no contracts for friends (40+) of nations it is at -50 with.") }
+    if p.foreign == "Naval power" || p.foreign == "Opportunist" { out.push("Money talks: a gift also calls off angry guards, standing +9.") }
+    if p.foreign == "Opportunist" { out.push("Changes sides: two war payments topple them.") }
+    out
+}
+
+fn minutes(ticks: i64) -> str {
+    let s = std.num.max(0, ticks) / 20
+    if s >= 60 { "${s / 60} min ${s % 60} s" } else { "$s s" }
+}
+
+fn Realm.stands(realm: Realm, tables: Tables, player: u64, nation: str) -> i64 {
+    if nation == DUST { realm.extra_standing(tables, player, nation) } else { realm.standing(tables, player, nation) }
+}
+
+fn Realm.war_words(realm: Realm, tables: Tables) -> str {
+    if !realm.at_war() { return "No nation is at war" }
+    "${nation_name(tables, realm.war_a)} against ${nation_name(tables, realm.war_b)}, until about day ${realm.war_end}"
+}
+
+/// Why this player cannot do this now, or "".
+fn Realm.request_why(realm: Realm, tables: Tables, look: NationLook, row: u64, now: i64) -> str {
+    let id = tables.actions.text(row, 0).to_owned()
+    let gift = id == "gift"
+    if !gift && (look.first == DUST || look.second == DUST) { return "The Dust Reckoning does not do paperwork. Only gifts work." }
+    if !gift && look.first == look.second { return "Pick two different nations" }
+    let ready = realm.cooldown_until(look.player, id)
+    if ready > now { return "Ready in ${minutes(ready - now)}" }
+    let least = action_min_standing(tables, id)
+    if least > -100 {
+        for n in [look.first.clone(), look.second.clone()] {
+            if realm.stands(tables, look.player, n) < least { return "Needs standing $least or more with both nations" }
+        }
+    }
+    let war = realm.war_between(look.first, look.second)
+    if (id == "truce" || id == "finance") && !war { return "Those two are not at war" }
+    if (id == "trade" || id == "rumour" || id == "falseflag") && war { return "They are at war" }
+    if id.starts_with("letter") {
+        if realm.mission_of(look.player).present { return "You are already carrying a letter" }
+        if war { return "Nobody takes letters across that border now" }
+    }
+    ""
+}
+
+// ---- the tablet ----
+
+fn nation_list(realm: Realm, tables: Tables, mut p: ic_ui.Page, look: NationLook, verb: u32, picked: str, show: u8) {
+    let lines: Vec<ic_ui.Line> = []
+    let ids = realm_ids(tables)
+    for i in 0..ids.len() {
+        let v = realm.stands(tables, look.player, ids[i])
+        let (word, tone) = feeling(v)
+        let more = if realm.is_citizen(look.player, ids[i]) { "Citizen" } else if realm.war_a == ids[i] || realm.war_b == ids[i] { "At war" } else { word }
+        lines.push(ic_ui.Line { a: i.to_i64(), cells: [party(tables, ids[i]), signed(v), more], tone: tone, chosen: ids[i] == picked })
+    }
+    p.widgets.push(.List { verb: verb, heads: ["Nation", "Standing", ""], widths: [8, 5, 5], lines: lines, show: show })
+}
+
+/// The Nations app: tab 0 is one nation, 1 is meddling between two, 2 is the world, 3 is the map, which whoever has the land fills.
+pub fn Realm.page_nations(realm: Realm, tables: Tables, look: NationLook, tab: u32, c: Clock) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Nations")
+    p.tabs = ["Nations", "Diplomacy", "World", "Map"]
+    p.tab = std.num.min(tab, 3)
+    if p.tab == 0 { nation_tab(realm, tables, mut p, look, c) }
+    else if p.tab == 1 { diplomacy_tab(realm, tables, mut p, look, c) }
+    else if p.tab == 2 { world_tab(realm, tables, mut p, look, c) }
+    p
+}
+
+/// What a player's standing with a nation brings, one line each, and whether that line hurts them.
+pub fn standing_means(realm: Realm, tables: Tables, player: u64, id: str) -> Vec<(str, bool)> {
+    let v = realm.standing(tables, player, id)
+    let hunted = v < rule_int(tables, "hostile_below", -40)
+    let citizen = realm.is_citizen(player, id)
+    let price = ic_core.money(citizenship_price(tables, id))
+    [("Contract pay: ${100 + v / 2}% of the listed price.", v < 0),
+        (if hunted { "Guards: they attack you on sight in their land." } else { "Guards: they leave you alone unless provoked." }, hunted),
+        (if v < -40 { "Contracts: closed to you (need -40 or better)." } else { "Contracts: open at their quartermaster." }, v < -40),
+        (if v <= -60 { "Shops: they refuse to serve you." } else { "Shops: they serve you." }, v <= -60),
+        (if v >= 25 { "Diplomacy: you can broker deals for them." } else { "Diplomacy: you need 25+ to broker deals." }, false),
+        (if citizen { if v < 25 { "Citizen: papers at risk (lost below 0)." } else { "Citizen: cheaper shops, licences, fast pardons." } }
+            else if v >= 60 { "Citizenship: open, $price at their quartermaster." } else { "Citizenship: needs standing 60+, $price." }, citizen && v < 25)]
+}
+
+fn nation_tab(realm: Realm, tables: Tables, mut p: ic_ui.Page, look: NationLook, c: Clock) {
+    p.widgets.push(.Split { shares: [5, 6] })
+    nation_list(realm, tables, mut p, look, DO_FIRST, look.first, 11)
+    p.widgets.push(.Next)
+    let id = look.first.clone()
+    p.heading(party(tables, id))
+    if id == DUST {
+        p.text("Not a nation. Desert fighters and traders with a black market, always at war with someone.", .Muted)
+    } else {
+        let policy = policy_of(tables, id)
+        p.text(nation_blurb(tables, id), .Muted)
+        p.row("Leader", nation_leader(tables, id), .Plain)
+        let at = realm.capital_index(id)
+        if at >= 0 {
+            let s = realm.sites[at.to_u64()]
+            let far = ic_core.hypot((s.x - look.x).to_f64(), (s.z - look.z).to_f64()).to_i64()
+            p.row("Capital", "${s.name} (${s.x}, ${s.z}), $far blocks away", .Plain)
+            p.button(DO_WAY, 0, 0, "Show me the way")
+            p.button(DO_STOP, 0, 0, "Stop")
+        } else { p.row("Capital", "Not built yet", .Muted) }
+        p.row(policy.foreign, policy.foreign_text, .Plain)
+        p.row(policy.domestic, policy.domestic_text, .Plain)
+        if realm.provoked(look.player, id, c.now) { p.row("Guards", "Looking for you", .Bad) }
+    }
+    if id != DUST {
+        p.heading("What your standing means")
+        for line in standing_means(realm, tables, look.player, id) { p.text(line.0, if line.1 { .Bad } else { .Plain }) }
+    }
+    p.heading("House rules")
+    for line in house_rules(tables, id) { p.text(line, .Plain) }
+    p.heading("What they remember of you")
+    let n = realm.reason_count(look.player, id)
+    if n == 0 { p.text("Nothing yet.", .Muted) }
+    for i in 0..n { p.text(realm.reason_at(look.player, id, i), .Plain) }
+    p.widgets.push(.End)
+}
+
+fn diplomacy_tab(realm: Realm, tables: Tables, mut p: ic_ui.Page, look: NationLook, c: Clock) {
+    let m = realm.mission_of(look.player)
+    if m.present {
+        let at = realm.capital_index(m.to)
+        let place = if at >= 0 { " (${realm.sites[at.to_u64()].x}, ${realm.sites[at.to_u64()].z})" } else { "" }
+        p.row("Letter", "From ${nation_name(tables, m.from)} to ${nation_name(tables, m.to)}$place, ${minutes(m.deadline - c.now)} left", .Accent)
+    }
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.heading("First nation")
+    nation_list(realm, tables, mut p, look, DO_FIRST, look.first, 6)
+    p.widgets.push(.Next)
+    p.heading("Second nation")
+    nation_list(realm, tables, mut p, look, DO_SECOND, look.second, 6)
+    p.widgets.push(.End)
+    if look.first != look.second {
+        let v = realm.relation(look.first, look.second)
+        let (word, tone) = feeling(v)
+        p.row("Between them", if realm.war_between(look.first, look.second) { "At war" } else { "$word (${signed(v)})" }, tone)
+    }
+    let t = tables.actions
+    for r in 0..t.len() {
+        let id = t.text(r, 0).to_owned()
+        let cost = if id == "gift" && look.first == DUST { rule_int(tables, "dust_gift_cost", 400) } else { action_cost(tables, id) }
+        let label = if cost > 0 { "${t.text(r, 1)} (${ic_core.money(cost)})" } else { t.text(r, 1).to_owned() }
+        p.button_if(DO_REQUEST, r.to_i64(), 0, label, realm.request_why(tables, look, r, c.now))
+        p.text("${t.text(r, 6)} Cooldown: ${action_cooldown_ticks(tables, id) / MINUTE} min.", .Muted)
+    }
+}
+
+fn world_tab(realm: Realm, tables: Tables, mut p: ic_ui.Page, look: NationLook, c: Clock) {
+    p.row("War", realm.war_words(tables), if realm.at_war() { .Bad } else { .Good })
+    for a in realm.agreements {
+        if a.player != look.player { continue }
+        p.row(nation_name(tables, a.nation), "${a.per} x ${item_word(tables, a.item)} a day, day ${std.num.min(a.days, a.done + 1)} of ${a.days}, today ${a.cur}/${a.per}", if a.miss > 0 { .Warn } else { .Accent })
+    }
+    let pairs: Vec<(i64, str, str)> = []
+    let ids = realm_ids(tables)
+    for i in 0..ids.len() {
+        for j in i + 1..ids.len() {
+            let v = realm.relation(ids[i], ids[j])
+            if v >= 20 || v <= -20 { pairs.push((v, ids[i].clone(), ids[j].clone())) }
+        }
+    }
+    pairs.sort_by { x, y => x.0.cmp(y.0) }
+    let lines: Vec<ic_ui.Line> = []
+    for x in pairs {
+        let (word, tone) = feeling(x.0)
+        let state = if realm.war_between(x.1, x.2) { "At war" } else if realm.truce_active(x.1, x.2, c.day) { "Truce" } else { word }
+        lines.push(ic_ui.Line { a: 0, cells: [party(tables, x.1), party(tables, x.2), signed(x.0), state], tone: tone })
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Between", "And", "Relations", ""], widths: [3, 3, 2, 2], lines: lines, show: 14 })
+}
+
+/// What the player does on the tablet.
+pub fn Realm.nations_act(mut realm: Realm, tables: Tables, mut market: ic_market.Market, mut look: NationLook, act: ic_ui.Action,
+    c: Clock, mut rng: ic_core.Rng) -> Errand {
+    let e = Errand.new()
+    let ids = realm_ids(tables)
+    if act.a < 0 { return e }
+    if act.verb == DO_FIRST && act.a.to_u64() < ids.len() { look.first = ids[act.a.to_u64()].clone() }
+    if act.verb == DO_SECOND && act.a.to_u64() < ids.len() { look.second = ids[act.a.to_u64()].clone() }
+    if act.verb != DO_REQUEST || act.a.to_u64() >= tables.actions.len() { return e }
+    e.said = realm.request_why(tables, look, act.a.to_u64(), c.now)
+    if e.said != "" { return e }
+    let id = tables.actions.text(act.a.to_u64(), 0).to_owned()
+    let a = look.first.clone()
+    let b = look.second.clone()
+    let got = realm.request(tables, mut market, look.player, id, a, b, c.day, c.now, c.now, mut rng)
+    e.said = got.message.clone()
+    if got.deposits.contains("Sunreach peace bonus") { e.mine.push(SUNREACH_PAYS.clone()) }
+    let na = nation_name(tables, a)
+    let nb = nation_name(tables, b)
+    if got.event == "trade" { tell_paper(mut market, "market", "$na and $nb signed a trade deal.", "", c.now) }
+    if got.event == "truce" { e.told.push("[World] $na and $nb agreed to a truce, brokered by ${market.player_name(look.player)}.") }
+    if got.event == "collapse" {
+        tell_paper(mut market, "war", "$nb collapsed under $na's offensive. A ceasefire was signed. Money from an unnamed backer is rumoured.", "", c.now)
+        e.told.push("[World] The war ended: $na wins.")
+    }
+    if got.event == "truce" || got.event == "collapse" { let _ = news_war_ended(mut market, tables, a, b, c.now) }
+    if got.event == "exposed" {
+        let who = market.player_name(look.player)
+        tell_paper(mut market, "crime", "$who was exposed staging an attack on a ${nation_adjective(tables, b)} convoy in ${nation_adjective(tables, a)} uniforms.", who, c.now)
+    }
+    if got.event == "blamed" {
+        tell_paper(mut market, "military", "Men in ${nation_adjective(tables, a)} uniforms hit a ${nation_adjective(tables, b)} supply convoy. $nb demands answers.", "", c.now)
+    }
+    e
+}
+
+fn tell_paper(mut market: ic_market.Market, kind: str, headline: str, who: str, now: i64) {
+    let text = NewsText { kind: kind.clone(), headline: headline.clone(), detail: "", nation: "", players: who.clone() }
+    let _ = realm_news_post_draft(mut market, text, news_big_kind(kind), false, 0, 0, 0, "", 0, now)
+}
+
+// ---- the quartermaster's desk ----
+
+fn item_word(tables: Tables, item: str) -> str {
+    if tables.item_names.row(item) is .Some(r) { tables.item_names.text(r, 1).to_owned() } else { bare(item) }
+}
+
+fn kind_word(kind: str) -> str { if kind == "war" { "War contracts" } else if kind == "citizen" { "For citizens" } else if kind == "arms" { "Arms" } else { "Supplies" } }
+
+/// The desk of `nation`: tab 0 its contracts and cargo, 1 its envoy, 2 its citizenship.
+pub fn Realm.page_desk(realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, nation: str, tab: u32, h: Hands, c: Clock) -> ic_ui.Page {
+    let p = ic_ui.Page.new("${nation_name(tables, nation)}: quartermaster")
+    p.tabs = ["Contracts", "Envoy", "Citizenship"]
+    p.tab = std.num.min(tab, 2)
+    let stands = realm.standing(tables, player, nation)
+    let (word, tone) = feeling(stands)
+    p.row("Standing", "${signed(stands)}, $word", tone)
+    p.row("Balance", ic_core.money(market.balance(player)), .Plain)
+    if realm.provoked(player, nation, c.now) { p.row("Guards", "Angry at you. Nobody here will deal with you.", .Bad) }
+    if realm.at_war() { p.row("War", realm.war_words(tables), .Bad) }
+    p.button(DO_MARKET, 0, 0, "Market: all they sell")
+    p.button(DO_LAND, 0, 0, "Buy land")
+    if p.tab == 0 { contracts_tab(realm, tables, mut p, player, nation, stands, h, c) }
+    else if p.tab == 1 { envoy_tab(realm, tables, mut market, mut p, player, nation, h, c) }
+    else {
+        let citizen = realm.citizen_of(player)
+        p.row("Your papers", if citizen == "" { "None" } else { nation_name(tables, citizen) }, .Accent)
+        for line in perks(tables, nation) { p.text(line, .Plain) }
+        if citizen == nation { p.button_ask(DO_RENOUNCE, 0, 0, "Give up your papers", "") }
+        else {
+            let need = rule_int(tables, "citizenship_need", 60)
+            p.button_ask(DO_CITIZEN, 0, 0, "Become a citizen (${ic_core.money(citizenship_price(tables, nation))})",
+                if stands < need { "They want standing $need or more" } else { "" })
+        }
+    }
+    p
+}
+
+fn contracts_tab(realm: Realm, tables: Tables, mut p: ic_ui.Page, player: u64, nation: str, stands: i64, h: Hands, c: Clock) {
+    let citizen = realm.is_citizen(player, nation)
+    let offers = contracts(tables, realm, c.day, nation, citizen)
+    let kind = ""
+    for i in 0..offers.len() {
+        let o = offers[i].clone()
+        if o.kind != kind {
+            kind = o.kind.clone()
+            p.heading(kind_word(kind))
+        }
+        let have = h.count(o.item)
+        let why = if realm.done_has(player, "c:$nation:${c.day}:$i") { "Done for today" }
+            else if have < o.count { "You have $have of ${o.count}" } else { "" }
+        let pay = contract_reward(o, stands, if citizen { 1.1 } else { 1.0 })
+        p.button_if(DO_DELIVER, i.to_i64(), 0, "Hand over ${o.count} x ${item_word(tables, o.item)} for ${ic_core.money(pay)}", why)
+    }
+    for n in realm.naval {
+        if n.player == player { p.row("At sea", "Sink ${n.left} ${nation_adjective(tables, n.enemy)} warships for ${nation_name(tables, n.client)} (${ic_core.money(n.reward)})", .Accent) }
+    }
+    if naval_offer(realm, tables, player, nation) { p.button(DO_NAVAL, 0, 0, "Take a naval contract against ${nation_name(tables, realm.enemy_of(nation))}") }
+    let crate_at = realm.crate_held(h)
+    if smuggler(nation) {
+        p.button_if(DO_SMUGGLE, 0, 0, "Smuggle a crate to ${nation_name(tables, realm.smuggle_dest(tables, c.day, nation))}", if crate_at is .Some(_) { "You already carry a crate" } else { "" })
+    }
+    if crate_at is .Some((_slot, i)) {
+        let k = realm.crates[i].clone()
+        p.row("Your crate", "For ${nation_name(tables, k.dest)}, ${minutes(k.deadline - c.now)} left, pays ${ic_core.money(k.reward)}", .Accent)
+        p.button_if(DO_CRATE, 0, 0, "Hand over the crate", if k.dest == nation { "" } else { "It is not for them" })
+    }
+}
+
+fn naval_offer(realm: Realm, tables: Tables, player: u64, nation: str) -> bool {
+    let enemy = realm.enemy_of(nation)
+    if enemy == "" || !nation_coastal(tables, nation) || !nation_coastal(tables, enemy) { return false }
+    for n in realm.naval { if n.player == player { return false } }
+    true
+}
+
+fn envoy_tab(realm: Realm, tables: Tables, mut market: ic_market.Market, mut p: ic_ui.Page, player: u64, nation: str, h: Hands, c: Clock) {
+    p.row("Standing the envoy can still give today", "${rule_int(tables, "env_cap", 10) - realm.used_limit(player, nation, "env", c.day)}", .Plain)
+    p.button_if(DO_GIFT, 0, 0, "Send a gift ($$250), standing +5",
+        if realm.gifts_left(tables, player, nation, c.day) <= 0 { "They have accepted enough gifts today" } else { "" })
+    let supplies: Vec<Contract> = []
+    for o in contracts(tables, realm, c.day, nation, realm.is_citizen(player, nation)) { if o.kind == "supply" { supplies.push(o.clone()) } }
+    if supplies.len() > 0 {
+        let o = supplies[0].clone()
+        let pay = (0.6 * o.count.to_f64() * unit(o.item).to_f64()).to_i64()
+        let have = h.count(o.item)
+        p.button_if(DO_ENVOY_DEAL, 0, 0, "Special deal: ${o.count} x ${item_word(tables, o.item)} for ${ic_core.money(pay)}, standing +3",
+            if realm.used_limit(player, nation, "deal", c.day) > 0 { "One deal a day" } else if have < o.count { "You have $have of ${o.count}" } else { "" })
+    }
+    let (item, count, part) = part_in_hand(mut market, h, c.day)
+    let left = rule_int(tables, "part_cap", 4) - realm.used_limit(player, nation, "part", c.day)
+    let list = part.value.to_f64() * 0.85
+    let each = if part.cap >= 0.0 && part.cap < list { part.cap } else { list }
+    p.button_if(DO_PART, 0, 0, if part.value > 0 { "Sell $count x ${market.item_name(bare(item))} for ${ic_core.money((each * count.to_f64()).to_i64())}" } else { "Sell the parts in your hand" },
+        if left <= 0 { "They have enough parts from you today" } else if part.value <= 0 { "Hold machined parts in your hand" } else { "" })
+    p.button_if(DO_FAVOUR, 0, 0, "Carry sealed papers for them, standing +6",
+        if realm.used_limit(player, nation, "fav", c.day) > 0 { "No more favours today" } else if realm.crate_held(h) is .Some(_) { "You already carry a crate" } else { "" })
+    p.heading("Supply agreement")
+    for a in realm.agreements {
+        if a.player != player || a.nation != nation { continue }
+        let wait = a.start + a.done > c.day
+        p.row("Every day", "${a.per} x ${item_word(tables, a.item)}, day ${std.num.min(a.days, a.done + 1)} of ${a.days}", .Plain)
+        p.bar("Today", a.cur, a.per, .Accent)
+        if a.miss > 0 { p.row("Missed", "${a.miss} of 2 before they cancel", .Warn) }
+        p.button_if(DO_SUPPLY, 0, 0, "Deliver", if wait { "First delivery is due tomorrow" } else if a.cur >= a.per { "Today's delivery is complete" } else if h.count(a.item) <= 0 { "You have none of it" } else { "" })
+        p.button_ask(DO_CANCEL, 0, 0, "Cancel the agreement, standing -3", "")
+        return
+    }
+    if supplies.len() > 0 {
+        let o = supplies[std.num.min(1, supplies.len() - 1)].clone()
+        p.button(DO_SIGN, 0, 0, "Sign: ${std.num.max(8, o.count / 2 / 8 * 8)} x ${item_word(tables, o.item)} a day for ${rule_int(tables, "agr_days", 5)} days")
+        p.text("Pays on delivery, with a bonus and standing +8 when no day is missed. Two missed days end it.", .Muted)
+    }
+}
+
+/// The stack in the player's hand as the envoy prices it: its full id, how many he takes, its price; value 0 when he wants none.
+fn part_in_hand(mut market: ic_market.Market, h: Hands, day: i64) -> (str, i64, PartPrice) {
+    for s in h.held {
+        if s.slot != h.hand || s.item.starts_with("minecraft:") { continue }
+        let value = market.piece_value(s.item, s.piece)
+        return ("indcomplex:${s.item}", std.num.min(s.count, 16), PartPrice { value: value, cap: market.price_cap(s.item, s.piece, day) })
+    }
+    ("", 0, PartPrice { value: 0, cap: -1.0 })
+}
+
+/// What a player asks at the desk of `nation`.
+pub fn Realm.desk_act(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, nation: str, act: ic_ui.Action, h: Hands, c: Clock) -> Errand {
+    let e = Errand.new()
+    let provoked = realm.provoked(player, nation, c.now)
+    let day = c.day
+    if act.verb == DO_DELIVER {
+        let offers = contracts(tables, realm, day, nation, realm.is_citizen(player, nation))
+        if act.a < 0 || act.a.to_u64() >= offers.len() { return e }
+        let item = offers[act.a.to_u64()].item.clone()
+        let got = realm.contract_deliver(tables, mut market, player, nation, day, act.a, h.count(item), provoked)
+        e.said = got.message.clone()
+        e.take(h, item, got.consumed)
+    } else if act.verb == DO_NAVAL {
+        if naval_offer(realm, tables, player, nation) { e.said = realm.naval_contract(tables, player, nation, day).message.clone() }
+    } else if act.verb == DO_SMUGGLE {
+        let got = realm.smuggle_crate(tables, player, nation, day, c.now, realm.crate_held(h) is .Some(_))
+        e.said = got.message.clone()
+        if got.made { realm.pack_crate(tables, mut e, Crate { id: 0, owner: player, from: nation.clone(), dest: got.dest.clone(), deadline: got.deadline, reward: got.reward, favour: false }) }
+    } else if act.verb == DO_CRATE {
+        let .Some((slot, i)) = realm.crate_held(h) else {
+            e.said = "You have no crate."
+            return e
+        }
+        let k = realm.crates[i].clone()
+        let got = realm.deliver_crate(tables, mut market, player, nation, day, c.now, k.dest, k.deadline, k.reward, k.from, CrateState { has_crate: true, favour: k.favour })
+        e.said = got.message.clone()
+        if got.consumed {
+            e.takes.push((slot, 1))
+            realm.crates = realm.crates.filter { x => x.id != k.id }
+        }
+    } else if act.verb == DO_GIFT {
+        e.said = realm.envoy_gift(tables, mut market, player, nation, day).message.clone()
+    } else if act.verb == DO_ENVOY_DEAL {
+        for o in contracts(tables, realm, day, nation, realm.is_citizen(player, nation)) {
+            if o.kind != "supply" { continue }
+            let got = realm.envoy_deal(tables, mut market, player, nation, day, h.count(o.item), provoked)
+            e.said = got.message.clone()
+            e.take(h, o.item, got.consumed)
+            return e
+        }
+    } else if act.verb == DO_PART {
+        let (item, count, part) = part_in_hand(mut market, h, day)
+        let got = realm.envoy_part(tables, mut market, player, nation, day, count, item, part, provoked)
+        e.said = got.message.clone()
+        if got.consumed > 0 { e.takes.push((h.hand, got.consumed)) }
+    } else if act.verb == DO_FAVOUR {
+        let got = realm.envoy_favour(tables, market, player, nation, day, c.now, FavourAccess { provoked: provoked, has_crate: realm.crate_held(h) is .Some(_) })
+        e.said = got.message.clone()
+        if got.dest != "" { realm.pack_crate(tables, mut e, Crate { id: 0, owner: player, from: nation.clone(), dest: got.dest.clone(), deadline: got.deadline, reward: got.reward, favour: true }) }
+    } else if act.verb == DO_SIGN {
+        e.said = realm.agr_start(tables, mut market, player, nation, day, c.time, provoked).message.clone()
+    } else if act.verb == DO_SUPPLY {
+        for a in realm.agreements.clone() {
+            if a.player != player || a.nation != nation { continue }
+            let shop = market.cheapest(bare(a.item), day)
+            let got = realm.agr_deliver(tables, mut market, player, nation, day, h.count(a.item), { _item => shop })
+            e.said = got.message.clone()
+            e.mine = got.told.clone()
+            e.take(h, a.item, got.consumed)
+        }
+    } else if act.verb == DO_CANCEL {
+        e.said = realm.agr_cancel(tables, player, nation, day).message.clone()
+    } else if act.verb == DO_CITIZEN {
+        e.said = realm.buy_citizen(tables, mut market, player, nation, day, CitizenAccess { wanted: realm.stars(player) > 0, provoked: provoked }).message.clone()
+    } else if act.verb == DO_RENOUNCE {
+        e.said = realm.renounce_citizen(tables, player, nation).message.clone()
+    }
+    e
+}
+
+// ---- time ----
+
+/// Closes the days of the player's agreements, takes papers back from who lost their trust, and hands
+/// over the letter of who reached the capital it is for. Gives what to tell them.
+pub fn Realm.nations_player(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, x: i64, z: i64, c: Clock) -> Vec<str> {
+    let out: Vec<str> = []
+    let gone = realm.revoke_citizenship(tables, player)
+    if gone != "" { out.push(gone) }
+    let prices: Vec<(str, i64)> = []
+    for a in realm.agreements { if a.player == player { prices.push((a.item.clone(), 0)) } }
+    if prices.len() > 0 {
+        for i in 0..prices.len() { prices[i].1 = market.cheapest(bare(prices[i].0), c.day) }
+        for line in realm.sync_embassy(tables, mut market, player, c.day, { item => price_in(prices, item) }).told { out.push(line.clone()) }
+    }
+    let m = realm.mission_of(player)
+    if !m.present { return out }
+    let got = realm.deliver_mission(tables, mut market, player, c.day, c.now, x, z)
+    if got.deposits.contains("Sunreach peace bonus") { out.push(SUNREACH_PAYS.clone()) }
+    if got.message != "" { out.push(got.message.clone()) }
+    if got.delivered {
+        let what = if m.peace { "A courier brought a letter of goodwill from" } else { "A courier brought a sharp letter from" }
+        tell_paper(mut market, "town", "$what ${nation_name(tables, m.from)} to ${nation_name(tables, m.to)}.", "", c.now)
+    }
+    out
+}
+
+/// Is this one of the weapons a nation's gun law is about?
+pub fn is_gun(item: str) -> bool {
+    if item.contains("ammo") || item.contains("shell") { return false }
+    for w in ["pistol", "rifle", "carbine", "shotgun", "rpg_launcher"] { if item.contains(w) { return true } }
+    item == "smg" || item == "lmg"
+}
+
+/// A line above the hotbar for someone who walked into or out of a nation, or "".
+pub fn Realm.border(realm: Realm, tables: Tables, mut look: NationLook, territory: str) -> str {
+    if look.here == territory { return "" }
+    let was = look.here.clone()
+    look.here = territory.clone()
+    if territory == "" { return "Leaving ${nation_name(tables, was)} territory" }
+    let v = realm.standing(tables, look.player, territory)
+    "Entering ${nation_name(tables, territory)}, standing $v${if v < rule_int(tables, "hostile_below", -40) { " - HOSTILE" } else { "" }}"
+}
+
+/// The laws of the land on one player, every five seconds: guns in the open, curfew and papers. Gives what to tell them.
+pub fn Realm.laws(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, territory: str, gun: bool, c: Clock) -> Vec<str> {
+    let carry = GunCarry { holding: gun, licensed: market.store_licence(player, territory) }
+    let night = c.time >= 13000 && c.time < 23000
+    let out: Vec<str> = [realm.gun_law_step(tables, mut market, c.day, player, territory, carry, c.now).message.clone(),
+        realm.curfew_step(tables, mut market, player, territory, c.day, c.now, night).message.clone(),
+        realm.papers_step(tables, mut market, player, territory, c.day, c.now).message.clone()]
+    out.filter { s => s != "" }
+}
+
+fn price_in(prices: Vec<(str, i64)>, item: str) -> i64 {
+    for p in prices { if p.0 == item { return p.1 } }
+    0
+}
+
+/// Is it time for `world_minute`?
+pub fn world_due(now: i64) -> bool { now % MINUTE == MINUTE / 2 }
+
+/// A minute of the world: wars run out or break out, relations drift, and the papers hear of it. Gives what everyone is told.
+/// `dry` when one side of the war has no supply left.
+pub fn Realm.world_minute(mut realm: Realm, tables: Tables, mut market: ic_market.Market, c: Clock, dry: bool, mut rng: ic_core.Rng) -> Vec<str> {
+    let out: Vec<str> = []
+    let a = realm.war_a.clone()
+    let b = realm.war_b.clone()
+    // Two streams, as the rules want them.
+    let other = ic_core.Rng.new(rng.next_int(1000000000).to_i64())
+    if realm.at_war() && (c.day >= realm.war_end || dry) {
+        out.push("[World] The war between ${nation_name(tables, a)} and ${nation_name(tables, b)} has ended in a ceasefire.")
+        let _ = news_war_ended(mut market, tables, a, b, c.now)
+        realm.war_a = ""
+        realm.war_b = ""
+        realm.next_war_check = c.day + 2 + rng.next_int(3).to_i64()
+    } else if !realm.at_war() {
+        if realm.next_war_check == 0 { realm.next_war_check = c.day + 2 }
+        if c.day >= realm.next_war_check { start_war(mut realm, tables, c.day, "", "", mut rng) }
+    }
+    for ev in realm.world_step(tables, c.day, mut other, mut rng) {
+        let na = nation_name(tables, ev.a)
+        let nb = nation_name(tables, ev.b)
+        let leader = "${nation_leader(tables, ev.a)} of $na"
+        if ev.kind == "insult" { tell_paper(mut market, "town", "$leader ${statement(tables, ev.a, ev.b)}", "", c.now) }
+        else if ev.kind == "envoys" { tell_paper(mut market, "town", "$leader welcomed envoys from $nb.", "", c.now) }
+        else if ev.kind == "arms" { tell_paper(mut market, "market", "Ironhaven Admiralty shipyards are selling shells and rifles to both sides of the $na - $nb war.", "", c.now) }
+        else {
+            out.push("[World] $na offered a truce and $nb accepted.")
+            tell_paper(mut market, "war", "$leader offered a truce to $nb. The guns are going quiet.", "", c.now)
+            let _ = news_war_ended(mut market, tables, ev.a, ev.b, c.now)
+        }
+    }
+    if realm.at_war() && (realm.war_a != a || realm.war_b != b) {
+        let naval = nation_coastal(tables, realm.war_a) && nation_coastal(tables, realm.war_b)
+        let head = if naval { "[NAVAL WAR]" } else { "[WAR]" }
+        let what = if naval { "fleets at sea" } else { "fighting near the borders" }
+        out.push("$head ${nation_name(tables, realm.war_a)} has declared war on ${nation_name(tables, realm.war_b)}. War contracts pay double at their quartermasters; expect $what (until day ${realm.war_end}).")
+        let _ = news_war_started(mut market, tables, realm.war_a.clone(), realm.war_b.clone(), naval, realm.war_end, c.now)
+    }
+    out
+}

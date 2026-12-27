@@ -1,0 +1,405 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Vehicles an army drives. Others put one down with `enlist`, tell it where to go with `order` or `patrol` and whom to
+// shoot with `target`, and ask with `lives` whether it still fights. By itself it goes round the place it was put down
+// and shoots at players its nation hates, at who shot it, and at stolen vehicles of its nation. The driving is decided in
+// ic_move's crew.blood, the guns are those of move_guns.blood. One that no player is near stands still.
+
+const CREW_NEAR: i64 = 160
+const CREW_FAR: i64 = 200
+const LOOK_TICKS_CREW: u64 = 10
+/// Who shot at it is shot at for two minutes, by a tank as long as it is there.
+const ANGRY_TICKS: u64 = 2400
+const FOREVER: u64 = 0xFFFFFFFFFFFF
+const HATED: i64 = -40
+
+@derive(Copy, Eq, bind.Pack)
+enum Prey { Nobody, Body { id: u64 }, Vehicle { uid: u32 } }
+
+@derive(std.Default, bind.Pack)
+struct Drivers {
+    on: bool = false
+    /// Goes to a place and holds it, instead of going round.
+    holds: bool = false
+    x: f64 = 0.0
+    z: f64 = 0.0
+    way: Vec<(f64, f64)> = []
+    at: u64 = 0
+    /// Nations whose vehicles it shoots at.
+    foes: Vec<str> = []
+    given: u64 = 0
+    prey: Prey = .Nobody
+    /// Where it looks, in degrees of the world.
+    look: Option<(f64, f64)> = .None
+    /// The ground where it goes and 40 blocks ahead, for what flies.
+    ground: f64 = 64.0
+    ahead: f64 = 64.0
+    salvo: u64 = 0
+    stuck: u8 = 0
+    last_x: f64 = 0.0
+    last_z: f64 = 0.0
+    angry: Vec<(u64, u64)> = []
+}
+
+/// Something a player did to an army's vehicle that their standing with the nation pays for.
+struct Crime { key: u64, nation: str, change: i64, why: str }
+
+fn patrol_kind(kind: u8) -> u8 { if kind == 2 { ic_move.HOVERS } else if kind == 3 { ic_move.JETS } else { ic_move.ON_GROUND } }
+
+// ---- for the areas that run armies ----
+
+/// Puts down a vehicle with a crew of this nation; it patrols around the place. `kind` is an id of data\move\vehicles.tsv
+/// that has a gun, or any other to only drive. Jets start in the air. 0 when there is no such kind.
+pub fn Garage.enlist(mut g: Garage, kind: str, nation: str, dim: i32, x: f64, y: f64, z: f64, yaw: f64) -> u32 {
+    let known = false
+    for id in g.m.t.ids { if id == kind { known = true } }
+    if !known {
+        g.no_body(kind)
+        return 0
+    }
+    let i = g.add(g.m.t.profile_id(kind), dim, x, y, z, yaw)
+    g.m.v[i].extra.faction = nation.clone()
+    if g.m.t.hot[g.m.v[i].profile.to_u64()].kind == 3 {
+        g.m.v[i].speed = 1.0
+        g.m.v[i].flags &= 255 - 8
+    }
+    g.stands[i].crew = Drivers { on: true }
+    g.go_round(i, x, z)
+    g.m.v[i].uid
+}
+
+/// Sends it to a place it is to hold; what flies circles there. `foes` are the nations whose vehicles it shoots at.
+pub fn Garage.order(mut g: Garage, uid: u32, x: f64, z: f64, foes: Vec<str>) {
+    let .Some(i) = g.enlisted(uid) else { return }
+    g.go_round(i, x, z)
+    g.stands[i].crew.foes = foes.clone()
+    if patrol_kind(g.m.t.hot[g.m.v[i].profile.to_u64()].kind) == ic_move.ON_GROUND {
+        g.stands[i].crew.way = [(x, z)]
+        g.stands[i].crew.holds = true
+    }
+}
+
+/// Drives by these places over and over; without any it goes round the place where it is.
+pub fn Garage.patrol(mut g: Garage, uid: u32, way: Vec<(f64, f64)>) {
+    let .Some(i) = g.enlisted(uid) else { return }
+    g.go_round(i, g.m.v[i].x, g.m.v[i].z)
+    if way.len() > 0 { g.stands[i].crew.way = way.clone() }
+}
+
+/// Shoots at this entity as long as it lives and is near enough, before anybody else; 0 for nobody.
+pub fn Garage.target(mut g: Garage, uid: u32, entity: u64) { if g.enlisted(uid) is .Some(i) { g.stands[i].crew.given = entity } }
+
+/// Whether it still fights for its nation: not burnt out, not stolen.
+pub fn Garage.lives(g: Garage, uid: u32) -> bool { g.enlisted(uid) is .Some(i) && g.m.v[i].flags & 64 == 0 && g.m.v[i].wrecked == 0 }
+
+pub fn Garage.army_place(g: Garage, uid: u32) -> Option<(i32, f64, f64, f64)> {
+    match g.enlisted(uid) { .Some(i) => .Some((g.m.v[i].dim, g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)), .None => .None }
+}
+
+/// Takes it out of the world without a trace, if it is still the army's.
+pub fn Garage.dismiss(mut g: Garage, mut scene: ic_scene.Scene, uid: u32) needs { marrow.WorldWrite } { if g.enlisted(uid) is .Some(i) { g.remove(mut scene, i) } }
+
+fn Garage.enlisted(g: Garage, uid: u32) -> Option<u64> {
+    let .Some(i) = g.m.find(uid) else { return .None }
+    if g.stands[i].crew.on && g.is_armys(i) { .Some(i) } else { .None }
+}
+
+/// An army's vehicle that nobody has taken yet.
+fn Garage.is_armys(g: Garage, i: u64) -> bool { g.m.v[i].extra.faction.len() > 0 && !g.m.v[i].extra.stolen && !g.m.v[i].extra.owned }
+
+fn Garage.go_round(mut g: Garage, i: u64, x: f64, z: f64) {
+    g.stands[i].crew.x = x
+    g.stands[i].crew.z = z
+    g.stands[i].crew.way = ic_move.patrol_points(patrol_kind(g.m.t.hot[g.m.v[i].profile.to_u64()].kind), x, z)
+    g.stands[i].crew.at = 0
+    g.stands[i].crew.holds = false
+}
+
+// ---- every tick ----
+
+/// A player hurt vehicle `i`; its crew remembers, and the first time it costs them with the nation.
+fn Garage.provoke(mut g: Garage, i: u64, player: u32, clock: u64) {
+    let until = if g.rack(i).gun == TANK_GUNS { FOREVER } else { clock + ANGRY_TICKS }
+    if !g.stands[i].crew.on || !g.is_armys(i) { return }
+    for r in g.riders {
+        if r.id != player { continue }
+        for k in 0..g.stands[i].crew.angry.len() {
+            if g.stands[i].crew.angry[k].0 == r.key {
+                g.stands[i].crew.angry[k].1 = until
+                return
+            }
+        }
+        g.stands[i].crew.angry.push((r.key, until))
+        if g.rack(i).gun == TANK_GUNS { g.crimes.push(Crime { key: r.key, nation: g.m.v[i].extra.faction.clone(), change: -8, why: "attacked a tank" }) }
+        return
+    }
+}
+
+fn Game.answer_for_crimes(mut g: Game) {
+    while g.garage.crimes.len() > 0 {
+        let c = g.garage.crimes.pop() ?? return
+        nation_standing(mut g, c.key, c.nation, c.change, c.why)
+    }
+}
+
+/// How far a crew sees, whether it goes after its prey, and whether it shoots at vehicles.
+fn crew_sight(gun: u8) -> (f64, bool, bool) {
+    if gun == TANK_GUNS { (70.0, true, true) } else if gun == AUTOCANNON { (50.0, false, true) } else if gun == CHAIN_GUN { (90.0, false, false) }
+    else if gun == JET_CANNON || gun == BAY_CANNON { (150.0, true, true) } else { (0.0, false, false) }
+}
+
+fn Game.crew_tick(mut g: Game, i: u64, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let v_wreck = g.garage.m.v[i].flags & 64 != 0 || g.garage.m.v[i].wrecked != 0
+    if v_wreck || !g.garage.is_armys(i) {
+        // Burnt out or stolen: nobody drives it any more.
+        g.garage.m.set_input(i, 0.0, 0.0, 0, 0.0, false)
+        g.garage.m.set_aux_input(i, 0.0, 0.0, 0.0, 0.0, 0.0)
+        g.garage.m.v[i].speed_cap = 1.0
+        g.garage.stands[i].crew.look = .None
+        g.garage.stands[i].crew.on = false
+        return
+    }
+    let kind = patrol_kind(g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].kind)
+    let gun = g.garage.rack(i).gun
+    let looks = (g.clock + g.garage.m.v[i].uid.to_u64()) % LOOK_TICKS_CREW == 0
+    if looks { g.garage.stands[i].crew.prey = g.find_prey(i) }
+    let prey = g.prey_box(i)
+    if prey is .None {
+        g.garage.stands[i].crew.prey = .Nobody
+        g.garage.stands[i].crew.look = .None
+    }
+    g.crew_drive(i, kind, gun, prey, looks)
+    if prey is .Some((lo, hi)) { g.crew_fire(i, gun, lo, hi, who) }
+}
+
+/// The corners of what the crew is after, when it still lives and has not got away.
+fn Game.prey_box(g: Game, i: u64) -> Option<(ic_fight.Vec3, ic_fight.Vec3)> needs { marrow.WorldRead } {
+    let far = crew_sight(g.garage.rack(i).gun).0 * 1.2
+    let found: Option<(ic_fight.Vec3, ic_fight.Vec3)> = match g.garage.stands[i].crew.prey {
+        .Nobody => .None,
+        .Body { id } => match ic_host.body(id) { .Some(b) => if b.dead || b.health <= 0.0 { .None } else { .Some((v3(b.min), v3(b.max))) }, .None => .None },
+        .Vehicle { uid } => {
+            far = 200.0
+            match g.garage.m.find(uid) {
+                .Some(j) => if g.garage.m.v[j].flags & 64 != 0 || g.garage.m.v[j].wrecked != 0 { .None } else {
+                    let s = g.garage.m.body(j)
+                    .Some((v3(s.lo), v3(s.hi)))
+                },
+                .None => .None,
+            }
+        },
+    }
+    let .Some((lo, hi)) = found else { return .None }
+    let feet = ic_fight.vec3((lo.x + hi.x) / 2.0, lo.y, (lo.z + hi.z) / 2.0)
+    if ic_fight.vec_dist_to(feet, g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z) > far * far { .None } else { found }
+}
+
+/// Would this crew harm the player? Not one who came back from death a moment ago; else having shot at the crew counts
+/// before standing with its nation.
+fn Game.hated_by(g: Game, i: u64, r: ic_host.Rider) -> bool {
+    if r.creative || r.watching || g.lands.realm.rule_is_spared(r.key, g.lands.realm.now) { return false }
+    g.garage.stands[i].crew.angry.any({ a => a.0 == r.key && g.clock < a.1 }) || g.lands.realm.standing(g.lands.t, r.key, g.garage.m.v[i].extra.faction) <= HATED
+}
+
+fn Game.find_prey(mut g: Game, i: u64) -> Prey needs { marrow.WorldRead } {
+    let given = g.garage.stands[i].crew.given
+    if given != 0 {
+        if ic_host.body(given) is .Some(b) && !b.dead && b.health > 0.0 { return .Body { id: given } }
+        g.garage.stands[i].crew.given = 0
+    }
+    let gun = g.garage.rack(i).gun
+    let (sees, _chases, hunts) = crew_sight(gun)
+    if sees == 0.0 { return .Nobody }
+    let (dim, x, y, z) = (g.garage.m.v[i].dim, g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+    let nation = g.garage.m.v[i].extra.faction.clone()
+    let out: Prey = .Nobody
+    let best = 1.0e300
+    for r in g.garage.riders {
+        if r.dim != dim || r.health <= 0.0 { continue }
+        let d = ic_fight.vec_dist_to(ic_fight.vec3(r.x, r.y, r.z), x, y, z)
+        if d > sees * sees || d >= best { continue }
+        if !g.hated_by(i, r) { continue }
+        if gun == TANK_GUNS && !in_sight(dim, ic_fight.vec3(x, y + 2.4, z), ic_fight.vec3(r.x, r.y + 0.9, r.z), 4.0) { continue }
+        best = d
+        out = .Body { id: ic_host.player_body(r.id) }
+    }
+    // A tank leaves its players only for nothing better to do.
+    if !hunts || (gun == TANK_GUNS && out != .Nobody) { return out }
+    let flies = g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].kind >= 2
+    for j in 0..g.garage.stands.len() {
+        if j == i || g.garage.stands[j].entity == 0 || g.garage.m.v[j].dim != dim || g.garage.m.v[j].flags & 64 != 0 || g.garage.m.v[j].wrecked != 0 { continue }
+        if !flies && g.garage.m.t.hot[g.garage.m.v[j].profile.to_u64()].kind >= 2 { continue }
+        let foe = g.garage.m.v[j].extra.stolen && g.garage.m.v[j].extra.faction == nation
+        if !foe && g.garage.is_armys(j) { for f in g.garage.stands[i].crew.foes { if f == g.garage.m.v[j].extra.faction { foe = true } } }
+        if !foe { continue }
+        let d = ic_fight.vec_dist_to(ic_fight.vec3(g.garage.m.v[j].x, g.garage.m.v[j].y, g.garage.m.v[j].z), x, y, z)
+        if d > 128.0 * 128.0 || d >= best { continue }
+        best = d
+        out = .Vehicle { uid: g.garage.m.v[j].uid }
+    }
+    out
+}
+
+/// Whether nothing solid is between, except within `near` (squared) of the end.
+fn in_sight(dim: i32, from: ic_fight.Vec3, to: ic_fight.Vec3, near: f64) -> bool needs { marrow.WorldRead } {
+    let h = clip_blocks(dim, from, to)
+    !h.hit || ic_fight.vec_dist_sqr(ic_fight.vec3(h.x, h.y, h.z), to) < near
+}
+
+fn top_at(dim: i32, x: f64, z: f64, else_at: f64) -> f64 needs { marrow.WorldRead } { match ic_host.cover_top(dim, x, z) { .Some(y) => y, .None => else_at } }
+
+fn Game.crew_drive(mut g: Game, i: u64, kind: u8, gun: u8, prey: Option<(ic_fight.Vec3, ic_fight.Vec3)>, looks: bool) needs { marrow.WorldRead } {
+    let mth = g.combat.rules.t.mth
+    let (dim, x, y, z, yaw) = (g.garage.m.v[i].dim, g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z, g.garage.m.v[i].yaw.to_f32())
+    // On to the next place of its round.
+    let n = g.garage.stands[i].crew.way.len()
+    if n == 0 { return }
+    let to = g.garage.stands[i].crew.way[g.garage.stands[i].crew.at % n]
+    let reach = if gun == TANK_GUNS { 4.0 } else { ic_move.patrol_reach(kind) }
+    if (to.0 - x) * (to.0 - x) + (to.1 - z) * (to.1 - z) < reach * reach {
+        g.garage.stands[i].crew.at = (g.garage.stands[i].crew.at + 1) % n
+        to = g.garage.stands[i].crew.way[g.garage.stands[i].crew.at]
+    }
+    let near: Option<f64> = .None
+    let chased = false
+    let up = 0.0
+    if prey is .Some((lo, hi)) {
+        let (px, pz) = ((lo.x + hi.x) / 2.0, (lo.z + hi.z) / 2.0)
+        near = .Some(ic_fight.vec_dist_to(ic_fight.vec3(px, lo.y, pz), x, y, z))
+        let vehicle = g.garage.stands[i].crew.prey is .Vehicle { uid: _ }
+        chased = crew_sight(gun).1 || (gun == AUTOCANNON && vehicle)
+        if chased {
+            to = (px, pz)
+            up = lo.y + (if kind == ic_move.JETS { 30.0 } else { 14.0 })
+        }
+    }
+    let h = ic_move.Helm {}
+    if gun == TANK_GUNS {
+        let far: Option<f64> = match near { .Some(d) => .Some(ic_core.sqrt(d)), .None => .None }
+        h = match far {
+            .Some(d) => match ic_move.tank_move(d) { .Chase => ic_move.tank_helm(x, z, yaw, to.0, to.1), .Back => ic_move.Helm { fwd: -1.0 }, .Stand => ic_move.Helm {} },
+            .None => if g.garage.stands[i].crew.holds && (to.0 - x) * (to.0 - x) + (to.1 - z) * (to.1 - z) < 64.0 { ic_move.Helm {} } else { ic_move.tank_helm(x, z, yaw, to.0, to.1) },
+        }
+        g.garage.m.v[i].speed_cap = if near is .Some(_) { 0.75 } else { 0.5 }
+    } else {
+        if kind != ic_move.ON_GROUND && looks {
+            g.garage.stands[i].crew.ground = top_at(dim, to.0, to.1, g.garage.stands[i].crew.ground)
+            if kind == ic_move.JETS {
+                let (ax, az) = ic_move.block_ahead(x, z, yaw, 40.0)
+                g.garage.stands[i].crew.ahead = top_at(dim, ax.to_f64(), az.to_f64(), g.garage.stands[i].crew.ahead)
+            }
+        }
+        if !chased { up = g.garage.stands[i].crew.ground + (if kind == ic_move.JETS { 55.0 } else { 25.0 }) }
+        h = ic_move.crew_helm(mth, kind, x, y, z, yaw, ic_move.Aim { x: to.0, z: to.1, up: up, target: near, holds: g.garage.stands[i].crew.holds && !chased, ground_ahead: g.garage.stands[i].crew.ahead })
+    }
+    if kind == ic_move.ON_GROUND && looks { h = g.garage.unstick(i, h) }
+    if kind == ic_move.ON_GROUND { g.garage.m.set_input(i, h.fwd.to_f64(), h.steer.to_f64(), 0, 0.0, false) } else {
+        g.garage.m.set_input(i, 0.0, 0.0, 0, 0.0, false)
+        g.garage.m.set_aux_input(i, h.fwd.to_f64(), h.steer.to_f64(), h.pitch.to_f64(), 0.0, 0.0)
+    }
+}
+
+/// Every two seconds: who wants to drive and does not get on tries the next place, or backs off to the side.
+fn Garage.unstick(mut g: Garage, i: u64, h: ic_move.Helm) -> ic_move.Helm {
+    let (x, z) = (g.m.v[i].x, g.m.v[i].z)
+    let (dx, dz) = (x - g.stands[i].crew.last_x, z - g.stands[i].crew.last_z)
+    g.stands[i].crew.last_x = x
+    g.stands[i].crew.last_z = z
+    if h.fwd <= 0.0 || dx * dx + dz * dz > 0.0625 {
+        g.stands[i].crew.stuck = 0
+        return h
+    }
+    g.stands[i].crew.stuck += 1
+    if g.stands[i].crew.stuck > 12 {
+        g.stands[i].crew.stuck = 0
+        g.stands[i].crew.at += 1
+    }
+    h
+}
+
+fn Game.crew_fire(mut g: Game, i: u64, gun: u8, lo: ic_fight.Vec3, hi: ic_fight.Vec3, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let mth = g.combat.rules.t.mth
+    let mid = ic_fight.vec_scale(ic_fight.vec_add(lo, hi), 0.5)
+    if gun == TANK_GUNS {
+        g.tank_crew_fire(i, mid, who)
+        return
+    }
+    if gun == JET_CANNON || gun == BAY_CANNON {
+        let to = ic_fight.vec_sub(mid, ic_fight.vec3(g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z))
+        let far = ic_fight.vec_len(to)
+        if far > 130.0 || far < 3.0 { return }
+        let ahead = ic_fight.vec_dot(g.garage.nose(i, mth), ic_fight.vec_norm(to))
+        if ahead > 0.97 && far > 35.0 && g.clock >= g.garage.stands[i].crew.salvo && g.garage.stands[i].arms.missiles > 0 {
+            g.jet_missile(i, .None, who)
+            g.garage.stands[i].crew.salvo = g.clock + 160
+        }
+        if ahead > 0.985 && far < 110.0 { g.cannon(i, .None, to, who) }
+        return
+    }
+    if gun != AUTOCANNON && gun != CHAIN_GUN { return }
+    let to = ic_fight.vec_sub(mid, g.garage.gun_mount(i))
+    let (yaw, pitch, far) = ic_move.gun_at(mth, to.x, to.y, to.z)
+    if far < 2.0 || far > (if gun == AUTOCANNON { 55.0 } else { 85.0 }) { return }
+    g.garage.stands[i].crew.look = .Some((yaw.to_f64(), pitch.to_f64()))
+    let way = ic_fight.vec_norm(to)
+    if gun == CHAIN_GUN {
+        if ic_move.abs_f64(degrees_between(g.garage.m.v[i].yaw, yaw.to_f64())) >= 70.0 { return }
+        if far > 20.0 && g.clock >= g.garage.stands[i].crew.salvo {
+            for k in 0..4 { g.loose_rocket(i, 0, way, k % 2 == 0, who) }
+            g.garage.stands[i].crew.salvo = g.clock + 120
+        }
+    }
+    g.cannon(i, .None, way, who)
+}
+
+/// Lays the gun so that the shell comes down on the target, and fires both guns once it points there.
+fn Game.tank_crew_fire(mut g: Game, i: u64, mid: ic_fight.Vec3, who: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (m, _way) = g.garage.tank_muzzle(i, g.combat.rules.t.mth)
+    let (dx, dy, dz) = (mid.x - m.x, mid.y - m.y, mid.z - m.z)
+    let flat = ic_core.hypot(dx, dz)
+    let t = flat / 2.6
+    let yaw = ic_core.atan2(-dx, dz) * 57.29577951308232
+    let lift = ic_move.clamp_f64(ic_core.atan2(dy + 0.006 * t * t, std.num.max(1.0, flat)) * 57.29577951308232, -8.0, 20.0)
+    g.garage.stands[i].crew.look = .Some((yaw, -lift))
+    let points = ic_move.abs_f64(degrees_between(g.garage.stands[i].turret ?? g.garage.m.v[i].yaw, yaw)) < 2.5 && ic_move.abs_f64(lift - g.garage.stands[i].aim_pitch) < 2.5
+    let far = ic_core.sqrt(ic_fight.vec_dist_to(mid, g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z))
+    if !points || far >= 75.0 || !in_sight(g.garage.m.v[i].dim, m, mid, 9.0) { return }
+    if far > 10.0 { g.main_gun(i, .None, who) }
+    if far < 48.0 { g.coax(i, .None, who) }
+}
+
+// ---- saves ----
+
+fn Garage.saved_stands(g: Garage) -> Vec<StandSave> {
+    let out: Vec<StandSave> = []
+    for s in g.stands {
+        let crew: Option<CrewSave> = if s.crew.on { .Some(CrewSave { holds: s.crew.holds, x: s.crew.x, z: s.crew.z, way: s.crew.way.clone(), foes: s.crew.foes.clone() }) } else { .None }
+        out.push(StandSave { rounds: s.arms.rounds, second: s.arms.second, missiles: s.arms.missiles, crew: crew })
+    }
+    out
+}
+
+fn saved_stand(s: StandSave) -> Stand {
+    let out = Stand { arms: Arms { rounds: s.rounds, second: s.second, missiles: s.missiles } }
+    if s.crew is .Some(c) { out.crew = Drivers { on: true, holds: c.holds, x: c.x, z: c.z, way: c.way.clone(), foes: c.foes.clone() } }
+    out
+}
+
+/// So far from where it was taken, and from that army's crews, a hotwired vehicle has got away.
+const GETAWAY: f64 = 400.0
+
+/// After three minutes that far away it is its thief's own and can be packed up. As in the original only near a player.
+fn Garage.getaways_tick(mut g: Garage, now: u64) needs { marrow.WorldWrite, marrow.Net } {
+    if now % ic_move.ESCAPE_STEP_TICKS.to_u64() != 0 { return }
+    for i in 0..g.m.len() {
+        if !g.m.v[i].extra.stolen || g.stands[i].entity == 0 { continue }
+        let hunted = false
+        for j in 0..g.m.len() {
+            if j == i || !g.stands[j].crew.on || !g.is_armys(j) || g.m.v[j].dim != g.m.v[i].dim || g.m.v[j].extra.faction != g.m.v[i].extra.faction { continue }
+            if ic_move.abs_f64(g.m.v[j].x - g.m.v[i].x) < GETAWAY && ic_move.abs_f64(g.m.v[j].y - g.m.v[i].y) < GETAWAY && ic_move.abs_f64(g.m.v[j].z - g.m.v[i].z) < GETAWAY { hunted = true }
+        }
+        let _ = ic_move.stolen_escape_tick(mut g.m, i, 0, hunted)
+        if g.m.v[i].extra.stolen { continue }
+        if g.rider_of(g.m.v[i].extra.thief) is .Some(r) { let _ = ic_host.tell(r.id, "You got away with the ${g.m.t.ids[g.m.v[i].profile.to_u64()].replace("_", " ")}") }
+    }
+}

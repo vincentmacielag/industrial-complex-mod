@@ -1,0 +1,380 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The steel mill: ore and raw metal go out, ingots come back. Either the same metal, or any other for what the ore is
+// worth. The fee and the delivery are paid in money, from old credit, or out of the ingots.
+
+pub const MILL_SOURCE: u32 = 60
+pub const MILL_CHOICE: u32 = 61
+pub const MILL_FEE: u32 = 62
+pub const MILL_ITEM: u32 = 63
+pub const MILL_SEND: u32 = 64
+pub const MILL_TO: u32 = 65
+pub const MILL_TO_ME: u32 = 66
+pub const MILL_TURN: u32 = 67
+
+/// The mill credits this share of the list price: less than every buyer pays.
+const LOW: f64 = 0.46
+const FEE_PERCENT: i64 = 3
+const DELIVERY_BASE: i64 = 15
+const BASE_TICKS: i64 = 2400
+const KM_TICKS: f64 = 600.0
+const INGOT_TICKS: i64 = 2
+const MOST_INGOT_TICKS: i64 = 12000
+
+pub const INGOTS: [str; 17] = ["minecraft:iron_ingot", "minecraft:copper_ingot", "minecraft:gold_ingot", "steel_ingot", "aluminum_ingot", "titanium_ingot", "nickel_ingot", "inconel_ingot",
+    "chromium_ingot", "tungsten_ingot", "cobalt_ingot", "lithium_ingot", "rare_earth_ingot", "al_li_ingot", "maraging_steel_ingot", "liner_alloy_ingot", "blade_alloy_ingot"]
+
+/// What the mill makes of an item: `units` each, `num` ingots from `den` of them. `raw` sets its value.
+pub struct Melt { pub item: str, pub ingot: str, pub units: i64, pub num: i64, pub den: i64, pub raw: str, pub crushed: bool }
+
+@derive(Eq, bind.Pack)
+pub struct MillOrder {
+    pub id: i64
+    pub account: str
+    /// Who gets the ingots.
+    pub to: u64
+    pub company: str
+    pub out: Vec<Goods>
+    pub arrive: i64
+    /// The container they go into, .None for the player's own hands.
+    pub spot: Option<Spot>, pub place: str
+    /// Why it waits though it has arrived, and when that is looked at again.
+    pub note: str, pub retry: i64
+}
+
+/// What is left over of an account's trades, in cents.
+@derive(Eq, bind.Pack)
+struct Credit { account: str, cents: i64 }
+
+pub struct Mill {
+    pub melts: Vec<Melt>
+    /// List prices.
+    worth: Map<str, i64>
+    /// What the cheapest shop asks for an ingot today, 0 for none. The host fills it.
+    pub cheapest: Map<str, i64>
+    credit: Vec<Credit>
+    pub orders: Vec<MillOrder>
+    next: i64
+    /// Where the mills stand. The host tells it in worlds that are not made from the nation map.
+    pub works: Works
+}
+
+/// Whoever has no works in this world sends from the Exchange in town. On the nation map those are the smelter and the titanium works.
+@derive(Copy)
+pub struct Works { pub steel: (i64, i64), pub foundry: (i64, i64), pub smelter: (i64, i64), pub titanium: (i64, i64), pub town: (i64, i64) }
+
+/// What a company that closes has at the mill goes to its heir's account.
+pub fn Mill.company_passes(mut m: Mill, from: str, to: str) {
+    for o in mut m.orders { if o.account == from { o.account = to.clone() } }
+    let cents: i64 = 0
+    for c in m.credit { if c.account == from || c.account == to { cents += c.cents } }
+    m.credit.retain { c => c.account != from && c.account != to }
+    if cents != 0 { m.credit.push(Credit { account: to.clone(), cents: cents }) }
+}
+
+fn melt(item: str, ingot: str, units: i64, num: i64, den: i64, raw: str) -> Melt { Melt { item: item.clone(), ingot: ingot.clone(), units: units, num: num, den: den, raw: raw.clone(), crushed: false } }
+
+fn melts() -> Vec<Melt> {
+    let out: Vec<Melt> = []
+    for v in ["iron", "copper", "gold"] {
+        let (ingot, raw) = ("minecraft:${v}_ingot", "minecraft:raw_$v")
+        for item in [raw.clone(), "minecraft:${v}_ore", "minecraft:deepslate_${v}_ore"] { out.push(melt(item, ingot, 1, 1, 1, raw)) }
+        out.push(melt("minecraft:raw_${v}_block", ingot, 9, 1, 1, raw))
+    }
+    out.push(melt("minecraft:nether_gold_ore", "minecraft:gold_ingot", 1, 1, 1, "minecraft:raw_gold"))
+    for (ore, metal) in [("bauxite", "aluminum"), ("nickel", "nickel"), ("titanium", "titanium"), ("chromite", "chromium")] {
+        let (ingot, raw) = ("${metal}_ingot", "raw_$ore")
+        for item in [raw.clone(), "${ore}_ore", "deepslate_${ore}_ore"] { out.push(melt(item, ingot, 1, 1, 1, raw)) }
+        out.push(melt("raw_${ore}_block", ingot, 9, 1, 1, raw))
+    }
+    out.push(melt("red_bauxite", "aluminum_ingot", 1, 1, 1, "red_bauxite"))
+    for ore in ["tungsten", "cobalt", "lithium", "rare_earth"] {
+        let rare = ore == "rare_earth"
+        let (ingot, raw) = ("${ore}_ingot", "raw_$ore")
+        for item in [raw.clone(), "${ore}_ore", "deepslate_${ore}_ore"] { out.push(melt(item, ingot, 1, if rare { 2 } else { 3 }, if rare { 3 } else { 4 }, raw)) }
+        out.push(Melt { crushed: true, ..melt("crushed_$ore", ingot, 1, if rare { 1 } else { 3 }, if rare { 1 } else { 4 }, raw) })
+    }
+    out
+}
+
+pub fn Mill.load_text(text: (str) -> str) -> Mill {
+    let m = Mill { melts: melts(), worth: Map.new(), cheapest: Map.new(), credit: [], orders: [], next: 1, works: Works { steel: (59, -232), foundry: (10519, -10793), smelter: (0, 0), titanium: (0, 0), town: (0, 0) } }
+    let prices = ic_core.Table.parse(text("registry/prices.tsv"))
+    for r in 0..prices.len() { m.worth.insert(prices.text(r, 0).to_owned(), prices.int(r, prices.col("price"))) }
+    m
+}
+
+pub fn Mill.save(m: Mill, mut out: Vec<u8>) {
+    bind.Pack.pack(m.credit, mut out.items)
+    bind.Pack.pack(m.orders, mut out.items)
+    bind.Pack.pack(m.next, mut out.items)
+}
+
+pub fn Mill.load(mut m: Mill, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    m.credit = bind.Pack.unpack(bytes, mut r)?
+    m.orders = bind.Pack.unpack(bytes, mut r)?
+    m.next = bind.Pack.unpack(bytes, mut r)?
+}
+
+fn is_melt(item: str) -> bool { melts().any({ k => k.item == item }) }
+
+pub fn Mill.melt(m: Mill, item: str) -> Option<u64> { m.melts.find_index({ k => k.item == item }) }
+
+/// What an ingot costs in the shops today, in cents: the list price, or the cheapest shop if that is dearer.
+pub fn Mill.cents(m: Mill, ingot: str) -> i64 { 100 * std.num.max(std.num.max(1, m.worth.lookup_str(ingot) ?? 0), m.cheapest.lookup_str(ingot) ?? 0) }
+
+/// Crushed ore counts two thirds: the press makes 3 of it from 2 raw, so crushing first adds nothing.
+fn Mill.credit_each(m: Mill, k: Melt) -> i64 {
+    let whole = 100.0 * LOW * (m.worth.lookup_str(k.raw) ?? 0).to_f64() * k.units.to_f64()
+    std.f64.floor(whole * if k.crushed { 2.0 / 3.0 } else { 1.0 }).to_i64()
+}
+
+pub fn Mill.credit_of(m: Mill, account: str) -> i64 {
+    for c in m.credit { if c.account == account { return c.cents } }
+    0
+}
+
+/// The company that makes a metal, and where its works stand.
+fn Mill.maker(m: Mill, ingot: str) -> (str, (i64, i64)) {
+    let own: Vec<str> = ["steel_ingot", "minecraft:iron_ingot"]
+    let town: Vec<str> = ["minecraft:copper_ingot", "minecraft:gold_ingot", "lithium_ingot", "rare_earth_ingot"]
+    if own.contains(ingot) { ("Keystone Steel Works", m.works.steel) } else if ingot == "aluminum_ingot" { ("Bauxite Bay Aluminum", m.works.smelter) }
+    else if ingot == "titanium_ingot" { ("Northfield Titanium", m.works.titanium) } else if town.contains(ingot) { ("Skyline Metals Distribution", m.works.town) }
+    else { ("Apex Superalloys", m.works.foundry) }
+}
+
+fn flat(a: (i64, i64), b: (i64, i64)) -> f64 {
+    let (dx, dz) = ((a.0 - b.0).to_f64(), (a.1 - b.1).to_f64())
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+@derive(Eq)
+pub struct MillQuote {
+    /// Why it cannot be sent, "" when it can.
+    pub why: str
+    pub company: str
+    pub take: Vec<Goods>, pub out: Vec<Goods>
+    /// Ingots kept for the fee.
+    pub withheld: i64
+    pub ticks: i64
+    pub fee: i64, pub delivery: i64, pub cash: i64
+    pub credit: i64
+    pub km: f64
+}
+
+/// Changes whenever anything the player agreed to changes.
+pub fn MillQuote.stamp(q: MillQuote) -> i64 {
+    let h: i64 = 17
+    for n in [q.withheld, q.fee, q.delivery, q.cash, q.credit] { h = (h * 31 + n) % 1_000_000_007 }
+    for g in q.take { h = (h * 31 + ic_core.java_hash(g.item) + g.count) % 1_000_000_007 }
+    for g in q.out { h = (h * 31 + ic_core.java_hash(g.item) + g.count) % 1_000_000_007 }
+    h
+}
+
+fn count_all(list: Vec<Goods>) -> i64 {
+    let n: i64 = 0
+    for g in list { n += g.count }
+    n
+}
+
+/// What the mill would do with a load. `choice` is an ingot, or "" for the same metal. Everything stays as it is.
+pub fn Mill.quote(m: Mill, account: str, offered: Vec<Goods>, choice: str, from: (i64, i64), to: (i64, i64), fee_in_goods: bool) -> MillQuote {
+    let before = m.credit_of(account)
+    let q = MillQuote { why: "", company: "", take: [], out: [], withheld: 0, ticks: 0, fee: 0, delivery: 0, cash: 0, credit: before, km: 0.0 }
+    let load: Vec<Goods> = []
+    for g in offered { if m.melt(g.item) is .Some(_) { add_goods(mut load, g.item, g.count) } }
+    if load.is_empty() {
+        q.why = "No ore or raw metal here."
+        return q
+    }
+    // Everything here is in cents.
+    let (value, gross) = (0i64, 0i64)
+    let made: Vec<Goods> = []
+    if choice == "" {
+        // The same ingot at the same yield is added up first, and only what makes whole ingots is taken.
+        let groups: Vec<(str, i64, i64)> = []
+        for g in load {
+            let k = m.melts[m.melt(g.item) ?? 0]
+            let one = (k.ingot.clone(), k.num, k.den)
+            if !groups.contains(one) { groups.push(one) }
+        }
+        for (ingot, num, den) in groups {
+            let units: i64 = 0
+            for g in load {
+                let k = m.melts[m.melt(g.item) ?? 0]
+                if k.ingot == ingot && k.num == num && k.den == den { units += g.count * k.units }
+            }
+            let ingots = units * num / den
+            let need = (ingots * den + num - 1) / num
+            for g in load {
+                let k = m.melts[m.melt(g.item) ?? 0]
+                if k.ingot != ingot || k.num != num || k.den != den { continue }
+                let n = std.num.min(g.count, (need + k.units - 1) / k.units)
+                need -= n * k.units
+                add_goods(mut q.take, g.item, n)
+            }
+            add_goods(mut made, ingot, ingots)
+        }
+        for g in made { gross += g.count * m.cents(g.item) }
+    } else {
+        for g in load { value += m.credit_each(m.melts[m.melt(g.item) ?? 0]) * g.count }
+        q.take = load.clone()
+        gross = (value + before) / m.cents(choice) * m.cents(choice)
+    }
+    if gross <= 0 {
+        q.why = "Too little for even one ingot."
+        return q
+    }
+    let main = choice.clone()
+    let most: i64 = 0
+    for g in made {
+        if g.count * m.cents(g.item) > most {
+            most = g.count * m.cents(g.item)
+            main = g.item.clone()
+        }
+    }
+    let (company, at) = m.maker(main)
+    q.company = company
+    q.km = std.num.max(1.0, std.f64.ceil((flat(from, at) + flat(at, to)) / 100.0)) / 10.0
+    q.fee = (gross * FEE_PERCENT + 9999) / 10000
+    q.delivery = DELIVERY_BASE + round(((count_all(q.take) + 63) / 64).to_f64() * q.km)
+    let total = (q.fee + q.delivery) * 100
+    let from_credit = std.num.min(before / 100 * 100, total)
+    if !fee_in_goods { q.cash = (total - from_credit) / 100 }
+    if choice == "" {
+        q.out = made.clone()
+        if !fee_in_goods { q.credit = before - from_credit } else {
+            q.credit = before - std.num.min(before, total)
+            m.keep_fee(mut q, total - std.num.min(before, total))
+        }
+    } else {
+        let pool = std.num.max(0, value + before - if fee_in_goods { total } else { from_credit })
+        let n = pool / m.cents(choice)
+        add_goods(mut q.out, choice, n)
+        if fee_in_goods { q.withheld = std.num.max(0, (value + before) / m.cents(choice) - n) }
+        q.credit = pool - n * m.cents(choice)
+    }
+    let ingots = count_all(q.out)
+    if ingots <= 0 && q.why == "" { q.why = if fee_in_goods { "The fee would take every ingot." } else { "Too little for even one ingot." } }
+    q.ticks = BASE_TICKS + round(q.km * KM_TICKS) + std.num.min(ingots * INGOT_TICKS, MOST_INGOT_TICKS)
+    q
+}
+
+/// Keeps ingots for what is owed, the most valuable pile first. The rest of the last ingot stays as credit.
+fn Mill.keep_fee(m: Mill, mut q: MillQuote, owes: i64) {
+    let owed = owes
+    let order: Vec<u64> = []
+    for i in 0..q.out.len() { order.push(i) }
+    order.sort_by() { a, b => (q.out[b].count * m.cents(q.out[b].item)).cmp(q.out[a].count * m.cents(q.out[a].item)) }
+    for i in order {
+        if owed <= 0 { break }
+        let each = std.num.max(1, std.f64.floor(LOW * m.cents(q.out[i].item).to_f64()).to_i64())
+        let n = std.num.min(q.out[i].count, (owed + each - 1) / each)
+        q.out[i].count -= n
+        q.withheld += n
+        owed -= n * each
+    }
+    if owed < 0 { q.credit -= owed } else if owed > 0 { q.why = "The fee is more than these ingots are worth." }
+    q.out.retain({ g => g.count > 0 })
+}
+
+/// Books an order whose money and goods the host has taken: into the container at `spot`, or to the player. Gives its number.
+pub fn Mill.book(mut m: Mill, account: str, to: u64, q: MillQuote, now: i64, spot: Option<Spot>, place: str) -> i64 {
+    m.orders.push(MillOrder { id: m.next, account: account.clone(), to: to, company: q.company.clone(), out: q.out.clone(), arrive: now + q.ticks, spot: spot, place: place.clone(), note: "", retry: 0 })
+    m.credit.retain({ c => c.account != account })
+    if q.credit > 0 { m.credit.push(Credit { account: account.clone(), cents: q.credit }) }
+    m.next += 1
+    m.next - 1
+}
+
+/// The next order that is due for a player who is there, taken off the list.
+pub fn Mill.due(mut m: Mill, to: u64, now: i64) -> Option<MillOrder> { m.orders.try_remove(m.orders.find_index({ o => o.to == to && o.spot is .None && o.arrive <= now })?) }
+
+/// Points an order of one of these accounts somewhere else, on its way or waiting; from now on it is `to` who gets it.
+pub fn Mill.redirect(mut m: Mill, id: i64, accounts: Vec<str>, to: u64, spot: Option<Spot>, place: str) -> str {
+    let .Some(i) = m.orders.find_index({ o => o.id == id && accounts.contains(o.account) }) else { return "That is not your order." }
+    m.orders[i].to = to
+    m.orders[i].spot = spot
+    m.orders[i].place = place.clone()
+    m.orders[i].note = ""
+    m.orders[i].retry = 0
+    "Order $id now goes to ${if spot is .None { "you" } else { place }}."
+}
+
+// ---- the page ----
+
+/// What the player set on the page. `source` 0 is what they carry, then the warehouses they have ore in and their containers.
+pub struct MillLook { pub source: u64, pub choice: str, pub fee: bool, pub off: Vec<str>, pub to: Option<Spot> }
+
+pub fn MillLook.new() -> MillLook { MillLook { source: 0, choice: "", fee: false, off: [], to: .None } }
+
+fn cents_text(c: i64) -> str { "${ic_core.money(c / 100)}.${if c % 100 < 10 { "0" } else { "" }}${c % 100}" }
+
+fn wait_text(ticks: i64) -> str {
+    let s = std.num.max(0, ticks + 19) / 20
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}
+
+pub fn metal_text(list: Vec<Goods>) -> str {
+    let out = ""
+    for i in 0..list.len() { out.push("${if i > 0 { ", " } else { "" }}${list[i].count} ${nice(list[i].item)}") }
+    out
+}
+
+/// `sources` are the names of the places, `stock` what lies in the chosen one, `makes` the ingots this player may order,
+/// `places` the containers ingots can go to, `other` what is there besides metal, `me` who looks.
+pub fn Mill.page(m: Mill, account: str, look: MillLook, sources: Vec<str>, stock: Vec<Goods>, makes: Vec<str>, places: Vec<Place>, q: MillQuote, mine: Vec<MillOrder>, other: str, me: u64, now: i64) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Mill")
+    p.widgets.push(.Split { shares: [34, 33, 33] })
+    p.heading("From")
+    for i in 0..sources.len() { p.widgets.push(.Button { verb: MILL_SOURCE, a: i.to_i64(), b: 0, label: sources[i].clone(), why: "", ask: false, tone: if i == look.source { .Accent } else { .Plain } }) }
+    p.heading("Ore and raw metal")
+    let any = false
+    for i in 0..m.melts.len() {
+        let k = m.melts[i]
+        let n: i64 = 0
+        for g in stock { if g.item == k.item { n += g.count } }
+        if n == 0 { continue }
+        any = true
+        let on = !look.off.contains(k.item)
+        p.widgets.push(.Button { verb: MILL_ITEM, a: i.to_i64(), b: 0, label: "$n ${nice(k.item)}${if on { "" } else { " (stays)" }}", why: "", ask: false, tone: if on { .Accent } else { .Plain } })
+    }
+    if !any { p.text("No ore or raw metal here.", .Muted) }
+    if other != "" { p.text("Not metal, stays where it is: $other", .Muted) }
+    p.widgets.push(.Next)
+    p.heading("Make")
+    let lines: Vec<ic_ui.Line> = [ic_ui.Line { a: -1, cells: ["Same metal", ""], chosen: look.choice == "", tone: .Plain }]
+    for i in 0..INGOTS.len() {
+        if makes.contains(INGOTS[i]) { lines.push(ic_ui.Line { a: i.to_i64(), cells: [nice(INGOTS[i]), ic_core.money(m.cents(INGOTS[i]) / 100)], chosen: look.choice == INGOTS[i], tone: .Plain }) }
+    }
+    p.widgets.push(.List { verb: MILL_CHOICE, heads: ["Metal", "Price"], widths: [70, 30], lines: lines, show: 10 })
+    p.button(MILL_FEE, 0, 0, if look.fee { "Fee: out of the ingots" } else { "Fee: in money" })
+    p.heading("Ingots go to")
+    p.widgets.push(.Button { verb: MILL_TO_ME, a: 0, b: 0, label: "You", why: "", ask: false, tone: if look.to is .None { .Accent } else { .Plain } })
+    for o in places { p.widgets.push(.Button { verb: MILL_TO, a: o.at.a(), b: o.at.b(), label: o.name.clone(), why: "", ask: false, tone: if look.to == .Some(o.at) { .Accent } else { .Plain } }) }
+    if places.is_empty() { p.text("Put up a chest, or open one on your land, and it can be chosen here.", .Muted) }
+    p.widgets.push(.Next)
+    p.heading("Order")
+    if q.why != "" { p.text(q.why, .Bad) } else {
+        p.row("Sent", metal_text(q.take), .Plain)
+        p.row("You get", metal_text(q.out), .Good)
+        p.row("Mill fee", ic_core.money(q.fee), .Plain)
+        p.row("Delivery", ic_core.money(q.delivery), .Plain)
+        if look.fee { p.row("Paid with", "${q.withheld} ingots", .Plain) } else { p.row("You pay", ic_core.money(q.cash), .Plain) }
+        if q.credit > 0 { p.row("Credit after", cents_text(q.credit), .Plain) }
+        p.row("Arrives in", wait_text(q.ticks), .Plain)
+        p.text("Made by ${q.company}.", .Muted)
+    }
+    p.button_if(MILL_SEND, q.stamp(), 0, "Send", q.why)
+    let credit = m.credit_of(account)
+    if credit > 0 { p.row("Your credit", cents_text(credit), .Plain) }
+    p.heading("On the way")
+    if mine.is_empty() { p.text("Nothing is on the way.", .Muted) }
+    for o in mine {
+        p.row("Order ${o.id}: ${metal_text(o.out)}", order_state(o, now), if o.note != "" { .Bad } else { .Plain })
+        if o.spot is .Some(_) { p.text("Goes to ${o.place}.", .Muted) }
+        if o.spot != look.to || o.spot is .None && o.to != me { p.button(MILL_TURN, o.id, 0, "Send order ${o.id} to the place chosen here") }
+    }
+    p.widgets.push(.End)
+    p
+}

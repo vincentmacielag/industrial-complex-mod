@@ -1,0 +1,252 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The mini map in the top left corner: the ground seen so far from above, in the colours of the game's own maps, north up.
+
+const MINI_KEY: str = "indcomplex:minimap"
+const ZOOM_KEY: str = "indcomplex:minimap_zoom"
+/// The window on the screen, and the picture behind it, a little larger so that it can slide.
+const MINI_WINDOW: i64 = 92
+const MINI_SIDE: i64 = 100
+/// Blocks to a pixel, by zoom.
+const MINI_STEPS: [i64; 3] = [1, 2, 4]
+/// Chunks along a side of the ground kept; a chunk further on takes the place of one that far back.
+const GROUND_SIDE: i64 = 64
+const RING_REACH: i64 = 14
+const SCANS_TICK: u64 = 3
+const LOOKS_TICK: u64 = 120
+const SCAN_AGAIN: u64 = 600
+/// Glass, lamps and the like have no colour: this far down the ground is looked for.
+const MINI_DEPTH: i32 = 24
+const WATER_COLOR: u8 = 12
+const MINI_DARK: [u8; 3] = [0x14, 0x1A, 0x22]
+const NOTE_SECONDS: f64 = 3.0
+
+pub struct MiniMap {
+    pub on: bool
+    pub zoom: u64
+    pub pins: Vec<ic_site.Pin>
+    pub on_earth: bool
+    shown: bool
+    dim: i32
+    /// By chunk: which one it is, when it was looked at, and its 256 colours with their shade in the upper two bits.
+    chunks: Vec<(i32, i32)>
+    when: Vec<u64>
+    ground: Vec<u8>
+    colors: Map<u32, u8>
+    /// The chunks around the player, the nearest first.
+    ring: Vec<(i64, i64)>
+    cursor: u64
+    /// The block in the corner of the picture and its blocks to a pixel, 0 before the first.
+    corner: (i64, i64, i64)
+    pub pixels: Vec<u8>
+    /// The pixels are not in the picture yet.
+    pub fresh: bool
+    others: Vec<(f64, f64)>
+    /// The town, and as much of its name as fits under the map.
+    town: str
+    short: str
+    label: str
+    note: str
+    note_until: f64
+    ticks: u64
+}
+
+pub fn MiniMap.new() -> MiniMap {
+    let ring: Vec<(i64, i64)> = []
+    for x in -RING_REACH..RING_REACH + 1 { for z in -RING_REACH..RING_REACH + 1 { ring.push((x, z)) } }
+    ring.sort_by { a, b => (a.0 * a.0 + a.1 * a.1).cmp(b.0 * b.0 + b.1 * b.1) }
+    let all = (GROUND_SIDE * GROUND_SIDE).to_u64()
+    MiniMap { on: true, zoom: 0, pins: [], on_earth: false, shown: false, dim: 0, chunks: Vec.filled(all, (0i32, 0i32)), when: Vec.filled(all, 0u64), ground: Vec.filled(all * 256, 0u8),
+        colors: Map.new(), ring: ring, cursor: 0, corner: (0, 0, 0), pixels: Vec.filled((MINI_SIDE * MINI_SIDE * 4).to_u64(), 255u8), fresh: false, others: [],
+        town: "", short: "", label: "", note: "", note_until: 0.0, ticks: 1 }
+}
+
+fn ground_place(cx: i64, cz: i64) -> u64 { (std.i64.rem_floor(cz, GROUND_SIDE) * GROUND_SIDE + std.i64.rem_floor(cx, GROUND_SIDE)).to_u64() }
+
+/// The keys, then a few chunks to look at, then the picture when the player moved.
+pub fn MiniMap.tick(mut m: MiniMap, map: ic_site.NatMap, nations: bool, busy: bool, now: f64) needs { marrow.Input, marrow.Save, marrow.Ui, marrow.WorldRead } {
+    m.ticks += 1
+    if !busy && ic_host.key_pressed(MINI_KEY) {
+        m.on = !m.on
+        ic_host.set_setting("minimap", "${m.on}")
+        m.say(if m.on { "Mini map shown" } else { "Mini map hidden" }, now)
+    }
+    if !busy && ic_host.key_pressed(ZOOM_KEY) {
+        m.zoom = (m.zoom + 1) % MINI_STEPS.len()
+        ic_host.set_setting("minimap_zoom", "${m.zoom}")
+        m.say("Mini map: ${MINI_WINDOW * MINI_STEPS[m.zoom]} blocks wide", now)
+    }
+    let .Some((px, _y, pz, _yaw)) = ic_host.my_place() else {
+        m.shown = false
+        return
+    }
+    let dim = ic_host.my_dim()
+    if dim != m.dim {
+        m.dim = dim
+        m.when = Vec.filled(m.when.len(), 0u64)
+        m.cursor = 0
+    }
+    m.on_earth = dim == 0
+    // Under the roof of the Nether there is nothing to see from above, and off the Earth nothing of this map.
+    m.shown = m.on && dim != -1 && sky_of(dim) == ic_mesh.SKY_NONE
+    if !m.shown { return }
+    let (bx, bz) = (whole(px), whole(pz))
+    let step = MINI_STEPS[m.zoom]
+    let reach = 2 * (MINI_WINDOW * step / 2 / 16 + 2) + 1
+    let limit = std.num.min(m.ring.len(), (reach * reach).to_u64())
+    let done: u64 = 0
+    for _ in 0..LOOKS_TICK {
+        if done == SCANS_TICK { break }
+        if m.cursor >= limit { m.cursor = 0 }
+        let (dx, dz) = m.ring[m.cursor]
+        m.cursor += 1
+        let (cx, cz) = ((bx >> 4) + dx, (bz >> 4) + dz)
+        let at = ground_place(cx, cz)
+        if m.when[at] != 0 && m.chunks[at] == (cx.to_i32(), cz.to_i32()) && m.ticks - m.when[at] < SCAN_AGAIN { continue }
+        if m.scan(cx, cz, at) { done += 1 }
+    }
+    let corner = ((std.i64.div_floor(bx, step) - MINI_SIDE / 2) * step, (std.i64.div_floor(bz, step) - MINI_SIDE / 2) * step, step)
+    if corner != m.corner || m.ticks % 20 == 0 { m.paint(corner) }
+    ic_host.others_near(mut m.others)
+    m.name_place(map, nations, px, pz)
+}
+
+fn MiniMap.say(mut m: MiniMap, text: str, now: f64) {
+    m.note = text.clone()
+    m.note_until = now + NOTE_SECONDS
+}
+
+/// Takes the colours of a chunk down; false when it is not loaded.
+fn MiniMap.scan(mut m: MiniMap, cx: i64, cz: i64, at: u64) -> bool needs { marrow.WorldRead } {
+    let (x0, z0) = ((cx * 16).to_i32(), (cz * 16).to_i32())
+    if ic_host.surface(m.dim, x0, z0) is .None { return false }
+    for x in 0..16i32 {
+        let north = ic_host.surface(m.dim, x0 + x, z0 - 1)
+        for z in 0..16i32 {
+            let top = ic_host.surface(m.dim, x0 + x, z0 + z) ?? 0
+            let color = m.color_at(x0 + x, top, z0 + z)
+            let shade: u8 = if color == WATER_COLOR { 1 } else { match north { .Some(n) => if top > n { 2 } else if top < n { 0 } else { 1 }, .None => 1 } }
+            m.ground[at * 256 + (z * 16 + x).to_u64()] = color | shade << 6
+            north = .Some(top)
+        }
+    }
+    m.chunks[at] = (cx.to_i32(), cz.to_i32())
+    m.when[at] = m.ticks
+    true
+}
+
+fn MiniMap.color_at(mut m: MiniMap, x: i32, top: i32, z: i32) -> u8 needs { marrow.WorldRead } {
+    for y in 0..MINI_DEPTH {
+        let state = ic_host.get_block(m.dim, x, top - y, z)
+        if state == 0 { continue }
+        let known = m.colors.lookup(state)
+        let color = known ?? ic_host.map_color(state)
+        if known is .None { m.colors.insert(state, color) }
+        if color != 0 { return color }
+    }
+    0
+}
+
+fn MiniMap.paint(mut m: MiniMap, corner: (i64, i64, i64)) {
+    m.corner = corner
+    m.fresh = true
+    let (x0, z0, step) = corner
+    let out: u64 = 0
+    for j in 0..MINI_SIDE {
+        let z = z0 + j * step
+        for i in 0..MINI_SIDE {
+            let x = x0 + i * step
+            let at = ground_place(x >> 4, z >> 4)
+            let c: u8 = if m.when[at] != 0 && m.chunks[at] == ((x >> 4).to_i32(), (z >> 4).to_i32()) { m.ground[at * 256 + ((z & 15) * 16 + (x & 15)).to_u64()] } else { 0 }
+            if c & 63 == 0 { for k in 0..3u64 { m.pixels[out + k] = MINI_DARK[k] } } else {
+                let rgb = ic_host.map_shade(c & 63, c >> 6)
+                m.pixels[out] = (rgb >> 16 & 255).to_u8()
+                m.pixels[out + 1] = (rgb >> 8 & 255).to_u8()
+                m.pixels[out + 2] = (rgb & 255).to_u8()
+            }
+            out += 4
+        }
+    }
+}
+
+/// The line under the map: the town the player is in and where they stand, in turns when both do not fit.
+fn MiniMap.name_place(mut m: MiniMap, map: ic_site.NatMap, nations: bool, px: f64, pz: f64) needs { marrow.Ui } {
+    let spot = "${whole(px)}, ${whole(pz)}"
+    let place = ""
+    let best: f64 = 1.0e9
+    if nations && m.on_earth {
+        for s in map.sites {
+            let far = ic_core.hypot(s.x.to_f64() - px, s.z.to_f64() - pz)
+            if s.name != "" && far < best && far < std.num.max(s.w, s.d).to_f64() * 0.6 + 40.0 {
+                best = far
+                place = s.name.clone()
+            }
+        }
+    }
+    if place != m.town {
+        m.short = cut_to(place, MINI_WINDOW.to_f32())
+        m.town = place.clone()
+    }
+    let both = "$place  $spot"
+    m.label = if place == "" { spot } else if ic_host.measure(both) <= MINI_WINDOW.to_f32() { both } else if m.ticks / 60 % 2 == 0 { spot } else { m.short.clone() }
+}
+
+/// As much of a text as fits into `wide` pixels.
+fn cut_to(text: str, wide: f32) -> str needs { marrow.Ui } {
+    let out = text.clone()
+    while ic_host.measure(out) > wide { out = text[0..out.len() - 1].clone() }
+    out
+}
+
+// ---- drawing ----
+
+/// A letter on a coloured square, at the edge in its direction when the place is further off.
+fn draw_pin(cx: f64, cy: f64, dx: f64, dz: f64, letter: str, ink: u32) needs { marrow.Ui } {
+    let most = MINI_WINDOW.to_f64() / 2.0 - 6.0
+    let big = std.f64.max(std.f64.abs(dx), std.f64.abs(dz))
+    let share = if big > most { most / big } else { 1.0 }
+    let (x, y) = (std.f64.floor(cx + dx * share + 0.5).to_f32(), std.f64.floor(cy + dz * share + 0.5).to_f32())
+    ic_host.slab(ic_host.box(x - 5.0, y - 5.0, 10.0, 10.0), ink << 8 | 255, 0x000000FF)
+    ic_host.glyph("", letter, x - 2.0, y - 4.0, WHITE)
+}
+
+fn draw_dot(x: f64, y: f64, r: f32, ink: u32) needs { marrow.Ui } {
+    ic_host.slab(ic_host.box(std.f64.floor(x).to_f32() - r - 1.0, std.f64.floor(y).to_f32() - r - 1.0, r * 2.0 + 3.0, r * 2.0 + 3.0), ink, 0x000000FF)
+}
+
+/// The mini map and its messages, while no screen is open.
+pub fn MapsView.draw_mini(m: MapsView, now: f64) needs { marrow.Ui, marrow.WorldRead } {
+    let mini = m.mini
+    if now < mini.note_until {
+        let (vw, vh) = ic_host.viewport()
+        ic_host.glyph("minimap.note", mini.note, std.f32.floor((vw - ic_host.measure(mini.note)) / 2.0), vh - 68.0, WHITE)
+    }
+    let step = mini.corner.2.to_f64()
+    if !mini.shown || step == 0.0 || m.picture == 0 || ic_host.display_off() { return }
+    let .Some((px, _y, pz, yaw)) = ic_host.my_place() else { return }
+    let window = MINI_WINDOW.to_f64()
+    let (left, top): (f64, f64) = (4.0, 4.0)
+    let (cx, cy) = (left + window / 2.0, top + window / 2.0)
+    let side = MINI_SIDE.to_f64()
+    ic_host.slab(ic_host.box(2.0, 2.0, window.to_f32() + 4.0, window.to_f32() + 15.0), 0x141922D0, 0x0B0D12FF)
+    ic_host.clip(ic_host.box(left.to_f32(), top.to_f32(), window.to_f32(), window.to_f32()))
+    let to = ic_host.box((cx - (px - mini.corner.0.to_f64()) / step).to_f32(), (cy - (pz - mini.corner.1.to_f64()) / step).to_f32(), side.to_f32(), side.to_f32())
+    m.piece(ic_site.LAND_SLOTS + 1, 0.0, 0.0, side, side, to, WHITE)
+    if mini.on_earth {
+        for t in m.book.marks[0] {
+            let (dx, dz) = ((t.x.to_f64() - px) / step, (t.z.to_f64() - pz) / step)
+            if std.f64.abs(dx) < window / 2.0 && std.f64.abs(dz) < window / 2.0 { draw_dot(cx + dx, cy + dz, if t.icon == .Some(.Capital) { 2.0 } else { 1.0 }, WHITE) }
+        }
+    }
+    let edge = window / 2.0 - 5.0
+    for o in mini.others { draw_dot(cx + std.num.clamp((o.0 - px) / step, -edge, edge), cy + std.num.clamp((o.1 - pz) / step, -edge, edge), 1.0, 0x38BDF8FF) }
+    if mini.on_earth {
+        for p in mini.pins { draw_pin(cx, cy, (p.x.to_f64() - px) / step, (p.z.to_f64() - pz) / step, p.letter, p.ink) }
+        if m.book.arrows { for g in m.book.ways { draw_pin(cx, cy, (g.x.to_f64() - px) / step, (g.z.to_f64() - pz) / step, "!", g.ink) } }
+        if m.book.goal is .Some(g) { draw_pin(cx, cy, (g.x.to_f64() - px) / step, (g.z.to_f64() - pz) / step, "X", 0xEF4444) }
+    }
+    m.draw_arrow(yaw, WHITE, cx, cy)
+    ic_host.unclip()
+    ic_host.glyph("", "N", cx.to_f32() - 2.0, top.to_f32() + 1.0, WHITE)
+    ic_host.glyph("minimap.place", mini.label, left.to_f32() + 1.0, (top + window).to_f32() + 3.0, 0xE6EAF0FF)
+}

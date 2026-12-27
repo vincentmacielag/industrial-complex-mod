@@ -1,0 +1,277 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A coaster on Marrow's pretend server, laid by hand and ridden.
+
+const CT_FIRST: u32 = 900
+
+/// Every state a piece can lie in, as numbers from CT_FIRST on; stone below.
+fn ct_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = mt_sim(16)
+    let id = CT_FIRST
+    for block in ["coaster_track", "coaster_lift", "coaster_station", "coaster_brake"] {
+        for s in 0..10u8 {
+            marrow.sim_register_block_state(sim, id, "indcomplex:$block[shape=${ic_rail.SHAPES[s.to_u64()]},waterlogged=false]", true, 0, 0.7, [])
+            id += 1
+        }
+    }
+    for f in 0..4u8 {
+        for s in 0..2u8 {
+            marrow.sim_register_block_state(sim, id, "indcomplex:coaster_loop[facing=${ic_rail.FACINGS[f.to_u64()]},shape=${ic_rail.SHAPES[s.to_u64()]},waterlogged=false]", true, 0, 0.7, [])
+            id += 1
+        }
+    }
+    sim
+}
+
+/// The game puts a piece down as it lies by itself, and tells us.
+fn ct_lay(mut g: Game, block: str, x: i32, y: i32, z: i32, yaw: f32) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let first: u32 = match block { "coaster_track" => 0, "coaster_lift" => 10, "coaster_station" => 20, "coaster_brake" => 30, _ => 40 }
+    assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: -4.5 }, yaw, 0.0)
+    ic_host.set_block(0, x, y, z, CT_FIRST + first)
+    assert !g.place(mt_click(block, x, y, z))
+}
+
+fn ct_tick(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, ticks: u64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _i in 0..ticks {
+        marrow.sim_set_world_info(sim, 0, marrow.WorldInfo { game_time: g.clock.to_i64(), day_time: 1000, ..marrow.world_info_empty() })
+        g.tick()
+    }
+}
+
+fn ct_shape(x: i32, y: i32, z: i32) -> str needs { marrow.WorldRead } { ic_rail.SHAPES[ic_rail.Piece.named(ic_host.state_name(ic_host.get_block(0, x, y, z)), false).shape.to_u64()].clone() }
+
+test "track joins up as it is laid, a car is set on it, linked to another and ridden from the station" {
+    let sim = ct_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        // The builder looks east while laying a line to the south: the pieces still join up along it.
+        for z in 0..6i32 { ct_lay(mut g, "coaster_track", 0, 64, z, -90.0) }
+        ct_lay(mut g, "coaster_station", 0, 64, 6, 0.0)
+        for z in 7..20i32 { ct_lay(mut g, "coaster_track", 0, 64, z, 0.0) }
+        ct_lay(mut g, "coaster_track", 0, 65, 20, 0.0)
+        ct_lay(mut g, "coaster_track", 1, 65, 20, 0.0)
+        ct_tick(sim, mut g, 2)
+        assert ct_shape(0, 64, 3) == "north_south"
+        assert ct_shape(0, 64, 6) == "north_south"
+        assert ct_shape(0, 64, 19) == "ascending_south"
+        assert ct_shape(0, 65, 20) == "north_east"
+        assert ct_shape(1, 65, 20) == "east_west"
+        assert g.coasters.fresh.is_empty()
+        assert g.coasters.laid.len() == 22
+        // A car on the station, and one more behind it.
+        let car = item_bits("coaster_car")[0]
+        let _ = g.trade.account(1)
+        assert ic_host.set_player_stack_meta(1, 0, car, 1, 0)
+        assert g.use_block(mt_click("coaster_station", 0, 64, 6))
+        assert ic_host.player_stack_get(1, 0).count == 0
+        assert !g.use_block(mt_click("coaster_station", 0, 64, 6))
+        assert g.coasters.trains.len() == 1
+        ct_tick(sim, mut g, 2)
+        let front = coaster_prop(1, 0)
+        assert g.scene.get(front) is .Some(p) && p.x == 0.5 && p.y == 64.0625 && p.z == 6.5 && p.yaw == 0.0 && p.pitch == 0.0
+        assert ic_host.set_player_stack_meta(1, 0, car, 1, 0)
+        assert g.use_item(rt_click(rt_seat(g, front), false))
+        assert g.coasters.trains[0].cars == 2
+        assert ic_host.player_stack_get(1, 0).count == 0
+        ct_tick(sim, mut g, 2)
+        assert g.scene.get(coaster_prop(1, 1)) is .Some(p) && std.f64.abs(p.z - 5.25) < 1.0e-9
+        // In the back seat they hold forward, and the train sets off.
+        assert g.use_item(rt_click(rt_seat(g, coaster_prop(1, 1)), false))
+        assert g.garage.aboard(coaster_prop(1, 1)).len() == 1
+        mt_vitals(sim, rt_seat(g, coaster_prop(1, 1)), 20.0)
+        ct_tick(sim, mut g, 20)
+        assert g.coasters.trains[0].z == 6.5 && fx_heard(sim, "minecraft:entity.minecart.riding") == 0
+        mt_keys(sim, 1, 0, false)
+        ct_tick(sim, mut g, 30)
+        assert fx_heard(sim, "minecraft:entity.minecart.riding") > 3
+        assert g.coasters.trains[0].z > 13.0
+        assert g.coasters.trains[0].speed() > 0.3
+        assert g.scene.get(front) is .Some(a) && g.scene.get(coaster_prop(1, 1)) is .Some(b) && std.f64.abs(a.z - b.z - 1.25) < 1.0e-6
+        ct_tick(sim, mut g, 12)
+        assert g.coasters.trains[0].y > 64.3
+        // A save keeps all of it.
+        let data = area_save(g, .Rail)
+        let h = Game.new()
+        assert (try area_load(mut h, .Rail, data.clone())) is .Ok(_)
+        assert area_save(h, .Rail) == data
+        assert h.coasters.trains[0].cars == 2
+        assert h.coasters.laid.len() == 22
+        // at the top of a loop whoever sits in front hangs under the car
+        g.coasters.trains[0].looping = .Some(ic_rail.Looping { x: 0, y: 64, z: 20, facing: 0, t: 0.5, sign: 1.0, speed: 0.4 })
+        g.coasters.trains[0].pitch = 180.0
+        g.show_coaster(0, 180.0)
+        assert g.garage.benches.any({ b => b.prop == front && std.f64.abs(b.sunk - 1.4) < 1.0e-9 })
+        assert g.garage.benches.any({ b => b.prop == coaster_prop(1, 1) && b.sunk == 0.0 })
+        g.coasters.trains[0].looping = .None
+        g.show_coaster(0, 0.0)
+        assert g.garage.benches.all({ b => b.sunk == 0.0 })
+    }
+}
+
+test "who sits in a coaster car hears it from inside while it rolls, and who stands beside it does not" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 0, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 })
+    provide { marrow.SimHost(sim) } {
+        for seat in [0u64, 5] {
+            let v = marrow.player_vitals_empty()
+            v.vehicle = ai.EntityId { bits: seat }
+            marrow.sim_set_player_vitals(sim, 0, .Some(v))
+            let (server, stage, ride) = (ic_scene.Scene.new(), ic_scene.Stage.new(), RideSound.new())
+            for t in 1..80u64 {
+                // forty ticks of rolling, then it stands
+                server.put(77, ic_scene.Prop { model: coaster_model(), x: 0.5 + std.num.min(t, 40).to_f64() * 0.02, y: 64.4, z: 0.5 })
+                if server.packet(1, t, 0, 0.5, 64.0, 0.5) { assert stage.take(server.out, t.to_f64() / 20.0) }
+                ride.tick(stage, t.to_f64() / 20.0)
+                if t == 30 { assert ride.on == (seat != 0) && fx_voices(sim) == (if seat != 0 { 1 } else { 0 }) }
+            }
+            assert !ride.on && fx_voices(sim) == 0
+        }
+    }
+}
+
+test "a coaster west and north of the middle of the world comes back after a restart and runs on" {
+    let sim = ct_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        for z in -30..-9i32 { ct_lay(mut g, if z == -24 { "coaster_station" } else { "coaster_track" }, -5, 64, z, 0.0) }
+        ct_tick(sim, mut g, 2)
+        assert ct_shape(-5, 64, -12) == "north_south"
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: -2.5, y: 64.0, z: -23.5 }, 0.0, 0.0)
+        let _ = g.trade.account(1)
+        assert ic_host.set_player_stack_meta(1, 0, item_bits("coaster_car")[0], 1, 0)
+        assert g.use_block(mt_click("coaster_station", -5, 64, -24))
+        ct_tick(sim, mut g, 2)
+        // a loop far off in the Nether, under zero
+        g.coasters.laid.push(LaidPiece { dim: -1, x: -29999999, y: -60, z: -7, owner: 9, facing: 3 })
+
+        let data = area_save(g, .Rail)
+        let after = Game.new()
+        assert (try area_load(mut after, .Rail, data.clone())) is .Ok(_)
+        assert area_save(after, .Rail) == data
+        assert after.coasters.laid.len() == 22 && after.coasters.laid[0].x == -5 && after.coasters.laid[0].y == 64 && after.coasters.laid[0].z == -30
+        let far = after.coasters.laid[21]
+        assert far.dim == -1 && far.x == -29999999 && far.y == -60 && far.z == -7
+        ct_tick(sim, mut after, 2)
+        let front = coaster_prop(1, 0)
+        assert after.scene.get(front) is .Some(p) && p.x == -4.5 && p.z == -23.5
+        let _ = after.trade.account(1)
+        assert after.use_item(rt_click(rt_seat(after, front), false))
+        assert after.garage.aboard(front).len() == 1
+        mt_vitals(sim, rt_seat(after, front), 20.0)
+        ct_tick(sim, mut after, 20)
+        mt_keys(sim, 1, 0, false)
+        ct_tick(sim, mut after, 30)
+        assert after.coasters.trains[0].z > -17.0 && after.coasters.trains[0].x == -4.5
+    }
+}
+
+test "a coaster car and a train seat people where the original does" {
+    // a player's feet are 0.6 under the point they are seated at: 0.4125 under the car, 0.55 over the rails in a coach, 1.9 in a cab
+    let (seats, cars) = (ic_core.Table.parse(move_table("seat_offsets.tsv")), ic_core.Table.parse(move_table("transport.tsv")))
+    assert seats_of(seats, cars, "coaster_car")[0].y == 0.1875
+    let train = seats_of(seats, cars, "train")
+    assert train[0].y == 1.15f32 && train[CAB_SEAT].y == 2.5
+    assert COACH_SEATS == CAB_SEAT && train.len() == CAB_SEAT + 1
+}
+
+test "only its owner takes a coaster apart, and a car that is hit comes off" {
+    let sim = ct_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        for z in 0..16i32 { ct_lay(mut g, "coaster_track", 0, 64, z, 0.0) }
+        ct_tick(sim, mut g, 1)
+        let key = g.trade.account(1)
+        // a stranger first: their piece stays
+        for owner in [key + 1, key] {
+            for p in mut g.coasters.laid { p.owner = owner }
+            assert coaster_break(mut g, mt_click("coaster_track", 0, 64, 15)) == (owner != key)
+        }
+        assert g.coasters.laid.len() == 15
+        g.coasters.trains.push(ic_rail.Coaster.new(1, 0, key + 1, 0.5, 64.0625, 8.5))
+        g.coasters.shown.push(false)
+        g.coasters.dents.push(0.0)
+        for _i in 0..2 { assert g.coasters.trains[0].couple((0.0, 1.0), { x, y, z => if x == 0 && y == 64 && z >= 0 && z < 15 { ic_rail.Piece { part: .Track } } else { ic_rail.Piece {} } }) == "" }
+        ct_tick(sim, mut g, 2)
+        let hit = ic_host.Hurt { target: rt_seat(g, coaster_prop(1, 1)), player: 1, amount: 9.0 }
+        assert hit.target != 0
+        assert area_hurt(mut g, hit)
+        assert g.coasters.trains[0].cars == 3
+        assert g.coasters.dents[0] == 0.0
+        g.coasters.trains[0].owner = key
+        assert area_hurt(mut g, ic_host.Hurt { amount: 1.0, ..hit })
+        assert g.coasters.trains[0].cars == 3
+        assert g.coasters.dents[0] == 10.0
+        assert area_hurt(mut g, hit)
+        assert g.coasters.trains[0].cars == 2
+        ct_tick(sim, mut g, 2)
+        // The one behind has closed up. Without the front car it stands for itself.
+        assert g.scene.get(coaster_prop(1, 1)) is .Some(p) && std.f64.abs(p.z - 7.25) < 1.0e-9 && g.scene.get(coaster_prop(1, 2)) is .None
+        assert area_hurt(mut g, ic_host.Hurt { target: rt_seat(g, coaster_prop(1, 0)), player: 1, amount: 9.0 })
+        assert g.coasters.trains.len() == 1
+        assert g.coasters.trains[0].cars == 1
+        assert std.f64.abs(g.coasters.trains[0].z - 7.25) < 1.0e-9
+    }
+}
+
+test "a loop goes up only where there is room, and faces as its builder looks" {
+    let sim = ct_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        ct_lay(mut g, "coaster_loop", 0, 64, 10, 90.0)
+        ct_tick(sim, mut g, 1)
+        let p = ic_rail.Piece.named(ic_host.state_name(ic_host.get_block(0, 0, 64, 10)), false)
+        assert p.part == .Loop
+        assert p.facing == 1
+        assert p.shape == 1
+        assert g.coasters.laid[0].facing == 1
+        ic_host.set_block(0, 20, 69, 10, MT_STONE)
+        ct_lay(mut g, "coaster_loop", 20, 64, 10, 0.0)
+        assert g.coasters.laid.len() == 1
+        assert gt_chat_has(sim, "No room for the loop")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ct_budget_tick(mut g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } { coaster_tick(mut g, crowd) }
+
+test "forty coaster trains drive on, are all in the scene and allocate nothing" {
+    let sim = ct_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        for x in 0..40i32 { marrow.WorldWrite.fill_box(0, x - 20, 64, -60, x - 20, 64, 59, CT_FIRST) }
+        for x in 0..40u32 {
+            let c = ic_rail.Coaster.new(x + 1, 0, 0, x.to_f64() - 19.5, 64.0625, -50.5)
+            c.vz = 0.6
+            g.coasters.trains.push(move c)
+            g.coasters.shown.push(false)
+            g.coasters.dents.push(0.0)
+        }
+        ct_tick(sim, mut g, 5)
+        ct_tick(sim, mut g, 100)
+        assert g.coasters.trains.len() == 40
+        let moved: u64 = 0
+        for c in g.coasters.trains { if c.z > -20.0 { moved += 1 } }
+        assert moved == 40
+        let seen: u64 = 0
+        for c in g.coasters.trains { if g.scene.get(coaster_prop(c.id, 0)) is .Some(_) { seen += 1 } }
+        assert seen == 40
+        let crowd = mt_crowd()
+        for _i in 0..40 { ct_budget_tick(mut g, crowd) }
+    }
+}

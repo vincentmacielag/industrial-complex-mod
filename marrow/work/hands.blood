@@ -1,0 +1,661 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hired people on the open orders of whoever pays them (orders/WorkerJob.java): machinists, welders and technicians at their
+// machine, loaders and haulers without a route. Their tasks stand beside those of the robots, so nothing is made twice.
+
+const NEEDS_HANDS: str = "You need a tending robot or a hired machinist or hauler nearby that can work on orders."
+
+/// Sets a machine gets ahead, how long a task that went wrong is left alone, how long nothing may come, and how long a place
+/// nobody could walk to is left out.
+const AHEAD: i64 = 8
+const COOL_TICKS: i64 = 600
+const HUNGRY_TICKS: i64 = 1200
+const AWAY_TICKS: i64 = 1200
+
+/// One of them, as the host last told. Never saved: they take their task again.
+pub struct OrderHand {
+    /// Their number in the crowd.
+    pub id: u32,
+    pub owner: u64,
+    pub dim: i32,
+    pub at: Pos,
+    /// Where they work, .None for those who carry.
+    pub machine: Option<Pos> = .None,
+    pub paused: bool = false,
+    /// What they carry, or what the game's own chests beside their machine hold.
+    pub goods: Vec<Stack> = [],
+    pub hold: Option<Hold> = .None,
+    /// What they do for which order, or why they stand still; empty when it has nothing to do with orders.
+    pub status: str = "",
+    /// What was picked on the machine before an order used it, and what they picked for the order, 0 for nothing. The host saves both.
+    pub before: Option<u32> = .None,
+    pub ran: u32 = 0,
+    /// Where they took what they carry.
+    pub from: Option<Pos> = .None,
+    pub doing: Option<HandErrand> = .None,
+    skips: Vec<Skip> = [],
+    cool_until: i64 = 0,
+    hungry_since: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum HandStep { Parts, Fetch, Load, Feed, Crate, Back }
+
+/// The next thing somebody who carries does, once they stand at `at`.
+@derive(Copy)
+pub struct HandErrand { pub step: HandStep, pub at: Pos, mach: Pos, slot: u64, count: u32, order: u32 }
+
+/// Somebody works on the orders of this player: only their own people, never those of a partner.
+fn Work.has_hands(w: Work, who: u64) -> bool { w.hands.any({ h => h.owner == who && !h.paused }) }
+
+/// A hired operator stands at this machine, at work or not: robots keep off it.
+fn Work.is_manned(w: Work, dim: i32, p: Pos) -> bool { w.hands.any({ h => h.dim == dim && h.machine == .Some(p) }) }
+
+/// The operator there works on this player's orders.
+fn Work.mans(w: Work, who: u64, dim: i32, p: Pos) -> bool { w.hands.any({ h => h.owner == who && !h.paused && h.dim == dim && h.machine == .Some(p) }) }
+
+/// What lies in this machine counts for the player's orders because of the people they hired.
+fn Work.hands_see(w: Work, who: u64, dim: i32, p: Pos) -> bool {
+    for h in w.hands {
+        if h.owner != who || h.dim != dim { continue }
+        if h.machine is .Some(m) { if m == p { return true } } else if !h.paused && h.at.dist_sqr(p) < RANGE * RANGE { return true }
+    }
+    false
+}
+
+/// Without a robot a player's floor is where the first of their people is.
+fn Work.hands_floor(w: Work, who: u64) -> i32 {
+    for h in w.hands { if h.owner == who && !h.paused { return h.dim } }
+    0
+}
+
+/// What they carry and what lies in the chests beside them is there for the orders.
+fn Work.hands_count(w: Work, who: u64, dim: i32, mut stock: Count, mut ledger: Ledger) {
+    for h in w.hands {
+        if h.owner != who || h.paused || h.dim != dim { continue }
+        for st in h.goods {
+            stock.add(st)
+            if !st.is_empty() && w.t.items.is_insert[st.id.to_u64()] { ledger.inserts[std.num.min(w.t.items.ins_lvl[st.id.to_u64()].to_u64(), 3)] += st.count.to_i64() }
+        }
+    }
+}
+
+/// The machine as the plan sees it when somebody stands there: free for the orders of who pays them unless a player runs it.
+fn Work.manned_spot(w: Work, who: u64, i: u64, move s: Spot, claimed: bool) -> Spot {
+    let m = w.machines[i]
+    if !w.is_manned(m.dim, m.pos) { return s }
+    if !w.mans(who, m.dim, m.pos) { return Spot { busy: true, ..s } }
+    Spot { near: true, busy: claimed || m.off_orders || m.hand > 0, ..s }
+}
+
+/// Every task somebody has in hand, robots and people, and in which world.
+fn Work.tasks_held(w: Work) -> Vec<(i32, Hold)> {
+    let out: Vec<(i32, Hold)> = []
+    for b in w.bots { for h in b.holds() { out.push((b.dim, h.clone())) } }
+    for h in w.hands { if h.hold is .Some(x) { out.push((h.dim, x.clone())) } }
+    out
+}
+
+// ---- coming and going ----
+
+/// The host tells where one of them is. What they are at stays, unless they were sent to another machine.
+pub fn Work.hand_here(mut w: Work, move h: OrderHand) -> u64 {
+    for k in 0..w.hands.len() {
+        if w.hands[k].id != h.id { continue }
+        if w.hands[k].machine != h.machine || h.paused { w.hand_stops(k) }
+        w.hands[k].at = h.at
+        w.hands[k].dim = h.dim
+        w.hands[k].machine = h.machine
+        w.hands[k].paused = h.paused
+        w.hands[k].goods = h.goods.clone()
+        return k
+    }
+    w.hands.push(h)
+    w.hands.len() - 1
+}
+
+/// Let go, or given something else to do.
+pub fn Work.hand_gone(mut w: Work, id: u32) {
+    let k = w.hand_of(id) ?? return
+    w.hand_stops(k)
+    let _ = w.hands.try_remove(k)
+}
+
+/// The run stops after the part in work, and the task goes back.
+fn Work.hand_stops(mut w: Work, k: u64) {
+    let h = w.hands[k].clone()
+    w.hands[k].hold = .None
+    w.hands[k].doing = .None
+    w.hands[k].status = ""
+    if h.hold is .None && h.before is .None { return }
+    let at = h.machine ?? return
+    let m = w.machine_at(h.dim, at) ?? return
+    w.hand_ends(k, m)
+    w.hand_puts_back(k, m)
+}
+
+const LAB_PICK: u32 = 1u32 << 31
+
+/// What is picked on a machine: its part, or what a lab looks for.
+fn Machine.pick(m: Machine) -> u32 { if m.inspect_id > 0 { m.inspect_id | LAB_PICK } else { m.job } }
+
+/// A player started what runs there.
+fn Machine.players(m: Machine) -> bool { m.hand > 0 && (m.running || m.in_process) }
+
+/// Ends a run they started, never one a player took over.
+fn Work.hand_ends(mut w: Work, k: u64, m: u64) {
+    if w.hands[k].ran > 0 && w.machines[m].pick() == w.hands[k].ran && w.machines[m].running && w.machines[m].hand == 0 { w.machines[m].end_after() }
+    w.machines[m].held_until = 0
+}
+
+/// The part picked before the order comes back, unless a player picked something else meanwhile.
+fn Work.hand_puts_back(mut w: Work, k: u64, m: u64) {
+    let .Some(was) = w.hands[k].before else { return }
+    let ours = w.hands[k].ran > 0 && w.machines[m].pick() == w.hands[k].ran && !w.machines[m].players()
+    if ours && w.machines[m].in_process { return }
+    w.hands[k].before = .None
+    w.hands[k].ran = 0
+    if !ours { return }
+    w.machines[m].inspect_id = if was >= LAB_PICK { was - LAB_PICK } else { 0 }
+    if was < LAB_PICK { w.machines[m].job = was }
+    w.machines[m].running = false
+    w.machines[m].cycles_left = -1
+    w.machines[m].status = ST_IDLE
+    w.machines[m].hand = 0
+    w.machines[m].dirty = true
+}
+
+/// The order is there and wants work done now.
+fn Work.order_runs(w: Work, id: u32) -> bool { match w.order_at(id) { .Some(o) => !w.orders[o].over() && !w.orders[o].still(), .None => false } }
+
+/// This player has an order that may go on now.
+pub fn Work.order_open(w: Work, who: u64) -> bool { w.orders.any({ o => o.owner == who && !o.over() && !o.still() }) }
+
+pub fn Work.hand_of(w: Work, id: u32) -> Option<u64> { w.hands.find_index({ h => h.id == id }) }
+
+/// An order has this machine now.
+pub fn Work.is_held(w: Work, m: u64) -> bool { w.machines[m].held_until > w.time }
+
+// ---- at a machine ----
+
+/// Every two seconds, before what an operator does without orders, who leaves a machine alone while it is held. Chests of the
+/// game beside the machine are lent for it.
+pub fn Work.hand_operates(mut w: Work, k: u64, m: u64) {
+    w.hands[k].status = w.operates(k, m)
+}
+
+fn Work.operates(mut w: Work, k: u64, m: u64) -> str {
+    let had = w.hands[k].hold.clone()
+    let who = w.hands[k].owner
+    if had is .None && w.hands[k].before is .None && !w.order_open(who) { return "" }
+    if w.machines[m].off_orders {
+        w.hands[k].hold = .None
+        w.hand_puts_back(k, m)
+        w.hands[k].before = .None
+        w.hands[k].ran = 0
+        return STOPPED
+    }
+    if had is .Some(_) && w.machines[m].players() { return w.hand_yields(k) }
+    if had is .Some(h) && !w.order_runs(h.task.order) { w.hands[k].hold = .None }
+    if w.hands[k].hold is .None && (had is .Some(_) || w.time >= w.hands[k].cool_until) { w.hand_claims(k, m) }
+    let .Some(h) = w.hands[k].hold.clone() else {
+        if had is .Some(_) { w.hand_ends(k, m) }
+        if w.hands[k].before is .Some(_) {
+            if w.machines[m].in_process && w.machines[m].running && !w.machines[m].players() {
+                w.machines[m].held_until = w.time + 100
+                w.machines[m].end_after()
+                return "Finishing the part in the machine"
+            }
+            w.hand_puts_back(k, m)
+            // switched off with a part half done: left as it is
+            w.hands[k].before = .None
+            w.hands[k].ran = 0
+        }
+        return w.hand_idles(k, m)
+    }
+    let x = h.task.clone()
+    let (item, per) = x.makes(w.t)
+    let what = "${w.t.items.name(item)} for order #${x.order}"
+    w.machines[m].held_until = w.time + 100
+    if !h.started {
+        // a run of their own is finished first
+        if w.machines[m].in_process && !w.machines[m].does(x) {
+            if w.machines[m].running { w.machines[m].end_after() } else { w.machines[m].starts(1) }
+            w.hand_unloads(k, m)
+            return "Finishing the part in the machine, then ${what}"
+        }
+        if w.machines[m].running && !w.machines[m].in_process { w.machines[m].end_after() }
+        if w.hands[k].before is .None { w.hands[k].before = .Some(w.machines[m].pick()) }
+        if !w.machines[m].run_for(w.t, x) { return w.hand_fails(k, m, "A machine cannot make ${w.t.items.name(item)}") }
+        w.hands[k].ran = w.machines[m].pick()
+        w.hands[k].hungry_since = 0
+        h.started = true
+        h.base = w.machines[m].parts_made
+        w.hands[k].hold = .Some(h.clone())
+    } else if !w.machines[m].does(x) {
+        w.note(x.order, "Somebody changed the part on a machine of this order")
+        return w.hand_yields(k)
+    }
+    let done = (w.machines[m].parts_made - h.base) / per.to_i64()
+    let sets = x.sets.to_i64()
+    w.hand_unloads(k, m)
+    if done >= sets {
+        // held: nothing else starts before the pick is back
+        w.machines[m].end_after()
+        w.hands[k].hold = .None
+        return "Finished ${what}"
+    }
+    if !w.machines[m].running && !w.machines[m].in_process { return w.hand_fails(k, m, "A machine of this order was switched off") }
+    let left = sets - done - w.machines[m].batch_now()
+    w.hand_feeds(k, m, x, left)
+    if !w.machines[m].in_process && left > 0 && !(w.machines[m].loaded(w.t) && (x.wafer > 0 || w.machines[m].cuts(w.t))) {
+        if w.hands[k].hungry_since == 0 { w.hands[k].hungry_since = w.time }
+        else if w.time - w.hands[k].hungry_since > HUNGRY_TICKS { return w.hand_fails(k, m, "Waiting for material at a machine") }
+        return "Waiting for material for ${what}${w.hand_lacks(m, left)}"
+    }
+    w.hands[k].hungry_since = 0
+    let why = w.problem(m)
+    if !w.machines[m].in_process && why.len() > 0 { return "Waiting on order #${x.order}: ${why}" }
+    "Making ${what} (${done * per.to_i64()} of ${sets * per.to_i64()})"
+}
+
+/// A player has the machine now: their run is left alone.
+fn Work.hand_yields(mut w: Work, k: u64) -> str {
+    w.hands[k].hold = .None
+    w.hands[k].before = .None
+    w.hands[k].ran = 0
+    w.hands[k].cool_until = w.time + COOL_TICKS
+    ""
+}
+
+fn Work.hand_fails(mut w: Work, k: u64, m: u64, why: str) -> str {
+    let order = match w.hands[k].hold { .Some(h) => h.task.order, .None => 0 }
+    w.note(order, why)
+    w.hand_ends(k, m)
+    w.hands[k].hold = .None
+    w.hand_puts_back(k, m)
+    w.hands[k].cool_until = w.time + COOL_TICKS
+    w.hands[k].hungry_since = 0
+    "${why} (order #${order})"
+}
+
+/// Takes the open task for their machine, if material for one set is at hand or somebody can bring it.
+fn Work.hand_claims(mut w: Work, k: u64, m: u64) {
+    let who = w.hands[k].owner
+    let (dim, at) = (w.machines[m].dim, w.machines[m].pos)
+    if w.machines[m].players() || w.holder(dim, at) > 0 { return }
+    let v = w.views.lookup(who) ?? return
+    if v.dim != dim { return }
+    for n in 0..v.tasks.len() {
+        let x = v.tasks[n].clone()
+        if x.pos != at || !w.order_runs(x.order) || !w.can_feed(k, m, x) { continue }
+        w.hands[k].hold = .Some(Hold { task: x, base: w.machines[m].parts_made, started: false })
+        let _ = v.tasks.try_remove(n)
+        w.views.insert(who, v)
+        return
+    }
+}
+
+fn Work.can_feed(w: Work, k: u64, m: u64, x: Task) -> bool {
+    let me = w.hands[k]
+    if w.hands.any({ h => h.owner == me.owner && !h.paused && h.machine is .None && h.dim == me.dim }) { return true }
+    let stores = w.stores_beside(me.owner, m)
+    if x.wafer > 0 { return w.lies_in(stores, { st => st.id == x.wafer && !st.inspected }) > 0 || w.machines[m].slots.any({ st => st.id == x.wafer && !st.is_empty() }) }
+    let job = w.t.jobs[x.job.to_u64()]
+    for inp in job.inputs {
+        if count_input(w.t, w.machines[m], inp) + w.lies_in(stores, { st => matches_input(w.t, inp, st) }) < inp.count { return false }
+    }
+    w.machines[m].insert_level(w.t) >= job.insert_level || w.lies_in(stores, { st => w.t.items.is_insert[st.id.to_u64()] && w.t.items.ins_lvl[st.id.to_u64()] >= job.insert_level }) > 0
+}
+
+fn Work.lies_in(w: Work, stores: Vec<Cell>, fits: (Stack) -> bool) -> u32 {
+    let n: u32 = 0
+    for c in stores { for st in w.containers[c.idx].items { if !st.is_empty() && fits(st) { n += st.count } } }
+    n
+}
+
+/// What stands against the machine and holds goods they may take, by the rule of the robots: never the crate or a pad.
+fn Work.stores_beside(w: Work, who: u64, m: u64) -> Vec<Cell> {
+    let mach = w.machines[m]
+    let out: Vec<Cell> = []
+    for p in neighbors(w.t.machines[mach.kind.to_u64()], mach.pos, mach.face) {
+        let c = w.cell_at(mach.dim, p) ?? continue
+        if c.role != .Store || out.contains(c) { continue }
+        if w.chest_of(c) is .None {
+            let bin = w.containers[c.idx]
+            let kind = w.t.machines[bin.at.kind.to_u64()].kind
+            if bin.items.len() == 0 || kind == "CRATE" || kind == "PAD" { continue }
+        }
+        if !w.may_take(who, mach.dim, w.containers[c.idx].at.pos) { continue }
+        out.push(c)
+    }
+    out
+}
+
+/// Stock of another part out, then what the task is still short of.
+fn Work.hand_feeds(mut w: Work, k: u64, m: u64, x: Task, left: i64) {
+    let stores = w.stores_beside(w.hands[k].owner, m)
+    if !w.machines[m].in_process { for n in 0..12 {
+        for c in stores {
+            let st = w.machines[m].slots[stock_slot(n)]
+            if !st.is_empty() && !wants_stock(w.t, w.machines[m], st) { w.machines[m].slots[stock_slot(n)] = w.give(c, st, 0.0) }
+        }
+    } }
+    if left <= 0 { return }
+    for c in stores {
+        if x.wafer == 0 {
+            stock_from(mut w, m, c, std.num.min(left, AHEAD).to_u32())
+            fresh_insert(mut w, m, c)
+            continue
+        }
+        for s in 0..w.containers[c.idx].items.len() {
+            let st = w.containers[c.idx].items[s]
+            if st.is_empty() { continue }
+            let n: u32 = 0
+            let there: i64 = 0
+            for i in 0..12 { there += w.machines[m].slots[stock_slot(i)].count.to_i64() }
+            if st.id == x.wafer && there < left { n = machine_takes(w.t, w.machines[m], st.with_count(std.num.min(st.count.to_i64(), left - there).to_u32())) }
+            if n == 0 { continue }
+            let got = w.draw(c, s, n)
+            machine_feed(w.t, mut w.machines[m], got)
+        }
+    }
+}
+
+/// Finished parts: into the order's crate or dock when it stands against the machine, else into a store there.
+fn Work.hand_unloads(mut w: Work, k: u64, m: u64) {
+    let round = neighbors(w.t.machines[w.machines[m].kind.to_u64()], w.machines[m].pos, w.machines[m].face)
+    let stores = w.stores_beside(w.hands[k].owner, m)
+    for s in 10..16 {
+        if w.machines[m].slots[s].is_empty() { continue }
+        for i in 0..w.orders.len() {
+            let o = w.orders[i].clone()
+            let st = w.machines[m].slots[s]
+            if o.owner != w.hands[k].owner || st.is_empty() { continue }
+            let (to, _c) = w.hand_target(k, o) ?? continue
+            let n = std.num.min(w.hand_wants(k, o, st), st.count.to_i64())
+            if n <= 0 || !round.contains(to) { continue }
+            w.machines[m].slots[s] = w.hand_delivers(k, i, st, n.to_u32())
+        }
+        for c in stores {
+            let st = w.machines[m].slots[s]
+            if !st.is_empty() { w.machines[m].slots[s] = w.give(c, st, 0.0) }
+        }
+        w.machines[m].resting = 0
+    }
+}
+
+/// What an operator does without orders for our own stores beside the machine: parts out, stock and an insert in.
+pub fn Work.hand_tends(mut w: Work, k: u64, m: u64) {
+    for c in w.stores_beside(w.hands[k].owner, m) { feed_from(mut w, m, c) }
+}
+
+fn Work.hand_lacks(w: Work, m: u64, left: i64) -> str {
+    let job = w.machines[m].job_of(w.t)
+    if is_lab_type(w.t, w.machines[m].kind) || job == u32.MAX { return "" }
+    for inp in w.t.jobs[job.to_u64()].inputs {
+        let have = count_input(w.t, w.machines[m], inp)
+        if have < inp.count { return ": needs ${inp.count.to_i64() * left - have.to_i64()} ${w.t.items.name(inp.alts[0])}" }
+    }
+    let need = w.t.jobs[job.to_u64()].insert_level
+    if need <= 1 { ": needs a carbide insert" } else if need == 2 { ": needs a ceramic insert" } else { ": needs a CBN insert" }
+}
+
+/// Why an operator has no task.
+fn Work.hand_idles(w: Work, k: u64, m: u64) -> str {
+    let who = w.hands[k].owner
+    if !w.order_open(who) { return "" }
+    if w.machines[m].players() {
+        let job = w.machines[m].job_of(w.t)
+        let name = if job == u32.MAX { "inspection" } else { w.t.items.name(w.t.jobs[job.to_u64()].output) }
+        return "Running your job (${name}). Stop it to let the open orders use this machine."
+    }
+    if w.views.get_view(who) is .Some(v) { for x in v.tasks {
+        if x.pos == w.machines[m].pos { return "Waiting: order #${x.order} can be made here, but the material is not next to this machine. Put it there or hire a hauler." }
+    } }
+    let stuck = w.stuck_order(who)
+    if stuck.len() > 0 { stuck } else { "No open order needs this machine" }
+}
+
+fn Work.stuck_order(w: Work, who: u64) -> str {
+    for o in w.orders { if o.owner == who && o.state == O_BLOCKED && !o.still() { return "Waiting on order #${o.id}: ${o.note}" } }
+    ""
+}
+
+// ---- between them ----
+
+/// Where the goods of an order go: exports into the owner's Export Dock, all others into the crate.
+fn Work.hand_target(w: Work, k: u64, o: ShopOrder) -> Option<(Pos, Option<Cell>)> {
+    let v = w.views.get_view(o.owner)?
+    if v.dim != w.hands[k].dim { return .None }
+    let at = (if o.sea { v.dock_at } else { v.crate_at })?
+    if o.sea { return if w.docks.contains(cell_key(v.dim, at)) { .Some((at, .None)) } else { .None } }
+    let c = w.cell_at(v.dim, at)?
+    .Some((at, .Some(c)))
+}
+
+/// How many more of this stack the order's crate or dock should get, without what others carry already.
+fn Work.hand_wants(w: Work, k: u64, o: ShopOrder, st: Stack) -> i64 {
+    let (_at, c) = w.hand_target(k, o) ?? return 0
+    let n = w.crate_wants(o, c, st)
+    for j in 0..w.hands.len() {
+        if j == k || w.hands[j].owner != o.owner || w.hands[j].machine is .Some(_) { continue }
+        for s in w.hands[j].goods { if o.takes(s) { n -= s.count.to_i64() } }
+    }
+    std.num.max(n, 0)
+}
+
+/// Puts `n` of a stack where the order wants them; what is left of the stack.
+fn Work.hand_delivers(mut w: Work, k: u64, i: u64, st: Stack, n: u32) -> Stack {
+    let (at, c) = w.hand_target(k, w.orders[i]) ?? return st
+    let rest = Stack.empty()
+    if c is .Some(crate_cell) { rest = w.give(crate_cell, st.with_count(n), 0.0) } else {
+        w.orders[i].held += n.to_i64()
+        w.dock_loads.push(DockLoad { owner: w.orders[i].owner, dim: w.hands[k].dim, at: at, stack: st.with_count(n), bot: u64.MAX })
+    }
+    let left = st.count - n + rest.count
+    if left == 0 { Stack.empty() } else { st.with_count(left) }
+}
+
+/// How many of this stack the task of an operator is still short of, counting what lies next to the machine.
+fn Work.task_short(w: Work, j: u64, st: Stack) -> i64 {
+    let h = w.hands[j]
+    let .Some(hold) = h.hold else { return 0 }
+    let x = hold.task
+    let m = w.machine_at(h.dim, x.pos) ?? return 0
+    let mach = w.machines[m]
+    if !hold.started || !mach.does(x) || st.is_empty() { return 0 }
+    if w.t.items.is_insert[st.id.to_u64()] {
+        let level = if x.wafer > 0 { 0u8 } else { w.t.jobs[x.job.to_u64()].insert_level }
+        return if level > 0 && w.t.items.ins_lvl[st.id.to_u64()] >= level && mach.wants_better(w.t) { 1 } else { 0 }
+    }
+    let (_item, per) = x.makes(w.t)
+    let left = x.sets.to_i64() - (mach.parts_made - hold.base) / per.to_i64() - mach.batch_now()
+    if left <= 0 { return 0 }
+    let stores = w.stores_beside(h.owner, m)
+    if x.wafer > 0 {
+        if st.id != x.wafer || !wants_stock(w.t, mach, st) { return 0 }
+        let n = left - w.lies_in(stores, { s => s.id == x.wafer && !s.inspected }).to_i64()
+        for i in 0..12 { n -= mach.slots[stock_slot(i)].count.to_i64() }
+        return std.num.max(n, 0)
+    }
+    let inp = w.t.jobs[x.job.to_u64()].inputs[ingredient(w.t, mach, st) ?? return 0]
+    let n = inp.count.to_i64() * std.num.min(left, AHEAD) - count_input(w.t, mach, inp).to_i64() - w.lies_in(stores, { s => matches_input(w.t, inp, s) }).to_i64()
+    for s in h.goods { if !s.is_empty() && matches_input(w.t, inp, s) { n -= s.count.to_i64() } }
+    std.num.max(n, 0)
+}
+
+fn Work.hand_skips(w: Work, k: u64, p: Pos) -> bool { w.hands[k].skips.any({ s => s.at == p && s.until > w.time }) }
+
+/// Nobody could walk there: it is left alone for a minute.
+pub fn Work.hand_cannot(mut w: Work, k: u64, at: Pos, what: str) {
+    w.hands[k].skips.push(Skip { at: at, until: w.time + AWAY_TICKS })
+    w.hands[k].doing = .None
+    w.hands[k].status = "Can't walk to the ${what} at ${at_text(at)}"
+}
+
+/// Somebody else of theirs is on the same errand: a machine's parts, a machine's material, or an order's crate.
+fn Work.hand_doubled(w: Work, k: u64, e: HandErrand) -> bool {
+    for j in 0..w.hands.len() {
+        if j == k || w.hands[j].dim != w.hands[k].dim { continue }
+        let .Some(d) = w.hands[j].doing else { continue }
+        let same = match e.step {
+            .Parts => d.step == .Parts && d.at == e.at,
+            .Fetch | .Feed => (d.step == .Fetch || d.step == .Feed) && d.mach == e.mach,
+            .Load | .Crate => (d.step == .Load || d.step == .Crate) && d.order == e.order,
+            .Back => false,
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// What somebody who carries does next, with `most` as the largest load. .None when there is nothing to walk to; `status` says why.
+pub fn Work.hand_plans(mut w: Work, k: u64, most: u32) -> Option<HandErrand> {
+    let now = w.time
+    w.hands[k].skips.retain({ s => s.until > now })
+    w.hands[k].doing = .None
+    let held = if w.hands[k].goods.len() > 0 { w.hands[k].goods[0] } else { Stack.empty() }
+    let (e, said): (Option<HandErrand>, str) = if !held.is_empty() { w.brings_on(k, held) } else if !w.order_open(w.hands[k].owner) { (.None, "") } else { w.looks_round(k, most) }
+    w.hands[k].doing = e
+    w.hands[k].status = said
+    e
+}
+
+/// The stack in the hand: to a machine short of it, else to an order's crate or dock, else back into a store.
+fn Work.brings_on(w: Work, k: u64, held: Stack) -> (Option<HandErrand>, str) {
+    let me = w.hands[k]
+    let name = w.t.items.name(held.id)
+    for j in 0..w.hands.len() {
+        let h = w.hands[j]
+        let .Some(hold) = h.hold else { continue }
+        if h.owner != me.owner || h.dim != me.dim || !w.order_runs(hold.task.order) || w.hand_skips(k, hold.task.pos) { continue }
+        let m = w.machine_at(h.dim, hold.task.pos) ?? continue
+        let n = std.num.min(w.task_short(j, held), held.count.to_i64()).to_u32()
+        let swaps = w.t.items.is_insert[held.id.to_u64()] && held.count == 1 && !w.machines[m].slots[6].is_empty()
+        if n == 0 || !swaps && machine_takes(w.t, w.machines[m], held.with_count(n)) == 0 { continue }
+        let said = if swaps { "Changing the cutting insert" } else { "Bringing ${name}" }
+        return (.Some(HandErrand { step: .Feed, at: hold.task.pos, mach: hold.task.pos, slot: 0, count: n, order: hold.task.order }), "${said} for order #${hold.task.order}")
+    }
+    for o in w.orders {
+        if o.owner != me.owner { continue }
+        let (at, _c) = w.hand_target(k, o) ?? continue
+        let n = std.num.min(w.hand_wants(k, o, held), held.count.to_i64())
+        if n <= 0 || w.hand_skips(k, at) { continue }
+        return (.Some(HandErrand { step: .Crate, at: at, mach: at, slot: 0, count: n.to_u32(), order: o.id }), "Taking ${name} to the ${end_name(o)} for order #${o.id}")
+    }
+    match w.store_for(k, held) {
+        .Some(at) => (.Some(HandErrand { step: .Back, at: at, mach: at, slot: 0, count: held.count, order: 0 }), "Putting ${name} back"),
+        .None => (.None, "Waiting: no room to put the ${name} down, still holding it"),
+    }
+}
+
+fn end_name(o: ShopOrder) -> str { if o.sea { "dock" } else { "crate" } }
+
+/// A store with room, first the one it came from.
+fn Work.store_for(w: Work, k: u64, st: Stack) -> Option<Pos> {
+    let me = w.hands[k]
+    let all: Vec<Pos> = []
+    if me.from is .Some(p) { all.push(p) }
+    if w.views.get_view(me.owner) is .Some(v) && v.dim == me.dim { for p in v.boxes { all.push(p) } }
+    for p in all {
+        if w.hand_skips(k, p) { continue }
+        if w.cell_at(me.dim, p) is .Some(c) && c.role == .Store && !w.kind_at(me.dim, p, "CRATE") && w.takes(c, st, 0.0) > 0 { return .Some(p) }
+    }
+    .None
+}
+
+/// Finished parts out of machines, then material to machines short of it, then parts to the crate or dock.
+fn Work.looks_round(w: Work, k: u64, most: u32) -> (Option<HandErrand>, str) {
+    let me = w.hands[k]
+    let v = w.views.get_view(me.owner) ?? return (.None, "")
+    if v.dim == me.dim {
+        let places: Vec<Pos> = []
+        for h in w.hands { if h.machine is .Some(p) && w.mans(me.owner, me.dim, p) && !places.contains(p) { places.push(p) } }
+        for p in v.outputs { if !places.contains(p) { places.push(p) } }
+        for p in places {
+            let m = w.machine_at(me.dim, p) ?? continue
+            let mach = w.machines[m]
+            let manned = w.mans(me.owner, me.dim, p)
+            if w.hand_skips(k, p) || mach.players() || !manned && (mach.held_until > w.time || mach.running) { continue }
+            let stores = w.stores_beside(me.owner, m)
+            let works = w.hands.any({ h => h.dim == me.dim && h.machine == .Some(p) && h.hold is .Some(_) })
+            for s in 10..16u64 {
+                let st = mach.slots[s]
+                if st.is_empty() || manned && stores.any({ c => w.takes(c, st, 0.0) > 0 }) { continue }
+                if !works && !w.orders.any({ o => o.owner == me.owner && w.hand_wants(k, o, st) > 0 }) || w.store_for(k, st) is .None { continue }
+                let e = HandErrand { step: .Parts, at: p, mach: p, slot: s, count: std.num.min(most, st.count), order: 0 }
+                if !w.hand_doubled(k, e) { return (.Some(e), "Taking ${w.t.items.name(st.id)} from the machine") }
+            }
+        }
+        let sources: Vec<Pos> = v.boxes.clone()
+        for p in v.outputs { if !sources.contains(p) { sources.push(p) } }
+        for j in 0..w.hands.len() {
+            let h = w.hands[j]
+            let .Some(hold) = h.hold else { continue }
+            let x = hold.task
+            if h.owner != me.owner || h.dim != me.dim || !w.order_runs(x.order) || w.hand_skips(k, x.pos) { continue }
+            let near: Vec<Cell> = if w.machine_at(me.dim, x.pos) is .Some(m) { w.stores_beside(me.owner, m) } else { [] }
+            // what the plan picked for the part first
+            for picked in [true, false] { for p in sources {
+                let c = w.cell_at(me.dim, p) ?? continue
+                if p == x.pos || near.contains(c) || w.hand_skips(k, p) { continue }
+                let (first, end) = w.outlets(c)
+                for s in first..end {
+                    let st = w.on_offer(c, s)
+                    if st.is_empty() || x.picks.contains(st.id) != picked { continue }
+                    let n = std.num.min(w.task_short(j, st), std.num.min(most, st.count).to_i64())
+                    let e = HandErrand { step: .Fetch, at: p, mach: x.pos, slot: s, count: std.num.max(n, 0).to_u32(), order: x.order }
+                    if n > 0 && !w.hand_doubled(k, e) { return (.Some(e), "Bringing ${w.t.items.name(st.id)} for order #${x.order}") }
+                }
+            } }
+        }
+        for o in w.orders {
+            if o.owner != me.owner || !o.waits() { continue }
+            let (at, _c) = w.hand_target(k, o) ?? continue
+            if w.hand_skips(k, at) { continue }
+            for p in v.boxes {
+                let c = w.cell_at(me.dim, p) ?? continue
+                if p == at || w.hand_skips(k, p) { continue }
+                let (first, end) = w.outlets(c)
+                for s in first..end {
+                    let st = w.on_offer(c, s)
+                    let n = std.num.min(w.hand_wants(k, o, st), std.num.min(most, st.count).to_i64())
+                    let e = HandErrand { step: .Load, at: p, mach: at, slot: s, count: std.num.max(n, 0).to_u32(), order: o.id }
+                    if n > 0 && !w.hand_doubled(k, e) { return (.Some(e), "Taking ${w.t.items.name(st.id)} to the ${end_name(o)} for order #${o.id}") }
+                }
+            }
+        }
+    }
+    let stuck = w.stuck_order(me.owner)
+    (.None, if me.skips.len() > 0 { "Can't walk to ${at_text(me.skips[0].at)}" } else if stuck.len() > 0 { stuck } else { "Nothing to carry for the open orders right now" })
+}
+
+/// They stand where the errand is: what they have in the hand afterwards.
+pub fn Work.hand_does(mut w: Work, k: u64) -> Stack {
+    let held = if w.hands[k].goods.len() > 0 { w.hands[k].goods[0] } else { Stack.empty() }
+    let .Some(e) = w.hands[k].doing else { return held }
+    let c = w.cell_at(w.hands[k].dim, e.at)
+    let after = match e.step {
+        .Parts | .Fetch | .Load => {
+            let .Some(from) = c else { return held }
+            w.hands[k].from = .Some(e.at)
+            w.draw(from, e.slot, e.count)
+        },
+        .Crate => match w.order_at(e.order) { .Some(i) => w.hand_delivers(k, i, held, e.count), .None => held },
+        .Feed | .Back => {
+            let .Some(to) = c else { return held }
+            if to.role == .Machine && held.count == 1 && w.t.items.is_insert[held.id.to_u64()] && w.machines[to.idx].wants_better(w.t) {
+                let old = w.machines[to.idx].slots[6]
+                machine_feed(w.t, mut w.machines[to.idx], held)
+                w.hands[k].goods = if old.is_empty() { [] } else { [old] }
+                return old
+            }
+            let rest = w.give(to, held.with_count(e.count), 0.0)
+            let left = held.count - e.count + rest.count
+            if left == 0 { Stack.empty() } else { held.with_count(left) }
+        },
+    }
+    w.hands[k].goods = if after.is_empty() { [] } else { [after] }
+    after
+}

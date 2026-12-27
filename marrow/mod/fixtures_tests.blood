@@ -1,0 +1,119 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Every state of a fixture by the name the game gives it, its properties sorted.
+fn fx_states(id: str) -> Vec<str> {
+    let props = ic_core.Table.parse(block_props_tsv())
+    let kinds = ic_core.Table.parse(state_props_tsv())
+    let out: Vec<str> = []
+    for side in ic_build.SIDES { out.push("facing=$side") }
+    for r in 0..props.len() {
+        if props.text(r, props.col("id")) != id { continue }
+        let prop = props.text(r, props.col("prop")).to_owned()
+        let row = kinds.row(prop) ?? 0
+        let longer: Vec<str> = []
+        for name in out { for value in kinds.text(row, kinds.col("values")).to_owned().split(",") { longer.push("$name,$prop=$value") } }
+        out = longer
+    }
+    out.map { s =>
+        let parts: Vec<str> = s.split(",")
+        parts.sort()
+        "indcomplex:$id[${std.text.join(parts, ",")}]"
+    }
+}
+
+fn fx_register(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, first: u32, id: str) -> u32 {
+    let n = first
+    for name in fx_states(id) {
+        marrow.sim_register_block_state(sim, n, name, n == first, 0, 1.5, [])
+        n += 1
+    }
+    n
+}
+
+fn fx_dropped(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 { st.dropped_items.len() })
+}
+
+/// Puts a block down as the game does: it stands already when the mod hears of it.
+fn fx_put(mut g: Game, ev: ic_host.Event, name: str) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    assert ic_host.get_block(ev.dim, ev.x, ev.y, ev.z) == 0
+    ic_host.set_block(ev.dim, ev.x, ev.y, ev.z, ic_host.state_id(name) ?? 0)
+    assert !g.place(ev)
+    g.tick()
+}
+
+test "every fixture two blocks high gets both halves, shows the same goods in both, and goes as a whole" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let tall = ic_build.FIXTURES.to_vec().filter { f => f.tall }
+        assert tall.len() == 5
+        let id: u32 = 45000
+        for f in tall { id = fx_register(sim, id, f.block) }
+        marrow.sim_register_block_state(sim, 44999, "minecraft:short_grass", true, marrow.BLOCK_REPLACEABLE, 0.0, [])
+        marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 1, 1, true)
+        let g = Game.new()
+        for _i in 0..25 { g.tick() }
+        for f in tall {
+            let low = fx_states(f.block).filter { s => s.contains("facing=south") && s.contains("half=lower") }[0].clone()
+            for from_top in [false, true] {
+                fx_put(mut g, st_event(1, 5, f.block), low)
+                std.test.assert_eq("the lower half", ic_host.block_name(0, 5, 65, 0), low)
+                std.test.assert_eq("the upper half", ic_host.block_name(0, 5, 66, 0), low.replace("half=lower", "half=upper"))
+                if f.shows {
+                    assert ic_host.set_player_stack_meta(1, ic_host.selected_slot(1), 0, 0, 0)
+                    assert g.use_block(ic_host.Event { flags: ic_host.FLAG_SNEAK, ..st_event(1, 5, f.block) })
+                    let now = ic_host.block_name(0, 5, 65, 0)
+                    assert now != low && ic_host.block_name(0, 5, 66, 0) == now.replace("half=lower", "half=upper")
+                }
+                let y: i32 = if from_top { 66 } else { 65 }
+                let lay = fx_dropped(sim)
+                let _ = g.break_block(ic_host.Event { y: y, ..st_event(1, 5, f.block) })
+                assert ic_host.get_block(0, 5, 131 - y, 0) == 0
+                // the game's own loot is for the lower half only
+                std.test.assert_eq("items from us", fx_dropped(sim) - lay, if from_top { 1u64 } else { 0u64 })
+                for up in 65i32..67i32 { ic_host.set_block(0, 5, up, 0, 0) }
+            }
+            // grass is no ceiling
+            ic_host.set_block(0, 5, 66, 0, 44999)
+            fx_put(mut g, st_event(1, 5, f.block), low)
+            std.test.assert_eq("the half in the grass", ic_host.block_name(0, 5, 66, 0), low.replace("half=lower", "half=upper"))
+            for up in 65i32..67i32 { ic_host.set_block(0, 5, up, 0, 0) }
+            // under a ceiling the game refuses it at once, and the item never leaves the hand
+            ic_host.set_block(0, 5, 66, 0, 5)
+            let lay = fx_dropped(sim)
+            let _ = g.place(ic_host.Event { item_hash: content.id_hash("indcomplex", f.block), ..st_event(1, 5, f.block) })
+            assert g.build.fresh.is_empty() && marrow.sim_event_cancelled(sim)
+            std.test.assert_eq("items given back", fx_dropped(sim) - lay, 0u64)
+            // and when the ceiling comes a moment later, it falls down
+            ic_host.set_block(0, 5, 66, 0, 0)
+            assert !g.place(st_event(1, 5, f.block))
+            ic_host.set_block(0, 5, 65, 0, ic_host.state_id(low) ?? 0)
+            ic_host.set_block(0, 5, 66, 0, 5)
+            g.tick()
+            assert ic_host.get_block(0, 5, 65, 0) == 0 && ic_host.get_block(0, 5, 66, 0) == 5
+            std.test.assert_eq("items dropped", fx_dropped(sim) - lay, 1u64)
+            ic_host.set_block(0, 5, 66, 0, 0)
+            // a command, or our own upper half, is left as it is
+            fx_put(mut g, ic_host.Event { player_id: 0, ..st_event(1, 5, f.block) }, low)
+            assert ic_host.block_name(0, 5, 65, 0) == low && ic_host.get_block(0, 5, 66, 0) == 0
+            ic_host.set_block(0, 5, 65, 0, 0)
+        }
+    }
+}
+
+test "a sign board faces away from its wall and joins the one beside it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let _ = fx_register(sim, 45000, ic_build.BOARD)
+        marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 1, 1, true)
+        let g = Game.new()
+        for _i in 0..25 { g.tick() }
+        // the game's own first state, whichever way the player looks; face 3 is the south side of a wall
+        let plain = "indcomplex:sign_board[color=green,facing=north,part_left=single]"
+        for x in 5i32..7i32 { fx_put(mut g, ic_host.Event { face: 3, ..st_event(1, x, ic_build.BOARD) }, plain) }
+        std.test.assert_eq("the western one", ic_host.block_name(0, 5, 65, 0), "indcomplex:sign_board[color=green,facing=south,part_left=left]")
+        std.test.assert_eq("the eastern one", ic_host.block_name(0, 6, 65, 0), "indcomplex:sign_board[color=green,facing=south,part_left=right]")
+    }
+}

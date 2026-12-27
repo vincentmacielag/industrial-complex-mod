@@ -1,0 +1,620 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Guns in players' hands. The client says what its buttons do; where the player stands and looks,
+// what the magazine holds and who is hit are all the server's own.
+
+pub const CH_TRIGGER: str = "indcomplex:trigger"
+pub const CH_FIGHT: str = "indcomplex:fight"
+pub const TRIGGER_DOWN: u8 = 1
+/// Goes with the first packet of a pull, so that a quick tap between two ticks still counts.
+pub const TRIGGER_PULLED: u8 = 2
+pub const TRIGGER_AIM: u8 = 4
+pub const TRIGGER_RELOAD: u8 = 8
+
+const SEEN_FROM: i64 = 160
+// A target that is gone this soon after the hit was killed by it.
+const MARK_TICKS: u64 = 3
+
+@derive(Copy)
+pub struct Shooter { pub player: u32, pub down: bool = false, pub pulled: bool = false, pub aim: bool = false, pub reload: bool = false, pub throw: bool = false }
+
+@derive(Copy)
+struct Mark { player: u32, target: u64, head: bool, until: u64 }
+
+/// What clients draw and hear of a fight. Places are blocks, colors and models are the client's.
+@derive(bind.Pack)
+pub enum FightNews {
+    Shot { gun: u8, quiet: bool, mine: bool, x: f64, y: f64, z: f64, ends: Vec<ShotEnd> }
+    /// Only to the shooter; a kick of 0 is a dry click.
+    Kick { pitch: f32, yaw: f32, kick: f32 }
+    /// 0 ticks is a reload that was broken off.
+    Reload { ticks: u16 }
+    Hit { head: bool, kill: bool }
+    /// Something in flight, new or put right: speed in blocks a tick.
+    Flight { id: u32, kind: u8, age: u16, x: f64, y: f64, z: f64, vx: f32, vy: f32, vz: f32 }
+    /// `id` flies no longer; 0 when nothing flew.
+    Blast { id: u32, power: f32, x: f64, y: f64, z: f64 }
+    /// A suit in action, see `suit_fx`; `tx`.. is where a shot ended.
+    Suit { player: u32, fx: u8, x: f64, y: f64, z: f64, tx: f64, ty: f64, tz: f64 }
+    /// To the wearer: 1 powered, 2 switched on, 4 thrusters used, then the weapon. Ticks until each is ready again:
+    /// jump, thrusters, pound, missiles, blaster, grenade.
+    SuitState { flags: u8, waits: Vec<u16> }
+    /// A sentry fired; `what`: 0 into the air, 1 at a block, 2 at a body, 3 a burst of flak, 4 a missile shot down.
+    Turret { gun: u8, what: u8, x: f64, y: f64, z: f64, tx: f64, ty: f64, tz: f64 }
+    /// To the pilot.
+    Drone { feed: Feed }
+    /// To the pilot: what they marked.
+    Marked { id: u64 }
+    /// To who holds a shoulder-fired missile: 0 nothing in the box, else one more than the ticks of lock.
+    Seek { ticks: u8, wide: f32, x: f64, y: f64, z: f64 }
+    /// To who sits at a mounted gun, every other tick: its number, or `NO_MOUNT` once they got off, what is in it, how hot
+    /// it is, the ticks left of its reload, and where it was put up to point.
+    Mount { gun: u8, rounds: u16, heat: u8, jam: bool, left: u16, yaw: f32 }
+}
+
+/// Where a pellet ended, counted from the muzzle.
+@derive(Copy, bind.Pack)
+pub struct ShotEnd { pub x: f32, pub y: f32, pub z: f32, pub sparks: bool }
+
+/// A piece of something big that is no entity of the game, a ship's hull for one. Pieces of one thing share `id` and lie together.
+@derive(Copy)
+pub struct HullBox { pub id: u64, pub dim: i32, pub min: [f64; 3], pub max: [f64; 3] }
+
+pub struct Combat {
+    pub rules: ic_fight.Fight
+    /// What the settings say of blasts.
+    pub blasts: ic_fight.ProjConfig
+    /// Gun numbers by the game's item key.
+    pub guns: Map<u64, u32>
+    pub ammo: Vec<u64>
+    pub sounds: Vec<u64>
+    pub solid: Set<u64>
+    pub shooters: Vec<Shooter>
+    marks: Vec<Mark>
+    /// Players whose shots hurt somebody this tick: it ends their protection after a death.
+    pub hitters: Vec<u32>
+    /// Something of ours hurt somebody inside the tick, of which the game tells nobody: `show_actors` asks who is left.
+    pub struck: bool = false
+    /// Where the buildings are a town's, and what blasts took of them this tick.
+    pub towns: Vec<ic_realm.Zone>
+    pub rubble: Vec<Rubble>
+    bodies: Vec<ic_host.Body>
+    salvo: Vec<ic_host.Body>
+    targets: Vec<ic_fight.ShotEntity>
+    hits: Vec<ic_fight.HitRecord>
+    toughness: Toughness
+    flown: Vec<ic_fight.ProjEntity>
+    ground: Vec<u32>
+    tough: Vec<f32>
+    /// Armor pieces by the game's item key.
+    pub pieces: Map<u64, u32>
+    pub wears: Vec<Wear>
+    suit_work: ic_fight.SuitWork
+    suit_sync: bool
+    /// Players at a mounted gun: their trigger is that gun's.
+    pub mounted: Vec<u32>
+    /// Where raiders fight, by the owner of the land, and the blocks nobody's shells hit there: `war` breaks its walls itself.
+    pub fights: Vec<(u64, ic_fight.Vec3)>
+    pub walls_hit: Vec<(u64, [i64; 3])>
+    /// Blasts near a raid: whose it is and the block.
+    pub shook: Vec<(u64, [i64; 3])>
+    /// Who a blast of ours is about to hurt: the game does not say that it was one.
+    blasted: Vec<u64>
+    /// Hits on players on their way to `CrimeDesk.blows`.
+    blows: Vec<Blow>
+    pub posts: Posts
+    /// Whose land sentries and drones are on, read anew every second.
+    pub claims: Vec<PostLand>
+    pub drones: Drones
+    pub fixtures: Fixtures
+    pub launchers: Vec<ic_fight.Launcher>
+    /// Tactical missiles that are no more.
+    landed: Vec<u64>
+    /// Where tactical missiles came down and whose they were: dimension, player, place. The range empties it.
+    impacts: Vec<(i32, u32, ic_fight.Vec3)>
+    pub aircraft: Vec<Aircraft>
+    /// The parts of long ones, each under the name of its aircraft; seekers lock on to the middle only.
+    pub air_parts: Vec<Aircraft>
+    /// Hits on aircraft for the area they belong to: which one, how hard, by whom.
+    pub shot_down: Vec<(u64, f32, u32)>
+    /// Whose sentry hit police or a villager, and the stars they get for it.
+    crimes: Vec<(u32, i64)>
+    /// What the area of ships has near players this tick, and the hits on it: which one, how hard, by whom.
+    pub hulls: Vec<HullBox>
+    pub hull_hits: Vec<(u64, f32, u32)>
+    seekers: Vec<u32>
+    /// What each shell of a vehicle flies through, by the number of that vehicle.
+    own_crews: Vec<(i64, u64)>
+    /// Players an army's shell hits but does not hurt, by the number of its tank.
+    bystanders: Vec<(i64, u64)> = []
+    /// Part of the seed for the spread of every player's shots, another one after each start.
+    luck: i64 = 0
+    /// Whom the blast that goes off now leaves alone.
+    exempt: Vec<u64> = []
+    /// For those aboard a long vehicle its parts, which their shots pass.
+    own_parts: Vec<(u32, u64)>
+    /// Props of drones that are no more.
+    gone_props: Vec<u64>
+    pub police: Police
+    pub guards: Guards
+    /// Blocks of ours that a blast took this tick; their areas still have to hear of it.
+    pub broken: Vec<ic_host.Event>
+    /// Where something went off this tick, and the blocks that were blown away.
+    pub bangs: Vec<(i32, ic_fight.Vec3, f32)>
+    /// Buildings of the overworld that no blast takes apart, and the height they start at.
+    pub keeps: Vec<(ic_site.Area, i64)>
+}
+
+/// Both forms in which the game names an item, see `items_by_hash`.
+fn item_keys(id: str) -> [u64; 2] {
+    let h = content.canonical_parse_hash(id)
+    [h, content.canonical_fold_id28(h).to_u64() << 32]
+}
+
+fn gun_items(t: ic_fight.Tables) -> Map<u64, u32> {
+    let out: Map<u64, u32> = Map.new()
+    for i in 0..t.gun_names.len() { for k in item_keys("indcomplex:${t.gun_names[i]}") { out.insert(k, i.to_u32()) } }
+    out
+}
+
+fn ammo_items(t: ic_fight.Tables) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for g in t.guns { out.push(content.id_hash("indcomplex", t.ammo_table.text(g.ammo_index.to_u64(), 0))) }
+    out
+}
+
+// What a bullet hits although it does not live. Dropped items, arrows and the like are flown through.
+fn solid_things() -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for e in ["end_crystal", "minecart", "chest_minecart", "furnace_minecart", "hopper_minecart", "tnt_minecart", "item_frame", "glow_item_frame", "painting", "armor_stand"] {
+        let _ = out.insert(ic_host.hash_of("minecraft:${e}"))
+    }
+    for w in ["oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "pale_oak", "mangrove"] {
+        let _ = out.insert(ic_host.hash_of("minecraft:${w}_boat"))
+        let _ = out.insert(ic_host.hash_of("minecraft:${w}_chest_boat"))
+    }
+    out
+}
+
+pub fn Combat.new() -> Combat {
+    let t = ic_fight.Tables.load_text(fight_table)
+    let blasts = usual_blasts(t.rules)
+    let guns = gun_items(t)
+    let ammo = ammo_items(t)
+    let pieces = worn_items(t)
+    let posts = Posts.new(t)
+    let sounds: Vec<u64> = []
+    for s in t.gun_sounds { sounds.push(ic_host.hash_of("indcomplex:${s}")) }
+    Combat { rules: ic_fight.Fight.new(move t), blasts, guns: guns, ammo: ammo, sounds: sounds, solid: solid_things(),
+        shooters: [], marks: [], hitters: [], towns: [], rubble: [], bodies: [], salvo: [], targets: [], hits: [], toughness: Toughness.new(), flown: [], ground: [], tough: [],
+        pieces: pieces, wears: [], suit_work: ic_fight.SuitWork.new(), suit_sync: false, blows: [], mounted: [], fights: [], walls_hit: [], shook: [], blasted: [], posts: posts, claims: [], drones: Drones.new(), fixtures: Fixtures.new(), launchers: [], landed: [], impacts: [], aircraft: [], air_parts: [], shot_down: [], crimes: [], hulls: [], hull_hits: [], seekers: [], own_crews: [], own_parts: [], gone_props: [], police: Police.new(), guards: Guards.new(), broken: [], bangs: [], keeps: [] }
+}
+
+// The gun on a stack: nine bits of magazine, then what is fitted to it, and from bit 20 the size of the magazine.
+pub fn gun_pack(h: ic_fight.HeldGun) -> u32 {
+    h.mag.to_u32() & 511 | h.optic.to_u32() << 9 | h.muzzle.to_u32() << 12 | h.under.to_u32() << 14 | (if h.ext_mag { 1u32 << 16 } else { 0 }) | h.camo.to_u32() << 17
+}
+
+pub fn gun_unpack(gun: u32, word: u32, slot: u16, creative: bool) -> ic_fight.HeldGun {
+    ic_fight.HeldGun { gun: gun.to_i32(), mag: (word & 511).to_i32(), optic: (word >> 9 & 7).to_u8(), muzzle: (word >> 12 & 3).to_u8(), under: (word >> 14 & 3).to_u8(),
+        ext_mag: word >> 16 & 1 == 1, camo: (word >> 17 & 7).to_u8(), slot: slot.to_i32(), creative: creative }
+}
+
+/// Writes a gun back to its stack.
+fn Combat.keep_gun(c: Combat, player: u32, slot: u16, st: ic_host.StackInfo, h: ic_fight.HeldGun) -> bool needs { marrow.WorldWrite } {
+    let room = if h.gun < 0 { 0 } else { ic_fight.gun_capacity(c.rules.t, c.rules.t.guns[h.gun.to_u64()], h.ext_mag) }
+    ic_host.set_gun_word(player, slot, st, gun_pack(h) | room.to_u32() << 20)
+}
+
+/// The gun in a player's hand, "none" when it is something else.
+fn held_gun(guns: Map<u64, u32>, st: ic_host.StackInfo, slot: u16, creative: bool) -> ic_fight.HeldGun needs { marrow.WorldRead } {
+    if st.count == 0 { return ic_fight.HeldGun.empty() }
+    match guns.lookup(st.bits) { .Some(g) => gun_unpack(g, ic_host.gun_word(st.meta), slot, creative), .None => ic_fight.HeldGun.empty() }
+}
+
+// ---- what clients send ----
+
+pub fn Combat.trigger(mut c: Combat, player: u32, bits: u8) {
+    let i = c.shooter(player)
+    c.shooters[i].down = bits & TRIGGER_DOWN != 0
+    c.shooters[i].aim = bits & TRIGGER_AIM != 0
+    if bits & TRIGGER_PULLED != 0 { c.shooters[i].pulled = true }
+    if bits & TRIGGER_RELOAD != 0 { c.shooters[i].reload = true }
+}
+
+/// No weapon works off the Earth; tells the player so.
+fn Game.disarmed(g: Game, player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(pose) = ic_host.server_player_pose(player) else { return false }
+    if world_of(g, pose.0) == .Earth { return false }
+    ic_host.hint(player, g.cosmos.catalog.say("off_earth", []))
+    true
+}
+
+fn Game.pull_trigger(mut g: Game, player: u32, bits: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let fires = TRIGGER_DOWN | TRIGGER_PULLED
+    g.combat.trigger(player, if bits & fires != 0 && g.disarmed(player) { bits & ~fires } else { bits })
+}
+
+fn Combat.shooter(mut c: Combat, player: u32) -> u64 {
+    for i in 0..c.shooters.len() { if c.shooters[i].player == player { return i } }
+    c.shooters.push(Shooter { player: player })
+    let seed = player.to_i64() * 7_368_787 + c.luck
+    c.rules.set_player_seed(player.to_u64(), seed)
+    c.shooters.len() - 1
+}
+
+pub fn Combat.leave(mut c: Combat, player: u32) {
+    if c.drones.flown_by(player) is .Some(i) {
+        c.drones.all[i].d.set_pilot(0)
+        c.drones.all[i].pilot = 0
+    }
+    c.shooters.retain { s => s.player != player }
+    for i in 0..c.wears.len() {
+        if c.wears[i].player != player { continue }
+        let w = c.wears.swap_remove(i) ?? return
+        w.suit.leave()
+        if w.suited { c.wears.push(Wear { player: 0, key: w.key, suited: true, suit: w.suit, acts: [], peak: 0.0, in_air: false, warned: false, warned_at: 0, goggles: false }) }
+        break
+    }
+    c.rules.players.retain { p => p.id != player.to_u64() }
+}
+
+// ---- what clients are told ----
+
+pub fn news_pack(n: FightNews) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    n.pack(mut out)
+    out.view_of().to_vec()
+}
+
+pub fn news_unpack(raw: [u8]) -> Option<FightNews> {
+    try {
+        let r = bind.reader(raw)?
+        let n: FightNews = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(n)
+    } catch { _ => .None }
+}
+
+fn tell_news(player: u32, n: FightNews) needs { marrow.Net } { let _ = ic_host.send_player(player, ic_host.channel_hash(CH_FIGHT), news_pack(n)) }
+
+/// To everyone near `at` but `but`; 0 leaves nobody out.
+fn tell_near(who: Crowd, players: [u32], dim: i32, at: [f64; 3], but: u32, n: FightNews) needs { marrow.Net } {
+    let raw = news_pack(n)
+    let ch = ic_host.channel_hash(CH_FIGHT)
+    for i in 0..who.count {
+        let dx = who.xs[i] - at[0].to_i64()
+        let dz = who.zs[i] - at[2].to_i64()
+        if players[i] != but && who.dims[i] == dim && dx * dx + dz * dz <= SEEN_FROM * SEEN_FROM { let _ = ic_host.send_player(players[i], ch, raw) }
+    }
+}
+
+// ---- time ----
+
+fn at3(v: ic_fight.Vec3) -> [f64; 3] { [v.x, v.y, v.z] }
+fn v3(a: [f64; 3]) -> ic_fight.Vec3 { ic_fight.vec3(a[0], a[1], a[2]) }
+
+fn clip_blocks(dim: i32, a: ic_fight.Vec3, b: ic_fight.Vec3) -> ic_fight.BlockHit needs { marrow.WorldRead } {
+    let way = ic_fight.vec_sub(b, a)
+    let far = ic_fight.vec_len(way)
+    if far < 1.0e-9 { return ic_fight.no_block() }
+    match ic_host.block_ray(dim, at3(a), at3(ic_fight.vec_scale(way, 1.0 / far)), far) {
+        .Some((p, n)) => ic_fight.block_hit(p[0], p[1], p[2], n[0], n[1], n[2]),
+        .None => ic_fight.no_block(),
+    }
+}
+
+/// Fills `c.targets` with what the shots of a gun may hit between the shooter and `stop`.
+fn Combat.look_for_targets(mut c: Combat, me: u32, a: ic_host.Aim, stop: ic_fight.Vec3, wide: f64) needs { marrow.WorldRead } {
+    let min = [0.0f64; 3]
+    let max = [0.0f64; 3]
+    let end = at3(stop)
+    for k in 0..3u64 {
+        min[k] = std.num.min(a.eye[k], end[k]) - wide
+        max[k] = std.num.max(a.eye[k], end[k]) + wide
+    }
+    ic_host.bodies(a.dim, min, max, mut c.bodies)
+    c.targets.clear()
+    let mine = ic_host.player_body(me)
+    for b in c.bodies {
+        let living = b.health > 0.0
+        if b.id == mine || b.dead || !(living || c.solid.contains(b.kind)) || (a.vehicle != 0 && c.own_parts.contains((me, b.id))) { continue }
+        c.targets.push(ic_fight.ShotEntity { id: b.id, y: b.at[1], min_x: b.min[0], min_y: b.min[1], min_z: b.min[2], max_x: b.max[0], max_y: b.max[1], max_z: b.max[2],
+            eye_height: b.eyes(), pick_radius: 0.0, living: living, vehicle: false, spectator: false, pickable: true, root_vehicle: if b.id == a.vehicle { b.id } else { 0 } })
+    }
+    for r in c.drones.all {
+        let b = r.d.box()
+        if r.d.dim != a.dim || b.max_x < min[0] || b.min_x > max[0] || b.max_y < min[1] || b.min_y > max[1] || b.max_z < min[2] || b.min_z > max[2] { continue }
+        c.targets.push(ic_fight.ShotEntity { id: DRONE | r.d.id, y: b.min_y, min_x: b.min_x, min_y: b.min_y, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z,
+            eye_height: 0.1, pick_radius: if r.d.kind == .Fpv { 0.12 } else { 0.06 }, living: false, vehicle: false, spectator: false, pickable: true, root_vehicle: 0 })
+    }
+    for b in c.hulls {
+        if b.dim != a.dim || b.max[0] < min[0] || b.min[0] > max[0] || b.max[1] < min[1] || b.min[1] > max[1] || b.max[2] < min[2] || b.min[2] > max[2] { continue }
+        c.targets.push(ic_fight.ShotEntity { id: HULL | b.id, y: b.min[1], min_x: b.min[0], min_y: b.min[1], min_z: b.min[2], max_x: b.max[0], max_y: b.max[1], max_z: b.max[2],
+            eye_height: 0.0, pick_radius: 0.0, living: false, vehicle: true, spectator: false, pickable: true, root_vehicle: 0 })
+    }
+}
+
+fn Combat.shoot(mut c: Combat, now: u64, player: u32, a: ic_host.Aim, st: ic_host.StackInfo, aiming: bool, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let me = player.to_u64()
+    let held = c.rules.held(me)
+    let n = held.gun.to_u64()
+    let gun = c.rules.t.guns[n]
+    let eye = v3(a.eye)
+    let look = ic_fight.view_vector(c.rules.t.mth, a.pitch, a.yaw)
+    if !c.rules.on_cooldown(me, held.gun, now.to_i64()) && held.mag > 0 {
+        let end = ic_fight.vec_add(eye, ic_fight.vec_scale(look, gun.range))
+        let wall = clip_blocks(a.dim, eye, end)
+        // Four times the spread is further than any pellet strays.
+        let wide = 1.0 + 4.0 * std.num.max(gun.spread + gun.hip_add, gun.hip_override_value).to_f64() * gun.range
+        c.look_for_targets(player, a, if wall.hit && gun.pellets == 1 { ic_fight.block_hit_pos(wall) } else { end }, wide)
+    } else { c.targets.clear() }
+    let wounds = false
+    let struck: Vec<(u32, f32)> = []
+    let out = c.rules.fire(me, now.to_i64(), aiming, ic_fight.FireInput { eye: eye, look: look, root_vehicle: a.vehicle }, c.targets,
+        { p, q => clip_blocks(a.dim, p, q) },
+        { id, damage, _head =>
+            if id & (DRONE | HULL) == 0 {
+                let hit = ic_host.player_of(id)
+                if hit != 0 { struck.push((hit, damage)) } else { ic_host.hurt(id, "indcomplex:bullet", damage, player) }
+                wounds = true
+            }
+            true
+        }, mut c.hits)
+    if wounds {
+        c.hitters.push(player)
+        c.struck = true
+    }
+    for (hit, damage) in struck { c.strike(0, hit, "indcomplex:bullet", damage, player, .Nobody) }
+    if out.kind == ic_fight.FIRE_EMPTY {
+        ic_host.sound(ic_host.hash_of("minecraft:block.dispenser.fail"), a.dim, a.eye, 0.6, 1.6)
+        tell_news(player, .Kick { pitch: 0.0, yaw: 0.0, kick: 0.0 })
+        return
+    }
+    if out.kind != ic_fight.FIRE_SHOT && out.kind != ic_fight.FIRE_GRENADE { return }
+    let _ = c.keep_gun(player, a.slot, st, c.rules.held(me))
+    ic_host.sound(c.sounds[n], a.dim, a.eye, if out.suppressed { 0.22 } else if out.launch40 { 1.1 } else { 1.0 }, out.sound_pitch)
+    if out.launch40 {
+        let r = c.rules.t.rules
+        let rng = ic_fight.LegacyRng.from_seed(now * 7919 + me)
+        let v = ic_fight.shoot_from_rotation(c.rules.t.mth, a.pitch, a.yaw, 0.0, r.g40_velocity, if aiming { r.g40_ads_inacc } else { r.g40_hip_inacc }, mut rng)
+        c.launch(ic_fight.PROJ_G40, a.dim, player, ic_fight.vec_add3(eye, 0.0, -r.throw_eye_sub.to_f64(), 0.0), v, 0, who, players)
+        tell_news(player, .Kick { pitch: out.kick, yaw: 0.0, kick: out.shot_kick })
+        return
+    }
+    let right = ic_fight.vec_norm(ic_fight.vec_cross(look, ic_fight.vec3(0.0, 1.0, 0.0)))
+    let muzzle = ic_fight.vec_add3(ic_fight.vec_add(ic_fight.vec_add(eye, look), ic_fight.vec_scale(right, if aiming { 0.0 } else { 0.26 })), 0.0, if aiming { -0.08 } else { -0.2 }, 0.0)
+    let ends: Vec<ShotEnd> = []
+    for r in c.rules.rays { ends.push(ShotEnd { x: (r.end.x - muzzle.x).to_f32(), y: (r.end.y - muzzle.y).to_f32(), z: (r.end.z - muzzle.z).to_f32(), sparks: r.block }) }
+    tell_near(who, players, a.dim, a.eye, player, .Shot { gun: n.to_u8(), quiet: out.suppressed, mine: false, x: muzzle.x, y: muzzle.y, z: muzzle.z, ends: ends.clone() })
+    tell_news(player, .Shot { gun: n.to_u8(), quiet: out.suppressed, mine: true, x: muzzle.x, y: muzzle.y, z: muzzle.z, ends: ends })
+    tell_news(player, .Kick { pitch: out.kick, yaw: out.yaw_kick, kick: out.shot_kick })
+    if out.any_hit { tell_news(player, .Hit { head: out.head, kill: false }) }
+    for i in 0..c.hits.len() {
+        let h = c.hits[i]
+        ic_host.puff(if h.head { "minecraft:crit" } else { "minecraft:damage_indicator" }, a.dim, (h.at.x, h.at.y, h.at.z), (0.12, 0.12, 0.12), 0.15, if h.head { 6 } else { 2 })
+        if h.id & DRONE != 0 { c.hurt_drone(h.id ^ DRONE, h.damage, player, true, players) }
+        else if h.id & HULL != 0 { c.hull_hits.push((h.id ^ HULL, h.damage, player)) }
+        else { c.marks.push(Mark { player: player, target: h.id, head: h.head, until: now + MARK_TICKS }) }
+    }
+}
+
+/// Rockets off the shoulder and grenades out of the hand: items that hold no magazine.
+fn Combat.use_tool(mut c: Combat, now: u64, s: Shooter, a: ic_host.Aim, st: ic_host.StackInfo, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let me = s.player.to_u64()
+    let look = ic_fight.view_vector(c.rules.t.mth, a.pitch, a.yaw)
+    if s.throw && is_item(st.bits, item_hash("frag_grenade")) {
+        if c.rules.players[c.rules.player_slot(me)].frag_cd_until > now.to_i64() { return }
+        let o = c.rules.frag_use(me, now.to_i64(), a.eye[0], a.eye[1], a.eye[2], a.pitch, a.yaw, a.creative, (now * 7919 + me).to_i64())
+        if o.consumed { let _ = ic_host.set_player_stack_meta(s.player, a.slot, st.bits, st.count - 1, st.meta) }
+        ic_host.sound(ic_host.hash_of("minecraft:item.flintandsteel.use"), a.dim, a.eye, 0.8, 1.2)
+        c.launch(ic_fight.PROJ_FRAG, a.dim, s.player, o.spawn_pos, o.spawn_vel, 0, who, players)
+    } else if s.pulled && (is_item(st.bits, item_hash("rpg_launcher")) || is_item(st.bits, item_hash("manpads"))) {
+        let sam = is_item(st.bits, item_hash("manpads"))
+        let ammo = item_hash(if sam { "manpads_missile" } else { "rpg_rocket" })
+        let from: Option<(u16, ic_host.StackInfo)> = .None
+        for slot in 0u16..36u16 {
+            let r = ic_host.player_stack_get(s.player, slot)
+            if r.count > 0 && is_item(r.bits, ammo) {
+                from = .Some((slot, r))
+                break
+            }
+        }
+        let have = if from is .Some(_) { 1i64 } else { 0 }
+        let o = if sam { c.rules.sam_fire(me, now.to_i64(), v3(a.eye), look, have, a.creative) } else { c.rules.rpg_fire(me, now.to_i64(), v3(a.eye), look, have, a.creative) }
+        if o.message.len() > 0 { ic_host.say_bar(s.player, o.message) }
+        if !o.fired {
+            if sam && o.message.len() > 0 { ic_host.sound(ic_host.hash_of("minecraft:block.dispenser.fail"), a.dim, a.eye, 0.6, 1.4) }
+            return
+        }
+        if o.consumed && from is .Some(f) { let _ = ic_host.set_player_stack_meta(s.player, f.0, f.1.bits, f.1.count - 1, f.1.meta) }
+        ic_host.sound(ic_host.hash_of("indcomplex:missile_launch"), a.dim, a.eye, if sam { 2.2 } else { 2.5 }, if sam { 1.8 } else { 1.4 })
+        c.launch(o.spawn_kind, a.dim, s.player, o.spawn_pos, o.spawn_vel, if sam { o.target_id } else { 0 }, who, players)
+        tell_news(s.player, .Kick { pitch: 0.0, yaw: 0.0, kick: if sam { 8.0 } else { 9.0 } })
+        tell_news(s.player, .Reload { ticks: o.reload_fx.to_u16() })
+    }
+}
+
+fn item_hash(name: str) -> u64 { content.id_hash("indcomplex", name) }
+
+/// The shooter learns of a kill once the game itself says that the target is dead.
+fn Combat.look_for_kills(mut c: Combat, now: u64) needs { marrow.WorldRead, marrow.Net } {
+    let i = 0u64
+    while i < c.marks.len() {
+        let m = c.marks[i]
+        let dead = match ic_host.body(m.target) { .Some(b) => b.dead, .None => true }
+        if dead { tell_news(m.player, .Hit { head: m.head, kill: true }) }
+        if dead || now >= m.until { let _ = c.marks.swap_remove(i) ?? return } else { i += 1 }
+    }
+}
+
+fn is_ammo_slot(s: u16) -> bool { s < 36 || s == ic_host.OFF_HAND }
+
+fn Combat.ammo_of(c: Combat, player: u32, gun: u64) -> Vec<(u16, ic_host.StackInfo)> needs { marrow.WorldRead } {
+    let out: Vec<(u16, ic_host.StackInfo)> = []
+    for s in 0..ic_host.OFF_HAND + 1 {
+        if !is_ammo_slot(s) { continue }
+        let st = ic_host.player_stack_get(player, s)
+        if st.count > 0 && is_item(st.bits, c.ammo[gun]) { out.push((s, st)) }
+    }
+    out
+}
+
+/// Finishes or breaks off a reload; true while the gun cannot do anything else.
+fn Combat.step_reload(mut c: Combat, now: u64, player: u32, a: ic_host.Aim, st: ic_host.StackInfo) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let me = player.to_u64()
+    if !c.rules.reloading(me) { return false }
+    let held = c.rules.held(me)
+    let from: Vec<(u16, ic_host.StackInfo)> = if held.gun < 0 { [] } else { c.ammo_of(player, held.gun.to_u64()) }
+    let counts: Vec<u32> = []
+    for f in from { counts.push(f.1.count) }
+    let r = c.rules.reload_tick(me, now.to_i64(), true, mut counts)
+    if r.kind == 2 { tell_news(player, .Reload { ticks: 0 }) }
+    if r.kind == 1 && c.keep_gun(player, a.slot, st, c.rules.held(me)) {
+        for i in 0..from.len() {
+            if counts[i] != from[i].1.count { let _ = ic_host.set_player_stack_meta(player, from[i].0, from[i].1.bits, counts[i], from[i].1.meta) }
+        }
+    }
+    r.kind == 0
+}
+
+fn Combat.begin_reload(mut c: Combat, now: u64, player: u32, a: ic_host.Aim) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let counts: Vec<u32> = []
+    for f in c.ammo_of(player, c.rules.held(player.to_u64()).gun.to_u64()) { counts.push(f.1.count) }
+    let r = c.rules.start_reload(player.to_u64(), now.to_i64(), counts)
+    if r.message.len() > 0 { ic_host.say_bar(player, r.message) }
+    if r.started {
+        ic_host.sound(ic_host.hash_of("indcomplex:reload"), a.dim, a.eye, 0.9, 1.0)
+        tell_news(player, .Reload { ticks: r.ticks.to_u16() })
+    }
+}
+
+pub fn Combat.tick(mut c: Combat, now: u64, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    c.look_for_kills(now)
+    for i in 0..c.shooters.len() {
+        let s = c.shooters[i]
+        if c.mounted.contains(s.player) { continue }
+        c.shooters[i].pulled = false
+        c.shooters[i].reload = false
+        c.shooters[i].throw = false
+        let me = s.player.to_u64()
+        if !(s.down || s.pulled || s.reload || s.throw || c.rules.reloading(me)) { continue }
+        let .Some(a) = ic_host.aim(s.player) else { continue }
+        let st = ic_host.player_stack_get(s.player, a.slot)
+        let held = if a.alive { held_gun(c.guns, st, a.slot, a.creative) } else { ic_fight.HeldGun.empty() }
+        c.rules.set_held(me, held)
+        if a.alive && held.gun < 0 && st.count > 0 { c.use_tool(now, s, a, st, who, players) }
+        if c.step_reload(now, s.player, a, st) || held.gun < 0 { continue }
+        if s.reload {
+            c.begin_reload(now, s.player, a)
+        } else if s.pulled || (s.down && c.rules.t.guns[held.gun.to_u64()].auto) {
+            // A reload that ended in this very tick wrote a new magazine to the item.
+            let fresh = ic_host.player_stack_get(s.player, a.slot)
+            c.shoot(now, s.player, a, fresh, s.aim, who, players)
+        }
+    }
+    c.wear_all(now, who, players)
+    c.fly_all(now, who, players)
+    c.rules.minigun_tick(now.to_i64())
+    if now % 4 == 0 { for player in players {
+        // a minigun is heavy, and heavier while it spins
+        let slot = ic_host.selected_slot(player)
+        if !is_item(ic_host.player_stack_get(player, slot).bits, item_hash("minigun")) { continue }
+        let spins = c.rules.players[c.rules.player_slot(player.to_u64())].spin > 0
+        ic_host.effect_of(player, "minecraft:slowness", 6, if spins { 2 } else { 1 }, false)
+    } }
+}
+
+/// The one way to hurt somebody from inside the tick. A hit on a player lands after it, see `Blow`; `player` is 0 for
+/// anything else.
+fn Combat.strike(mut c: Combat, target: u64, player: u32, kind: str, amount: f32, by: u32, from: From) needs { marrow.WorldWrite } {
+    c.struck = true
+    if player == 0 { ic_host.hurt(target, kind, amount, by) } else { c.blows.push(Blow { player: player, kind: kind.clone(), amount: amount, from: from.clone(), by: by }) }
+}
+
+fn fight_tick(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.combat.seek(g.clock, players)
+    g.combat.tick(g.clock, who, players)
+    launchers_tick(mut g, who, players)
+    g.combat.fly_drones(g.clock, who, players)
+    drones_blown(mut g)
+    if g.clock % 20 == 0 && g.combat.posts.all.len() + g.combat.drones.all.len() > 0 || g.combat.in_reach(who) { claims_read(mut g) }
+    g.combat.guard(g.folk, g.camp.war, g.clock, who, players)
+    g.combat.fixtures.tick(g.clock)
+    g.combat.cameras(g.folk, g.camp.war, g.clock, players)
+    for t in std.mem.replace(mut g.combat.fixtures.tripped, []) { raise_alarm(mut g, t.at, t.player, t.radius, true, t.stars, t.why) }
+    for (player, stars) in std.mem.replace(mut g.combat.crimes, []) { wanted_for(mut g, player, stars, 0, if stars > 2 { "your sentry shot police or a guard" } else { "your sentry shot a civilian" }) }
+    police_tick(mut g, who, players)
+    guards_tick(mut g, who, players)
+    g.combat.show_drones(mut g.scene)
+    g.combat.show_fixtures(g.clock, mut g.scene)
+    g.combat.posts.show(mut g.scene)
+    towns_fall(mut g)
+    for b in std.mem.take(mut g.combat.blows) { g.desk.blows.push(b.clone()) }
+    while g.combat.broken.len() > 0 {
+        let ev = g.combat.broken.pop() ?? return
+        let _ = g.break_block(ev)
+    }
+    // Plants shut down when something goes off in them, and what is blown out of a mine grows back.
+    for (dim, at, power) in std.mem.replace(mut g.combat.bangs, []) { plant_shaken(mut g, dim, at.x, at.y, at.z, power) }
+}
+
+/// Grenades leave the hand in the next tick; what belongs to the suit works at once.
+fn fight_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let player = ev.player_id
+    if is_item(ev.item_hash, item_hash("frag_grenade")) {
+        g.combat.shooters[g.combat.shooter(player)].throw = true
+        return true
+    }
+    let .Some(a) = ic_host.aim(player) else { return false }
+    let st = ic_host.player_stack_get(player, a.slot)
+    if a.alive && st.count > 0 && is_item(st.bits, item_hash("target_designator")) {
+        mark_target(player, a, st, ic_fight.view_vector(g.combat.rules.t.mth, a.pitch, a.yaw))
+        return true
+    }
+    if a.alive && st.count > 0 && guard_item(mut g, ev, a.slot, st) { return true }
+    // a plane is thrown, the others are put on the block
+    if a.alive && ev.face != ic_host.FACE_AIR && drone_kind(st.bits) is .Some(k) && k != .Uav && no_place_for(g, player, ic_people.block(ev.dim, ev.x, ev.y, ev.z)) {
+        ic_host.say_bar(player, "You can't deploy a drone here")
+        return true
+    }
+    st.count > 0 && a.alive && (g.combat.use_drone(player, a, st) || g.combat.use_gear(player, a, st))
+}
+
+fn fight_save(g: Game) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(ic_fight.SAVE_VERSION).finish()
+    // Room for all at once: growing step by step copies it again and again.
+    out.reserve(20_000 + g.combat.posts.all.len() * 200)
+    g.combat.rules.save(mut out)
+    g.combat.posts.save(mut out)
+    g.combat.drones.save(mut out)
+    g.combat.fixtures.save(mut out)
+    bind.Pack.pack(g.combat.launchers, mut out.items)
+    g.combat.police.save(mut out)
+    g.combat.guards.save(g.clock.to_i64(), mut out)
+    out
+}
+
+fn Combat.read(mut c: Combat, now: i64, bytes: [u8]) fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader(bytes)?
+    c.rules.load(bytes, mut r)?
+    c.posts.load(bytes, mut r)?
+    c.drones.load(bytes, mut r)?
+    c.fixtures.load(bytes, mut r)?
+    c.launchers = bind.Pack.unpack(bytes, mut r)?
+    c.police.load(bytes, mut r)?
+    c.guards.load(now, bytes, mut r)?
+    bind.finished(bytes, r)?
+}
+
+fn fight_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let saved = ic_core.SaveReader.new(move data, ic_fight.SAVE_VERSION)?
+    let raw = saved.rest()
+    let before = fight_save(g)
+    let now = g.clock.to_i64()
+    try { g.combat.read(now, raw)? } catch { _ => {
+        // Half of a damaged save may be in the game by now: back to how it was.
+        try { g.combat.read(now, before[2..])? } catch { _ => {} }
+        fail .Short
+    } }
+}

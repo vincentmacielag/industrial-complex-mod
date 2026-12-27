@@ -1,0 +1,527 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The display stand, and what moves in the two desktop CNC machines; all that stands still in those is a model of its own.
+// Their work piece changes while it is looked at, so its shape is built here from the cut itself. Sizes are the original's,
+// in pixels: 16 to a block, the front at +z.
+
+const PX: f32 = 0.0625f32
+const BENCH_KEY: u64 = 0x60_0000_0000u64
+/// As far as their housings are seen.
+const BENCH_REACH: f64 = 40.0
+
+const CHUCK_X: f32 = 6.6f32
+const AXIS: f32 = 8.0f32
+const LATHE_END: f32 = 14.6f32
+const TABLE_Y: f32 = 3.4f32
+const MILL_X0: f32 = 2.6f32
+const MILL_X1: f32 = 13.4f32
+const MILL_Z0: f32 = 4.2f32
+const MILL_Z1: f32 = 12.6f32
+
+/// The middle colors of the original's textures; a shape says which by number.
+const PAINTS: [u32; 7] = [0x32353AFFu32, 0x3F3F42FFu32, 0xC2C7CEFFu32, 0xBFC3C8FFu32, 0x2C61AEFFu32, 0x898F98FFu32, 0x133F38FFu32]
+const DARK: u16 = 0u16
+const IRON: u16 = 1u16
+const CHROME: u16 = 2u16
+const PALE: u16 = 3u16
+const BLUE: u16 = 4u16
+const STEEL: u16 = 5u16
+const GLOW: u16 = 6u16
+/// From here on: grey from black to white, which a piece is tinted with.
+const GREYS: u16 = 64u16
+
+const LATHE_SIDES: u64 = 26
+
+@derive(Copy, Eq)
+pub enum BenchKind { Lathe, Mill, Stand }
+
+/// One of them as it is this moment. `size` is the stock in mm: length and diameter, or x, y and z.
+@derive(Copy)
+pub struct Bench {
+    pub kind: BenchKind
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub size: [f32; 3]
+    /// Where the tool is in the program's own mm, while it runs.
+    pub tool: Option<[f32; 3]>
+    pub tool_radius: f32
+    pub spinning: bool
+    /// The mesh of the piece, 0 for none, and its color.
+    pub piece: u32
+    pub tint: u32
+    pub now: f64
+}
+
+// ---- shapes ----
+
+fn paint(color: u16) -> [u16; 2] {
+    // The middle of its cell in a picture of 64 x 2.
+    if color >= GREYS { [((color - GREYS).to_u32() * 1024u32 + 512u32).to_u16(), 49152u16] } else { [(color.to_u32() * 1024u32 + 512u32).to_u16(), 16384u16] }
+}
+
+/// A grey that makes a tint this bright.
+fn grey(bright: f32) -> u16 { GREYS + (math.clamp01(bright) * 63.0f32 + 0.5f32).to_u16() }
+
+fn bench_pixels() -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(64 * 2 * 4)
+    for i in 0..64u64 {
+        let c = if i < PAINTS.len() { PAINTS[i] } else { 0xFFFFFFFFu32 }
+        for k in 0..4u32 { out.push(((c >> (24u32 - k * 8u32)) & 255u32).to_u8()) }
+    }
+    for i in 0..64u32 {
+        let v = (i * 255u32 / 63u32).to_u8()
+        out.push(v)
+        out.push(v)
+        out.push(v)
+        out.push(255u8)
+    }
+    out
+}
+
+fn empty_shape() -> Geometry { Geometry { verts: [], indices: [] } }
+
+/// Four corners in either turning sense: it always faces the way of its normals.
+fn Geometry.face(mut g: Geometry, p: [[f32; 3]; 4], n: [[f32; 3]; 4], color: u16) {
+    let a: [f32; 3] = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]]
+    let b: [f32; 3] = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]
+    // One side of a ring at the tip of a cone has no length.
+    if a[0] * a[0] + a[1] * a[1] + a[2] * a[2] < 1.0e-12f32 { a = [p[2][0] - p[3][0], p[2][1] - p[3][1], p[2][2] - p[3][2]] }
+    let cross: [f32; 3] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    let ahead = cross[0] * n[0][0] + cross[1] * n[0][1] + cross[2] * n[0][2] >= 0.0f32
+    let first = (g.verts.len() / 32).to_u32()
+    for i in 0..4u64 {
+        let raw: [u8; 32] = [0u8; 32]
+        let (u, v) = mesh.oct_encode_snorm16(n[i][0], n[i][1], n[i][2])
+        let _ = mesh.write_vertex32_le(mut raw, 0, mesh.Vertex32 {
+            pos: p[i], oct_norm_tan: [u, v, 0i16, 32767i16], uv: paint(color), joints: [0u8; 4], weights: [255u8, 0u8, 0u8, 0u8],
+        })
+        for b in raw { g.verts.push(b) }
+    }
+    for i in if ahead { [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] } else { [0u32, 2u32, 1u32, 0u32, 3u32, 2u32] } { g.indices.push(first + i) }
+}
+
+fn Geometry.flat(mut g: Geometry, p: [[f32; 3]; 4], n: [f32; 3], color: u16) { g.face(p, [n, n, n, n], color) }
+
+/// A box from one corner to the other, given in pixels.
+fn Geometry.box(mut g: Geometry, color: u16, a: [f32; 3], b: [f32; 3]) {
+    let l: [f32; 3] = [a[0] * PX, a[1] * PX, a[2] * PX]
+    let h: [f32; 3] = [b[0] * PX, b[1] * PX, b[2] * PX]
+    g.flat([[l[0], l[1], l[2]], [l[0], l[1], h[2]], [l[0], h[1], h[2]], [l[0], h[1], l[2]]], [-1.0f32, 0.0f32, 0.0f32], color)
+    g.flat([[h[0], l[1], l[2]], [h[0], l[1], h[2]], [h[0], h[1], h[2]], [h[0], h[1], l[2]]], [1.0f32, 0.0f32, 0.0f32], color)
+    g.flat([[l[0], l[1], l[2]], [h[0], l[1], l[2]], [h[0], l[1], h[2]], [l[0], l[1], h[2]]], [0.0f32, -1.0f32, 0.0f32], color)
+    g.flat([[l[0], h[1], l[2]], [h[0], h[1], l[2]], [h[0], h[1], h[2]], [l[0], h[1], h[2]]], [0.0f32, 1.0f32, 0.0f32], color)
+    g.flat([[l[0], l[1], l[2]], [h[0], l[1], l[2]], [h[0], h[1], l[2]], [l[0], h[1], l[2]]], [0.0f32, 0.0f32, -1.0f32], color)
+    g.flat([[l[0], l[1], h[2]], [h[0], l[1], h[2]], [h[0], h[1], h[2]], [l[0], h[1], h[2]]], [0.0f32, 0.0f32, 1.0f32], color)
+}
+
+/// The same with x and y or x and z swapped, so that one round shape serves both ways it can lie.
+fn along(lying: bool, a: f32, r: f32, c: f32, s: f32) -> [f32; 3] { if lying { [a, r * c, r * s] } else { [r * c, a, r * s] } }
+
+/// A round bar from `a` to `b` along x (lying) or y, in pixels.
+fn Geometry.bar(mut g: Geometry, color: u16, lying: bool, mid: [f32; 3], a: f32, b: f32, r: f32, sides: u64) {
+    let from: [f32; 3] = if lying { [0.0f32, mid[1] * PX, mid[2] * PX] } else { [mid[0] * PX, 0.0f32, mid[2] * PX] }
+    for i in 0..sides {
+        let (c0, s0) = ring(i, sides)
+        let (c1, s1) = ring(i + 1, sides)
+        let n0 = along(lying, 0.0f32, 1.0f32, c0, s0)
+        let n1 = along(lying, 0.0f32, 1.0f32, c1, s1)
+        let p: [[f32; 3]; 4] = [along(lying, a * PX, r * PX, c0, s0), along(lying, b * PX, r * PX, c0, s0), along(lying, b * PX, r * PX, c1, s1), along(lying, a * PX, r * PX, c1, s1)]
+        for k in 0..4u64 { p[k] = [p[k][0] + from[0], p[k][1] + from[1], p[k][2] + from[2]] }
+        g.face(p, [n0, n0, n1, n1], color)
+        for end in [a, b] {
+            let hub = along(lying, end * PX, 0.0f32, 0.0f32, 0.0f32)
+            let middle: [f32; 3] = [hub[0] + from[0], hub[1] + from[1], hub[2] + from[2]]
+            let (e0, e1) = if end == a { (p[0], p[3]) } else { (p[1], p[2]) }
+            g.flat([e0, e1, middle, middle], along(lying, if end == a { -1.0f32 } else { 1.0f32 }, 0.0f32, 0.0f32, 0.0f32), color)
+        }
+    }
+}
+
+fn ring(i: u64, sides: u64) -> (f32, f32) {
+    let a = i.to_f32() / sides.to_f32() * 6.2831855f32
+    (std.f32.cos(a), std.f32.sin(a))
+}
+
+pub fn lathe_scale(length: f32, diameter: f32) -> f32 { std.f32.min(0.45f32, std.f32.min((LATHE_END - CHUCK_X) / length, 4.3f32 / (diameter * 0.5f32))) }
+
+pub fn mill_scale(size: [f32; 3]) -> f32 { std.f32.min(0.45f32, std.f32.min((MILL_X1 - MILL_X0) / size[0], (MILL_Z1 - MILL_Z0) / size[1])) }
+
+pub fn mill_height_scale(high: f32, s: f32) -> f32 {
+    let up = std.f32.max(s, 2.4f32 / high)
+    if high * up > 6.2f32 { 6.2f32 / high } else { up }
+}
+
+/// A turned piece along +x from its face, `s` pixels to a mm. Only the first `slices` belong to it.
+pub fn turned_piece(outer: [f64], inner: [f64], length: f64, slices: u64, s: f32) -> Geometry {
+    let g = empty_shape()
+    let i: u64 = 0
+    while i < slices {
+        if outer[i] - inner[i] <= 0.01 {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < slices && outer[end] - inner[end] > 0.01 { end += 1 }
+        g.turned_run(outer, inner, length / outer.len().to_f64(), i, end, s)
+        i = end
+    }
+    g
+}
+
+fn Geometry.turned_run(mut g: Geometry, outer: [f64], inner: [f64], thick: f64, from: u64, to: u64, s: f32) {
+    // Points along the outline: both ends, and the middle of each slice; those on a straight line are left out.
+    let points: Vec<[f64; 3]> = [[from.to_f64() * thick, outer[from], inner[from]]]
+    for k in from..to { points.push([(k.to_f64() + 0.5) * thick, outer[k], std.num.min(inner[k], outer[k])]) }
+    points.push([to.to_f64() * thick, outer[to - 1], std.num.min(inner[to - 1], outer[to - 1])])
+    let kept: Vec<[f32; 3]> = []
+    let last: u64 = 0
+    for m in 0..points.len() {
+        let p = points[m]
+        if m > 0 && m + 1 < points.len() {
+            let (q, n) = (points[last], points[m + 1])
+            let t = (p[0] - q[0]) / std.num.max(1.0e-9, n[0] - q[0])
+            if std.f64.abs(p[1] - q[1] - (n[1] - q[1]) * t) <= 0.03 && std.f64.abs(p[2] - q[2] - (n[2] - q[2]) * t) <= 0.03 { continue }
+        }
+        last = m
+        kept.push([p[0].to_f32() * s * PX, p[1].to_f32() * s * PX, p[2].to_f32() * s * PX])
+    }
+    let hollow = 0.02f32 * PX
+    for t in 0..kept.len() - 1 {
+        let (a, b) = (kept[t], kept[t + 1])
+        g.sleeve(kept, t, 1, 1.0f32)
+        if a[2] > hollow || b[2] > hollow { g.sleeve(kept, t, 2, 0.72f32) }
+    }
+    for end in [0u64, kept.len() - 1] {
+        let p = kept[end]
+        for f in 0..LATHE_SIDES {
+            let (c0, s0) = ring(f, LATHE_SIDES)
+            let (c1, s1) = ring(f + 1, LATHE_SIDES)
+            g.flat([along(true, p[0], p[1], c0, s0), along(true, p[0], p[1], c1, s1), along(true, p[0], p[2], c1, s1), along(true, p[0], p[2], c0, s0)],
+                [if end == 0 { -1.0f32 } else { 1.0f32 }, 0.0f32, 0.0f32], grey(1.0f32))
+        }
+    }
+}
+
+/// Which way a stretch of the outline (1) or of the bore (2) looks: along x and away from the axis.
+fn slope(kept: Vec<[f32; 3]>, t: u64, side: u64) -> (f32, f32) {
+    let da = kept[t + 1][0] - kept[t][0]
+    let dr = kept[t + 1][side] - kept[t][side]
+    let len = std.f32.sqrt(da * da + dr * dr)
+    let turn = if side == 1 { 1.0f32 } else { -1.0f32 }
+    if len < 1.0e-7f32 { (0.0f32, turn) } else { (-dr / len * turn, da / len * turn) }
+}
+
+/// The same, rounded off toward the next stretch where the edge between them is not sharp.
+fn soft(kept: Vec<[f32; 3]>, t: u64, side: u64, end: bool) -> (f32, f32) {
+    let (x, r) = slope(kept, t, side)
+    if if end { t + 2 >= kept.len() } else { t == 0 } { return (x, r) }
+    let (ox, away) = slope(kept, if end { t + 1 } else { t - 1 }, side)
+    if x * ox + r * away <= 0.55f32 { return (x, r) }
+    let len = std.f32.sqrt((x + ox) * (x + ox) + (r + away) * (r + away))
+    ((x + ox) / len, (r + away) / len)
+}
+
+fn Geometry.sleeve(mut g: Geometry, kept: Vec<[f32; 3]>, t: u64, side: u64, bright: f32) {
+    let (a, b) = (kept[t], kept[t + 1])
+    let (x0, r0) = soft(kept, t, side, false)
+    let (x1, r1) = soft(kept, t, side, true)
+    for f in 0..LATHE_SIDES {
+        let (c0, s0) = ring(f, LATHE_SIDES)
+        let (c1, s1) = ring(f + 1, LATHE_SIDES)
+        g.face([along(true, a[0], a[side], c0, s0), along(true, b[0], b[side], c0, s0), along(true, b[0], b[side], c1, s1), along(true, a[0], a[side], c1, s1)],
+            [along(true, x0, r0, c0, s0), along(true, x1, r1, c0, s0), along(true, x1, r1, c1, s1), along(true, x0, r0, c1, s1)], grey(bright))
+    }
+}
+
+/// Darker the deeper the cut, so that engraving and pockets are easy to see.
+fn depth_light(depth: f64) -> f32 { (1.0 - 0.52 * (1.0 - std.f64.exp(-depth / 0.45))).to_f32() }
+
+/// A milled plate from its near left corner: x is X, y is up, z is -Y. `top` is 64 x 64 heights in mm.
+pub fn milled(top: [f64], size: [f32; 3], s: f32, up: f32) -> Geometry {
+    let g = empty_shape()
+    let (cx, cy) = (size[0] / 64.0f32 * s * PX, size[1] / 64.0f32 * s * PX)
+    let rise = up * PX
+    let (w, d) = (cx * 64.0f32, cy * 64.0f32)
+    let high = size[2].to_f64()
+    g.flat([[0.0f32, 0.0f32, 0.0f32], [w, 0.0f32, 0.0f32], [w, 0.0f32, -d], [0.0f32, 0.0f32, -d]], [0.0f32, -1.0f32, 0.0f32], grey(0.45f32))
+    for j in 0..64u64 {
+        let front = -(j.to_f32() * cy)
+        let back = -((j + 1).to_f32() * cy)
+        let i: u64 = 0
+        while i < 64 {
+            let h = top[j * 64 + i]
+            let e = i + 1
+            while e < 64 && std.f64.abs(top[j * 64 + e] - h) < 0.02 { e += 1 }
+            if h > 0.01 {
+                let (x0, x1, y) = (i.to_f32() * cx, e.to_f32() * cx, h.to_f32() * rise)
+                g.flat([[x0, y, front], [x1, y, front], [x1, y, back], [x0, y, back]], [0.0f32, 1.0f32, 0.0f32], grey(depth_light(high - h)))
+            }
+            i = e
+        }
+        // Walls, where the cell beside is lower; along a row equal ones are one piece.
+        for side in 0..4u64 {
+            i = 0
+            while i < 64 {
+                let h = top[j * 64 + i]
+                let low = beside(top, i, j, side)
+                let e = i + 1
+                if h <= 0.01 || low >= h - 0.02 {
+                    i = e
+                    continue
+                }
+                if side >= 2 { while e < 64 && std.f64.abs(top[j * 64 + e] - h) < 0.02 && std.f64.abs(beside(top, e, j, side) - low) < 0.02 { e += 1 } }
+                let (x0, x1, y0, y1) = (i.to_f32() * cx, e.to_f32() * cx, low.to_f32() * rise, h.to_f32() * rise)
+                let light = depth_light(high - h) * 0.95f32
+                match side {
+                    0 => g.flat([[x0, y0, front], [x0, y0, back], [x0, y1, back], [x0, y1, front]], [-1.0f32, 0.0f32, 0.0f32], grey(light * 0.8f32)),
+                    1 => g.flat([[x1, y0, front], [x1, y0, back], [x1, y1, back], [x1, y1, front]], [1.0f32, 0.0f32, 0.0f32], grey(light * 0.8f32)),
+                    2 => g.flat([[x0, y0, front], [x1, y0, front], [x1, y1, front], [x0, y1, front]], [0.0f32, 0.0f32, 1.0f32], grey(light * 0.92f32)),
+                    _ => g.flat([[x0, y0, back], [x1, y0, back], [x1, y1, back], [x0, y1, back]], [0.0f32, 0.0f32, -1.0f32], grey(light * 0.7f32)),
+                }
+                i = e
+            }
+        }
+    }
+    g
+}
+
+/// The height of the cell to the left (0), right (1), front (2) or back (3).
+fn beside(top: [f64], i: u64, j: u64, side: u64) -> f64 {
+    match side {
+        0 => if i > 0 { top[j * 64 + i - 1] } else { 0.0 },
+        1 => if i < 63 { top[j * 64 + i + 1] } else { 0.0 },
+        2 => if j > 0 { top[(j - 1) * 64 + i] } else { 0.0 },
+        _ => if j < 63 { top[(j + 1) * 64 + i] } else { 0.0 },
+    }
+}
+
+// ---- the machines ----
+
+const M_CHUCK: u64 = 0
+const M_CARRIAGE: u64 = 1
+const M_SHANK: u64 = 2
+const M_HOLDER: u64 = 3
+const M_BEAM: u64 = 4
+const M_HEAD: u64 = 5
+const M_SPINDLE: u64 = 6
+const M_COLLET: u64 = 7
+const M_TOOL: u64 = 8
+const M_SCREEN: u64 = 9
+const M_PLATE: u64 = 10
+const M_ALL: u64 = 11
+
+/// A box given in pixels of the block, from its corner.
+fn Geometry.on_floor(mut g: Geometry, color: u16, a: [f32; 3], b: [f32; 3]) {
+    g.box(color, [a[0] - 8.0f32, a[1], a[2] - 8.0f32], [b[0] - 8.0f32, b[1], b[2] - 8.0f32])
+}
+
+/// Shapes that stay where they are count from the middle of the block's floor, those that move from their own middle.
+fn bench_shape(which: u64) -> Geometry {
+    let g = empty_shape()
+    match which {
+        0 => {
+            // Around the axis, x from the chuck's front.
+            g.bar(CHROME, true, [0.0f32; 3], -2.1f32, -0.1f32, 3.1f32, 14)
+            g.bar(STEEL, true, [0.0f32; 3], -2.4f32, -1.6f32, 1.2f32, 10)
+            for k in 0..3u64 {
+                let part = empty_shape()
+                part.box(IRON, [-0.1f32, 1.7f32, -0.55f32], [0.7f32, 3.0f32, 0.55f32])
+                g.add(part, rotq(0u8, k.to_f32() * 120.0f32))
+            }
+        },
+        1 => g.box(PALE, [-1.0f32, 12.2f32, -2.0f32], [2.8f32, 13.9f32, 2.0f32]),
+        2 => g.box(STEEL, [0.9f32, 0.0f32, -0.6f32], [2.1f32, 1.0f32, 0.6f32]),
+        3 => {
+            g.box(STEEL, [0.0f32, -0.1f32, -0.6f32], [2.1f32, 1.0f32, 0.6f32])
+            g.box(DARK, [-0.25f32, -0.2f32, -0.45f32], [0.5f32, 0.5f32, 0.45f32])
+        },
+        4 => g.box(BLUE, [-7.0f32, 12.3f32, -1.1f32], [7.0f32, 13.9f32, 1.1f32]),
+        5 => {
+            g.box(PALE, [-1.8f32, 10.0f32, -1.5f32], [1.8f32, 14.0f32, 1.5f32])
+            g.box(DARK, [-1.0f32, 11.0f32, -1.7f32], [1.0f32, 12.0f32, -1.4f32])
+        },
+        6 => g.bar(IRON, false, [0.0f32; 3], 0.0f32, 1.0f32, 0.95f32, 10),
+        7 => g.bar(CHROME, false, [0.0f32; 3], 1.0f32, 1.8f32, 0.6f32, 8),
+        8 => g.bar(CHROME, false, [0.0f32; 3], 0.0f32, 1.0f32, 1.0f32, 8),
+        // Its panel ends at 16, but tools/mesh/geo.py makes the boxes of a thing up to 0.06 bigger.
+        9 => g.on_floor(GLOW, [9.3f32, 0.7f32, 15.9f32], [14.9f32, 2.9f32, 16.08f32]),
+        _ => g.on_floor(CHROME, [3.5f32, 1.0f32, 13.2f32], [12.5f32, 3.6f32, 14.4f32]),
+    }
+    g
+}
+
+/// Adds a turned copy of another shape.
+fn Geometry.add(mut g: Geometry, other: Geometry, turn: anim.Quat) {
+    let first = (g.verts.len() / 32).to_u32()
+    for i in 0..other.verts.len() / 32 {
+        let at = g.verts.len()
+        for k in 0..32u64 { g.verts.push(other.verts[i * 32 + k]) }
+        let p = qrot(turn, f32_at(other.verts, i * 32), f32_at(other.verts, i * 32 + 4), f32_at(other.verts, i * 32 + 8))
+        for k in 0..3u64 { std.bytes.store_u32_le_slice(mut g.verts, at + k * 4, p[k].to_bits()) }
+    }
+    // Only for shapes with flat sides: each gets the normal of its turned corners.
+    for q in 0..other.verts.len() / 128 {
+        let i0 = other.indices[q * 6].to_u64()
+        let i1 = other.indices[q * 6 + 1].to_u64()
+        let i2 = other.indices[q * 6 + 2].to_u64()
+        let n = flat_normal(g.verts, first.to_u64() + i0, first.to_u64() + i1, first.to_u64() + i2)
+        let (u, v) = mesh.oct_encode_snorm16(n[0], n[1], n[2])
+        for k in 0..4u64 {
+            let at = (first.to_u64() + q * 4 + k) * 32
+            std.bytes.store_u16_le_slice(mut g.verts, at + 12, (u.to_i32() & 65535).to_u16())
+            std.bytes.store_u16_le_slice(mut g.verts, at + 14, (v.to_i32() & 65535).to_u16())
+        }
+    }
+    for i in other.indices { g.indices.push(first + i) }
+}
+
+fn point_at(verts: [u8], i: u64) -> [f32; 3] { vec3_at(verts, i * 32) }
+
+fn flat_normal(verts: [u8], i: u64, j: u64, k: u64) -> [f32; 3] {
+    let (p, q, r) = (point_at(verts, i), point_at(verts, j), point_at(verts, k))
+    let a: [f32; 3] = [q[0] - p[0], q[1] - p[1], q[2] - p[2]]
+    let b: [f32; 3] = [r[0] - p[0], r[1] - p[1], r[2] - p[2]]
+    let n: [f32; 3] = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    let len = std.f32.max(1.0e-12f32, std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]))
+    [n[0] / len, n[1] / len, n[2] / len]
+}
+
+fn hold(v: f32, low: f32, high: f32) -> f32 { std.f32.max(low, std.f32.min(v, high)) }
+
+/// The tip of the tool in pixels of the machine, or where it is parked.
+pub fn Bench.tip(b: Bench) -> [f32; 3] {
+    let .Some(t) = b.tool else { return if b.kind == .Lathe { [13.0f32, 11.6f32, AXIS] } else { [8.0f32, 10.6f32, 8.0f32] } }
+    if b.kind == .Lathe {
+        let s = lathe_scale(b.size[0], b.size[1])
+        let face = CHUCK_X + b.size[0] * s
+        return [hold(face + t[2] * s, 2.2f32, 15.0f32), hold(AXIS + t[0] * s, AXIS, 12.2f32), AXIS]
+    }
+    let s = mill_scale(b.size)
+    let up = mill_height_scale(b.size[2], s)
+    let left = (MILL_X0 + MILL_X1) * 0.5f32 - b.size[0] * s * 0.5f32
+    let front = (MILL_Z0 + MILL_Z1) * 0.5f32 + b.size[1] * s * 0.5f32
+    [hold(left + t[0] * s, 1.8f32, 14.2f32), hold(TABLE_Y + (b.size[2] + t[2]) * up, TABLE_Y, 10.6f32), hold(front - t[1] * s, 2.4f32, 13.6f32)]
+}
+
+fn Bench.turn(b: Bench) -> anim.Quat { rotq(1u8, 180.0f32 - b.face.to_f32() * 90.0f32) }
+
+/// A place in pixels of the machine as a place in the world.
+pub fn Bench.in_world(b: Bench, p: [f32; 3]) -> (f64, f64, f64) {
+    let at = qrot(b.turn(), (p[0] - 8.0f32) * PX, p[1] * PX, (p[2] - 8.0f32) * PX)
+    (b.x.to_f64() + 0.5 + at[0].to_f64(), b.y.to_f64() + at[1].to_f64(), b.z.to_f64() + 0.5 + at[2].to_f64())
+}
+
+/// Which way text on its front has to be turned.
+pub fn Bench.front(b: Bench) -> [f32; 4] {
+    let q = b.turn()
+    [q.x, q.y, q.z, q.w]
+}
+
+/// Whether the machines are uploaded, before which no piece can be.
+pub fn Draw.has_benches(draw: Draw) -> bool { draw.bench_picture != 0u32 }
+
+/// Uploads a piece, in place of the last one under this key.
+pub fn Draw.piece(mut draw: Draw, key: u64, shape: Geometry) -> u32 needs { marrow.Gpu } {
+    if draw.bench_picture == 0u32 { return 0u32 }
+    draw.upload(BENCH_KEY + M_ALL + key, shape, draw.bench_picture)
+}
+
+/// The picture of the colors above, uploaded when it is first needed.
+fn Draw.paint_box(mut draw: Draw) -> bool needs { marrow.Gpu } {
+    if draw.bench_picture == 0u32 { draw.bench_picture = marrow.Gpu.texture_upload_rgba8(64u32, 2u32, bench_pixels(), 0u32) }
+    draw.bench_picture != 0u32
+}
+
+/// Draws what is near enough. The first call uploads the machines.
+pub fn Draw.benches(mut draw: Draw, all: Vec<Bench>) needs { marrow.Gpu, marrow.WorldRead } {
+    if all.len() == 0 { return }
+    if !draw.paint_box() { return }
+    if draw.bench_meshes.len() == 0 {
+        for i in 0..M_ALL { draw.bench_meshes.push(draw.upload(BENCH_KEY + i, bench_shape(i), draw.bench_picture)) }
+    }
+    let camera = marrow.Gpu.camera_pose()
+    for b in all {
+        let (dx, dy, dz) = (b.x.to_f64() + 0.5 - camera.x, b.y.to_f64() + 0.5 - camera.y, b.z.to_f64() + 0.5 - camera.z)
+        if dx * dx + dy * dy + dz * dz > BENCH_REACH * BENCH_REACH { continue }
+        let (here, sky) = marrow.WorldRead.light_at(camera.dim, b.x, b.y, b.z)
+        let (over, sky_over) = marrow.WorldRead.light_at(camera.dim, b.x, b.y + 1, b.z)
+        let p = Pencil { at: [dx.to_f32(), dy.to_f32() - 0.5f32, dz.to_f32()], q: b.turn(),
+            light: [marrow.pack_mesh_light(std.num.max(here, over)), marrow.pack_mesh_light(std.num.max(sky, sky_over))] }
+        draw.bench(b, p)
+    }
+}
+
+/// Where a machine stands, how it is turned, and its light.
+@derive(Copy)
+struct Pencil { at: [f32; 3], q: anim.Quat, light: [u8; 2] }
+
+/// Draws one mesh at a place in pixels of the machine, turned and stretched.
+fn Pencil.draw(p: Pencil, id: u32, at: [f32; 3], turn: anim.Quat, size: [f32; 3], tint: u32, flags: u16) needs { marrow.Gpu } {
+    if id == 0u32 { return }
+    let off = qrot(p.q, (at[0] - 8.0f32) * PX, at[1] * PX, (at[2] - 8.0f32) * PX)
+    let q = fqmul(p.q, turn)
+    marrow.Gpu.mesh_draw_instanced(id, [marrow.MeshInstance {
+        rel_pos_sx: [p.at[0] + off[0], p.at[1] + off[1], p.at[2] + off[2], size[0]], quat: [q.x, q.y, q.z, q.w], scale_yz: [size[1], size[2]],
+        uv_rect: tile_rect(0u16), rgba_le: marrow.pack_rgba_le(tint), light_mat: [p.light[0], p.light[1], 0u8, 255u8],
+        meta: [0u16, 0u16, marrow.MESH_FLAG_WORLD_LIT | flags, 0u16],
+    }])
+}
+
+const WHITE: u32 = 0xFFFFFFFFu32
+const WHOLE: [f32; 3] = [1.0f32, 1.0f32, 1.0f32]
+
+priv fn Draw.bench(draw: Draw, b: Bench, p: Pencil) needs { marrow.Gpu } {
+    let still = anim.quat_identity()
+    let floor: [f32; 3] = [8.0f32, 0.0f32, 8.0f32]
+    let turned = (b.now - std.f64.floor(b.now / 3600.0) * 3600.0) * 20.0
+    if b.kind == .Stand {
+        p.draw(draw.bench_meshes[M_PLATE], floor, still, WHOLE, WHITE, 0u16)
+        let spin = rotq(1u8, (turned * 1.2 - std.f64.floor(turned * 1.2 / 360.0) * 360.0).to_f32())
+        if b.size[2] == 0.0f32 {
+            // A turned piece stands on its cut end.
+            p.draw(b.piece, [8.0f32, 5.0f32 + b.size[0] * stand_scale(b.size), 8.0f32], fqmul(spin, rotq(2u8, -90.0f32)), WHOLE, b.tint, 0u16)
+            return
+        }
+        let s = stand_scale(b.size)
+        let deep = b.size[1] * s
+        let tilt = fqmul(spin, rotq(0u8, 38.0f32))
+        let off = qrot(tilt, -b.size[0] * s * 0.5f32, 0.0f32, deep * 0.5f32)
+        p.draw(b.piece, [8.0f32 + off[0], 5.2f32 + deep * 0.5f32 * 0.61566f32 + off[1], 8.0f32 + off[2]], tilt, WHOLE, b.tint, 0u16)
+        return
+    }
+    let t = b.tip()
+    p.draw(draw.bench_meshes[M_SCREEN], floor, still, WHOLE, WHITE, marrow.MESH_FLAG_UNSHADED)
+    if b.kind == .Lathe {
+        let round = (turned * 28.0 - std.f64.floor(turned * 28.0 / 360.0) * 360.0).to_f32()
+        let spin = rotq(0u8, if b.spinning { round } else { 20.0f32 })
+        p.draw(draw.bench_meshes[M_CHUCK], [CHUCK_X, AXIS, AXIS], spin, WHOLE, WHITE, 0u16)
+        p.draw(b.piece, [CHUCK_X + b.size[0] * lathe_scale(b.size[0], b.size[1]), AXIS, AXIS], fqmul(spin, rotq(1u8, 180.0f32)), WHOLE, b.tint, 0u16)
+        p.draw(draw.bench_meshes[M_CARRIAGE], [t[0], 0.0f32, AXIS], still, WHOLE, WHITE, 0u16)
+        p.draw(draw.bench_meshes[M_SHANK], t, still, [1.0f32, 12.3f32 - t[1], 1.0f32], WHITE, 0u16)
+        p.draw(draw.bench_meshes[M_HOLDER], t, still, WHOLE, WHITE, 0u16)
+    } else {
+        let s = mill_scale(b.size)
+        p.draw(b.piece, [(MILL_X0 + MILL_X1) * 0.5f32 - b.size[0] * s * 0.5f32, TABLE_Y, (MILL_Z0 + MILL_Z1) * 0.5f32 + b.size[1] * s * 0.5f32], still, WHOLE, b.tint, 0u16)
+        p.draw(draw.bench_meshes[M_BEAM], [8.0f32, 0.0f32, t[2]], still, WHOLE, WHITE, 0u16)
+        p.draw(draw.bench_meshes[M_HEAD], [t[0], 0.0f32, t[2]], still, WHOLE, WHITE, 0u16)
+        let low = t[1] + 1.8f32
+        if low < 12.2f32 { p.draw(draw.bench_meshes[M_SPINDLE], [t[0], low, t[2]], still, [1.0f32, 12.2f32 - low, 1.0f32], WHITE, 0u16) }
+        p.draw(draw.bench_meshes[M_COLLET], t, still, WHOLE, WHITE, 0u16)
+        let r = if b.tool is .Some(_) { std.f32.max(0.22f32, b.tool_radius * s) } else { 0.3f32 }
+        p.draw(draw.bench_meshes[M_TOOL], t, still, [r, 1.0f32, r], WHITE, 0u16)
+    }
+}
+
+/// Pixels to a mm for a piece on a stand. `size` is length and largest diameter, or x, y and z.
+pub fn stand_scale(size: [f32; 3]) -> f32 {
+    if size[2] == 0.0f32 { return std.f32.min(11.0f32 / size[0], 8.58f32 / size[1]) }
+    std.f32.min(13.0f32 / size[0], 9.36f32 / size[1])
+}
+
+/// The same for the height of a milled plate.
+pub fn stand_height_scale(size: [f32; 3]) -> f32 {
+    let up = std.f32.max(stand_scale(size), 2.4f32 / size[2])
+    if size[2] * up > 5.85f32 { 5.85f32 / size[2] } else { up }
+}

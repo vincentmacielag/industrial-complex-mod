@@ -1,0 +1,345 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, bind.Pack)
+pub struct TravelPending {
+    pub player: u64
+    pub dim: i64
+    pub back: bool
+    pub ticks: i64
+    pub sx: f64
+    pub sy: f64
+    pub sz: f64
+}
+
+@derive(Copy, bind.Pack)
+pub struct TravelMark {
+    pub player: u64
+    pub dim: i64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f64
+    pub pitch: f64
+}
+
+@derive(bind.Pack)
+pub struct CalmMove {
+    pub player: u64
+    pub dim: i64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f64
+    pub pitch: f64
+    pub deadline: i64
+}
+
+@derive(bind.Pack)
+pub struct TravelState {
+    pub pending: Vec<TravelPending>
+    pub marks: Vec<TravelMark>
+    pub cooldowns: Vec<CooldownEntry>
+    pub calms: Vec<CalmMove>
+}
+
+pub fn TravelState.new() -> TravelState {
+    TravelState { pending: [], marks: [], cooldowns: [], calms: [] }
+}
+
+pub struct TravelStart {
+    pub started: bool
+    pub message: str
+    pub actionbar: str
+}
+
+fn travel_pending_slot(realm: Realm, player: u64) -> i64 {
+    for index in 0..realm.travel.pending.len() {
+        if realm.travel.pending[index].player == player { return index.to_i64() }
+    }
+    -1
+}
+
+fn travel_mark_slot(realm: Realm, player: u64) -> i64 {
+    for index in 0..realm.travel.marks.len() {
+        if realm.travel.marks[index].player == player { return index.to_i64() }
+    }
+    -1
+}
+
+fn travel_cool_slot(realm: Realm, player: u64) -> i64 {
+    for index in 0..realm.travel.cooldowns.len() {
+        if realm.travel.cooldowns[index].player == player
+            && realm.travel.cooldowns[index].action == "travel" {
+            return index.to_i64()
+        }
+    }
+    -1
+}
+
+fn travel_cool_until(realm: Realm, player: u64) -> i64 {
+    let slot = travel_cool_slot(realm, player)
+    if slot >= 0 { realm.travel.cooldowns[slot.to_u64()].until } else { -1 }
+}
+
+fn travel_set_cool(mut realm: Realm, player: u64, until: i64) {
+    let slot = travel_cool_slot(realm, player)
+    if slot >= 0 {
+        realm.travel.cooldowns[slot.to_u64()].until = until
+    } else {
+        realm.travel.cooldowns.push(CooldownEntry { player: player, action: "travel", until: until })
+    }
+}
+
+@derive(Copy)
+pub struct TravelStartState {
+    pub back: bool
+    pub wanted: bool
+    pub in_vehicle: bool
+}
+
+pub fn Realm.travel_start(mut realm: Realm, tables: Tables, player: u64, now: i64,
+    state: TravelStartState, sx: f64, sy: f64, sz: f64, dim: i64) -> TravelStart {
+    let refused = TravelStart { started: false, message: "", actionbar: "" }
+    let back = state.back
+    if travel_pending_slot(realm, player) >= 0 {
+        refused.message = "Already travelling. Stand still."
+        return refused
+    }
+    if state.wanted {
+        refused.message = "Can't fast travel while wanted."
+        return refused
+    }
+    if state.in_vehicle {
+        refused.message = "Get out of the vehicle first."
+        return refused
+    }
+    if back && travel_mark_slot(realm, player) < 0 {
+        refused.message = "Nowhere to go back to: use /spawn first."
+        return refused
+    }
+    let cool = travel_cool_until(realm, player)
+    if !back && cool > now {
+        let secs = (cool - now + 19) / 20
+        refused.message = "Fast travel cooling down: ${secs} s left."
+        return refused
+    }
+    let countdown = rule_int(tables, "travel_countdown", 100)
+    realm.travel.pending.push(TravelPending {
+        player: player, dim: dim, back: back, ticks: countdown, sx: sx, sy: sy, sz: sz,
+    })
+    TravelStart {
+        started: true, message: "",
+        actionbar: "Travelling in ${countdown / 20} s. Stand still...",
+    }
+}
+
+pub struct TravelTickOutcome {
+    pub active: bool
+    pub cancelled: bool
+    pub complete: bool
+    pub message: str
+    pub system: str
+    pub dest_dim: i64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f64
+    pub pitch: f64
+    pub to_spawn: bool
+    pub save_mark: bool
+}
+
+fn empty_travel_tick() -> TravelTickOutcome {
+    TravelTickOutcome {
+        active: false, cancelled: false, complete: false, message: "", system: "",
+        dest_dim: 0, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, to_spawn: false,
+        save_mark: false,
+    }
+}
+
+@derive(Copy)
+pub struct TravelTickState {
+    pub alive: bool
+    pub wanted: bool
+    pub in_vehicle: bool
+}
+
+pub fn Realm.travel_tick(mut realm: Realm, tables: Tables, player: u64, now: i64,
+    state: TravelTickState, dim: i64, x: f64, y: f64, z: f64, yaw: f64, pitch: f64,
+    town_x: i64, town_z: i64, plaza_y: f64) -> TravelTickOutcome {
+    let out = empty_travel_tick()
+    let slot = travel_pending_slot(realm, player)
+    if slot < 0 { return out }
+    let index = slot.to_u64()
+    let pending = realm.travel.pending[index]
+    if !state.alive {
+        realm.travel.pending = realm.travel.pending.filter { entry => entry.player != player }
+        return out
+    }
+    let dx = x - pending.sx
+    let dy = y - pending.sy
+    let dz = z - pending.sz
+    let limit = rule_num(tables, "travel_move_limit", 1.0)
+    let moved = dim != pending.dim || ic_core.sqrt(dx * dx + dy * dy + dz * dz) > limit
+    if moved {
+        realm.travel.pending = realm.travel.pending.filter { entry => entry.player != player }
+        out.cancelled = true
+        out.message = "Travel cancelled: you moved."
+        out.system = "Travel cancelled: you moved."
+        return out
+    }
+    if state.wanted {
+        realm.travel.pending = realm.travel.pending.filter { entry => entry.player != player }
+        out.cancelled = true
+        out.message = "Travel cancelled: you are wanted."
+        out.system = "Travel cancelled: you are wanted."
+        return out
+    }
+    if state.in_vehicle {
+        realm.travel.pending = realm.travel.pending.filter { entry => entry.player != player }
+        out.cancelled = true
+        out.message = "Travel cancelled: you got in a vehicle."
+        out.system = "Travel cancelled: you got in a vehicle."
+        return out
+    }
+    realm.travel.pending[index].ticks -= 1
+    let left = realm.travel.pending[index].ticks
+    if left > 0 {
+        out.active = true
+        if left % 20 == 0 {
+            out.message = "Travelling in ${left / 20} s. Stand still..."
+        }
+        return out
+    }
+    realm.travel.pending = realm.travel.pending.filter { entry => entry.player != player }
+    let cooldown = rule_int(tables, "travel_cooldown", 1200)
+    travel_set_cool(mut realm, player, now + cooldown)
+    out.complete = true
+    if pending.back {
+        let mark_slot = travel_mark_slot(realm, player)
+        if mark_slot < 0 { return out }
+        let mark = realm.travel.marks[mark_slot.to_u64()]
+        realm.travel.marks = realm.travel.marks.filter { entry => entry.player != player }
+        out.dest_dim = mark.dim
+        out.x = mark.x
+        out.y = mark.y
+        out.z = mark.z
+        out.yaw = mark.yaw
+        out.pitch = mark.pitch
+        out.message = "Back where you were."
+        let mark_x = mark.x.to_i64()
+        let mark_y = mark.y.to_i64()
+        let mark_z = mark.z.to_i64()
+        out.system = "Back where you were: ${mark_x}, ${mark_y}, ${mark_z}"
+    } else {
+        let mark_slot = travel_mark_slot(realm, player)
+        let fresh = TravelMark {
+            player: player, dim: dim, x: x, y: y, z: z, yaw: yaw, pitch: pitch,
+        }
+        if mark_slot >= 0 {
+            realm.travel.marks[mark_slot.to_u64()] = fresh
+        } else {
+            realm.travel.marks.push(fresh)
+        }
+        out.to_spawn = true
+        out.save_mark = true
+        out.dest_dim = 0
+        out.x = town_x.to_f64() + 0.5
+        out.y = plaza_y
+        out.z = town_z.to_f64() + 10.5
+        out.yaw = 180.0
+        out.pitch = 0.0
+        out.message = "Welcome to the Industrial Exchange. /back returns you."
+        out.system = "Welcome to the Industrial Exchange. /back returns you to where you left."
+    }
+    out
+}
+
+pub fn Realm.travel_hurt(mut realm: Realm, player: u64) -> str {
+    let slot = travel_pending_slot(realm, player)
+    if slot < 0 { return "" }
+    realm.travel.pending = realm.travel.pending.filter { entry => entry.player != player }
+    "Travel cancelled: you took damage."
+}
+
+pub fn Realm.travel_logout(mut realm: Realm, player: u64) {
+    realm.travel.pending = realm.travel.pending.filter { entry => entry.player != player }
+    realm.travel.marks = realm.travel.marks.filter { entry => entry.player != player }
+    realm.travel.cooldowns = realm.travel.cooldowns.filter { entry => entry.player != player }
+}
+
+pub struct CalmOutcome {
+    pub waiting: bool
+    pub message: str
+}
+
+fn calm_slot(realm: Realm, player: u64) -> i64 {
+    for index in 0..realm.travel.calms.len() {
+        if realm.travel.calms[index].player == player { return index.to_i64() }
+    }
+    -1
+}
+
+pub fn Realm.calm_move(mut realm: Realm, tables: Tables, player: u64, dim: i64, x: f64, y: f64,
+    z: f64, yaw: f64, pitch: f64, now: i64, ready: bool) -> CalmOutcome {
+    realm.travel.calms = realm.travel.calms.filter { entry => entry.player != player }
+    if ready {
+        return CalmOutcome { waiting: false, message: "" }
+    }
+    let deadline = now + rule_int(tables, "calm_teleport_deadline", 400)
+    realm.travel.calms.push(CalmMove {
+        player: player, dim: dim, x: x, y: y, z: z, yaw: yaw, pitch: pitch, deadline: deadline,
+    })
+    let block_x = std.f64.floor(x).to_i64()
+    let block_z = std.f64.floor(z).to_i64()
+    CalmOutcome { waiting: true, message: "Travelling to ${block_x} ${block_z} ..." }
+}
+
+pub fn Realm.calm_clear(mut realm: Realm, player: u64) {
+    realm.travel.calms = realm.travel.calms.filter { entry => entry.player != player }
+}
+
+@derive(Copy)
+pub struct CalmTick {
+    pub active: bool
+    pub moved: bool
+    pub dim: i64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f64
+    pub pitch: f64
+}
+
+@derive(Copy)
+pub struct CalmTickState {
+    pub alive: bool
+    pub ready: bool
+}
+
+pub fn Realm.calm_tick(mut realm: Realm, player: u64, now: i64, state: CalmTickState) -> CalmTick {
+    let out = CalmTick {
+        active: false, moved: false, dim: 0, x: 0.0, y: 0.0, z: 0.0,
+        yaw: 0.0, pitch: 0.0,
+    }
+    let slot = calm_slot(realm, player)
+    if slot < 0 { return out }
+    if !state.alive {
+        realm.calm_clear(player)
+        return out
+    }
+    let move_entry = realm.travel.calms[slot.to_u64()].clone()
+    if state.ready || now >= move_entry.deadline {
+        realm.calm_clear(player)
+        out.moved = true
+        out.dim = move_entry.dim
+        out.x = move_entry.x
+        out.y = move_entry.y
+        out.z = move_entry.z
+        out.yaw = move_entry.yaw
+        out.pitch = move_entry.pitch
+        return out
+    }
+    out.active = true
+    out
+}

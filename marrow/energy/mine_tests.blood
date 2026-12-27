@@ -1,0 +1,248 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const ANN: str = "p:7"
+
+fn mines() -> Mines needs { std.sys.Fs } {
+    let texts: Map<str, str> = Map.new()
+    for f in MINE_FILES { texts.insert(f.clone(), read("data/$f")) }
+    Mines.new(MineTables.load_text({ rel => texts.lookup_str(rel) ?? "" }))
+}
+
+fn mines_saved(m: Mines) -> Vec<u8> {
+    let out: Vec<u8> = []
+    m.save(mut out)
+    out
+}
+
+/// The same mines out of their save.
+fn again(m: Mines) -> Mines needs { std.sys.Fs } fails { std.Malformed, bind.TooLarge } {
+    let raw = mines_saved(m)
+    let bytes: [u8] = raw
+    let r = bind.reader(bytes)?
+    let back = mines()
+    back.load(bytes, mut r)?
+    bind.finished(bytes, r)?
+    back
+}
+
+fn staff() -> ic_people.Tables needs { std.sys.Fs } { ic_people.Tables.load() }
+
+fn rich(mut m: Mines, has: i64) { m.purses.insert(ANN.clone(), Purse { has: has, here: true }) }
+
+/// Steps through whole days of work.
+fn work(mut m: Mines, t: ic_people.Tables, from: i64, days: i64) -> i64 {
+    let now = from
+    for _i in 0..days * DAY / MINE_STEP {
+        now += MINE_STEP
+        m.step(t, now)
+    }
+    now
+}
+
+test "all twenty mines with their plots are there" {
+    provide { std.sys.SystemFs } {
+        let m = mines()
+        assert m.t.mines.len() == 20 && m.t.pads.len() == 70 && m.t.tools.len() == 10
+        for q in m.t.mines {
+            assert !q.ores.is_empty() && q.quarry == (q.rare == "")
+            for o in q.ores { assert m.list_price(o.0) > 0 && o.1 > 0 }
+        }
+        // The pads worked out from the original's plan are the claims in its finished world.
+        let lots = ic_core.Table.parse(read("data/energy/mine_lots.tsv"))
+        assert lots.len() == 70
+        for r in 0..lots.len() {
+            let pad = m.t.pads.find_index({ p => p.id == lots.text(r, 0) }) ?? 999
+            assert m.t.pads[pad].area == area_of(lots, r) && m.t.mines[m.t.pads[pad].mine].plot_price() == lots.int(r, lots.col("price"))
+        }
+        assert m.t.pad_name(0) == "Ostburg Iron Mine - plot 1" && m.t.pad_at(-1350, -1750) == .Some(0) && m.t.mine_at(-1328, -1736) == .Some(0)
+    }
+}
+
+test "a crew brings up a load a day, for wages, into the warehouse" {
+    provide { std.sys.SystemFs } {
+        let (m, t) = (mines(), staff())
+        rich(mut m, 1_000_000)
+        assert m.rent(0, ANN, 7, 0).contains("Buy access") && m.buy_access(ANN, 0).starts_with("Access to Ostburg") && m.has(ANN) == 935_000
+        assert m.rent(0, ANN, 7, 0) == "" && m.has(ANN) == 933_500
+        for _i in 0..2 { let _ = m.plots[0].crew.hire(t, true) }
+        m.bills = []
+        let now = work(mut m, t, 0, 1)
+        let .Some(s) = m.store(ANN, 0) else { assert false; return }
+        let n: i64 = 0
+        for g in s.goods { n += g.count }
+        // Two miners, 36 each; two wages and the rent of the next day.
+        let wage = ic_people.worker_wage(t, "miner")
+        assert n == 72 && m.plots[0].last == s.goods && m.has(ANN) == 933_500 - 2 * wage - 1500
+        // A jackhammer makes it two and a half times as much, and wears by one a load.
+        m.plots[0].tools.push(Tool { item: JACKHAMMER, worn: 0 })
+        // A hopper finds the desk of the plot in the middle of its pad, and room for eight more tools and for packs, not for ore.
+        assert m.desk_at(m.t.pads[0].desk()) == .Some(0) && m.desk_at(m.t.pads[1].desk()) is .None
+        assert m.rack_room(0, "minecraft:iron_pickaxe") == 8 && m.rack_room(0, PACK) == RACK_PACKS - m.plots[0].packs && m.rack_room(0, "minecraft:raw_iron") == 0
+        now = work(mut m, t, now, 1)
+        n = 0
+        for g in m.plots[0].last { n += g.count }
+        assert n == 180 && m.plots[0].tools[0].worn == 2 && m.per_day(0) == 180
+        // Nobody there: nothing is dug.
+        m.purses.insert(ANN.clone(), Purse { has: 500_000, here: false })
+        let before = m.plots[0].last_at
+        let _ = work(mut m, t, now, 1)
+        assert m.plots[0].last_at == before && m.plots.len() == 1
+        // With a manager's shift on it goes on, for twice the wage.
+        m.purses.insert(ANN.clone(), Purse { has: 500_000, here: false, shift: true })
+        m.bills = []
+        let paid = m.plots[0].crew.miners.to_i64()
+        now = work(mut m, t, now + DAY, 1)
+        let wages: i64 = 0
+        for b in m.bills { if b.why.starts_with("Miner wages") { wages += b.amount } }
+        assert m.plots[0].last_at > before && wages == 2 * paid * ic_people.worker_wage(t, "miner")
+        // Short of money then: the crew stands still and the plot is kept.
+        m.purses.insert(ANN.clone(), Purse { has: 0, here: false, shift: true })
+        let last = m.plots[0].last_at
+        let _ = work(mut m, t, now, 5)
+        assert m.plots.len() == 1 && m.plots[0].last_at <= last + DAY
+    }
+}
+
+test "robots need packs, a full warehouse and an empty purse stop the work" {
+    provide { std.sys.SystemFs } {
+        let (m, t) = (mines(), staff())
+        rich(mut m, 200_000)
+        m.owned(0, ANN, 7)
+        assert m.may_enter(ANN, 0) && m.add_robots(0, 8, 1, 1).0 == 1 && m.plots[0].crew.robots == 1
+        assert m.add_robots(0, 1, 0, 5).1.starts_with("The price is now") && m.add_robots(0, 1, 0, m.plots[0].shop.robot).1.starts_with("1 robots set to work")
+        let now = work(mut m, t, 0, 4)
+        assert m.plots[0].halt == .Battery && m.plots[0].robot_loads == 6 && m.notes.len() == 1
+        assert m.buy_pack(0).starts_with("One battery") && m.packs_last(0) == 3
+        m.mended(t, 0)
+        assert m.plots[0].halt == .None
+        m.plots[0].plan.supply = true
+        now = work(mut m, t, now, 6)
+        // Two robots use up the first pack in three days, then a second one is bought.
+        assert m.plots[0].halt == .None && m.bills.filter({ b => b.why.starts_with("Battery pack") }).len() == 2
+        // Full.
+        let s = m.section(ANN, 0)
+        add_goods(mut m.sections[s].goods, "minecraft:cobblestone", 270 * 64)
+        now = work(mut m, t, now, 1)
+        assert m.plots[0].halt == .Full
+        assert m.take(ANN, 0, "minecraft:cobblestone", 1_000_000) >= 270 * 64
+        // No money for the wage, robots still dig.
+        let _ = m.plots[0].crew.hire(t, true)
+        rich(mut m, 0)
+        m.plots[0].packs = 9
+        let _ = work(mut m, t, now, 1)
+        assert m.plots[0].halt == .Unpaid && !m.plots[0].last.is_empty()
+    }
+}
+
+test "rent that is not paid ends the plot, the goods stay" {
+    provide { std.sys.SystemFs } {
+        let (m, t) = (mines(), staff())
+        rich(mut m, 65_000 + 1_500)
+        let _ = m.buy_access(ANN, 0)
+        assert m.rent(1, ANN, 7, 0) == ""
+        m.plots[0].tools.push(Tool { item: JACKHAMMER, worn: 5 })
+        m.plots[0].crew.robots = 2
+        let _ = work(mut m, t, 0, 1)
+        assert m.plots.is_empty() && m.ended == [1u64] && m.notes.len() == 2 && m.notes[1].text.contains("not paid") && m.notes[1].text.contains("2 mining robots and 1 tools or battery packs are in your warehouse section there")
+        let .Some(s) = m.store(ANN, 0) else { assert false; return }
+        assert s.tools == [Tool { item: JACKHAMMER, worn: 5 }] && s.goods == [Goods { item: ROBOT, count: 2 }] && s.used() == 2
+        assert m.may_enter(ANN, 0) && s.stack(0) == (2, Tool { item: ROBOT, worn: 0 }) && s.stack(1) == (1, s.tools[0].clone()) && s.stack(2).0 == 0
+    }
+}
+
+test "the warehouse gives back every stack that was put into it" {
+    provide { std.sys.SystemFs } {
+        let m = mines()
+        let s = m.section(ANN, 0)
+        add_goods(mut m.sections[s].goods, "minecraft:raw_iron", 130)
+        let (none, iron) = (Tool { item: "", worn: 0 }, Tool { item: "minecraft:raw_iron", worn: 0 })
+        let (drill, robot) = (Tool { item: JACKHAMMER, worn: 7, data: "ab" }, Tool { item: ROBOT, worn: 0 })
+        assert m.sections[s].stack(0) == (64, iron.clone()) && m.sections[s].stack(2) == (2, iron.clone()) && m.sections[s].stack(3) == (0, none.clone()) && m.shelves(s) == 5
+        // Half of the first stack goes, then the short one is filled up, robots and a worn tool come in.
+        m.sections[s].lay(0, 32, iron, false)
+        assert m.sections[s].goods == [Goods { item: "minecraft:raw_iron", count: 98 }]
+        m.sections[s].lay(1, 64, iron, false)
+        m.sections[s].lay(9, 8, robot, false)
+        m.sections[s].lay(60, 1, drill, true)
+        m.sections[s].lay(61, 3, robot, false)
+        assert m.sections[s].goods == [Goods { item: "minecraft:raw_iron", count: 128 }, Goods { item: ROBOT, count: 11 }] && m.sections[s].stack(3) == (3, robot.clone()) && m.sections[s].stack(4) == (1, drill.clone())
+        // A tool is laid where iron was, and iron where the tool was.
+        m.sections[s].lay(0, 1, drill, true)
+        assert m.sections[s].goods[0].count == 64 && m.sections[s].tools == [drill.clone(), drill.clone()]
+        m.sections[s].lay(3, 10, iron, false)
+        assert m.sections[s].goods[0].count == 74 && m.sections[s].tools == [drill.clone()] && m.sections[s].used() == 5
+        for _i in 0..5 { m.sections[s].lay(0, 0, none, false) }
+        assert m.sections[s].goods.is_empty() && m.sections[s].tools.is_empty()
+        add_goods(mut m.sections[s].goods, "minecraft:raw_iron", 271 * 64)
+        assert m.shelves(s) == 6
+    }
+}
+
+test "a person's plots bring up no more than the hourly limit" {
+    provide { std.sys.SystemFs } {
+        let (m, t) = (mines(), staff())
+        rich(mut m, 1_000_000)
+        m.owned(0, ANN, 7)
+        m.plots[0].crew.robots = 1
+        m.count_dug(7, DAY, HOUR_CAP - 1)
+        let now = work(mut m, t, 0, 1)
+        assert m.plots[0].halt == .Limit && m.plots[0].last.is_empty()
+        // The next real hour is a new one.
+        let _ = work(mut m, t, now + HOUR, 1)
+        assert m.plots[0].halt == .None && !m.plots[0].last.is_empty()
+    }
+}
+
+fn page_says(p: ic_ui.Page, words: str) -> bool { p.widgets.any({ w => w is .Text { text, .. } && text.contains(words) }) }
+
+test "mines come back from the save, and their pages show the way" {
+    provide { std.sys.SystemFs } {
+        let (m, t) = (mines(), staff())
+        rich(mut m, 1_000_000)
+        let _ = m.buy_access(ANN, 0)
+        assert m.rent(0, ANN, 7, 0) == ""
+        m.plots[0].crew.robots = 3
+        let _ = m.plots[0].crew.hire(t, true)
+        m.plots[0].route.mode = .Sell
+        m.plots[0].route.turn("minecraft:cobblestone", false)
+        let now = work(mut m, t, 0, 2)
+        assert m.sales.len() == 2 && m.sales[0].0 == 0 && !m.sales[0].1.is_empty()
+        // What the shops ask is not saved.
+        m.plots[0].shop.pack = 999
+        let back = again(m)?
+        assert back.plots[0].shop == ShopPrices {} && back.plots[0].pad == 0 && back.dug == m.dug
+        assert mines_saved(back) == mines_saved(m) && back.plots.len() == 1 && back.plots[0].crew.robots == 3
+        let plots = Vec.filled<Claimed>(70, .Free)
+        plots[0] = .Mine
+        plots[1] = .Taken
+        let list = m.page_list(ANN, (0, 0), 0, plots, "")
+        assert list.widgets.filter({ q => q is .Button { verb: PLOT_RENT, .. } }).len() == 1 && list.widgets.any({ q => q is .Button { verb: PLOT_OPEN, .. } })
+        let closed = m.page_list(ANN, (0, 0), 1, plots, "")
+        assert closed.widgets.any({ q => q is .Button { verb: MINE_ACCESS, .. } })
+        // All loads were sold but what is kept: something to sell again.
+        add_goods(mut m.sections[0].goods, "minecraft:raw_iron", 10)
+        let kinds = m.ore(0).len()
+        let look = PlotLook { at_desk: true, owner: "Ann", value: 100, load: 50, worth: Vec.filled<i64>(kinds, 10), melts: Vec.filled<bool>(kinds, true), handed: [Handed { slot: 0, item: ROBOT, name: "Mining Robot", count: 2 }], wage: 120 }
+        let page = m.page_plot(0, look, now)
+        for verb in [HIRE, DISMISS, ROBOTS_ADD, ROBOT_BACK, PACK_BUY, SUPPLY, SELL_NOW, STOP_RENT, STORE_OPEN] { assert page.widgets.any({ q => q is .Button { verb: v, .. } && v == verb }) }
+        // What supplies cost today, what a carrier takes and that this is more than the load is worth, and what the mill leaves here.
+        assert !page_says(page, "spent today") && !page_says(page, "Carrier fee") && !page_says(page, "The mill does not take this")
+        m.plots[0].plan.day = now / DAY
+        m.plots[0].plan.spent = 1234
+        m.plots[0].last = [Goods { item: "minecraft:raw_iron", count: 640 }]
+        m.plots[0].route.mode = .Deliver
+        let (x, z) = m.t.mines[0].store
+        m.plots[0].route.spot = .Some(Spot { x: x + 1000, y: 64, z: z })
+        let sent = m.page_plot(0, look, now)
+        assert page_says(sent, "($$1,234 spent today)") && page_says(sent, "Carrier fee about $$25 per load.") && !page_says(sent, "sells for (about")
+        look.load = 24
+        assert page_says(m.page_plot(0, look, now), "That is more than a load sells for (about $$24).")
+        m.plots[0].route.mode = .Mill
+        look.melts = Vec.filled<bool>(kinds, false)
+        assert page_says(m.page_plot(0, look, now), "The mill does not take this: it stays here.")
+        let melted = mill().quote(ANN, [Goods { item: "minecraft:raw_iron", count: 10 }], "", (0, 0), (0, 0), false)
+        assert page_says(m.page_melt(0, [], [], melted, 80, false, [], now), "Sold raw it would pay about $$80.")
+        only_seen(mut page)
+        assert !page.widgets.any({ q => q is .Button { .. } }) && page.widgets.any({ q => q is .Bar { .. } })
+    }
+}

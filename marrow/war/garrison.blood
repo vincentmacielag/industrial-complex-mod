@@ -1,0 +1,357 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// People hired to guard a site: counted on it, paid by the day, replaced when they die. A guard is a row in a list; the
+// caller shows whoever is near a player and says when one dies.
+
+const MOST_DAYS: i64 = 30
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Duty {
+    /// Paid, and reports as soon as somebody has found them a spot.
+    Hired
+    /// Killed; somebody takes their place from this tick on, for a fee.
+    Due(i64)
+    Here
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Task {
+    Post
+    Follow
+    Patrol
+    /// Mans the nearest mounted gun, and which that is once they have found it.
+    Crew { gun: Option<Spot> }
+}
+
+@derive(bind.Pack)
+pub struct Guard {
+    pub id: u64
+    pub owner: u64
+    pub name: str
+    pub tier: i64
+    /// Where they stand, or for those not here yet the way in to their site.
+    pub post: Spot
+    pub duty: Duty
+    pub task: Task
+    /// Days of wages not paid, of how many the owner was warned, and the last day counted.
+    pub owed: i64, pub warned: i64, pub day: i64
+    /// Ticks on land their owner has no part in.
+    pub stray: i64
+    /// The company that hired them, or "", and the price, for a refund.
+    pub payer: str, pub paid: i64
+    /// The points of a round and the one they are on the way to.
+    pub route: Vec<Spot> = [], pub leg: u64 = 0
+    /// Of a runner: the errand, and how much they carried so far.
+    pub errand: Errand = .Idle, pub moved: i64 = 0
+    /// Ticks since they set out for where they go.
+    pub walk: i64 = 0
+    /// How many steps of armor and guns were bought for them, and the tick of their last medkit.
+    pub armor: i64 = 0, pub gun: i64 = 0, pub goggles: bool = false, pub medkits: i64 = 0, pub mended: i64 = 0
+}
+
+/// Everybody posted there, by their place in the list. Whose owner has no part in the land any more does not count.
+pub fn War.staff_at(w: War, p: Place) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.book.guards.len() { if p.has(w.book.guards[i].post.x, w.book.guards[i].post.z) && w.book.guards[i].stray == 0 { out.push(i) } }
+    out
+}
+
+pub fn War.has_barracks(w: War, p: Place) -> bool { w.book.barracks.any { s => p.has(s.x, s.z) } }
+
+fn staff_cap(r: Rules, size: i64, barracks: bool) -> i64 {
+    std.num.min(r.staff_max, std.num.min(r.staff_max, r.staff_min + size / r.staff_blocks) + (if barracks { r.staff_barracks } else { 0 }))
+}
+pub fn War.cap(w: War, p: Place) -> i64 {
+    let size: i64 = 0
+    for a in p.land { size += a.size() }
+    staff_cap(w.t.rules, size, w.has_barracks(p))
+}
+
+fn War.staff_of(w: War, player: u64) -> i64 {
+    let n: i64 = 0
+    for g in w.book.guards { if g.owner == player { n += 1 } }
+    n
+}
+
+fn War.wages(w: War, player: u64) -> i64 {
+    let n: i64 = 0
+    for g in w.book.guards { if g.owner == player && g.duty is .Here { n += w.t.tiers[g.tier.to_u64()].wage } }
+    n
+}
+
+fn replace_fee(t: Tables, tier: i64) -> i64 { (t.tiers[tier.to_u64()].hire * t.rules.replace_percent + 50) / 100 }
+
+/// Why nobody more can be hired there, or "".
+fn War.full(w: War, p: Place, player: u64) -> str {
+    let have = w.staff_at(p).len().to_i64()
+    let cap = w.cap(p)
+    if have >= cap {
+        let more = if cap >= w.t.rules.staff_max { "That is the most one site takes." } else if w.has_barracks(p) { "More land raises it." } else { "More land or a Barracks there raises it." }
+        return "${p.name} is full: $have of $cap guards. $more"
+    }
+    let mine = w.staff_of(player)
+    if mine >= w.t.rules.player_max { return "You already have $mine hired staff, the most one player can have (${w.t.rules.player_max}). Dismiss somebody first." }
+    ""
+}
+
+/// What somebody of this tier is called.
+fn War.job(w: War, tier: i64) -> str { if tier == RUNNER { "ammo runner" } else { "${w.t.tiers[tier.to_u64()].title} guard" } }
+
+fn War.title(w: War, g: Guard) -> str { if g.tier == RUNNER { "Ammo runner ${g.name}" } else { "${w.job(g.tier)} ${g.name}" } }
+
+/// A name that nobody else who works for this player or on this place has, as long as there is one.
+fn War.new_name(mut w: War, p: Place, player: u64) -> str {
+    let free = w.t.names.filter { n => !w.book.guards.any({ g => g.name == n && (g.owner == player || p.has(g.post.x, g.post.z)) }) }
+    if free.is_empty() { free = w.t.names.clone() }
+    free[w.rng.next_int(free.len())].clone()
+}
+
+pub fn War.hire(mut w: War, b: u64, place: u64, tier: i64, mut market: ic_market.Market, day: i64) -> str {
+    let key = w.bosses[b].who.key
+    let .Some(i) = w.bosses[b].place(place) else { return "Pick one of your sites first. You need to own or share land to post guards." }
+    if tier < 0 || tier >= w.t.tiers.len().to_i64() { return "Nobody like that is for hire." }
+    let p = w.bosses[b].places[i].clone()
+    let no = w.full(p, key)
+    if no != "" { return no }
+    let what = w.job(tier)
+    let price = w.t.tiers[tier.to_u64()].hire
+    let payer = if market.payer(key) is .Some(at) { market.biz.list[at].id.clone() } else { "" }
+    if !market.charge(key, price, "Hire $what for ${p.name}", day) { return "Not enough money: hiring this $what costs ${ic_core.money(price)}." }
+    let name = w.new_name(p, key)
+    w.book.guards.push(Guard { id: w.book.next, owner: key, name: name.clone(), tier: tier, post: p.gate, duty: .Hired, task: .Post, owed: 0, warned: 0, day: day, stray: 0, payer: payer, paid: price, gun: if w.t.tiers[tier.to_u64()].rifle { 1 } else { 0 } })
+    w.book.next += 1
+    "$name ($what) is hired and paid, and reports at ${p.name}. Wages ${ic_core.money(w.t.tiers[tier.to_u64()].wage)} a day."
+}
+
+/// Whose guard that is; 0 for a runner, who never fights, and for nobody.
+pub fn War.guarded(w: War, id: u64) -> u64 {
+    match w.guard(id) { .Some(i) => if w.book.guards[i].tier == RUNNER { 0 } else { w.book.guards[i].owner }, .None => 0 }
+}
+
+pub fn War.guard(w: War, id: u64) -> Option<u64> {
+    for i in 0..w.book.guards.len() { if w.book.guards[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn War.own_guard(w: War, b: u64, id: u64) -> Option<u64> {
+    let .Some(i) = w.guard(id) else { return .None }
+    if w.book.guards[i].owner == w.bosses[b].who.key { .Some(i) } else { .None }
+}
+
+/// Lets a guard go. Who is not here yet gets a word of their own, and whoever paid for them has the hire price back.
+pub fn War.dismiss(mut w: War, b: u64, id: u64, mut market: ic_market.Market, mut turn: Turn) -> str {
+    let .Some(i) = w.own_guard(b, id) else { return "They do not work for you." }
+    w.empty_hands(i, .None, mut turn)
+    let g = w.book.guards.remove(i) ?? return ""
+    if g.duty is .Here { return "${g.name} is dismissed." }
+    if g.paid > 0 { refund(g, mut market, turn.clock.day, "Hire cancelled") }
+    "${g.name} is let go.${if g.paid > 0 { " ${ic_core.money(g.paid)} paid back." } else { "" }}"
+}
+
+/// Whether an order to `id`, or with 0 to everybody, is for this guard.
+fn Guard.obeys(g: Guard, player: u64, id: u64) -> bool {
+    if g.owner != player || (id != 0 && g.id != id) || g.tier == RUNNER { return false }
+    g.duty is .Here
+}
+
+/// Orders one guard, or with `id` 0 everybody who is here, to the player's side or to where the player stands: each to a spot
+/// of their own.
+pub fn War.order(mut w: War, b: u64, id: u64, task: Task) -> str {
+    let key = w.bosses[b].who.key
+    let at = Spot { x: std.f64.floor(w.bosses[b].x).to_i64(), y: std.f64.floor(w.bosses[b].y).to_i64(), z: std.f64.floor(w.bosses[b].z).to_i64() }
+    let done: i64 = 0
+    let used: Vec<Spot> = []
+    for g in w.book.guards { if g.task == .Post && g.duty is .Here && !g.obeys(key, id) { used.push(g.post) } }
+    for i in 0..w.book.guards.len() {
+        let g = w.book.guards[i]
+        if !g.obeys(key, id) { continue }
+        if task == .Post {
+            if !w.bosses[b].here { return "Stand on your own land to set a post." }
+            let .Some(to) = w.ground_of(b, at) else { return "Stand on your own land to set a post." }
+            let p = w.bosses[b].places[to].clone()
+            if !p.has(g.post.x, g.post.z) && w.staff_at(p).len().to_i64() >= w.cap(p) { return "${p.name} is full: no room for another guard there." }
+            let spot = w.bosses[b].spots.find { s => p.has(s.x, s.z) && !used.contains(s) } ?? at
+            used.push(spot)
+            w.book.guards[i].post = spot
+        }
+        w.book.guards[i].task = task
+        done += 1
+    }
+    if done == 0 { return "Nobody is there to do it." }
+    match task {
+        .Post => "${count(done, "guard keeps", "guards keep")} this post.",
+        .Crew { .. } => "${count(done, "guard mans", "guards man")} the nearest gun.",
+        _ => "${count(done, "guard follows", "guards follow")} you.",
+    }
+}
+
+/// The boss's place that these blocks lie on.
+fn War.ground_of(w: War, b: u64, at: Spot) -> Option<u64> {
+    for i in 0..w.bosses[b].places.len() { if w.bosses[b].places[i].has(at.x, at.z) { return .Some(i) } }
+    .None
+}
+
+/// Wages of one guard whose owner is here. True when they have had enough.
+fn War.pay(mut w: War, i: u64, mut market: ic_market.Market, mut turn: Turn) -> bool {
+    let g = w.book.guards[i].clone()
+    let day = turn.clock.day
+    if day > g.day { g.owed += std.num.min(MOST_DAYS, day - g.day) }
+    g.day = day
+    w.book.guards[i].day = day
+    if g.owed <= 0 { return false }
+    let wage = w.t.tiers[g.tier.to_u64()].wage
+    let (owed, warned, tell) = wages_due(g.owed, g.warned, wage, market.balance(g.owner))
+    if owed < g.owed && !market.charge(g.owner, (g.owed - owed) * wage, "Garrison wages: ${g.name}", day) {
+        owed = g.owed
+        tell = g.warned == 0
+        warned = if tell { owed } else { g.warned }
+    }
+    w.book.guards[i].owed = owed
+    w.book.guards[i].warned = warned
+    if tell { turn.staff(g.owner, "${g.name} was not paid ($$$wage). One more unpaid day and they quit.") }
+    owed > 0 && owed > warned && owed >= 2
+}
+
+/// The days still owed after paying as many as the money allows, of how many the owner has been warned, and whether to warn now.
+fn wages_due(owed: i64, warned: i64, wage: i64, money: i64) -> (i64, i64, bool) {
+    let days = std.num.min(owed, std.num.max(0, money) / wage)
+    if days == owed { return (0, 0, false) }
+    if days > 0 { return (owed - days, owed - days, true) }
+    if warned == 0 { (owed, owed, true) } else { (owed, warned, false) }
+}
+
+/// One second of everybody who works for the boss with this number.
+pub fn War.muster_staff(mut w: War, b: u64, mut market: ic_market.Market, mut turn: Turn) {
+    let key = w.bosses[b].who.key
+    let i = w.book.guards.len()
+    while i > 0 {
+        i -= 1
+        if w.book.guards[i].owner != key { continue }
+        let g = w.book.guards[i].clone()
+        let title = w.title(g)
+        let home = w.bosses[b].places.any { p => p.has(g.post.x, g.post.z) }
+        w.book.guards[i].stray = if home { 0 } else { g.stray + STEP }
+        let gone = false
+        if g.duty is .Here {
+            if w.pay(i, mut market, mut turn) {
+                turn.staff(key, "$title quit: two days without pay.")
+                gone = true
+            } else if w.book.guards[i].stray > w.t.rules.stray_ticks {
+                turn.staff(key, "$title quit: this land is no longer yours.")
+                gone = true
+            }
+        } else if !home {
+            if g.paid > 0 { refund(g, mut market, turn.clock.day, "Hire refund: land gone") }
+            turn.staff(key, "${g.name} cannot report: that land is no longer yours.${if g.paid > 0 { " The hire price is paid back." } else { "" }}")
+            gone = true
+        }
+        if gone {
+            w.empty_hands(i, .None, mut turn)
+            let _ = w.book.guards.remove(i) ?? return
+        }
+    }
+}
+
+/// The hire price goes back to who paid it, whoever pays for this player now.
+fn refund(g: Guard, mut market: ic_market.Market, day: i64, why: str) {
+    if market.biz_find(g.payer) is .Some(at) { market.biz_income(at, g.owner, g.paid, why, day) }
+    else { market.pay(g.owner, g.paid, why, day) }
+}
+
+/// Whether the guard should be shown a spot to stand on now.
+pub fn War.reports(w: War, i: u64, now: i64) -> bool {
+    match w.book.guards[i].duty { .Hired => true, .Due(at) => now >= at, .Here => false }
+}
+
+/// A spot was found for somebody who reports. A replacement costs its fee and takes over post and orders of the one who
+/// fell; there is nobody to follow any more, and no round without two points.
+pub fn War.report(mut w: War, i: u64, at: Spot, place: str, mut market: ic_market.Market, mut turn: Turn) -> bool {
+    let g = w.book.guards[i].clone()
+    if g.duty is .Due(_) {
+        let fee = replace_fee(w.t, g.tier)
+        if !market.charge(g.owner, fee, "Garrison replacement: ${g.name}", turn.clock.day) {
+            if turn.clock.now % MINUTE < STEP { turn.staff(g.owner, "${g.name} is ready at $place but the ${ic_core.money(fee)} fee is not covered.") }
+            return false
+        }
+        turn.staff(g.owner, "${g.name} reported to $place (${ic_core.money(fee)}).")
+        if g.task == .Follow || (g.task == .Patrol && g.route.len() < 2) { w.book.guards[i].task = .Post }
+    } else {
+        turn.staff(g.owner, "${g.name} reported for duty at $place.")
+        w.book.guards[i].post = at
+        w.book.guards[i].task = .Post
+    }
+    w.book.guards[i].duty = .Here
+    w.book.guards[i].owed = 0
+    w.book.guards[i].warned = 0
+    w.book.guards[i].day = turn.clock.day
+    w.book.guards[i].paid = 0
+    true
+}
+
+/// A guard was killed. Somebody else comes for them later, sooner with a barracks.
+pub fn War.guard_fell(mut w: War, id: u64, at: Spot, mut turn: Turn) {
+    let .Some(i) = w.guard(id) else { return }
+    if w.book.guards[i].duty is .Here { } else { return }
+    w.empty_hands(i, .Some(at), mut turn)
+    let g = w.book.guards[i].clone()
+    let quick = w.book.barracks.any { s => w.same_ground(g, s) }
+    let ticks = if quick { w.t.rules.replace_ticks / 2 } else { w.t.rules.replace_ticks }
+    w.book.guards[i].duty = .Due(turn.clock.now + ticks)
+    let when = if quick { "2 and a half minutes" } else { "5 minutes" }
+    turn.staff(g.owner, "${g.name} (${if g.tier == RUNNER { "runner" } else { "guard" }}) was killed. A replacement reports in $when for ${ic_core.money(replace_fee(w.t, g.tier))}.")
+}
+
+fn War.same_ground(w: War, g: Guard, s: Spot) -> bool {
+    let .Some(b) = w.boss(g.owner) else { return false }
+    w.bosses[b].places.any { p => p.has(g.post.x, g.post.z) && p.has(s.x, s.z) }
+}
+
+fn far(a: Spot, b: Spot) -> i64 { (a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z) }
+
+/// Columns to look at for a spot on a place: spread over its land, and the ground just around it.
+pub fn columns(p: Place) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for a in p.land {
+        let step = ic_core.sqrt(a.size().to_f64() / 1500.0).to_i64() + 1
+        let x = a.x0 + std.num.min(1, a.x1 - a.x0)
+        while x <= a.x1 - 1 {
+            let z = a.z0 + std.num.min(1, a.z1 - a.z0)
+            while z <= a.z1 - 1 {
+                out.push((x, z))
+                z += step
+            }
+            x += step
+        }
+        let edge = a.grow(2)
+        x = edge.x0
+        while x <= edge.x1 {
+            let z = edge.z0
+            while z <= edge.z1 {
+                if !p.has(x, z) { out.push((x, z)) }
+                z += 3
+            }
+            x += 3
+        }
+    }
+    out
+}
+
+/// Where somebody new stands: outdoors near the way in, at the height of the street, away from the others. `open` are the
+/// spots found in the columns.
+pub fn War.spot(w: War, p: Place, open: Vec<Spot>) -> Option<Spot> {
+    let heights: Vec<i64> = []
+    for s in open { if !p.has(s.x, s.z) { heights.push(s.y) } }
+    let mine = open.filter { s => p.has(s.x, s.z) }
+    if heights.len() == 0 { for s in mine { heights.push(s.y) } }
+    if heights.len() == 0 { return .None }
+    heights.sort_by { a, b => a.cmp(b) }
+    let street = heights[heights.len() / 4]
+    let level = mine.filter { s => (s.y - street).abs() <= 3 }
+    level.sort_by { a, b => far(a, p.gate).cmp(far(b, p.gate)) }
+    let taken: Vec<Spot> = []
+    for i in w.staff_at(p) { if w.book.guards[i].duty is .Here { taken.push(w.book.guards[i].post) } }
+    for gap in [5i64, 3, 2, 1, 0] {
+        for s in level { if !taken.any({ o => std.num.max((o.x - s.x).abs(), (o.z - s.z).abs()) < gap }) { return .Some(s) } }
+    }
+    .None
+}

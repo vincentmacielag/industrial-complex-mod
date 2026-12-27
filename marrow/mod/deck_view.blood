@@ -1,0 +1,155 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Walking on ships. The player's own client moves them, as in the original: it knows the ships near from the stage, and
+// `ic_sea.Walker` says where they are after each tick. The server only has to know that they do not fly.
+
+/// The models that have a deck: the container ship, the freighter, then the warships by class. Small boats have none.
+const DECK_MODELS: [str; 8] = ["container_ship", "cargo_freighter", "patrol_boat", "gunboat", "warship_patrol", "warship_corvette", "warship_frigate", "warship_destroyer"]
+const WARSHIP_FROM: u64 = 4
+/// How far around the player a ship is looked for, from its middle.
+const DECK_NEAR: f64 = 75.0
+/// A step longer than this was no walk.
+const LEAP: f64 = 4.0
+
+pub struct DeckView {
+    models: Vec<u32>
+    classes: Vec<ic_sea.WarClass>
+    names: Vec<str>
+    /// The prop of the ship near them, 0 for none, and what its deck was made for.
+    ship: u64
+    made: (u64, u32)
+    deck: ic_sea.Deck
+    walker: ic_sea.Walker
+    at: Option<(f64, f64, f64)>
+    ticks: u64
+}
+
+pub fn DeckView.new() -> DeckView {
+    DeckView { models: DECK_MODELS.to_vec().map { n => ic_scene.model_key(n) }, classes: [], names: [], ship: 0, made: (99, 0), deck: ic_sea.no_deck(), walker: ic_sea.Walker.new(), at: .None, ticks: 0 }
+}
+
+fn DeckView.kind(d: DeckView, model: u32) -> Option<u64> {
+    for k in 0..d.models.len() { if d.models[k] == model { return .Some(k) } }
+    .None
+}
+
+/// Finds the nearest ship with a deck.
+fn DeckView.look(mut d: DeckView, stage: ic_scene.Stage, now: f64, x: f64, z: f64) {
+    let least = DECK_NEAR
+    d.ship = 0
+    for i in 0..stage.len() {
+        let p = stage.at(i, now)
+        if d.kind(p.model) is .None { continue }
+        let far = ic_core.hypot(p.x - x, p.z - z)
+        if far < least {
+            least = far
+            d.ship = stage.id(i)
+        }
+    }
+}
+
+/// The deck of this kind of ship, made when it is another than before.
+fn DeckView.make(mut d: DeckView, kind: u64, flags: u32, look: u32) {
+    // The container ship changes with its gangway and its hold, the freighter with its containers.
+    let made = (kind, if kind == 0 { flags & 7 } else if kind == 1 { look & 15 } else { 0 })
+    if d.made == made { return }
+    d.made = made
+    d.deck = if kind == 0 {
+        ic_sea.container_deck(if flags & 1 == 0 { 0.0 } else if flags & 2 != 0 { 1.0 } else { -1.0 }, flags & 4 != 0)
+    } else if kind == 1 { ic_sea.freighter_deck((look & 15).to_u64()) } else {
+        if d.classes.is_empty() {
+            d.classes = ic_sea.load_war_classes()
+            d.names = ic_sea.war_class_names()
+        }
+        let name = match kind { 2 => "patrol", 3 => "gunboat", _ => DECK_MODELS[kind][8..DECK_MODELS[kind].len()].clone() }
+        let deck = ic_sea.no_deck()
+        for k in 0..d.names.len() { if d.names[k] == name { deck = ic_sea.war_deck(d.classes[k], name) } }
+        move deck
+    }
+}
+
+/// One tick of the player's client. `busy` is while a screen has the keys.
+pub fn DeckView.tick(mut d: DeckView, stage: ic_scene.Stage, now: f64, busy: bool) needs { marrow.Input, marrow.InputWrite, marrow.WorldRead } {
+    d.ticks += 1
+    let .Some(me) = ic_host.my_feet() else { return }
+    let was = std.mem.replace(mut d.at, .Some((me.x, me.y, me.z)))
+    let .Some(from) = was else { return }
+    let went = (me.x - from.0, me.y - from.1, me.z - from.2)
+    if !me.walks || std.f64.abs(went.0) + std.f64.abs(went.1) + std.f64.abs(went.2) > LEAP { d.walker.aboard = false }
+    if !me.walks { return }
+    if !d.walker.aboard && d.ticks % 10 == 0 { d.look(stage, now, me.x, me.z) }
+    let shown: Option<u64> = if d.ship == 0 { .None } else { stage.find(d.ship) }
+    let .Some(i) = shown else {
+        d.ship = 0
+        d.walker.aboard = false
+        return
+    }
+    // Where it will be drawn when this tick is over.
+    let p = stage.at(i, now + 0.05)
+    let .Some(kind) = d.kind(p.model) else { return }
+    if kind >= WARSHIP_FROM && (p.roll != 0.0 || p.pitch != 0.0) {
+        // It goes down, and its deck is no floor any more.
+        d.walker.aboard = false
+        return
+    }
+    d.make(kind, p.flags, p.look)
+    let (fwd, left, held) = if busy { (0i8, 0i8, 0u8) } else { ic_host.vehicle_stick(true) }
+    let (yaw, _pitch) = ic_host.view_angles()
+    let s = ic_sea.Stick { fwd: fwd.to_f64(), left: left.to_f64(), jump: held & 128 != 0, sneak: me.sneak, sprint: me.sprint, wet: me.wet, yaw: yaw.to_f64() }
+    let turned = d.walker.aboard
+    let before = d.walker.heading()
+    let .Some(to) = d.walker.step(d.deck, ic_sea.Afloat { x: p.x, y: p.y, z: p.z, yaw: (p.yaw * 360.0).to_f32() }, (me.x, me.y, me.z), went, s) else { return }
+    if turned && d.walker.aboard {
+        let turn = (d.walker.heading() - before).to_f64()
+        turn -= std.f64.floor(turn / 360.0 + 0.5) * 360.0
+        if std.f64.abs(turn) > 0.0001 { ic_host.turn_view(turn.to_f32(), 0.0f32) }
+    }
+    // The game adds the keys once more by itself.
+    let (px, pz) = s.push(me.ground)
+    ic_host.go_me(to.0 - me.x - px, to.1 - me.y, to.2 - me.z - pz)
+}
+
+// ---- the server's part ----
+
+/// Whoever is on a deck is not flying. Ships nobody is near are not looked at twice.
+fn keep_aboard(mut g: Game) needs { marrow.WorldWrite } {
+    for r in g.garage.riders {
+        if r.dim != SEA_DIM { continue }
+        let on = false
+        for v in g.waters.sea.visits { if ic_sea.over_deck(ic_sea.Afloat { x: v.x, y: v.y, z: v.z, yaw: v.yaw }, 8.05, 50.0, ic_sea.SHIP_DECK, r.x, r.y, r.z) { on = true } }
+        for s in g.waters.navy.fleet.ships {
+            let c = g.waters.navy.fleet.classes[s.class]
+            if s.sinking == 0 && ic_sea.over_deck(ic_sea.Afloat { x: s.x, y: s.y, z: s.z, yaw: s.yaw }, c.half, c.long * 0.5, c.deck, r.x, r.y, r.z) { on = true }
+        }
+        for v in g.garage.m.v {
+            if v.dim != SEA_DIM || std.f64.abs(v.x - r.x) > 40.0 || std.f64.abs(v.z - r.z) > 40.0 { continue }
+            let .Some((half, long, deck)) = boat_deck(g.garage.m.t.ids[v.profile.to_u64()]) else { continue }
+            if ic_sea.over_deck(ic_sea.Afloat { x: v.x, y: v.y, z: v.z, yaw: v.yaw.to_f32() }, half, long, deck, r.x, r.y, r.z) { on = true }
+        }
+        if on { ic_host.stands_there(r.id) }
+    }
+}
+
+/// Half the width and length of the players' ships with a deck, and how high it is.
+fn boat_deck(id: str) -> Option<(f64, f64, f64)> {
+    match id { "cargo_freighter" => .Some((7.0, 24.5, 6.3)), "patrol_boat" => .Some((2.6, 6.4, 2.6)), "gunboat" => .Some((3.6, 14.7, 3.9)), _ => .None }
+}
+
+test "every ship with a deck has one, and the container ship's changes with its gangway, the freighter's with its load" {
+    let d = DeckView.new()
+    for k in 0..DECK_MODELS.len() {
+        d.make(k, 0, 0)
+        assert d.deck.long > 5.0 && d.deck.high > 2.0
+    }
+    d.make(0, 0, 0)
+    let shut = d.deck.count()
+    d.make(0, 1, 0)
+    assert d.deck.count() > shut && d.made == (0, 1)
+    d.make(0, 3, 0)
+    assert d.made == (0, 3)
+    d.make(1, 0, 0)
+    let empty = d.deck.count()
+    d.make(1, 0, 3)
+    assert d.deck.count() == empty + 3 && d.made == (1, 3)
+    assert d.kind(ic_scene.model_key("gunboat")) == .Some(3) && d.kind(ic_scene.model_key("jet_ski")) is .None
+}

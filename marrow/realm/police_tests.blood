@@ -1,0 +1,374 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn at(t: ic_core.Table, row: u64, name: str) -> view str from { t } { t.text(row, t.col(name)) }
+
+priv fn spot(x: i64, y: i64, z: i64) -> Spot3 { Spot3 { x: x, y: y, z: z } }
+
+/// The two stations of the oracle run: number 3 at x 0 with two cells, number 8 at x 100 with three.
+priv fn stations() -> Vec<Station> {
+    let out: Vec<Station> = []
+    let plan: [(i64, i64, i64); 2] = [(3, 0, 2), (8, 100, 3)]
+    for (id, x, count) in plan {
+        let cells: Vec<Cell> = []
+        for i in 0..count {
+            cells.push(Cell { spawn: spot(x + i * 4, 125, 20), door: spot(x + i * 4, 125, 23), intercom: spot(x, 125, 22) })
+        }
+        out.push(Station {
+            id: id, name: "Station $id", nation: "", front: spot(x, 125, 0), desk: .None, pad: .None, bays: [], cells: cells,
+            field: .None,
+        })
+    }
+    out
+}
+
+test "a wanted response gives the original's orders and timers for 2,800 seconds of chases" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let t = oracle_table("realm_police_steps.tsv")
+        assert t.len() == 2800
+        let realm = new_realm()
+        let run = ""
+        let orders_seen: Set<str> = Set.new()
+        for row in 0..t.len() {
+            if at(t, row, "run") != run {
+                run = at(t, row, "run").to_owned()
+                realm = new_realm()
+            }
+            let now = parse_i64(at(t, row, "time"))
+            let place = parse_i64(at(t, row, "place"))
+            realm.clear_stars(1)
+            let _ = realm.raise_stars(1, parse_i64(at(t, row, "stars")), 0)
+            let sees = parse_i64(at(t, row, "sees"))
+            if sees >= 0 { realm.police_saw(1, sees) }
+            if now % 40 == 3 { realm.track_crime(1, "Runner$run", place != 1, now) }
+            let cars = parse_i64(at(t, row, "cars"))
+            let vans = parse_i64(at(t, row, "vans"))
+            let orders = realm.police_step(tables, Chased {
+                player: 1, name: "Runner$run", x: parse_f64(at(t, row, "x")), z: parse_f64(at(t, row, "z")),
+                playing: place == 0 || place == 4, overworld: place != 4, cars: cars, vans: vans,
+                heli: at(t, row, "heli") == "true", block_cars: parse_i64(at(t, row, "block")),
+                units: parse_i64(at(t, row, "units")),
+            }, now)
+            let said: Vec<str> = []
+            let heli = at(t, row, "heli") == "true"
+            let block = parse_i64(at(t, row, "block"))
+            let cars_after = parse_i64(at(t, row, "cars_after"))
+            let block_after = parse_i64(at(t, row, "block_after"))
+            for order in orders {
+                match order {
+                    .Say { text, .. } => said.push(text.clone()),
+                    .News { text } => said.push(text.clone()),
+                    .AllLeave => {
+                        cars = 0
+                        vans = 0
+                        heli = false
+                        block = 0
+                    }
+                    .Car { van } => {
+                        orders_seen.insert("car")
+                        // the original may find no place for a car, or send a parked one instead of a van
+                        if cars_after > cars {
+                            cars += 1
+                            if van && parse_i64(at(t, row, "vans_after")) > vans { vans += 1 }
+                        }
+                    }
+                    .Heli => {
+                        orders_seen.insert("heli")
+                        heli = true
+                    }
+                    .HeliLeave => {
+                        orders_seen.insert("heli leaves")
+                        heli = false
+                    }
+                    .RoadblockLeave => {
+                        orders_seen.insert("roadblock leaves")
+                        block = 0
+                    }
+                    .Roadblock => {
+                        let built = block_after > 0
+                        if built { orders_seen.insert("roadblock") }
+                        if built { block = block_after }
+                        let warning = realm.roadblock_done(1, now, built)
+                        if warning != "" { said.push(warning) }
+                    }
+                }
+            }
+            let there = realm.police.squads.len() == 1
+            assert there == (at(t, row, "there") == "true")
+            if there {
+                let s = realm.police.squads[0]
+                assert s.created == parse_i64(at(t, row, "created"))
+                assert s.next_car == parse_i64(at(t, row, "next_spawn"))
+                assert s.next_block == parse_i64(at(t, row, "next_block"))
+                assert s.cooldown == parse_i64(at(t, row, "cooldown"))
+                assert s.block_until == parse_i64(at(t, row, "block_expire"))
+                assert s.speed == parse_f64(at(t, row, "speed"))
+            }
+            // with the player in another dimension the original does nothing and still lists units already gone
+            if place != 4 {
+                assert "row $row: $cars, $vans" == "row $row: $cars_after, ${parse_i64(at(t, row, "vans_after"))}"
+                assert heli == (at(t, row, "heli_after") == "true") && block == block_after
+            }
+            said.sort()
+            let told = at(t, row, "said").to_owned().split("|")
+            told.sort()
+            assert std.text.join(said, "|") == std.text.join(told, "|")
+            let crime = if realm.police.crimes.len() == 1 { realm.police.crimes[0].clone() } else {
+                CrimeRecord { player: 1, name: "", peak: 0, last: 0 }
+            }
+            assert crime.peak == parse_i64(at(t, row, "peak")) && crime.last == parse_i64(at(t, row, "last"))
+        }
+        let missing: Vec<str> = []
+        for kind in ["car", "heli", "heli leaves", "roadblock", "roadblock leaves"] {
+            if !orders_seen.contains(kind) { missing.push("$kind") }
+        }
+        assert std.text.join(missing, ", ") == ""
+    }
+}
+
+// The oracle's flat ground always has room for a roadblock, so this one follows the source by hand.
+test "with no room for a roadblock police try again five seconds later" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let _ = realm.raise_stars(1, 4, 0)
+        let blocks: i64 = 0
+        for step in 0..8i64 {
+            let orders = realm.police_step(tables, Chased {
+                player: 1, name: "Runner", x: step.to_f64() * 5.0, z: 0.0, playing: true, overworld: true,
+                cars: 2, vans: 0, heli: true, block_cars: 0, units: 3,
+            }, 1000 + step * 20)
+            for order in orders {
+                if order == .Roadblock {
+                    blocks += 1
+                    assert step == 1 || step == 6
+                    assert realm.roadblock_done(1, 1000 + step * 20, false) == ""
+                }
+            }
+        }
+        assert blocks == 2
+    }
+}
+
+test "arrest, fines, bail, bribes, straying and serving time follow the original through 2,500 moves of five players" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let t = oracle_table("realm_jail_ops.tsv")
+        assert t.len() == 2500
+        let realm = new_realm()
+        realm.police.stations = stations()
+        // one market for all moves: to make it reads every table of the market
+        let market = new_market()
+        for row in 0..t.len() {
+            let now = parse_i64(at(t, row, "time"))
+            let who = parse_i64(at(t, row, "who")).to_u64()
+            let other = parse_i64(at(t, row, "other")).to_u64()
+            let stars = parse_i64(at(t, row, "stars"))
+            fund_account(mut market, who, if at(t, row, "rich") == "true" { 1000000 } else { 0 })
+            let before = market.personal_balance(who)
+            let said: Map<u64, str> = Map.new()
+            let op = at(t, row, "op")
+            let reason = ""
+            if (op == "bust" || op == "stars") && realm.jail_of(who).is_none() {
+                realm.clear_stars(who)
+                let _ = realm.raise_stars(who, stars, 0)
+            }
+            if op == "bust" {
+                if realm.arrest(tables, who, "P$who", spot(parse_i64(at(t, row, "x")), 125, 0), now, 0,
+                    parse_i64(at(t, row, "loot"))) is .Some(a) { said.insert(who, a.say.clone()) }
+            } else if op == "fine" {
+                reason = "Police fine"
+                match realm.pay_fine(tables, mut market, who, 0) {
+                    .No { say } => said.insert(who, say.clone()),
+                    .Yes => said.insert(who, "Fine paid. Your record is clean."),
+                    .Nothing => (),
+                }
+            } else if op == "bail" {
+                reason = "Bail"
+                match realm.pay_bail(tables, mut market, who, other, 0) {
+                    .No { say } => said.insert(who, say.clone()),
+                    .Yes => if realm.release(other, true) is .Some(r) { said.insert(other, r.say.clone()) },
+                    .Nothing => (),
+                }
+            } else if op == "bribe" {
+                reason = "Bribe"
+                match realm.pay_bribe(mut market, who, other, 0) {
+                    .No { say } => said.insert(who, say.clone()),
+                    .Yes => if realm.escape(other, "P$other", who, "a bribed desk officer") is .Some(e) { said.insert(other, e.say.clone()) },
+                    .Nothing => (),
+                }
+            } else if op == "tick" || op == "stray" {
+                for player in 1..6u64 {
+                    let away = if op == "stray" && player == who { 21.0 + stars.to_f64() * 0.5 } else { 0.0 }
+                    match realm.jail_state(player, now, away * away) {
+                        .Served => if realm.release(player, false) is .Some(r) { said.insert(player, r.say.clone()) },
+                        .Strayed => if realm.escape(player, "P$player", player, "a way out") is .Some(e) { said.insert(player, e.say.clone()) },
+                        _ => (),
+                    }
+                }
+            }
+            let paid = before - market.personal_balance(who)
+            assert at(t, row, "charges") == (if paid > 0 { "$paid@$reason" } else { "" })
+            let told: Vec<str> = []
+            let jails: Vec<str> = []
+            let wanted = ""
+            for player in 1..6u64 {
+                if said.lookup(player) is .Some(text) { told.push("$player:$text") }
+                if realm.jail_of(player) is .Some(j) { jails.push("$player:${j.station}:${j.cell}:${j.stars}:${j.release}") }
+                wanted.push("${realm.stars(player)}")
+            }
+            assert at(t, row, "said") == std.text.join(told, "|")
+            assert at(t, row, "jails") == std.text.join(jails, "|")
+            assert at(t, row, "wanted") == wanted
+        }
+    }
+}
+
+test "a packed place is the original's number, also west and north of the middle" {
+    assert pack_pos(3, 65, 5) == 824633741377
+    assert pack_pos(-1, 64, -1) == -4032
+    assert pack_pos(-14, 72, -113) == -3573413253048
+}
+
+test "police blows, hits on units, tasing, lockpicks and drills match the original" {
+    provide { std.sys.SystemFs } {
+        let hits = oracle_table("realm_law_hits.tsv")
+        assert hits.len() == 400
+        for row in 0..hits.len() {
+            let amount = parse_f64(at(hits, row, "amount")).to_f32()
+            let caught = police_arrests(parse_f64(at(hits, row, "health")).to_f32(), amount, at(hits, row, "lethal") == "true",
+                parse_i64(at(hits, row, "stars")))
+            assert caught == (at(hits, row, "bust") == "true")
+            assert parse_f64(at(hits, row, "damage")) == (if caught { 0.0 } else { amount.to_f64() })
+        }
+        let units = oracle_table("realm_unit_hits.tsv")
+        assert units.len() == 600
+        for row in 0..units.len() {
+            let realm = new_realm()
+            let _ = realm.raise_stars(1, parse_i64(at(units, row, "stars")), 0)
+            let unit = match at(units, row, "unit") { "0" => LawUnit.Car, "1" => LawUnit.Heli, _ => LawUnit.Officer }
+            let player = at(units, row, "player") == "true"
+            let gone = at(units, row, "gone") == "true"
+            if player { let _ = realm.raise_stars(1, stars_for_hit(unit, gone), 0) }
+            assert realm.stars(1) == parse_i64(at(units, row, "stars_after"))
+            // a parked unit goes after whoever hits it
+            let sent = player && unit != .Officer && at(units, row, "idle") == "true"
+            assert sent == (at(units, row, "sent") == "true")
+        }
+        let tased = oracle_table("realm_tase.tsv")
+        let state = Tased { until: 0, free: 0 }
+        for row in 0..tased.len() {
+            state = tase(state, parse_i64(at(tased, row, "time")))
+            assert state == Tased { until: parse_i64(at(tased, row, "until")), free: parse_i64(at(tased, row, "free")) }
+        }
+        let picks = oracle_table("realm_picks.tsv")
+        assert picks.len() == 1500
+        for row in 0..picks.len() {
+            let rng = ic_core.Rng.new(parse_i64(at(picks, row, "seed")))
+            let away = parse_f64(at(picks, row, "away"))
+            let end = pick_end(at(picks, row, "ok") == "true", parse_i64(at(picks, row, "ticks")), away * away, mut rng)
+            let lost = parse_i64(at(picks, row, "picks")) - parse_i64(at(picks, row, "picks_after"))
+            let want: PickEnd = if at(picks, row, "open") == "true" { .Opened { worn: lost == 1 } }
+                else if at(picks, row, "said") == "The lockpick snapped." { .Snapped } else { .Nothing }
+            assert end == want && lost == (match end { .Snapped => 1, .Opened { worn } => if worn { 1 } else { 0 }, .Nothing => 0 })
+        }
+        let drills = oracle_table("realm_drill.tsv")
+        assert drills.len() == 180
+        let progress: Option<i64> = .None
+        for row in 0..drills.len() {
+            if at(drills, row, "step") == "0" { progress = .Some(0) }
+            let away = parse_f64(at(drills, row, "away"))
+            let text = ""
+            if progress is .Some(done) {
+                progress = drill_on(done, true, away * away)
+                if progress is .Some(next) {
+                    text = drill_text(next)
+                    if next >= DRILL_TICKS { progress = .None }
+                }
+            }
+            assert text == at(drills, row, "said")
+            assert (at(drills, row, "open") == "true") == (progress.is_none() && parse_i64(at(drills, row, "step")) >= 23
+                && parse_i64(at(drills, row, "run")) < 3)
+        }
+    }
+}
+
+test "stations are tried where the original tries them, facing the centre" {
+    provide { std.sys.SystemFs } {
+        let turns = oracle_table("realm_station_rot.tsv")
+        assert turns.len() == 81
+        for row in 0..turns.len() {
+            assert station_turn(parse_i64(turns.text(row, 0)), parse_i64(turns.text(row, 1))) == parse_i64(turns.text(row, 2))
+        }
+        let tries = oracle_table("realm_station_try.tsv")
+        assert tries.len() > 300
+        for row in 0..tries.len() {
+            let int = Vec.with_capacity<i64>(9)
+            for col in 0..9u64 { int.push(parse_i64(tries.text(row, col))) }
+            // the original gives up to six tries at once and keeps the last
+            assert station_try(spot(int[0], int[1], int[2]), int[3], int[5] - 1) == StationTry { x: int[6], z: int[7], extra: int[8] }
+        }
+    }
+}
+
+test "a player caught before any station stands is held in a field cell that goes with them" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        assert realm.arrest(tables, 1, "Ana", spot(10, 70, 20), 100, 0, 0).is_none()
+        assert realm.add_station(field_station(spot(10, 70, 20), 69)) == 1
+        let .Some(caught) = realm.arrest(tables, 1, "Ana", spot(10, 70, 20), 100, 0, 0) else {
+            assert false
+            return
+        }
+        assert caught.at == spot(10, 70, 21)
+        assert realm.prisoners(spot(10, 70, 24)) == [1]
+        assert realm.arrest(tables, 1, "Ana", spot(10, 70, 20), 100, 0, 0).is_none()
+        let .Some(out) = realm.release(1, true) else {
+            assert false
+            return
+        }
+        assert out.gone == .Some((spot(7, 69, 17), spot(13, 74, 24))) && out.front == .Some(spot(10, 70, 27))
+        assert realm.police.stations.len() == 0
+    }
+}
+
+test "stars fade one by one unless someone sees the player, and the board shows who was wanted" {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        assert realm.raise_stars(1, 2, 0) == .Some("§c§lWANTED ★★")
+        assert realm.raise_stars(1, 1, 0).is_none() && realm.stars(1) == 2
+        assert realm.raise_stars(1, 0, 9) == .Some("§c§lWANTED ★★★★★")
+        realm.track_crime(1, "Ana", true, 40)
+        let now: i64 = 0
+        let told: Vec<str> = []
+        for _second in 0..200 {
+            now += 20
+            if realm.fade_stars(1, now, now <= 100) is .Some(text) { told.push(text) }
+        }
+        assert told.len() == 5 && told[0] == "Heat is dropping... ★★★★" && told[4] == "You've lost them. Wanted level cleared."
+        assert realm.stars(1) == 0
+        let board = realm.posters([1, 2], now)
+        assert board.len() == 1 && board[0].stars == 5 && board[0].reward == 25000
+        assert realm.posters([2], now).len() == 0
+        assert realm.posters([1], 24041).len() == 0
+    }
+}
+
+test "the room put up on the spot is closed, with a door where the station says it is" {
+    let at = Spot3 { x: 100, y: 70, z: -40 }
+    let station = field_station(at, 69)
+    let last: Map<i64, str> = Map.new()
+    for b in field_cell_blocks(at, 69) { last.insert(pack_pos(b.0.x, b.0.y, b.0.z), b.1.clone()) }
+    assert last.len() == 7 * 8 * 6
+    let cell = station.cells[0]
+    assert (last.lookup(pack_pos(cell.door.x, cell.door.y, cell.door.z)) ?? "").contains("cell_door[facing=north,half=lower")
+    assert (last.lookup(pack_pos(cell.door.x, cell.door.y + 1, cell.door.z)) ?? "").contains("half=upper")
+    assert (last.lookup(pack_pos(cell.intercom.x, cell.intercom.y, cell.intercom.z)) ?? "").contains("cell_intercom")
+    assert (last.lookup(pack_pos(cell.spawn.x, cell.spawn.y, cell.spawn.z)) ?? "") == "minecraft:air"
+    let .Some((low, high)) = station.field else { assert false; return }
+    for x in low.x..high.x + 1 { for y in low.y..high.y + 1 { for z in low.z..high.z + 1 {
+        let edge = x == low.x || x == high.x || y == low.y || y == high.y || z == low.z || z == high.z
+        assert !edge || (last.lookup(pack_pos(x, y, z)) ?? "minecraft:air") != "minecraft:air"
+    } } }
+}

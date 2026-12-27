@@ -1,0 +1,113 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Jewelry and gadgets, bought or stolen, and arms from under the table: what a shop asks for them, what it pays, what a
+// back-room dealer has today, and what an officer who looks into a bag takes away.
+
+pub const DO_BACKROOM: u32 = 74
+/// A price asked at a display case holds this long; a second click within it buys.
+pub const OFFER_TICKS: i64 = 120
+pub const CASE_MINUTES: i64 = 12
+pub const REGISTER_MINUTES: i64 = 10
+const BUYER_RATE: f64 = 0.5
+const DEALER_RATE: f64 = 0.7
+const DEALER_TICKS: i64 = 24000
+
+/// The one mark on goods nobody may be caught with: only a fence takes them, and the police take them away.
+pub fn stolen_piece() -> ic_market.Piece { ic_market.Piece { paid: STOLEN } }
+
+pub struct CaseGood { pub item: str, pub label: str, pub price: i64 }
+
+/// What lies in a display case, by its `kind_gem`.
+pub fn case_good(tables: Tables, kind: str) -> Option<CaseGood> {
+    let t = tables.jewelry
+    for r in 0..t.len() { if t.text(r, 2) == kind { return .Some(CaseGood { item: t.text(r, 0).to_owned(), label: t.text(r, 3).to_owned(), price: table_int(t, r, 4) }) } }
+    .None
+}
+
+/// What the counter of a jewelry or pawn shop makes of a stack: money for it, or what the clerk says.
+@derive(Eq)
+pub enum Buyer { Pays { sum: i64 }, Says { line: str } }
+
+pub fn buyer_deal(tables: Tables, s: ic_market.Held, wanted: bool) -> Buyer {
+    let .Some(row) = tables.jewelry.row(s.item) else {
+        return .Says { line: "Buyer's counter: hold jewelry or gadgets and right-click to sell for half their value. Stolen goods: ask a fence." }
+    }
+    if s.piece.paid == STOLEN { return .Says { line: "\"Where did you get THAT? I don't buy hot goods. Find a fence.\"" } }
+    if wanted { return .Says { line: "\"Not while the police are after you.\"" } }
+    .Pays { sum: rounded((table_int(tables.jewelry, row, 4) * s.count).to_f64() * BUYER_RATE) }
+}
+
+pub struct Contraband { pub takes: Vec<(u64, i64)>, pub value: i64 }
+
+/// Everything in a bag that an officer would take, and what it is worth to the fine.
+pub fn contraband(tables: Tables, held: Vec<ic_market.Held>) -> Contraband {
+    let out = Contraband { takes: [], value: 0 }
+    for s in held {
+        if s.piece.paid != STOLEN && hot_row(tables, s.item) is .None { continue }
+        out.takes.push((s.slot, s.count))
+        out.value += std.num.max(100, loot_value(tables, s))
+    }
+    out
+}
+
+// ---- the dealer ----
+
+fn is_rounds(item: str) -> bool { item.ends_with("ammo") || item.ends_with("shells") }
+
+pub fn dealer_pile(item: str) -> i64 { if is_rounds(item) { 32 } else { 1 } }
+
+/// Four guns and two kinds of rounds, the same at every table until the next day.
+pub fn dealer_stock(tables: Tables, now: i64) -> Vec<str> {
+    let rng = ic_core.Rng.new(now / DEALER_TICKS * 7919 + 13)
+    let out: Vec<str> = []
+    for (group, most) in [("gun", 4u64), ("ammo", 2u64)] {
+        let pool: Vec<str> = []
+        for r in 0..tables.dealer_stock.len() {
+            if tables.dealer_stock.text(r, 2) == group && tables.dealer_stock.text(r, 3) == "yes" { pool.push(tables.dealer_stock.text(r, 1).to_owned()) }
+        }
+        let i = pool.len()
+        while i > 1 {
+            let other = rng.next_int(i)
+            i -= 1
+            let kept = pool[i].clone()
+            pool[i] = pool[other].clone()
+            pool[other] = kept
+        }
+        // the guns are all shuffled before the rounds are
+        for n in 0..std.num.min(most, pool.len()) { out.push(pool[n].clone()) }
+    }
+    out
+}
+
+/// `worth` is the list price, 0 when there is none.
+pub fn dealer_price(item: str, worth: i64) -> i64 {
+    let base = if worth > 0 { worth } else if is_rounds(item) { 60 } else { 1200 }
+    std.num.max(10, rounded(base.to_f64() * 1.15 * DEALER_RATE / 10.0) * 10)
+}
+
+pub fn page_dealer(tables: Tables, market: ic_market.Market, balance: i64, wanted: bool, now: i64) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Back-room table")
+    p.text(if wanted { "\"Cops are on you. Come back clean.\"" } else { "\"Cash only, no names. The guns are hot: an officer who searches you takes them.\"" }, if wanted { .Bad } else { .Muted })
+    let stock = dealer_stock(tables, now)
+    for i in 0..stock.len() {
+        let price = dealer_price(stock[i], list_price(market, stock[i]))
+        let pile = dealer_pile(stock[i])
+        let name = if pile > 1 { "$pile ${market.item_name(stock[i])}" } else { market.item_name(stock[i]) }
+        p.button_if(DO_BACKROOM, i.to_i64(), 0, "$name: ${ic_core.money(price)}", if wanted { "Not while the police look for you" } else if balance < price { "You cannot pay that" } else { "" })
+    }
+    p.text("New goods every day. Holding paper: sneak + click for gun-running jobs.", .Muted)
+    p
+}
+
+pub fn list_price(market: ic_market.Market, item: str) -> i64 {
+    match market.good(item) { .Some(i) => rounded(market.p.goods[i].worth()), .None => 0 }
+}
+
+/// Buys the `i`th of today's goods: what it is, `.None` when nothing came of it. Guns bear the mark.
+pub fn Realm.dealer_buy(realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, i: i64, day: i64) -> Option<ic_market.Gift> {
+    let stock = dealer_stock(tables, realm.now)
+    if realm.stars(player) > 0 || i < 0 || i >= stock.len().to_i64() { return .None }
+    let item = stock[i.to_u64()].clone()
+    if !market.charge(player, dealer_price(item, list_price(market, item)), "Back-room deal", day) { return .None }
+    .Some(ic_market.Gift { item: item, count: dealer_pile(item), piece: if is_rounds(item) { ic_market.Piece {} } else { stolen_piece() } })
+}

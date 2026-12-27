@@ -1,0 +1,220 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hangar spaces for the shipping company's planes. The rules and the page are ic_build's, the planes and their airports
+// ic_sea's; the lots with a hangar on them are the land's. Whoever has no free space gets no plane.
+
+const HANGAR_PAGE: u32 = 3
+const HANGAR_MAY: str = "Only the owner or a partner of that account can do this."
+
+/// The big airports: the six of the first nations and those of the new areas.
+fn hangar_fields(g: Game) -> Vec<ic_build.Airfield> {
+    let out: Vec<ic_build.Airfield> = []
+    for (place, id) in g.waters.company.atlas.airports() {
+        if !id.ends_with("_intl") && !id.ends_with("_air") { continue }
+        let p = g.waters.company.atlas.places[place.to_u64()]
+        out.push(ic_build.Airfield { id: id.clone(), name: p.name.clone(), x: p.x, z: p.z, open: !p.closed })
+    }
+    out
+}
+
+/// Airport lots with a hangar that somebody owns.
+fn hangar_lots(g: Game, fields: Vec<ic_build.Airfield>) -> Vec<ic_build.PlaneSpot> {
+    let out: Vec<ic_build.PlaneSpot> = []
+    for d in g.realty.land.deeds {
+        let .Lot { key } = d.what else { continue }
+        if !g.realty.land.lots.any({ l => l.key == key && l.kind == "hangar" }) { continue }
+        let .Some(f) = fields.find_index({ f => key.starts_with("${f.id}_") }) else { continue }
+        let account = if d.company == "" { ic_sea.player_account(d.owner.key) } else { "b:${d.company}" }
+        out.push(ic_build.PlaneSpot { key: ic_build.LOT_KEY + d.id.to_i64(), account: account, airport: fields[f].id.clone(), spaces: ic_build.LOT_SPACES })
+    }
+    out
+}
+
+fn hangar_fleet(g: Game) -> Vec<ic_build.Plane> {
+    let out: Vec<ic_build.Plane> = []
+    for v in g.waters.company.vehicles {
+        let spaces = ic_sea.hangar_spaces(v.ride)
+        if spaces > 0 { out.push(ic_build.Plane { id: v.id, account: v.account.clone(), label: ic_sea.RIDES[v.ride].label.clone(), spaces: spaces }) }
+    }
+    out
+}
+
+/// Rent, planes that lost their hangar, and which of them may not fly. Once a second.
+fn hangars_tick(mut g: Game) {
+    if g.estate.hangars.all.is_empty() && g.estate.hangars.parked.is_empty() {
+        g.waters.company.grounded = []
+        g.waters.company.elsewhere = []
+        return
+    }
+    let all = std.mem.replace(mut g.estate.hangars, ic_build.Hangars.new())
+    // A closed company's hangars are its owner's.
+    for account in all.all.map({ h => h.account.clone() }) {
+        if !account.starts_with("b:") || g.trade.market.account_owner(account) != 0 { continue }
+        if g.waters.company.owner_known(account) is .Some(heir) { all.inherit(account, ic_sea.player_account(heir)) }
+    }
+    let (fleet, lots) = (hangar_fleet(g), hangar_lots(g, hangar_fields(g)))
+    all.tidy(fleet, lots)
+    let today = g.trade.market.now / DAY
+    all.charge(today) { account, sum, why =>
+        let who = ic_sea.person_of(g.trade.market, account, 0)
+        ic_sea.debit(mut g.trade.market, account, who, sum, why)
+    }
+    let grounded: Vec<(u32, str)> = []
+    for p in fleet {
+        let why = all.grounded(p, lots)
+        if why != "" { grounded.push((p.id, why)) }
+    }
+    g.waters.company.grounded = grounded
+    g.waters.company.elsewhere = all.all.map({ h => h.account.clone() })
+    g.estate.hangars = all
+}
+
+/// The kinds of plane this account has no space for, and what to say then.
+fn tight_hangars(g: Game, account: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let (fleet, lots) = (hangar_fleet(g), hangar_lots(g, hangar_fields(g)))
+    for ride in 0..ic_sea.RIDES.len() {
+        let need = ic_sea.hangar_spaces(ride)
+        if need == 0 { continue }
+        let why = g.estate.hangars.refusal(account, need, lots, fleet)
+        if why != "" { out.push((ride, why)) }
+    }
+    out
+}
+
+/// Planes that joined the fleet since number `next` take their space, the nearest to `at` first, and stand at that airport
+/// when it is open. What the desk said about it.
+fn park_new_planes(mut g: Game, next: u32, at: (i64, i64), says: str) -> str {
+    let out = says.clone()
+    let new = hangar_fleet(g).filter { p => p.id >= next }
+    if new.is_empty() { return out }
+    let fields = hangar_fields(g)
+    let near = ic_build.nearest_fields(fields, at.0, at.1)
+    let (fleet, lots) = (hangar_fleet(g), hangar_lots(g, fields))
+    for p in new {
+        let .Some(slot) = g.estate.hangars.free(p.account, p.spaces, lots, fleet, if near.is_empty() { "" } else { near[0].id.clone() }) else { continue }
+        g.estate.hangars.park(p.id, slot.key)
+        let .Some(f) = fields.find_index({ f => f.id == slot.airport }) else { continue }
+        if !fields[f].open { continue }
+        if g.waters.company.atlas.find("air:${slot.airport}") is .Some(place) { out = g.waters.company.stand_at(p.id, place, out) }
+    }
+    out
+}
+
+// ---- the page ----
+
+fn hangar_account(mut g: Game, key: u64) -> str {
+    let i = g.waters.counter(key)
+    let account = g.waters.counters[i].look.account.clone()
+    if ic_sea.role_in(g.trade.market, account, key) < 0 { ic_sea.player_account(key) } else { account }
+}
+
+/// Where the player is on the map of the airports; from another world its middle.
+fn hangar_here(player: u32) -> (i64, i64) needs { marrow.WorldRead } {
+    let here = player_spot(player)
+    if here == NOWHERE { (0, 0) } else { here }
+}
+
+fn hangar_page(mut g: Game, player: u32) -> ic_ui.Page needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let i = g.waters.counter(key)
+    if g.clock < g.waters.counters[i].spaces_until && g.waters.counters[i].spaces is .Some(p) { return p.clone() }
+    let account = hangar_account(mut g, key)
+    let look = ic_build.HangarLook { account: account, name: ic_sea.account_name(g.trade.market, account), balance: ic_sea.account_balance(g.trade.market, account),
+        may: ic_sea.may_order(g.trade.market, account, key) == "", airport: g.waters.counters[i].airport.clone() }
+    let fields = hangar_fields(g)
+    let page = g.estate.hangars.page(look, fields, hangar_lots(g, fields), hangar_fleet(g), hangar_here(player))
+    g.waters.counters[i].spaces = .Some(page.clone())
+    g.waters.counters[i].spaces_until = g.clock + DESK_TICKS
+    page
+}
+
+fn hangar_act(mut g: Game, player: u32, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let i = g.waters.counter(key)
+    g.waters.counters[i].spaces = .None
+    let fields = hangar_fields(g)
+    let a = if act.a < 0 { u64.MAX } else { act.a.to_u64() }
+    if act.verb == ic_build.HANGAR_AT {
+        let here = hangar_here(player)
+        let near = ic_build.nearest_fields(fields, here.0, here.1)
+        if a < near.len() { g.waters.counters[i].airport = near[a].id.clone() }
+        return ""
+    }
+    let account = hangar_account(mut g, key)
+    if ic_sea.may_order(g.trade.market, account, key) != "" { return HANGAR_MAY }
+    let all = std.mem.replace(mut g.estate.hangars, ic_build.Hangars.new())
+    let says = ""
+    if act.verb == ic_build.HANGAR_RENT || act.verb == ic_build.HANGAR_BUY {
+        if act.b >= 0 && act.b.to_u64() < fields.len() {
+            says = all.take(account, fields[act.b.to_u64()], a, act.verb == ic_build.HANGAR_RENT, g.trade.market.now / DAY) { sum, why => ic_sea.debit(mut g.trade.market, account, key, sum, why) }
+        }
+    } else if act.verb == ic_build.HANGAR_PAY {
+        says = all.pay_debt(account, act.a) { sum, why => ic_sea.debit(mut g.trade.market, account, key, sum, why) }
+    } else if act.verb == ic_build.HANGAR_GIVE {
+        let (said, back) = all.give(account, act.a, hangar_fleet(g))
+        g.waters.company.credit(mut g.trade.market, account, back, "Sold a hangar")
+        says = said
+    }
+    g.estate.hangars = all
+    hangars_tick(mut g)
+    says
+}
+
+// ---- a plane built on a site ----
+
+/// The first finished cargo plane on a site, in a chest or where a machine puts its pieces, joins the fleet of whoever the
+/// building belongs to. It leaves its place only when the shipping company has taken it. What this player may not touch is
+/// passed over.
+fn plane_to_hangar(mut g: Game, player: u32, i: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let who = who_is(g, player, g.trade.account(player))
+    for a in g.estate.book.sites[i].land(g.realty.land) {
+        for role in [ic_work.Role.Machine, ic_work.Role.Store] { for n in 0..g.work.count_of(role) {
+            let c = ic_work.Cell { role: role, idx: n }
+            let at = g.work.place_of(c)
+            if at.dim != 0 || !a.has(at.pos.x, at.pos.z) || land_why(g, who, at.pos.x, at.pos.z) != "" { continue }
+            let (from, to) = g.work.outlets(c)
+            for s in from..to {
+                let st = g.work.slot(c, s)
+                if st.is_empty() { continue }
+                let .Some(ride) = plane_kind(g.work.t.items.hashes[st.id.to_u64()]) else { continue }
+                let (ok, says) = plane_joins(mut g, player, ride, at.pos.x, at.pos.z)
+                if ok { g.work.set_slot(c, s, if st.count == 1 { ic_work.Stack.empty() } else { st.with_count(st.count - 1) }) }
+                return says
+            }
+        } }
+        for c in ic_host.containers_in(0, a.x0.to_i32(), -64, a.z0.to_i32(), a.x1.to_i32(), 319, a.z1.to_i32()) {
+            if land_why(g, who, c.x.to_i64(), c.z.to_i64()) != "" || ic_host.is_unopened(0, c.x, c.y, c.z) { continue }
+            let .Some((x, y, z, slots)) = ic_host.storage_whole(0, c.x, c.y, c.z) else { continue }
+            for s in 0..slots {
+                let h = ic_host.storage_get(0, x, y, z, s)
+                if h.count == 0 { continue }
+                let .Some(ride) = plane_kind(h.bits) else { continue }
+                let (ok, says) = plane_joins(mut g, player, ride, x.to_i64(), z.to_i64())
+                if ok { let _ = ic_host.storage_take(0, x, y, z, ic_host.StackInfo { count: 1, ..h }) }
+                return says
+            }
+        }
+    }
+    "No finished cargo aircraft found. Leave the Transport Aircraft or Narrowbody Airliner in the machine that built it, or in a chest on your site."
+}
+
+fn plane_kind(bits: u64) -> Option<u64> {
+    let ride = ride_of(bits)?
+    if ic_sea.hangar_spaces(ride) > 0 { .Some(ride) } else { .None }
+}
+
+/// Whether the shipping company took a plane that stands at (x, z), and what it says.
+fn plane_joins(mut g: Game, player: u32, ride: u64, x: i64, z: i64) -> (bool, str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    // The company of the building comes first, then the land's.
+    let firm = g.estate.book.company_at(g.realty.land, g.build.firms.jobs, x, z)
+    if firm == "" && g.realty.land.at(x, z) is .Owned { deed } { firm = g.realty.land.deeds[deed].company.clone() }
+    let account = if firm == "" { ic_sea.player_account(key) } else { "b:$firm" }
+    let why = ic_sea.may_order(g.trade.market, account, key)
+    if why != "" { return (false, why) }
+    for t in tight_hangars(g, account) { if t.0 == ride { return (false, t.1.clone()) } }
+    let next = g.waters.company.next
+    let done = g.waters.company.register(mut g.trade.market, account, key, ride, x, z)
+    (done.ok, park_new_planes(mut g, next, (x, z), done.says))
+}

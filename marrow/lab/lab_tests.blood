@@ -1,0 +1,159 @@
+namespace ic_lab
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn table(name: str) -> ic_core.Table needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for root in ["../../../ic/data", "ic/data"] {
+        if std.sys.Fs.exists("${root}/oracle/${name}")? { return ic_core.Table.parse(std.sys.Fs.read_text("${root}/oracle/${name}")?) }
+    }
+    assert false
+    ic_core.Table.parse("")
+}
+
+test "oracle: drawings, sizes, readings and verdicts are the original's" {
+    provide { std.sys.SystemFs } {
+        let t = table("oracle_measure.tsv")?
+        assert t.len() > 1000
+        for r in 0..t.len() {
+            let d = drawing(t.text(r, 0), t.text(r, 1))
+            assert d.off == t.int(r, 2) && d.size == t.int(r, 3) && d.label == t.text(r, 4)
+            let seed = std.num.parse_i64(t.text(r, 6)) ?? 0
+            let size = true_size(d, t.int(r, 5), seed)
+            assert size == t.int(r, 7)
+            let cal = shown(CALIPER, size, seven(seed, 20))
+            let mic = shown(MICROMETER, size, seven(seed, 2))
+            assert cal == t.int(r, 8) && mic == t.int(r, 10)
+            assert verdict(d, cal, 20).to_int() == t.int(r, 9) && verdict(d, mic, 2).to_int() == t.int(r, 11)
+        }
+    }
+}
+
+@overflow(wrap)
+fn seven(seed: i64, more: i64) -> i64 { seed * 7 + more }
+
+fn Verdict.to_int(v: Verdict) -> i64 { match v { .None => 0, .Pass => 1, .Fail => 2, .Close => 3, .Cannot => 4 } }
+
+test "oracle: truing up a lathe or a mill goes as in the original" {
+    provide { std.sys.SystemFs } {
+        let t = table("oracle_setup.tsv")?
+        assert t.len() == 780
+        let s = Setup { lathe: false, x: 0, y: 0 }
+        for r in 0..t.len() {
+            if r % 13 == 0 { s = Setup.new(t.text(r, 0) == "true", std.num.parse_i64(t.text(r, 1)) ?? 0) }
+            else { s.adjust(t.int(r, 2), t.int(r, 3)) }
+            assert s.x == t.int(r, 4) && s.y == t.int(r, 5) && s.within() == (t.text(r, 6) == "true")
+        }
+    }
+}
+
+test "oracle: the lot records are the original's after every step" {
+    provide { std.sys.SystemFs } {
+        let t = table("oracle_lots.tsv")?
+        assert t.len() == 700
+        let l = Lots.new()
+        for r in 0..t.len() {
+            let n = t.int(r, 3).to_u32()
+            if t.text(r, 1) == "pack" { l.packed(t.text(r, 2).to_owned(), n, t.int(r, 5).to_u64(), t.int(r, 6)) }
+            else { l.checked(t.text(r, 2).to_owned(), n, t.int(r, 4).to_i32(), t.int(r, 5).to_u64(), t.int(r, 6)) }
+            let listed = t.text(r, 7).to_owned()
+            let want = listed.split("|")
+            assert want.len() <= l.lots.len()
+            for i in 0..want.len() {
+                let one = l.lots[l.lots.len() - want.len() + i]
+                let state: i64 = match one.state { .Waiting => 0, .Released => 1, .Failed => 2 }
+                assert want[i] == "${one.number}:${one.product}:${one.quantity}:${one.grade}:${state}:${one.day}:${one.owner}"
+            }
+        }
+        assert l.lots.len() == 200
+        let said = l.records(1, { product => product.clone() })
+        assert said.len() == 20 && said[0].starts_with("Lot ")
+    }
+}
+
+test "every medicine of the table does what its line says, and a crash comes once" {
+    provide { std.sys.SystemFs } {
+        let t = ic_core.Table.parse("")
+        for root in ["../../../ic/data", "ic/data"] { if std.sys.Fs.exists("$root/materials/meds.tsv")? { t = ic_core.Table.parse(std.sys.Fs.read_text("$root/materials/meds.tsv")?) } }
+        assert t.len() == 10
+        for r in 0..t.len() {
+            let .Some(m) = med(t, t.text(r, 0).to_owned()) else {
+                assert false
+                return
+            }
+            // Nothing of the line is left out: a part is one dose, and "clear" one for each word after it.
+            let parts: u64 = 0
+            let effects = t.text(r, t.col("effects")).to_owned()
+            for part in effects.split("|") { parts += if part.starts_with("clear") { part.split(" ").len() - 1 } else { 1 } }
+            assert m.doses.len() == parts && m.ticks > 0 && m.cooldown > 0
+            assert m.street == (m.crash_after > 0) && m.street == (m.crash.len() > 0)
+        }
+        let .Some(tar) = med(t, "black_tar") else {
+            assert false
+            return
+        }
+        assert tar.doses[0] == .HealAll && tar.doses[1] == .Give { effect: "minecraft:resistance", ticks: 2400, level: 3 }
+        assert tar.crash[3] == .Give { effect: "minecraft:nausea", ticks: 240, level: 0 } && tar.swallowed && tar.eaten
+        let .Some(heal) = med(t, "quick_heal") else {
+            assert false
+            return
+        }
+        assert heal.doses[0] == .Heal { amount: 10.0 } && !heal.swallowed
+        assert med(t, "painkillers") is .Some(pill) && pill.swallowed && pill.eaten
+        assert med(t, "antidote") is .Some(drops) && drops.swallowed && !drops.eaten
+        // Tar takes 30 ticks: nothing is heard in the first fifth of them, then every fourth.
+        let bites: Vec<i64> = []
+        for used in 0i64..31 { if tar.heard(used) { bites.push(used) } }
+        assert bites == [10, 14, 18, 22, 26] && !heal.heard(12)
+        assert med(t, "trauma_kit") is .Some(kit) && !kit.swallowed && !kit.needle && heal.needle
+        // Crumbs start below the eyes on the side they look to, and fly up: south, west, and straight down.
+        let rng = ic_core.Rng.new(3)
+        for _i in 0..20 {
+            let (south, up) = crumb(mut rng, 0.0, 0.0)
+            assert south.2 == 0.6 && south.1 <= -0.3 && south.1 >= -0.9 && up.1 >= 0.15 && up.1 <= 0.25
+            let (west, _w) = crumb(mut rng, 90.0, 0.0)
+            let (down, _d) = crumb(mut rng, 0.0, 90.0)
+            assert west.0 < -0.59 && west.0 > -0.61 && down.1 < -0.59 && down.1 > -0.61
+        }
+        assert med(t, "steel_ingot") is .None
+        let l = Lab.new()
+        l.will_crash(7, 100, "black_tar")
+        l.will_crash(7, 300, "combat_stims")
+        assert l.crash_due(7, 299) is .None && l.crash_due(8, 400) is .None
+        assert l.crash_due(7, 300) == .Some("combat_stims") && l.crash_due(7, 301) is .None
+    }
+}
+
+test "the lab's save comes back as it was, and one that was cut off is refused" {
+    let l = Lab.new()
+    l.stands.push(Stand { dim: 0, x: -5, y: 64, z: 9, face: 2, part: 3 })
+    l.lots.packed("saline_vials", 6, 7, 2)
+    l.will_crash(7, 100, "black_tar")
+    let raw = l.save()
+    let back = Lab.load(raw.clone())?
+    assert back.stands == l.stands && back.lots == l.lots && back.crashes == l.crashes
+    let _ = raw.pop()?
+    assert (try Lab.load(move raw)) is .Err(_)
+}
+
+test "the player's side cuts along with the server and ends with the same piece" {
+    provide { std.sys.SystemFs } {
+        let text = ""
+        for root in ["../../../ic/data", "ic/data"] { if std.sys.Fs.exists("$root/machines/tools.tsv")? { text = std.sys.Fs.read_text("$root/machines/tools.tsv")? } }
+        let b = Benches.new(text)
+        let program = "G21 G90\nT1 M6\nS1200 M3\nG0 Z5\nG0 X10 Y10\nG1 Z-2 F200\nG1 X50 F400\nG1 Y40\nG0 Z5\nM5\nM30"
+        let seen = Seen { what: IS_MILL, x: 1, y: 64, z: 2, face: 0, material: "steel", name: "Test", program: program.clone(), served: 0.0, rate: 2.0, result: [], made_by: IS_MILL }
+        assert b.take(ic_ui.pack(News.Shown { id: 9, seen: seen.clone() }), 10.0) && b.list.len() == 1
+        let whole = ic_work.Sim.cut(ic_core.Table.parse(text), IS_MILL, program)
+        while !whole.done() { let _ = whole.step(1.0e9) }
+        let now: f64 = 10.0
+        for _i in 0..20000 {
+            now += 0.05
+            b.list[0].run(now)
+        }
+        let .Some(sim) = b.list[0].sim else {
+            assert false
+            return
+        }
+        assert sim.done() && sim.mill.top == whole.mill.top
+        assert b.take(ic_ui.pack(News.Gone { id: 9 }), now) && b.list.len() == 0
+        assert !b.take([1u8, 2u8, 3u8], now)
+    }
+}

@@ -1,0 +1,275 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Alarms, vaults, and everything that can be robbed: what realm, `fight` and `lab` share of a robbery.
+
+/// Somebody was caught at a robbery, seen by a camera or set off a siren. The one way to raise an alarm: sirens and
+/// guard waves are those of `fight`, the stars those of realm. `heist` is a place with sirens and reinforcements,
+/// without it only the guards near turn on the player. The player gets at least `least` stars; 0 as `player` is nobody
+/// known, and only the sirens start. `why` is what the chat says the stars are for.
+pub fn raise_alarm(mut g: Game, at: ic_fight.Spot, player: u32, radius: i32, heist: bool, least: i64, why: str = "") needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let gang = at.dim == 0 && (in_den(g, at) || g.lands.realm.in_syndicate_house(table_spot(at.x, at.y, at.z)))
+    // The spawn town, around the middle of the map, gets no reinforcements.
+    let safe = at.dim == 0 && ic_realm.in_spawn_area(at.x.to_i64(), at.z.to_i64(), 0, 0)
+    g.combat.fixtures.security.alarm(at, key, radius, heist, gang, safe, g.clock.to_i64())
+    guards_alarmed(mut g, at, player, radius, gang)
+    camp_hears(mut g, at)
+    if key == 0 || gang { return }
+    wanted_for(mut g, player, least, 0, why)
+}
+
+/// Raises the stars to at least `least`, or by `more`, and tells the player when they went up.
+fn wanted_for(mut g: Game, player: u32, least: i64, more: i64, why: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return }
+    let had = g.lands.realm.stars(key)
+    let _ = g.lands.realm.raise_stars(key, least, more)
+    tell_wanted(g, player, key, had, why)
+}
+
+/// To whoever had `had` stars and has more now: how many, above the hotbar, and in the chat what for, such as "you robbed the bank".
+fn tell_wanted(g: Game, player: u32, key: u64, had: i64, why: str) needs { marrow.WorldWrite } {
+    let stars = g.lands.realm.stars(key)
+    if stars <= had { return }
+    let _ = ic_host.hint(player, ic_realm.wanted_line(stars))
+    if why != "" { let _ = ic_host.tell(player, "§cWanted: $why.") }
+}
+
+/// In a crime group's own place nobody calls the police.
+fn in_den(g: Game, at: ic_fight.Spot) -> bool {
+    for s in g.lands.realm.crime.sites {
+        let (dx, dy, dz) = (s.x - at.x.to_i64(), s.y - at.y.to_i64(), s.z - at.z.to_i64())
+        if dx * dx + dz * dz <= (s.radius + 8) * (s.radius + 8) && dy.abs() < 24 { return true }
+    }
+    false
+}
+
+// ---- what can be robbed: the rows are ic_realm.marks ----
+
+const ROB_BLOCKS: [str; 4] = ["secured_crate", "vault_shelf", "plaque_rack", "bank_till"]
+/// The game repeats a click every four ticks while the button is held; after this many without one it was let go.
+const CUT_HOLD: i64 = 10
+
+/// Somebody cutting something open, and when they last clicked on it.
+@derive(Copy)
+pub struct Cut { player: u32, at: ic_fight.Spot, end: i64, total: i64, held: i64 }
+
+/// The full name of a block of ours, without the namespace; empty for any other.
+fn mark_name(at: ic_fight.Spot) -> str needs { marrow.WorldRead } {
+    let name = ic_host.block_name(at.dim, at.x, at.y, at.z)
+    if name.starts_with("indcomplex:") { name.replace("indcomplex:", "") } else { "" }
+}
+
+/// Changes a block from one state to the other, such as from `open=false` to `open=true`.
+fn turn_mark(at: ic_fight.Spot, name: str, from: str, to: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if from != "" { let _ = ic_host.set_named_block(at.dim, at.x, at.y, at.z, "indcomplex:${name.replace(from, to)}") }
+}
+
+fn cut_tool(g: Game, player: u32, way: ic_realm.Way) -> bool needs { marrow.WorldRead } {
+    let h = ic_host.player_stack_get(player, ic_host.selected_slot(player))
+    if h.count == 0 { return false }
+    match g.trade.by_bits.lookup(h.bits) { .Some(n) => ic_realm.mark_opens(way, g.trade.names[n]), .None => false }
+}
+
+/// A click on something that can be robbed; false for any other block.
+fn robbery_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = spot_of(ev)
+    let name = mark_name(at)
+    let .Some(m) = ic_realm.mark_of(name) else { return false }
+    let here = table_spot(ev.x, ev.y, ev.z)
+    let now = g.lands.realm.now
+    if m.way == .Staff {
+        till_use(mut g, ev.player_id, at, name, m)
+    } else if name.contains(m.robbed) {
+        let left = g.lands.realm.refill_minutes(g.lands.t, here, now)
+        ic_host.say_bar(ev.player_id, if m.way != .Cut { "Cleaned out. Restocks in about $left min." }
+            else if cut_tool(g, ev.player_id, m.way) { "Already cut open." } else { "Cut open and emptied. Restocks in about $left min." })
+    } else if m.way == .Hand {
+        rob(mut g, ev.player_id, at, name, m)
+    } else if !cut_tool(g, ev.player_id, m.way) {
+        ic_host.say_bar(ev.player_id, "Hardened lock. Hold bolt cutters on it for ${ic_realm.CUT_TICKS / 20} s - it will sound the alarm.")
+    } else {
+        for i in 0..g.lands.cuts.len() {
+            if g.lands.cuts[i].player == ev.player_id && g.lands.cuts[i].at == at {
+                g.lands.cuts[i].held = now
+                return true
+            }
+        }
+        g.lands.cuts = g.lands.cuts.filter { c => c.player != ev.player_id }
+        g.lands.cuts.push(Cut { player: ev.player_id, at: at, end: now + ic_realm.CUT_TICKS, total: ic_realm.CUT_TICKS, held: now })
+    }
+    true
+}
+
+fn till_use(mut g: Game, player: u32, at: ic_fight.Spot, name: str, m: ic_realm.Mark) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let step = facing_step(ic_host.get_state(at.dim, at.x, at.y, at.z, "facing") ?? "north")
+    if !ic_realm.behind_counter(x - at.x.to_f64() - 0.5, z - at.z.to_f64() - 0.5, step[0].to_i64(), step[1].to_i64()) {
+        ic_host.say_bar(player, "Teller window. Deposits and withdrawals: ask a teller.")
+        return
+    }
+    let now = g.lands.realm.now
+    let here = table_spot(at.x, at.y, at.z)
+    if g.lands.realm.still_empty(here, now) {
+        ic_host.say_bar(player, "This till is empty. Back in ${g.lands.realm.refill_minutes(g.lands.t, here, now)} min.")
+        return
+    }
+    rob(mut g, player, at, name, m)
+}
+
+/// The deed: the loot comes out, the paper writes about it, the alarm goes off.
+fn rob(mut g: Game, player: u32, at: ic_fight.Spot, name: str, m: ic_realm.Mark) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return }
+    turn_mark(at, name, m.full, m.robbed)
+    let rng = ic_fight.LegacyRng.from_i64(g.lands.rng.next_long())
+    let sum: i64 = 0
+    for s in m.haul.roll(mut rng) {
+        let worth = if s.worth > 0 { s.worth * s.count.to_i64() } else { cargo_worth(g, s.item, s.count.to_i64()) }
+        sum += worth
+        if m.hands {
+            g.trade.give(player, ic_market.Gift { item: s.item.clone(), count: s.count.to_i64(), piece: loot_piece(s) })
+        } else {
+            ic_host.drop_item_meta(at.dim, at.x, at.y + 1, at.z, item_bits(s.item)[0], s.count.to_u32(), ic_host.marks_write(marks_of(loot_piece(s))) ?? 0)
+        }
+    }
+    let (x, y, z) = (at.x.to_i64(), at.y.to_i64(), at.z.to_i64())
+    g.lands.realm.heist_schedule_restock(g.lands.t, x, y, z, g.lands.realm.now)
+    // In a house of the syndicate it is the crooks' own: no crime, no news, only they mind.
+    let crooks = m.way == .Cut && at.dim == 0 && g.lands.realm.in_syndicate_house(table_spot(at.x, at.y, at.z))
+    let nation = nation_at(mut g, at.dim, x, z)
+    let place = ic_realm.vault_place(g.lands.t, x, z, casino_near(g, x, z), nation)
+    if !crooks { let _ = ic_realm.news_robbed(mut g.trade.market, g.lands.t, m.news, ic_host.player_name(player), sum, x, y, z, nation, place.0, place.1, g.trade.market.now) }
+    let sound: (str, f64, f64) = match m.way { .Cut => ("minecraft:block.iron_trapdoor.open", 1.2, 0.6), .Staff => ("minecraft:block.chain.break", 1.0, 1.2),
+        _ => ("minecraft:item.armor.equip_gold", 1.0, if m.haul == .Plaques { 1.2 } else { 1.0 }) }
+    let mid = middle(at)
+    ic_host.noise(sound.0, at.dim, mid[0], mid[1], mid[2], sound.1, sound.2)
+    if m.way == .Cut { ic_host.puff("minecraft:crit", at.dim, (mid[0], mid[1] + 0.3, mid[2]), (0.3, 0.2, 0.3), 0.3, 14) }
+    let why = m.deed()
+    raise_alarm(mut g, at, player, m.radius.to_i32(), m.heist, m.stars, why)
+    if crooks {
+        ic_host.say_bar(player, "§eYou cut open the crooks' crate. That is no crime.")
+        return
+    }
+    // The alarm comes first, and then the deed itself counts.
+    if m.more > 0 { wanted_for(mut g, player, m.stars, m.more, why) }
+    if m.haul == .Register { let _ = ic_host.tell(player, "Robbed the till: cash bundle worth ${ic_core.money(sum)}, wanted raised.") }
+    ic_host.say_bar(player, if m.done == "" { "Till robbed: ${ic_core.money(sum)}" } else { m.done.clone() })
+}
+
+/// What sets loot apart from the same thing bought: its price for the fence, and that jewels are stolen.
+fn loot_piece(s: ic_fight.LootStack) -> ic_market.Piece { if s.item.starts_with("jewel_") { ic_realm.stolen_piece() } else { ic_market.Piece { paid: s.worth } } }
+
+/// Somebody opened the cash truck: the paper writes about it. What it carries they take out themselves.
+fn truck_story(mut g: Game, player: u32, at: ic_fight.Spot) needs { marrow.WorldRead } {
+    let (x, y, z) = (at.x.to_i64(), at.y.to_i64(), at.z.to_i64())
+    let nation = nation_at(mut g, at.dim, x, z)
+    let _ = ic_realm.news_truck_breached(mut g.trade.market, g.lands.t, ic_host.player_name(player), x, y, z, nation, g.trade.market.now)
+}
+
+fn cargo_worth(g: Game, item: str, count: i64) -> i64 {
+    match g.trade.market.good(item) { .Some(i) => std.f64.floor(g.trade.market.p.goods[i].worth() + 0.5).to_i64() * count, .None => 0 }
+}
+
+fn casino_near(g: Game, x: i64, z: i64) -> str {
+    match g.town_middle() { .Some(m) => ic_realm.spindle_near((m.0, m.2), x, z), .None => "" }
+}
+
+fn robbery_tick(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    let i: u64 = 0
+    while i < g.lands.cuts.len() {
+        let c = g.lands.cuts[i]
+        let name = mark_name(c.at)
+        let row = ic_realm.mark_of(name)
+        let mid = middle(c.at)
+        let going = match row { .Some(m) => now - c.held <= CUT_HOLD && name.contains(m.full) && cut_tool(g, c.player, m.way), .None => false }
+        let left = c.end - now
+        if !going || left <= 0 {
+            let _ = g.lands.cuts.swap_remove(i) ?? return
+            if !going {
+                ic_host.say_bar(c.player, "Cut interrupted.")
+            } else if row is .Some(m) {
+                rob(mut g, c.player, c.at, name, m)
+                let _ = ic_host.wear_item(c.player, ic_host.selected_slot(c.player))
+            }
+            continue
+        }
+        let used = c.total - left
+        if used % 7 == 0 {
+            ic_host.noise("minecraft:block.chain.break", c.at.dim, mid[0], mid[1], mid[2], 0.9, 0.7 + (used % 21).to_f64() * 0.02)
+            ic_host.puff("minecraft:crit", c.at.dim, (mid[0], mid[1] + 0.25, mid[2]), (0.0, 0.0, 0.0), 0.2, 3)
+        }
+        if used % 10 == 0 { ic_host.say_bar(c.player, "Cutting ${used * 100 / std.num.max(1, c.total)}%") }
+        i += 1
+    }
+    if now % 100 == 53 { refill_marks(mut g, players) }
+}
+
+/// Puts back what is due, where the ground is loaded and nobody would see it happen.
+fn refill_marks(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for at in g.lands.realm.refills(g.lands.realm.now) {
+        let spot = ic_fight.Spot { dim: 0, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() }
+        if !spot_loaded(spot) { continue }
+        let name = mark_name(spot)
+        if ic_realm.mark_of(name) is .Some(m) {
+            if m.robbed != "" && name.contains(m.robbed) {
+                if players.any({ p => watches(p, spot) }) { continue }
+                turn_mark(spot, name, m.robbed, m.full)
+            }
+        }
+        g.lands.realm.refilled(at)
+    }
+}
+
+fn watches(player: u32, at: ic_fight.Spot) -> bool needs { marrow.WorldRead } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    let mid = middle(at)
+    dim == at.dim && (x - mid[0]) * (x - mid[0]) + (y - mid[1]) * (y - mid[1]) + (z - mid[2]) * (z - mid[2]) < ic_realm.REFILL_FAR * ic_realm.REFILL_FAR
+}
+
+// ---- chests that hold loot: the rules are ic_realm's boxes ----
+
+const HALF_CHEST: u16 = 27
+const LOOT_BOXES: [str; 3] = ["chest", "trapped_chest", "barrel"]
+
+/// The kind of loot place there, empty for none. An outpost holds what a base does.
+fn loot_place(g: Game, dim: i32, x: i64, z: i64) -> str {
+    if dim != 0 { return "" }
+    for c in g.regions.camps { if ic_realm.at_loot_place(x - c.at.0.to_i64(), z - c.at.2.to_i64(), c.wide, c.deep, 0) { return "base" } }
+    for s in g.realty.map.sites {
+        if ic_realm.loot_place_kind(s.kind) && ic_realm.at_loot_place(x - s.x, z - s.z, s.w, s.d, s.size) { return s.kind.clone() }
+    }
+    ""
+}
+
+fn loot_box(ev: ic_host.Event) -> bool { LOOT_BOXES.any({ b => ev.block_hash == content.id_hash("minecraft", b) }) }
+
+/// A box a player puts down at such a place is theirs for good.
+fn box_put(mut g: Game, ev: ic_host.Event) {
+    if loot_box(ev) && loot_place(g, ev.dim, ev.x.to_i64(), ev.z.to_i64()) != "" { g.lands.realm.box_placed(table_spot(ev.x, ev.y, ev.z)) }
+}
+
+/// Before a box opens: puts loot in when it is due. The box opens as always.
+fn box_use(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !loot_box(ev) { return }
+    let kind = loot_place(g, ev.dim, ev.x.to_i64(), ev.z.to_i64())
+    if kind == "" { return }
+    let .Some(whole) = ic_host.storage_whole(ev.dim, ev.x, ev.y, ev.z) else { return }
+    // Each half of a double chest is a box of its own.
+    let from: u16 = if whole.3 > HALF_CHEST && (whole.0, whole.1, whole.2) != (ev.x, ev.y, ev.z) { HALF_CHEST } else { 0 }
+    let to = std.num.min(whole.3, from + HALF_CHEST)
+    let used: i64 = 0
+    for s in from..to { if ic_host.chest_get(ev.dim, ev.x, ev.y, ev.z, s).count > 0 { used += 1 } }
+    if !g.lands.realm.box_opened(table_spot(ev.x, ev.y, ev.z), used, g.lands.realm.now) { return }
+    let rng = ic_fight.LegacyRng.from_i64(g.lands.rng.next_long())
+    let slot = from
+    for s in ic_realm.roll_box(g.lands.t, kind, mut rng) {
+        let bits = item_bits(s.item)[0]
+        let .Some(n) = g.trade.by_bits.lookup(bits) else { continue }
+        let meta = ic_host.marks_write(marks_of(loot_piece(s))) ?? 0
+        while slot < to && ic_host.chest_get(ev.dim, ev.x, ev.y, ev.z, slot).count > 0 { slot += 1 }
+        if slot >= to { return }
+        let _ = ic_host.chest_put(ev.dim, ev.x, ev.y, ev.z, slot, ic_host.StackInfo { bits: bits, count: std.num.min(s.count.to_u32(), g.trade.piles[n]), meta: meta })
+    }
+}

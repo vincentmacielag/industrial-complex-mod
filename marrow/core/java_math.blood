@@ -1,0 +1,1260 @@
+namespace ic_core
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Exact ports of the fdlibm routines the JDK uses for Math (sin, cos, tan, asin, acos,
+// atan, atan2, sqrt, hypot, pow, exp, log), plus Minecraft's float sin/cos lookup table.
+// Every operation follows the Java source's order and integer bit layout so results match
+// bit for bit, including special values and NaN propagation.
+
+const JM_SIGN_BIT: u32 = 0x8000_0000u32
+const JM_EXP_BITS: u32 = 0x7ff0_0000u32
+const JM_EXP_SIGNIF: u32 = 0x7fff_ffffu32
+const JM_TWO24: f64 = 16777216.0
+const JM_TWO54: f64 = 1.8014398509481984e16
+const JM_HUGE: f64 = 1.0e300
+const JM_TINY: f64 = 1.0e-300
+
+fn jm_hi(x: f64) -> i32 {
+    (std.f64.to_bits(x) >> 32).to_i32()
+}
+
+fn jm_lo(x: f64) -> i32 {
+    (std.f64.to_bits(x) & 0xffff_ffffu64).to_i32()
+}
+
+fn jm_with_hi(x: f64, high: i32) -> f64 {
+    let bits = std.f64.to_bits(x) & 0xffff_ffffu64
+    std.f64.from_bits(bits | (high.to_u32().to_u64() << 32))
+}
+
+fn jm_with_lo(x: f64, low: i32) -> f64 {
+    let bits = std.f64.to_bits(x) & 0xffff_ffff_0000_0000u64
+    std.f64.from_bits(bits | low.to_u32().to_u64())
+}
+
+fn jm_from_hi_lo(high: i32, low: i32) -> f64 {
+    std.f64.from_bits((high.to_u32().to_u64() << 32) | low.to_u32().to_u64())
+}
+
+fn jm_is_nan(x: f64) -> bool {
+    let bits = std.f64.to_bits(x)
+    (bits >> 52) & 0x7ffu64 == 0x7ffu64 && (bits & 0x000f_ffff_ffff_ffffu64) != 0u64
+}
+
+fn jm_is_inf(x: f64) -> bool {
+    let bits = std.f64.to_bits(x)
+    (bits & 0x7fff_ffff_ffff_ffffu64) == 0x7ff0_0000_0000_0000u64
+}
+
+fn jm_is_finite(x: f64) -> bool {
+    let bits = std.f64.to_bits(x)
+    (bits >> 52) & 0x7ffu64 != 0x7ffu64
+}
+
+fn jm_pow2(scale: i32) -> f64 {
+    std.f64.from_bits(((scale + 1023) & 0x7ff).to_u32().to_u64() << 52)
+}
+
+@overflow(wrap)
+fn jm_scalb(d: f64, scale: i32) -> f64 {
+    let limited_scale = if scale < 0 { if scale < -2099 { -2099 } else { scale } } else if scale > 2099 {
+        2099
+    } else {
+        scale
+    }
+    let increment = if limited_scale < 0 { -512 } else { 512 }
+    let delta = if limited_scale < 0 { jm_pow2(-512) } else { jm_pow2(512) }
+    let t = ((limited_scale >> 8).to_u32() >> 23).to_i32()
+    let adjust = ((limited_scale + t) & 511) - t
+    let scaled = d * jm_pow2(adjust)
+    let rest = limited_scale - adjust
+    while rest != 0 {
+        scaled *= delta
+        rest -= increment
+    }
+    scaled
+}
+
+@overflow(wrap)
+fn jm_kernel_sin(x: f64, y: f64, iy: i32) -> f64 {
+    let abs_high_x = jm_hi(x) & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x < 0x3e40_0000 && x.to_i32_sat() == 0 {
+        return x
+    }
+    let z = x * x
+    let cubic_term = z * x
+    let r = 0.00833333333332249 + z * (-0.0001984126982985795 + z * (2.7557313707070068e-06
+        + z * (-2.5050760253406863e-08 + z * 1.58969099521155e-10)))
+    if iy == 0 {
+        x + cubic_term * (-0.16666666666666632 + z * r)
+    } else {
+        x - ((z * (0.5 * y - cubic_term * r) - y) - cubic_term * -0.16666666666666632)
+    }
+}
+
+@overflow(wrap)
+fn jm_kernel_cos(x: f64, y: f64) -> f64 {
+    let abs_high_x = jm_hi(x) & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x < 0x3e40_0000 && x.to_i32_sat() == 0 {
+        return 1.0
+    }
+    let z = x * x
+    let r = z * (0.0416666666666666 + z * (-0.001388888888887411 + z * (2.480158728947673e-05
+        + z * (-2.7557314351390663e-07 + z * (2.087572321298175e-09 + z * -1.1359647557788195e-11)))))
+    if abs_high_x < 0x3fd3_3333 {
+        return 1.0 - (0.5 * z - (z * r - x * y))
+    }
+    let large_x_threshold = if abs_high_x > 0x3fe9_0000 { 0.28125 } else { jm_from_hi_lo(abs_high_x - 0x0020_0000, 0) }
+    let half_z_minus_qx = 0.5 * z - large_x_threshold
+    let a = 1.0 - large_x_threshold
+    a - (half_z_minus_qx - (z * r - x * y))
+}
+
+const JM_T: [f64; 13] = [
+    0.3333333333333341, 0.13333333333320124, 0.05396825397622605, 0.021869488294859542,
+    0.0088632398235993, 0.0035920791075913124, 0.0014562094543252903, 0.0005880412408202641,
+    0.0002464631348184699, 7.817944429395571e-05, 7.140724913826082e-05, -1.8558637485527546e-05,
+    2.590730518636337e-05,
+]
+
+const JM_PIO4: f64 = 0.7853981633974483
+const JM_PIO4LO: f64 = 3.061616997868383e-17
+
+@overflow(wrap)
+fn jm_kernel_tan(x: f64, y: f64, iy: i32) -> f64 {
+    let high_x = jm_hi(x)
+    let abs_high_x = high_x & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x < 0x3e30_0000 && x.to_i32_sat() == 0 {
+        if ((abs_high_x | jm_lo(x)) | (iy + 1)) == 0 {
+            return 1.0 / std.f64.abs(x)
+        }
+        if iy == 1 {
+            return x
+        }
+        let z = jm_with_lo(x + y, 0)
+        let tangent_term = y - (z - x)
+        let a = -1.0 / (x + y)
+        let t = jm_with_lo(a, 0)
+        let s = 1.0 + t * z
+        return t + a * (s + t * tangent_term)
+    }
+    let base_x = x
+    let base_y = y
+    if abs_high_x >= 0x3fe5_9428 {
+        if high_x < 0 {
+            base_x = -base_x
+            base_y = -base_y
+        }
+        let z = JM_PIO4 - base_x
+        let w = JM_PIO4LO - base_y
+        base_x = z + w
+        base_y = 0.0
+    }
+    let z = base_x * base_x
+    let w = z * z
+    let r = JM_T[1] + w * (JM_T[3] + w * (JM_T[5] + w * (JM_T[7] + w * (JM_T[9] + w * JM_T[11]))))
+    let tangent_term = z * (JM_T[2] + w * (JM_T[4] + w * (JM_T[6] + w * (JM_T[8] + w * (JM_T[10] + w * JM_T[12])))))
+    let s = z * base_x
+    let series_r2 = base_y + z * (s * (r + tangent_term) + base_y)
+    let series_r3 = series_r2 + JM_T[0] * s
+    let x_plus_r3 = base_x + series_r3
+    if abs_high_x >= 0x3fe5_9428 {
+        let circle_radius = iy.to_f64()
+        let sign = (1 - ((high_x >> 30) & 2)).to_f64()
+        return sign * (circle_radius - 2.0 * (base_x - (x_plus_r3 * x_plus_r3 / (x_plus_r3 + circle_radius) - series_r3)))
+    }
+    if iy == 1 {
+        return x_plus_r3
+    }
+    let reduced_high = jm_with_lo(x_plus_r3, 0)
+    let reduced_low = series_r3 - (reduced_high - base_x)
+    let reciprocal_value = -1.0 / x_plus_r3
+    let reciprocal_high = jm_with_lo(reciprocal_value, 0)
+    let reciprocal_scale = 1.0 + reciprocal_high * reduced_high
+    reciprocal_high + reciprocal_value * (reciprocal_scale + reciprocal_high * reduced_low)
+}
+
+const JM_TWO_OVER_PI: [i32; 66] = [
+    0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C, 0x439041,
+    0xFE5163, 0xABDEBB, 0xC561B7, 0x246E3A, 0x424DD2, 0xE00649, 0x2EEA09, 0xD1921C,
+    0xFE1DEB, 0x1CB129, 0xA73EE8, 0x8235F5, 0x2EBB44, 0x84E99C, 0x7026B4, 0x5F7E41,
+    0x3991D6, 0x398353, 0x39F49C, 0x845F8B, 0xBDF928, 0x3B1FF8, 0x97FFDE, 0x05980F,
+    0xEF2F11, 0x8B5A0A, 0x6D1F6D, 0x367ECF, 0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D,
+    0x7527BA, 0xC7EBE5, 0xF17B3D, 0x0739F7, 0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08,
+    0x560330, 0x46FC7B, 0x6BABF0, 0xCFBC20, 0x9AF436, 0x1DA9E3, 0x91615E, 0xE61B08,
+    0x659985, 0x5F14A0, 0x68408D, 0xFFD880, 0x4D7327, 0x310606, 0x1556CA, 0x73A8C9,
+    0x60E27B, 0xC08C6B,
+]
+
+const JM_NPIO2_HW: [i32; 32] = [
+    0x3FF921FB, 0x400921FB, 0x4012D97C, 0x401921FB, 0x401F6A7A, 0x4022D97C, 0x4025FDBB,
+    0x402921FB, 0x402C463A, 0x402F6A7A, 0x4031475C, 0x4032D97C, 0x40346B9C, 0x4035FDBB,
+    0x40378FDB, 0x403921FB, 0x403AB41B, 0x403C463A, 0x403DD85A, 0x403F6A7A, 0x40407E4C,
+    0x4041475C, 0x4042106C, 0x4042D97C, 0x4043A28C, 0x40446B9C, 0x404534AC, 0x4045FDBB,
+    0x4046C6CB, 0x40478FDB, 0x404858EB, 0x404921FB,
+]
+
+const JM_PIO2_1: f64 = 1.5707963267341256
+const JM_PIO2_1T: f64 = 6.077100506506192e-11
+const JM_PIO2_2: f64 = 6.077100506303966e-11
+const JM_PIO2_2T: f64 = 2.0222662487959506e-21
+const JM_PIO2_3: f64 = 2.0222662487111665e-21
+const JM_PIO2_3T: f64 = 8.4784276603689e-32
+const JM_INVPIO2: f64 = 0.6366197723675814
+
+const JM_PIO2_TABLE: [f64; 8] = [
+    1.570796251296997, 7.549789415861596e-08, 5.390302529957765e-15, 3.282003415807913e-22,
+    1.270655753080676e-29, 1.2293330898111133e-36, 2.7337005381646456e-44, 2.1674168387780482e-51,
+]
+
+const JM_TWON24: f64 = 5.960464477539063e-08
+
+@overflow(wrap)
+fn jm_kernel_rem_pio2(x: [f64; 3], e0: i32, nx: i32) -> (i32, f64, f64) {
+    let two_over_pi_words: [f64; 20] = [0.0; 20]
+    let pio2_terms: [f64; 20] = [0.0; 20]
+    let convolution: [f64; 20] = [0.0; 20]
+    let integer_words: [i32; 20] = [0; 20]
+    let block_span = 4
+    let window_width = 4
+    let input_size = nx - 1
+    let jv0 = (e0 - 3) / 24
+    let table_offset = if jv0 < 0 { 0 } else { jv0 }
+    let q0_init = e0 - 24 * (table_offset + 1)
+    let j = table_offset - input_size
+    let m = input_size + block_span
+    for ii in 0..(m + 1).to_u64() {
+        let word_index = j + ii.to_i32()
+        two_over_pi_words[ii] = if word_index < 0 { 0.0 } else { JM_TWO_OVER_PI[word_index.to_u64()].to_f64() }
+    }
+    for ii in 0..(block_span + 1).to_u64() {
+        let weighted_sum: f64 = 0.0
+        let outer_word = ii.to_i32()
+        for jj in 0..(input_size + 1).to_u64() {
+            weighted_sum += x[jj] * two_over_pi_words[(input_size + outer_word - jj.to_i32()).to_u64()]
+        }
+        convolution[ii] = weighted_sum
+    }
+    let last_block = block_span
+    let scale_exponent = q0_init
+    let z = 0.0
+    let half_flag: i32 = 0
+    let n = 0
+    loop {
+        let top_word = convolution[last_block.to_u64()]
+        let zrun = top_word
+        let local_z = zrun
+        let j = last_block
+        let i = 0
+        while j > 0 {
+            let weighted_sum = (JM_TWON24 * local_z).to_i32_sat().to_f64()
+            integer_words[i] = (local_z - JM_TWO24 * weighted_sum).to_i32_sat()
+            local_z = convolution[(j - 1).to_u64()] + weighted_sum
+            j -= 1
+            i += 1
+        }
+        z = jm_scalb(local_z, scale_exponent)
+        z -= 8.0 * std.f64.floor(z * 0.125)
+        n = z.to_i32_sat()
+        z -= n.to_f64()
+        half_flag = 0
+        if scale_exponent > 0 {
+            let series_index = integer_words[(last_block - 1).to_u64()] >> (24 - scale_exponent)
+            n += series_index
+            integer_words[(last_block - 1).to_u64()] -= series_index << (24 - scale_exponent)
+            half_flag = integer_words[(last_block - 1).to_u64()] >> (23 - scale_exponent)
+        } else if scale_exponent == 0 {
+            half_flag = integer_words[(last_block - 1).to_u64()] >> 23
+        } else if z >= 0.5 {
+            half_flag = 2
+        }
+        if half_flag > 0 {
+            n += 1
+            let carry: i32 = 0
+            for ii in 0..last_block.to_u64() {
+                let word_index = integer_words[ii]
+                if carry == 0 {
+                    if word_index != 0 {
+                        carry = 1
+                        integer_words[ii] = 0x100_0000 - word_index
+                    }
+                } else {
+                    integer_words[ii] = 0xff_ffff - word_index
+                }
+            }
+            if scale_exponent > 0 {
+                if scale_exponent == 1 {
+                    integer_words[(last_block - 1).to_u64()] &= 0x7f_ffff
+                } else if scale_exponent == 2 {
+                    integer_words[(last_block - 1).to_u64()] &= 0x3f_ffff
+                }
+            }
+            if half_flag == 2 {
+                z = 1.0 - z
+                if carry != 0 {
+                    z -= jm_scalb(1.0, scale_exponent)
+                }
+            }
+        }
+        if z == 0.0 {
+            let jall = 0
+            let idx = last_block - 1
+            while idx >= block_span {
+                jall |= integer_words[idx.to_u64()]
+                idx -= 1
+            }
+            if jall == 0 {
+                let k: i32 = 1
+                while integer_words[(last_block - k).to_u64()] == 0 {
+                    k += 1
+                }
+                let series_index = last_block + 1
+                while series_index <= last_block + k {
+                    two_over_pi_words[(input_size + series_index).to_u64()] = JM_TWO_OVER_PI[(table_offset + series_index).to_u64()].to_f64()
+                    let weighted_sum: f64 = 0.0
+                    for jj in 0..(input_size + 1).to_u64() {
+                        weighted_sum += x[jj] * two_over_pi_words[(input_size + series_index - jj.to_i32()).to_u64()]
+                    }
+                    convolution[series_index.to_u64()] = weighted_sum
+                    series_index += 1
+                }
+                last_block += k
+                continue
+            }
+        }
+        break
+    }
+    if z == 0.0 {
+        last_block -= 1
+        scale_exponent -= 24
+        while integer_words[last_block.to_u64()] == 0 {
+            last_block -= 1
+            scale_exponent -= 24
+        }
+    } else {
+        z = jm_scalb(z, -scale_exponent)
+        if z >= JM_TWO24 {
+            let weighted_sum = (JM_TWON24 * z).to_i32_sat().to_f64()
+            integer_words[last_block.to_u64()] = (z - JM_TWO24 * weighted_sum).to_i32_sat()
+            last_block += 1
+            scale_exponent += 24
+            integer_words[last_block.to_u64()] = weighted_sum.to_i32_sat()
+        } else {
+            integer_words[last_block.to_u64()] = z.to_i32_sat()
+        }
+    }
+    let weighted_sum = jm_scalb(1.0, scale_exponent)
+    let qidx = last_block
+    while qidx >= 0 {
+        convolution[qidx.to_u64()] = weighted_sum * integer_words[qidx.to_u64()].to_f64()
+        weighted_sum *= JM_TWON24
+        qidx -= 1
+    }
+    let i = last_block
+    while i >= 0 {
+        let fw2: f64 = 0.0
+        let k = 0
+        while k <= window_width && k <= last_block - i {
+            fw2 += JM_PIO2_TABLE[k.to_u64()] * convolution[(i + k).to_u64()]
+            k += 1
+        }
+        pio2_terms[(last_block - i).to_u64()] = fw2
+        i -= 1
+    }
+    let fw3: f64 = 0.0
+    let index = last_block
+    while index >= 0 {
+        fw3 += pio2_terms[index.to_u64()]
+        index -= 1
+    }
+    let value_hi = if half_flag == 0 { fw3 } else { -fw3 }
+    let fw4 = pio2_terms[0] - fw3
+    for ii in 1u64..(last_block + 1).to_u64() {
+        fw4 += pio2_terms[ii]
+    }
+    let value_lo = if half_flag == 0 { fw4 } else { -fw4 }
+    (n & 7, value_hi, value_lo)
+}
+
+@overflow(wrap)
+fn jm_rem_pio2(x: f64) -> (i32, f64, f64) {
+    let high_x = jm_hi(x)
+    let abs_high_x = high_x & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x <= 0x3fe9_21fb {
+        return (0, x, 0.0)
+    }
+    if abs_high_x < 0x4002_d97c {
+        if high_x > 0 {
+            let z = x - JM_PIO2_1
+            if abs_high_x != 0x3ff9_21fb {
+                let value_hi = z - JM_PIO2_1T
+                return (1, value_hi, (z - value_hi) - JM_PIO2_1T)
+            }
+            let reduced_twice = z - JM_PIO2_2
+            let value_hi = reduced_twice - JM_PIO2_2T
+            return (1, value_hi, (reduced_twice - value_hi) - JM_PIO2_2T)
+        }
+        let z = x + JM_PIO2_1
+        if abs_high_x != 0x3ff_921fb {
+            let value_hi = z + JM_PIO2_1T
+            return (-1, value_hi, (z - value_hi) + JM_PIO2_1T)
+        }
+        let reduced_twice = z + JM_PIO2_2
+        let value_hi = reduced_twice + JM_PIO2_2T
+        return (-1, value_hi, (reduced_twice - value_hi) + JM_PIO2_2T)
+    }
+    if abs_high_x <= 0x4139_21fb {
+        let t = std.f64.abs(x)
+        let n = (t * JM_INVPIO2 + 0.5).to_i32_sat()
+        let count_float = n.to_f64()
+        let r = t - count_float * JM_PIO2_1
+        let w = count_float * JM_PIO2_1T
+        if n >= 32 || abs_high_x == JM_NPIO2_HW[(n - 1).to_u64()] {
+            let j = abs_high_x >> 20
+            let value_hi = r - w
+            let i = j - (((jm_hi(value_hi)) >> 20) & 0x7ff)
+            if i > 16 {
+                let residual_before = r
+                let correction_product = count_float * JM_PIO2_2
+                r = residual_before - correction_product
+                w = count_float * JM_PIO2_2T - ((residual_before - r) - correction_product)
+                value_hi = r - w
+                i = j - (((jm_hi(value_hi)) >> 20) & 0x7ff)
+                if i > 49 {
+                    let ttt = r
+                    let www = count_float * JM_PIO2_3
+                    r = ttt - www
+                    w = count_float * JM_PIO2_3T - ((ttt - r) - www)
+                    value_hi = r - w
+                }
+            }
+            let value_lo = (r - value_hi) - w
+            if high_x < 0 { return (-n, -value_hi, -value_lo) }
+            return (n, value_hi, value_lo)
+        }
+        let value_hi = r - w
+        let value_lo = (r - value_hi) - w
+        if high_x < 0 { return (-n, -value_hi, -value_lo) }
+        return (n, value_hi, value_lo)
+    }
+    if abs_high_x >= 0x7ff0_0000 {
+        let nan = x - x
+        return (0, nan, nan)
+    }
+    let truncated_x = std.f64.from_bits(std.f64.to_bits(x) & 0xffff_ffffu64)
+    let base_exponent = (abs_high_x >> 20) - 1046
+    let z = jm_with_hi(truncated_x, abs_high_x - (base_exponent << 20))
+    let limbs: [f64; 3] = [0.0; 3]
+    let z = z
+    for i in 0..2 {
+        limbs[i] = z.to_i32_sat().to_f64()
+        z = (z - limbs[i]) * JM_TWO24
+    }
+    limbs[2] = z
+    let limb_count: i32 = 3
+    while limbs[(limb_count - 1).to_u64()] == 0.0 { limb_count -= 1 }
+    let (n, value_hi, value_lo) = jm_kernel_rem_pio2(limbs, base_exponent, limb_count)
+    if high_x < 0 { return (-n, -value_hi, -value_lo) }
+    (n, value_hi, value_lo)
+}
+
+pub fn sin(x: f64) -> f64 {
+    let abs_high_x = jm_hi(x) & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x <= 0x3fe9_21fb {
+        return jm_kernel_sin(x, 0.0, 0)
+    }
+    if abs_high_x >= 0x7ff0_0000 {
+        return x - x
+    }
+    let (n, value_hi, value_lo) = jm_rem_pio2(x)
+    let quadrant = n & 3
+    if quadrant == 0 { return jm_kernel_sin(value_hi, value_lo, 1) }
+    if quadrant == 1 { return jm_kernel_cos(value_hi, value_lo) }
+    if quadrant == 2 { return -jm_kernel_sin(value_hi, value_lo, 1) }
+    -jm_kernel_cos(value_hi, value_lo)
+}
+
+pub fn cos(x: f64) -> f64 {
+    let abs_high_x = jm_hi(x) & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x <= 0x3fe9_21fb {
+        return jm_kernel_cos(x, 0.0)
+    }
+    if abs_high_x >= 0x7ff0_0000 {
+        return x - x
+    }
+    let (n, value_hi, value_lo) = jm_rem_pio2(x)
+    let quadrant = n & 3
+    if quadrant == 0 { return jm_kernel_cos(value_hi, value_lo) }
+    if quadrant == 1 { return -jm_kernel_sin(value_hi, value_lo, 1) }
+    if quadrant == 2 { return -jm_kernel_cos(value_hi, value_lo) }
+    jm_kernel_sin(value_hi, value_lo, 1)
+}
+
+// sin and cos of one angle sharing the same range reduction, returning the exact bits each
+// standalone routine produces. Movement ticks need both for a heading every tick.
+pub fn sin_cos(x: f64) -> (f64, f64) {
+    let abs_high_x = jm_hi(x) & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x <= 0x3fe9_21fb {
+        return (jm_kernel_sin(x, 0.0, 0), jm_kernel_cos(x, 0.0))
+    }
+    if abs_high_x >= 0x7ff0_0000 {
+        let quiet_nan = x - x
+        return (quiet_nan, quiet_nan)
+    }
+    let (n, value_hi, value_lo) = jm_rem_pio2(x)
+    let quadrant = n & 3
+    if quadrant == 0 {
+        return (jm_kernel_sin(value_hi, value_lo, 1), jm_kernel_cos(value_hi, value_lo))
+    }
+    if quadrant == 1 {
+        return (jm_kernel_cos(value_hi, value_lo), -jm_kernel_sin(value_hi, value_lo, 1))
+    }
+    if quadrant == 2 {
+        return (-jm_kernel_sin(value_hi, value_lo, 1), -jm_kernel_cos(value_hi, value_lo))
+    }
+    (-jm_kernel_cos(value_hi, value_lo), jm_kernel_sin(value_hi, value_lo, 1))
+}
+
+pub fn tan(x: f64) -> f64 {
+    let abs_high_x = jm_hi(x) & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x <= 0x3fe9_21fb {
+        return jm_kernel_tan(x, 0.0, 1)
+    }
+    if abs_high_x >= 0x7ff0_0000 {
+        return x - x
+    }
+    let (n, value_hi, value_lo) = jm_rem_pio2(x)
+    jm_kernel_tan(value_hi, value_lo, 1 - ((n & 1) << 1))
+}
+
+const JM_ATANHI: [f64; 4] = [
+    0.4636476090008061, 0.7853981633974483, 0.982793723247329, 1.5707963267948966,
+]
+const JM_ATANLO: [f64; 4] = [
+    2.2698777452961687e-17, 3.061616997868383e-17, 1.3903311031230998e-17,
+    6.123233995736766e-17,
+]
+const JM_ATAN_A: [f64; 11] = [
+    0.3333333333333293, -0.19999999999876483, 0.14285714272503466, -0.11111110405462356,
+    0.09090887133436507, -0.0769187620504483, 0.06661073137387531, -0.058335701337905735,
+    0.049768779946159324, -0.036531572744216916, 0.016285820115365782,
+]
+
+pub fn atan(x: f64) -> f64 {
+    let high_x = jm_hi(x)
+    let abs_high_x = high_x & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x >= 0x4410_0000 {
+        if abs_high_x > 0x7ff0_0000 || (abs_high_x == 0x7ff0_0000 && jm_lo(x) != 0) {
+            return x + x
+        }
+        if high_x > 0 { return JM_ATANHI[3] + JM_ATANLO[3] }
+        return -JM_ATANHI[3] - JM_ATANLO[3]
+    }
+    let abs_argument = x
+    let id: i32 = -1
+    if abs_high_x < 0x3fdc_0000 {
+        if abs_high_x < 0x3e20_0000 {
+            return abs_argument
+        }
+        id = -1
+    } else {
+        abs_argument = std.f64.abs(abs_argument)
+        if abs_high_x < 0x3ff3_0000 {
+            if abs_high_x < 0x3fe6_0000 {
+                id = 0
+                abs_argument = (2.0 * abs_argument - 1.0) / (2.0 + abs_argument)
+            } else {
+                id = 1
+                abs_argument = (abs_argument - 1.0) / (abs_argument + 1.0)
+            }
+        } else if abs_high_x < 0x4003_8000 {
+            id = 2
+            abs_argument = (abs_argument - 1.5) / (1.0 + 1.5 * abs_argument)
+        } else {
+            id = 3
+            abs_argument = -1.0 / abs_argument
+        }
+    }
+    let z = abs_argument * abs_argument
+    let w = z * z
+    let series_first = z * (JM_ATAN_A[0] + w * (JM_ATAN_A[2] + w * (JM_ATAN_A[4] + w * (JM_ATAN_A[6]
+        + w * (JM_ATAN_A[8] + w * JM_ATAN_A[10])))))
+    let series_second = w * (JM_ATAN_A[1] + w * (JM_ATAN_A[3] + w * (JM_ATAN_A[5] + w * (JM_ATAN_A[7]
+        + w * JM_ATAN_A[9]))))
+    if id < 0 {
+        return abs_argument - abs_argument * (series_first + series_second)
+    }
+    let atan_value = JM_ATANHI[id.to_u64()] - ((abs_argument * (series_first + series_second) - JM_ATANLO[id.to_u64()]) - abs_argument)
+    if high_x < 0 { -atan_value } else { atan_value }
+}
+
+@overflow(wrap)
+pub fn atan2(y: f64, x: f64) -> f64 {
+    let high_x = jm_hi(x)
+    let abs_high_x = high_x & JM_EXP_SIGNIF.to_i32()
+    let low_x = jm_lo(x)
+    let high_y = jm_hi(y)
+    let abs_high_y = high_y & JM_EXP_SIGNIF.to_i32()
+    let low_y = jm_lo(y)
+    if jm_is_nan(x) || jm_is_nan(y) {
+        return x + y
+    }
+    if (((high_x - 0x3ff0_0000) | low_x) == 0) {
+        return atan(y)
+    }
+    let m = ((high_y >> 31) & 1) | ((high_x >> 30) & 2)
+    if (abs_high_y | low_y) == 0 {
+        if m == 0 || m == 1 { return y }
+        if m == 2 { return 3.141592653589793 + JM_TINY }
+        return -3.141592653589793 - JM_TINY
+    }
+    if (abs_high_x | low_x) == 0 {
+        if high_y < 0 { return -1.5707963267948966 - JM_TINY }
+        return 1.5707963267948966 + JM_TINY
+    }
+    if abs_high_x == 0x7ff0_0000 {
+        if abs_high_y == 0x7ff0_0000 {
+            if m == 0 { return 0.7853981633974483 + JM_TINY }
+            if m == 1 { return -0.7853981633974483 - JM_TINY }
+            if m == 2 { return 3.0 * 0.7853981633974483 + JM_TINY }
+            return -3.0 * 0.7853981633974483 - JM_TINY
+        }
+        if m == 0 { return 0.0 }
+        if m == 1 { return -0.0 }
+        if m == 2 { return 3.141592653589793 + JM_TINY }
+        return -3.141592653589793 - JM_TINY
+    }
+    if abs_high_y == 0x7ff0_0000 {
+        if high_y < 0 { return -1.5707963267948966 - JM_TINY }
+        return 1.5707963267948966 + JM_TINY
+    }
+    let k = (abs_high_y - abs_high_x) >> 20
+    let pi_lo = 1.2246467991473532e-16
+    let z = if k > 60 {
+        1.5707963267948966 + 0.5 * pi_lo
+    } else if high_x < 0 && k < -60 {
+        0.0
+    } else {
+        atan(std.f64.abs(y / x))
+    }
+    if m == 0 { return z }
+    if m == 1 { return -z }
+    if m == 2 { return 3.141592653589793 - (z - pi_lo) }
+    (z - pi_lo) - 3.141592653589793
+}
+
+const JM_ASIN_PS0: f64 = 0.16666666666666666
+const JM_ASIN_PS1: f64 = -0.3255658186224009
+const JM_ASIN_PS2: f64 = 0.20121253213486293
+const JM_ASIN_PS3: f64 = -0.04005553450067941
+const JM_ASIN_PS4: f64 = 0.0007915349942898145
+const JM_ASIN_PS5: f64 = 3.479331075960212e-05
+const JM_ASIN_QS1: f64 = -2.403394911734414
+const JM_ASIN_QS2: f64 = 2.0209457602335057
+const JM_ASIN_QS3: f64 = -0.6882839716054533
+const JM_ASIN_QS4: f64 = 0.07703815055590194
+const JM_PIO2_HI: f64 = 1.5707963267948966
+const JM_PIO2_LO: f64 = 6.123233995736766e-17
+const JM_PIO4_HI: f64 = 0.7853981633974483
+
+@overflow(wrap)
+pub fn asin(x: f64) -> f64 {
+    let high_x = jm_hi(x)
+    let abs_high_x = high_x & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x >= 0x3ff0_0000 {
+        if (((abs_high_x - 0x3ff0_0000) | jm_lo(x)) == 0) {
+            return x * JM_PIO2_HI + x * JM_PIO2_LO
+        }
+        return (x - x) / (x - x)
+    }
+    if abs_high_x < 0x3fe0_0000 {
+        let t = if abs_high_x < 0x3e40_0000 {
+            if JM_HUGE + x > 1.0 { return x }
+            0.0
+        } else { x * x }
+        let numerator_poly = t * (JM_ASIN_PS0 + t * (JM_ASIN_PS1 + t * (JM_ASIN_PS2 + t * (JM_ASIN_PS3
+            + t * (JM_ASIN_PS4 + t * JM_ASIN_PS5)))))
+        let denominator_poly = 1.0 + t * (JM_ASIN_QS1 + t * (JM_ASIN_QS2 + t * (JM_ASIN_QS3 + t * JM_ASIN_QS4)))
+        return x + x * (numerator_poly / denominator_poly)
+    }
+    let w = 1.0 - std.f64.abs(x)
+    let t = w * 0.5
+    let numerator_poly = t * (JM_ASIN_PS0 + t * (JM_ASIN_PS1 + t * (JM_ASIN_PS2 + t * (JM_ASIN_PS3
+        + t * (JM_ASIN_PS4 + t * JM_ASIN_PS5)))))
+    let denominator_poly = 1.0 + t * (JM_ASIN_QS1 + t * (JM_ASIN_QS2 + t * (JM_ASIN_QS3 + t * JM_ASIN_QS4)))
+    let s = sqrt(t)
+    let result: f64 = 0.0
+    if abs_high_x >= 0x3fef_3333 {
+        let ratio_value = numerator_poly / denominator_poly
+        result = JM_PIO2_HI - (2.0 * (s + s * ratio_value) - JM_PIO2_LO)
+    } else {
+        let ratio_value = jm_with_lo(s, 0)
+        let c = (t - ratio_value * ratio_value) / (s + ratio_value)
+        let r = numerator_poly / denominator_poly
+        let small_numerator = 2.0 * s * r - (JM_PIO2_LO - 2.0 * c)
+        let half_pi_adjust = JM_PIO4_HI - 2.0 * ratio_value
+        result = JM_PIO4_HI - (small_numerator - half_pi_adjust)
+    }
+    if high_x > 0 { result } else { -result }
+}
+
+@overflow(wrap)
+pub fn acos(x: f64) -> f64 {
+    let high_x = jm_hi(x)
+    let abs_high_x = high_x & JM_EXP_SIGNIF.to_i32()
+    if abs_high_x >= 0x3ff0_0000 {
+        if (((abs_high_x - 0x3ff0_0000) | jm_lo(x)) == 0) {
+            if high_x > 0 { return 0.0 }
+            return 3.141592653589793 + 2.0 * JM_PIO2_LO
+        }
+        return (x - x) / (x - x)
+    }
+    if abs_high_x < 0x3fe0_0000 {
+        if abs_high_x <= 0x3c60_0000 {
+            return JM_PIO2_HI + JM_PIO2_LO
+        }
+        let z = x * x
+        let numerator_poly = z * (JM_ASIN_PS0 + z * (JM_ASIN_PS1 + z * (JM_ASIN_PS2 + z * (JM_ASIN_PS3
+            + z * (JM_ASIN_PS4 + z * JM_ASIN_PS5)))))
+        let denominator_poly = 1.0 + z * (JM_ASIN_QS1 + z * (JM_ASIN_QS2 + z * (JM_ASIN_QS3 + z * JM_ASIN_QS4)))
+        let r = numerator_poly / denominator_poly
+        return JM_PIO2_HI - (x - (JM_PIO2_LO - x * r))
+    }
+    if high_x < 0 {
+        let z = (1.0 + x) * 0.5
+        let numerator_poly = z * (JM_ASIN_PS0 + z * (JM_ASIN_PS1 + z * (JM_ASIN_PS2 + z * (JM_ASIN_PS3
+            + z * (JM_ASIN_PS4 + z * JM_ASIN_PS5)))))
+        let denominator_poly = 1.0 + z * (JM_ASIN_QS1 + z * (JM_ASIN_QS2 + z * (JM_ASIN_QS3 + z * JM_ASIN_QS4)))
+        let s = sqrt(z)
+        let r = numerator_poly / denominator_poly
+        let w = r * s - JM_PIO2_LO
+        return 3.141592653589793 - 2.0 * (s + w)
+    }
+    let z = (1.0 - x) * 0.5
+    let s = sqrt(z)
+    let sqrt_high = jm_with_lo(s, 0)
+    let c = (z - sqrt_high * sqrt_high) / (s + sqrt_high)
+    let numerator_poly = z * (JM_ASIN_PS0 + z * (JM_ASIN_PS1 + z * (JM_ASIN_PS2 + z * (JM_ASIN_PS3
+        + z * (JM_ASIN_PS4 + z * JM_ASIN_PS5)))))
+    let denominator_poly = 1.0 + z * (JM_ASIN_QS1 + z * (JM_ASIN_QS2 + z * (JM_ASIN_QS3 + z * JM_ASIN_QS4)))
+    let r = numerator_poly / denominator_poly
+    let w = r * s + c
+    2.0 * (sqrt_high + w)
+}
+
+pub fn sqrt(x: f64) -> f64 {
+    std.f64.sqrt(x)
+}
+
+pub fn hypot(x: f64, y: f64) -> f64 {
+    let a = std.f64.abs(x)
+    let b = std.f64.abs(y)
+    if !jm_is_finite(a) || !jm_is_finite(b) {
+        if a == jm_inf() || b == jm_inf() {
+            return jm_inf()
+        }
+        if jm_is_nan(a) && jm_is_nan(b) {
+            return b
+        }
+        return a + b
+    }
+    if b > a {
+        let tmp = a
+        a = b
+        b = tmp
+    }
+    let high_a = jm_hi(a)
+    let high_b = jm_hi(b)
+    if high_a - high_b > 0x3c00000 {
+        return a + b
+    }
+    let k: i32 = 0
+    if a > 3.2733937296446915e150 {
+        high_a -= 0x25800000
+        high_b -= 0x25800000
+        a *= 2.409919865102884e-181
+        b *= 2.409919865102884e-181
+        k += 600
+    }
+    if b < 3.054936363499605e-151 {
+        if b < 2.2250738585072014e-308 {
+            if b == 0.0 {
+                return a
+            }
+            let split_term = 4.49423283715579e307
+            b *= split_term
+            a *= split_term
+            k -= 1022
+        } else {
+            high_a += 0x25800000
+            high_b += 0x25800000
+            a *= 4.149515568880993e180
+            b *= 4.149515568880993e180
+            k -= 600
+        }
+    }
+    let w = a - b
+    if w > b {
+        let split_term = jm_with_hi(0.0, high_a)
+        let residual_term = a - split_term
+        w = sqrt(split_term * split_term - (b * -b - residual_term * (a + split_term)))
+    } else {
+        a += a
+        let high_part = jm_with_hi(0.0, high_b)
+        let remaining_part = b - high_part
+        let split_term = jm_with_hi(0.0, high_a + 0x0010_0000)
+        let residual_term = a - split_term
+        w = sqrt(split_term * high_part - (w * -w - (split_term * remaining_part + residual_term * b)))
+    }
+    if k != 0 {
+        return jm_pow2(k) * w
+    }
+    w
+}
+
+pub struct MthTable {
+    table: Vec<f32>,
+    asin_tab: Vec<f64>,
+    cos_tab: Vec<f64>,
+}
+
+// Minecraft's Mth.SIN table and Mth.atan2 lookup tables (ASIN_TAB/COS_TAB).
+pub fn MthTable.new() -> MthTable {
+    let table = Vec.with_capacity<f32>(65536)
+    for i in 0..65536 {
+        table.push(sin(i.to_f64() * 3.141592653589793 * 2.0 / 65536.0).to_f32())
+    }
+    let asin_tab = Vec.with_capacity<f64>(257)
+    let cos_tab = Vec.with_capacity<f64>(257)
+    for i in 0..257 {
+        let ratio = i.to_f64() / 256.0
+        let angle = asin(ratio)
+        cos_tab.push(cos(angle))
+        asin_tab.push(angle)
+    }
+    MthTable { table: table, asin_tab: asin_tab, cos_tab: cos_tab }
+}
+
+@overflow(wrap)
+fn mth_fast_inv_sqrt(x: f64) -> f64 {
+    let half = 0.5 * x
+    let bits = std.f64.to_bits(x).to_i64()
+    let guess_bits = 6910469410427058090i64 - (bits >> 1)
+    let guess = std.f64.from_bits(guess_bits.to_u64())
+    guess * (1.5 - half * guess * guess)
+}
+
+fn mth_is_nan(x: f64) -> bool {
+    let bits = std.f64.to_bits(x)
+    (bits >> 52u64) & 0x7ffu64 == 0x7ffu64 && (bits & 0x000f_ffff_ffff_ffffu64) != 0u64
+}
+
+// Minecraft Mth.atan2: approximate atan2 built from ASIN_TAB/COS_TAB and one Newton step.
+pub fn MthTable.atan2(t: MthTable, y: f64, x: f64) -> f64 { atan2_by({ i => (t.asin_tab[i], t.cos_tab[i]) }, y, x) }
+
+/// Mth.atan2 for those who have no MthTable at hand: the same to the last bit, only slower.
+pub fn mth_atan2(y: f64, x: f64) -> f64 {
+    atan2_by({ i =>
+        let angle = asin(i.to_f64() / 256.0)
+        (angle, cos(angle))
+    }, y, x)
+}
+
+/// `entry` gives an angle by 256 times its sine, and the cosine of that angle.
+fn atan2_by(entry: (u64) -> (f64, f64), y: f64, x: f64) -> f64 {
+    let sum_sq = x * x + y * y
+    if mth_is_nan(sum_sq) { return jm_nan() }
+    let negate = y < 0.0
+    let y_norm = if negate { -y } else { y }
+    let swap_x = x < 0.0
+    let x_norm = if swap_x { -x } else { x }
+    let swapped = y_norm > x_norm
+    let low = if swapped { x_norm } else { y_norm }
+    let high = if swapped { y_norm } else { x_norm }
+    let inv = mth_fast_inv_sqrt(sum_sq)
+    let low_n = low * inv
+    let high_n = high * inv
+    let biased = std.f64.from_bits(4805340802404319232i64.to_u64()) + low_n
+    let index = (std.f64.to_bits(biased) & 0xffff_ffffu64).to_u32().to_u64()
+    let (base, cos_base) = entry(index)
+    let bias = std.f64.from_bits(4805340802404319232i64.to_u64())
+    let residual = biased - bias
+    let cross = low_n * cos_base - high_n * residual
+    let correction = (6.0 + cross * cross) * cross * 0.16666666666666666
+    let angle = base + correction
+    if swapped { angle = 1.5707963267948966 - angle }
+    if swap_x { angle = 3.141592653589793 - angle }
+    if negate { angle = -angle }
+    angle
+}
+
+fn mth_index(scaled: f32) -> u64 {
+    (scaled.to_i32_sat() & 0xffff).to_u64()
+}
+
+pub fn MthTable.sin(t: MthTable, f: f32) -> f32 {
+    let scaled = f * 10430.378f32
+    t.table[mth_index(scaled)]
+}
+
+pub fn MthTable.cos(t: MthTable, f: f32) -> f32 {
+    let scaled = f * 10430.378f32 + 16384.0f32
+    t.table[mth_index(scaled)]
+}
+
+pub fn MthTable.sin_cos(t: MthTable, f: f32) -> (f32, f32) {
+    let scaled = f * 10430.378f32
+    (t.table[mth_index(scaled)], t.table[mth_index(scaled + 16384.0f32)])
+}
+
+pub fn MthTable.at(t: MthTable, index: u64) -> f32 {
+    t.table[index]
+}
+
+fn jm_inf() -> f64 {
+    std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+}
+
+fn jm_nan() -> f64 {
+    std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+}
+
+fn jm_ln2_hi() -> f64 { 0.6931471803691238 }
+fn jm_ln2_lo() -> f64 { 1.9082149292705877e-10 }
+
+const JM_LG1: f64 = 0.6666666666666735
+const JM_LG2: f64 = 0.3999999999940942
+const JM_LG3: f64 = 0.2857142874366239
+const JM_LG4: f64 = 0.22222198432149784
+const JM_LG5: f64 = 0.1818357216161805
+const JM_LG6: f64 = 0.15313837699209373
+const JM_LG7: f64 = 0.14798198605116586
+
+@overflow(wrap)
+pub fn log(x: f64) -> f64 {
+    let hx0 = jm_hi(x)
+    let low_x = jm_lo(x)
+    let k: i32 = 0
+    let abs_x = x
+    let high_x = hx0
+    if high_x < 0x0010_0000 {
+        if ((high_x & 0x7fff_ffff) | low_x) == 0 {
+            return -JM_TWO54 / 0.0
+        }
+        if high_x < 0 {
+            return (abs_x - abs_x) / 0.0
+        }
+        k -= 54
+        abs_x *= JM_TWO54
+        high_x = jm_hi(abs_x)
+    }
+    if high_x >= 0x7ff0_0000 {
+        return abs_x + abs_x
+    }
+    k += (high_x >> 20) - 1023
+    high_x &= 0x000f_ffff
+    let i = (high_x + 0x9_5f64) & 0x10_0000
+    abs_x = jm_with_hi(abs_x, high_x | (i ^ 0x3ff0_0000))
+    k += i >> 20
+    let mantissa_minus_one = abs_x - 1.0
+    if (0x000f_ffff & (2 + high_x)) < 3 {
+        if mantissa_minus_one == 0.0 {
+            if k == 0 { return 0.0 }
+            let exponent_float = k.to_f64()
+            return exponent_float * jm_ln2_hi() + exponent_float * jm_ln2_lo()
+        }
+        let big_r = mantissa_minus_one * mantissa_minus_one * (0.5 - 0.33333333333333333 * mantissa_minus_one)
+        if k == 0 { return mantissa_minus_one - big_r }
+        let exponent_float = k.to_f64()
+        return exponent_float * jm_ln2_hi() - ((big_r - exponent_float * jm_ln2_lo()) - mantissa_minus_one)
+    }
+    let s = mantissa_minus_one / (2.0 + mantissa_minus_one)
+    let exponent_float = k.to_f64()
+    let z = s * s
+    let range_bits = high_x - 0x6_147a
+    let w = z * z
+    let j = 0x6b851 - high_x
+    let series_high = w * (JM_LG2 + w * (JM_LG4 + w * JM_LG6))
+    let series_low = z * (JM_LG1 + w * (JM_LG3 + w * (JM_LG5 + w * JM_LG7)))
+    range_bits |= j
+    let big_r = series_low + series_high
+    if range_bits > 0 {
+        let hfsq = 0.5 * mantissa_minus_one * mantissa_minus_one
+        if k == 0 {
+            return mantissa_minus_one - (hfsq - s * (hfsq + big_r))
+        }
+        return exponent_float * jm_ln2_hi() - ((hfsq - (s * (hfsq + big_r) + exponent_float * jm_ln2_lo())) - mantissa_minus_one)
+    }
+    if k == 0 {
+        return mantissa_minus_one - s * (mantissa_minus_one - big_r)
+    }
+    exponent_float * jm_ln2_hi() - ((s * (mantissa_minus_one - big_r) - exponent_float * jm_ln2_lo()) - mantissa_minus_one)
+}
+
+@overflow(wrap)
+pub fn exp(x: f64) -> f64 {
+    let exp_coeff_1 = 0.16666666666666602
+    let exp_coeff_2 = -0.0027777777777015593
+    let exp_coeff_3 = 6.613756321437934e-05
+    let exp_coeff_4 = -1.6533902205465252e-06
+    let exp_coeff_5 = 4.1381367970572385e-08
+    let huge = JM_HUGE
+    let twom1000 = 9.332636185032189e-302
+    let o_threshold = 709.782712893384
+    let u_threshold = -745.1332191019411
+    let ln2hi = jm_ln2_hi()
+    let ln2lo = jm_ln2_lo()
+    let invln2 = 1.4426950408889634
+    let high_x = jm_hi(x)
+    let xsb = (high_x >> 31) & 1
+    high_x &= 0x7fff_ffff
+    if high_x >= 0x4086_2e42 {
+        if high_x >= 0x7ff0_0000 {
+            if ((high_x & 0xfffff) | jm_lo(x)) != 0 {
+                return x + x
+            }
+            return if xsb == 0 { x } else { 0.0 }
+        }
+        if x > o_threshold { return huge * huge }
+        if x < u_threshold { return twom1000 * twom1000 }
+    }
+    let k = 0
+    let reduced_high = 0.0
+    let reduced_low = 0.0
+    let abs_x = x
+    if high_x > 0x3fd6_2e42 {
+        if high_x < 0x3ff0_a2b2 {
+            reduced_high = if xsb == 0 { abs_x - ln2hi } else { abs_x + ln2hi }
+            reduced_low = if xsb == 0 { ln2lo } else { -ln2lo }
+            k = 1 - xsb - xsb
+        } else {
+            let half = if xsb == 0 { 0.5 } else { -0.5 }
+            let nearest_int = (invln2 * abs_x + half).to_i32_sat()
+            let t = nearest_int.to_f64()
+            k = nearest_int
+            reduced_high = abs_x - t * ln2hi
+            reduced_low = t * ln2lo
+        }
+        abs_x = reduced_high - reduced_low
+    } else if high_x < 0x3e30_0000 {
+        if huge + abs_x > 1.0 {
+            return 1.0 + abs_x
+        }
+    }
+    let t = abs_x * abs_x
+    let c = abs_x - t * (exp_coeff_1 + t * (exp_coeff_2 + t * (exp_coeff_3 + t * (exp_coeff_4 + t * exp_coeff_5))))
+    if k == 0 {
+        return 1.0 - ((abs_x * c) / (c - 2.0) - abs_x)
+    }
+    let y = 1.0 - ((reduced_low - (abs_x * c) / (2.0 - c)) - reduced_high)
+    if k >= -1021 {
+        return jm_with_hi(y, jm_hi(y) + (k << 20))
+    }
+    let scaled_small = jm_with_hi(y, jm_hi(y) + ((k + 1000) << 20))
+    scaled_small * twom1000
+}
+
+@overflow(wrap)
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return 1.0
+    }
+    if jm_is_nan(x) || jm_is_nan(y) {
+        return x + y
+    }
+    let abs_y = std.f64.abs(y)
+    let abs_x = std.f64.abs(x)
+    if y == 2.0 {
+        return x * x
+    } else if y == 0.5 {
+        if x >= -1.7976931348623157e308 {
+            if x < 0.0 { return jm_nan() }
+            return sqrt(x + 0.0)
+        }
+    } else if abs_y == 1.0 {
+        if y == 1.0 { return x }
+        return 1.0 / x
+    } else if jm_is_inf(abs_y) {
+        if abs_x == 1.0 {
+            return y - y
+        } else if abs_x > 1.0 {
+            if y >= 0.0 { return y }
+            return 0.0
+        } else {
+            if y < 0.0 { return -y }
+            return 0.0
+        }
+    }
+    let high_x = jm_hi(x)
+    let abs_high_x = high_x & 0x7fff_ffff
+    let y_is_int: i32 = 0
+    if high_x < 0 {
+        if abs_y >= 9007199254740992.0 {
+            y_is_int = 2
+        } else if abs_y >= 1.0 {
+            let y_abs_as_long = abs_y.to_i64()
+            if y_abs_as_long.to_f64() == abs_y {
+                y_is_int = 2 - (y_abs_as_long & 1).to_i32()
+            }
+        }
+    }
+    if abs_x == 0.0 || jm_is_inf(abs_x) || abs_x == 1.0 {
+        let z = abs_x
+        if y < 0.0 { z = 1.0 / z }
+        if high_x < 0 {
+            if (((abs_high_x - 0x3ff0_0000) | y_is_int) == 0) {
+                z = jm_nan()
+            } else if y_is_int == 1 {
+                z = -1.0 * z
+            }
+        }
+        return z
+    }
+    let nsign = (high_x >> 31) + 1
+    if (nsign | y_is_int) == 0 {
+        return jm_nan()
+    }
+    let s: f64 = 1.0
+    if (nsign | (y_is_int - 1)) == 0 {
+        s = -1.0
+    }
+    let log_high_part: f64 = 0.0
+    let log_low_part: f64 = 0.0
+    if abs_y > 2147485695.9999995 {
+        let inv_ln2 = 1.4426950408889634
+        let inv_ln2_h = 1.4426950216293335
+        let inv_ln2_l = 1.9259629911266175e-08
+        if abs_x < 0.9999995231628418 {
+            if y < 0.0 { return s * jm_inf() }
+            return s * 0.0
+        }
+        if abs_x > 1.0000009536743162 {
+            if y > 0.0 { return s * jm_inf() }
+            return s * 0.0
+        }
+        let t = abs_x - 1.0
+        let w = (t * t) * (0.5 - t * (0.3333333333333333333333 - t * 0.25))
+        let product_u = inv_ln2_h * t
+        let product_v = t * inv_ln2_l - w * inv_ln2
+        let t1v = jm_with_lo(product_u + product_v, 0)
+        log_high_part = t1v
+        log_low_part = product_v - (t1v - product_u)
+    } else {
+        let log2_correction = 0.9617966939259756
+        let cp_h = 0.9617967009544373
+        let cp_l = -7.028461650952758e-09
+        let n: i32 = 0
+        if abs_high_x < 0x0010_0000 {
+            abs_x *= 9007199254740992.0
+            n -= 53
+            abs_high_x = jm_hi(abs_x)
+        }
+        n += (abs_high_x >> 20) - 0x3ff
+        let j = abs_high_x & 0x000f_ffff
+        let ix2 = j | 0x3ff0_0000
+        let k: i32 = 0
+        if j <= 0x3988E {
+            k = 0
+        } else if j < 0xBB67A {
+            k = 1
+        } else {
+            k = 0
+            n += 1
+            ix2 -= 0x0010_0000
+        }
+        abs_x = jm_with_hi(abs_x, ix2)
+        let base_factor = if k == 0 { 1.0 } else { 1.5 }
+        let dp_h = if k == 0 { 0.0 } else { 0.5849624872207642 }
+        let dp_l = if k == 0 { 0.0 } else { 1.350039202129749e-08 }
+        let log_coeff_1 = 0.5999999999999946
+        let log_coeff_2 = 0.4285714285785502
+        let log_coeff_3 = 0.33333332981837743
+        let log_coeff_4 = 0.272728123808534
+        let log_coeff_5 = 0.23066074577556175
+        let log_coeff_6 = 0.20697501780033842
+        let product_u = abs_x - base_factor
+        let product_v = 1.0 / (abs_x + base_factor)
+        let series_ratio = product_u * product_v
+        let s_h = jm_with_lo(series_ratio, 0)
+        let t_h = jm_with_hi(0.0, ((ix2 >> 1) | 0x2000_0000) + 0x0008_0000 + (k << 18))
+        let t_l = abs_x - (t_h - base_factor)
+        let s_l = product_v * ((product_u - s_h * t_h) - s_h * t_l)
+        let ratio_squared = series_ratio * series_ratio
+        let r = ratio_squared * ratio_squared * (log_coeff_1 + ratio_squared * (log_coeff_2 + ratio_squared * (log_coeff_3 + ratio_squared * (log_coeff_4 + ratio_squared
+            * (log_coeff_5 + ratio_squared * log_coeff_6)))))
+        r += s_l * (s_h + series_ratio)
+        ratio_squared = s_h * s_h
+        t_h = jm_with_lo(3.0 + ratio_squared + r, 0)
+        let t_l = r - ((t_h - 3.0) - ratio_squared)
+        let product_u = s_h * t_h
+        let product_v = s_l * t_h + t_l * series_ratio
+        let p_h = jm_with_lo(product_u + product_v, 0)
+        let p_l = product_v - (p_h - product_u)
+        let z_h = cp_h * p_h
+        let z_l = cp_l * p_h + p_l * log2_correction + dp_l
+        let t = n.to_f64()
+        let t1v = jm_with_lo(((z_h + z_l) + dp_h) + t, 0)
+        log_high_part = t1v
+        log_low_part = z_l - (((t1v - t) - dp_h) - z_h)
+    }
+    let y_high = jm_with_lo(y, 0)
+    let p_l = (y - y_high) * log_high_part + y * log_low_part
+    let p_h = y_high * log_high_part
+    let z = p_l + p_h
+    let j = jm_hi(z)
+    let i = jm_lo(z)
+    if j >= 0x4090_0000 {
+        if (((j - 0x4090_0000) | i) != 0) {
+            return s * jm_inf()
+        }
+        let ovt = 8.0085662595372944372e-17
+        if p_l + ovt > z - p_h {
+            return s * jm_inf()
+        }
+    } else if (j & 0x7fff_ffff) >= 0x4090_cc00 {
+        if (((j - 0xc090_cc00u32.to_i32()) | i) != 0) {
+            return s * 0.0
+        }
+        if p_l <= z - p_h {
+            return s * 0.0
+        }
+    }
+    let pow_exp_coeff_1 = 0.16666666666666602
+    let pow_exp_coeff_2 = -0.0027777777777015593
+    let pow_exp_coeff_3 = 6.613756321437934e-05
+    let pow_exp_coeff_4 = -1.6533902205465252e-06
+    let pow_exp_coeff_5 = 4.1381367970572385e-08
+    let lg2 = 0.6931471805599453
+    let lg2_h = 0.6931471824645996
+    let lg2_l = -1.904654299957768e-09
+    i = j & 0x7fff_ffff
+    let k: i32 = (i >> 20) - 0x3ff
+    let n: i32 = 0
+    if i > 0x3fe0_0000 {
+        n = j + (0x0010_0000 >> (k + 1))
+        k = ((n & 0x7fff_ffff) >> 20) - 0x3ff
+        let t = jm_with_hi(0.0, n & ~(0x000f_ffff >> k))
+        n = ((n & 0x000f_ffff) | 0x0010_0000) >> (20 - k)
+        if j < 0 {
+            n = -n
+        }
+        p_h -= t
+    }
+    let t = jm_with_lo(p_l + p_h, 0)
+    let product_u = t * lg2_h
+    let product_v = (p_l - (t - p_h)) * lg2 + t * lg2_l
+    let z = product_u + product_v
+    let w = product_v - (z - product_u)
+    let squared_z = z * z
+    let t1v = z - squared_z * (pow_exp_coeff_1 + squared_z * (pow_exp_coeff_2 + squared_z * (pow_exp_coeff_3 + squared_z * (pow_exp_coeff_4 + squared_z * pow_exp_coeff_5))))
+    let r = (z * t1v) / (t1v - 2.0) - (w + z * w)
+    let scaled_result = 1.0 - (r - z)
+    let result_high_bits = jm_hi(scaled_result)
+    result_high_bits += n << 20
+    if (result_high_bits >> 20) <= 0 {
+        scaled_result = jm_scalb(scaled_result, n)
+    } else {
+        let z_hi = jm_hi(scaled_result) + (n << 20)
+        scaled_result = jm_with_hi(scaled_result, z_hi)
+    }
+    s * scaled_result
+}

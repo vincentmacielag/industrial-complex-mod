@@ -1,0 +1,159 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const BOSS: Visitor = Visitor { player: 1, person: "p:1", day: 0 }
+
+/// The site of `heron_site` with nothing on its mount and one satellite job on the list.
+priv fn bare_site(catalog: Catalog) -> Space {
+    let space = heron_site(catalog, MINE)
+    space.rockets.clear()
+    let _ = space.list_jobs(catalog, MINE, 0, [Nation { id: "tarn", name: "Tarn" }], Means {})
+    space
+}
+
+priv fn crew() -> Hired { Hired { directors: 1, pad: 2, controllers: 1, manager: true } }
+
+/// A round of the crew with money and one endless chest; returns what they did.
+priv fn turn(mut space: Space, catalog: Catalog, hired: Hired, now: i64, mut chest: Vec<Part>, mut spent: i64) -> str {
+    let world = Conditions { now, seed: 5 }
+    let lying = chest.clone()
+    let .Some((mount, next)) = space.crew_round(catalog, MINE, hired, 9_000_000, BOSS, world, { _ => .Some(lying.clone()) }, { _ => 0 }) else { return "" }
+    let deal = Deal { now, stock: chest.clone(), money: 9_000_000, person: .None }
+    let said = space.crew_do(catalog, mount, MINE, BOSS.player, next, world, mut deal)
+    spent += deal.cost
+    chest = deal.stock.clone()
+    for part in deal.back { chest.push(part.clone()) }
+    if said == "" { next.words.clone() } else { said }
+}
+
+test "a full crew takes a job on an empty mount, buys, builds, tests and launches, and gets its share" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let space = bare_site(catalog)
+        let chest: Vec<Part> = []
+        let spent: i64 = 0
+        let now: i64 = 100
+        let did: Vec<str> = []
+        // without one of the two pad hands nobody takes a job
+        assert turn(mut space, catalog, Hired { pad: 1, ..crew() }, now, mut chest, mut spent) == "" && space.jobs.accepted(MINE) is .None
+        for _n in 0..60 {
+            now += 200
+            let _ = space.finish_due(catalog, now)
+            let words = turn(mut space, catalog, crew(), now, mut chest, mut spent)
+            if words != "" && (did.is_empty() || did[did.len() - 1] != words) { did.push(words.clone()) }
+            for flight in mut space.flights { if flight.active() { flight.fault = Fault {} } }
+            let running = false
+            for flight in space.flights { if flight.active() { running = true } }
+            if running {
+                fly_out(mut space, catalog, now)
+                now += 4200
+            }
+            if space.ledger.waiting(MINE) > 0 { break }
+        }
+        let all = std.text.join(did, "|")
+        assert all.contains(catalog.say("crew_build", [])) && all.contains(catalog.say("crew_test", []))
+        assert did[did.len() - 1] == catalog.say("crew_go", [])
+        assert space.satellites.len() == 1 && spent > catalog.rocket(.Heron).propellant
+        // a fifth for the crew and a tenth for the manager who was there, of the fee and not of the parts paid back
+        let share = space.ledger.shares.lookup(MINE) ?? 0
+        assert share > 0 && share < space.ledger.waiting(MINE) * 30 / 100
+    }
+}
+
+test "a crew keeps off a mount where a person stopped it, off a job a person flies, and off a launch it cannot pay" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let space = heron_site(catalog, MINE)
+        let _ = space.list_jobs(catalog, MINE, 0, [Nation { id: "tarn", name: "Tarn" }], Means {})
+        let chest: Vec<Part> = []
+        let spent: i64 = 0
+        // no money left for today: no job, and the reason is written down
+        let empty = heron_site(catalog, MINE)
+        empty.rockets.clear()
+        let _ = empty.list_jobs(catalog, MINE, 0, [Nation { id: "tarn", name: "Tarn" }], Means {})
+        assert empty.crew_round(catalog, MINE, crew(), 5, BOSS, Conditions { now: 100, seed: 5 }, { _ => .Some([]) }, { _ => 0 }) is .None
+        assert empty.jobs.accepted(MINE) is .None && (empty.crews.notes.lookup(MINE) ?? "").contains("over today's spending limit")
+        // nobody near: nothing is bought or taken
+        assert empty.crew_round(catalog, MINE, crew(), 9_000_000, BOSS, Conditions { now: 100, seed: 5 }, { _ => .None }, { _ => 0 }) is .None
+        assert empty.jobs.accepted(MINE) is .None
+        // ready rocket: the first round takes the job, the next one launches
+        assert turn(mut space, catalog, crew(), 100, mut chest, mut spent) == "" && space.jobs.accepted(MINE).is_some()
+        let at = space.jobs.accepted(MINE) ?? (0, 0)
+        space.jobs.boards[at.0].offers[at.1].by_hand = true
+        assert turn(mut space, catalog, crew(), 300, mut chest, mut spent) == ""
+        space.jobs.boards[at.0].offers[at.1].by_hand = false
+        assert turn(mut space, catalog, crew(), 500, mut chest, mut spent) == catalog.say("crew_go", [])
+        // the weather turned: their own stop does not make them give up the mount
+        space.crew_watch(catalog, Conditions { now: 510, seed: 5, thunder: true }, { _ => true })
+        assert !space.flying_from(HERE) && space.crews.held.is_empty() && space.crews.notes.lookup(MINE) == .Some(catalog.say("crew_stood_down", []))
+        assert turn(mut space, catalog, crew(), 700, mut chest, mut spent) == catalog.say("crew_go", [])
+        // a person stops the next one
+        let who = Viewer { player: 1, person: "p:1", owner: MINE, owner_name: "Me", pos: HERE, tab: 0, place: .Earth, day: 0, now_ms: 0, world: Conditions { now: 710, seed: 5 } }
+        assert space.stop(catalog, HERE, who) == catalog.say("go_stopped", []) && space.crews.held == [HERE]
+        assert turn(mut space, catalog, crew(), 900, mut chest, mut spent) == ""
+        // the console hands the mount back, but not for somebody who only works there
+        let desk = Viewer { tab: 5, hired: crew(), ..who }
+        let mount: i64 = -1
+        for i in 0..space.site.pieces.len() { if space.site.pieces[i].kind == .Mount { mount = i.to_i64() } }
+        let give = ic_ui.Action { screen: 1, verb: DO_CREW, a: mount, b: 0 }
+        assert space.act_console(catalog, Viewer { decides: false, ..desk.clone() }, give) == catalog.say("crew_not_boss", []) && space.crews.held == [HERE]
+        assert space.act_console(catalog, desk, give) == catalog.say("crew_takes_over", []) && space.crews.held.is_empty()
+        assert turn(mut space, catalog, crew(), 1100, mut chest, mut spent) == catalog.say("crew_go", [])
+        assert space.stop(catalog, HERE, desk) == catalog.say("go_stopped", [])
+        // "I fly it" keeps the crew off the job; "Crew does it" gives back job and mounts
+        let _ = space.act_console(catalog, desk, ic_ui.Action { screen: 1, verb: DO_MYSELF, a: 0, b: 0 })
+        assert space.crew_job(MINE) is .None
+        let _ = space.act_console(catalog, desk, ic_ui.Action { screen: 1, verb: DO_CREW, a: -1, b: 0 })
+        assert space.crew_job(MINE).is_some() && space.crews.held.is_empty()
+        // Who empties the tanks or takes the satellite back finds nothing loaded again behind them.
+        let hands = Deal { now: 1200, stock: [], money: 0, person: .None }
+        for verb in [DO_UNLOAD, DO_SATELLITE] {
+            let _ = space.act_mount(catalog, desk, ic_ui.Action { screen: 1, verb: verb, a: 0, b: 0 }, mut hands)
+            assert space.crews.held == [HERE] && space.rockets[0].oxygen == 0
+            assert turn(mut space, catalog, crew(), 1200, mut chest, mut spent) == "" && space.rockets[0].oxygen == 0
+            let _ = space.act_console(catalog, desk, ic_ui.Action { screen: 1, verb: DO_CREW, a: -1, b: 0 })
+            assert space.crews.held.is_empty()
+        }
+        // with the switch off the director takes nothing new
+        let _ = space.act_console(catalog, desk, ic_ui.Action { screen: 1, verb: DO_AUTO, a: 0, b: 0 })
+        let _ = space.drop_job(catalog, MINE)
+        assert turn(mut space, catalog, crew(), 1300, mut chest, mut spent) == "" && space.jobs.accepted(MINE) is .None
+    }
+}
+
+test "a crew flies the government's astronauts to orbit in a fitted capsule, and leaves jobs for the Moon alone" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let nations: Vec<Nation> = [Nation { id: "tarn", name: "Tarn" }]
+        let chest: Vec<Part> = []
+        let spent: i64 = 0
+        for fitted in [false, true] {
+            let space = heron_site(catalog, MINE)
+            let gantry = space.gantry(Pos { x: 14, ..HERE }, MINE)
+            let _ = space.list_jobs(catalog, MINE, 0, nations, Means { capsule: true, lander: true })
+            let board = space.jobs.board(MINE)
+            space.jobs.boards[board].offers.retain { offer => offer.kind == "crew_orbit" || offer.kind == "crew_moon" }
+            assert space.jobs.boards[board].offers.len() == 2
+            space.gantries[gantry].capsule = fitted
+            assert turn(mut space, catalog, crew(), 100, mut chest, mut spent) == ""
+            let .Some(at) = space.jobs.accepted(MINE) else {
+                assert !fitted
+                continue
+            }
+            assert fitted && space.jobs.boards[at.0].offers[at.1].kind == "crew_orbit"
+            assert turn(mut space, catalog, crew(), 300, mut chest, mut spent) == catalog.say("crew_go", [])
+            space.flights[0].fault = Fault {}
+            fly_out(mut space, catalog, 300)
+            assert space.flights[0].paid && space.flights[0].crew_job && space.ledger.waiting(MINE) > 35000
+        }
+        // They service the rocket all the same, but take no share of a Moon job.
+        let space = heron_site(catalog, MINE)
+        let _ = space.list_jobs(catalog, MINE, 0, nations, Means { capsule: true, lander: true })
+        let board = space.jobs.board(MINE)
+        space.jobs.boards[board].offers.retain { offer => offer.kind == "crew_moon" }
+        space.jobs.boards[board].offers[0].state = .Accepted
+        space.rockets[0].state = .NeedsService
+        chest = whole(catalog.kit(.Heron, .Service))
+        assert turn(mut space, catalog, crew(), 100, mut chest, mut spent) == catalog.say("crew_service", [catalog.rocket(.Heron).name.clone()])
+        assert space.rockets[0].ready_at > 0 && !space.jobs.boards[board].offers[0].crewed && space.jobs.boards[board].offers[0].staff_cut() == 0
+    }
+}

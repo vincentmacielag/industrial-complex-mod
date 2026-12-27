@@ -1,0 +1,571 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The original's towns, roads and works in the nations world. When the game has made a chunk, everything that stands
+// there is written into it before anybody sees it. What does not fit into one call, or was missed, follows by ticks.
+
+const WORLD_FLOOR: i32 = -64
+const NATIONS_FLOOR: str = "minecraft:reinforced_deepslate"
+const LOAD_EVENTS: u64 = 2048
+/// What happened to chunks is read so much at a time, and more often than Marrow keeps events for.
+const MAP_EVENTS: u64 = 256
+const MAP_READS: u64 = 80
+/// Marrow carries 65,280 bytes of writes out of one call: 32 for a block, 24 and 16 for each for a row of the same.
+const MADE_ROOM: u64 = 64_000
+/// A tick has more to say than this, and the game needs some microseconds for each block of it.
+const TICK_ROOM: u64 = 12_000
+const SQUARES_KEPT: u64 = 4
+/// Lights looked at and changed in one tick: a town in sight is gone through in a few seconds.
+const LIGHT_LOOKS: u64 = 600
+const LIGHT_TURNS: u64 = 48
+/// Chunks just loaded whose lights and models are looked up in one tick, and models shown in one.
+const FRESH_LOOKS: u64 = 4
+/// No more of them once so much time went by.
+const FRESH_NS: u64 = 1_000_000
+/// After a start the block states are looked up for so long in a tick, so many between two looks at the clock.
+const LEARN_NS: u64 = 1_000_000
+const LEARN_STEP: u64 = 16
+const SHOWN_LOOKS: u64 = 16
+/// Chunks made at the edge may never load; with more than this waiting they are all forgotten and unpacked again when they do.
+const FOUND_KEPT: u64 = 1024
+/// Chunks of the list looked at in one tick, until one is worked on.
+const WAITING_LOOKS: u64 = 16
+/// How often a sign gets its text offered: the block may come into the world only after the call that puts it there.
+const SIGN_TRIES: u32 = 40
+
+/// How often the prices over the pumps are looked at, in ticks.
+const PRICE_EVERY: u64 = 20
+
+/// A sign with the price of fuel, and which price it shows; "" when that is not known.
+struct PriceSign { x: i32, y: i32, z: i32, shows: str }
+
+/// A block nobody put up that is only a moving model: whoever draws it has to be told where it stands.
+pub struct Bare { x: i32, y: i32, z: i32, state: str }
+
+/// Parts of a launch site: `LaunchSites` hands those on, and they are no machines.
+const LAUNCH_PARTS: [str; 5] = ["flight_console", "landing_pad", "launch_mount", "propellant_tank", "tracking_dish"]
+
+/// Which blocks those are.
+fn is_bare(state: str) -> bool {
+    let name = bare_name(state).replace("indcomplex:", "")
+    // Every machine of the original says whether it is a company's.
+    let machine = state.contains("company=") && !LAUNCH_PARTS.any({ p => p == name })
+    machine || name == "vault_door" || name == "wanted_board" || state.starts_with(PUMP) || is_jack(state) || SHOWN_BLOCKS.any({ s => s == name }) || SIGN_BLOCKS.any({ s => s == name }) || game_kind(content.id_hash("indcomplex", name)) is .Some(_)
+}
+
+/// Tells the areas of such a block until one takes it; each knows its own. False when none has room or use for it.
+fn told(mut g: Game, b: Bare) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    pump_stands(mut g, b.x, b.y, b.z, b.state) || jack_stands(mut g, b.x, b.y, b.z, b.state) || realm_stands(mut g, 0, b.x, b.y, b.z, b.state) || show_block(mut g, 0, b.x, b.y, b.z, b.state) || show_machine(mut g, 0, b.x, b.y, b.z, b.state)
+}
+
+struct MapText { x: i32, y: i32, z: i32, nbt: Vec<u8>, tries: u32 }
+
+/// What a chunk waits with until those around it are loaded: whether it is to be built, and its models.
+struct Parked { build: bool, bare: Vec<Bare> }
+
+/// What a chunk just built has that is not a plain block: kept until it loads, so its file is not unpacked a second time.
+struct ChunkFinds { lights: Vec<ic_site.MapLight>, bare: Vec<Bare> }
+
+/// A chunk done in part: a bit for each column that is, then for each that stays as it is; and whether the game had just made it.
+@derive(bind.Pack)
+struct Begun { bits: Vec<u8>, fresh: bool }
+
+/// A bit for each of 128 by 128 chunks. A struct, because Pack takes the bytes of a field at once and those of a map one by one.
+@derive(bind.Pack)
+struct DoneSquare { bits: Vec<u8> }
+
+pub struct MapBuild {
+    /// The lines of states.txt and after them those of turned places, what each is in this game, and whether it hangs on something.
+    names: Vec<str>
+    ids: Vec<u32>
+    late: Vec<bool>
+    /// The number of a line after quarter turns, by both.
+    turned: Map<(u32, i64), u32>
+    floor: Option<u32>
+    ground: u32
+    /// What each block state met so far is, by its number.
+    stuff: Vec<Option<ic_site.Matter>>
+    /// The places of the map that stand in an ordinary world. Saved.
+    pub twins: Vec<ic_site.Twin>
+    /// Chunks of theirs done in part. Saved.
+    begun: Map<u64, Begun>
+    /// Read last, newest at the end; one without a file is kept too, so it is not asked for again.
+    squares: Vec<ic_site.MapSquare>
+    /// A bit for every chunk that is as it should be, by square. Saved.
+    done: Map<u64, DoneSquare>
+    todo: Vec<(i32, i32)>
+    /// Those at the edge of what is loaded. Nobody looks at them before a chunk beside them has loaded.
+    edge: Map<(i32, i32), Parked>
+    /// Columns of places where somebody had built before, until the land office was told.
+    spared: Vec<(i64, i64)>
+    seq: u64
+    /// For each line of states.txt the hours it keeps, and its number dark and lit.
+    shines: Vec<(ic_site.Shine, u32, u32)>
+    /// Chunks whose lights are not known yet, and those that are.
+    unlit: Vec<(i32, i32)>
+    found: Map<(i32, i32), ChunkFinds>
+    lights: ic_site.MapLights
+    /// Signs that do not say yet what they should.
+    texts: Vec<MapText>
+    /// Those met since the start.
+    prices: Vec<PriceSign>
+    /// For each line of states.txt whether it is only a model, and those that stand and nobody was told of yet.
+    bare: Vec<bool>
+    pub untold: Vec<Bare>
+    /// The airports that were built onto the map, and their files read last.
+    air: Vec<AirLaid>
+    air_squares: Vec<(str, ic_site.MapSquare)>
+}
+
+pub fn MapBuild.new() -> MapBuild { MapBuild { names: [], ids: [], late: [], turned: Map.new(), floor: .None, ground: 0, stuff: [], twins: [], begun: Map.new(), squares: [], done: Map.new(), todo: [], edge: Map.new(), spared: [], seq: 0, shines: [], unlit: [], found: Map.new(), lights: ic_site.MapLights.new(), texts: [], prices: [], bare: [], untold: [], air: [], air_squares: [] } }
+
+fn read_asset_file(path: str) -> Option<Vec<u8>> needs { marrow.Assets } {
+    let key = std.hash.xxh64(path, 0)
+    let none: [u8; 1] = [0]
+    let size = marrow.Assets.read_asset(key, mut none)
+    if size <= 0 { return .None }
+    let data = Vec.filled<u8>(size.to_u64(), 0)
+    if marrow.Assets.read_asset(key, mut data) == size { .Some(data) } else { .None }
+}
+
+/// Reads which block states there are. Without the file nothing is ever built.
+fn MapBuild.open(mut m: MapBuild) needs { marrow.Assets } {
+    let .Some(data) = read_asset_file("${ic_site.MAP_FOLDER}states.txt") else { return }
+    m.names = (std.text.from_utf8(data) ?? "").split("\n")
+}
+
+/// Finds the numbers of all states, once the game knows them.
+fn MapBuild.learn(mut m: MapBuild) needs { marrow.Core, marrow.WorldRead } { let _ = m.learn_on(std.u64.MAX) }
+
+/// Goes on finding them until so much time went by; whether all are known.
+fn MapBuild.learn_on(mut m: MapBuild, most: u64) -> bool needs { marrow.Core, marrow.WorldRead } {
+    if m.floor is .Some(_) { return true }
+    let begun = ic_host.clock_ns()
+    while m.ids.len() < m.names.len() {
+        m.know(m.ids.len())
+        if m.ids.len() % LEARN_STEP == 0 && ic_host.clock_ns() - begun >= most { return false }
+    }
+    m.floor = .Some(marrow.WorldRead.block_state_id(NATIONS_FLOOR) ?? ic_site.NOTHING)
+    m.ground = marrow.WorldRead.block_state_id("minecraft:stone") ?? 0
+    let lacks: Vec<str> = []
+    for i in 0..m.names.len() {
+        let name = bare_name(m.names[i])
+        if m.ids[i] == ic_site.NOTHING && !lacks.contains(name) { lacks.push(name) }
+    }
+    if lacks.len() > 0 { ic_host.warn("the map uses ${lacks.len()} blocks this game does not have: ${std.text.join(lacks, " ")}") }
+    true
+}
+
+/// Finds out what a line is, the first one that is not known yet.
+fn MapBuild.know(mut m: MapBuild, line: u64) needs { marrow.WorldRead } {
+    let name = m.names[line].clone()
+    m.ids.push(state_number(name))
+    m.late.push(ic_site.needs_support(name))
+    m.bare.push(is_bare(name))
+    let shine = ic_site.shine_of(name)
+    m.shines.push(if shine == .Never { (shine, 0, 0) } else { (shine, state_number(ic_site.shining(name, false)), state_number(ic_site.shining(name, true))) })
+}
+
+/// The line of a block after quarter turns.
+fn MapBuild.turned(mut m: MapBuild, line: u32, turn: i64) -> u32 needs { marrow.WorldRead } {
+    if m.turned.lookup((line, turn)) is .Some(known) { return known }
+    let name = ic_site.rotate_state(m.names[line.to_u64()], turn.to_u8())
+    let here = line
+    if name != m.names[line.to_u64()] {
+        here = m.names.len().to_u32()
+        m.names.push(name)
+        m.know(here.to_u64())
+    }
+    m.turned.insert((line, turn), here)
+    here
+}
+
+fn square_key(cx: i32, cz: i32) -> u64 { ((cx >> 7) + 32768).to_u64() << 16 | ((cz >> 7) + 32768).to_u64() }
+
+fn chunk_bit(cx: i32, cz: i32) -> u64 { (cz & 127).to_u64() << 7 | (cx & 127).to_u64() }
+
+fn MapBuild.is_done(m: MapBuild, cx: i32, cz: i32) -> bool {
+    let bit = chunk_bit(cx, cz)
+    if m.done.get_view(square_key(cx, cz)) is .Some(square) { square.bits[bit >> 3] >> (bit & 7).to_u8() & 1 == 1 } else { false }
+}
+
+/// Whether something of the map may still come to stand in the chunk.
+fn MapBuild.is_unbuilt(m: MapBuild, cx: i32, cz: i32) -> bool { !m.names.is_empty() && !m.is_done(cx, cz) }
+
+fn MapBuild.finish(mut m: MapBuild, cx: i32, cz: i32) {
+    let square = m.done.remove(square_key(cx, cz)) ?? DoneSquare { bits: Vec.filled<u8>(2048, 0) }
+    let bit = chunk_bit(cx, cz)
+    square.bits[bit >> 3] = square.bits[bit >> 3] | 1u8 << (bit & 7).to_u8()
+    m.done.insert(square_key(cx, cz), square)
+}
+
+/// The twin that has something in the chunk, else one that changes the land there.
+pub fn MapBuild.twin_at(m: MapBuild, cx: i32, cz: i32) -> Option<u64> {
+    let (x, z) = (cx.to_i64() * 16, cz.to_i64() * 16)
+    let ring: Option<u64> = .None
+    for i in 0..m.twins.len() {
+        if !m.twins[i].touches(cx, cz) { continue }
+        if m.twins[i].boxes.any({ b => b.meets(ic_site.Area { x0: x, z0: z, x1: x + 15, z1: z + 15 }) }) { return .Some(i) }
+        if ring is .None { ring = .Some(i) }
+    }
+    ring
+}
+
+/// What has to stand in a chunk of this world.
+fn MapBuild.what(mut m: MapBuild, cx: i32, cz: i32) -> Option<ic_site.Built> needs { marrow.Assets, marrow.WorldRead } {
+    if m.twins.is_empty() { return m.on_map(cx, cz) }
+    let .Some(i) = m.twin_at(cx, cz) else { return .None }
+    let from = m.twins[i].source(cx, cz)
+    let .Some(b) = m.on_map(from.0, from.1) else { return .None }
+    let turn = m.twins[i].turn
+    if turn != 0 {
+        // most have the state of the one before
+        let (was, here): (u32, u32) = (ic_site.NOTHING, 0)
+        for k in 0..b.states.len() {
+            if b.states[k] != was {
+                was = b.states[k]
+                here = m.turned(was, turn)
+            }
+            b.states[k] = here
+        }
+    }
+    m.twins[i].moved(b, cx, cz)
+}
+
+fn MapBuild.on_map(mut m: MapBuild, cx: i32, cz: i32) -> Option<ic_site.Built> needs { marrow.Assets } {
+    let first = m.first_map(cx, cz)
+    if m.air.is_empty() { first } else { m.with_air(cx, cz, first) }
+}
+
+/// The map as it is before anybody opens an airport.
+fn MapBuild.first_map(mut m: MapBuild, cx: i32, cz: i32) -> Option<ic_site.Built> needs { marrow.Assets } {
+    let (x, z) = (cx >> 7, cz >> 7)
+    for i in 0..m.squares.len() {
+        if m.squares[i].x == x && m.squares[i].z == z { return m.squares[i].built(cx, cz) }
+    }
+    if m.squares.len() >= SQUARES_KEPT { let _ = try m.squares.remove(0) }
+    m.squares.push(ic_site.MapSquare.new(x, z, read_asset_file(ic_site.map_square_file(x, z)) ?? []))
+    m.squares[m.squares.len() - 1].built(cx, cz)
+}
+
+/// Learns what the states among these are.
+fn MapBuild.meet(mut m: MapBuild, states: [u32]) needs { marrow.WorldRead } {
+    let name: [u8; 96] = [0; 96]
+    let last = ic_site.NOTHING
+    for s in states {
+        if s == last { continue }
+        last = s
+        let at = s.to_u64()
+        if at < m.stuff.len() && m.stuff[at] is .Some(_) { continue }
+        if at >= 1 << 20 { continue }
+        while m.stuff.len() <= at { m.stuff.push(.None) }
+        let long = std.num.min(std.num.max(marrow.WorldRead.block_state_name(s, mut name), 0).to_u64(), 96)
+        let state = std.text.from_utf8_slice(name[0..long]) ?? ""
+        let soil = ic_site.soil_of(state)
+        let (top, under) = match soil { .Some(names) => (state_number(names.0), state_number(names.1)), .None => (s, s) }
+        m.stuff[at] = .Some(ic_site.Matter { stuff: if s == 0 { .Air } else { ic_site.stuff_of(state) }, natural: soil is .Some(_) || ic_site.blend_natural(state), soft: soil is .Some(_), top: top, under: under })
+    }
+}
+
+fn MapBuild.matter(m: MapBuild, state: u32) -> ic_site.Matter {
+    let solid = ic_site.Matter { stuff: .Solid, natural: false, soft: false, top: state, under: state }
+    if state.to_u64() < m.stuff.len() { m.stuff[state.to_u64()] ?? solid } else { solid }
+}
+
+/// Writes these cells of a chunk; false when the room ran out before the end.
+fn write_cells(cx: i32, cz: i32, cells: [(u64, u32)], room: u64) -> bool needs { marrow.WorldWrite } {
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < cells.len() {
+        let (cell, state) = cells[i]
+        let n: u64 = 1
+        while i + n < cells.len() && cells[i + n].0 == cell + n && cells[i + n].1 == state && (cell + n) & 15 != 0 { n += 1 }
+        used += if n == 1 { 32 } else { 24 + 16 * n }
+        if used > room { return false }
+        let x = cx * 16 + (cell & 15).to_i32()
+        let y = (cell >> 8).to_i32() + WORLD_FLOOR
+        let z = cz * 16 + (cell >> 4 & 15).to_i32()
+        if n == 1 { marrow.WorldWrite.set_block(0, x, y, z, state) } else { marrow.WorldWrite.fill_box(0, x, y, z, x + n.to_i32() - 1, y, z, state) }
+        i += n
+    }
+    true
+}
+
+/// Makes a loaded chunk what the map says, or the twin that stands there; false when some of it has to wait for the next call. `fresh`
+/// when the game has just made it.
+fn MapBuild.build(mut m: MapBuild, cx: i32, cz: i32, fresh: bool) -> bool needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    m.learn()
+    if m.twin_at(cx, cz) is .Some(i) { return m.settle(i, cx, cz, fresh) }
+    let room = if fresh { MADE_ROOM } else { TICK_ROOM }
+    if m.what(cx, cz) is .Some(built) {
+        let (first, tall) = built.layers()
+        let now = Vec.filled<u32>(tall << 8, 0)
+        let got = marrow.WorldRead.get_blocks(0, cx * 16, first.to_i32() + WORLD_FLOOR, cz * 16, 16, tall.to_u32(), 16, mut now)
+        if got.to_u64() != now.len() { return false }
+        m.meet(now)
+        let cells = built.changes(now, m.ids, m.late, 0, m.ground, { s => m.matter(s).stuff })
+        if !(fresh && write_sections(cx, cz, cells, [])) && !write_cells(cx, cz, cells, room) { return false }
+        m.note_signs(cx, cz, built)
+        if m.found.len() >= FOUND_KEPT { m.found = Map.new() }
+        let f = m.look_over(cx, cz, built)
+        m.found.insert((cx, cz), f)
+    }
+    m.finish(cx, cz)
+    true
+}
+
+fn MapBuild.note_signs(mut m: MapBuild, cx: i32, cz: i32, built: ic_site.Built) needs { marrow.WorldWrite } {
+    m.note_prices(cx, cz, built)
+    for s in built.signs {
+        if s.is_price() { continue }
+        m.texts.push(MapText { x: cx * 16 + (s.cell & 15).to_i32(), y: (s.cell >> 8).to_i32() + WORLD_FLOOR, z: cz * 16 + (s.cell >> 4 & 15).to_i32(), nbt: s.nbt(), tries: SIGN_TRIES })
+    }
+    m.write_signs()
+}
+
+fn MapBuild.note_prices(mut m: MapBuild, cx: i32, cz: i32, built: ic_site.Built) {
+    for s in built.signs {
+        if !s.is_price() { continue }
+        let (x, y, z) = (cx * 16 + (s.cell & 15).to_i32(), (s.cell >> 8).to_i32() + WORLD_FLOOR, cz * 16 + (s.cell >> 4 & 15).to_i32())
+        if !m.prices.any({ p => p.x == x && p.y == y && p.z == z }) { m.prices.push(PriceSign { x: x, y: y, z: z, shows: "" }) }
+    }
+}
+
+/// Every loaded sign over pumps says what a litre costs now.
+fn MapBuild.show_price(mut m: MapBuild, price: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let nbt = ic_site.price_sign(price)
+    for i in 0..m.prices.len() {
+        let (x, y, z) = (m.prices[i].x, m.prices[i].y, m.prices[i].z)
+        if m.prices[i].shows == price || !marrow.WorldRead.is_loaded(0, x >> 4, z >> 4) { continue }
+        if marrow.WorldWrite.set_block_entity_nbt(0, x, y, z, 0, nbt) { m.prices[i].shows = price.clone() }
+    }
+}
+
+fn MapBuild.write_signs(mut m: MapBuild) needs { marrow.WorldWrite } {
+    let i: u64 = 0
+    while i < m.texts.len() {
+        let there = marrow.WorldWrite.set_block_entity_nbt(0, m.texts[i].x, m.texts[i].y, m.texts[i].z, 0, m.texts[i].nbt)
+        if there || m.texts[i].tries <= 1 { let _ = try m.texts.remove(i) } else {
+            m.texts[i].tries -= 1
+            i += 1
+        }
+    }
+}
+
+/// The lights the map has in a chunk. Its other blocks that need somebody are noted.
+fn MapBuild.lights_of(mut m: MapBuild, cx: i32, cz: i32) -> Vec<ic_site.MapLight> needs { marrow.Assets, marrow.WorldRead } {
+    let f = ChunkFinds { lights: [], bare: [] }
+    if m.found.remove((cx, cz)) is .Some(kept) { f = kept } else if m.what(cx, cz) is .Some(built) {
+        m.note_prices(cx, cz, built)
+        f = m.look_over(cx, cz, built)
+    }
+    for b in f.bare { m.untold.push(b.clone()) }
+    std.mem.take(mut f.lights)
+}
+
+fn MapBuild.look_over(m: MapBuild, cx: i32, cz: i32, built: ic_site.Built) -> ChunkFinds {
+    let out = ChunkFinds { lights: [], bare: [] }
+    for i in 0..built.cells.len() {
+        let kind = built.states[i].to_u64()
+        let (shine, dark, lit) = m.shines[kind]
+        let shines = shine != .Never && dark != ic_site.NOTHING && dark != lit
+        if !shines && !m.bare[kind] { continue }
+        let cell = built.cells[i]
+        let (x, y, z) = (cx * 16 + (cell & 15).to_i32(), (cell >> 8).to_i32() + WORLD_FLOOR, cz * 16 + (cell >> 4 & 15).to_i32())
+        if shines { out.lights.push(ic_site.MapLight.new(x, y, z, shine == .Window, dark, lit)) } else { out.bare.push(Bare { x: x, y: y, z: z, state: m.names[kind].clone() }) }
+    }
+    out
+}
+
+/// Whether all chunks around are there too: a block set beside a missing one makes the whole game wait for it.
+fn is_amid(cx: i32, cz: i32) -> bool needs { marrow.WorldRead } { chunk_ringed(cx.to_i64(), cz.to_i64()) }
+
+/// Windows and street lamps go on and off, each at its own time.
+fn MapBuild.shine(mut m: MapBuild, tod: i64) needs { marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    let fresh: u64 = 0
+    let begun = ic_host.clock_ns()
+    while fresh < std.num.min(m.unlit.len(), FRESH_LOOKS) && (fresh == 0 || ic_host.clock_ns() - begun < FRESH_NS) {
+        let (cx, cz) = m.unlit[fresh]
+        let all = m.lights_of(cx, cz)
+        if !m.lights.has(cx, cz) { m.lights.add(cx, cz, all) }
+        fresh += 1
+    }
+    if fresh > 0 { m.unlit = m.unlit.slice(fresh, m.unlit.len()) }
+    for (l, lit) in m.lights.turn(tod, LIGHT_LOOKS, LIGHT_TURNS, { x, z => marrow.WorldRead.is_loaded(0, x, z) }, { x, z => is_amid(x, z) }) {
+        let now = marrow.WorldRead.get_block(0, l.x, l.y, l.z)
+        if now != l.dark && now != l.lit { m.lights.lost(l) } else if (now == l.lit) != lit { marrow.WorldWrite.set_block(0, l.x, l.y, l.z, if lit { l.lit } else { l.dark }) }
+    }
+}
+
+/// A building stands: its models are shown as soon as all ground around is there.
+pub fn MapBuild.raised(mut m: MapBuild, p: Placing) { for b in p.bare { m.untold.push(b.clone()) } }
+
+/// Has the models shown that stand by now with all their ground; one that is gone is nobody's, and one whose ground left comes back with it.
+/// What nobody takes is asked for again when its chunk loads the next time.
+fn Game.show_bare(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let refused: u64 = 0
+    for _i in 0..std.num.min(g.built.untold.len(), SHOWN_LOOKS) {
+        let b = g.built.untold.pop() ?? return
+        let (cx, cz) = (b.x >> 4, b.z >> 4)
+        if !marrow.WorldRead.is_loaded(0, cx, cz) { continue }
+        if !is_amid(cx, cz) {
+            let e = g.built.edge.remove((cx, cz)) ?? Parked { build: false, bare: [] }
+            e.bare.push(b)
+            g.built.edge.insert((cx, cz), e)
+            continue
+        }
+        if bare_name(ic_host.block_name(0, b.x, b.y, b.z)) == bare_name(b.state) && !told(mut g, b) { refused += 1 }
+    }
+    if refused > 0 { ic_host.log("$refused blocks of the map found no room or nobody who draws them") }
+}
+
+fn is_nations(m: MapBuild, x: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    m.floor is .Some(floor) && floor != ic_site.NOTHING && marrow.WorldRead.get_block(0, x, WORLD_FLOOR, z) == floor
+}
+
+/// The game has just made this chunk.
+pub fn Game.chunk_made(mut g: Game, dim: i32, cx: i32, cz: i32) needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    if dim != 0 || g.built.names.is_empty() { return }
+    g.built.learn()
+    if g.built.twin_at(cx, cz) is .None && !is_nations(g.built, cx * 16, cz * 16) { return }
+    if !g.built.build(cx, cz, true) { g.built.todo.push((cx, cz)) }
+}
+
+/// A chunk has loaded: what waited for it beside it is looked at again, and what waited in it begins anew.
+fn MapBuild.wake(mut m: MapBuild, cx: i32, cz: i32) {
+    if m.edge.is_empty() { return }
+    let _ = m.edge.remove((cx, cz))
+    for dx in -1i32..2 { for dz in -1i32..2 { if m.edge.remove((cx + dx, cz + dz)) is .Some(e) {
+        if e.build { m.todo.push((cx + dx, cz + dz)) }
+        for b in e.bare { m.untold.push(b.clone()) }
+    } } }
+}
+
+/// Whether the chunk is still to be built.
+fn MapBuild.is_due(m: MapBuild, cx: i32, cz: i32) -> bool { m.todo.contains((cx, cz)) || (if m.edge.get_view((cx, cz)) is .Some(e) { e.build } else { false }) }
+
+/// New places stand from this one on: their chunks that are loaded already are built by ticks.
+fn MapBuild.call_up(mut m: MapBuild, from: u64) needs { marrow.WorldRead } {
+    for (cx, cz) in all_loaded() { if m.twins[from..].any({ t => t.touches(cx, cz) }) && !m.is_done(cx, cz) && !m.is_due(cx, cz) { m.todo.push((cx, cz)) } }
+}
+
+/// Marrow puts all loaded chunks in order again for every call, so it is asked for many at once.
+fn all_loaded() -> Vec<(i32, i32)> needs { marrow.WorldRead } {
+    let out: Vec<(i32, i32)> = []
+    let all = [marrow.chunk_coord_empty(); 2048]
+    loop (from: u32 = 0) {
+        let got = marrow.WorldRead.loaded_chunks(0, from, mut all)
+        for i in 0..got.to_u64() { out.push((all[i].cx, all[i].cz)) }
+        if got.to_u64() < LOAD_EVENTS { break }
+        continue(from + got)
+    }
+    out
+}
+
+/// The chunks that loaded since the last tick, each once; when some were missed, all that are loaded. It reads to the end: whoever stops
+/// before falls behind while much changes, and once Marrow forgets events faster than they are read, misses some in every tick.
+fn MapBuild.loaded(mut m: MapBuild) -> Vec<(i32, i32)> needs { marrow.WorldRead } {
+    let out: Vec<(i32, i32)> = []
+    let seen: Set<(i32, i32)> = Set.new()
+    let missed = false
+    let events = [marrow.chunk_event_empty(); 256]
+    for _i in 0..MAP_READS {
+        let n = marrow.WorldRead.chunk_events(m.seq, mut events).to_u64()
+        if n == 0 { break }
+        if events[0].seq > m.seq + 1 { missed = true }
+        for i in 0..n {
+            let c = (events[i].cx, events[i].cz)
+            if events[i].dim == 0 && events[i].kind_mask & marrow.CHUNK_EVENT_LOAD != 0 && seen.insert(c) { out.push(c) }
+        }
+        m.seq = events[n - 1].seq
+        if n < MAP_EVENTS { break }
+    }
+    if missed { for c in all_loaded() { if seen.insert(c) { out.push(c) } } }
+    out
+}
+
+/// Many chunks came at once: those nearest to a player are built and lit first.
+fn MapBuild.nearest_first(mut m: MapBuild) needs { marrow.WorldRead } {
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    let at: Vec<(i64, i64)> = []
+    for id in ids[0..n] { if ic_host.server_player_pose(id) is .Some((dim, x, _y, z, _yaw)) && dim == 0 { at.push((std.f64.floor(x).to_i64() >> 4, std.f64.floor(z).to_i64() >> 4)) } }
+    if at.is_empty() { return }
+    m.todo = by_distance(m.todo, at)
+    m.unlit = by_distance(m.unlit, at)
+}
+
+fn by_distance(chunks: Vec<(i32, i32)>, at: Vec<(i64, i64)>) -> Vec<(i32, i32)> {
+    let all = chunks.map { c =>
+        let best = std.i64.MAX
+        for p in at {
+            let (dx, dz) = (c.0.to_i64() - p.0, c.1.to_i64() - p.1)
+            best = std.num.min(best, dx * dx + dz * dz)
+        }
+        (best, c.0, c.1)
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    all.map { c => (c.1, c.2) }
+}
+
+test "of many waiting chunks those nearest to a player come first" {
+    let chunks: Vec<(i32, i32)> = [(9, 9), (1, 0), (-4, 0), (20, 20)]
+    let players: Vec<(i64, i64)> = [(0, 0), (20, 20)]
+    assert by_distance(chunks, players) == [(20i32, 20i32), (1, 0), (-4, 0), (9, 9)]
+}
+
+fn Game.chunk_stands(mut g: Game, cx: i32, cz: i32) {
+    g.realty.launches.fresh.push((cx, cz))
+    g.waters.fresh.push((cx, cz))
+    g.grid.fresh.push((cx, cz))
+}
+
+/// Goes on with chunks that are not finished, and says which are, to those who look at them.
+pub fn Game.build_map(mut g: Game) needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    let fresh = g.built.loaded()
+    // Captured buildings go up in any world.
+    g.show_bare()
+    miss_machine(mut g)
+    // Chunks load before it is known which world this is.
+    let ordinary = g.realty.asked && !g.realty.open
+    for (cx, cz) in fresh { g.built.wake(cx, cz) }
+    let waits: Set<(i32, i32)> = Set.new()
+    if !fresh.is_empty() { for c in g.built.todo { let _ = waits.insert(c) } }
+    for (cx, cz) in fresh {
+        // Ports are in every world.
+        if ordinary && g.built.twin_at(cx, cz) is .None { g.waters.fresh.push((cx, cz)) }
+        else if g.built.is_done(cx, cz) || g.built.names.is_empty() {
+            g.chunk_stands(cx, cz)
+            // After a start nothing may be made for long, and those that stand need their lights and models all the same.
+            if !g.built.names.is_empty() { g.built.unlit.push((cx, cz)) }
+        } else if waits.insert((cx, cz)) { g.built.todo.push((cx, cz)) }
+    }
+    if fresh.len() > 1 { g.built.nearest_first() }
+    if !g.realty.open && !ordinary || ordinary && g.built.twins.is_empty() && g.built.todo.is_empty() { return }
+    if !g.built.learn_on(LEARN_NS) { return }
+    g.built.write_signs()
+    if !g.built.prices.is_empty() && ic_host.tick() % PRICE_EVERY == 0 { g.built.show_price(ic_work.fuel_per_litre_text(g.work, ic_work.fuel_day(g.work))) }
+    if ic_host.time_of_day(0) is .Some(tod) { g.built.shine(tod) }
+    for _i in 0..std.num.min(g.built.todo.len(), WAITING_LOOKS) {
+        let (cx, cz) = g.built.todo[0]
+        if ordinary && g.built.twin_at(cx, cz) is .None {
+            g.waters.fresh.push((cx, cz))
+            g.built.todo = g.built.todo.slice(1, g.built.todo.len())
+            continue
+        }
+        // One that is gone comes back with its next loading.
+        let here = marrow.WorldRead.is_loaded(0, cx, cz) && !g.built.is_done(cx, cz)
+        let amid = here && is_amid(cx, cz)
+        if amid && !g.built.build(cx, cz, false) { return }
+        g.built.todo = g.built.todo.slice(1, g.built.todo.len())
+        if amid {
+            g.chunk_stands(cx, cz)
+            g.built.unlit.push((cx, cz))
+            return
+        }
+        if here {
+            let e = g.built.edge.remove((cx, cz)) ?? Parked { build: true, bare: [] }
+            e.build = true
+            g.built.edge.insert((cx, cz), e)
+        }
+    }
+}

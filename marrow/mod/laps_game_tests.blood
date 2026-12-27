@@ -1,0 +1,125 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A kart track on Marrow's pretend server: a board, two rows of strips, and laps round it.
+
+const LT_STRIP: u32 = 960
+const LT_BOARD: u32 = 961
+const LT_SLAB: u32 = 962
+
+/// The kart goes along z to there, a block every tenth of a second.
+fn lt_drive(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, to: f64, ms: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    while std.f64.abs(g.garage.m.v[0].z - to) > 0.5 {
+        g.garage.m.v[0].z += if g.garage.m.v[0].z < to { 1.0 } else { -1.0 }
+        g.clock += 1
+        g.wall_ms += ms
+        marrow.sim_set_world_info(sim, 0, marrow.WorldInfo { game_time: g.wall_ms / 50, day_time: 1000, ..marrow.world_info_empty() })
+        laps_tick(mut g)
+    }
+}
+
+test "a board and rows of strips make a track, and a kart is timed round it" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, LT_STRIP, "indcomplex:timing_gate", true, 0, 0.6, [])
+    marrow.sim_register_block_state(sim, LT_BOARD, "indcomplex:timing_board[facing=west]", true, 0, 2.0, [0.0625f32, 0.0, 0.0625, 0.9375, 1.0, 0.9375])
+    marrow.sim_register_block_state(sim, LT_SLAB, "minecraft:stone_slab[type=bottom,waterlogged=false]", true, 0, 2.0, [0.0f32, 0.0, 0.0, 1.0, 0.5, 1.0])
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        mt_floor(60, MT_STONE)
+        assert bears_strip(MT_STONE)
+        assert !bears_strip(LT_SLAB)
+        assert !bears_strip(0)
+        let key = g.trade.account(1)
+        let board = mt_click("timing_board", 6, 64, 0)
+        ic_host.set_block(0, 6, 64, 0, LT_BOARD)
+        assert !g.place(board)
+        assert g.laps.book.circuits.len() == 1
+        assert g.laps.book.circuits[0].owner == key
+        for x in -2..3i32 {
+            ic_host.set_block(0, x, 64, 0, LT_STRIP)
+            ic_host.set_block(0, x, 64, 30, LT_STRIP)
+        }
+        // Without the wrench a strip is just a block, and the board tells what is on it.
+        assert !g.use_block(mt_click("timing_gate", 0, 64, 0))
+        assert g.use_block(board)
+        assert gt_chat_has(sim, "No gates yet")
+        assert ic_host.set_player_stack_meta(1, 0, item_bits("timing_wrench")[0], 1, 0)
+        assert g.use_block(mt_click("timing_gate", 0, 64, 0))
+        assert gt_chat_has(sim, "Right-click a timing board first")
+        assert g.use_block(board)
+        assert gt_chat_has(sim, "Track picked (0 gates)")
+        assert g.use_block(mt_click("timing_gate", 0, 64, 0))
+        assert gt_chat_has(sim, "Start and finish line set")
+        assert g.use_block(mt_click("timing_gate", 2, 64, 0))
+        assert gt_chat_has(sim, "That line is already a gate")
+        assert g.use_block(mt_click("timing_gate", -2, 64, 30))
+        assert gt_chat_has(sim, "Checkpoint 1 set")
+        assert g.laps.book.circuits[0].gates.len() == 2
+        assert g.laps.book.circuits[0].gates[0].len() == 5
+        assert g.laps.book.circuits[0].gates[1].len() == 5
+        // Round once in a kart.
+        let kart = g.garage.m.t.profile_id("go_kart")
+        let i = g.garage.add(kart, 0, 0.5, 64.0, -4.5, 0.0)
+        g.garage.m.v[i].extra.passengers.push(key)
+        if ic_host.rider(1) is .Some(r) { g.garage.riders.push(r) }
+        lt_drive(sim, mut g, 33.5, 100)
+        lt_drive(sim, mut g, -3.5, 100)
+        assert gt_chat_has(sim, "§6New track record! 0:0")
+        assert gt_chat_has(sim, "Lap 1   0:0")
+        let first = g.laps.book.circuits[0].fastest("go_kart")
+        assert first > 5900
+        assert first < 6700
+        // Turning back before the checkpoint is no lap, and neither is one that no kart could drive.
+        lt_drive(sim, mut g, 10.5, 100)
+        lt_drive(sim, mut g, -3.5, 100)
+        assert g.laps.runs[0].round.laps == 1
+        assert !gt_chat_has(sim, "too fast")
+        lt_drive(sim, mut g, 33.5, 50)
+        lt_drive(sim, mut g, -3.5, 50)
+        assert gt_chat_has(sim, "§cLap not counted: too fast to be a full lap")
+        // A lap slower than the record is told in white, and one past a checkpoint in red.
+        lt_drive(sim, mut g, 33.5, 150)
+        lt_drive(sim, mut g, -3.5, 150)
+        assert marrow.sim_player_messages(sim).any({ m => m.text.starts_with("Lap 0:") && m.text.contains("   +") })
+        let .Some(driver) = ic_host.rider(1) else { assert false; return }
+        lap_news(mut g, 0, driver, .Missed, 0, "go_kart")
+        assert gt_chat_has(sim, "§cLap not counted: a checkpoint was missed")
+        assert g.laps.book.circuits[0].fastest("go_kart") == first
+        // The board as it goes to the players near it.
+        let views: Vec<BoardView> = []
+        lap_boards(g, 0, 0, 0, mut views)
+        assert views.len() == 1
+        assert views[0].turn == LAP_BOARD + 1
+        assert views[0].rows.len() == 3
+        assert views[0].rows[1].to == "Go-Kart"
+        assert views[0].rows[1].tone == 1
+        assert views[0].rows[2].tone == 0
+        let raw: Vec<u8> = [1]
+        board_pack(mut raw, views[0])
+        assert boards_unpack(raw) is .Some(back) && back[0].rows[2].to == views[0].rows[2].to
+        // A save keeps the track; who gets out gives up the lap.
+        g.garage.m.v[i].extra.passengers.clear()
+        g.clock += 1
+        laps_tick(mut g)
+        assert g.laps.runs.is_empty()
+        let data = area_save(g, .Rail)
+        let h = Game.new()
+        assert (try area_load(mut h, .Rail, data.clone())) is .Ok(_)
+        assert area_save(h, .Rail) == data
+        assert h.laps.book.circuits[0].fastest("go_kart") == first
+        // The ground under a strip goes, and the strip with it. The board goes, and no lap is timed.
+        assert !g.break_block(mt_click("stone", 0, 63, 30))
+        assert ic_host.get_block(0, 0, 64, 30) == 0
+        assert !g.break_block(board)
+        assert !g.laps.book.circuits[0].open
+        assert g.laps.book.gate(0, ic_rail.Strip { x: 0, y: 64, z: 0 }) is .None
+    }
+}
+
+test "a text is as wide as the game writes it" {
+    assert font_width("LAP RECORDS") == 64.0
+    assert font_width("1. Ann  1:02.35") == 72.0
+    assert facing_turn("indcomplex:timing_board[facing=east]") == 3
+    assert facing_turn("indcomplex:timing_board[facing=north]") == 2
+}

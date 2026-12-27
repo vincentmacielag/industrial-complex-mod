@@ -1,0 +1,280 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A graded part of an issuer's that customers may ask for again.
+priv fn again(mut market: Market) -> str {
+    for i in 0..market.p.pools.len() {
+        let row = market.p.pools[i].clone()
+        let .Some(at) = market.good(row.item) else { continue }
+        if row.pool == 0 && row.issuer == "meridian_motors" && market.p.goods[at].graded && repeatable(mut market, row.item, 0) { return row.item.clone() }
+    }
+    ""
+}
+
+priv fn deliver_all(mut market: Market, id: u64, now: i64) -> i64 {
+    let before = market.personal_balance(1)
+    let c = market.board.contracts[market.contract_at(id).to_u64()].clone()
+    assert market.contract_deliver(1, id, c.qty, false, now).starts_with("Delivered")
+    market.board_tick(now)
+    market.personal_balance(1) - before
+}
+
+/// Says both when a line starts in another way than it should.
+priv fn begins(said: str, want: str) { if !said.starts_with(want) { assert said == want } }
+
+test "regular customers: trust by delivery, offers, a standing deal to its end, and what a missed one costs" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "Alice", 0)
+        market.ensure_account(2, "Bob", 0)
+        market.here = [1, 2]
+        let item = again(mut market)
+        assert item != ""
+        assert !repeatable(mut market, "minecraft:coal", 0)
+        assert !repeatable(mut market, "manpads", 0)
+        for n in 0u64..14 {
+            market.open_order(Contract { id: 500 + n, state: 1, item: item.clone(), issuer: "meridian_motors", qty: 3, tier: 1, min_grade: -1, budget: 1000, win_bid: 1000, winner: 1, deliver_by: 900000 })
+            let paid = deliver_all(mut market, 500 + n, 100)
+            // Nothing extra at first, 2% from the third order on, 4% from the seventh.
+            assert paid == (if n < 2 { 1000 } else if n < 6 { 1020 } else { 1040 })
+        }
+        assert regular_trust(market, 1, "meridian_motors") == 140
+        assert market.fact(1, "regular") == 1
+        assert regular_trust(market, 2, "meridian_motors") == 0
+        assert market.regular.repeats.len() == 1
+        // A Preferred supplier hears from them at once, and then once an hour.
+        assert offers_of(market.regular, "p1") == 1
+        assert offers_of(market.regular, "p2") == 0
+        for t in 1i64..60 { market.board_tick(100 + t * 40) }
+        assert offers_of(market.regular, "p1") == 1
+        let o = market.regular.offers[0].clone()
+        assert o.item == item
+        assert o.price == std.num.max(5, jround(0.86 * fresh_budget(mut market, item, 3, 1, 0).to_f64()))
+        assert market.regular_answer(2, o.id, true, 3000) == "That offer is gone."
+        market.regular.offers[0].rounds = 4
+        let start = market.board.next_id
+        begins(market.regular_answer(1, o.id, true, 3000), "Order accepted")
+        assert market.regular.offers.len() == 0
+        let first = market.board.contracts[market.contract_at(start).to_u64()].clone()
+        assert first.min_grade == 1
+        assert first.win_bid == o.price
+        assert first.deliver_by == 3000 + HOUR
+        // Four deliveries, one after the other; the last brings 6% of all of them on top of the 6% bonus.
+        let bonus = jround((o.price * 6).to_f64() / 100.0)
+        for round in 0u64..4 {
+            assert market.regular.deals.len() == 1
+            assert market.regular.deals[0].round == round.to_i64() + 1
+            let extra = if round == 3 { jround((o.price * 4).to_f64() * 0.06) } else { 0 }
+            let next = market.regular.deals[0].contract
+            assert deliver_all(mut market, next, 3000) == o.price + bonus + extra
+        }
+        assert market.regular.deals.len() == 0
+        assert market.fact(1, "deal") == 1
+        // A deal costs nothing to cancel before its first delivery, 25 trust after it.
+        for round in 1i64..=2 {
+            let trust = regular_trust(market, 1, "meridian_motors")
+            let id = deal_award(mut market, RegularOffer { rounds: 4, ..o.clone() }, 1, round, 3000)
+            assert market.regular_cancel(2, id, 3000).contains("not yours")
+            assert market.regular_cancel(1, id, 3000) == "Order cancelled."
+            assert regular_trust(market, 1, "meridian_motors") == trust - (if round == 1 { 0 } else { 25 })
+        }
+        // With nobody of the shop online the clock of a deal stands still; with them there it runs out and costs trust.
+        let id = deal_award(mut market, o, 1, 1, 3000)
+        let trust = regular_trust(market, 1, "meridian_motors")
+        market.here = [2]
+        for t in 0i64..10 { market.board_tick(3000 + t * 40) }
+        assert market.board.contracts[market.contract_at(id).to_u64()].deliver_by == 3000 + HOUR + 400
+        market.here = [1]
+        market.board_tick(3000 + HOUR + 440)
+        assert market.board.contracts[market.contract_at(id).to_u64()].state == 4
+        assert regular_trust(market, 1, "meridian_motors") == trust - 25
+        // Small jobs bring 3 trust each and 12 an hour.
+        let small = Contract { kind: 1, item: item.clone(), issuer: "fdpa", qty: 1, winner: 1 }
+        for _i in 0..6 { order_done(mut market, small, 5000) }
+        assert regular_trust(market, 1, "fdpa") == 12
+        order_done(mut market, small, 5000 + HOUR)
+        assert regular_trust(market, 1, "fdpa") == 15
+    }
+}
+
+test "marks: checklist, fee, fresh samples, an audit that fails and one that passes, then certified orders" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        for player in 1u64..=2u64 {
+            market.ensure_account(player, "P$player", 0)
+            market.pay(player, 50000, "test", 0)
+        }
+        let look = Look { player: 1, sheet: 2 }
+        let gifts: Vec<Gift> = []
+        let good = Held { slot: 0, item: "shaft", count: 3, piece: Piece { grade: 1, inspected: true }, plain: true }
+        mark_fill(mut market, 0)
+        begins(market.mark_apply(look, "quality", 0), "Stand at your")
+        assert !market.board.contracts.any({ c => c.mark != "" })
+        market.cabinet_put(0, 5, 64, 0, 1)
+        assert market.drawer_put(2, 0, 5, 64, 0, good) { _s, _n => true } == "That is not your cabinet."
+        assert market.drawer_put(1, 0, 5, 64, 0, Held { slot: 1, item: "steel_ingot", count: 3, piece: Piece {}, plain: true }) { _s, _n => true } == ""
+        assert market.mark_apply(look, "quality", 0) == "Not yet: Digital Calipers in your cabinet."
+        assert market.drawer_put(1, 0, 5, 64, 0, Held { slot: 1, item: "digital_caliper", count: 1, piece: Piece {}, plain: true }) { _s, _n => true } == "Put in the cabinet."
+        assert market.drawer_put(1, 0, 5, 64, 0, good) { _s, _n => true } == "Put in the cabinet."
+        assert market.mark_apply(look, "quality", 0) == "Not yet: Own a CMM Quality Lab."
+        market.estates.push(Estate { u: 1, labs: LAB_CMM })
+        // 20 parts, 16 of them good: just enough. One more bad one is not.
+        market.inspected(1, "gear", 2, 5)
+        market.inspected(1, "gear", 0, 15)
+        assert quality_record(market, 1, 20) == (20, 75)
+        market.inspected(1, "gear", 1, 1)
+        assert quality_record(market, 1, 20) == (20, 80)
+        begins(market.mark_apply(look, "quality", 0), "Applied")
+        assert market.personal_balance(1) == 46000
+        begins(market.mark_apply(look, "quality", 0), "Already applied")
+        assert market.mark_apply(look, "flight", 0) == "Not yet: Company level 3."
+        // The three in the drawer were inspected before: they do not count.
+        begins(market.mark_audit(look, "quality", 100), "The cabinet holds 0 of 3")
+        market.inspected(1, "shaft", 1, 3)
+        begins(market.mark_audit(look, "quality", 100), "The auditor")
+        assert market.mark_audit(look, "quality", 100).contains("already looking")
+        // Somebody empties the drawer while the auditor looks.
+        let out = ic_ui.Action { screen: 0, verb: DO_DRAWER, a: 0, b: 1 }
+        assert market.act(mut look, APP_MARKET, 0, TAB_PROGRESS, out, [], 0, mut gifts) { _s, _n => false } == "Taken out: 3x ${market.item_name("shaft")}."
+        assert gifts.len() == 1
+        mark_pass(mut market, 1299)
+        assert market.marks.audits[0].fail == ""
+        mark_pass(mut market, 1300)
+        assert market.marks.audits[0].fail == "samples missing: 0 of 3"
+        assert !holds_mark(market, 1, "quality")
+        assert market.personal_balance(1) == 46000
+        assert market.drawer_put(1, 0, 5, 64, 0, good) { _s, _n => true } == "Put in the cabinet."
+        begins(market.mark_audit(look, "quality", 2000), "The auditor")
+        mark_pass(mut market, 3200)
+        assert holds_mark(market, 1, "quality")
+        assert !holds_mark(market, 2, "quality")
+        assert market.marks.audits.len() == 0
+        assert market.marks.cabinets[0].goods.len() == 3
+        assert market.marks.cabinets[0].goods[2].item == "mark_certificate" && market.marks.cabinets[0].goods[2].piece.named == "Quality Mark - P1"
+        // From the page anything goes in, with all that is on it, until nine drawers are full.
+        let sword = Held { slot: 4, item: "steel_ingot", count: 7, piece: Piece { extra: "0a", named: "Lucky" }, plain: false }
+        assert drawer_add(mut market, look, 4, [sword.clone()]) { _s, _n => false } == MOVED && market.marks.cabinets[0].goods.len() == 3
+        for _i in 0..6 { assert drawer_add(mut market, look, 4, [sword.clone()]) { s, n => s == 4 && n == 7 } == "Put in the cabinet." }
+        assert drawer_add(mut market, look, 4, [sword.clone()]) { _s, _n => true } == "The drawers are full."
+        for _i in 0..6 { assert drawer_take(mut market, look, ic_ui.Action { screen: 0, verb: DO_DRAWER, a: 0, b: 3 }, mut gifts).starts_with("Taken out: 7x") }
+        assert gifts[gifts.len() - 1].piece == sword.piece && market.marks.cabinets[0].goods.len() == 3
+        assert market.page(mut look, APP_MARKET, 0, TAB_PROGRESS, [], 0) is .Some(_)
+        // Two certified orders, for holders only, and only inspected parts are taken.
+        mark_fill(mut market, 4000)
+        mark_fill(mut market, 4200)
+        let ids: Vec<u64> = []
+        for c in market.board.contracts { if c.mark != "" {
+            assert c.mark == "quality"
+            assert c.budget >= 18750
+            assert c.min_grade == 1
+            ids.push(c.id)
+        } }
+        // As in the original, reputation is asked for before the mark.
+        assert ids.len() == 2
+        assert market.contract_bid(2, ids[0], 1, 4300) == "Needs more reputation."
+        market.add_rep(2, 100000)
+        assert market.contract_bid(2, ids[0], 1, 4300) == "Needs the Quality Mark (Progress, Marks)."
+        market.add_rep(1, 100000)
+        for id in ids { assert market.contract_bid(1, id, 1, 4300).starts_with("Sealed bid") }
+        market.board_tick(28000)
+        let c = market.board.contracts[market.contract_at(ids[0]).to_u64()].clone()
+        assert c.state == 1
+        assert c.winner == 1
+        assert c.deliver_by == 28000 + 6 * 24000
+        assert market.marks.waits.len() == 2
+        mark_fill(mut market, 28200)
+        assert !market.board.contracts.any({ x => x.mark != "" && x.state == 0 })
+        let raw = Held { slot: 0, item: c.item, count: c.qty, piece: Piece { grade: 0 }, plain: true }
+        begins(market.hand_in(1, c.id, [raw.clone()], 28300, mut gifts) { _s, _n => true }, "You need")
+        raw.piece.inspected = true
+        begins(market.hand_in(1, c.id, [raw], 28300, mut gifts) { _s, _n => true }, "Delivered")
+        assert market.fact(1, "certified") == 1
+        // Two wins an hour; the places are free again after half an hour.
+        mark_fill(mut market, 28000 + MARK_REFILL)
+        for x in market.board.contracts.clone() { if x.mark != "" && x.state == 0 { assert market.contract_bid(1, x.id, 1, 64100).contains("won 2 certified orders") } }
+        // Breaking the cabinet gives everything back.
+        gifts.clear()
+        market.cabinet_gone(0, 5, 64, 0, mut gifts)
+        assert gifts.len() == 3
+        assert market.marks.cabinets.len() == 0
+    }
+}
+
+test "research: a desk, cash, parts and tests, a timer in real time, and everything back when stopped" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        for player in 1u64..=2u64 {
+            market.ensure_account(player, "P$player", 0)
+            market.pay(player, 9000, "test", 0)
+        }
+        market.wall_ms = 1000000
+        let look = Look { player: 1 }
+        begins(market.project_start(look, "m1", 0), "Stand at a Research Desk")
+        look.bench = true
+        assert market.project_start(look, "m1", 0) == "Not yet: needs company level 2."
+        market.fact_add(1, "level", 2)
+        assert market.project_start(look, "m2", 0) == "Not yet: needs Rigid setups."
+        begins(market.project_start(look, "m1", 0), "Started")
+        assert market.personal_balance(1) == 5000
+        assert market.project_start(look, "m1", 0) == "Already running."
+        assert market.project_start(look, "a1", 0) == "Not yet: your project slots are full."
+        let tips = Held { slot: 3, item: "carbide_insert", count: 3, piece: Piece { grade: 2 }, plain: true }
+        begins(market.project_give(2, "m1", [tips.clone()]) { _s, _n => true }, "Only who paid")
+        assert market.project_give(1, "m1", [tips.clone()]) { _s, _n => true } == "Handed in 3 parts."
+        // Stopped: the cash and the three parts are back.
+        let gifts: Vec<Gift> = []
+        begins(market.project_stop(2, "m1", 0, mut gifts), "Only who paid")
+        begins(market.project_stop(1, "m1", 0, mut gifts), "Cancelled")
+        assert market.personal_balance(1) == 10000
+        assert gifts.len() == 1
+        assert gifts[0].count == 3 && gifts[0].piece.grade == 2
+        assert market.projects.len() == 0
+        begins(market.project_start(look, "m1", 0), "Started")
+        let taken: i64 = 0
+        assert market.project_give(1, "m1", [tips.clone(), Held { slot: 4, ..tips.clone() }]) { _s, n => {
+            taken += n
+            true
+        } } == "Handed in 4 parts." && taken == 4
+        // Two tests, one at a time on each block, and the last on the branch's own block.
+        let plate = Held { slot: 0, item: "steel_plate", count: 9, piece: Piece {}, plain: true }
+        let shaft = Held { slot: 1, item: "shaft", count: 9, piece: Piece { grade: 2 }, plain: true }
+        assert market.lab_test(1, 70, 0, shaft) { _s, _n => true } == ""
+        begins(market.lab_test(2, 70, 0, plate) { _s, _n => true }, "No project")
+        begins(market.lab_test(1, 70, 0, plate) { _s, _n => true }, "Test 1 of 2")
+        assert market.lab_test(1, 70, 0, plate) { _s, _n => true } == "A test is running: 180 s left."
+        begins(market.lab_test(1, 71, 0, plate) { _s, _n => true }, "No project")
+        begins(market.lab_test(1, 72, 1, shaft) { _s, _n => true }, "Test 2 of 2")
+        research_pass(mut market)
+        assert market.projects[0].ends == 0
+        market.wall_ms += TEST_MS
+        research_pass(mut market)
+        assert market.projects[0].ends == market.wall_ms + 600000
+        // The clock of the computer was set back by a day: nobody waits longer for it.
+        market.wall_ms -= 86400000
+        research_pass(mut market)
+        assert market.projects[0].ends == market.wall_ms + 600000
+        look.sheet = 3
+        assert market.page(mut look, APP_MARKET, 0, TAB_PROGRESS, [], 0) is .Some(_)
+        market.wall_ms += 599999
+        research_pass(mut market)
+        assert !market.knows_node(1, "m1")
+        assert market.research_speed(1) == 0
+        market.wall_ms += 1
+        research_pass(mut market)
+        assert market.knows_node(1, "m1")
+        assert !market.knows_node(2, "m1")
+        assert market.research_speed(1) == 5
+        assert market.projects.len() == 0
+        assert market.owner_knows("p:1", "m1")
+        assert !market.owner_knows("p:2", "m1")
+        assert !market.owner_knows("", "m1")
+        assert market.project_start(look, "m1", 0) == "Already researched."
+        // Every project names things that exist.
+        for n in NODES {
+            for w in node_parts(n) {
+                if !market.priced(w.0) { assert w.0 == "an item with a price" }
+                assert w.1 > 0
+            }
+            if n.after != "" { for a in parts(n.after) { if node_at(a) is .None { assert a == "a project" } } }
+        }
+    }
+}

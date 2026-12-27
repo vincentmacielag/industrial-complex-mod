@@ -1,0 +1,414 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Orders on the market screen, handing goods in, the export dock, and the news.
+
+pub const DO_SHOW: u32 = 37
+pub const DO_ORDER: u32 = 38
+pub const DO_BID: u32 = 39
+pub const DO_DELIVER: u32 = 40
+/// The game's to do: robots are not the market's.
+pub const DO_ROBOTS: u32 = 108
+pub const DO_STORY: u32 = 41
+
+priv const ORDER_SECTIONS: [(str, str); 10] = [("all", "Every section"), ("machine", "Machine parts"), ("aerospace", "Space & rockets"), ("defense", "Defense"),
+    ("vehicles", "Vehicles"), ("ships", "Ships"), ("aircraft", "Aircraft"), ("electronics", "Electronics"), ("pharma", "Pharma"), ("materials", "Materials")]
+priv const ORDER_FILTERS: [str; 4] = ["All", "Open", "Mine", "Customers"]
+priv const ORDER_SORTS: [str; 9] = ["usual", "budget high", "budget low", "rank low", "rank high", "due soonest", "due latest", "newest", "oldest"]
+/// The due time of an order nobody can deliver any more.
+priv const NEVER: i64 = 4611686018427387904
+priv const USED: str = "Orders take new vehicles only, this one has been used."
+priv const MOVED: str = "Item moved: try again."
+
+/// Minutes and seconds of real time.
+pub fn clock(ticks: i64) -> str {
+    if ticks <= 0 { return "now" }
+    let s = ticks / 20
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}
+
+// ---- handing goods in ----
+
+/// May this stack go on the order? Used vehicles and grades below the asked one may not.
+priv fn fits_order(held: Held, item: str, min_grade: i64) -> bool {
+    held.plain && held.item == item && (min_grade < 0 || (held.piece.grade >= 0 && held.piece.grade <= min_grade))
+}
+
+/// How many of these stacks' things an order for this item and grade takes.
+pub fn held_for(held: Vec<Held>, item: str, min_grade: i64) -> i64 {
+    let sum: i64 = 0
+    for h in held { if fits_order(h, item, min_grade) { sum += h.count } }
+    sum
+}
+
+priv fn only_used(market: Market, held: Vec<Held>, item: str) -> bool {
+    for h in held { if h.item == item && !h.plain && market.item_stack(item) == 1 { return true } }
+    false
+}
+
+/// Takes `count` fitting goods, or none: what came out before a stack refused goes back to the player.
+priv fn take_goods(held: Vec<Held>, item: str, min_grade: i64, count: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> bool {
+    let left = count
+    for h in held {
+        if left == 0 { break }
+        if !fits_order(h, item, min_grade) { continue }
+        let n = std.num.min(left, h.count)
+        if !take(h.slot, n) { break }
+        gifts.push(Gift { item: h.item.clone(), count: n, piece: h.piece.clone() })
+        left -= n
+    }
+    if left == 0 { gifts.clear() }
+    left == 0
+}
+
+/// How many of the `count` goods `take_goods` takes hold the player's own chips. Bought chips carry no grade.
+priv fn own_in(market: Market, held: Vec<Held>, item: str, min_grade: i64, count: i64) -> i64 {
+    let fab = if market.good(item) is .Some(at) { market.p.goods[at].fab } else { false }
+    let left = count
+    let own: i64 = 0
+    for h in held {
+        if left == 0 || !fits_order(h, item, min_grade) { continue }
+        let n = std.num.min(left, h.count)
+        left -= n
+        if h.piece.own || (fab && h.piece.grade >= 0) { own += n }
+    }
+    own
+}
+
+priv fn whole_minutes(ticks: i64) -> str { "${std.num.max(0, ticks) / 1200} min" }
+
+/// Hands in a whole order out of the player's hands.
+pub fn Market.hand_in(mut market: Market, player: u64, id: u64, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let at = market.contract_at(id)
+    if at < 0 { return "That contract is gone." }
+    let c = market.board.contracts[at.to_u64()].clone()
+    let fit = fitting(held, c)
+    let have = held_for(fit, c.item, c.min_grade)
+    let refused = market.deliver_refusal(player, id, have, have < c.qty && only_used(market, held, c.item))
+    if refused != "" { return refused }
+    if !take_goods(fit, c.item, c.min_grade, c.qty, mut gifts, take) { return MOVED }
+    market.board.contracts[at.to_u64()].own = own_in(market, fit, c.item, c.min_grade, c.qty)
+    market.contract_deliver(player, id, c.qty, false, now)
+}
+
+/// A right click on an export dock: loads what the player carries for the order of theirs that is due first.
+pub fn Market.dock_load(mut market: Market, player: u64, dock: DockAt, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    let best: Option<u64> = .None
+    let best_here = false
+    let loaded = ""
+    for at in 0..market.board.contracts.len() {
+        let c = market.board.contracts[at]
+        if c.kind != 3 || c.winner != player { continue }
+        if c.state == 6 && c.dock == dock {
+            loaded = "Export #${c.id} loaded: ${c.qty}x ${market.item_name(c.item)}. Ship departs soon (fallback in ${whole_minutes(c.close_at - now)})."
+        }
+        if c.state != 1 { continue }
+        let here = held_for(held, c.item, c.min_grade) > 0
+        let better = if best is .Some(b) { if here != best_here { here } else { c.deliver_by < market.board.contracts[b].deliver_by } } else { true }
+        if better {
+            best = .Some(at)
+            best_here = here
+        }
+    }
+    let .Some(at) = best else { return if loaded != "" { loaded } else { "Export Dock: win a Bluewater Shipping export contract on the market first." } }
+    let c = market.board.contracts[at].clone()
+    let have = held_for(held, c.item, c.min_grade)
+    let n = std.num.min(c.qty - c.delivered, have)
+    if n <= 0 {
+        if only_used(market, held, c.item) { return USED }
+        return "Export #${c.id}: ${c.delivered} / ${c.qty} ${market.item_name(c.item)}  (bring more)  |  deadline ${whole_minutes(c.deliver_by - now)}"
+    }
+    if !take_goods(held, c.item, c.min_grade, n, mut gifts, take) { return MOVED }
+    market.board.contracts[at].own += own_in(market, held, c.item, c.min_grade, n)
+    market.chime(player, false)
+    market.contract_load(player, c.id, n, dock, now)
+}
+
+/// The export a dock takes this stack for: one of whoever put the dock down, and at a dock nobody did, one already begun
+/// there. An order begun at this dock goes first, then the one due soonest.
+priv fn dock_wants(market: Market, placer: u64, last_user: u64, dock: DockAt, stack: Held) -> Option<u64> {
+    let owner = placer
+    if placer == 0 {
+        // A dock two players load for asks who used it last.
+        for c in market.board.contracts {
+            if c.kind != 3 || c.state != 1 || c.dock != dock || c.winner == 0 || c.delivered >= c.qty { continue }
+            if owner != 0 && owner != c.winner {
+                owner = last_user
+                break
+            }
+            owner = c.winner
+        }
+    }
+    let best: Option<u64> = .None
+    let best_here = false
+    for at in 0..market.board.contracts.len() {
+        let c = market.board.contracts[at]
+        if c.kind != 3 || c.state != 1 || c.winner == 0 || c.winner != owner || c.delivered >= c.qty || !fits_order(stack, c.item, c.min_grade) { continue }
+        let here = c.dock == dock
+        if placer == 0 && !here { continue }
+        let better = if best is .Some(b) { if here != best_here { here } else { c.deliver_by < market.board.contracts[b].deliver_by } } else { true }
+        if better {
+            best = .Some(at)
+            best_here = here
+        }
+    }
+    best
+}
+
+/// How many of a stack `dock_feed` would take now.
+pub fn Market.dock_room(market: Market, placer: u64, dock: DockAt, stack: Held) -> i64 {
+    match dock_wants(market, placer, 0, dock, stack) { .Some(at) => std.num.clamp(market.board.contracts[at].qty - market.board.contracts[at].delivered, 0, stack.count), .None => 0 }
+}
+
+/// A robot, a worker, a hopper or a belt puts goods into an export dock. Gives how many it took; the caller keeps the rest.
+pub fn Market.dock_feed(mut market: Market, placer: u64, last_user: u64, dock: DockAt, stack: Held, now: i64) -> i64 {
+    let .Some(at) = dock_wants(market, placer, last_user, dock, stack) else { return 0 }
+    let c = market.board.contracts[at].clone()
+    let n = std.num.min(stack.count, c.qty - c.delivered)
+    if n <= 0 { return 0 }
+    market.board.contracts[at].own += own_in(market, [stack.clone()], c.item, c.min_grade, n)
+    let said = market.contract_load(c.winner, c.id, n, dock, now)
+    if market.board.contracts[at].state == 6 { market.tell_bar(c.winner, said) }
+    n
+}
+
+// ---- the board ----
+
+priv fn won(c: Contract, player: u64) -> bool { c.winner == player && (c.state == 1 || c.state == 6) }
+
+priv fn order_locked(market: Market, look: Look, c: Contract) -> str {
+    if c.state != 0 || c.winner == look.player { return "" }
+    if market.tier_of(market.rep(look.player)).to_i64() < c.tier { return "Needs rank ${market.p.tier_names[c.tier.to_u64()]}" }
+    let marked = mark_refusal(market, look.player, c, market.now)
+    if marked != "" { return marked }
+    if market.bid_amount(c.id, look.player) > 0 { "" } else if c.client { market.client_need(look, c.item) } else { market.order_need(look, c.item) }
+}
+
+/// Short state of an order for the list.
+priv fn order_tag(c: Contract, player: u64, bid: i64) -> (str, ic_ui.Tone) {
+    if c.state == 0 {
+        if c.kind == 1 { return if c.rush { ("RUSH", .Warn) } else { ("QUICK", .Good) } }
+        if bid > 0 { return ("BID IN", .Accent) }
+        return (if c.kind == 3 { "EXPORT" } else if c.kind == 2 { "ORBIT" } else { "BID" }, .Plain)
+    }
+    if c.state == 6 { return ("LOADED", .Accent) }
+    if c.state == 1 { return if c.winner == player { (if c.kind == 3 { "LOAD" } else { "DELIVER" }, .Good) } else { ("AWARDED", .Muted) } }
+    (if c.state == 2 { "CLOSED" } else if c.state == 3 { "DONE" } else if c.state == 4 { "LATE" } else { "EXPIRED" }, .Muted)
+}
+
+/// Where an order stands in the list when nothing else decides.
+priv fn order_rank(c: Contract, player: u64) -> i64 {
+    if won(c, player) { 0 } else if c.state == 0 { if c.kind == 1 { 1 } else { 2 } } else if c.state == 1 { 3 } else { 4 }
+}
+
+priv fn order_key(c: Contract, player: u64, sort: u64) -> i64 {
+    let due = if c.state == 0 || c.state == 6 { c.close_at } else if c.state == 1 { c.deliver_by } else { NEVER }
+    match sort {
+        1 => -c.budget,
+        2 => c.budget,
+        3 => c.tier,
+        4 => -c.tier,
+        5 => due,
+        // What is over stays last here too.
+        6 => if due == NEVER { 1 } else { -due },
+        7 => -c.id.to_i64(),
+        8 => c.id.to_i64(),
+        _ => order_rank(c, player) * 100 + c.tier,
+    }
+}
+
+/// The orders this player sees now, in order: what they won first.
+priv fn orders_shown(market: Market, look: Look) -> Vec<u64> {
+    let keys: Vec<(i64, i64, u64, u64)> = []
+    let section = ORDER_SECTIONS[look.order_section].0
+    for at in 0..market.board.contracts.len() {
+        let c = market.board.contracts[at]
+        if look.desk.person && c.issuer != look.desk.company && market.kind_of(look.desk.company) == "ISSUER" { continue }
+        if !market.order_offered(look, c) { continue }
+        let mine = won(c, look.player)
+        let bid = market.bid_amount(c.id, look.player)
+        if look.filter == 1 && !(c.state == 0 || (c.state == 1 && mine)) { continue }
+        if look.filter == 2 && c.winner != look.player && bid == 0 { continue }
+        if !mine {
+            let .Some(good) = market.good(c.item) else { continue }
+            if look.order_section > 0 && market.p.goods[good].section != section { continue }
+            if look.can_only && (c.state != 0 || order_locked(market, look, c) != "" || look.can.len() <= good || !look.can[good]) { continue }
+        }
+        keys.push((if mine { 0 } else { 1 }, order_key(c, look.player, look.sort), c.id, at))
+    }
+    keys.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } }
+    let out: Vec<u64> = []
+    for k in keys { out.push(k.3) }
+    out
+}
+
+/// How long until the first of these places is free again, in minutes of real time, or "" when none waits.
+priv fn next_place(waits: Vec<i64>, now: i64) -> str {
+    let next: i64 = 0
+    for until in waits { if until > now && (next == 0 || until < next) { next = until } }
+    if next == 0 { return "" }
+    let minutes = (next - now + 1199) / 1200
+    if minutes < 60 { "${minutes}m" } else { "${minutes / 60}h ${minutes % 60}m" }
+}
+
+priv fn page_orders(mut market: Market, mut look: Look, held: Vec<Held>, now: i64, mut p: ic_ui.Page) {
+    p.widgets.push(.Split { shares: [6, 5] })
+    for i in 0..ORDER_FILTERS.len() { choice(mut p, DO_SHOW, 0, i.to_i64(), ORDER_FILTERS[i], look.filter == i) }
+    if look.filter == 3 {
+        page_clients(mut market, mut look, held, now, mut p)
+        p.widgets.push(.End)
+        return
+    }
+    choice(mut p, DO_SHOW, 2, 0, "Can make now", look.can_only)
+    p.button(DO_SHOW, 3, 0, "Sort: ${ORDER_SORTS[look.sort]}")
+    for i in 0..ORDER_SECTIONS.len() { choice(mut p, DO_SHOW, 1, i.to_i64(), ORDER_SECTIONS[i].1, look.order_section == i) }
+    // A won ship or aircraft order leaves its place empty for a while.
+    let section = ORDER_SECTIONS[look.order_section].0
+    if section == "ships" || section == "aircraft" {
+        let wait = next_place(if section == "ships" { market.board.ship_waits } else { market.board.air_waits }, now)
+        if wait != "" { p.text("Next ${if section == "ships" { "ship" } else { "aircraft" }} order in $wait", .Accent) }
+    }
+    let shown = orders_shown(market, look)
+    let lines: Vec<ic_ui.Line> = []
+    let found = false
+    for at in shown { if market.board.contracts[at].id == look.order { found = true } }
+    if !found { look.order = if shown.len() > 0 { market.board.contracts[shown[0]].id } else { 0 } }
+    for at in shown {
+        if lines.len() >= SHOWN { break }
+        let c = market.board.contracts[at]
+        let (tag, tone) = order_tag(c, look.player, market.bid_amount(c.id, look.player))
+        lines.push(ic_ui.Line { a: c.id.to_i64(), cells: ["${c.qty}x ${market.item_name(c.item)}", tag, ic_core.money(if c.state == 0 { c.budget } else { c.win_bid })],
+            item: icon(c.item), tone: if order_locked(market, look, c) != "" { .Muted } else { tone }, chosen: c.id == look.order })
+    }
+    if lines.len() == 0 { p.text("No contracts here.", .Muted) }
+    else { p.widgets.push(.List { verb: DO_ORDER, heads: ["Order", "", "Pay"], widths: [6, 3, 3], lines: lines, show: 9 }) }
+    if shown.len() > SHOWN { p.text("${shown.len() - SHOWN} more: pick a section.", .Muted) }
+    p.widgets.push(.Next)
+    let at = market.contract_at(look.order)
+    if at >= 0 { page_order(market, look, market.board.contracts[at.to_u64()], held, now, mut p) } else { p.text("Pick an order on the left.", .Muted) }
+    p.widgets.push(.End)
+}
+
+/// One order: what it asks, what it pays, and what the player can do about it now.
+priv fn page_order(market: Market, look: Look, c: Contract, held: Vec<Held>, now: i64, mut p: ic_ui.Page) {
+    let issuer = market.co_index(c.issuer)
+    p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(c.item), count: 1 }, text: "${c.qty}x ${market.item_name(c.item)}", note: "" })
+    p.row("Customer", if issuer >= 0 { market.p.co_name[issuer.to_u64()].clone() } else { c.issuer.clone() }, .Plain)
+    let locked = order_locked(market, look, c)
+    if locked != "" { p.text("Locked: $locked", .Bad) }
+    let good = market.good(c.item)
+    let fab = if good is .Some(g) { market.p.goods[g].fab } else { false }
+    let clean = if good is .Some(g) { market.p.goods[g].group == "MEDICINE" || market.p.goods[g].group == "EQUIPMENT" } else { false }
+    p.row("Budget", ic_core.money(c.budget), .Good)
+    if c.kind != 1 && is_electronics(market, c.item) {
+        let price = if c.winner != 0 { c.win_bid } else { c.budget }
+        let more = chips_extra(market, c.item, c.qty, c.budget, price, c.qty)
+        if more > 0 && c.state < 2 { p.row("Made with your own chips", ic_core.money(price + more), .Good) }
+    }
+    p.row("Quality", if c.min_grade < 0 { "any" } else if clean { "made in a clean room" } else if fab { "made in your own chip fab" }
+        else { "${if c.mark != "" { "inspected, " } else { "" }}grade ${"ABC"[c.min_grade.to_u64()..c.min_grade.to_u64() + 1]} or better" }, .Plain)
+    if mark_at(c.mark) is .Some(m) { p.row("Certified", "for holders of the ${MARKS[m].name}", .Accent) }
+    if c.tier > 0 { p.row("Needs rank", market.p.tier_names[c.tier.to_u64()], .Plain) }
+    p.row("Reward", if c.kind == 1 { if c.rush { "double pay, +1 reputation" } else { "fixed price, +1 reputation" } } else { "your bid, +${market.rep_gain(c.kind, c.tier)} reputation" }, .Plain)
+    let made = made_on(market.works, c.item, 3)
+    if made != "" && c.kind != 2 { p.row("Made on", made, .Accent) } else if market.priced(c.item) && c.kind != 2 { p.row("Source", "buy it on the market", .Accent) }
+    if c.min_grade >= 0 && (clean || fab) { p.text("Bought ones don't count.", .Warn) }
+    let bid = market.bid_amount(c.id, look.player)
+    let have = held_for(fitting(held, c), c.item, c.min_grade)
+    let carried = "$have / ${c.qty}"
+    let short = if have >= c.qty { "" } else { "You need ${c.qty} of them in your inventory" }
+    let mine = c.winner == look.player
+    if have < c.qty && only_used(market, held, c.item) { p.text(USED, .Bad) }
+    if c.state == 0 && c.kind == 1 {
+        p.text("The first to deliver gets paid. Expires in ${clock(c.close_at - now)}.", .Plain)
+        p.row("You carry", carried, if have >= c.qty { .Good } else { .Warn })
+        p.button_if(DO_DELIVER, c.id.to_i64(), 0, "Deliver for ${ic_core.money(c.budget)}", if locked != "" { locked } else { short })
+        p.button_if(DO_ROBOTS, c.id.to_i64(), 0, "Have robots make it", locked)
+    } else if c.state == 0 {
+        p.row("Bids close in", clock(c.close_at - now), .Plain)
+        p.text("${market.rival_count(c)} rival shops are bidding, about 72 to 100% of the budget. The lowest bid wins; ties go to the higher reputation.", .Muted)
+        if bid > 0 { p.row("Your sealed bid", ic_core.money(bid), .Accent) }
+        if locked == "" { p.field(DO_BID, c.id.to_i64(), "Your bid in dollars", "", 9) }
+        p.button_if(DO_BID, c.id.to_i64(), 0, if bid > 0 { "Change bid" } else { "Place sealed bid" }, locked)
+        if c.kind == 2 { p.text("Launch the satellite on a rocket to complete it.", .Accent) }
+        if c.kind == 3 { p.text("Bulk export: loaded into an Export Dock, shipped by sea.", .Accent) }
+    } else if c.state == 6 && mine {
+        p.text("Loaded. ${ic_core.money(c.win_bid)} are paid when a cargo ship leaves port, at the latest in ${clock(c.close_at - now)}.", .Good)
+    } else if c.state == 1 && mine {
+        p.row("You won at", ic_core.money(c.win_bid), .Good)
+        p.row("Due in", clock(c.deliver_by - now), .Warn)
+        if c.kind == 3 {
+            p.bar("Loaded", c.delivered, c.qty, .Accent)
+            p.text("Buy an Export Dock from Bayside Shipyard on the market, place it anywhere and right-click it with the goods.", .Muted)
+        } else if c.kind == 2 { p.text("Launch it: the rocket delivers it to orbit.", .Accent) }
+        else if c.launch_only { p.text("Build her at your shipyard and launch her there: that delivers the order.", .Accent) }
+        else {
+            p.row("You carry", carried, if have >= c.qty { .Good } else { .Warn })
+            p.button_if(DO_DELIVER, c.id.to_i64(), 0, "Deliver for ${ic_core.money(c.win_bid)}", short)
+        }
+    } else if c.state == 1 || c.state == 2 {
+        p.row("Won by", c.winner_name, .Plain)
+        p.row("For", ic_core.money(c.win_bid), .Plain)
+        if bid > 0 { p.row("You bid", ic_core.money(bid), .Bad) }
+    } else if c.state == 3 { p.text("Delivered by ${c.winner_name} for ${ic_core.money(c.win_bid)}.", .Good) }
+    else { p.text(if c.state == 4 { "Not delivered in time: cancelled." } else { "Expired." }, .Muted) }
+}
+
+priv fn act_orders(mut market: Market, mut look: Look, act: ic_ui.Action, held: Vec<Held>, now: i64, mut gifts: Vec<Gift>, take: (u64, i64) -> bool) -> str {
+    if act.a < 0 || act.b < 0 { return "" }
+    let a = act.a.to_u64()
+    if act.verb == DO_SHOW {
+        let b = act.b.to_u64()
+        if a == 0 && b < ORDER_FILTERS.len() { look.filter = b }
+        if a == 1 && b < ORDER_SECTIONS.len() { look.order_section = b }
+        if a == 2 { look.can_only = !look.can_only }
+        if a == 3 { look.sort = (look.sort + 1) % ORDER_SORTS.len() }
+        look.order = 0
+    }
+    if act.verb == DO_ORDER { look.order = a }
+    if act.verb == DO_DELIVER { return market.hand_in(look.player, a, held, now, mut gifts, take) }
+    if act.verb == DO_CUSTOMER && a < CLIENTS.len() { look.client = a }
+    if act.verb == DO_ACCEPT && a < CLIENTS.len() { return market.client_accept(look, CLIENTS[a].0, act.b, now) }
+    if act.verb == DO_DROP { return market.client_drop(look.player, a, now) }
+    if act.verb != DO_BID { return "" }
+    let at = market.contract_at(a)
+    if at < 0 { return "That contract is gone." }
+    let locked = order_locked(market, look, market.board.contracts[at.to_u64()])
+    if locked != "" { return "$locked." }
+    market.contract_bid(look.player, a, amount_of(typed(act.text, 0)), now)
+}
+
+// ---- news ----
+
+/// The player has the news open: nothing in it is new to them any more.
+pub fn Market.news_read(mut market: Market, player: u64) {
+    let count = market.news.stories.len()
+    if count > 0 { market.news_seen(player, market.news.stories[count - 1].id) }
+}
+
+priv fn page_news(market: Market, mut look: Look, now: i64, mut p: ic_ui.Page) {
+    let count = market.news.stories.len()
+    if count == 0 {
+        p.text("Nothing has happened yet.", .Muted)
+        return
+    }
+    p.widgets.push(.Split { shares: [1, 1] })
+    let lines: Vec<ic_ui.Line> = []
+    let open = count - 1
+    for i in 0..count { if market.news.stories[i].id == look.story { open = i } }
+    for back in 0..std.num.min(count, SHOWN) {
+        let story = market.news.stories[count - 1 - back]
+        lines.push(ic_ui.Line { a: story.id.to_i64(), cells: [market.news_kind_label(story.kind), story.headline.clone()],
+            tone: if story.big { .Accent } else { .Plain }, chosen: count - 1 - back == open })
+    }
+    p.widgets.push(.List { verb: DO_STORY, heads: [], widths: [1, 4], lines: lines, show: 14 })
+    p.widgets.push(.Next)
+    let story = market.news.stories[open]
+    p.heading(story.headline)
+    let days = now / 24000 - story.time / 24000
+    p.text("${market.news_kind_label(story.kind)}, ${if days <= 0 { "today" } else if days == 1 { "yesterday" } else { "$days days ago" }}", .Muted)
+    if story.detail != "" { p.text(story.detail, .Plain) }
+    if story.nation != "" { p.row("Where", market.nation_name(story.nation), .Plain) }
+    if story.amount > 0 { p.row("Money", ic_core.money(story.amount), .Plain) }
+    if story.has_pos { p.row("At", "${story.x}, ${story.y}, ${story.z}", .Plain) }
+    p.widgets.push(.End)
+}

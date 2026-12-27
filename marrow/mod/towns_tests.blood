@@ -1,0 +1,281 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Leaves the map as the first player of an ordinary world makes it be left.
+fn wt_leave(mut g: Game) needs { std.sys.Fs } {
+    g.realty.map = ic_site.NatMap.load(std.sys.Fs.read("ic/mod/$MAP_FILE") ?? [])
+    g.realty.places = mpt_places()
+    g.realty.heist_sites = ic_core.Table.parse(std.sys.Fs.read_text("ic/mod/$HEIST_SITES_FILE") ?? "")
+    g.realty.asked = true
+    g.realty.leave_map()
+}
+
+test "a town stands at an ordinary world's spawn, the nations settle round it, and their owner sets how far their land reaches" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = Game.new()
+        wt_leave(mut g)
+        // A hill far away tells it from the map's world, one near the spawn from a flat one.
+        marrow.sim_set_gen_column(sim, 0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, 40000, 0, marrow.GenColumnSample { height: 90, sea_level: 63, biome_hash: 0 })
+        marrow.sim_set_gen_column(sim, 0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, 496, 304, marrow.GenColumnSample { height: 90, sea_level: 63, biome_hash: 0 })
+        let ev = marrow.WorldSpawnEvent { kind: marrow.WORLD_SPAWN_INITIAL, flags: 0, dim: 0, x: 8, y: 64, z: 8, seed: 18446744073709551615 }
+        g.spawn_asked(ev)
+        g.tick()
+        assert !g.lands.realm.planning.known && !g.lands.realm.planning.done && g.built.twins.is_empty()
+        // what the map's lists say of its towns is true of no place here
+        assert !g.has_towns() && g.folk.people.t.towns.rows.is_empty() && g.town_middle() is .None
+        g.spawn_asked(marrow.WorldSpawnEvent { kind: marrow.WORLD_SPAWN_FIND, x: 500, z: 300, ..ev })
+        // whoever joins waits for no more than the town itself
+        assert g.built.twins.len() == 1 && g.towns.heights.len() == 12 && spawn_point(g.built.twins[0]) == (496, 64, 286)
+        g.tick()
+        let folk = g.folk.people.t.towns.rows.map { m => (m.home.x, m.home.y, m.home.z) }
+        for _i in 0..20000 { if !g.lands.realm.planning.done { g.tick() } }
+        assert g.built.twins[0..3].to_vec().map({ t => t.name.clone() }) == ["Spawn Town", "Steel Mill", "Scrapyard"]
+        // every place of the plan is a copy of one on the map, and no two share a chunk
+        assert g.built.twins.len() == 3 + g.lands.realm.planning.places.len()
+        g.tick()
+        assert g.land_turn() && !g.land_turn()
+        let all = g.built.twins.clone()
+        for i in 0..all.len() { for k in i + 1..all.len() { for a in all[i].boxes { assert !all[k].boxes.any({ b => b.grow(15).meets(a) }) } } }
+        // People, police and guards came along with every place, and whoever was there keeps their row.
+        let rows = g.folk.people.t.towns.rows.map { m => (m.home.x, m.home.y, m.home.z) }
+        assert folk.len() > 50 && rows.len() > folk.len() + 300 && rows[0..folk.len()].to_vec() == folk
+        assert rows.all { h => all.any({ t => t.has(h.0.to_i64(), h.2.to_i64()) }) }
+        let front = g.realty.stations.all[0].front
+        assert (front.x, front.y, front.z) == all[0].here(-117, 72, 24) && g.realty.stations.all.len() == 6 && g.town_middle() == .Some(all[0].here(0, 72, 0))
+        assert g.regions.posts.any { p => p.capital && p.nation == "red_mesa" }
+        // so did the cars that park there, and one that was stolen is missed after a restart too
+        assert g.streets.park.spots.len() > 100 && g.streets.park.spots.all({ s => all.any({ t => t.has(std.f64.floor(s.x).to_i64(), std.f64.floor(s.z).to_i64()) }) })
+        g.streets.park.fit()
+        let last = g.streets.park.spots.len() - 1
+        g.streets.park.refill[last] = 5000
+        let later = Game.new()
+        assert (try rail_load(mut later, rail_save(g))) is .Ok(_) && later.streets.park.refill[last] == 5000
+        // The world map shows the towns by the names of the plan, and nothing of the map that is not here.
+        let spotted = g.realty.places.all
+        assert spotted.filter({ p => p.kind == "capital" }).len() == 5 && spotted.all({ p => all.any({ t => t.has(p.x, p.z) }) })
+        assert spotted.any({ p => p.kind == "capital" && p.name == g.lands.realm.sites[0].name && (p.x - g.lands.realm.sites[0].x).abs() < 120 }) && nation_towns(g, 5).len() == 5
+        assert g.lands.realm.regions.places.len() == spotted.len() && sights_near(g, 498, 1898, 3000.0).len() > 0
+        // Lots are for sale in every town, the home park at the spawn among them, and one that was bought is the same after a restart.
+        let land = g.realty.land
+        assert land.lots.filter({ l => l.tier >= 0 }).len() == 20 && land.lots.len() > 200 && land.lots.all({ l => all.any({ t => t.has(l.area.x0, l.area.z0) && t.has(l.area.x1, l.area.z1) }) })
+        assert land.park is .Some(p) && all[0].has(p.x0, p.z1) && ["verdant", "red_mesa"].to_vec().all({ n => land.lots.any({ l => l.nation == n }) })
+        let bought = land.lots[land.lots.len() - 1].clone()
+        // Bases and outposts have their soldiers and vehicles.
+        assert g.regions.camps.filter({ c => c.base }).len() >= 4 && g.regions.camps.any({ c => !c.base }) && g.regions.posts.any({ p => p.camp == .Some(0) })
+        for c in g.regions.camps { for v in c.cars { assert (v.x.to_i64() - c.at.0.to_i64()).abs() <= c.wide / 2 && (v.z.to_i64() - c.at.2.to_i64()).abs() <= c.deep / 2 } }
+        // The banks beside a place stand and fall with it, also one within its walls.
+        let robbed = g.realty.heist_sites.text.split("\n")
+        assert robbed.filter({ l => l.starts_with("casino") }).len() == 1 && robbed.filter({ l => l.starts_with("bank") }).len() >= 5
+        let port = ic_realm.Settlement { nation: "valemont", kind: "capital", name: "", x: 624, y: 68, z: -252, like: "valemont_capital_1", turn: 0, streets: [] }
+        let (whole, bare) = (copy_of(g.lands.t.nation_places, port, true), copy_of(g.lands.t.nation_places, port, false))
+        assert whole is .Some(t) && t.boxes.len() == 3 && t.has(590, -180) && t.has(600, -400)
+        assert bare is .Some(b) && b.boxes == [ic_site.Area { x0: 520, z0: -356, x1: 727, z1: -149 }] && !b.has(590, -180) && b.has(550, -180)
+        // The others live by the sea, and here is none.
+        let capitals = g.lands.realm.sites.filter { s => s.capital }.map { s => s.nation.clone() }
+        assert capitals == ["ostrand", "red_mesa", "verdant", "tarnfell", "sunreach"]
+        let mesa = g.lands.realm.sites[g.lands.realm.capital_index("red_mesa").to_u64()].clone()
+        assert mesa.x == 498 && mesa.z == 1898 && land_of(mut g, 498, 1898 - 299) == "red_mesa" && land_of(mut g, 496, 304) == ""
+        assert g.settings.set("factions.territoryCapitalRadius", "60").0
+        g.settings_changed()
+        assert land_of(mut g, 498, 1898 - 59) == "red_mesa" && land_of(mut g, 498, 1898 - 61) == ""
+        let again = Game.new()
+        assert (try site_load(mut again, site_save(g))) is .Ok(_) && again.built.twins == g.built.twins
+        wt_leave(mut again)
+        again.lands.realm.planning = g.lands.realm.planning.clone()
+        list_places(mut again)
+        assert again.realty.land.lot_named(bought.key) is .Some(i) && again.realty.land.lots[i].area == bought.area && again.realty.land.lots.len() == g.realty.land.lots.len()
+    }
+}
+
+/// An ordinary world with a stone floor at 50 in chunk 0 0, where a place of the map stands 100 blocks higher than there: its post with a sign at 5 56 0, on
+/// ground at 55, in the half of the chunk with x below 8. Somebody's brick lies on the floor at 3 51 3.
+test "a world that was played before has its town too, though nobody looks for a place to appear" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_world_spawn(sim, marrow.WorldSpawn { dim: 0, x: 500, y: 64, z: 300, yaw: 0.0, pitch: 0.0 })
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = Game.new()
+        wt_leave(mut g)
+        marrow.sim_set_gen_column(sim, 0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, 40000, 0, marrow.GenColumnSample { height: 90, sea_level: 63, biome_hash: 0 })
+        g.tick()
+        assert g.lands.realm.planning.known && g.built.twins.len() > 0 && g.built.twins[0].name == SPAWN_TOWN
+        g.tick()
+        let (x, y, z) = spawn_point(g.built.twins[0])
+        assert marrow.WorldRead.world_spawn() is .Some(s) && (s.x, s.y, s.z) == (x, y, z)
+    }
+}
+
+fn wt_game(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game needs { std.sys.Fs, marrow.WorldWrite } {
+    let g = st_map_game(sim)
+    g.realty.open = false
+    g.built.twins = [ic_site.Twin { name: "Post", turn: 0, dx: 0, dz: 0, up: 100, ground: 55, boxes: [ic_site.Area { x0: 0, z0: 0, x1: 7, z1: 15 }], basin: .None, without: [] }]
+    marrow.WorldWrite.set_block(0, 0, WORLD_FLOOR, 0, 9006)
+    marrow.WorldWrite.fill_box(0, 0, 40, 0, 15, 70, 15, 0)
+    marrow.WorldWrite.fill_box(0, 0, 40, 0, 15, 50, 15, 9006)
+    marrow.WorldWrite.set_block(0, 3, 51, 3, 9004)
+    st_load_amid(sim)
+    g
+}
+
+fn wt_column(x: i32, z: i32) -> Vec<u32> needs { marrow.WorldRead } {
+    let out: Vec<u32> = []
+    for y in 50i32..60 { out.push(marrow.WorldRead.get_block(0, x, y, z)) }
+    out
+}
+
+test "a place of the map stands in a new chunk at once, and in an old one by ticks round what somebody built" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    for (id, name) in [(9010u32, "minecraft:grass_block"), (9011u32, "minecraft:dirt")] { marrow.sim_register_block_state(sim, id, name, true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let post = [9006u32, 9011, 9011, 9011, 9011, 9010, 9004, 9004, 9004, 9005]
+        let bare = [9006u32, 9011, 9011, 9011, 9011, 9010, 0, 0, 0, 0]
+        let g = wt_game(sim)
+        g.chunk_made(0, 0, 0)
+        assert g.built.is_done(0, 0) && wt_column(5, 0) == post && wt_column(0, 0) == bare && wt_column(3, 3)[1..7] == [9004u32, 9011, 9011, 9011, 9010, 0]
+        // four blocks beside it the land has risen by four, at the far side by two
+        assert wt_column(11, 5)[2..6] == [9011u32, 9011, 9010, 0] && wt_column(15, 5)[0..4] == [9006u32, 9011, 9010, 0]
+        let old = wt_game(sim)
+        old.realty.land.park = .Some(ic_site.Area { x0: 0, z0: 0, x1: 7, z1: 15 })
+        let turns: u64 = 0
+        while !old.built.is_done(0, 0) && turns < 40 {
+            st_tick(mut old)
+            turns += 1
+            let again = Game.new()
+            assert (try site_load(mut again, site_save(old))) is .Ok(_)
+            old.built.begun = again.built.begun.clone()
+        }
+        assert old.built.is_done(0, 0) && old.built.begun.is_empty() && wt_column(5, 0) == post && wt_column(0, 0) == bare
+        assert wt_column(3, 3)[0..3] == [9006u32, 9004, 0]
+        // whoever built there may still use it
+        assert old.realty.land.spared == [ic_site.Spared { x: 3, z: 3 }] && old.realty.land.at(3, 3) == .Free && old.realty.land.at(4, 3) == .Park
+        // Where nothing of the map stands, the chunk is left alone.
+        assert old.built.twin_at(5, 0) is .None && old.built.twin_at(3, 0) is .Some(_)
+    }
+}
+
+fn wt_walk(mut g: Game, x: f64, z: f64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    g.folk.watchers = [ic_people.Watcher { dim: 0, x: x, y: 64.0, z: z }]
+    for _i in 0..1500 {
+        g.clock += 1
+        nations_tick(mut g)
+    }
+}
+
+/// An ordinary world whose nations stand already, with plains where an outpost is tried.
+fn wt_wild(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (Game, ic_realm.OutpostTry) {
+    let g = Game.new()
+    g.realty.asked = true
+    g.lands.realm.planning.known = true
+    g.lands.realm.planning.done = true
+    g.towns.names.insert(7, "plains")
+    let post = ic_realm.outpost_tries((0, 0), 6000, 6000, 512)[0]
+    marrow.sim_set_gen_column(sim, 0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, post.x.to_i32(), post.z.to_i32(), marrow.GenColumnSample { height: 64, sea_level: 63, biome_hash: 7 })
+    (g, post)
+}
+
+test "works and outposts come to stand near whoever walks the wild, never on somebody's land, and are the same after a restart" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let (g, post) = wt_wild(sim)
+        wt_walk(mut g, 6000.0, 6000.0)
+        let all = g.built.twins.clone()
+        assert all.len() >= 3 && all.all({ t => t.wild && t.boxes[0].gap(6000, 6000) <= 512.0 })
+        for i in 0..all.len() { for k in i + 1..all.len() { assert !all[k].boxes[0].grow(STREWN_APART).meets(all[i].boxes[0]) } }
+        // the outpost with its soldiers, the others with their people
+        let camps = g.regions.camps.map { c => (c.at.0.to_i64(), c.at.2.to_i64()) }
+        assert camps.len() == 1 && all.any({ t => t.name == "outpost" && t.has(camps[0].0, camps[0].1) }) && (camps[0].0 - post.x).abs() <= 8 && (camps[0].1 - post.z).abs() <= 8
+        assert g.regions.posts.len() > 0 && g.regions.posts.all({ p => p.camp == .Some(0) && p.nation == "valemont" })
+        let rows = g.folk.people.t.towns.rows.map { m => (m.home.x, m.home.y, m.home.z) }
+        assert rows.len() >= 4 && rows.all({ h => all.any({ t => t.name != "outpost" && t.has(h.0.to_i64(), h.2.to_i64()) }) })
+        // nobody is asked twice, and what comes later comes last
+        wt_walk(mut g, 6070.0, 6000.0)
+        wt_walk(mut g, 7500.0, 6000.0)
+        assert g.built.twins.len() > all.len() && g.built.twins[0..all.len()].to_vec() == all
+        let more = g.folk.people.t.towns.rows.map { m => (m.home.x, m.home.y, m.home.z) }
+        assert more.len() > rows.len() && more[0..rows.len()].to_vec() == rows
+        let (again, _post) = wt_wild(sim)
+        assert (try site_load(mut again, site_save(g))) is .Ok(_)
+        wt_walk(mut again, 7500.0, 6000.0)
+        assert again.built.twins == g.built.twins && again.folk.people.t.towns.rows.map({ m => (m.home.x, m.home.y, m.home.z) }) == more
+        // Somebody owns a corner of the first one's land.
+        let (owned, _again) = wt_wild(sim)
+        let land = all[0].boxes[0]
+        owned.realty.land.deeds.push(ic_site.Deed { area: ic_site.Area { x0: land.x1, z0: land.z1, x1: land.x1 + 15, z1: land.z1 + 15 }, ..st_deed(1, 5, 0, 0) })
+        wt_walk(mut owned, 6000.0, 6000.0)
+        assert !owned.built.twins.is_empty() && !owned.built.twins.any({ t => t.boxes[0].meets(land) })
+    }
+}
+
+/// Walks to where this kind is tried first, with this biome there; none when it does not come to stand.
+fn wt_first(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, kind: str, biome: str) -> Option<ic_site.Twin> needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    g.towns.names.insert(8, biome.clone())
+    let k = g.towns.wild.kinds.find_index({ s => s.kind == kind })?
+    let (x, z, _turn) = g.towns.wild.kinds[k].tries(g.lands.realm.planning.seed, (0, 0), 6000, 6000, 3000)[0]
+    marrow.sim_set_gen_column(sim, 0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, x.to_i32(), z.to_i32(), marrow.GenColumnSample { height: 64, sea_level: 63, biome_hash: 8 })
+    wt_walk(mut g, x.to_f64(), z.to_f64())
+    let i = g.built.twins.find_index({ t => t.name == kind })?
+    let land = g.built.twins[i].boxes[0]
+    assert (land.middle().0 - x).abs() <= 9 && (land.middle().1 - z).abs() <= 9
+    .Some(g.built.twins[i].clone())
+}
+
+/// Who lives and works in the first of this kind, none when it does not stand in this biome.
+fn wt_plant(kind: str, biome: str) -> Option<Vec<(str, str)>> {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let (g, _post) = wt_wild(sim)
+        let t = wt_first(sim, mut g, kind, biome)?
+        let land = t.boxes[0]
+        .Some(g.folk.people.t.towns.rows.filter({ m => land.has(m.home.x.to_i64(), m.home.z.to_i64()) }).map({ m => (m.company.clone(), m.role.clone()) }))
+    }
+}
+
+test "a smelter, titanium works and a foundry stand on the land each belongs to and nowhere else, with their company's clerk, guard and workers" {
+    for (kind, biome, company) in [("aluminum_smelter", "jungle", "bauxite_bay"), ("titanium_works", "stony_peaks", "northfield_titanium"), ("superalloy_foundry", "snowy_plains", "apex_superalloys")] {
+        let crew = wt_plant(kind, biome) ?? []
+        assert crew.len() == 4 && crew.all({ m => m.0 == company })
+        for (role, many) in [("clerk", 1u64), ("guard", 1), ("worker", 2)] { assert crew.filter({ m => m.1 == role }).len() == many }
+        assert wt_plant(kind, "plains") is .None
+    }
+}
+
+test "a company's rocket stands at a launch site of an ordinary world, and whoever is near hears of its flight" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    for (id, name) in [(9006u32, "minecraft:stone"), (9010u32, "minecraft:grass_block"), (9011u32, "minecraft:dirt")] { marrow.sim_register_block_state(sim, id, name, true, 0, 1.0, whole) }
+    for (i, side) in [(0u32, "north"), (1u32, "east"), (2u32, "west")] {
+        marrow.sim_register_block_state(sim, 9020 + i, "indcomplex:launch_mount[company=true,facing=$side]", false, 0, 1.0, whole)
+        marrow.sim_register_block_state(sim, 9030 + i, "indcomplex:landing_pad[company=true,facing=$side]", false, 0, 1.0, whole)
+    }
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let (g, _post) = wt_wild(sim)
+        let .Some(t) = wt_first(sim, mut g, "launch_facility", "plains") else { assert false; return }
+        // the chunks of its mount and its pad, out of the map's own file
+        g.built.names = (std.sys.Fs.read_text("ic/mod/${ic_site.MAP_FOLDER}states.txt") ?? "").split("\n")
+        g.built.squares = [ic_site.MapSquare.new(0, -1, std.sys.Fs.read("ic/mod/${ic_site.map_square_file(0, -1)}") ?? [])]
+        let (mount, pad) = (t.here(1784, 78, -256), t.here(1746, 78, -233))
+        for at in [mount, pad] { for dx in -1i64..2 { for dz in -1i64..2 {
+            let (cx, cz) = (((at.0 >> 4) + dx).to_i32(), ((at.2 >> 4) + dz).to_i32())
+            marrow.sim_set_chunk_loaded(sim, 0, cx, cz, true)
+            marrow.WorldWrite.fill_box(0, cx * 16, 50, cz * 16, cx * 16 + 15, 63, cz * 16 + 15, 9006)
+        } } }
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: (mount.0 - 300).to_f64() + 0.5, y: 65.0, z: mount.2.to_f64() + 0.5 }, 0.0, 0.0)
+        let turns: u64 = 0
+        while g.cosmos.space.companies.is_empty() && turns < 600 {
+            g.build_map()
+            st_run(sim, mut g, 1)
+            turns += 1
+        }
+        assert g.cosmos.space.companies.len() == 1 && g.cosmos.space.companies[0].mount == ic_space.Pos { x: mount.0, y: mount.1, z: mount.2 }
+        st_run(sim, mut g, 40)
+        assert g.scene.get(company_prop(0)) is .Some(_)
+        g.cosmos.space.companies[0].next = g.cosmos.now + 2400
+        st_run(sim, mut g, 40)
+        assert gt_chat_has(sim, "Orbital Launch Services launches a Heron in 2 minutes, 300 m east")
+    }
+}

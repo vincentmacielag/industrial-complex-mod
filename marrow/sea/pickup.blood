@@ -1,0 +1,131 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Goods that wait at a site of the account's own. A refinery's barrels lie at its gate, and any free truck on the island
+// takes them to the warehouse at the nearest public port, else airport. What a mine brought up lies in its warehouse, and
+// goes to a Loading Bay, a port or an airport on the same land with an own truck or the haulage firm.
+
+/// `stacks` is how many it took, from the first on; `cost` what the trip took out of the account.
+pub struct Fetched { pub stacks: u64 = 0, pub cost: i64 = 0, pub says: str }
+
+const NO_TRUCK: str = "Waiting for a truck of your shipping company on this land mass."
+
+pub fn Cargo.has_places(c: Cargo) -> bool { !c.atlas.places.is_empty() }
+
+/// The place of a gate. It goes by the name a Loading Bay there would have, and is nobody's.
+pub fn Cargo.gate(mut c: Cargo, x: i64, y: i64, z: i64) -> u32 {
+    if c.atlas.find(bay_id(x, y, z)) is .Some(p) { return p }
+    let p = c.atlas.bay(x, y, z)
+    c.atlas.places[p.to_u64()].gone = true
+    p
+}
+
+/// Sends the first truck that can go for as many of these stacks as it holds, `room` at most.
+fn Cargo.send_truck(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, from: u32, to: u32, goods: Vec<Goods>, room: u64, cargo: str, away: bool) -> Fetched {
+    let out = Fetched { says: NO_TRUCK }
+    for at in 0..c.vehicles.len() {
+        if c.vehicles[at].account != account || RIDES[c.vehicles[at].ride].mode != .Truck || c.land(c.vehicles[at].place) != c.land(from) { continue }
+        let stuck = c.cannot(at, c.is_bay(to))
+        if stuck != "" {
+            out.says = stuck
+            continue
+        }
+        let (poor, n) = c.send_with(mut m, at, who, from, to, cargo, goods, room, away)
+        out.says = poor.clone()
+        if poor == "" {
+            out.stacks = n
+            out.cost = c.trips[c.trips.len() - 1].cost
+        }
+        return out
+    }
+    out
+}
+
+// ---- the barrels of a refinery ----
+
+/// Where the goods of a gate go: to the next public port on its island, or else to the next airport.
+pub fn Cargo.fetch_goal(c: Cargo, from: u32) -> Option<u32> {
+    if c.hub(from, .Line, .None) is .Some(p) { return .Some(p) }
+    c.hub(from, .Airfirm, .None)
+}
+
+/// What stops any truck from coming, "" when nothing obvious is missing.
+pub fn Cargo.fetch_lacks(c: Cargo, account: str, from: u32) -> str {
+    if !c.vehicles.any({ v => v.account == account && RIDES[v.ride].mode == .Truck }) { return "Missing: you have no truck." }
+    if !c.crew.any({ h => h.account == account && h.role == "driver" }) { return "Missing: a truck driver (hire one in Shipping co)." }
+    if c.fetch_goal(from) is .None { "Missing: a port or airport in reach." } else { "" }
+}
+
+/// The warehouse the trucks go to, and how full it is.
+pub fn Cargo.fetch_store(c: Cargo, account: str, from: u32) -> str {
+    let .Some(to) = c.fetch_goal(from) else { return "no port or airport in reach" }
+    "${c.name(to)}: ${c.used(account, to)}/${c.capacity(account, to)} stacks"
+}
+
+/// Sends a truck for as many of these stacks as it and the warehouse hold. `away`: nobody of the account is here, and the
+/// site they lie at runs on by itself.
+pub fn Cargo.fetch(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, from: u32, goods: Vec<Goods>, away: bool) -> Fetched {
+    let why = may_order(m, account, who)
+    if why != "" { return Fetched { says: why } }
+    if c.trips.any({ t => t.account == account && t.from == from }) { return Fetched { says: "A truck is on the way." } }
+    let .Some(to) = c.fetch_goal(from) else { return Fetched { says: "No port or airport can be reached by road from here." } }
+    let (cap, used) = (c.capacity(account, to), c.used(account, to))
+    if used >= cap { return Fetched { says: "Your warehouse at ${c.name(to)} is full." } }
+    let out = c.send_truck(mut m, account, who, from, to, goods, cap - used, "your barrels", away)
+    if out.stacks > 0 { out.says = "A truck is taking your barrels to ${c.name(to)}." }
+    out
+}
+
+// ---- what a mine brought up ----
+
+/// The warehouse of a mine. The map has them all.
+pub fn Cargo.mine_place(c: Cargo, id: str) -> Option<u32> { c.atlas.find("mine:$id") }
+
+/// Where goods of a mine can be driven to: the account's Loading Bay, then ports and open airports, the nearest first.
+pub fn Cargo.haul_goals(c: Cargo, account: str, from: u32, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.bay_for(account, from) is .Some(b) { if c.land(b) == c.land(from) { out.push(b) } }
+    let hubs: Vec<(i64, u32)> = []
+    for i in 0..c.atlas.places.len() {
+        let p = i.to_u32()
+        if !c.atlas.is(p, .Port) && !c.atlas.is(p, .Airport) || c.land(p) != c.land(from) || !c.atlas.takes(account, p) { continue }
+        hubs.push((c.atlas.apart(from, p).to_i64(), p))
+    }
+    hubs.sort()
+    for h in hubs { if out.len() < most { out.push(h.1) } }
+    out
+}
+
+/// What the haulage firm asks for so many stacks, and how many minutes it takes.
+pub fn Cargo.haul_fee(c: Cargo, from: u32, to: u32, stacks: u64) -> (i64, i64) {
+    let (fee, travel) = c.haul_plan(from, to, stacks)
+    (fee, (2 * LOAD_TICKS + travel + 1199) / 1200)
+}
+
+/// Drives goods away from a mine, with an own truck or with the haulage firm.
+pub fn Cargo.haul(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, from: u32, to: u32, goods: Vec<Goods>, own: bool) -> Fetched {
+    if !own {
+        let (done, n) = c.haul_by_firm(mut m, account, who, from, to, goods)
+        return Fetched { stacks: n, cost: if n > 0 { c.trips[c.trips.len() - 1].cost } else { 0 }, says: done.says }
+    }
+    let why = may_order(m, account, who)
+    if why == "" { why = c.mine_road(account, from, to) }
+    if why == "" && goods.is_empty() { why = "Nothing is stored at ${c.name(from)}." }
+    if why != "" { return Fetched { says: why } }
+    let out = c.send_truck(mut m, account, who, from, to, goods, u64.MAX, "your goods", false)
+    if out.stacks > 0 { out.says = "Sent with ${out.stacks} stacks. Costs ${ic_core.money(out.cost)}." } else if out.says == NO_TRUCK { out.says = "You have no truck on this land mass." }
+    out
+}
+
+/// Goods a truck brought back to a mine because it was turned round: whose, the mine, and what.
+pub fn Cargo.brought_back(mut c: Cargo) -> Vec<(str, str, Vec<Goods>)> {
+    let out: Vec<(str, str, Vec<Goods>)> = []
+    for i in 0..c.stores.len() {
+        if c.stores[i].slots.is_empty() || !c.atlas.is(c.stores[i].place, .Mine) { continue }
+        let id = c.atlas.places[c.stores[i].place.to_u64()].id
+        if !id.starts_with("mine:") { continue }
+        out.push((c.stores[i].account.clone(), id[5..].clone(), std.mem.take(mut c.stores[i].slots).filter({ g => g.count > 0 })))
+    }
+    // The mine has its goods again; an empty store there would stay in every save.
+    if !out.is_empty() { c.stores.retain({ s => !s.slots.is_empty() }) }
+    out
+}

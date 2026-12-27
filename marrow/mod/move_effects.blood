@@ -1,0 +1,188 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What is seen and heard of a vehicle's damage, its fuel, its alarm and of the wind under a helicopter
+// (`V2.clientFx`, `V2.tick`, `V2.onHit`, `VehicleBase.wreck`, `Helicopter.wash`). Only near players, as vehicles have an entity only there.
+
+const ENG: u8 = 1
+const ENG_DEAD: u8 = 2
+const TAIL: u8 = 16
+const ROTOR: u8 = 32
+const BURNS: u8 = 64
+
+const NEW_PART: u8 = 1
+const NEW_FIRE: u8 = 2
+const NEW_LOW: u8 = 4
+const NEW_EMPTY: u8 = 8
+const NEW_ALARM: u8 = 16
+
+/// How a vehicle was a tick ago.
+@derive(Copy)
+struct Seen { known: bool = false, dmg: u8 = 0, burns: bool = false, fuel: f64 = 0.0, alarm: u16 = 0 }
+
+/// Particles as the game wants them: with `count` 0 one that flies along `spread`.
+struct Fx { name: str, at: (f64, f64, f64), spread: (f64, f64, f64), speed: f64 = 1.0, count: u32 = 0 }
+
+/// What is new since `was`; `share` of the fuel is left.
+fn seen_news(was: Seen, now: Seen) -> u8 {
+    if !was.known { return 0 }
+    (if now.dmg & (255 - was.dmg) != 0 { NEW_PART } else { 0 }) | (if now.burns && !was.burns { NEW_FIRE } else { 0 })
+        | (if now.fuel <= 0.15 && was.fuel > 0.15 { NEW_LOW } else { 0 }) | (if now.fuel <= 0.0 && was.fuel > 0.0 { NEW_EMPTY } else { 0 })
+        | (if now.alarm != was.alarm && (now.alarm == 1 || (now.alarm != 0 && now.alarm % 10 == 0)) { NEW_ALARM } else { 0 })
+}
+
+/// A point of vehicle `i` in the world, from blocks to its left, up and ahead.
+fn point_of(m: ic_move.Move, i: u64, left: f64, up: f64, ahead: f64) -> (f64, f64, f64) {
+    let a = m.v[i].yaw / 57.29577951308232
+    (m.v[i].x + left * std.f64.cos(a) - ahead * std.f64.sin(a), m.v[i].y + up, m.v[i].z + ahead * std.f64.cos(a) + left * std.f64.sin(a))
+}
+
+fn engine_spot(m: ic_move.Move, i: u64) -> (f64, f64, f64) {
+    let p = m.v[i].profile.to_u64()
+    let (up, ahead): (f64, f64) = match m.t.ids[p] {
+        "fighter_jet" => (0.3, -2.3),
+        "stealth_jet" => (0.3, -2.3),
+        "attack_helicopter" => (0.75, -0.55),
+        "tank" => (1.9, -2.3),
+        "apc" => (1.5, -2.2),
+        "forklift" => (1.0, -0.7),
+        _ => if m.t.hot[p].kind == 2 { (1.45, -0.4) } else { (1.1, 1.5) },
+    }
+    point_of(m, i, 0.0, up * m.t.model_scale[p], ahead * m.t.model_scale[p])
+}
+
+/// The smoke, flames and sparks of vehicle `i` in tick `t`.
+fn damage_fx(m: ic_move.Move, i: u64, t: u64, mut rng: ic_core.Rng) -> Vec<Fx> {
+    let out: Vec<Fx> = []
+    let p = m.v[i].profile.to_u64()
+    let dmg = m.v[i].dmg
+    let hull = m.v[i].health / m.t.max_health[p]
+    let kind = m.t.hot[p].kind
+    let (x, y, z) = engine_spot(m, i)
+    if m.v[i].flags & BURNS != 0 {
+        for _k in 0..2 { out.push(Fx { name: "flame", at: (x + off(mut rng, 1.6), y + rng.next_f64() * 0.5, z + off(mut rng, 1.6)), spread: (0.0, 0.07, 0.0) }) }
+        out.push(Fx { name: "large_smoke", at: (x + off(mut rng, 1.0), y + 0.6, z + off(mut rng, 1.0)), spread: (0.0, 0.12, 0.0) })
+        if t % 2 == 0 { out.push(Fx { name: "campfire_signal_smoke", at: (x, y + 0.8, z), spread: (0.0, 0.08, 0.0) }) }
+        if t % 3 == 0 { out.push(Fx { name: "lava", at: (x, y + 0.4, z), spread: (0.0, 0.0, 0.0) }) }
+        if t % 4 == 0 { out.push(Fx { name: "electric_spark", at: (x, y + 0.5, z), spread: (off(mut rng, 0.3), 0.25, off(mut rng, 0.3)) }) }
+        return out
+    }
+    if kind == 1 {
+        let (dx, dy, dz) = point_of(m, i, 0.0, 1.9, -2.2)
+        if m.v[i].wrecked != 0 {
+            if t % 2 == 0 { out.push(Fx { name: "campfire_signal_smoke", at: (dx, dy + 0.5, dz), spread: (0.0, 0.05, 0.0) }) }
+            if t % 3 == 0 { out.push(Fx { name: "flame", at: (dx + off(mut rng, 1.0), dy, dz + off(mut rng, 1.0)), spread: (0.0, 0.03, 0.0) }) }
+            if t % 5 == 0 { out.push(Fx { name: "large_smoke", at: (m.v[i].x + off(mut rng, 2.0), m.v[i].y + 2.2, m.v[i].z + off(mut rng, 2.0)), spread: (0.0, 0.05, 0.0) }) }
+        } else if hull <= 0.25 {
+            out.push(Fx { name: "flame", at: (dx + off(mut rng, 0.8), dy, dz + off(mut rng, 0.8)), spread: (0.0, 0.03, 0.0) })
+            if t % 2 == 0 { out.push(Fx { name: "large_smoke", at: (dx, dy + 0.2, dz), spread: (0.0, 0.06, 0.0) }) }
+            if t % 4 == 0 { out.push(Fx { name: "lava", at: (dx, dy, dz), spread: (0.0, 0.0, 0.0) }) }
+        } else if hull <= 0.5 && t % 2 == 0 {
+            out.push(Fx { name: "campfire_cosy_smoke", at: (dx, dy, dz), spread: (0.0, 0.05, 0.0) })
+        }
+    } else if hull <= 0.2 {
+        out.push(Fx { name: "flame", at: (x + off(mut rng, 0.6), y + 0.1, z + off(mut rng, 0.6)), spread: (0.0, 0.05, 0.0) })
+        out.push(Fx { name: "large_smoke", at: (x, y + 0.3, z), spread: (off(mut rng, 0.02), 0.09, off(mut rng, 0.02)) })
+        if t % 2 == 0 { out.push(Fx { name: "smoke", at: (x, y + 0.4, z), spread: (0.0, 0.12, 0.0) }) }
+        if t % 5 == 0 { out.push(Fx { name: "electric_spark", at: (x, y + 0.2, z), spread: (off(mut rng, 0.4), 0.2, off(mut rng, 0.4)) }) }
+    } else if hull <= 0.5 && t % 2 == 0 {
+        out.push(Fx { name: "campfire_cosy_smoke", at: (x, y + 0.2, z), spread: (off(mut rng, 0.01), 0.06, off(mut rng, 0.01)) })
+    }
+    if dmg == 0 { return out }
+    if dmg & (ENG | ENG_DEAD) != 0 && t % 3 == 0 { out.push(Fx { name: if dmg & ENG_DEAD != 0 { "large_smoke" } else { "smoke" }, at: (x, y + 0.3, z), spread: (0.0, 0.07, 0.0) }) }
+    if dmg & ENG_DEAD != 0 && t % 6 == 0 { out.push(Fx { name: "electric_spark", at: (x, y + 0.2, z), spread: (off(mut rng, 0.3), 0.15, off(mut rng, 0.3)) }) }
+    if kind == 2 {
+        let scale = m.t.model_scale[p] / 1.5
+        let tail = point_of(m, i, 0.0, 1.6 * scale, (if m.t.ids[p] == "attack_helicopter" { -4.4 } else { -4.0 }) * scale)
+        if dmg & TAIL != 0 && t % 3 == 0 { out.push(Fx { name: "electric_spark", at: tail, spread: (off(mut rng, 0.3), 0.1, off(mut rng, 0.3)) }) }
+        if dmg & TAIL != 0 && t % 4 == 0 { out.push(Fx { name: "smoke", at: tail, spread: (0.0, 0.05, 0.0) }) }
+        if dmg & ROTOR != 0 && t % 3 == 0 { out.push(Fx { name: "electric_spark", at: point_of(m, i, 0.0, 2.9 * scale, 0.0), spread: (off(mut rng, 0.3), 0.1, off(mut rng, 0.3)) }) }
+    }
+    if kind == 1 && t % 4 == 0 {
+        // A thrown track, left and right.
+        for (bit, left) in [(4u8, 2.1f64), (8u8, -2.1f64)] { if dmg & bit != 0 { out.push(Fx { name: "electric_spark", at: point_of(m, i, left, 0.5, off(mut rng, 6.0)), spread: (0.0, 0.1, 0.0) }) } }
+    }
+    out
+}
+
+/// Up to half of `wide` to either side.
+fn off(mut rng: ic_core.Rng, wide: f64) -> f64 { (rng.next_f64() - 0.5) * wide }
+
+fn Garage.show_fx(g: Garage, i: u64, f: Fx) needs { marrow.WorldWrite } {
+    let name = "minecraft:${f.name}"
+    // The game shows a campfire's smoke from afar, everything else within 32 blocks.
+    if f.name.starts_with("campfire") { ic_host.plume(name, g.m.v[i].dim, f.at, f.spread, f.speed, f.count) } else { ic_host.puff(name, g.m.v[i].dim, f.at, f.spread, f.speed, f.count) }
+}
+
+/// Everything there is to see and hear of vehicle `i` this tick; once in its last one too.
+fn Garage.effects(mut g: Garage, i: u64, clock: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // Most vehicles of a world have nobody near.
+    if g.stands[i].entity == 0 && g.m.v[i].removed == 0 { return }
+    let p = g.m.v[i].profile.to_u64()
+    let burns = g.m.v[i].flags & BURNS != 0
+    let fuel = if g.m.t.needs_fuel[p] { (g.m.v[i].fuel - g.m.t.rules.fuel_out_level) / g.m.t.fuel_cap[p] } else { 1.0 }
+    let now = Seen { known: true, dmg: g.m.v[i].dmg, burns: burns, fuel: fuel, alarm: g.m.v[i].extra.break_ticks }
+    let news = seen_news(g.stands[i].seen, now)
+    g.stands[i].seen = now
+    let (x, y, z) = (g.m.v[i].x, g.m.v[i].y, g.m.v[i].z)
+    if g.m.v[i].removed != 0 {
+        if burns {
+            g.show_fx(i, Fx { name: "explosion_emitter", at: (x, y + 1.0, z), spread: (0.0, 0.0, 0.0), speed: 0.0, count: 1 })
+            g.show_fx(i, Fx { name: "large_smoke", at: (x, y + 1.0, z), spread: (1.5, 0.8, 1.5), speed: 0.05, count: 40 })
+        }
+        return
+    }
+    if news & NEW_PART != 0 {
+        let at = engine_spot(g.m, i)
+        g.show_fx(i, Fx { name: "electric_spark", at: at, spread: (0.4, 0.3, 0.4), speed: 0.4, count: 14 })
+        g.show_fx(i, Fx { name: "large_smoke", at: at, spread: (0.3, 0.2, 0.3), speed: 0.03, count: 6 })
+        g.sound(i, "minecraft:block.anvil.break", 0.9, 0.7)
+    }
+    if news & NEW_FIRE != 0 {
+        g.show_fx(i, Fx { name: "large_smoke", at: (x, y + 1.0, z), spread: (0.8, 0.5, 0.8), speed: 0.04, count: 20 })
+        g.show_fx(i, Fx { name: "flame", at: (x, y + 1.0, z), spread: (0.7, 0.4, 0.7), speed: 0.05, count: 14 })
+        g.sound(i, "minecraft:entity.generic.explode", 0.9, 1.3)
+    }
+    if news & (NEW_LOW | NEW_EMPTY) != 0 {
+        // Only for those aboard: a sound in the world would be heard by everybody near.
+        let pitch: f32 = if news & NEW_EMPTY != 0 { 0.6 } else { 1.4 }
+        for key in g.m.v[i].extra.passengers {
+            if g.rider_of(key) is .Some(r) { ic_host.sound_to(r.id, "minecraft:block.note_block.bit", 0.8, pitch) }
+        }
+    }
+    if news & NEW_ALARM != 0 { g.sound(i, "minecraft:block.note_block.bit", 2.0, if now.alarm / 10 % 2 == 0 { 1.44 } else { 1.8 }) }
+    let t = clock + g.m.v[i].uid.to_u64()
+    if burns && t % 20 == 0 { g.sound(i, "minecraft:block.fire.ambient", 1.2, 0.9) }
+    let rng = ic_core.Rng.new((clock * 1021 + g.m.v[i].uid.to_u64()).to_i64())
+    if burns || g.m.v[i].dmg != 0 || g.m.v[i].wrecked != 0 || g.m.v[i].health <= g.m.t.max_health[p] * 0.5 {
+        for f in damage_fx(g.m, i, t, mut rng) { g.show_fx(i, f) }
+    }
+    if g.m.t.hot[p].kind == 2 && g.m.v[i].rotor_speed > 28.0 && !g.m.calm(i) { g.wash(i, mut rng) }
+}
+
+/// How many bits of the ground fly up under a rotor `depth` blocks above it.
+fn washed(depth: i32) -> u64 { std.f64.ceil((1.0 - depth.to_f64() / 16.0) * 3.0).to_u64() }
+
+/// Dust and leaves, or spray over water, in a ring under a low helicopter.
+fn Garage.wash(g: Garage, i: u64, mut rng: ic_core.Rng) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let v = g.m.v[i]
+    let (bx, by, bz) = (cell(v.x).to_i32(), cell(v.y).to_i32(), cell(v.z).to_i32())
+    for depth in 0i32..16i32 {
+        let state = ic_host.get_block(v.dim, bx, by - depth, bz)
+        if state == 0 { continue }
+        let top = (by - depth).to_f64() + 1.0
+        let water = ic_host.is_water(state)
+        for k in 0..washed(depth) {
+            let a = rng.next_f64() * 6.283185307179586
+            let r = (1.0 + rng.next_f64() * 3.5) * g.m.t.model_scale[v.profile.to_u64()] / 1.5 * 1.6
+            let sp = 0.18 + rng.next_f64() * 0.18
+            let (cx, cz) = (std.f64.cos(a), std.f64.sin(a))
+            let (px, pz) = (v.x + cx * r, v.z + cz * r)
+            if water { g.show_fx(i, Fx { name: "splash", at: (px, top - 0.05, pz), spread: (cx * sp, 0.12, cz * sp) }) }
+            else { ic_host.block_puff(state, v.dim, (px, top + 0.02, pz), (cx * sp, 0.05, cz * sp)) }
+            if k > 0 { continue }
+            if water { g.show_fx(i, Fx { name: "cloud", at: (px, top, pz), spread: (cx * sp * 0.5, 0.02, cz * sp * 0.5) }) }
+            else { g.show_fx(i, Fx { name: "poof", at: (px, top + 0.02, pz), spread: (cx * sp * 0.6, 0.02, cz * sp * 0.6) }) }
+        }
+        return
+    }
+}

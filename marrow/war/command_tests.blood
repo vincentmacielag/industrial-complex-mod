@@ -1,0 +1,208 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Command Console on a small map: Ann's land around it, a lot she shares with Bob, and what is not hers.
+
+const DESK: Spot = Spot { x: 5, y: 64, z: 5 }
+const NEAR_DOOR: Spot = Spot { x: 8, y: 64, z: 8 }
+const FAR_DOOR: Spot = Spot { x: 40, y: 64, z: 8 }
+
+priv fn deed(id: u64, x: i64, owner: u64, company: str) -> ic_site.Deed {
+    ic_site.Deed { id: id, what: .Chunk, area: ic_site.Area { x0: x, z0: 0, x1: x + 15, z1: 15 }, owner: ic_site.Person { key: owner, name: if owner == ANN { "Ann" } else { "Bob" } },
+        company: company.clone(), paid: 300, sign: "", partners: [], heirs: [], heirs_of: "" }
+}
+
+/// Ann: 0 to 15 (shared with Bob), 32 to 47 and 300 to 315. Bob: 16 to 31. Ann's company: 48 to 63.
+priv fn estate() -> ic_site.Land needs { std.sys.Fs } {
+    let land = ic_site.Land.new(ic_site.SiteTables.load(), "", "")
+    land.deeds = [deed(1, 0, ANN, ""), deed(2, 32, ANN, ""), deed(3, 300, ANN, ""), deed(4, 16, BOB, ""), deed(5, 48, ANN, "acme")]
+    land.deeds[0].partners = [ic_site.Person { key: BOB, name: "Bob" }]
+    land
+}
+
+priv fn person(key: u64) -> ic_site.Who { ic_site.Who { key: key, name: if key == ANN { "Ann" } else { "Bob" } } }
+
+priv fn powered(doors: Vec<DoorIs>) -> Status { Status { on: true, town: true, doors: doors.clone() } }
+
+priv fn press_on(verb: u32, a: i64, b: i64) -> ic_ui.Action { ic_ui.Action { screen: 0, verb: verb, a: a, b: b } }
+
+priv fn says(p: ic_ui.Page, text: str) -> bool {
+    p.widgets.any { w => match w { .Text { text: t, .. } => t.contains(text), .Heading { text: t } => t.contains(text), .Row { value, .. } => value.contains(text), .Button { label, .. } => label.contains(text), _ => false } }
+}
+
+test "a console looks after its holder's land within 192 blocks, and a partner sees the shared lot only" {
+    provide { std.sys.SystemFs } {
+        let land = estate()
+        let hers = grounds(land, DESK, .Some(person(ANN)))
+        assert hers.owner && hers.member && !hers.narrow && hers.areas.len() == 2 && hers.label == "Ann at 5, 5"
+        assert hers.has(FAR_DOOR) && !hers.has(Spot { x: 20, y: 64, z: 5 }) && !hers.has(Spot { x: 50, y: 64, z: 5 })
+        let his = grounds(land, DESK, .Some(person(BOB)))
+        assert !his.owner && his.member && his.narrow && his.areas.len() == 1 && !his.has(FAR_DOOR)
+        let guest = grounds(land, DESK, .Some(person(99)))
+        assert !guest.member
+        // 192 blocks to the edge still count, 193 do not.
+        assert grounds(land, Spot { x: 32 + 15 + 61, y: 64, z: 5 }, .None).holding == ""
+        land.deeds[2].area = ic_site.Area { x0: 197, z0: 0, x1: 210, z1: 5 }
+        assert grounds(land, DESK, .None).areas.len() == 3
+        land.deeds[2].area.x0 = 198
+        assert grounds(land, DESK, .None).areas.len() == 2
+        assert grounds(land, Spot { x: 90, y: 64, z: 5 }, .Some(person(ANN))).holding == ""
+    }
+}
+
+test "a lockdown shuts doors, calls guards in, lights the site, and gives everything back when it is lifted" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let land = estate()
+        let g = grounds(land, DESK, .Some(person(ANN)))
+        s.w.add_console(DESK, Spot { x: 6, y: 64, z: 5 }, ANN)
+        s.w.add_console(DESK, Spot { x: 6, y: 64, z: 5 }, ANN)
+        assert s.w.book.consoles.len() == 1
+        assert s.w.key_link(0, g, NEAR_DOOR, .Door, "") == "Door 1 linked to the console."
+        assert s.w.key_link(0, g, FAR_DOOR, .Door, "Gate") == "Gate linked to the console."
+        assert s.w.key_link(0, g, Spot { x: 9, y: 66, z: 9 }, .Siren, "") == "Siren 1 linked to the console."
+        assert s.w.key_link(0, g, Spot { x: 20, y: 64, z: 5 }, .Door, "") == "That is not on the console's site."
+        assert s.w.key_link(0, grounds(land, DESK, .Some(person(BOB))), NEAR_DOOR, .Door, "").starts_with("Only the owner")
+
+        // One guard on patrol, one who follows, one runner, and a barracks.
+        let hut = Spot { x: 12, y: 64, z: 12 }
+        s.w.book.barracks.push(hut)
+        for (id, tier, task) in [(1u64, 0i64, Task.Patrol), (2, 1, Task.Follow), (3, RUNNER, Task.Post)] {
+            s.w.book.guards.push(Guard { id: id, owner: ANN, name: "Sato", tier: tier, post: DESK, duty: .Here, task: task, owed: 0, warned: 0, day: 0, stray: 0, payer: "", paid: 0, route: [DESK, NEAR_DOOR] })
+        }
+        s.w.bosses[0].here = true
+        s.w.bosses[0].x = 7.0
+        let status = powered([.Open, .Shut, .Shut])
+        status.dark = [Spot { x: 3, y: 66, z: 3 }, Spot { x: 20, y: 66, z: 3 }]
+        assert s.w.click_console(0, g, Status { doors: status.doors.clone() }, press_on(DO_LOCK, 0, 0), "Ann", mut s.turn) == "The console has no power."
+        assert s.w.click_console(0, g, status, press_on(DO_LOCK, 0, 0), "Ann", mut s.turn) == "Lockdown started."
+        assert s.turn.doors == [(NEAR_DOOR, false)] && s.turn.sirens.len() == 1 && s.turn.lights == [(Spot { x: 3, y: 66, z: 3 }, true)]
+        assert told(s, "Lockdown: Ann at 5, 5")
+        assert s.w.book.guards[0].post == hut && s.w.book.guards[1].post == hut && s.w.book.guards[1].task == .Post && s.w.book.guards[2].post == DESK
+        assert s.w.book.consoles[0].log == ["Day 11, 06:00  2 guards sent to barracks", "Day 11, 06:00  Lockdown started by Ann"]
+        assert s.w.click_console(0, g, status, press_on(DO_DOOR, 1, 1), "Ann", mut s.turn) == "Lockdown: the doors stay shut."
+        assert s.w.click_console(0, g, status, press_on(DO_UNLINK, 1, 0), "Ann", mut s.turn) == "Lift the lockdown before changing links."
+        assert s.w.holds(land, NEAR_DOOR) is .Some(_) && s.w.holds(land, DESK) is .None
+
+        // A door opened in a lockdown shuts again after five seconds, no sooner.
+        s.turn = Turn.new(s.turn.clock)
+        for n in 0..6 {
+            s.w.keep(land, { at => if at == FAR_DOOR { .Open } else { .Shut } }, mut s.turn)
+            assert s.turn.doors.len() == (if n < 5 { 0 } else { 1 })
+            s.turn.clock.now += 20
+        }
+        assert s.turn.doors == [(FAR_DOOR, false)] && s.turn.sirens.len() == 6
+
+        // It is saved, and lifting it needs no power.
+        let back = War.new(Tables.read({ name: str => data(name) }), 1)
+        assert back.load(s.w.save()) && back.book.consoles[0].lock == .Whole && back.book.consoles[0].called.len() == 2
+        assert s.w.click_console(0, g, Status { doors: [.Shut, .Shut, .Shut] }, press_on(DO_LIFT, 0, 0), "Ann", mut s.turn) == "Lockdown lifted. Doors stay shut."
+        assert s.w.book.guards[0].task == .Patrol && s.w.book.guards[0].route.len() == 2 && s.w.book.guards[1].task == .Follow && s.w.book.guards[0].post == DESK
+        assert s.turn.lights == [(Spot { x: 3, y: 66, z: 3 }, false)] && s.w.holds(land, NEAR_DOOR) is .None
+        assert s.w.key_link(0, g, FAR_DOOR, .Door, "") == "Gate unlinked." && s.w.book.consoles[0].links.len() == 2
+    }
+}
+
+test "a partner locks down the shared lot only, the owner widens it, and a sale of the land ends it" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let land = estate()
+        let g = grounds(land, DESK, .Some(person(ANN)))
+        let his = grounds(land, DESK, .Some(person(BOB)))
+        let status = powered([.Shut, .Open])
+        s.w.add_console(DESK, Spot { x: 6, y: 64, z: 5 }, ANN)
+        let _ = s.w.key_link(0, g, NEAR_DOOR, .Door, "")
+        let _ = s.w.key_link(0, g, FAR_DOOR, .Door, "")
+
+        let button = Spot { x: 2, y: 65, z: 0 }
+        assert s.w.key_button(0, g, button) == "Switch set to the console." && s.w.book.buttons[0].console == s.w.book.consoles[0].id
+        assert s.w.press(0, grounds(land, DESK, .Some(person(99))), status, "Eve", mut s.turn) == "This switch belongs to someone else."
+        assert s.w.press(0, his, status, "Bob", mut s.turn) == "Lockdown started."
+        assert s.w.holds(land, NEAR_DOOR) is .Some(_) && s.w.holds(land, FAR_DOOR) is .None && s.turn.doors.len() == 0
+        assert s.w.click_console(0, g, status, press_on(DO_LOCK, 0, 0), "Ann", mut s.turn) == "Lockdown started."
+        assert s.w.holds(land, FAR_DOOR) is .Some(_) && s.turn.doors == [(FAR_DOOR, false)]
+
+        land.deeds[0].owner = ic_site.Person { key: BOB, name: "Bob" }
+        s.w.keep(land, { _at => .Shut }, mut s.turn)
+        assert s.w.book.consoles[0].lock == .Free && s.w.book.consoles[0].links.len() == 0
+        assert s.w.book.consoles[0].log[0].contains("The land changed hands")
+        assert s.w.key_button(0, g, button) == "Switch cleared."
+    }
+}
+
+test "the console's pages show the site, its trouble and its doors" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let land = estate()
+        let g = grounds(land, DESK, .Some(person(ANN)))
+        s.w.add_console(DESK, Spot { x: 6, y: 64, z: 5 }, ANN)
+        let _ = s.w.key_link(0, g, NEAR_DOOR, .Door, "")
+        let status = powered([.Open])
+        status.alerts = ["Lathe: No power"]
+        status.guns = [Gun { at: NEAR_DOOR, name: "Heavy Sentry", fill: 0.0, works: true, wants: [] }]
+        status.stock = [("Steel Plate", 64)]
+        status.boxes = 1
+        let page = s.w.page_console(0, g, status, 0)
+        assert page.tabs.len() == 10 && says(page, "Needs attention (2)") && says(page, "is out of ammunition") && says(page, "town power on; 0 of 0 generators running")
+        assert says(s.w.page_console(0, g, status, 3), "In 1 container") && says(s.w.page_console(0, g, status, 8), "Close Door 1")
+        assert says(s.w.page_console(0, g, status, 4), "No machines of yours on this site.")
+        let map = s.w.page_console(0, g, status, 1)
+        for w in map.widgets { if w is .Map { across, cells, markers, .. } {
+            // 48 blocks wide, one block a cell; the strip between Ann's two lots is Bob's
+            assert across == 48 && cells.len() == 48 * 16 && cells[0] == 1 && cells[20] == 0 && cells[32] == 1 && markers.len() == 3
+        } }
+        let dead = s.w.page_console(0, g, Status { doors: [.Open] }, 4)
+        assert dead.tabs.len() == 0 && says(dead, "No power.")
+        assert says(s.w.page_console(0, grounds(land, Spot { x: 90, y: 64, z: 5 }, .Some(person(ANN))), status, 0), "has to stand on your own land")
+        assert s.w.click_console(0, g, status, press_on(DO_DOOR, 0, 0), "Ann", mut s.turn) == "Door 1 is closing." && s.turn.doors == [(NEAR_DOOR, false)]
+        assert s.w.click_console(0, g, status, press_on(DO_DOOR, 7, 0), "Ann", mut s.turn) == ""
+        // Something stands in the door: it says so, and so does the log of a lockdown.
+        status.stuck = [(0, "Something is in the way.")]
+        s.turn = Turn.new(s.turn.clock)
+        assert s.w.click_console(0, g, status, press_on(DO_DOOR, 0, 0), "Ann", mut s.turn) == "Door 1: Something is in the way."
+        assert s.w.click_console(0, g, status, press_on(DO_LOCK, 0, 0), "Ann", mut s.turn) == "Lockdown started." && s.turn.doors.len() == 0
+        assert s.w.book.consoles[0].log[0].ends_with("Door 1 could not shut: Something is in the way.")
+        // From the fifth second on it is tried again every second.
+        for _n in 0..8 {
+            s.w.keep(estate(), { _at => .Open }, mut s.turn)
+            s.turn.clock.now += 20
+        }
+        assert s.turn.doors.len() == 3
+    }
+}
+test "panels that hang together make one picture of their console, eight wide at most" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let g = grounds(estate(), DESK, .Some(person(ANN)))
+        s.w.add_console(DESK, Spot { x: 6, y: 64, z: 5 }, ANN)
+        // They face south, so somebody who looks at them has the east on the right.
+        for x in 0..10i64 { for y in 0..2i64 { s.w.hang(Spot { x: x, y: 65 + y, z: 1 }, 0) } }
+        let low = s.w.book.panels[0]
+        assert s.w.wall_size(low) == .Some((8, 2)) && s.w.wall_size(s.w.book.panels[1]) is .None && s.w.wall_size(s.w.book.panels[2]) is .None
+        // One of them set to the console belongs to another picture, until its neighbours are set as well.
+        assert s.w.key_panel(0, grounds(estate(), DESK, .Some(person(BOB))), low.at, 0).starts_with("Only the owner")
+        assert s.w.key_panel(0, g, low.at, 0).starts_with("Screen set") && s.w.wall_size(s.w.book.panels[0]) == .Some((1, 1))
+        for x in 1..3i64 { let _ = s.w.key_panel(0, g, Spot { x: x, y: 65, z: 1 }, 0) }
+        assert s.w.wall_size(s.w.book.panels[0]) == .Some((3, 1)) && s.w.key_panel(0, g, low.at, 0) == "Screen cleared."
+        s.w.unhang(Spot { x: 0, y: 66, z: 1 })
+        assert s.w.wall_size(s.w.book.panels[0]) == .Some((1, 1))
+
+        let status = Status { busy: 1, machines: [Fact { text: "a", tone: .Plain }, Fact { text: "b", tone: .Plain }], dots: [(Spot { x: 8, y: 64, z: 4 }, .Machine)], ..powered([]) }
+        let p = s.w.picture(0, g, status)
+        let text = ""
+        for r in p.rows { text.push("${r.name} ${r.value};") }
+        assert text == "Power Town;Machines 1/2;Orders 0;Guards 0;Sentries 0;Doors 0;" && p.title == "Ann at 5, 5"
+        // Ann's two lots reach from 0 to 47.
+        assert p.whole == ic_site.Area { x0: 0, z0: 0, x1: 47, z1: 15 } && p.areas == g.areas && p.dots.len() == 2 && p.dots[1].0 == 8.5 / 48.0 && p.dots[1].1 == 4.5 / 16.0
+    }
+}
+
+test "the ground of a site is dark at its commonest height, brighter above it, and only drawn where it is the holder's" {
+    // 80 blocks wide, so a square is two blocks; the second area starts at 40, west of zero they start at -20.
+    let whole = ic_site.Area { x0: -20, z0: -4, x1: 59, z1: -1 }
+    let runs = ground_runs(whole, [ic_site.Area { x0: -20, z0: -4, x1: -1, z1: -1 }, ic_site.Area { x0: 40, z0: -4, x1: 59, z1: -3 }]) { x, _z =>
+        if x < -10 { .Some((63, .Green)) } else if x < -6 { .Some((64, .Bare)) } else if x < -4 { .Some((66, .Green)) } else if x < 0 { .Some((60, .Water)) } else if x < 58 { .Some((63, .Bare)) } else { .None }
+    }
+    let row = [GroundRun { x0: 0, z0: 0, x1: 10, z1: 2, color: 0x10351FFF }, GroundRun { x0: 10, z0: 0, x1: 14, z1: 2, color: 0x35855AFF }, GroundRun { x0: 14, z0: 0, x1: 16, z1: 2, color: 0x63C08AFF },
+        GroundRun { x0: 16, z0: 0, x1: 20, z1: 2, color: 0x14405EFF }, GroundRun { x0: 60, z0: 0, x1: 78, z1: 2, color: 0x22503AFF }]
+    assert runs.len() == 9 && runs.slice(0, 5) == row && runs[5] == GroundRun { z0: 2, z1: 4, ..row[0] } && runs[8] == GroundRun { z0: 2, z1: 4, ..row[3] }
+}

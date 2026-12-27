@@ -1,0 +1,191 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+struct Front { panels: Map<Spot, Panel>, block: bool, heard: Vec<DoorNews> }
+
+fn dt_spot(x: i32, y: i32, z: i32) -> Spot { Spot { dim: 0, x: x, y: y, z: z } }
+
+/// A door of `w` by `h` that faces `facing`, with its bottom middle at 0, 64, 0.
+fn dt_wall(facing: u8, w: i32, h: i32) -> Front {
+    let wall = Front { panels: Map.new(), block: false, heard: [] }
+    for c in door_cells(dt_spot(0, 64, 0), facing, w, h) { wall.panels.insert(c, Panel { style: 0, facing: facing, shows: SHUT }) }
+    wall
+}
+
+fn dt_find(w: Front, at: Spot) -> Door {
+    Door.find(at, { s => w.panels.lookup(s) }) ?? Door { origin: at, style: 0, facing: 0, width: 0, height: 0, cells: [] }
+}
+
+fn dt_tick(mut s: Doors, mut w: Front, now: u64) {
+    let shown: Vec<(Spot, u8)> = []
+    let block = w.block
+    s.tick(now, { _ => true }, { _ => block }) { run, news =>
+        if news != .None { w.heard.push(news) }
+        for c in run.door.cells { shown.push((c, run.door.shows(c, run.at))) }
+    }
+    for (c, shows) in shown { if w.panels.lookup(c) is .Some(p) { w.panels.insert(c, Panel { shows: shows, ..p }) } }
+}
+
+test "a door is all its panels, whichever one is touched" {
+    for facing in [0u8, 1u8, 2u8, 3u8] {
+        let w = dt_wall(facing, 5, 4)
+        let cells = door_cells(dt_spot(0, 64, 0), facing, 5, 4)
+        for c in cells {
+            let d = dt_find(w, c)
+            assert d.width == 5 && d.height == 4 && d.cells.len() == 20
+            assert d.origin == cells[0]
+        }
+        let d = dt_find(w, cells[7])
+        assert d.shows(cells[0], RUN_TICKS) == OPEN + 1
+        assert d.shows(cells[4], RUN_TICKS) == OPEN + 2
+        assert d.shows(cells[2], RUN_TICKS) == OPEN
+        assert d.shows(cells[19], RUN_TICKS) == OPEN + 6
+        assert door_drop(d).0 == "garage_door_steel_5x4"
+    }
+    let slow = dt_find(dt_wall(0, 3, 3), dt_spot(0, 64, 0))
+    // Halfway up the edge of the curtain is one and a quarter blocks up.
+    assert slow.shows(dt_spot(0, 64, 0), 12) == OPEN && slow.shows(dt_spot(0, 65, 0), 12) == 1
+    assert slow.shows(dt_spot(0, 66, 0), 12) == 12 && slow.shows(dt_spot(0, 66, 0), 0) == SHUT
+    let w = dt_wall(0, 4, 2)
+    let d = dt_find(w, dt_spot(0, 64, 0))
+    assert door_drop(d) == ("garage_door_steel", 8)
+}
+
+test "a door opens in a bit over a second, turns back for whoever is under it, and shuts" {
+    let w = dt_wall(0, 3, 3)
+    let s = Doors.new()
+    let d = dt_find(w, dt_spot(0, 65, 0))
+    assert s.go(d, true, { c => w.panels.lookup(c) }, { _ => false }) == ""
+    for t in 0..RUN_TICKS.to_u64() {
+        assert s.runs.len() == 1
+        dt_tick(mut s, mut w, t)
+    }
+    assert s.runs.is_empty()
+    assert s.is_open(d, { c => w.panels.lookup(c) })
+    assert w.heard[0] == .Starts && w.heard[w.heard.len() - 1] == .Opened
+    assert s.go(d, false, { c => w.panels.lookup(c) }, { _ => true }) == "Something is in the way."
+    assert s.go(d, false, { c => w.panels.lookup(c) }, { _ => false }) == ""
+    for t in 30u64..40u64 { dt_tick(mut s, mut w, t) }
+    w.block = true
+    for t in 40u64..60u64 { dt_tick(mut s, mut w, t) }
+    assert s.runs.is_empty() && s.is_open(d, { c => w.panels.lookup(c) })
+    w.block = false
+    assert s.go(d, false, { c => w.panels.lookup(c) }, { _ => false }) == ""
+    for t in 60u64..90u64 { dt_tick(mut s, mut w, t) }
+    for c in d.cells { assert w.panels.lookup(c) is .Some(p) && p.shows == SHUT }
+    assert w.heard[w.heard.len() - 1] == .Shut
+}
+
+test "a door opened for a robot shuts again, but not on somebody" {
+    let w = dt_wall(3, 5, 4)
+    let s = Doors.new()
+    let d = dt_find(w, dt_spot(0, 64, 0))
+    s.passage(d, 0, { c => w.panels.lookup(c) })
+    for t in 0u64..180u64 { dt_tick(mut s, mut w, t) }
+    assert s.is_open(d, { c => w.panels.lookup(c) }) && s.runs.len() == 1
+    w.block = true
+    for t in 180u64..220u64 { dt_tick(mut s, mut w, t) }
+    assert s.runs[0].way == .Waiting
+    w.block = false
+    for t in 220u64..280u64 { dt_tick(mut s, mut w, t) }
+    assert s.runs.is_empty() && !s.is_open(d, { c => w.panels.lookup(c) })
+}
+
+test "who may use a door" {
+    let w = dt_wall(0, 3, 3)
+    let s = Doors.new()
+    let d = dt_find(w, dt_spot(0, 64, 0))
+    assert s.may_use(d, 7, .None, { _ => false })
+    s.own(dt_spot(1, 65, 0), 5)
+    assert s.may_use(d, 5, .None, { _ => false })
+    assert !s.may_use(d, 7, .None, { _ => false })
+    assert s.may_use(d, 7, .None, { by => by == 5 })
+    assert !s.may_use(d, 5, .Some(false), { _ => true })
+    assert s.may_use(d, 7, .Some(true), { _ => false })
+    // It faces north, so inside is to the south.
+    assert d.is_inside(0.5, 64.0, 3.0)
+    assert !d.is_inside(0.5, 64.0, -2.0) && !d.is_inside(0.5, 64.0, 9.0) && !d.is_inside(4.0, 64.0, 3.0)
+}
+
+test "power that comes and goes is noticed once" {
+    let s = Doors.new()
+    let d = dt_find(dt_wall(0, 3, 3), dt_spot(0, 64, 0))
+    for c in d.cells { s.own(c, 5) }
+    let on: Vec<Spot> = [d.cells[4], d.cells[5]]
+    let heard: Vec<bool> = []
+    for _i in 0..3 { s.feel({ _ => true }, { c => on.contains(c) }) { _, lit => heard.push(lit) } }
+    assert heard == [true, true] && s.lit(d.cells) == 2
+    s.feel({ _ => false }, { _ => false }) { _, lit => heard.push(lit) }
+    assert heard.len() == 2
+    s.feel({ _ => true }, { _ => false }) { _, lit => heard.push(lit) }
+    assert heard.len() == 4 && s.lit(d.cells) == 0
+    s.forget(d)
+    s.feel({ _ => true }, { _ => true }) { _, lit => heard.push(lit) }
+    assert heard.len() == 4
+}
+
+test "a keypad takes its code and locks after five wrong ones" {
+    let s = Doors.new()
+    let at = dt_spot(3, 65, 0)
+    s.set_code(at, 5, "1234")
+    assert s.code(at, { k => k == 5 }) == "1234" && s.code(at, { _ => false }) == ""
+    assert is_code("123") && is_code("12345678") && !is_code("12") && !is_code("123456789") && !is_code("12a4")
+    for _ in 0..4 { assert s.try_code(7, "1234", "1111", 100) == "Wrong code." }
+    assert s.try_code(7, "1234", "1234", 100) == ""
+    for _ in 0..5 { assert s.try_code(7, "1234", "1111", 100) == "Wrong code." }
+    assert s.try_code(7, "1234", "1234", 699) == "Keypad locked for a moment."
+    assert s.try_code(7, "1234", "1234", 700) == ""
+    assert s.try_code(8, "", "", 100) == "Wrong code."
+}
+
+test "whole doors need room, leave and a post between them" {
+    let w = dt_wall(0, 3, 3)
+    let panel = Panel { style: 0, facing: 0, shows: SHUT }
+    let beside = door_cells(dt_spot(3, 64, 0), 0, 3, 3)
+    let apart = door_cells(dt_spot(4, 64, 0), 0, 3, 3)
+    let look = "Too close to another door of this kind: leave a frame block between them."
+    assert door_problem(beside, panel, 3, 3, { s => w.panels.lookup(s) }, { _ => true }, { _ => true }) == look
+    assert door_problem(apart, panel, 3, 3, { s => w.panels.lookup(s) }, { _ => true }, { _ => true }) == ""
+    assert door_problem(apart, panel, 3, 3, { s => w.panels.lookup(s) }, { _ => true }, { _ => false }) == "You can't build there."
+    assert door_problem(apart, panel, 3, 3, { s => w.panels.lookup(s) }, { s => s.y < 66 }, { _ => true }).starts_with("Not enough room")
+    assert door_item("garage_door_white_7x5") == .Some((1, 7, 5))
+    assert door_item("garage_door_wood_7x5") is .None && door_item("garage_door_steel") is .None
+}
+
+test "gates stay open while somebody stands in them, and saves keep doors and gates" {
+    let s = Doors.new()
+    let at = dt_spot(0, 64, 0)
+    s.unlatch(at, 0)
+    s.unlatch(at.by(0, 1, 0), 10)
+    assert s.latches.len() == 1 && s.known.len() == 1
+    s.tick_latches(129, { _ => true }, { _ => false }) { _ => true }
+    assert s.latches.len() == 1
+    s.tick_latches(130, { _ => true }, { _ => true }) { _ => true }
+    s.tick_latches(149, { _ => true }, { _ => false }) { _ => true }
+    assert s.latches.len() == 1
+    s.tick_latches(150, { _ => true }, { _ => false }) { _ => true }
+    assert s.latches.is_empty() && s.known.len() == 1
+    s.own(at, 5)
+    s.set_code(at, 5, "123")
+    let w = dt_wall(0, 3, 3)
+    let d = dt_find(w, at)
+    assert s.go(d, true, { c => w.panels.lookup(c) }, { _ => false }) == ""
+    s.watch(at.by(9, 0, 0))
+    s.runs[0].shut_at = 260
+    let (kept, again): (Vec<u8>, Vec<u8>) = ([], [])
+    bind.Pack.pack(s.save(200), mut kept.items)
+    let b = Doors.new()
+    let bytes: [u8] = kept
+    let r = bind.reader(bytes)?
+    b.load(bind.Pack.unpack(bytes, mut r)?, 1000)
+    bind.Pack.pack(b.save(1000), mut again.items)
+    assert again == kept && b.runs[0].shut_at == 1060 && b.wires.len() == s.wires.len()
+    b.wake({ _ => true }, { c => w.panels.lookup(c) })
+    assert b.runs.len() == 1 && b.runs[0].door.cells.len() == 9
+    // a gate may have been saved open: each one that is known is shut once its land is loaded, and forgotten when none stands there
+    assert b.latches.len() == 1
+    b.tick_latches(1000, { _ => false }, { _ => false }) { _ => true }
+    b.tick_latches(1019, { _ => true }, { _ => false }) { _ => true }
+    assert b.latches.len() == 1
+    b.tick_latches(1020, { _ => true }, { _ => false }) { _ => false }
+    assert b.latches.is_empty() && b.known.is_empty()
+}

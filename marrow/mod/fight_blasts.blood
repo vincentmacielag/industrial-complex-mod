@@ -1,0 +1,261 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What flies on its own and what blows up: rockets, grenades, missiles and their blasts.
+
+/// Every so many ticks clients hear where a guided missile really is.
+const FIX_TICKS: i64 = 4
+const MIN_Y: f64 = -64.0
+// The longest side of the box that the largest blast can dig in.
+const BLAST_SIDE: u64 = 41
+const AIR: f32 = -1.0
+
+/// Blast resistance by block state, learned as blasts meet the blocks.
+pub struct Toughness { by_state: Map<u32, f32>, by_name: Map<str, f32> }
+
+pub fn Toughness.new() -> Toughness {
+    let by_name: Map<str, f32> = Map.new()
+    let t = ic_core.Table.parse(fight_table("resistance"))
+    for i in 0..t.len() { by_name.insert("minecraft:${t.text(i, 0)}", f32.from_bits(t.int(i, 1).to_u32())) }
+    let b = ic_core.Table.parse(blocks_tsv())
+    let name = b.col("id")
+    let tough = b.col("resistance")
+    for i in 0..b.len() { by_name.insert("indcomplex:${b.text(i, name)}", b.num(i, tough).to_f32()) }
+    Toughness { by_state: Map.new(), by_name: by_name }
+}
+
+fn Toughness.of(mut t: Toughness, state: u32) -> f32 needs { marrow.WorldRead } {
+    if state == 0 || state == ic_host.BLOCK_MISSING { return AIR }
+    if t.by_state.lookup(state) is .Some(v) { return v }
+    let k = ic_host.block_kind(state)
+    let own = t.by_name.lookup(k.name) ?? k.hardness
+    let v = if k.air { AIR } else if k.fluid { std.num.max(own, 100.0f32) } else if own < 0.0 { 3_600_000.0f32 } else { own }
+    t.by_state.insert(state, v)
+    v
+}
+
+/// Something that begins to fly.
+pub fn Combat.launch(mut c: Combat, kind: u8, dim: i32, owner: u32, at: ic_fight.Vec3, speed: ic_fight.Vec3, target: u64, who: Crowd, players: [u32]) needs { marrow.Net } {
+    let id = c.rules.next_projectile
+    c.rules.next_projectile += 1
+    let p = ic_fight.Projectile.new_projectile(kind, dim.to_u32(), id)
+    p.owner = owner.to_u64()
+    p.x = at.x
+    p.y = at.y
+    p.z = at.z
+    p.vx = speed.x
+    p.vy = speed.y
+    p.vz = speed.z
+    p.target = target
+    p.fuse = c.rules.t.rules.frag_fuse
+    p.rng_seed = id * 7919
+    c.rules.projectiles.push(p)
+    tell_near(who, players, dim, at3(at), 0, flight_news(p))
+}
+
+fn flight_news(p: ic_fight.Projectile) -> FightNews {
+    .Flight { id: p.id.to_u32(), kind: p.kind, age: p.age.to_u16(), x: p.x, y: p.y, z: p.z, vx: p.vx.to_f32(), vy: p.vy.to_f32(), vz: p.vz.to_f32() }
+}
+
+fn is_thrown(kind: u8) -> bool { kind == ic_fight.PROJ_FRAG || kind == ic_fight.PROJ_G40 }
+fn is_mounts(kind: u8) -> bool { kind == MOUNT_SHELL || kind == MOUNT_MISSILE }
+fn is_suits(kind: u8) -> bool { kind == ic_fight.PROJ_SUIT_MISSILE || kind == ic_fight.PROJ_SUIT_GRENADE }
+
+/// Blasts as they are before anybody changes a setting.
+fn usual_blasts(rules: ic_fight.Rules) -> ic_fight.ProjConfig { ic_fight.ProjConfig { missile_block_damage: true, grenade_block_damage: false, missile_power: rules.tactical_power } }
+
+/// Moves one thing a tick on, for the server with bodies to hit and for clients without.
+pub fn fly(rules: ic_fight.Rules, config: ic_fight.ProjConfig, mut p: ic_fight.Projectile, near: [ic_fight.ProjEntity], clip: (ic_fight.Vec3, ic_fight.Vec3) -> ic_fight.BlockHit) -> ic_fight.ProjStep {
+    if is_thrown(p.kind) { p.step_grenade_flight(rules, config, false, near, clip, { _x, _y, _z => false }) }
+    else { p.step(p.dim, near, MIN_Y, config, rules, clip, { _x, _y, _z => false }) }
+}
+
+/// How far round a projectile others share its look at who is near.
+const SALVO: f64 = 16.0
+
+/// One tick of everything in flight.
+pub fn Combat.fly_all(mut c: Combat, now: u64, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = 0u64
+    // Rockets of one salvo fly close together: whoever is round the first is looked up for all of them, until one goes off.
+    let known: Option<(i32, [f64; 3], [f64; 3])> = .None
+    while i < c.rules.projectiles.len() {
+        let p = c.rules.projectiles[i]
+        let dim = p.dim.to_i32()
+        // What flies into land that nobody loads waits there, but rockets and missiles of vehicles and anti-aircraft missiles are gone.
+        // A tactical missile knows its way and crosses it.
+        if p.kind != ic_fight.PROJ_TACTICAL && !ic_host.loaded(dim, p.x, p.z) {
+            if p.kind == ic_fight.PROJ_ROCKET || p.kind == ic_fight.PROJ_MISSILE || p.kind == ic_fight.PROJ_SAM { let _ = c.rules.projectiles.swap_remove(i) ?? return } else { i += 1 }
+            continue
+        }
+        let reach = std.f64.abs(p.vx) + std.f64.abs(p.vy) + std.f64.abs(p.vz) + 1.5
+        let min = [p.x - reach, p.y - reach, p.z - reach]
+        let max = [p.x + reach, p.y + reach, p.z + reach]
+        let covered = match known { .Some((d, a, z)) => d == dim && a[0] <= min[0] && a[1] <= min[1] && a[2] <= min[2] && z[0] >= max[0] && z[1] >= max[1] && z[2] >= max[2], .None => false }
+        if !covered {
+            let a = [min[0] - SALVO, min[1] - SALVO, min[2] - SALVO]
+            let z = [max[0] + SALVO, max[1] + SALVO, max[2] + SALVO]
+            ic_host.bodies(dim, a, z, mut c.salvo)
+            known = .Some((dim, a, z))
+        }
+        c.flown.clear()
+        // Before the entities of the same vehicles, as the first that is touched is hit. Shells of vehicles meet those.
+        if !from_vehicle(p.kind) {
+            for f in c.aircraft { if f.dim == dim { c.flown.push(aircraft_body(f)) } }
+            for f in c.air_parts { if f.dim == dim { c.flown.push(aircraft_body(f)) } }
+        }
+        for b in c.salvo {
+            if b.max[0] >= min[0] && b.min[0] <= max[0] && b.max[1] >= min[1] && b.min[1] <= max[1] && b.max[2] >= min[2] && b.min[2] <= max[2] { c.flown.push(c.flight_body(p, b)) }
+        }
+        // A guided missile sees its target from any distance.
+        if p.target != 0 && ic_host.body(p.target) is .Some(b) { c.flown.push(c.flight_body(p, b)) }
+        for h in c.hulls {
+            if h.dim != dim || h.max[0] < p.x - reach || h.min[0] > p.x + reach || h.max[2] < p.z - reach || h.min[2] > p.z + reach { continue }
+            c.flown.push(ic_fight.ProjEntity { id: HULL | h.id, alive: true, pickable: true, vehicle: false, sam_missile: false, min_x: h.min[0], min_y: h.min[1], min_z: h.min[2],
+                max_x: h.max[0], max_y: h.max[1], max_z: h.max[2], x: (h.min[0] + h.max[0]) / 2.0, y: h.min[1], z: (h.min[2] + h.max[2]) / 2.0, bb_height: h.max[1] - h.min[1] })
+        }
+        let s = fly(c.rules.t.rules, c.blasts, mut p, c.flown, { a, b => clip_blocks(dim, a, b) })
+        if s.bounced { ic_host.sound(ic_host.hash_of("minecraft:entity.iron_golem.step"), dim, [p.x, p.y, p.z], 0.6, 1.6) }
+        if p.kind == ic_fight.PROJ_TACTICAL && !s.detonated {
+            if p.age == 1 { ic_host.sound(ic_host.hash_of("indcomplex:missile_launch"), dim, [p.x, p.y, p.z], 6.0, 1.0, .Ambient) }
+            if p.age % 12 == 0 { ic_host.sound(ic_host.hash_of("minecraft:entity.firework_rocket.launch"), dim, [p.x, p.y, p.z], 2.0, 0.6, .Ambient) }
+        }
+        if !p.active && !s.detonated {
+            let _ = c.rules.projectiles.swap_remove(i) ?? return
+            continue
+        }
+        if s.detonated {
+            known = .None
+            let _ = c.rules.projectiles.swap_remove(i) ?? return
+            let at = ic_fight.vec3(s.det_x, s.det_y, s.det_z)
+            if p.kind == ic_fight.PROJ_TACTICAL {
+                c.landed.push(p.id)
+                c.impacts.push((dim, p.owner.to_u32(), at))
+            }
+            if s.vehicle_hit { c.shot_down.push((s.hit_entity, s.vehicle_damage, p.owner.to_u32())) }
+            tell_near(who, players, dim, at3(at), 0, .Blast { id: p.id.to_u32(), power: s.power, x: at.x, y: at.y, z: at.z })
+            // A suit's own missiles leave its wearer alone.
+            let big = p.kind == ic_fight.PROJ_RPG || p.kind == ic_fight.PROJ_TACTICAL || p.kind == ic_fight.PROJ_SAM
+            if p.kind == ic_fight.PROJ_SHELL {
+                for e in c.own_crews { if e.0 == p.fuse { c.exempt.push(e.1) } }
+                for e in c.bystanders { if e.0 == p.fuse { c.exempt.push(e.1) } }
+            }
+            c.blast(now, dim, at, s.power, s.blocks, p.owner.to_u32(), is_suits(p.kind) || p.kind == ic_fight.PROJ_SHELL, if big { .Blocks } else { .Neutral })
+            c.exempt.clear()
+            c.blast_drones(dim, at, s.power, p.owner.to_u32(), players)
+            continue
+        }
+        c.rules.projectiles[i] = p
+        if p.target != 0 && p.age % FIX_TICKS == 0 { tell_near(who, players, dim, [p.x, p.y, p.z], 0, flight_news(p)) }
+        i += 1
+    }
+}
+
+fn Combat.flight_body(c: Combat, p: ic_fight.Projectile, b: ic_host.Body) -> ic_fight.ProjEntity {
+    let own = from_vehicle(p.kind) && c.own_crews.contains((p.fuse, b.id))
+    let young = b.player != 0 && b.player.to_u64() == p.owner && (p.age < 8 || is_suits(p.kind))
+    ic_fight.ProjEntity { id: b.id, alive: !b.dead, pickable: (b.health > 0.0 || c.solid.contains(b.kind)) && !young && !own, vehicle: false, sam_missile: false,
+        min_x: b.min[0], min_y: b.min[1], min_z: b.min[2], max_x: b.max[0], max_y: b.max[1], max_z: b.max[2], x: b.at[0], y: b.at[1], z: b.at[2], bb_height: b.max[1] - b.min[1] }
+}
+
+/// Hurts and pushes everyone near, then breaks blocks. `by` is the player who did it, 0 for nobody.
+pub fn Combat.blast(mut c: Combat, now: u64, dim: i32, at: ic_fight.Vec3, power: f32, breaks: bool, by: u32, spares: bool, slider: ic_host.Slider = .Blocks) needs { marrow.WorldRead, marrow.WorldWrite } {
+    ic_host.sound(ic_host.hash_of("indcomplex:explosion_big"), dim, at3(at), if power > 3.0 { 4.0 } else { 2.5 }, if power > 3.0 { 1.15 } else { 1.5 }, slider)
+    let far = (power * 2.0).to_f64()
+    ic_host.bodies(dim, [at.x - far - 1.0, at.y - far - 1.0, at.z - far - 1.0], [at.x + far + 1.0, at.y + far + 1.0, at.z + far + 1.0], mut c.bodies)
+    let mine = if by == 0 { 0u64 } else { ic_host.player_body(by) }
+    for b in c.bodies {
+        let feet = v3(b.at)
+        if b.dead || (spares && b.id == mine) || c.exempt.contains(b.id) || ic_fight.vec_dist_sqr(feet, at) > far * far { continue }
+        let seen = ic_fight.blast_seen(at, v3(b.min), v3(b.max), { p, q => !clip_blocks(dim, p, q).hit })
+        let hurt = ic_fight.dmg_entity_amount(false, 0.0, ic_fight.dmg_raw(power, at, feet, seen), by != 0, b.id == mine)
+        c.strike(b.id, b.player, if by != 0 { "minecraft:player_explosion" } else { "minecraft:explosion" }, hurt, by, .Nobody)
+        let push = ic_fight.blast_push(power, at, feet, b.at[1] + b.eyes(), seen)
+        ic_host.push(b, at3(push))
+        if by != 0 && b.health > 0.0 && b.id != mine { c.marks.push(Mark { player: by, target: b.id, head: false, until: now + MARK_TICKS }) }
+    }
+    c.bangs.push((dim, at, power))
+    if c.raid_near(dim, at, by) is .Some(owner) { c.shook.push((owner, [ic_fight.floor_i64(at.x), ic_fight.floor_i64(at.y), ic_fight.floor_i64(at.z)])) }
+    c.blast_hulls(dim, at, power, by)
+    if breaks && !c.fixtures.protects(dim, at.x, at.z) { c.crater(now, dim, at, power, by) }
+}
+
+/// A ship takes a blast once, where it is nearest.
+fn Combat.blast_hulls(mut c: Combat, dim: i32, at: ic_fight.Vec3, power: f32, by: u32) needs { marrow.WorldRead } {
+    let i: u64 = 0
+    while i < c.hulls.len() {
+        let id = c.hulls[i].id
+        let most: f32 = 0.0
+        while i < c.hulls.len() && c.hulls[i].id == id {
+            let h = c.hulls[i]
+            i += 1
+            let foot = ic_fight.vec3((h.min[0] + h.max[0]) / 2.0, h.min[1], (h.min[2] + h.max[2]) / 2.0)
+            if h.dim != dim || ic_fight.vec_dist_sqr(foot, at) > (power * power * 4.0).to_f64() { continue }
+            let seen = ic_fight.blast_seen(at, v3(h.min), v3(h.max), { p, q => !clip_blocks(dim, p, q).hit })
+            most = std.f32.max(most, ic_fight.dmg_raw(power, at, foot, seen))
+        }
+        if most > 0.0 { c.hull_hits.push((id, ic_fight.dmg_entity_amount(true, most, 0.0, by != 0, false), by)) }
+    }
+}
+
+/// Whose raid goes on where nobody's shell went off.
+fn Combat.raid_near(c: Combat, dim: i32, at: ic_fight.Vec3, by: u32) -> Option<u64> {
+    if by == 0 && dim == 0 { for f in c.fights { if ic_fight.vec_dist_sqr(f.1, at) < FIGHT_BLOCKS * FIGHT_BLOCKS { return .Some(f.0) } } }
+    .None
+}
+
+fn Combat.crater(mut c: Combat, now: u64, dim: i32, at: ic_fight.Vec3, power: f32, by: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let reach = ic_fight.blast_reach(power)
+    let side = (reach * 2 + 1).to_u64()
+    if side > BLAST_SIDE { return }
+    let base: [i64; 3] = [ic_fight.floor_i64(at.x) - reach, ic_fight.floor_i64(at.y) - reach, ic_fight.floor_i64(at.z) - reach]
+    ic_host.read_box(dim, base, side, mut c.ground)
+    c.tough.clear()
+    for s in c.ground { c.tough.push(c.toughness.of(s)) }
+    let rng = ic_fight.LegacyRng.from_seed(now * 31 + (ic_fight.floor_i64(at.x * 16.0 + at.z) & 0xFFFFFFFF).to_u64())
+    let gone: Vec<[i64; 3]> = []
+    ic_fight.blast_blocks(power, at, mut rng, { x, y, z => c.tough[box_cell(base, side, x, y, z)] }, mut gone)
+    let fight = c.raid_near(dim, at, by)
+    for b in gone {
+        if fight is .Some(owner) {
+            c.walls_hit.push((owner, b))
+            continue
+        }
+        if c.tough[box_cell(base, side, b[0], b[1], b[2])] < 0.0 || dim == 0 && c.keeps.any({ k => b[1] >= k.1 && k.0.has(b[0], b[2]) }) { continue }
+        // As in the game, only one in `power` of the blocks leaves something.
+        c.rubble.push(Rubble { dim: dim, at: b, state: c.ground[box_cell(base, side, b[0], b[1], b[2])], drops: rng.next_float() * power <= 1.0, by: by })
+    }
+}
+
+/// A block no explosion takes: on the spawn town, every lot, sold or not, in the park, on a company's building site, in the
+/// companies' buildings, on a company's launch site its equipment, a launch site that holds a rocket, and a refinery that waits for a buyer.
+fn blast_proof(g: Game, at: [i64; 3]) -> bool {
+    let (x, y, z) = (at[0], at[1], at[2])
+    g.combat.fixtures.protects(0, x.to_f64(), z.to_f64()) || (g.realty.asked && g.realty.land.at(x, z) != .Free) || g.trade.market.on_big_site(x, z, x, z)
+        || g.company_stands(x, y, z) || g.company_owns(ic_space.Pos { x, y, z }) || site_keeps(g, ic_space.Pos { x, y, z }) != ""
+        || on_left_pad(g, x, z)
+}
+
+const TNT_POWER: f32 = 4.0
+
+/// Something the game itself blows up, TNT or a creeper, takes no more than a rocket does.
+pub fn Game.blown_up(mut g: Game, dim: i32, at: ic_fight.Vec3, power: f32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    plant_shaken(mut g, dim, at.x, at.y, at.z, power)
+    if dim != 0 && g.coasters.laid.is_empty() && g.work.machines.is_empty() && g.work.smelters.is_empty() && !g.build.doors.any_put_up() { return }
+    let spared: Vec<u32> = []
+    let blocks = ic_host.doomed_blocks()
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        let (x, y, z) = (b[0].to_i32(), b[1].to_i32(), b[2].to_i32())
+        let state = ic_host.get_block(dim, x, y, z)
+        // the rest of a door that an earlier block of the same blast took down
+        if state == 0 { spared.push(i.to_u32()); continue }
+        let kept = coaster_stays(g, dim, b, state) || dim == 0 && (g.combat.keeps.any({ k => b[1] >= k.1 && k.0.has(b[0], b[2]) }) || blast_proof(g, b))
+        if kept || dim == 0 && town_takes(mut g, table_spot(x, y, z), state) || door_blown(mut g, dim, b, state) { spared.push(i.to_u32()) } else if machine_on(g, dim, b) is .Some(_) {
+            // The game would drop it without its price and brand. All that TNT blows up drops, of the rest one in `power`.
+            spared.push(i.to_u32())
+            g.combat.rubble.push(Rubble { dim: dim, at: b, state: state, drops: power == TNT_POWER || g.folk.rng.next_f64() * power.to_f64() <= 1.0, by: 0 })
+        } else { mine_dug(mut g, dim, x, y, z, state) }
+    }
+    ic_host.spare_blocks(spared[0..spared.len()])
+}
+
+fn box_cell(base: [i64; 3], side: u64, x: i64, y: i64, z: i64) -> u64 { ((y - base[1]).to_u64() * side + (z - base[2]).to_u64()) * side + (x - base[0]).to_u64() }

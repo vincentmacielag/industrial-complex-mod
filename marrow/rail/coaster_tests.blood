@@ -1,0 +1,171 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Coaster cars beside the original's own, on the same track, tick by tick (tools\dump\CoasterOracle.java).
+
+fn word(t: ic_core.Table, r: u64, name: str) -> str { t.text(r, t.col(name)).clone() }
+
+/// The pieces of one layout, by their blocks.
+struct Laid { at: Vec<(i64, i64, i64)>, pieces: Vec<Piece> }
+
+fn laid(t: ic_core.Table, run: str) -> Laid {
+    let out = Laid { at: [], pieces: [] }
+    for r in 0..t.len() {
+        if word(t, r, "run") != run { continue }
+        out.at.push((t.int(r, t.col("x")), t.int(r, t.col("y")), t.int(r, t.col("z"))))
+        out.pieces.push(Piece.named("indcomplex:${word(t, r, "block")}[facing=${word(t, r, "facing")},shape=${word(t, r, "shape")},waterlogged=false]", false))
+    }
+    out
+}
+
+/// What lies in a block: track, or the ground of the original's flat world.
+fn Laid.at_block(l: Laid, x: i64, y: i64, z: i64) -> Piece {
+    for i in 0..l.at.len() { if l.at[i] == (x, y, z) { return l.pieces[i] } }
+    if y <= 60 { Piece { part: .Solid } } else { Piece {} }
+}
+
+fn Laid.near(l: Laid, c: Coaster) -> Near {
+    let (x, y, z) = near_corner(c.x, c.y, c.z)
+    let n = Near { x: x, y: y, z: z, pieces: [Piece {}; 36] }
+    for i in 0..36i64 { n.pieces[i.to_u64()] = l.at_block(x + i % 3, y + i / 9, z + i / 3 % 3) }
+    n
+}
+
+fn off_by(a: f64, b: f64) -> f64 { std.f64.abs(a - b) }
+
+test "oracle: the way round a loop" {
+    provide { std.sys.SystemFs } {
+        let t = oracle("coaster_loop")
+        assert t.len() == 164
+        for r in 0..t.len() {
+            let (x, y, z) = loop_point(t.int(r, t.col("facing")).to_u8(), real(t, r, "t"))
+            assert off_by(x, real(t, r, "x")) < 1.0e-9 && off_by(y, real(t, r, "y")) < 1.0e-9 && off_by(z, real(t, r, "z")) < 1.0e-9
+            assert off_by(loop_pitch(real(t, r, "t")), short(t, r, "pitch")) < 1.0e-4
+        }
+    }
+}
+
+test "oracle: coaster trains over lift, drop, loop, bends, brake and station, and off the end of the track" {
+    provide { std.sys.SystemFs } {
+        let track = oracle("coaster_track")
+        let want = oracle("coaster_run")
+        assert want.len() == 4080
+        let row: u64 = 0
+        let mth = ic_core.MthTable.new()
+        let wrong = ""
+        for (run, start, speed, cars, seat) in [("ride", 2u64, 0.0f64, 1u64, 0i64), ("train", 3, 0.0, 3, 2), ("empty", 5, 0.1, 1, -1), ("slow", 6, 0.25, 1, -1),
+            ("back", 15, -0.45, 1, -1), ("valley", 1, 0.05, 1, -1), ("off", 3, 0.5, 1, -1), ("left", 2, 0.7, 2, -1)] {
+            let l = laid(track, run)
+            let (x, y, z) = l.at[start]
+            let c = Coaster.new(1, 0, 0, x.to_f64() + 0.5, y.to_f64() + TRACK_TOP + (if l.pieces[start].climbs() { 0.5 } else { 0.0 }), z.to_f64() + 0.5)
+            for _k in 1..cars { assert c.couple((0.0, 1.0), { a, b, d => l.at_block(a, b, d) }) == "" }
+            assert c.cars == cars
+            c.vz = speed
+            let turned_back: u64 = 0
+            let (place, yaw, pitch, bank): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+            while row < want.len() && word(want, row, "run") == run {
+                let tick = want.int(row, want.col("tick"))
+                let go = seat >= 0 && tick >= 5 && tick < 40
+                if c.tick(mth, l.near(c), Aboard { anyone: seat >= 0, rider: seat == 0, look: (0.0, 1.0), start: go, start_look: (0.0, 1.0) }) == .TooSlow { turned_back += 1 }
+                for k in 0..cars {
+                    let .Some(car) = c.car(k) else {
+                        assert "a car of $run" == "nowhere"
+                        return
+                    }
+                    place = std.f64.max(place, off_by(car.x, real(want, row, "x")) + off_by(car.y, real(want, row, "y")) + off_by(car.z, real(want, row, "z")))
+                    if tick > 45 {
+                        yaw = std.f64.max(yaw, std.f64.abs(wrapped(car.yaw - short(want, row, "yaw"))))
+                        pitch = std.f64.max(pitch, std.f64.abs(wrapped(car.pitch - short(want, row, "pitch"))))
+                    }
+                    // the cars behind lean as the front one did there, those of the original each by itself
+                    if k == 0 {
+                        bank = std.f64.max(bank, off_by(car.bank, short(want, row, "bank")))
+                        assert (c.looping is .Some(_)) == (want.int(row, want.col("looping")) == 1)
+                    }
+                    row += 1
+                }
+            }
+            assert turned_back == (if run == "slow" { 1 } else { 0 })
+            if place > 1.0e-9 || yaw > 1.0e-5 || pitch > 1.0e-4 || bank > 1.0e-5 { wrong.push("$run: place $place yaw $yaw pitch $pitch bank $bank; ") }
+        }
+        assert row == want.len()
+        assert wrong == ""
+    }
+}
+
+/// Forty blocks of track to the south.
+fn level_track(x: i64, y: i64, z: i64) -> Piece { if x == 0 && y == 70 && z >= 0 && z < 40 { Piece { part: .Track } } else { Piece {} } }
+
+test "a coaster train is six cars at most, takes its line in when it rolls back, and comes back from a save" {
+    let c = Coaster.new(4, 0, 77, 0.5, 70.0625, 10.5)
+    assert c.car(1) is .None
+    for k in 1..6u64 {
+        assert c.couple((0.0, 1.0), { x, y, z => level_track(x, y, z) }) == ""
+        assert c.car(k) is .Some(at) && off_by(at.z, 10.5 - k.to_f64() * CART_GAP) < 1.0e-9 && at.yaw == 0.0
+    }
+    assert c.couple((0.0, 1.0), { x, y, z => level_track(x, y, z) }) == "A train is 6 cars at most."
+    let short = Coaster.new(5, 0, 0, 0.5, 70.0625, 2.5)
+    assert short.couple((0.0, 1.0), { x, y, z => level_track(x, y, z) }) == "" && short.couple((0.0, 1.0), { x, y, z => level_track(x, y, z) }) == "Not enough straight track behind the train."
+    c.vz = 0.3
+    assert c.couple((0.0, 1.0), { x, y, z => level_track(x, y, z) }) == "Wait for the train to stop."
+    let mth = ic_core.MthTable.new()
+    let longest = 0.0f64
+    for t in 0..60 {
+        if t == 40 {
+            longest = c.trail.length() - c.trail.far[0]
+            c.vz = -0.3
+        }
+        let (x, y, z) = near_corner(c.x, c.y, c.z)
+        let n = Near { x: x, y: y, z: z, pieces: [Piece {}; 36] }
+        for i in 0..36i64 { if y + i / 9 == 70 { n.pieces[i.to_u64()] = Piece { part: .Track } } }
+        let _ = c.tick(mth, n, Aboard {})
+    }
+    assert c.trail.length() - c.trail.far[0] < longest - 1.0 && c.trail.x.len() == c.yaws.len() && c.trail.x.len() == c.trail.bank.len()
+    assert c.car(5) is .Some(last) && c.car(4) is .Some(before) && off_by(before.z - last.z, CART_GAP) < 1.0e-6
+    let back: Coaster = read_packed(packed(c))?
+    back.wakes()?
+    assert back.owner == 77 && back.cars == 6 && back.trail.far == c.trail.far && back.trail.bank == c.trail.bank && back.yaws == c.yaws && back.pitches == c.pitches
+    // its lists are as long as each other, or it is refused
+    let _ = back.yaws.pop()?
+    assert (try back.wakes()) is .Err(_)
+}
+
+test "a loop needs room, and blocks are known by their names" {
+    assert loop_fits(0, 10, 10, 0, { x, y, z => x == 0 && y == 15 && z == 3 })
+    assert !loop_fits(0, 10, 3, 0, { x, y, z => x == 0 && y == 15 && z == 3 })
+    assert Piece.named("indcomplex:coaster_loop[facing=west,shape=east_west,waterlogged=false]", false) == Piece { part: .Loop, shape: 1, facing: 1 }
+    assert Piece.named("indcomplex:coaster_track[shape_ascending_east=north_east,waterlogged=false]", false) == Piece { part: .Track, shape: 9 }
+    assert Piece.named("minecraft:rail[shape=ascending_north,waterlogged=false]", false).part == .Rail
+    assert Piece.named("indcomplex:coaster_support", true).part == .Solid && Piece.named("minecraft:short_grass", false).part == .Nothing
+}
+
+test "oracle: laid pieces join up as the original's do" {
+    provide { std.sys.SystemFs } {
+        let put = oracle("coaster_put")
+        let lie = oracle("coaster_lie")
+        assert put.len() > 900 && put.len() == lie.len()
+        let done: u64 = 0
+        for heap in 0..60i64 {
+            let at: Vec<(i64, i64, i64)> = []
+            let pieces: Vec<Piece> = []
+            let first = done
+            while done < put.len() && whole(put, done, "heap") == heap {
+                let (x, y, z) = (whole(put, done, "x"), whole(put, done, "y"), whole(put, done, "z"))
+                at.push((x, y, z))
+                pieces.push(Piece { part: if whole(put, done, "part") == 1 { .Lift } else { .Track } })
+                let near: Vec<Piece> = Vec.filled<Piece>((PATCH_WIDE * PATCH_WIDE * PATCH_HIGH).to_u64(), Piece {})
+                for i in 0..at.len() {
+                    let (a, b, c) = (at[i].0 - x + 2, at[i].1 - y + 3, at[i].2 - z + 2)
+                    if a >= 0 && a < PATCH_WIDE && b >= 0 && b < PATCH_HIGH && c >= 0 && c < PATCH_WIDE { near[((b * PATCH_WIDE + c) * PATCH_WIDE + a).to_u64()] = pieces[i] }
+                }
+                let p = Patch.new(x - 2, y - 3, z - 2, move near)
+                for (a, b, c, now) in p.join(whole(put, done, "east").to_u8()) { for i in 0..at.len() { if at[i] == (a, b, c) { pieces[i] = now } } }
+                done += 1
+            }
+            for i in 0..at.len() { assert SHAPES[pieces[i].shape.to_u64()] == word(lie, first + i, "shape") }
+        }
+        assert done == put.len()
+    }
+    let name = "indcomplex:coaster_loop[facing=north,shape=north_south,waterlogged=false]"
+    assert state_with(name, Piece { part: .Loop, shape: 1, facing: 3 }) == "indcomplex:coaster_loop[facing=east,shape=east_west,waterlogged=false]"
+    assert Piece.named(name, false) == Piece { part: .Loop, shape: 0, facing: 2 }
+}

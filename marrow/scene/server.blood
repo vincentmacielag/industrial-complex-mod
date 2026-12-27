@@ -1,0 +1,270 @@
+namespace ic_scene
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The server's half. Areas call `put` and `remove`; `mod` calls `packet` for every player each tick.
+
+pub const PACKET_BYTES: u64 = 8000
+const VERSION: u8 = 1
+/// The second byte of the first packet of all, which makes the player's stage empty.
+pub const START: u8 = 1
+
+// What an entry in a packet does to its prop, on top of the bits of `fields_mask`.
+const GONE: u64 = 0
+const NEW: u64 = 1 << 13
+const JUMP: u64 = 1 << 14
+
+// Every player's surroundings are looked over again this often, one player after the other.
+const LOOK_TICKS: u64 = 10
+// A prop leaves a screen a little later than it came, or it would flicker on the edge.
+const EDGE: f64 = 8.0
+// Moving further than this between two sends is not driving.
+const JUMP_STEPS: i64 = 16 * 256
+
+@derive(Copy)
+struct Slot {
+    id: u64
+    dim: i32
+    far: f64
+    raw: Raw
+    /// Grows with every change, 0 while the slot is free.
+    rev: u64
+}
+
+@derive(Copy)
+struct Seen { slot: u32, id: u64, rev: u64, every: u64, raw: Raw }
+
+struct Viewer {
+    player: u32
+    started: bool
+    /// The tick of the next look around.
+    next: u64
+    /// The scene's `born` when last looked.
+    born: u64
+    seen: Vec<Seen>
+    /// For each slot whether it is in `seen`.
+    has: Vec<bool>
+}
+
+pub struct Scene {
+    slots: Vec<Slot>
+    free: Vec<u32>
+    at: Map<u64, u32>
+    revs: u64
+    /// Grows when a prop appears, so that players see it at once.
+    born: u64
+    viewers: Vec<Viewer>
+    /// The bytes `packet` made.
+    pub out: Vec<u8>
+}
+
+pub fn Scene.new() -> Scene {
+    Scene { slots: [], free: [], at: Map.new(), revs: 0, born: 0, viewers: [], out: [] }
+}
+
+pub fn Scene.len(s: Scene) -> u64 {
+    s.slots.len() - s.free.len()
+}
+
+/// Shows a prop, or changes the one of that id. Calling it with nothing changed costs and sends nothing.
+pub fn Scene.put(mut s: Scene, id: u64, p: Prop) {
+    let raw = raw_of(p)
+    let slot = match s.at.lookup(id) {
+        .Some(i) => {
+            let old = s.slots[i.to_u64()]
+            if old.raw == raw && old.dim == p.dim && old.far == p.far {
+                return
+            }
+            i
+        },
+        .None => {
+            let i = s.free.pop() ?? s.slots.len().to_u32()
+            if i.to_u64() == s.slots.len() {
+                s.slots.push(Slot { id: 0, dim: 0, far: 0.0, raw: raw, rev: 0 })
+            }
+            s.at.insert(id, i)
+            s.born += 1
+            i
+        },
+    }
+    s.revs += 1
+    s.slots[slot.to_u64()] = Slot { id: id, dim: p.dim, far: p.far, raw: raw, rev: s.revs }
+}
+
+/// A prop as players are shown it, `.None` when there is none of that id.
+pub fn Scene.get(s: Scene, id: u64) -> Option<Prop> {
+    let .Some(i) = s.at.lookup(id) else { return .None }
+    .Some(Prop { dim: s.slots[i.to_u64()].dim, far: s.slots[i.to_u64()].far, ..prop_of(s.slots[i.to_u64()].raw) })
+}
+pub fn Scene.remove(mut s: Scene, id: u64) {
+    if s.at.lookup(id) is .Some(i) {
+        s.at.remove(id)
+        s.slots[i.to_u64()].rev = 0
+        s.free.push(i)
+    }
+}
+
+/// Forgets a player who left, or whose last packet was lost: they are sent everything anew.
+pub fn Scene.forget(mut s: Scene, player: u32) {
+    let kept: Vec<Viewer> = []
+    for v in s.viewers {
+        if v.player != player {
+            kept.push(v.clone())
+        }
+    }
+    s.viewers = kept
+}
+
+fn viewer_of(mut s: Scene, player: u32) -> u64 {
+    for i in 0..s.viewers.len() {
+        if s.viewers[i].player == player {
+            return i
+        }
+    }
+    s.viewers.push(Viewer { player: player, started: false, next: 0, born: 0, seen: [], has: [] })
+    s.viewers.len() - 1
+}
+
+/// How many ticks lie between two sends of a moving prop.
+fn pace(distance_sq: f64) -> u64 {
+    if distance_sq < 4096.0 {
+        2
+    } else if distance_sq < 25600.0 {
+        4
+    } else {
+        10
+    }
+}
+
+fn distance_sq(raw: Raw, x: f64, y: f64, z: f64) -> f64 {
+    let dx = raw.v[3].to_f64() / PLACE_STEPS - x
+    let dy = raw.v[4].to_f64() / PLACE_STEPS - y
+    let dz = raw.v[5].to_f64() / PLACE_STEPS - z
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Writes into `out` what the player has to be told now and says whether there was anything. Call it
+/// again until it gives false; if a packet cannot be sent, `forget` the player.
+pub fn Scene.packet(mut s: Scene, player: u32, tick: u64, dim: i32, x: f64, y: f64, z: f64) -> bool {
+    let i = viewer_of(mut s, player)
+    s.out.clear()
+    s.out.push(VERSION)
+    s.out.push(if s.viewers[i].started { 0 } else { START })
+    put_number(mut s.out, tick)
+    let empty = s.out.len()
+    let room = tell_known(mut s, i, tick, dim, x, y, z)
+    let due = s.viewers[i].born != s.born || tick >= s.viewers[i].next
+    if room && due && look_around(mut s, i, dim, x, y, z) {
+        // Players take turns, whenever they came.
+        s.viewers[i].born = s.born
+        s.viewers[i].next = tick + LOOK_TICKS - (tick + player.to_u64()) % LOOK_TICKS
+    }
+    let any = s.out.len() > empty || !s.viewers[i].started
+    s.viewers[i].started = true
+    any
+}
+
+/// Changes of what the player already sees. False when the packet is full.
+fn tell_known(mut s: Scene, i: u64, tick: u64, dim: i32, x: f64, y: f64, z: f64) -> bool {
+    let k: u64 = 0
+    while k < s.viewers[i].seen.len() {
+        let was = s.viewers[i].seen[k]
+        let now = s.slots[was.slot.to_u64()]
+        if now.rev == was.rev {
+            k += 1
+            continue
+        }
+        if s.out.len() > PACKET_BYTES {
+            return false
+        }
+        let gone = now.rev == 0 || now.id != was.id || now.dim != dim
+        if gone {
+            drop_seen(mut s, i, k)
+            continue
+        }
+        // A flag may be up for two ticks only, like the one of a shot: it does not wait for its turn.
+        if (tick + was.slot.to_u64()) % was.every == 0 || now.raw.v[FLAGS] != was.raw.v[FLAGS] {
+            put_change(mut s.out, was.slot, was.raw, now.raw, 0)
+            let every = pace(distance_sq(now.raw, x, y, z))
+            s.viewers[i].seen[k] = Seen { rev: now.rev, raw: now.raw, every: every, ..was }
+        }
+        k += 1
+    }
+    true
+}
+
+/// Drops what is too far by now and adds what came near. False when the packet is full.
+fn look_around(mut s: Scene, i: u64, dim: i32, x: f64, y: f64, z: f64) -> bool {
+    let k: u64 = 0
+    while k < s.viewers[i].seen.len() {
+        let was = s.viewers[i].seen[k]
+        let now = s.slots[was.slot.to_u64()]
+        let far = now.far + EDGE
+        let d = distance_sq(now.raw, x, y, z)
+        if now.dim != dim || d > far * far {
+            drop_seen(mut s, i, k)
+        } else {
+            s.viewers[i].seen[k].every = pace(d)
+            k += 1
+        }
+    }
+    while s.viewers[i].has.len() < s.slots.len() {
+        s.viewers[i].has.push(false)
+    }
+    for n in 0..s.slots.len() {
+        let now = s.slots[n]
+        if now.rev == 0 || now.dim != dim || s.viewers[i].has[n] {
+            continue
+        }
+        let d = distance_sq(now.raw, x, y, z)
+        if d > now.far * now.far {
+            continue
+        }
+        if s.out.len() > PACKET_BYTES {
+            return false
+        }
+        let slot = n.to_u32()
+        put_change(mut s.out, slot, Raw { v: [0; 13] }, now.raw, now.id)
+        s.viewers[i].has[n] = true
+        s.viewers[i].seen.push(Seen { slot: slot, id: now.id, rev: now.rev, every: pace(d), raw: now.raw })
+    }
+    true
+}
+
+fn drop_seen(mut s: Scene, i: u64, k: u64) {
+    let slot = s.viewers[i].seen[k].slot
+    put_number(mut s.out, slot.to_u64())
+    put_number(mut s.out, GONE)
+    s.viewers[i].has[slot.to_u64()] = false
+    let _ = s.viewers[i].seen.swap_remove(k) ?? return
+}
+
+/// Only the fields that differ, as differences. `id` is 0 for a prop the player knows.
+fn put_change(mut out: Vec<u8>, slot: u32, was: Raw, now: Raw, id: u64) {
+    let mask: u64 = if id != 0 { NEW } else { 0 }
+    for f in 0..FIELDS {
+        if was.v[f] != now.v[f] {
+            mask |= 1 << f
+        }
+    }
+    if id == 0 {
+        for f in 3..6 {
+            if now.v[f] - was.v[f] > JUMP_STEPS || was.v[f] - now.v[f] > JUMP_STEPS {
+                mask |= JUMP
+            }
+        }
+        if mask == 0 {
+            return
+        }
+    }
+    put_number(mut out, slot.to_u64())
+    put_number(mut out, mask)
+    if id != 0 {
+        put_number(mut out, id >> 56)
+        put_number(mut out, id & 0xFF_FFFF_FFFF_FFFF)
+    }
+    for f in 0..FIELDS {
+        if was.v[f] != now.v[f] {
+            let change = if f >= FIRST_ANGLE && f < PHASE { short_way(was.v[f], now.v[f]) } else { now.v[f] - was.v[f] }
+            put_signed(mut out, change)
+        }
+    }
+}

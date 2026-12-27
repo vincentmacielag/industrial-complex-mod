@@ -1,0 +1,180 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A forklift takes the block before its forks, a chest with all that is in it, and sets it down elsewhere. The block is
+// `fork_cargo` of the vehicle, what lies in it is `fork_tag`; both are saved with the vehicle.
+
+const NOTHING_THERE: str = "Line the forks up with a crate and press the action key"
+/// A chest that was just set down may need a moment before it takes anything.
+const FILL_TRIES: u32 = 40
+const CHEST_SLOTS: u16 = 54
+
+/// Where a forklift's chest was set down that is not full again yet.
+@derive(Copy)
+struct Filling { x: i32, y: i32, z: i32, tries: u32 }
+
+fn fork_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pressed = std.mem.take(mut g.garage.fork_keys)
+    for uid in pressed {
+        let .Some(i) = g.garage.m.find(uid) else { continue }
+        if g.garage.m.v[i].extra.passengers.len() == 0 { continue }
+        let .Some(r) = g.garage.rider_of(g.garage.m.v[i].extra.passengers[0]) else { continue }
+        let line = if g.garage.m.v[i].extra.fork_cargo == "" { g.fork_take(i, r.id) } else { g.fork_put(i, r.id) }
+        if line != "" { ic_host.say_bar(r.id, line) }
+    }
+    for i in 0..g.garage.m.len() { if g.garage.m.v[i].extra.fork_tag != "" && g.garage.m.v[i].extra.fork_cargo == "" { g.garage.fill_chest(i) } }
+}
+
+fn Garage.fork_cell(g: Garage, i: u64) -> (i32, i32, i32) {
+    let (x, y, z) = ic_move.forklift_cargo_cell(g.m, i)
+    (x.to_i32(), y.to_i32(), z.to_i32())
+}
+
+fn one_block(x: i32, z: i32) -> ic_site.Area { ic_site.Area { x0: x.to_i64(), z0: z.to_i64(), x1: x.to_i64(), z1: z.to_i64() } }
+
+fn plain_name(state: str) -> str { state[0..state.find("[") ?? state.len()].clone() }
+
+/// Takes the block before the forks; what to tell the driver, "" when it worked.
+fn Game.fork_take(mut g: Game, i: u64, player: u32) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.garage.m.v[i].extra.fork_tag != "" { return NOTHING_THERE }
+    let (x, y, z) = g.garage.fork_cell(i)
+    let dim = g.garage.m.v[i].dim
+    let state = ic_host.get_block(dim, x, y, z)
+    if state == ic_host.BLOCK_MISSING { return NOTHING_THERE }
+    let (m, kind) = (ic_host.matter(state), ic_host.block_kind(state))
+    let ours = kind.name.starts_with("indcomplex:") && (m.holds || machine_of(g, ic_people.block(dim, x, y, z)) is .Some(_))
+    if !ic_move.forklift_allowed(m.air, kind.hardness.to_f64(), m.fluid, ours, true) { return NOTHING_THERE }
+    // Only of these we can take along what is in them.
+    let chest = kind.name.ends_with("chest") || kind.name.ends_with("shulker_box") || kind.name == "minecraft:barrel"
+    if m.holds && !chest { return "The forks cannot carry that block" }
+    let refused = g.ground_refused(player, dim, one_block(x, z))
+    if refused != "" { return refused }
+    let name = ic_host.state_name(state)
+    if name == "" { return NOTHING_THERE }
+    if name.contains("type=left") || name.contains("type=right") {
+        // Half of a double chest comes alone, with its own half of the things.
+        name = ic_host.fitted("chest[type=single]", name)
+        if ic_host.state_id(name) is .Some(half) { ic_host.put_state(dim, x, y, z, half) }
+    }
+    let goods: Vec<ic_host.StackInfo> = []
+    if m.holds {
+        for s in 0..CHEST_SLOTS {
+            let h = known(g, ic_host.storage_get(dim, x, y, z, s))
+            if h.count == 0 || ic_host.meta_text(h.meta) is .None { continue }
+            let got = ic_host.storage_take(dim, x, y, z, h)
+            if got > 0 { goods.push(some_of(h, got)) }
+        }
+        let rest = false
+        for s in 0..CHEST_SLOTS { if ic_host.storage_get(dim, x, y, z, s).count > 0 { rest = true } }
+        if rest {
+            // Something will not come out: nothing goes.
+            for h in goods {
+                let back = ic_host.storage_put(dim, x, y, z, h, false)
+                if back < h.count { ic_host.drop_item_meta(dim, x, y + 1, z, h.bits, h.count - back, h.meta) }
+            }
+            return "The forks cannot carry that block"
+        }
+    }
+    ic_host.set_block(dim, x, y, z, 0)
+    ic_move.forklift_pickup(mut g.garage.m, i, name, goods_text(goods))
+    g.garage.stands[i].drawn = false
+    g.garage.sound(i, "minecraft:entity.item.pickup", 0.8, 0.6)
+    ""
+}
+
+fn Game.fork_put(mut g: Game, i: u64, player: u32) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = g.garage.fork_cell(i)
+    let dim = g.garage.m.v[i].dim
+    let here = ic_host.get_block(dim, x, y, z)
+    let m = ic_host.matter(here)
+    if here == ic_host.BLOCK_MISSING || !(m.air || m.loose) { return "No room to set the crate down here" }
+    let refused = g.ground_refused(player, dim, one_block(x, z))
+    if refused != "" { return refused }
+    let .Some(state) = ic_host.state_like(g.garage.m.v[i].extra.fork_cargo) else { return "No room to set the crate down here" }
+    ic_host.set_block(dim, x, y, z, state)
+    g.garage.m.v[i].extra.fork_cargo = ""
+    g.garage.stands[i].filling = .Some(Filling { x: x, y: y, z: z, tries: 0 })
+    g.garage.stands[i].drawn = false
+    if g.garage.m.v[i].extra.fork_tag != "" { g.garage.fill_chest(i) }
+    g.garage.sound(i, "minecraft:block.anvil.place", 0.4, 1.3)
+    ""
+}
+
+/// Puts back what was in the chest. What finds no room there in two seconds, or after a load of the world, falls out.
+fn Garage.fill_chest(mut g: Garage, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = g.m.v[i].dim
+    let goods = goods_of(g.m.v[i].extra.fork_tag)
+    let at = g.stands[i].filling
+    if at is .Some(f) {
+        let left: Vec<ic_host.StackInfo> = []
+        for h in goods {
+            let went = ic_host.storage_put(dim, f.x, f.y, f.z, h, false)
+            if went < h.count { left.push(some_of(h, h.count - went)) }
+        }
+        g.m.v[i].extra.fork_tag = goods_text(left)
+        g.stands[i].filling = if left.len() == 0 { .None } else { .Some(Filling { x: f.x, y: f.y, z: f.z, tries: f.tries + 1 }) }
+        if left.len() == 0 || f.tries < FILL_TRIES { return }
+        goods = left
+    }
+    let (x, y, z) = match at { .Some(f) => (f.x, f.y + 1, f.z), .None => (cell(g.m.v[i].x).to_i32(), cell(g.m.v[i].y).to_i32() + 1, cell(g.m.v[i].z).to_i32()) }
+    for h in goods { ic_host.drop_item_meta(dim, x, y, z, h.bits, h.count, h.meta) }
+    g.m.v[i].extra.fork_tag = ""
+    g.stands[i].filling = .None
+}
+
+/// A wrecked forklift leaves its block above it, or the item where there is no room, and all that was in it.
+fn Garage.fork_spill(mut g: Garage, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let name = g.m.v[i].extra.fork_cargo.clone()
+    if name != "" {
+        let (dim, x, y, z) = (g.m.v[i].dim, cell(g.m.v[i].x).to_i32(), cell(g.m.v[i].y).to_i32() + 1, cell(g.m.v[i].z).to_i32())
+        let here = ic_host.get_block(dim, x, y, z)
+        let m = ic_host.matter(here)
+        let state = ic_host.state_like(name)
+        if here != ic_host.BLOCK_MISSING && (m.air || m.loose) && state is .Some(s) { ic_host.set_block(dim, x, y, z, s) }
+        else { ic_host.drop_item(dim, x, y, z, content.canonical_parse_hash(plain_name(name)), 1) }
+        g.m.v[i].extra.fork_cargo = ""
+    }
+    g.stands[i].filling = .None
+    if g.m.v[i].extra.fork_tag != "" { g.fill_chest(i) }
+}
+
+// ---- stacks as text: item, count and what is written on them ----
+
+fn goods_text(goods: Vec<ic_host.StackInfo>) -> str needs { marrow.WorldRead } {
+    let parts: Vec<str> = []
+    for h in goods { parts.push("${h.bits}:${h.count}:${ic_host.meta_text(h.meta) ?? ""}") }
+    std.text.join(parts, ";")
+}
+
+fn goods_of(text: str) -> Vec<ic_host.StackInfo> needs { marrow.WorldWrite } {
+    let out: Vec<ic_host.StackInfo> = []
+    if text == "" { return out }
+    for part in text.split(";") {
+        let q = part.split(":")
+        if q.len() != 3 { continue }
+        out.push(ic_host.StackInfo { bits: std.num.parse_u64(q[0]) ?? 0, count: (std.num.parse_u64(q[1]) ?? 0).to_u32(), meta: ic_host.meta_from(q[2]) ?? 0 })
+    }
+    out
+}
+
+// ---- on the player's screen ----
+
+/// The forklift's model has no colours, so its prop names the item of the block it carries there.
+fn fork_look(m: ic_move.Move, i: u64) -> u32 {
+    if m.v[i].extra.fork_cargo == "" { 0 } else { content.canonical_fold_id28(content.canonical_parse_hash(plain_name(m.v[i].extra.fork_cargo))) }
+}
+
+/// The blocks on all forklifts in sight, for the one list of items a frame draws.
+fn fork_loads(stage: ic_scene.Stage, now: f64, mut out: Vec<marrow.WorldItemInstance>) {
+    out.clear()
+    let model = ic_scene.model_key("forklift")
+    for i in 0..stage.len() {
+        if stage.model(i) != model { continue }
+        let p = stage.at(i, now)
+        if p.model != model || p.look <= 255 { continue }
+        let (sin, cos) = ic_core.sin_cos(p.yaw * 6.283185307179586)
+        // A quarter turn of the aim is the fork all the way up; the model is 1.2 times its size.
+        let up = (p.aim_pitch * 4.0 * ic_move.FORK_MAX_TRAVEL.to_f64() + 0.6) * 1.2
+        let q = turned(1, (0.0 - p.yaw * 360.0).to_f32())
+        out.push(ic_host.item_at(p.look.to_u64() << 32, 0, [p.x - sin * 2.4, p.y + up, p.z + cos * 2.4], [q.x, q.y, q.z, q.w], [1.0, 1.0, 1.0]))
+    }
+}

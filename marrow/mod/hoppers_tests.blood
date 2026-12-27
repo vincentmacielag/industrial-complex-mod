@@ -1,0 +1,501 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const HO_DOWN: u32 = 9101
+const HO_EAST: u32 = 9102
+const HO_WEST: u32 = 9103
+const HO_DROP_UP: u32 = 9104
+const HO_CRAFT: u32 = 9105
+
+fn ho_world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = pt_world()
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    for (state, name) in [(HO_DOWN, "minecraft:hopper[enabled=true,facing=down]"), (HO_EAST, "minecraft:hopper[enabled=true,facing=east]"), (HO_WEST, "minecraft:hopper[enabled=true,facing=west]"),
+        (HO_DROP_UP, "minecraft:dropper[facing=up,triggered=false]"), (HO_CRAFT, "minecraft:crafter[crafting=false,orientation=down_east,triggered=false]")] {
+        marrow.sim_register_block_state(sim, state, name, true, marrow.BLOCK_ENTITY, 3.0, whole)
+    }
+    sim
+}
+
+/// A hopper or its like at `at`, and the block of ours `there` that it pushes into through `face`, or pulls out of.
+@derive(Copy)
+struct HoLine { at: [i32; 3], there: [i32; 3], face: u8, pull: bool, slots: u16 }
+
+fn ho_stand(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, state: u32, at: [i32; 3], slots: u16) {
+    provide { marrow.SimHost(sim) } { ic_host.set_block(0, at[0], at[1], at[2], state) }
+    marrow.sim_add_storage_port(sim, 0, at[0], at[1], at[2], 63, 255, slots.to_u64(), 64)
+}
+
+/// A hopper on top of the block, one that looks east at it from the west, and one below it.
+fn ho_top(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, there: [i32; 3]) -> HoLine {
+    let at: [i32; 3] = [there[0], there[1] + 1, there[2]]
+    ho_stand(sim, HO_DOWN, at, 5)
+    HoLine { at: at, there: there, face: 1, pull: false, slots: 5 }
+}
+
+fn ho_west(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, there: [i32; 3]) -> HoLine {
+    let at: [i32; 3] = [there[0] - 1, there[1], there[2]]
+    ho_stand(sim, HO_EAST, at, 5)
+    HoLine { at: at, there: there, face: 4, pull: false, slots: 5 }
+}
+
+fn ho_under(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, there: [i32; 3]) -> HoLine {
+    let at: [i32; 3] = [there[0], there[1] - 1, there[2]]
+    ho_stand(sim, HO_DOWN, at, 5)
+    HoLine { at: at, there: there, face: 0, pull: true, slots: 5 }
+}
+
+fn ho_item(g: Game, id: str, count: u32) -> ic_host.StackInfo {
+    let known = g.work.t.item(id)
+    assert known != 0
+    ic_host.StackInfo { bits: g.work.t.items.hashes[known.to_u64()], count: count, meta: 0 }
+}
+
+fn ho_fill(l: HoLine, h: ic_host.StackInfo) needs { marrow.WorldWrite } { assert ic_host.storage_put(0, l.at[0], l.at[1], l.at[2], h, false) == h.count }
+
+fn ho_has(g: Game, l: HoLine, id: str) -> u32 needs { marrow.WorldRead } {
+    let n: u32 = 0
+    for s in 0..l.slots {
+        let h = ic_host.storage_get(0, l.at[0], l.at[1], l.at[2], s)
+        if h.count > 0 && g.item_of.lookup(h.bits) == .Some(g.work.t.item(id)) { n += h.count }
+    }
+    n
+}
+
+fn ho_slot(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, at: [i32; 3], k: u16) -> Option<marrow.SimPublishedSlot> { marrow.sim_container_slot_get(sim, 0, at[0], at[1], at[2], k) }
+
+/// One move as the game does it: the first item that a slot takes at this side, or the first one that may be taken.
+fn ho_move(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, g: Game, l: HoLine) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (t, a) = (l.there, l.at)
+    if l.pull {
+        for k in 0..128u16 {
+            let .Some(s) = ho_slot(sim, t, k) else { return false }
+            let one = ic_host.StackInfo { bits: s.item_hash, count: 1, meta: s.meta_id }
+            if s.count == 0 || ic_host.storage_put(0, a[0], a[1], a[2], one, true) == 0 { continue }
+            if marrow.sim_container_hopper_extract(sim, 0, t[0], t[1], t[2], k, l.face, 1).count == 1 { return ic_host.storage_put(0, a[0], a[1], a[2], one, false) == 1 }
+        }
+        return false
+    }
+    for s in 0..l.slots {
+        let h = ic_host.storage_get(0, a[0], a[1], a[2], s)
+        let id = g.item_of.lookup(h.bits) ?? 0
+        if h.count == 0 || id == 0 { continue }
+        for k in 0..128u16 {
+            if ho_slot(sim, t, k) is .None { break }
+            if marrow.sim_container_hopper_insert(sim, 0, t[0], t[1], t[2], k, l.face, g.work.t.items.hashes[id.to_u64()], h.meta, 1, 64) == 1 {
+                assert ic_host.storage_take(0, a[0], a[1], a[2], some_of(h, 1)) == 1
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// So many ticks, in each of which every one of them moves something if it can: far more often than the game.
+fn ho_run(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, ticks: u64, lines: [HoLine]) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _i in 0..ticks {
+        g.tick()
+        for l in lines { let _ = ho_move(sim, g, l) }
+    }
+    g.tick()
+}
+
+/// Several on one thing take turns: each comes to its own within a few ticks.
+fn ho_soon(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, l: HoLine) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _i in 0..6 {
+        if ho_move(sim, g, l) { return true }
+        g.tick()
+    }
+    false
+}
+
+fn ho_stock(g: Game, c: ic_work.Cell, id: str) -> u32 {
+    let n: u32 = 0
+    for i in 0..g.work.slot_count(c) { if g.work.slot(c, i).id == g.work.t.item(id) { n += g.work.slot(c, i).count } }
+    n
+}
+
+test "hoppers bring a machine what its part wants and take only what is finished" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let m = gt_put(mut g, "manual_lathe", 4, 0)
+        let lathe = ic_work.Cell { role: .Machine, idx: m }
+        g.work.machines[m].job = g.work.t.job("shaft") + 1
+        // On its upper block, not where its controller is, and one below.
+        let top = ho_top(sim, [4, 65, 0])
+        let under = ho_under(sim, [4, 64, 0])
+        ho_fill(top, ho_item(g, "minecraft:coal", 3))
+        ho_fill(top, ho_item(g, "steel_ingot", 64))
+        ho_fill(top, ho_item(g, "carbide_insert", 1))
+        // Steel with the price somebody paid for it: a machine could not give that back.
+        ho_fill(top, ic_host.StackInfo { meta: ic_host.marks_write(ic_host.Marks { paid: 40 }) ?? 0, ..ho_item(g, "steel_ingot", 2) })
+        ho_run(sim, mut g, 40, [top, under])
+        assert ho_stock(g, lathe, "steel_ingot") == 8 && ho_has(g, top, "steel_ingot") == 58
+        assert ho_stock(g, lathe, "carbide_insert") == 1 && ho_has(g, top, "carbide_insert") == 0
+        assert ho_stock(g, lathe, "minecraft:coal") == 0 && ho_has(g, top, "minecraft:coal") == 3
+        assert ho_has(g, under, "steel_ingot") == 0 && ho_has(g, under, "carbide_insert") == 0
+        // What is finished keeps its grade.
+        g.work.machines[m].slots[10] = ic_work.Stack { grade: 1, inspected: true, ..ic_work.Stack.of(g.work.t.item("shaft"), 3) }
+        ho_run(sim, mut g, 12, [top, under])
+        assert ho_stock(g, lathe, "shaft") == 0 && ho_has(g, under, "shaft") == 3
+        let got = stack_of(g, ic_host.storage_get(0, under.at[0], under.at[1], under.at[2], 0))
+        assert got.grade == 1 && got.inspected
+    }
+}
+
+test "a smelter and an oil tank take from hoppers and give to them" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let furnace = ic_work.Cell { role: .Smelter, idx: gt_put(mut g, "crucible_furnace", 4, 0) }
+        let high = (g.work.t.machines[g.work.place_of(furnace).kind.to_u64()].h - 1).to_i32()
+        let (top, under) = (ho_top(sim, [4, 64 + high, 0]), ho_under(sim, [4, 64, 0]))
+        ho_fill(top, ho_item(g, "minecraft:coal", 5))
+        ho_fill(top, ho_item(g, "rifle_ammo", 5))
+        g.work.smelters[furnace.idx].slots[4] = ic_work.Stack.of(g.work.t.item("steel_ingot"), 2)
+        let tank = ic_work.Cell { role: .Tank, idx: gt_put(mut g, "storage_tank", 10, 0) }
+        let (into, out) = (ho_top(sim, [10, 64, 0]), ho_under(sim, [10, 64, 0]))
+        ho_fill(into, ho_item(g, "crude_oil_barrel", 6))
+        ho_fill(into, ho_item(g, "jet_fuel_barrel", 6))
+        ho_run(sim, mut g, 40, [top, under])
+        assert ho_has(g, top, "minecraft:coal") == 0 && ho_has(g, top, "rifle_ammo") == 5
+        assert ho_has(g, under, "steel_ingot") == 2 && ho_has(g, under, "minecraft:coal") == 0
+        // One kind of oil only, whichever came first.
+        ho_run(sim, mut g, 20, [into])
+        assert g.work.tanks[tank.idx].amount == 6 && ho_has(g, into, "crude_oil_barrel") == 0 && ho_has(g, into, "jet_fuel_barrel") == 6
+        ho_run(sim, mut g, 20, [out])
+        assert g.work.tanks[tank.idx].amount == 0 && ho_has(g, out, "crude_oil_barrel") == 6
+    }
+}
+
+test "a belt takes from behind, above and the side but not at its front, and gives to a hopper once past the middle" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        // It runs east.
+        let b = gt_put(mut g, "conveyor_belt", 4, 1)
+        let back = ho_west(sim, [4, 64, 0])
+        ho_stand(sim, HO_WEST, [5, 64, 0], 5)
+        let front = HoLine { at: [5, 64, 0], there: [4, 64, 0], face: 5, pull: false, slots: 5 }
+        ho_fill(back, ho_item(g, "minecraft:coal", 1))
+        ho_fill(front, ho_item(g, "rifle_ammo", 5))
+        // It also takes from a hopper behind it and gives to one in front by itself: the coal goes through once, whoever moved it.
+        for _i in 0..100 {
+            assert !ho_move(sim, g, front)
+            let _ = ho_move(sim, g, back)
+            g.tick()
+        }
+        assert ho_has(g, back, "minecraft:coal") == 0 && ho_has(g, front, "minecraft:coal") == 1 && ho_has(g, front, "rifle_ammo") == 5 && g.work.belts[b].items.is_empty()
+        assert belt_start(1, 4) == .Some(0.0) && belt_start(1, 5) == .None && belt_start(1, 1) == .Some(ic_work.FROM_SIDE) && belt_start(1, 2) == .Some(ic_work.FROM_SIDE)
+        let top = ho_top(sim, [4, 64, 0])
+        ho_fill(top, ho_item(g, "minecraft:coal", 1))
+        g.hoppers_look(ic_host.Event { player_id: 1, x: 4, y: 65, z: 0, ..ic_host.event() })
+        assert ho_soon(sim, mut g, top)
+        g.hoppers_book()
+        assert g.work.belts[b].items.len() == 1 && g.work.belts[b].items[0].at == ic_work.FROM_SIDE
+        g.work.belts[b].items.clear()
+        g.work.belts[b].lay(ic_work.Stack.of(g.work.t.item("steel_ingot"), 1), 0.0)
+        let under = ho_under(sim, [4, 64, 0])
+        g.hoppers_look(ic_host.Event { player_id: 1, x: 4, y: 63, z: 0, ..ic_host.event() })
+        for _i in 0..4 {
+            g.tick()
+            assert g.work.belts[b].items[0].at < 0.5 && !ho_move(sim, g, under)
+        }
+        for _i in 0..5 { g.tick() }
+        assert g.work.belts[b].items[0].at >= 0.5 && ho_move(sim, g, under)
+        g.tick()
+        assert g.work.belts[b].items.is_empty() && ho_has(g, under, "steel_ingot") == 1
+        // A dropper that looks elsewhere brings nothing.
+        ho_stand(sim, HO_DROP_UP, [4, 65, 0], 9)
+        for _i in 0..60 { g.tick() }
+        assert !ho_move(sim, g, HoLine { at: [4, 65, 0], there: [4, 64, 0], face: 1, pull: false, slots: 9 })
+    }
+}
+
+test "a graded part goes into a crate with its grade, and one with its price on stays in the hopper" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let crate = ic_work.Cell { role: .Store, idx: gt_put(mut g, "ship_crate", 4, 0) }
+        let top = ho_top(sim, [4, 64, 0])
+        ho_fill(top, ic_host.StackInfo { meta: ic_host.marks_write(ic_host.Marks { grade: 1, paid: 40 }) ?? 0, ..ho_item(g, "shaft", 3) })
+        ho_fill(top, ic_host.StackInfo { meta: ic_host.stack_meta_write(1, true, 0), ..ho_item(g, "shaft", 2) })
+        ho_run(sim, mut g, 30, [top])
+        assert ho_stock(g, crate, "shaft") == 2 && ho_has(g, top, "shaft") == 3
+        assert g.work.slot(crate, 0).grade == 1 && g.work.slot(crate, 0).inspected
+    }
+}
+
+test "several hoppers at once never bring more than fits nor take more than there is" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let coal = g.work.t.item("minecraft:coal")
+        let bin = ic_work.Cell { role: .Store, idx: gt_put(mut g, "part_bin", 4, 0) }
+        for s in 0..54u64 { g.work.set_slot(bin, s, ic_work.Stack.of(coal, 64)) }
+        let (top, west) = (ho_top(sim, [4, 64, 0]), ho_west(sim, [4, 64, 0]))
+        ho_fill(top, ho_item(g, "minecraft:coal", 40))
+        ho_fill(west, ho_item(g, "minecraft:coal", 40))
+        ho_fill(west, ho_item(g, "steel_ingot", 40))
+        ho_run(sim, mut g, 20, [top, west])
+        assert ho_has(g, top, "minecraft:coal") == 40 && ho_has(g, west, "minecraft:coal") == 40 && ho_has(g, west, "steel_ingot") == 40
+        // Room for one more, then one empty slot that both want.
+        g.work.set_slot(bin, 7, ic_work.Stack.of(coal, 63))
+        ho_run(sim, mut g, 20, [top, west])
+        assert ho_stock(g, bin, "minecraft:coal") == 54 * 64 && ho_has(g, top, "minecraft:coal") + ho_has(g, west, "minecraft:coal") == 79
+        g.work.set_slot(bin, 7, ic_work.Stack.empty())
+        ho_run(sim, mut g, 200, [top, west])
+        let (black, steel) = (ho_stock(g, bin, "minecraft:coal") - 53 * 64, ho_stock(g, bin, "steel_ingot"))
+        assert (black == 0) != (steel == 0) && black + ho_has(g, top, "minecraft:coal") + ho_has(g, west, "minecraft:coal") == 79 && steel + ho_has(g, west, "steel_ingot") == 40
+        // Two blocks of one workbench with a hopper below each.
+        let bench = ic_work.Cell { role: .Store, idx: gt_put(mut g, "storage_workbench", 12, 0) }
+        let cells = ic_work.cells(g.work.t.machines[g.work.place_of(bench).kind.to_u64()], gt_at(12), 0)
+        assert cells.len() == 2
+        let pulls: Vec<HoLine> = []
+        for p in cells { pulls.push(ho_under(sim, [p.x.to_i32(), p.y.to_i32(), p.z.to_i32()])) }
+        for n in [1u32, 2, 9] {
+            let before = ho_has(g, pulls[0], "shaft") + ho_has(g, pulls[1], "shaft")
+            g.work.set_slot(bench, 30, ic_work.Stack.of(g.work.t.item("shaft"), n))
+            ho_run(sim, mut g, 24, pulls)
+            assert ho_stock(g, bench, "shaft") == 0 && ho_has(g, pulls[0], "shaft") + ho_has(g, pulls[1], "shaft") - before == n
+        }
+        assert ho_has(g, pulls[0], "shaft") > 0 && ho_has(g, pulls[1], "shaft") > 0
+    }
+}
+
+test "what our own step takes is not there for a hopper any more, and a click counts what a hopper brought" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let bin = ic_work.Cell { role: .Store, idx: gt_put(mut g, "ship_crate", 4, 0) }
+        let under = ho_under(sim, [4, 64, 0])
+        g.work.set_slot(bin, 5, ic_work.Stack.of(g.work.t.item("steel_ingot"), 1))
+        for _i in 0..12 { g.tick() }
+        assert ho_slot(sim, [4, 64, 0], 0) is .Some(s) && s.count == 1
+        // A belt behind it takes the last piece in the same tick that would have shown it again.
+        g.work.set_slot(bin, 5, ic_work.Stack.empty())
+        g.hoppers_show()
+        assert !ho_move(sim, g, under) && ho_has(g, under, "steel_ingot") == 0
+        g.work.set_slot(bin, 5, ic_work.Stack.of(g.work.t.item("steel_ingot"), 2))
+        g.hoppers_show()
+        assert ho_move(sim, g, under)
+        assert ho_stock(g, bin, "steel_ingot") == 2
+        g.hoppers_book()
+        assert ho_stock(g, bin, "steel_ingot") == 1
+    }
+}
+
+/// A game in the box the hooks take it out of, with a crate at x 4, a hopper on it and one below.
+fn ho_hooked(mut g: Game) needs { marrow.Core, marrow.Data, marrow.Assets, marrow.Files, marrow.Save, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let crate = ic_work.Cell { role: .Store, idx: gt_put(mut g, "ship_crate", 4, 0) }
+    g.work.set_slot(crate, 0, ic_work.Stack.of(g.work.t.item("steel_ingot"), 10))
+    on_init()
+    let _ = ic_host.save_blob(save_key(.Work), area_save(g, .Work))
+    on_world_load()
+}
+
+/// The steel and the coal in the crate, as the world would be loaded again.
+fn ho_saved() -> (u32, u32) needs { marrow.WorldRead, marrow.Save } {
+    let h = Game.new()
+    let .Data(d) = read_file(save_key(.Work)) else { assert false; return (0, 0) }
+    assert (try area_load(mut h, .Work, d.clone())) is .Ok(_)
+    let c = ic_work.Cell { role: .Store, idx: 0 }
+    (ho_stock(h, c, "steel_ingot"), ho_stock(h, c, "minecraft:coal"))
+}
+
+test "what hoppers moved since the last tick is in the save, in what a broken crate drops, and there after the mod was loaded again" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let g = Game.new()
+        let (top, under) = (ho_top(sim, [4, 64, 0]), ho_under(sim, [4, 64, 0]))
+        ho_fill(top, ho_item(g, "minecraft:coal", 9))
+        ho_hooked(mut g)
+        g.item_of = items_by_hash(g.work.t)
+        for _i in 0..12 { let _ = on_server_tick() }
+        assert ho_move(sim, g, top) && ho_move(sim, g, under)
+        on_world_save()
+        assert ho_saved() == (9, 1)
+        // The mod goes away with two moves unbooked, comes back with the save from before them, and books them then.
+        let _ = on_server_tick()
+        assert ho_move(sim, g, top) && ho_move(sim, g, under)
+        let _ = marrow.sim_container_unload_owner(sim, marrow.published_owner_key_for_slot(0))
+        assert !ho_move(sim, g, top)
+        on_world_load()
+        for _i in 0..12 { let _ = on_server_tick() }
+        on_world_save()
+        assert ho_saved() == (8, 2)
+        // The chunk was away for a moment: within two seconds hoppers find the crate again.
+        let _ = marrow.sim_container_evict_chunk(sim, 0, 0, 0)
+        assert !ho_move(sim, g, top)
+        for _i in 0..44 { let _ = on_server_tick() }
+        assert ho_move(sim, g, top)
+        let _ = on_server_tick()
+        // Broken with one move each way unbooked.
+        assert ho_move(sim, g, top) && ho_move(sim, g, under)
+        let _ = marrow.sim_container_evict_pos(sim, 0, 4, 64, 0)
+        let had = fx_dropped(sim)
+        marrow.sim_set_event_context(sim, marrow.EventContext { x: 4, y: 64, z: 0, player_id: 1, block_hash: our(SHIP_CRATE), ..marrow.event_context_empty() })
+        assert on_block_break()
+        assert fx_dropped(sim) - had == 2 && ho_has(g, under, "steel_ingot") == 3 && ho_has(g, top, "minecraft:coal") == 5
+        on_shutdown()
+    }
+}
+
+test "hoppers and belts bring a sentry its own ammunition and nobody takes it out" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        g.place(ic_host.broken_event(0, [4, 64, 0], "indcomplex:sentry_light", 1))
+        assert g.combat.posts.all.len() == 1
+        let (top, under) = (ho_top(sim, [4, 64, 0]), ho_under(sim, [4, 64, 0]))
+        ho_fill(top, ho_item(g, "rifle_ammo", 30))
+        ho_fill(top, ho_item(g, "ammo_762_box", 5))
+        ho_run(sim, mut g, 80, [top, under])
+        assert g.combat.posts.all[0].s.rounds(g.combat.rules.t) == 30
+        assert ho_has(g, top, "rifle_ammo") == 0 && ho_has(g, top, "ammo_762_box") == 5 && ho_has(g, under, "rifle_ammo") == 0
+        // Where nothing stands a belt lets things fall.
+        ic_host.set_block(0, 4, 64, 0, STONE)
+        let b = gt_put(mut g, "conveyor_belt", 3, 1)
+        g.work.belts[b].lay(ic_work.Stack.of(g.work.t.item("rifle_ammo"), 4), 0.0)
+        for _i in 0..40 { g.tick() }
+        assert g.combat.posts.all[0].s.rounds(g.combat.rules.t) == 34 && g.work.belts[b].items.is_empty()
+        g.work.belts[b].lay(ic_work.Stack.of(g.work.t.item("ammo_762_box"), 4), 0.0)
+        for _i in 0..40 { g.tick() }
+        assert g.work.belts[b].items.len() == 1 && g.work.belts[b].items[0].stack.count == 4
+    }
+}
+
+test "belts and hoppers fill an ammo dump, and keep what is no ammo" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        // Where nothing stands a belt lets things fall.
+        ic_host.set_block(0, 4, 64, 0, STONE)
+        g.place(ic_host.broken_event(0, [4, 64, 0], "indcomplex:ammo_dump", 1))
+        assert g.camp.war.book.dumps.len() == 1
+        let (top, under) = (ho_top(sim, [4, 64, 0]), ho_under(sim, [4, 64, 0]))
+        ho_fill(top, ho_item(g, "steel_ingot", 2))
+        ho_fill(top, ho_item(g, "pistol_ammo", 3))
+        let (good, other) = (gt_put(mut g, "conveyor_belt", 3, 1), gt_put(mut g, "conveyor_belt", 5, 3))
+        g.work.belts[good].lay(ic_work.Stack.of(g.work.t.item("rifle_ammo"), 4), 0.0)
+        g.work.belts[other].lay(ic_work.Stack.of(g.work.t.item("steel_ingot"), 4), 0.0)
+        ho_run(sim, mut g, 80, [top, under])
+        assert g.camp.war.book.dumps[0].has("rifle_ammo") == 4 && g.camp.war.book.dumps[0].has("pistol_ammo") == 3 && g.camp.war.book.dumps[0].total() == 7
+        assert g.work.belts[good].items.is_empty() && g.work.belts[other].items.len() == 1
+        assert ho_has(g, top, "steel_ingot") == 2 && ho_has(g, top, "pistol_ammo") == 0 && ho_has(g, under, "pistol_ammo") == 0
+        // Room for two more.
+        assert g.camp.war.book.dumps[0].put("rifle_ammo", 30000) == ic_war.DUMP_ROOM - 7
+        assert g.camp.war.book.dumps[0].take("rifle_ammo", 2) == 2
+        ho_fill(top, ho_item(g, "pistol_ammo", 5))
+        ho_run(sim, mut g, 40, [top, under])
+        assert g.camp.war.book.dumps[0].total() == ic_war.DUMP_ROOM && ho_has(g, top, "pistol_ammo") == 3
+    }
+}
+
+test "an export dock takes from a hopper what its owner's contract still wants" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        g.tick()
+        let key = g.trade.account(1)
+        g.trade.market.open_order(ic_market.Contract { id: 90001, kind: 3, state: 1, qty: 20, min_grade: -1, item: "steel_ingot", issuer: "bluewater_shipping", budget: 900,
+            deliver_by: 200000, winner: key, winner_name: "P", win_bid: 800 })
+        g.work.dock_owned(0, gt_at(4), key)
+        let (top, west) = (ho_top(sim, [4, 64, 0]), ho_west(sim, [4, 64, 0]))
+        ho_fill(top, ho_item(g, "steel_ingot", 15))
+        ho_fill(top, ho_item(g, "rifle_ammo", 5))
+        ho_fill(west, ho_item(g, "steel_ingot", 15))
+        ho_run(sim, mut g, 400, [top, west])
+        assert ho_has(g, top, "steel_ingot") + ho_has(g, west, "steel_ingot") == 10 && ho_has(g, top, "rifle_ammo") == 5
+        let at = g.trade.market.contract_at(90001)
+        assert at >= 0 && g.trade.market.board.contracts[at.to_u64()].delivered == 20
+    }
+}
+
+test "a hopper fills the rack of a claim desk with packs and tools, worn ones too, and one below empties it" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_mines()
+        let _ = es_plot(mut g)
+        // The game tells of all its items at the start, the simulator has none.
+        g.work.t.learn("minecraft:diamond_pickaxe", 1)
+        g.item_of = items_by_hash(g.work.t)
+        let at = g.grid.mines.t.pads[0].desk()
+        let there: [i32; 3] = [at.x.to_i32(), at.y.to_i32(), at.z.to_i32()]
+        marrow.sim_set_chunk_loaded(sim, 0, there[0] >> 4, there[2] >> 4, true)
+        en_go(1, at)
+        // By hand first: a pickaxe no market has goes in and comes out as worn as it was.
+        assert ic_host.set_player_stack_meta(1, 30, item_bits("minecraft:netherite_pickaxe")[0], 1, ic_host.meta_with(0, ITEM_WEAR, 5))
+        assert g.open(1, View { area: .Energy, kind: PLOT, id: 0, x: there[0], y: there[1], z: there[2] }) && gt_seen(g, 1).widgets.any({ q => q is .Button { label, .. } && label == "Put in 1 Netherite Pickaxe" })
+        let _ = tt_click(mut g, 1, ic_energy.RACK_PUT, 30, 0, "")
+        assert g.grid.mines.plots[0].tools.len() == 1 && g.grid.mines.plots[0].tools[0].worn == 5 && tt_count(g, 1, "minecraft:netherite_pickaxe") == 0
+        let _ = tt_click(mut g, 1, ic_energy.RACK_TAKE, 0, 0, "")
+        assert g.grid.mines.plots[0].tools.is_empty() && es_worn(g, "minecraft:netherite_pickaxe") == 5
+        let top = ho_top(sim, there)
+        ho_fill(top, ho_item(g, ic_energy.PACK, 3))
+        ho_fill(top, ho_item(g, "steel_ingot", 2))
+        ho_fill(top, ic_host.StackInfo { meta: ic_host.meta_with(0, ITEM_WEAR, 7), ..ho_item(g, "minecraft:diamond_pickaxe", 1) })
+        ho_run(sim, mut g, 80, [top])
+        assert g.grid.mines.plots[0].packs == 3 && g.grid.mines.plots[0].tools.len() == 1 && g.grid.mines.plots[0].tools[0].worn == 7 && ho_has(g, top, "steel_ingot") == 2
+        let under = ho_under(sim, there)
+        ho_run(sim, mut g, 80, [under])
+        assert g.grid.mines.plots[0].packs == 0 && g.grid.mines.plots[0].tools.is_empty() && ho_has(g, under, ic_energy.PACK) == 3 && ho_has(g, under, "minecraft:diamond_pickaxe") == 1
+        assert (ic_host.item_word(ic_host.storage_get(0, under.at[0], under.at[1], under.at[2], 0).meta, ITEM_WEAR) ?? 0) == 7
+    }
+}
+
+test "a crafter lays down whole stacks where they are wanted" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let bin = ic_work.Cell { role: .Store, idx: gt_put(mut g, "part_bin", 4, 0) }
+        let m = gt_put(mut g, "manual_lathe", 10, 0)
+        g.work.machines[m].job = g.work.t.job("shaft") + 1
+        ho_stand(sim, HO_CRAFT, [4, 65, 0], 9)
+        ho_stand(sim, HO_CRAFT, [10, 66, 0], 9)
+        for _i in 0..12 { g.tick() }
+        let (steel, coal) = (ho_item(g, "steel_ingot", 1).bits, ho_item(g, "minecraft:coal", 1).bits)
+        assert marrow.sim_container_hopper_insert(sim, 0, 4, 64, 0, 0, 1, coal, 0, 40, 64) == 40 && marrow.sim_container_hopper_insert(sim, 0, 4, 64, 0, 1, 1, steel, 0, 9, 64) == 9
+        assert marrow.sim_container_hopper_insert(sim, 0, 10, 65, 0, 0, 1, coal, 0, 4, 64) == 0 && marrow.sim_container_hopper_insert(sim, 0, 10, 65, 0, 0, 1, steel, 0, 4, 64) == 4
+        g.tick()
+        assert ho_stock(g, bin, "minecraft:coal") == 40 && ho_stock(g, bin, "steel_ingot") == 9
+        assert g.work.machines[m].slots[0].count == 4
+        for s in 0..54u64 { g.work.set_slot(bin, s, ic_work.Stack.of(g.work.t.item("minecraft:coal"), if s == 3 { 60 } else { 64 })) }
+        g.tick()
+        assert marrow.sim_container_hopper_insert(sim, 0, 4, 64, 0, 0, 1, steel, 0, 9, 64) == 0 && marrow.sim_container_hopper_insert(sim, 0, 4, 64, 0, 0, 1, coal, 0, 9, 64) == 4
+        g.tick()
+        assert ho_stock(g, bin, "minecraft:coal") == 54 * 64
+    }
+}
+
+test "5000 machines without a hopper show the game nothing, and hoppers with nothing to move allocate nothing" {
+    let sim = ho_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..2352 { g.tick() }
+        let crate = ic_work.Cell { role: .Store, idx: gt_put(mut g, "ship_crate", 4, 0) }
+        g.work.set_slot(crate, 0, ic_work.Stack.of(g.work.t.item("steel_ingot"), 10))
+        let bin = gt_put(mut g, "part_bin", 8, 0)
+        for s in 0..54u64 { g.work.containers[bin].items[s] = ic_work.Stack.of(g.work.t.item("minecraft:coal"), 64) }
+        let (top, under) = (ho_top(sim, [8, 64, 0]), ho_under(sim, [4, 64, 0]))
+        ho_fill(top, ho_item(g, "steel_ingot", 64))
+        for i in 0..5000 { let _ = gt_put(mut g, "manual_lathe", 1000 + i.to_i64() * 3, 0) }
+        for _i in 0..60 { g.tick() }
+        assert g.hoppers.hatches.len() == 2 && ho_slot(sim, [4, 64, 0], 0) is .Some(_) && ho_slot(sim, [8, 64, 0], 0) is .Some(_)
+        for _i in 0..40 { gt_budget_tick(mut g) }
+        assert ho_has(g, top, "steel_ingot") == 64 && ho_has(g, under, "steel_ingot") == 0
+    }
+}

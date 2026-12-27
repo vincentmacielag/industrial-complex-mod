@@ -1,0 +1,154 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What a click on somebody behind a counter opens. Goods, prices and land belong to other areas, whose pages are opened
+// here; the Machinists Hall and the gun licence are this area's own.
+
+pub const KIND_HALL: u32 = 2
+pub const KIND_LICENCE: u32 = 3
+
+/// Companies with a talk of their own that no area has yet; until then their people only chat.
+const CHATTERS: [str; 2] = ["plant_desk", "plant_staff"]
+const CASHIER_BLOCKS: i64 = 8
+
+/// `.Some` is a view for the caller to open; a company's counter opens itself.
+fn staff_click(mut g: Game, player: u32, row: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let man = g.folk.people.t.towns.rows[row].clone()
+    // guards of a place do not talk
+    if man.guard { return .None }
+    let c = man.company
+    if man.trader {
+        // soldiers in the original, who serve at any hour
+        let served = match man.group {
+            "stall" => stall_counter(mut g, player, c, man.goods),
+            "shop" => clerk_counter(mut g, player, c),
+            _ => nation_desk(mut g, player, c, man.at.dim, man.at.x, man.at.y, man.at.z),
+        }
+        if !served { staff_chat(g, player, man, row) }
+        return .None
+    }
+    if man.counter {
+        // the original asks no hours here, only whether the player is wanted, which the counter does itself
+        if !clerk_counter(mut g, player, c) { staff_chat(g, player, man, row) }
+        return .None
+    }
+    // whoever stands beside a ticket counter sells what it sells, at any hour
+    if c == "port_authority" && open_tickets(mut g, player, man.at.dim, man.at.x, man.at.y, man.at.z) { return .None }
+    if c == "ironclad_security" {
+        // at any hour, from whoever stands there
+        ironclad_counter(mut g, player)
+        return .None
+    }
+    let hall = c == "machinist_union"
+    let realty = c == "cornerstone_realty"
+    let guns = c == "stores_guns" || c == "stores_hunt"
+    let nation = g.lands.t.nations.row(c) is .Some(_)
+    let listed = g.trade.market.co_index(c) >= 0
+    let chats = false
+    for who in CHATTERS { if who == c { chats = true } }
+    if chats || !(hall || realty || guns || nation || listed || c == "golden_spindle") {
+        staff_chat(g, player, man, row)
+        return .None
+    }
+    let key = g.trade.account(player)
+    if key == 0 { return .None }
+    let time = g.folk.town.day_time
+    if !guns && !ic_people.company_open(g.folk.people.t, c, time, false) {
+        say_closed(g, player, ic_people.display_name(g.folk.people.t, c))
+        return .None
+    }
+    let at = man.at
+    let here = View { area: .People, dim: at.dim, x: at.x, y: at.y, z: at.z }
+    if hall { return .Some(View { kind: KIND_HALL, ..here }) }
+    if guns { return gun_counter(mut g, player, key, here) }
+    if realty {
+        if !g.has_towns() { return .None }
+        let i = g.realty.office(player, at.x.to_i64(), at.z.to_i64())
+        g.realty.offices[i].page = .None
+        return .Some(View { area: .Site, ..here })
+    }
+    if nation {
+        let _ = nation_desk(mut g, player, c, at.dim, at.x, at.y, at.z)
+        return .None
+    }
+    if c == "golden_spindle" {
+        let cage = cashier_near(g, at)
+        if cage is .None { let _ = ic_host.tell(player, "Please use a cashier window to buy chips or cash out.") }
+        return cage
+    }
+    if c == "industrial_bank" { return .Some(View { area: .Market, kind: ic_market.APP_MARKET, tab: ic_market.TAB_BANK, ..here }) }
+    if !clerk_counter(mut g, player, c) { staff_chat(g, player, man, row) }
+    .None
+}
+
+fn say_closed(g: Game, player: u32, who: str) needs { marrow.WorldWrite } {
+    let opens = ic_people.opens_at(g.folk.people.t)
+    let _ = ic_host.tell(player, "$who: Closed - opens at $opens (it is ${ic_core.clock(ic_core.tod(g.folk.town.day_time))}).")
+    let _ = ic_host.hint(player, "Closed - opens at $opens")
+}
+
+fn staff_chat(g: Game, player: u32, man: ic_people.Townsman, row: u64) needs { marrow.WorldWrite } {
+    let name = if man.name == "" { "Clerk" } else { man.name.clone() }
+    let _ = ic_host.tell(player, "$name: \"${ic_people.worker_small_talk(g.folk.people.t, man.role, row.to_i64() * 8)}\"")
+}
+
+/// A croupier's window: the page of the cashier's block beside them.
+fn cashier_near(g: Game, at: ic_people.Block) -> Option<View> {
+    for p in g.lands.realm.casino.places {
+        if p.kind != "cashier" || p.dim != at.dim { continue }
+        if (p.x - at.x.to_i64()).abs() > CASHIER_BLOCKS || (p.z - at.z.to_i64()).abs() > CASHIER_BLOCKS || (p.y - at.y.to_i64()).abs() > 3 { continue }
+        return .Some(View { area: .Realm, kind: REALM_GAME, id: p.id.to_i64(), dim: p.dim, x: p.x.to_i32(), y: p.y.to_i32(), z: p.z.to_i32() })
+    }
+    .None
+}
+
+// ---- guns ----
+
+/// The nation whose law counts where the counter stands, the law, and what it thinks of the player.
+fn gun_law_at(g: Game, key: u64, at: View) -> (str, str, i64) {
+    let nation = g.lands.realm.territory_at(g.lands.t, at.x.to_i64(), at.z.to_i64(), 0, 0, false)
+    if nation == "" { return ("", "OPEN", 0) }
+    (nation, ic_realm.policy_of(g.lands.t, nation).gun_law, g.lands.realm.standing(g.lands.t, key, nation))
+}
+
+fn gun_counter(mut g: Game, player: u32, key: u64, at: View) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (nation, law, standing) = gun_law_at(g, key, at)
+    let time = g.folk.town.day_time
+    let flags = ic_people.GunFlags { wanted: g.lands.realm.stars(key) > 0, shop_open: ic_people.company_open(g.folk.people.t, "stores_guns", time, false) }
+    let out = ic_people.store_gun_service(g.folk.people.t, g.trade.market, key, nation, law, standing, flags, time)
+    if out.open_market != "" {
+        if out.chat != "" { let _ = ic_host.tell(player, out.chat) }
+        let _ = clerk_counter(mut g, player, out.open_market)
+        return .None
+    }
+    // the clerk has a licence to sell: that is a page here, not a line to click in the chat
+    if flags.shop_open && !flags.wanted && law == "LICENSED" && standing > -60 { return .Some(View { kind: KIND_LICENCE, ..at }) }
+    let _ = ic_host.tell(player, out.chat)
+    let _ = ic_host.hint(player, out.actionbar)
+    .None
+}
+
+fn licence_page(mut g: Game, key: u64, v: View) -> ic_ui.Page {
+    let (nation, _law, _standing) = gun_law_at(g, key, v)
+    let nice = ic_people.nice_nation(nation)
+    ic_people.page_licence(g.folk.people.t, nice, g.trade.market.store_licence(key, nation))
+}
+
+fn licence_act(mut g: Game, key: u64, v: View) -> str {
+    let (nation, law, standing) = gun_law_at(g, key, v)
+    let flags = ic_people.LicenceFlags { wanted: g.lands.realm.stars(key) > 0, near_shop: true }
+    ic_people.store_buy_licence(g.folk.people.t, mut g.trade.market, key, nation, law, standing, flags, g.folk.day).chat
+}
+
+// ---- the Machinists Hall ----
+
+/// Sells the contract, for the first day's wage; the clipboard comes last on the list.
+fn hall_act(mut g: Game, player: u32, key: u64, which: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if which < 0 || which > CONTRACT_ROLES.len().to_i64() { return "" }
+    let clip = which == CONTRACT_ROLES.len().to_i64()
+    let role = if clip { "clipboard" } else { CONTRACT_ROLES[which.to_u64()] }
+    let fee = if clip { ic_people.CLIPBOARD_PRICE } else { ic_people.worker_wage(g.folk.people.t, role) }
+    if !g.trade.market.charge(key, fee, "Hall fee: $role", g.folk.day) { return "You can't afford ${ic_core.money(fee)}." }
+    let item = if clip { "task_clipboard" } else { "${role}_contract" }
+    g.trade.give(player, ic_market.Gift { item: item, count: 1, piece: ic_market.Piece {} })
+    "${if clip { "Task clipboard" } else { "${ic_people.title_case(role)} contract" }} purchased for ${ic_core.money(fee)}."
+}

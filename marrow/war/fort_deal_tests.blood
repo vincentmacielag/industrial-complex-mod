@@ -1,0 +1,99 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Orders for forts in a small world of its own: grass up to 63, and what a crew has put on it.
+
+priv fn seen_in(world: Map<i64, str>, q: Spot, state: str) -> Seen {
+    let now = world.lookup(spot_key(q)) ?? (if q.y > 63 { FORT_AIR.clone() } else { "minecraft:dirt" })
+    Seen { air: now == FORT_AIR, same: now == state, block: ic_site.state_name(now) == ic_site.state_name(state), clear: now == FORT_AIR || now == "minecraft:dirt" }
+}
+
+/// Pays for the deal and lets the crew finish it.
+priv fn build_it(mut w: War, mut world: Map<i64, str>, deal: FortDeal) {
+    for q in deal.down { world.insert(spot_key(q), FORT_AIR.clone()) }
+    for (q, state) in deal.restore { world.insert(spot_key(q), state.clone()) }
+    w.fort_start(deal, "")
+    let .Some(o) = w.fort_running(ANN) else { return }
+    while w.book.forts[o].state == .Building {
+        let i = w.book.forts[o].next
+        for _ in 0..w.book.forts[o].due() {
+            let n = w.book.forts[o].items[i].placed
+            world.insert(spot_key(w.book.forts[o].items[i].spots[n]), w.book.forts[o].palette[w.book.forts[o].items[i].states[n].to_u64()].clone())
+            w.book.forts[o].items[i].placed += 1
+        }
+        if w.book.forts[o].ticked() { w.fort_stands(o, i) }
+    }
+}
+
+priv fn nobody(_i: FortWork) -> str { "" }
+
+test "oracle: the builders ask the original's prices" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let t = ic_core.Table.parse(data("oracle/fort_prices.tsv"))
+        let names = ["NONE", "WALL", "VEHICLE_GATE", "CHECKPOINT", "CORNER_TOWER", "WATCHTOWER", "GUN", "FLOODLIGHT", "CAMERA", "BUNKER", "COMMAND_POST", "AMMO_DUMP", "BARRACKS"]
+        for r in 0..t.len() {
+            let w: FortWall = match t.text(r, 1).to_owned() { "fence" => .Fence, "twall" => .Twall, _ => .Hesco }
+            let k = Pick { piece: PIECES[named(names, t.text(r, 0).to_owned())], cell: Cell { x: 0, z: 0 }, wall: w, tier: t.int(r, 2) }
+            // what goes inside only has its price there
+            if t.int(r, 3) == 1 && (k.piece == .Bunker || k.piece == .CommandPost || k.piece == .AmmoDump || k.piece == .Barracks) { continue }
+            assert "$r ${s.w.t.fort_prices.of(k, t.int(r, 3) == 1)}" == "$r ${t.text(r, 4)}"
+        }
+    }
+}
+
+test "a fort is ordered, built, changed in one place and paid back by half" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        assert s.w.t.forts.whole()
+        let world: Map<i64, str> = Map.new()
+        let l = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        let picks = l.level(1, 40.0, 60.0)
+        let deal = s.w.fort_deal(l, picks, ANN, { i => nobody(i) }, { q, state => seen_in(world, q, state) })
+        assert deal.why == "" && deal.order is .Some(_)
+        let .Some(order) = deal.order else { return }
+        assert deal.notes.is_empty() && order.items.len() == picks.len() && deal.total() == l.total(picks, s.w.t.fort_prices).0 && deal.down.is_empty()
+        build_it(mut s.w, mut world, deal)
+        assert s.w.book.forts[0].state == .Done && s.w.book.posts.len() == 1 && s.w.book.dumps.is_empty()
+        // Four gun pits, and a place for a gun on each of the three corner towers.
+        assert s.w.fort_marks(ANN, "gun").len() == 7
+        // Everything stands as planned: a second order of the same has nothing to do.
+        let again = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        assert again.gaps() == "" && again.level(1, 40.0, 60.0).is_empty()
+        // One stretch of wall becomes a gate. Half the old wall is paid back, the neighbours stay whole.
+        let plain_wall = s.w.book.forts[0].items.find({ i => i.piece == .Wall && i.number > 0 && i.from == back(i.to) }) ?? s.w.book.forts[0].items[0].clone()
+        let gate = Pick { piece: .VehicleGate, cell: plain_wall.cell, wall: .Twall, tier: 1 }
+        let change = s.w.fort_deal(again, [gate], ANN, { i => nobody(i) }, { q, state => seen_in(world, q, state) })
+        assert change.why == "" && change.price == s.w.t.fort_prices.of(gate, true) && change.credit == plain_wall.price / 2 && change.down.len() > 0
+        let before = world.len()
+        build_it(mut s.w, mut world, change)
+        assert s.w.book.forts.len() == 2 && s.w.book.forts[1].items[0].gate.len() > 0 && world.len() >= before
+        // Taking it down needs no crew, and leaves a gap.
+        let last = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        let gone = s.w.fort_deal(last, [Pick { piece: .Nothing, ..gate }], ANN, { i => nobody(i) }, { q, state => seen_in(world, q, state) })
+        assert gone.why == "" && gone.order is .None && gone.total() == 0 - s.w.t.fort_prices.of(gate, true) / 2
+        build_it(mut s.w, mut world, gone)
+        assert s.w.book.forts.len() == 1 && s.w.fort_land(fort_lots(), 0, ANN, plain()).gaps() == "Ring open at spot ${plain_wall.number}."
+    }
+}
+
+test "a crew leaves alone what somebody put there by hand, a full dump, and land where another crew works" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let world: Map<i64, str> = Map.new()
+        let l = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        world.insert(spot_key(Spot { x: 10, y: 65, z: 4 }), "minecraft:oak_planks")
+        let wall = pick(.Wall, 1, 0)
+        let no = s.w.fort_deal(l, [wall], ANN, { i => nobody(i) }, { q, state => seen_in(world, q, state) })
+        assert no.order is .None && no.why == "Blocks placed by hand are here (at 10, 65, 4); clear them first."
+        world = Map.new()
+        assert s.w.fort_deal(l, [], ANN, { i => nobody(i) }, { q, state => seen_in(world, q, state) }).why == "Choose something for at least one spot."
+        let dump = s.w.fort_deal(l, [pick(.AmmoDump, 2, 2)], ANN, { i => nobody(i) }, { q, state => seen_in(world, q, state) })
+        s.w.fort_start(dump, "")
+        assert s.w.fort_deal(l, [wall], ANN, { i => nobody(i) }, { q, state => seen_in(world, q, state) }).why == "A crew is still building here. Cancel that order first."
+        assert s.w.fort_deal(l, [wall], BOB, { i => nobody(i) }, { q, state => seen_in(world, q, state) }).why == "A crew is still building here. Cancel that order first."
+        build_it(mut s.w, mut world, FortDeal {})
+        let there = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        let full = s.w.fort_deal(there, [pick(.Nothing, 2, 2)], ANN, { _i => "Empty the ammo dump first." }, { q, state => seen_in(world, q, state) })
+        assert full.why == "Nothing: Empty the ammo dump first." && s.w.book.dumps.len() == 1
+    }
+}

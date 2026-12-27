@@ -1,0 +1,437 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(bind.Pack)
+pub struct Shop {
+    pub id: u64
+    pub owner: u64
+    pub owner_name: str
+    pub biz: str
+    pub custom_name: str
+    pub open: bool
+    pub sign_name: str
+    pub sign_color: i64
+    pub total_sales: i64
+    pub npc_day: i64
+    pub npc_today: i64
+}
+
+@derive(bind.Pack)
+pub struct ShopItem {
+    pub id: u64, pub shop: u64, pub item: str, pub stock: i64, pub price: i64, pub piece: Piece
+}
+
+@derive(bind.Pack)
+pub struct Sale { pub shop: u64, pub line: str }
+
+@derive(Copy, bind.Pack)
+pub struct Served { pub owner: u64, pub day: i64, pub n: i64 }
+
+@derive(bind.Pack)
+pub struct ShopState {
+    pub next_id: u64
+    pub next_item: u64
+    pub shops: Vec<Shop>
+    pub items: Vec<ShopItem>
+    pub sales: Vec<Sale>
+    pub served: Vec<Served>
+}
+
+pub fn ShopState.new() -> ShopState { ShopState { next_id: 1, next_item: 1, shops: [], items: [], sales: [], served: [] } }
+
+pub fn Market.shop_at(market: Market, shop_id: u64) -> i64 {
+    for index in 0..market.shops.shops.len() { if market.shops.shops[index].id == shop_id { return index.to_i64() } }
+    -1
+}
+
+priv fn shop_display_name(market: Market, shop_index: u64) -> str {
+    let shop = market.shops.shops[shop_index]
+    if shop.custom_name != "" { return shop.custom_name.clone() }
+    if shop.biz != "" {
+        if market.biz_find(shop.biz) is .Some(at) { return market.biz.list[at].name.clone() }
+    }
+    if shop.owner_name == "" { "Shop" } else { "${shop.owner_name}'s Shop" }
+}
+
+pub fn Market.shop_display(market: Market, shop_index: u64) -> str { shop_display_name(market, shop_index) }
+
+pub fn Market.shop_level(market: Market, shop_index: u64, player: u64) -> i64 {
+    let shop = market.shops.shops[shop_index]
+    if shop.biz != "" {
+        if market.biz_find(shop.biz) is .Some(at) { return std.num.min(2, market.biz.list[at].role(player) + 1) }
+    }
+    if shop.owner == player { return 2 }
+    // On a company's land its people run each other's counters.
+    for (id, company) in market.shop_land {
+        if id == shop.id && market.biz_find(company) is .Some(at) && market.biz.list[at].role(shop.owner) >= 0 && market.biz.list[at].role(player) >= 0 { return 2 }
+    }
+    0
+}
+
+/// What goods on a counter go by: the name somebody gave them, else what they are.
+priv fn shelf_name(market: Market, piece: Piece, item: str) -> str { if piece.named != "" { piece.named.clone() } else { market.item_name(item) } }
+
+pub fn Market.place_shop(mut market: Market, player: u64, player_name: str) -> u64 {
+    let shop_id = market.shops.next_id
+    market.shops.next_id += 1
+    let biz_id = ""
+    let color: i64 = 2450411
+    if market.payer(player) is .Some(at) {
+        biz_id = market.biz.list[at].id.clone()
+        color = market.biz.list[at].color
+    }
+    market.shops.shops.push(Shop {
+            id: shop_id, owner: player, owner_name: player_name.clone(), biz: biz_id, custom_name: "", open: true,
+            sign_name: "", sign_color: color, total_sales: 0, npc_day: -1, npc_today: 0,
+        })
+    let shop_index = market.shops.shops.len() - 1
+    market.shops.shops[shop_index].sign_name = shop_display_name(market, shop_index)
+    shop_id
+}
+
+pub fn Market.shop_set_custom_name(mut market: Market, shop_index: u64, player: u64, name: str) -> str {
+    if market.shop_level(shop_index, player) < 2 { return "Only partners and owners can change the shop." }
+    market.shops.shops[shop_index].custom_name = name.clone()
+    market.shops.shops[shop_index].sign_name = shop_display_name(market, shop_index)
+    ""
+}
+
+pub fn Market.shop_set_open(mut market: Market, shop_index: u64, player: u64, open: bool) -> str {
+    if market.shop_level(shop_index, player) < 2 { return "Only partners and owners can change the shop." }
+    market.shops.shops[shop_index].open = open
+    ""
+}
+
+priv fn clamp_price(market: Market, value: i64) -> i64 { std.num.clamp(value, 1, rule_int(market, "shop_max_price")) }
+
+/// Where a listing of this shop stands, -1 when it is gone.
+priv fn listing_of(market: Market, shop_index: u64, id: u64) -> i64 {
+    let shop = market.shops.shops[shop_index].id
+    for at in 0..market.shops.items.len() {
+        if market.shops.items[at].id == id && market.shops.items[at].shop == shop { return at.to_i64() }
+    }
+    -1
+}
+
+/// Puts goods on the counter; the same goods join the place they already have. `wanted` 0 is the whole stack.
+pub fn Market.shop_stock(mut market: Market, shop_index: u64, player: u64, held: Held, wanted: i64, day: i64,
+    take: (u64, i64) -> bool) -> str {
+    if market.shop_level(shop_index, player) < 1 { return "You cannot stock this shop." }
+    if !held.keeps() { return "A counter cannot keep what is special about this one." }
+    let shop = market.shops.shops[shop_index].id
+    let found: Option<u64> = .None
+    let places: i64 = 0
+    for at in 0..market.shops.items.len() {
+        if market.shops.items[at].shop != shop { continue }
+        places += 1
+        if market.shops.items[at].item == held.item && market.shops.items[at].piece == held.piece { found = .Some(at) }
+    }
+    if found is .None && places >= rule_int(market, "shop_max_listings") { return "The shelves are full (8 listings)." }
+    let stock = if found is .Some(at) { market.shops.items[at].stock } else { 0 }
+    let count = std.num.min(if wanted <= 0 { held.count } else { std.num.min(wanted, held.count) }, rule_int(market, "shop_max_stock") - stock)
+    if count < 1 { return "There is no room for more of these." }
+    if !take(held.slot, count) { return "Item moved: try again." }
+    if found is .Some(at) { market.shops.items[at].stock += count } else {
+        let base = market.base(held.item)
+        let price = if base > 0 {
+            market.suggested_price(held.item, std.num.max(1, jround(base.to_f64() * rule_float(market, "shop_ref_markup"))), day)
+        } else { rule_int(market, "shop_default_price") }
+        market.shops.items.push(ShopItem { id: market.shops.next_item, shop: shop, item: held.item.clone(), stock: count,
+            price: clamp_price(market, price), piece: held.piece.clone() })
+        market.shops.next_item += 1
+    }
+    "Put ${count}x ${shelf_name(market, held.piece, held.item)} on the counter."
+}
+
+pub fn Market.shop_price(mut market: Market, shop_index: u64, player: u64, id: u64, price: i64) -> str {
+    if market.shop_level(shop_index, player) < 2 { return "Only partners and owners set prices." }
+    let at = listing_of(market, shop_index, id)
+    if at < 0 { return "That is no longer here." }
+    if price < 1 { return "Enter a price in dollars." }
+    market.shops.items[at.to_u64()].price = clamp_price(market, price)
+    "The price is ${ic_core.money(clamp_price(market, price))} now."
+}
+
+pub fn Market.shop_take(mut market: Market, shop_index: u64, player: u64, id: u64, wanted: i64, mut gifts: Vec<Gift>) -> str {
+    if market.shop_level(shop_index, player) < 2 { return "Only partners and owners take stock." }
+    let at = listing_of(market, shop_index, id)
+    if at < 0 { return "That is no longer here." }
+    let listing = market.shops.items[at.to_u64()].clone()
+    let count = std.num.min(std.num.clamp(wanted, 1, 64), listing.stock)
+    if count < 1 { return "Sold out." }
+    market.shops.items[at.to_u64()].stock -= count
+    let name = shelf_name(market, listing.piece, listing.item)
+    gifts.push(Gift { item: listing.item, count: count, piece: listing.piece })
+    "Took back ${count}x $name."
+}
+
+/// Frees the place of something that is sold out.
+pub fn Market.shop_clear(mut market: Market, shop_index: u64, player: u64, id: u64) -> str {
+    if market.shop_level(shop_index, player) < 2 { return "Only partners and owners can change the shop." }
+    let at = listing_of(market, shop_index, id)
+    if at < 0 { return "" }
+    if market.shops.items[at.to_u64()].stock > 0 { return "Take the stock out first." }
+    market.shops.items = market.shops.items.filter { l => l.id != id }
+    ""
+}
+
+/// The sales go to the company the player has chosen, or to the player.
+pub fn Market.shop_sales_to(mut market: Market, shop_index: u64, player: u64, company: bool) -> str {
+    if market.shop_level(shop_index, player) < 2 { return "Only partners and owners can change the shop." }
+    if company {
+        let .Some(at) = market.selected(player) else { return "You have no company." }
+        market.shops.shops[shop_index].biz = market.biz.list[at].id.clone()
+        market.shops.shops[shop_index].sign_color = market.biz.list[at].color
+    } else {
+        market.shops.shops[shop_index].biz = ""
+        market.shops.shops[shop_index].owner = player
+        market.shops.shops[shop_index].owner_name = market.player_name(player)
+    }
+    market.shops.shops[shop_index].sign_name = shop_display_name(market, shop_index)
+    "Sales go to ${if company { market.biz.list[market.selected(player) ?? 0].name.clone() } else { "you" }} now."
+}
+
+/// A counter that was broken: all of its stock comes out.
+pub fn Market.shop_gone(mut market: Market, id: u64, mut gifts: Vec<Gift>) {
+    for l in market.shops.items {
+        if l.shop == id && l.stock > 0 { gifts.push(Gift { item: l.item.clone(), count: l.stock, piece: l.piece.clone() }) }
+    }
+    market.shops.items = market.shops.items.filter { l => l.shop != id }
+    market.shops.sales = market.shops.sales.filter { s => s.shop != id }
+    market.shops.shops = market.shops.shops.filter { s => s.id != id }
+}
+priv fn shop_pay(mut market: Market, shop_index: u64, amount: i64, line: str, buyer: str, day: i64) {
+    let shop_id = market.shops.shops[shop_index].id
+    market.shops.sales.push(Sale { shop: shop_id, line: "D$day  $buyer: $line  +${ic_core.money(amount)}" })
+    let count: u64 = 0
+    for sale in market.shops.sales { if sale.shop == shop_id { count += 1 } }
+    while count > 30 {
+        let oldest_index: u64 = market.shops.sales.len()
+        for index in 0..market.shops.sales.len() {
+            if oldest_index == market.shops.sales.len() && market.shops.sales[index].shop == shop_id {
+                oldest_index = index
+            }
+        }
+        let fresh: Vec<Sale> = []
+        for index in 0..market.shops.sales.len() {
+            if index != oldest_index {
+                fresh.push(Sale {
+                        shop: market.shops.sales[index].shop,
+                        line: market.shops.sales[index].line.clone()
+                    })
+            }
+        }
+        market.shops.sales = fresh
+        count -= 1
+    }
+    market.shops.shops[shop_index].total_sales += amount
+    market.take("shop:$shop_id", amount, day)
+    let bizid = market.shops.shops[shop_index].biz.clone()
+    let paid_biz = false
+    if market.biz_find(bizid) is .Some(at) {
+        market.biz_income(at, 0, amount, "Shop: $line", day)
+        paid_biz = true
+    }
+    if !paid_biz {
+        let owner = market.shops.shops[shop_index].owner
+        if owner != 0 { market.pay(owner, amount, "Shop sale: $line", day) }
+        if market.here.contains(owner) { market.tell(owner, "[Shop] $buyer bought $line for ${ic_core.money(amount)}.") }
+    }
+}
+
+pub fn Market.shop_buy(mut market: Market, shop_index: u64, player: u64, id: u64, wanted: i64, day: i64, mut gifts: Vec<Gift>) -> str {
+    if !market.shops.shops[shop_index].open { return "This shop is closed." }
+    if market.shop_level(shop_index, player) != 0 { return "Only customers buy from the shelves." }
+    let at = listing_of(market, shop_index, id)
+    if at < 0 { return "That is no longer here." }
+    let listing = market.shops.items[at.to_u64()].clone()
+    if listing.stock <= 0 { return "Sold out." }
+    let count = std.num.clamp(wanted, 1, 64)
+    if count > listing.stock { return "Not enough stock." }
+    let total = listing.price * count
+    let line = "${count}x ${shelf_name(market, listing.piece, listing.item)}"
+    if !market.charge(player, total, "Shop: $line", day) { return "Not enough money: need ${ic_core.money(total)}." }
+    market.shops.items[at.to_u64()].stock -= count
+    let buyer = market.player_name(player)
+    shop_pay(mut market, shop_index, total, line, if buyer == "" { "A customer" } else { buyer }, day)
+    gifts.push(Gift { item: listing.item, count: count, piece: listing.piece })
+    market.chime(player, false)
+    "Bought $line for ${ic_core.money(total)}."
+}
+
+/// Have all the customers of the day been at the counters of this owner?
+pub fn Market.counter_full(market: Market, shop_index: u64, day: i64) -> bool {
+    counter_served(market, counter_owner(market, shop_index), day) >= 24
+}
+/// Whose daily allowance a counter draws on: a company's counter counts for the owner of the company.
+priv fn counter_owner(market: Market, shop_index: u64) -> u64 {
+    let shop = market.shops.shops[shop_index]
+    let owner = if shop.biz == "" { 0 } else { market.account_owner("b:${shop.biz}") }
+    if owner == 0 { shop.owner } else { owner }
+}
+
+/// Counter customers served today over all counters of one owner. 24 a day is all that pass by.
+priv fn counter_served(market: Market, owner: u64, day: i64) -> i64 {
+    for entry in market.shops.served { if entry.owner == owner && entry.day == day { return entry.n } }
+    0
+}
+
+/// Every 200 ticks a counter with a player within 48 blocks may see a customer, who buys one fairly priced thing.
+pub fn Market.counter_visit(mut market: Market, shop_index: u64, now: i64, mut rng: ic_core.Rng) -> bool {
+    let day = now / 24000
+    if !market.shops.shops[shop_index].open { return false }
+    if market.shops.shops[shop_index].npc_day != day {
+        market.shops.shops[shop_index].npc_day = day
+        market.shops.shops[shop_index].npc_today = 0
+    }
+    if market.shops.shops[shop_index].npc_today >= 8 || rng.next_int(100) >= 40 { return false }
+    let shop_id = market.shops.shops[shop_index].id
+    let fair: Vec<u64> = []
+    for index in 0..market.shops.items.len() {
+        let listing = market.shops.items[index]
+        let base = market.base(listing.item)
+        if listing.shop == shop_id && listing.stock > 0 && base > 0
+        && listing.price <= jround(base.to_f64() * 1.25) { fair.push(index) }
+    }
+    let owner = counter_owner(market, shop_index)
+    let served = counter_served(market, owner, day)
+    if fair.len() == 0 || served >= 24 { return false }
+    let index = fair[rng.next_int(fair.len())]
+    let item = market.shops.items[index].item.clone()
+    let pays = market.counter_pays(item, market.shops.items[index].piece.clone(), market.shops.items[index].price, day)
+    market.shops.items[index].stock -= 1
+    market.shops.shops[shop_index].npc_today += 1
+    market.shops.served = market.shops.served.filter { entry => entry.day == day && entry.owner != owner }
+    market.shops.served.push(Served { owner: owner, day: day, n: served + 1 })
+    shop_pay(mut market, shop_index, pays, "1x ${shelf_name(market, market.shops.items[index].piece, item)}", "A customer", day)
+    true
+}
+@derive(bind.Pack)
+pub struct StoreLic { pub u: u64, pub nation: str }
+
+@derive(bind.Pack)
+pub struct MLicence { pub u: u64, pub kind: str, pub nation: str }
+
+@derive(bind.Pack)
+pub struct LicState { pub store_licences: Vec<StoreLic>, pub licences: Vec<MLicence> }
+
+pub fn LicState.new() -> LicState { LicState { store_licences: [], licences: [] } }
+
+pub fn Market.store_licence(market: Market, player: u64, nation: str) -> bool {
+    for licence in market.lic.store_licences { if licence.u == player && licence.nation == nation { return true } }
+    false
+}
+
+pub fn Market.stall_floor(mut market: Market, item: str, day: i64) -> i64 {
+    let best_bid = market.top_bid(item, day)
+    for bid in market.bids(item, day, Piece {}, "") {
+        best_bid = std.num.max(best_bid, std.num.max(bid.exact, bid.unit.to_f64()))
+    }
+    for company in 0..market.p.co_id.len() {
+        if !market.p.in_person[company] { continue }
+        let shop = market.p.co_id[company].clone()
+        for bid in market.bids(item, day, Piece {}, shop) {
+            best_bid = std.num.max(best_bid, std.num.max(bid.exact, bid.unit.to_f64()))
+        }
+    }
+    ceil_i(best_bid * rule_float(market, "stall_floor_mult"))
+}
+
+priv fn pat_alternatives(pattern: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let pattern_bytes: [u8] = pattern
+    let depth: i64 = 0
+    let start: u64 = 0
+    for index in 0..=pattern_bytes.len() {
+        if index == pattern_bytes.len() || (pattern_bytes[index] == '|' && depth == 0) {
+            result.push(pattern[start..index].clone())
+            start = index + 1
+        } else if pattern_bytes[index] == '(' { depth += 1 } else if pattern_bytes[index] == ')' { depth -= 1 }
+    }
+    result
+}
+
+priv fn pat_group_match(pattern: str, item: str) -> bool {
+    if !pattern.contains("(") { return pattern == item }
+    let open = pattern.find("(") ?? 0
+    let close = pattern.find(")") ?? pattern.len()
+    let prefix = pattern[0..open].clone()
+    let inner = pattern[open + 1..close].clone()
+    let rest_start = close + 1
+    let optional = false
+    let position = rest_start
+    if position < pattern.len() && pattern[position..position + 1] == "?" {
+        optional = true
+        position += 1
+    }
+    let suffix = pattern[position..].clone()
+    if !item.starts_with(prefix) || !item.ends_with(suffix) { return false }
+    if prefix.len() + suffix.len() > item.len() { return false }
+    let middle = item[prefix.len()..item.len() - suffix.len()]
+    for alternative in parts(inner) { if pat_group_match(alternative, middle) { return true } }
+    optional && middle == ""
+}
+
+pub fn Market.stall_stocks(market: Market, kind: str, shop: str, item: str) -> bool {
+    if item.ends_with("_nugget") { return false }
+    let goods_row = market.t.stall_goods.row(kind)
+    if goods_row is .None { return false }
+    let row_index = goods_row ?? 0
+    let has_shop = false
+    for shop_name in parts(market.t.stall_goods.text(row_index, 1).to_owned()) {
+        if shop_name == shop {
+            has_shop = true
+        }
+    }
+    if !has_shop { return false }
+    let pattern = market.t.stall_goods.text(row_index, 2)
+    if pattern == "" { return true }
+    for alternative in pat_alternatives(pattern) { if pat_group_match(alternative, item) { return true } }
+    false
+}
+
+pub struct FreightQuote {
+    pub method: str
+    pub label: str
+    pub fee: i64
+    pub seconds: i64
+    pub early_bonus: f64
+    pub ok: bool
+}
+
+priv fn round5(market: Market, value: f64) -> i64 {
+    let step = rule_int(market, "freight_round_step").to_f64()
+    jround(value / step) * step.to_i64()
+}
+
+pub fn Market.freight_quote(market: Market, method: str, items: i64, dist: i64, base_seconds: i64,
+    ok_rule: bool) -> FreightQuote {
+    let item_count = items.to_f64()
+    let distance = dist.to_f64()
+    let method_prefix = if method == "truck_u" { "truck" } else { method }
+    let fee = if method == "self" || method == "drone" { 0 } else {
+        let raw_fee = rule_float(market, "${method_prefix}_fee_base") + rule_float(market,
+            "${method_prefix}_fee_item") * item_count + rule_float(market, "${method_prefix}_fee_dist") * distance
+        round5(market, if method == "truck_u" { raw_fee * rule_float(market, "truck_u_fee_mult") } else { raw_fee })
+    }
+    let seconds = if method == "train" { if base_seconds > 0 { base_seconds } else { 265 + dist / 3 } } else if method == "self" {
+        let value = ceil_i(distance / rule_float(market, "self_time_div"))
+        let minimum_seconds = rule_int(market, "self_time_min")
+        if value < minimum_seconds { minimum_seconds } else { value }
+    } else {
+        rule_int(market, "${method_prefix}_time_base") + (distance / rule_float(market,
+            "${method_prefix}_time_div")).to_i64()
+    }
+    let label = method.clone()
+    let bonus: f64 = 0.0
+    let methods_table = market.t.shipping_methods
+    for row_index in 0..methods_table.len() {
+        if methods_table.text(row_index, 0) == method {
+            label = methods_table.text(row_index, 1).to_owned()
+            bonus = methods_table.num(row_index, 5)
+        }
+    }
+    FreightQuote {
+        method: method.clone(), label: label.clone(), fee: fee, seconds: seconds, early_bonus: bonus,
+        ok: ok_rule
+    }
+}

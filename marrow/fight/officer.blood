@@ -1,0 +1,251 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What one police officer sees, where they run and what they do with their hands. Who is wanted, when a blow becomes an
+// arrest and how long cuffing takes is the law's, which is ic_realm's: the caller brings that along.
+
+@derive(Copy, Eq)
+pub enum Role { Patrol, Desk, Swat }
+
+pub struct Kit {
+    pub name: str
+    pub health: f32
+    pub armor: f32
+    pub held: str
+    pub off_hand: str
+}
+
+pub fn Role.kit(role: Role) -> Kit {
+    match role {
+        .Patrol => Kit { name: "Police Officer", health: 30.0, armor: 6.0, held: "police_taser", off_hand: "police_baton" },
+        .Desk => Kit { name: "Desk Officer", health: 30.0, armor: 6.0, held: "", off_hand: "" },
+        .Swat => Kit { name: "Police Officer", health: 44.0, armor: 12.0, held: "guard_rifle", off_hand: "" },
+    }
+}
+
+/// The movement speed attribute; an errand multiplies it.
+pub const OFFICER_SPEED: f64 = 0.29
+pub const BATON_DAMAGE: f32 = 3.0
+pub const RIFLE_DAMAGE: f32 = 4.5
+const PICK_REACH: f64 = 56.0
+const KEEP_REACH: f64 = 90.0
+pub const ALONE_REACH: f64 = 130.0
+const GRUDGE_TICKS: i64 = 1200
+const FULL_TURN: f64 = 6.283185307179586
+
+/// A player in the officer's dimension.
+@derive(Copy)
+pub struct Suspect {
+    pub player: u64
+    pub at: Vec3
+    pub stars: i32
+    /// Alive, in survival or adventure mode and in no cell.
+    pub fair: bool
+    pub tased: bool
+    /// When any police unit saw them last.
+    pub seen: i64
+}
+
+/// How long and how near an officer stands over a stunned player before the arrest.
+@derive(Copy)
+pub struct Cuffs { pub steps: i32, pub reach_sqr: f64 }
+
+@derive(Copy)
+struct Grudge { player: u64, until: i64 }
+
+pub struct Officer {
+    pub role: Role
+    /// 0 when they are after nobody.
+    pub target: u64
+    cuff: i32
+    known: Option<Vec3>
+    search: Option<Vec3>
+    next_search: i64
+    next_tase: i64
+    next_hit: i64
+    next_shot: i64
+    grudges: Vec<Grudge>
+}
+
+@derive(Copy)
+pub enum Errand {
+    /// Goes on with what they were told last.
+    Keep
+    Stop
+    Go { to: Vec3, pace: f64 }
+}
+
+@derive(Copy)
+pub enum Deed {
+    Nothing
+    /// Stands over the player; `say` when it is time to tell them.
+    Cuff { say: bool }
+    Arrest
+    Tase { hit: bool }
+    Baton
+    Rifle { to: Vec3, hit: bool }
+}
+
+@derive(Copy)
+pub struct Turn {
+    /// The player it is about, 0 for none.
+    pub player: u64
+    /// Tell the law before the arrest, which makes it forget.
+    pub saw: bool
+    pub aims: bool
+    pub errand: Errand
+    pub deed: Deed
+    /// Nobody to chase and nobody near: the officer goes home.
+    pub leaves: bool
+}
+
+pub fn Officer.new(role: Role) -> Officer {
+    Officer { role: role, target: 0, cuff: 0, known: .None, search: .None, next_search: 0, next_tase: 0, next_hit: 0, next_shot: 0, grudges: [] }
+}
+
+pub fn Officer.forgive(mut o: Officer, player: u64) {
+    o.grudges.retain({ x => x.player != player })
+    if o.target == player { o.target = 0 }
+}
+
+/// A player hurt this officer: they fight back for a minute, whatever the stars say.
+pub fn Officer.attacked(mut o: Officer, player: u64, now: i64) {
+    if o.target == 0 { o.target = player }
+    for i in 0..o.grudges.len() {
+        if o.grudges[i].player == player {
+            o.grudges[i].until = now + GRUDGE_TICKS
+            return
+        }
+    }
+    o.grudges.push(Grudge { player: player, until: now + GRUDGE_TICKS })
+}
+
+fn Officer.wants(o: Officer, s: Suspect, now: i64) -> bool {
+    if !s.fair { return false }
+    if s.stars >= 3 { return true }
+    for g in o.grudges { if g.player == s.player && g.until > now { return true } }
+    false
+}
+
+/// Stays with whom they chase up to 90 blocks, else takes the nearest within 56.
+fn Officer.pick(mut o: Officer, at: Vec3, near: [Suspect], now: i64) -> Option<Suspect> {
+    let best: Option<Suspect> = .None
+    let least = PICK_REACH * PICK_REACH
+    for s in near {
+        if !o.wants(s, now) { continue }
+        let d = vec_dist_sqr(at, s.at)
+        if s.player == o.target && d < KEEP_REACH * KEEP_REACH { return .Some(s) }
+        if d < least {
+            least = d
+            best = .Some(s)
+        }
+    }
+    o.target = if best is .Some(s) { s.player } else { 0 }
+    best
+}
+
+/// One tick. `age` counts this officer's ticks, `idle` says that they stand where they were sent. `sees` looks from their
+/// eyes to a player and is asked once at most, and only about the one they are after.
+pub fn Officer.step(mut o: Officer, at: Vec3, near: [Suspect], cuffs: Cuffs, idle: bool, age: i64, now: i64, mut rng: ic_core.Rng,
+    sees: (Suspect) -> bool) -> Turn {
+    let turn = Turn { player: 0, saw: false, aims: false, errand: .Keep, deed: .Nothing, leaves: false }
+    if o.role == .Desk {
+        turn.errand = .Stop
+        return turn
+    }
+    if o.target == 0 && age % 5 != 0 { return turn }
+    let found: Option<Suspect> = .None
+    if o.target == 0 || age % 4 == 0 { found = o.pick(at, near, now) } else {
+        for s in near { if s.player == o.target { found = .Some(s) } }
+    }
+    let .Some(s) = found else {
+        turn.leaves = age % 200 == 0 && alone(at, near)
+        return turn
+    }
+    turn.player = s.player
+    let far = vec_dist_sqr(at, s.at)
+    turn.saw = sees(s)
+    if s.tased {
+        turn.errand = .Go { to: s.at, pace: 1.25 }
+        if far >= cuffs.reach_sqr {
+            o.cuff = 0
+            return turn
+        }
+        turn.deed = .Cuff { say: o.cuff % 10 == 0 }
+        o.cuff += 1
+        if o.cuff >= cuffs.steps {
+            o.cuff = 0
+            turn.deed = .Arrest
+        }
+        return turn
+    }
+    if o.role == .Swat && s.stars >= 5 {
+        turn.aims = turn.saw && far < 1600.0
+        if turn.saw && far < 1444.0 && now >= o.next_shot {
+            turn.deed = shoot(s.at, mut rng)
+            o.next_shot = now + 8 + rng.next_int(8).to_i64()
+        }
+        turn.errand = if !turn.saw || far > 196.0 { o.chase(at, s, turn.saw, idle, age, now, 1.2, mut rng) } else { .Stop }
+        return turn
+    }
+    turn.aims = turn.saw && far < 100.0 && now >= o.next_tase
+    if turn.saw && far > 6.25 && far < 81.0 && now >= o.next_tase {
+        let chance: f32 = if far < 20.25 { 0.7 } else if far < 42.25 { 0.5 } else { 0.3 }
+        turn.deed = .Tase { hit: rng.next_float() < chance }
+        o.next_tase = now + 160
+    }
+    turn.errand = o.chase(at, s, turn.saw, idle, age, now, 1.12, mut rng)
+    if far < 5.76 && now >= o.next_hit {
+        turn.deed = .Baton
+        o.next_hit = now + 24
+    }
+    turn
+}
+
+fn alone(at: Vec3, near: [Suspect]) -> bool {
+    for s in near { if vec_dist_sqr(at, s.at) < ALONE_REACH * ALONE_REACH { return false } }
+    true
+}
+
+fn shoot(at: Vec3, mut rng: ic_core.Rng) -> Deed {
+    let x = (rng.next_f64() - 0.5) * 1.4
+    let y = (rng.next_f64() - 0.5) * 0.8
+    let z = (rng.next_f64() - 0.5) * 1.4
+    let to = vec_add3(at, x, 1.1 + y, z)
+    .Rifle { to: to, hit: vec_dist_sqr(to, vec_add3(at, 0.0, 1.0, 0.0)) < 0.81 }
+}
+
+/// After the player while anybody sees them, then to where they were last, then round that place.
+fn Officer.chase(mut o: Officer, at: Vec3, s: Suspect, saw: bool, idle: bool, age: i64, now: i64, pace: f64, mut rng: ic_core.Rng) -> Errand {
+    let lost: Option<Vec3> = if saw || now - s.seen < 40 { .None } else { o.known }
+    let .Some(last) = lost else {
+        o.known = .Some(s.at)
+        o.search = .None
+        return .Go { to: s.at, pace: pace }
+    }
+    if o.search is .None && vec_dist_sqr(at, last) > 9.0 {
+        return if age % 20 == 0 || idle { .Go { to: last, pace: pace } } else { .Keep }
+    }
+    if o.search is .Some(_) && !idle && now < o.next_search { return .Keep }
+    let angle = rng.next_f64() * FULL_TURN
+    let blocks = 4.0 + rng.next_f64() * 10.0
+    let to = vec_add3(last, ic_core.cos(angle) * blocks, 0.0, ic_core.sin(angle) * blocks)
+    o.search = .Some(to)
+    o.next_search = now + 100
+    .Go { to: to, pace: 0.85 }
+}
+
+// ---- out of the car ----
+
+/// How many get out of a car, and as what.
+pub fn car_crew(van: bool, stars: i32) -> (u64, Role) {
+    if van { (3, if stars >= 5 { .Swat } else { .Patrol }) } else { (2, .Patrol) }
+}
+
+/// Where number `i` of them stands: left and right in turn, further back from the third on. `yaw` in degrees.
+pub fn car_door(at: Vec3, yaw: f64, i: u64) -> Vec3 {
+    let turn = yaw * TO_RADIANS
+    let (ahead_x, ahead_z) = (-ic_core.sin(turn), ic_core.cos(turn))
+    let side = if i % 2 == 0 { 1.9 } else { -1.9 }
+    let back = -1.2 - 0.7 * (i / 2).to_f64()
+    vec_add3(at, -ahead_z * side + ahead_x * back, 0.0, ahead_x * side + ahead_z * back)
+}

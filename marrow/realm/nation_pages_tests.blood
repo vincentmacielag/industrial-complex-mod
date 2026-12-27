@@ -1,0 +1,349 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A player among the nations: every click goes through nations_act or desk_act.
+
+struct Envoy { realm: Realm, tables: Tables, market: ic_market.Market, look: NationLook, rng: ic_core.Rng, c: Clock, hands: Hands }
+
+priv fn envoy(money: i64) -> Envoy needs { std.sys.Fs } {
+    let tables = Tables.load()
+    let realm = new_realm()
+    realm.sites = []
+    realm.know_sites(tables)
+    let market = new_market()
+    fund_account(mut market, 1, money)
+    Envoy { realm: realm, tables: tables, market: market, look: NationLook.new(1), rng: ic_core.Rng.new(5), c: Clock { day: 3, now: 80000, time: 6000 }, hands: Hands { held: [], hand: 0 } }
+}
+
+priv fn Envoy.pick(mut g: Envoy, first: str, second: str) {
+    let ids = realm_ids(g.tables)
+    for i in 0..ids.len() {
+        let act = ic_ui.Action { screen: 1, verb: DO_FIRST, a: i.to_i64() }
+        if ids[i] == first { let _ = g.realm.nations_act(g.tables, mut g.market, mut g.look, act, g.c, mut g.rng) }
+        act.verb = DO_SECOND
+        if ids[i] == second { let _ = g.realm.nations_act(g.tables, mut g.market, mut g.look, act, g.c, mut g.rng) }
+    }
+}
+
+priv fn Envoy.ask(mut g: Envoy, action: str) -> Errand {
+    let row = g.tables.actions.row(action) ?? 99
+    g.realm.nations_act(g.tables, mut g.market, mut g.look, ic_ui.Action { screen: 1, verb: DO_REQUEST, a: row.to_i64() }, g.c, mut g.rng)
+}
+
+/// Does it at the desk, and moves the stacks as the game would.
+priv fn Envoy.desk(mut g: Envoy, nation: str, verb: u32, a: i64) -> str {
+    let e = g.realm.desk_act(g.tables, mut g.market, 1, nation, ic_ui.Action { screen: 1, verb: verb, a: a }, g.hands, g.c)
+    for t in e.takes { for s in mut g.hands.held { if s.slot == t.0 { s.count -= t.1 } } }
+    for gift in e.gifts { g.hands.held.push(ic_market.Held { slot: 30 + g.hands.held.len(), item: gift.item.clone(), count: gift.count, piece: gift.piece.clone(), plain: true }) }
+    g.hands.held = g.hands.held.filter { s => s.count > 0 }
+    e.said.clone()
+}
+
+priv fn Envoy.carry(mut g: Envoy, item: str, count: i64) {
+    g.hands.held.push(ic_market.Held { slot: g.hands.held.len(), item: bare(item), count: count, piece: ic_market.Piece {}, plain: true })
+}
+
+priv fn button_why(p: ic_ui.Page, wanted: u32, at: i64) -> str {
+    for w in p.widgets { if w is .Button { verb, a, why, .. } && verb == wanted && a == at { return why.clone() } }
+    "no such button"
+}
+
+priv fn headline(m: ic_market.Market, needle: str) -> bool {
+    for s in m.news.stories { if s.headline.contains(needle) { return true } }
+    false
+}
+
+test "meddling from the tablet costs money, moves relations, and says why it cannot be done" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(4000)
+        g.pick("ostrand", "valemont")
+        let _ = g.realm.set_standing(1, "ostrand", 30)
+        assert g.ask("trade").said == "Needs standing 25 or more with both nations"
+        let _ = g.realm.set_standing(1, "valemont", 30)
+        let before = g.realm.relation("ostrand", "valemont")
+        assert g.ask("trade").said.starts_with("Trade deal signed (half price")
+        assert g.realm.relation("ostrand", "valemont") == before + 25 && g.market.personal_balance(1) == 3250
+        assert headline(g.market, "Ostrand Union and Valemont Republic signed a trade deal.")
+        let p = g.realm.page_nations(g.tables, g.look, 1, g.c)
+        // How long it rests is said before anybody pays.
+        assert p.widgets.any({ w => w is .Text { text, .. } && text.ends_with("65% they accept, more with high standing. Cooldown: 10 min.") })
+        assert button_why(p, DO_REQUEST, 3) == "Ready in 5 min 0 s" && button_why(p, DO_REQUEST, 4) == "Those two are not at war"
+        g.pick("ostrand", "dust_reckoning")
+        assert g.ask("rumour").said.starts_with("The Dust Reckoning")
+        g.pick("dust_reckoning", "ostrand")
+        assert g.ask("gift").said.contains("without a word") && g.realm.extra_standing(g.tables, 1, "dust_reckoning") == -34
+        // A player without money is told the price, not the name of a variable.
+        let poor = envoy(100)
+        assert poor.ask("gift").said == "You can't afford $$400."
+        assert poor.market.personal_balance(1) == 100
+    }
+}
+
+test "the Nations app says what a standing means, in red what hurts, and how far the capital is" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(0)
+        // At each standing: how many lines hurt, and one line that is there from here on.
+        for (v, hurts, line) in [(-60i64, 4u64, "Shops: they refuse to serve you."), (-59, 3, "Shops: they serve you."), (-41, 3, "Guards: they attack you on sight in their land."),
+            (-41, 3, "Contracts: closed to you (need -40 or better)."), (-40, 1, "Contracts: open at their quartermaster."), (-40, 1, "Guards: they leave you alone unless provoked."),
+            (-40, 1, "Contract pay: 80% of the listed price."), (24, 0, "Diplomacy: you need 25+ to broker deals."), (25, 0, "Diplomacy: you can broker deals for them."),
+            (59, 0, "Citizenship: needs standing 60+, $$90,000."), (60, 0, "Citizenship: open, $$90,000 at their quartermaster."), (60, 0, "Contract pay: 130% of the listed price.")] {
+            let _ = g.realm.set_standing(1, "ostrand", v)
+            let page = g.realm.page_nations(g.tables, g.look, 0, g.c)
+            assert page.widgets.any({ w => w is .Text { text, .. } && text == line })
+            assert page.widgets.filter({ w => w is .Text { tone, .. } && tone == .Bad }).len() == hurts
+        }
+        g.realm.set_citizen(1, "ostrand", 0)
+        assert standing_means(g.realm, g.tables, 1, "ostrand")[5] == ("Citizen: cheaper shops, licences, fast pardons.", false)
+        let _ = g.realm.set_standing(1, "ostrand", 24)
+        assert standing_means(g.realm, g.tables, 1, "ostrand")[5] == ("Citizen: papers at risk (lost below 0).", true)
+        let home = g.realm.sites[g.realm.capital_index("ostrand").to_u64()].clone()
+        g.look.x = home.x + 30
+        g.look.z = home.z - 40
+        assert g.realm.page_nations(g.tables, g.look, 0, g.c).value("Capital").ends_with(", 50 blocks away")
+    }
+}
+
+test "a truce brokered by a player ends the war, and the world hears of it" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(90000)
+        g.realm.war_a = "ostrand"
+        g.realm.war_b = "valemont"
+        g.realm.war_end = 9
+        assert g.realm.world_minute(g.tables, mut g.market, g.c, false, mut g.rng).len() == 0 && g.realm.relation("ostrand", "valemont") == -100
+        let _ = g.realm.set_standing(1, "ostrand", 100)
+        let _ = g.realm.set_standing(1, "valemont", 100)
+        g.pick("ostrand", "valemont")
+        let told: Vec<str> = []
+        for _i in 0..20 {
+            if !g.realm.at_war() { continue }
+            told = g.ask("truce").told.clone()
+            g.c.now += 20000
+        }
+        assert !g.realm.at_war() && told.len() == 1 && told[0].contains("agreed to a truce, brokered by")
+        assert headline(g.market, "Ostrand and Valemont agree to a ceasefire")
+        // The next minute notices: the two are bitter but may not fight again for three days.
+        let _ = g.realm.world_minute(g.tables, mut g.market, g.c, false, mut g.rng)
+        assert g.realm.relation("ostrand", "valemont") <= -45 && g.realm.truce_active("ostrand", "valemont", g.c.day + 2)
+    }
+}
+
+test "a letter is carried to the capital of the map and pays there" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(100)
+        g.pick("ostrand", "valemont")
+        let _ = g.realm.set_standing(1, "ostrand", 0)
+        let said = g.ask("letter_peace").said
+        let at = g.realm.sites[g.realm.capital_index("valemont").to_u64()]
+        let x = at.x
+        let z = at.z
+        assert said.contains("($x, $z)")
+        assert g.realm.nations_player(g.tables, mut g.market, 1, 0, 0, g.c).len() == 0
+        let told = g.realm.nations_player(g.tables, mut g.market, 1, x + 30, z, g.c)
+        assert told.len() == 1 && told[0].starts_with("Letter delivered") && g.market.personal_balance(1) == 900
+        assert headline(g.market, "A courier brought a letter of goodwill")
+        // One that is carried too long is worth nothing.
+        g.c.now += 10000
+        let _ = g.ask("letter_threat")
+        g.c.now += 24001
+        assert g.realm.nations_player(g.tables, mut g.market, 1, x, z, g.c)[0].starts_with("The letter went stale")
+        assert g.market.personal_balance(1) == 900
+    }
+}
+
+test "the quartermaster takes the goods once a day and pays by standing" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(100)
+        let _ = g.realm.set_standing(1, "ostrand", 20)
+        let o = contracts(g.tables, g.realm, 3, "ostrand", false)[0].clone()
+        g.carry(o.item, o.count - 1)
+        let p = g.realm.page_desk(g.tables, mut g.market, 1, "ostrand", 0, g.hands, g.c)
+        assert button_why(p, DO_DELIVER, 0) == "You have ${o.count - 1} of ${o.count}"
+        assert g.desk("ostrand", DO_DELIVER, 0) == "You need ${o.count} of that." && g.hands.count(o.item) == o.count - 1
+        g.carry(o.item, 5)
+        let pay = contract_reward(o, 20, 1.0)
+        assert g.desk("ostrand", DO_DELIVER, 0) == "Paid $$$pay."
+        assert g.hands.count(o.item) == 4 && g.market.personal_balance(1) == 100 + pay && g.realm.standing(g.tables, 1, "ostrand") == 23
+        assert button_why(g.realm.page_desk(g.tables, mut g.market, 1, "ostrand", 0, g.hands, g.c), DO_DELIVER, 0) == "Done for today"
+    }
+}
+
+test "a crate goes to the one it is for, and is worth nothing too late" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(100)
+        let _ = g.realm.set_standing(1, "red_mesa", 0)
+        assert g.desk("red_mesa", DO_SMUGGLE, 0).starts_with("Deliver the crate to")
+        assert g.hands.count("contraband_crate") == 1 && g.desk("red_mesa", DO_SMUGGLE, 0) == "You already carry a crate."
+        let k = g.realm.crates[0].clone()
+        assert g.desk("red_mesa", DO_CRATE, 0) == "Wrong buyer." && g.hands.count("contraband_crate") == 1
+        assert g.desk(k.dest, DO_CRATE, 0) == "Delivered. Paid $$${k.reward}."
+        assert g.hands.count("contraband_crate") == 0 && g.realm.crates.len() == 0 && g.market.personal_balance(1) == 100 + k.reward
+        // Sealed papers for an envoy travel the same way, with a time limit.
+        assert g.desk("valemont", DO_FAVOUR, 0).starts_with("Carry their sealed papers")
+        let papers = g.realm.crates[0].clone()
+        assert papers.favour && papers.id == g.hands.held[0].piece.paid
+        g.c.now += 30001
+        assert g.desk(papers.dest, DO_CRATE, 0).starts_with("Too late") && g.market.personal_balance(1) == 100 + k.reward
+        // A crate that is none of ours opens no doors.
+        g.hands.held = []
+        g.carry("contraband_crate", 1)
+        assert g.desk(k.dest, DO_CRATE, 0) == "You have no crate."
+    }
+}
+
+test "papers are bought with trust and money, and taken back when the trust is gone" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(95000)
+        let _ = g.realm.set_standing(1, "ostrand", 59)
+        assert button_why(g.realm.page_desk(g.tables, mut g.market, 1, "ostrand", 2, g.hands, g.c), DO_CITIZEN, 0) == "They want standing 60 or more"
+        assert g.desk("ostrand", DO_CITIZEN, 0).starts_with("They want standing 60+")
+        let _ = g.realm.set_standing(1, "ostrand", 60)
+        assert g.desk("ostrand", DO_CITIZEN, 0) == "You are now a citizen of Ostrand Union."
+        assert g.market.personal_balance(1) == 5000 && g.realm.is_citizen(1, "ostrand")
+        let _ = g.realm.set_standing(1, "ostrand", -1)
+        let told = g.realm.nations_player(g.tables, mut g.market, 1, 0, 0, g.c)
+        assert told.len() == 1
+        assert told[0].contains("Your citizenship is revoked") && !g.realm.is_citizen(1, "ostrand")
+    }
+}
+
+test "the envoy: gifts, a deal, parts and an agreement that is kept" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(1000)
+        let start = g.realm.standing(g.tables, 1, "ironhaven")
+        for _i in 0..2 { assert g.desk("ironhaven", DO_GIFT, 0) == "The quartermaster accepts your gift." }
+        assert g.desk("ironhaven", DO_GIFT, 0) == "They have accepted enough gifts today." && g.market.personal_balance(1) == 500
+        assert g.realm.standing(g.tables, 1, "ironhaven") == start + 10
+        g.carry("indcomplex:shaft", 20)
+        assert g.desk("ironhaven", DO_PART, 0).starts_with("Sold 16 x") && g.hands.count("shaft") == 4
+        assert g.desk("ironhaven", DO_SIGN, 0).starts_with("Agreement signed") && g.realm.agreements.len() == 1
+        let a = g.realm.agreements[0].clone()
+        g.carry(a.item, a.per * a.days)
+        for _d in 0..a.days {
+            assert g.desk("ironhaven", DO_SUPPLY, 0).starts_with("Delivered ${a.per}, paid")
+            assert g.desk("ironhaven", DO_SUPPLY, 0) == "Today's delivery is already complete."
+            g.c.day += 1
+        }
+        let had = g.market.personal_balance(1)
+        assert g.realm.nations_player(g.tables, mut g.market, 1, 0, 0, g.c)[0].starts_with("[Ironhaven Admiralty] Supply agreement finished: bonus $$")
+        assert g.market.personal_balance(1) > had && g.realm.agreements.len() == 0 && g.hands.count(a.item) == 0
+    }
+}
+
+test "a missed delivery is told, two cancel the agreement, and one costs the bonus" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(1000)
+        let _ = g.realm.set_standing(1, "ironhaven", 20)
+        assert g.desk("ironhaven", DO_SIGN, 0).starts_with("Agreement signed")
+        let first = g.realm.agreements[0].clone()
+        g.c.day += 1
+        let told = g.realm.nations_player(g.tables, mut g.market, 1, 0, 0, g.c)
+        assert told.len() == 1 && told[0] == "[Ironhaven Admiralty] Missed delivery on the supply agreement (1/2)."
+        g.c.day += 1
+        told = g.realm.nations_player(g.tables, mut g.market, 1, 0, 0, g.c)
+        assert told.len() == 2 && told[0].contains("(2/2)") && told[1] == "[Ironhaven Admiralty] The supply agreement is cancelled."
+        // The same agreement on its last day, kept but for one delivery: closed by a click at the desk, it is told as well.
+        g.realm.agreements = [Agreement { done: first.days - 1, cur: first.per, miss: 1, ..first }]
+        g.c.day = first.start + first.days
+        let e = g.realm.desk_act(g.tables, mut g.market, 1, "ironhaven", ic_ui.Action { screen: 1, verb: DO_SUPPLY }, g.hands, g.c)
+        assert e.mine.len() == 1 && e.mine[0] == "[Ironhaven Admiralty] Supply agreement ended with a miss: no bonus."
+        assert g.market.personal_balance(1) == 1000 && g.realm.agreements.len() == 0
+    }
+}
+
+test "what a player promised a nation waits while they are away, and a letter does not" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(1000)
+        let _ = g.realm.set_standing(1, "ironhaven", 20)
+        let _ = g.desk("ironhaven", DO_SIGN, 0)
+        let _ = g.desk("red_mesa", DO_SMUGGLE, 0)
+        g.pick("ostrand", "valemont")
+        let _ = g.ask("letter_peace")
+        g.realm.crates.push(Crate { id: 99, owner: 2, ..g.realm.crates[0].clone() })
+        assert g.realm.time_runs_for().len() == 2
+        let (start, until, letter) = (g.realm.agreements[0].start, g.realm.crates[0].deadline, g.realm.mission_of(1).deadline)
+        g.realm.time_waits(1, 500, 2)
+        assert g.realm.agreements[0].start == start + 2 && g.realm.crates[0].deadline == until + 500
+        assert g.realm.crates[1].deadline == until && g.realm.mission_of(1).deadline == letter && letter > 0
+        // Who comes back in the afternoon has until tomorrow.
+        assert g.realm.time_waited(1, 12000) == 1 && g.realm.agreements[0].start == start + 2
+        assert g.realm.time_waited(1, 12001) == 1 && g.realm.agreements[0].start == start + 3 && g.realm.time_waited(2, 0) == 0
+    }
+}
+
+test "Sunreach says what it pays for peace, and guards forgive a citizen with a gun three times faster" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(4000)
+        g.pick("sunreach", "valemont")
+        let _ = g.realm.set_standing(1, "sunreach", 30)
+        let _ = g.realm.set_standing(1, "valemont", 30)
+        let e = g.ask("trade")
+        assert e.mine.len() == 1 && e.mine[0] == "Sunreach Federation pays you a $$400 bonus for working on peace." && e.told.len() == 0
+        g.pick("ostrand", "valemont")
+        let _ = g.realm.set_standing(1, "ostrand", 30)
+        g.c.now += 20000
+        assert g.ask("trade").mine.len() == 0
+        g.realm.set_citizen(1, "ostrand", 0)
+        for at in [1000i64, 1601, 2202] { let _ = g.realm.gun_law_step(g.tables, mut g.market, 3, 1, "ostrand", GunCarry { holding: true, licensed: false }, at) }
+        let third = provoke_ticks(g.tables, "ostrand") / 3
+        assert g.realm.provoked(1, "ostrand", 2202 + third - 1) && !g.realm.provoked(1, "ostrand", 2202 + third + 1)
+    }
+}
+
+test "a war ends before its day when one side has no supply left" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(100)
+        g.realm.war_a = "ostrand"
+        g.realm.war_b = "valemont"
+        g.realm.war_end = 9
+        let _ = g.realm.world_minute(g.tables, mut g.market, g.c, false, mut g.rng)
+        assert g.realm.at_war()
+        let told = g.realm.world_minute(g.tables, mut g.market, g.c, true, mut g.rng)
+        assert told.len() > 0 && told[0] == "[World] The war between Ostrand Union and Valemont Republic has ended in a ceasefire."
+        assert !g.realm.at_war() && g.realm.next_war_check >= 5 && g.realm.next_war_check <= 7
+    }
+}
+
+test "wars break out, are told, run out, and every page can be read meanwhile" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(100)
+        let wars: u64 = 0
+        let ends: u64 = 0
+        for _day in 0..60 {
+            for _m in 0..20 {
+                for line in g.realm.world_minute(g.tables, mut g.market, g.c, false, mut g.rng) {
+                    if line.contains("has declared war on") { wars += 1 } else { ends += 1 }
+                }
+                g.c.now += 1200
+            }
+            for tab in 0..3u32 {
+                assert g.realm.page_nations(g.tables, g.look, tab, g.c).widgets.len() > 1
+                assert g.realm.page_desk(g.tables, mut g.market, 1, "valemont", tab, g.hands, g.c).widgets.len() > 3
+            }
+            g.c.day += 1
+        }
+        let now: u64 = if g.realm.at_war() { 1 } else { 0 }
+        assert wars >= 5 && wars == ends + now
+        assert headline(g.market, "declares war on")
+    }
+}
+
+test "crossing a border is told once, and guns, night and papers bring what the law says" {
+    provide { std.sys.SystemFs } {
+        let g = envoy(1000)
+        assert g.realm.border(g.tables, mut g.look, "") == ""
+        assert g.realm.border(g.tables, mut g.look, "ostrand") == "Entering Ostrand Union, standing 0"
+        assert g.realm.border(g.tables, mut g.look, "ostrand") == ""
+        assert g.realm.border(g.tables, mut g.look, "") == "Leaving Ostrand Union territory"
+        assert is_gun("service_pistol") && is_gun("smg") && !is_gun("rifle_ammo") && !is_gun("shotgun_shells") && !is_gun("shaft")
+        assert g.realm.laws(g.tables, mut g.market, 1, "ostrand", false, g.c).len() == 0
+        assert g.realm.laws(g.tables, mut g.market, 1, "ostrand", true, g.c)[0].starts_with("Ostrand Union bans carrying guns")
+        g.c.now += 600
+        assert g.realm.laws(g.tables, mut g.market, 1, "ostrand", true, g.c)[0].starts_with("Last warning")
+        g.c.now += 600
+        let _ = g.realm.laws(g.tables, mut g.market, 1, "ostrand", true, g.c)
+        assert g.realm.provoked(1, "ostrand", g.c.now + 1)
+        g.c.time = 14000
+        assert g.realm.laws(g.tables, mut g.market, 1, "ironhaven", false, g.c)[0].starts_with("Curfew in")
+        g.c.time = 6000
+        assert g.realm.laws(g.tables, mut g.market, 1, "tarnfell", false, g.c)[0].contains("$$120 entry fee") && g.market.personal_balance(1) == 880
+    }
+}

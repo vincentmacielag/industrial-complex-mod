@@ -1,0 +1,242 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(Copy, Eq, Hash, bind.Pack, std.Json)
+pub struct Pos {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+@derive(Copy, Eq, bind.Pack, std.Json)
+pub enum Plan { Hop, Fire, Orbit, Ascent, Return }
+
+/// Where a flight is. Only rows of `events.tsv` move it on, always forward; the last three end it.
+@derive(Copy, Eq, Ord, bind.Pack, std.Json)
+pub enum Phase { Countdown, HoldDown, Ascent, Staged, Descent, Secured, Broken, Done, Aborted, Failed }
+
+@derive(Copy, Eq)
+pub enum Effect { Nothing, TakeFuel, StandDown, LoseAll, LoseBooster, LoseShip, Settle }
+
+@derive(Copy)
+pub enum When {
+    At(i64)
+    AfterFault(i64)
+    EngineStops
+}
+
+/// One row of the transition table: when a plan reaches it, the phase it enters and what it does to the records.
+pub struct Event {
+    pub plan: Plan
+    pub name: str
+    pub label: str
+    pub phase: Option<Phase>
+    pub effect: Effect
+    priv when: When
+    /// Letters of the outcomes that have this event: n fine, a pad abort, b breakup (only before it), m miss, h hard.
+    priv fails: str
+    priv capsule: Option<bool>
+}
+
+priv fn read_event(table: ic_core.Table, row: u64, marks: Marks) -> Event {
+    let at = table.text(row, 3)
+    let extra = table.text(row, 5)
+    Event {
+        plan: plan_named(table.text(row, 0)),
+        name: table.text(row, 1).to_owned(),
+        label: table.text(row, 2).to_owned(),
+        phase: phase_named(table.text(row, 6)),
+        effect: effect_named(table.text(row, 7)),
+        when: match at {
+            "fail" => .AfterFault(0),
+            "fail+100" => .AfterFault(100),
+            "out" => .EngineStops,
+            _ => .At((marks.named(at) ?? number_of(at)).to_i64()),
+        },
+        fails: table.text(row, 4).to_owned(),
+        capsule: if extra == "" { .None } else { .Some(extra == "capsule") },
+    }
+}
+
+pub fn plan_named(name: str) -> Plan {
+    match name {
+        "static_fire" => .Fire,
+        "heron_orbit" => .Orbit,
+        "big_ascent" => .Ascent,
+        "argosy_return" => .Return,
+        _ => .Hop,
+    }
+}
+
+priv fn phase_named(name: str) -> Option<Phase> {
+    match name {
+        "hold_down" => .Some(.HoldDown),
+        "ascent" => .Some(.Ascent),
+        "staged" => .Some(.Staged),
+        "descent" => .Some(.Descent),
+        "secured" => .Some(.Secured),
+        "broken" => .Some(.Broken),
+        "done" => .Some(.Done),
+        "aborted" => .Some(.Aborted),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+priv fn effect_named(name: str) -> Effect {
+    match name {
+        "take_fuel" => .TakeFuel,
+        "stand_down" => .StandDown,
+        "lose_all" => .LoseAll,
+        "lose_booster" => .LoseBooster,
+        "lose_ship" => .LoseShip,
+        "settle" => .Settle,
+        _ => .Nothing,
+    }
+}
+
+@derive(Copy, bind.Pack, std.Json)
+pub struct Moment {
+    pub tick: i64
+    pub event: u64
+}
+
+pub const COUNTDOWN: i64 = 200
+const ALONE_LIMIT: i64 = 100
+
+/// One flight, moved on by game time and never by an entity.
+@derive(bind.Pack, std.Json)
+pub struct Flight {
+    pub id: u64
+    pub owner: str
+    pub plan: Plan
+    /// Game time of ignition; the countdown runs before it.
+    pub start: i64
+    pub mount: Pos
+    /// The landing pad, or the tower's base for a big flight.
+    pub pad: Pos
+    pub pad_top: f64 = 0.125
+    pub yaw: f32 = 0.0
+    /// The ship comes down onto a standing booster.
+    pub onto_booster: bool = false
+    /// The rocket under test stands on the mount, with its upper stage or ship on top.
+    pub on_mount: bool = false
+    pub stacked: bool = false
+    pub capsule: bool = false
+    /// Who pressed the button, or whom the hired crew works for: a satellite in orbit is this player's.
+    pub launcher: u64
+    /// The government job it carries, 0 for none; `paid` once it earned its pay.
+    pub job: u64 = 0
+    pub paid: bool = false
+    pub crew_job: bool = false
+    /// The hired launch crew started it.
+    pub crewed: bool = false
+    /// The owner's own satellite aboard, empty when Atlas supplied it.
+    pub satellite: str = ""
+    pub kind: Kind
+    pub rockets: Vec<u64>
+    /// What the rockets go back to when nothing was used up.
+    pub before: RocketState = .Ready
+    pub odds: Odds
+    /// Drawn at launch; only `seen` may be shown, and it follows when things happen.
+    pub fault: Fault
+    pub seen: Fault = Fault {}
+    pub phase: Phase = .Countdown
+    pub fired: u64 = 0
+    pub report: Vec<str> = []
+    pub alone: i64 = 0
+    pub timeline: Vec<Moment> = []
+    pub rig: Option<Rig> = .None
+}
+
+pub fn Flight.active(flight: Flight) -> bool { !(flight.phase is .Done | .Aborted | .Failed) }
+
+pub fn Flight.big(flight: Flight) -> bool { flight.plan is .Ascent | .Return }
+
+/// Works out the curves and the order of events for what is known so far: after making, loading or a new fault.
+pub fn Flight.prepare(mut flight: Flight, catalog: Catalog) {
+    if flight.big() {
+        flight.rig = .Some(Rig.new(catalog, flight.plan, flight.mount, flight.pad, flight.onto_booster, flight.seen))
+    }
+    flight.timeline.clear()
+    for i in 0..catalog.events.len() {
+        let .Some(tick) = due(catalog.events[i], flight.plan, flight.capsule, flight.seen) else { continue }
+        // equal ticks keep the order of the table
+        let place = flight.timeline.len()
+        flight.timeline.push(Moment { tick, event: i })
+        while place > 0 && flight.timeline[place - 1].tick > tick {
+            flight.timeline[place] = flight.timeline[place - 1]
+            place -= 1
+        }
+        flight.timeline[place] = Moment { tick, event: i }
+    }
+}
+
+/// When an event comes on a flight that goes as `seen`, if it comes at all.
+priv fn due(event: Event, plan: Plan, capsule: bool, seen: Fault) -> Option<i64> {
+    let letter = match seen.kind {
+        .Fine => "n",
+        .Abort => "a",
+        .Breakup => "b",
+        .Hard => "h",
+        .Miss => "m",
+    }
+    if event.plan != plan || !event.fails.contains(letter) { return .None }
+    if event.capsule is .Some(wanted) && wanted != capsule { return .None }
+    let tick = match event.when {
+        .At(at) => at,
+        .AfterFault(later) => { return .Some(seen.at + later) },
+        .EngineStops => if seen.engine > 0 { seen.engine_at } else { return .None },
+    }
+    if seen.kind is .Breakup && tick >= seen.at { .None } else { .Some(tick) }
+}
+
+/// What a step needs to know about the world.
+@derive(Copy)
+pub struct Around {
+    /// An owner stands near the mount or one of their consoles.
+    pub watched: bool = true
+    /// Research lets a landed rocket keep its engine test.
+    pub keeps_test: bool = false
+}
+
+/// Moves a flight to `tick` after ignition: shows what has gone wrong, then runs every event that is due, once.
+/// Rows of the events that happened are added to `happened`. True when anything changed.
+pub fn Flight.step(mut flight: Flight, catalog: Catalog, tick: i64, around: Around, mut rockets: Vec<Rocket>, mut happened: Vec<u64>) -> bool {
+    if !flight.active() { return false }
+    if tick < 0 {
+        flight.alone = if around.watched || flight.rockets.is_empty() { 0 } else { flight.alone + 1 }
+        if flight.alone < ALONE_LIMIT { return false }
+        flight.stand_down(mut rockets)
+        flight.report = [catalog.say("alone", [])]
+        return true
+    }
+    let changed = reveal(mut flight, tick)
+    if changed { flight.prepare(catalog) }
+    while flight.active() && flight.fired < flight.timeline.len() && flight.timeline[flight.fired].tick <= tick {
+        let index = flight.timeline[flight.fired].event
+        flight.fired += 1
+        if catalog.events[index].phase is .Some(phase) { flight.phase = phase }
+        apply(mut flight, catalog, catalog.events[index].effect, around, mut rockets)
+        happened.push(index)
+        changed = true
+    }
+    changed
+}
+
+/// Shows a fault when it happens and not before.
+priv fn reveal(mut flight: Flight, tick: i64) -> bool {
+    let fault = flight.fault
+    let seen = flight.seen
+    if !(fault.kind is .Fine) && tick >= fault.at {
+        seen.kind = fault.kind
+        seen.at = fault.at
+    }
+    let still_up = fault.kind is .Fine | .Hard | .Miss || fault.engine_at < fault.at
+    if fault.engine > 0 && still_up && tick >= fault.engine_at {
+        seen.engine = fault.engine
+        seen.engine_at = fault.engine_at
+    }
+    let changed = seen != flight.seen
+    flight.seen = seen
+    changed
+}

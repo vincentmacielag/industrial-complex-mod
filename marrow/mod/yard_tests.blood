@@ -1,0 +1,218 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A small shipyard on Marrow's pretend server: bought, a patrol boat built in it, sold and kept, and the dock pumped out.
+
+const YT_BOARD: u32 = 9201
+const YT_CELLS: u32 = 9210
+const YT_GATE: u32 = 9260
+
+fn yt_dock(g: Game) -> u64 { g.waters.sea.docks.find_index({ d => d.id == "brinehold_drydock" }) ?? 0 }
+
+fn yt_stand(player: u32, x: i64, z: i64) needs { marrow.WorldWrite } {
+    assert marrow.WorldWrite.player_teleport(player, 0, marrow.Vec3d { x: x.to_f64() + 0.5, y: 66.0, z: z.to_f64() + 0.5 }, 90.0, 0.0)
+}
+
+fn yt_event(player: u32, id: str, at: (i64, i64, i64)) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: player, block_hash: our(id), x: at.0.to_i32(), y: at.1.to_i32(), z: at.2.to_i32(), ..ic_host.event() }
+}
+
+/// The yard's chunks, its blocks and its board, 10 blocks in from the gate.
+fn yt_build(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, d: ic_sea.Dock, topside: str) -> (i64, i64, i64) needs { marrow.WorldWrite } {
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let (x0, z0, x1, z1) = d.bounds()
+    marrow.sim_set_chunks_loaded(sim, 0, (x0 >> 4).to_i32(), (z0 >> 4).to_i32(), (x1 >> 4).to_i32(), (z1 >> 4).to_i32(), true)
+    marrow.sim_register_block_state(sim, YT_BOARD, "indcomplex:ship_project_board[facing=east]", true, 0, 1.0, whole)
+    marrow.sim_register_block_state(sim, MT_WATER, "minecraft:water", true, marrow.BLOCK_FLUID_WATER, 100.0, [])
+    let known: Vec<str> = []
+    for kind in 0..ic_sea.KINDS {
+        let name = ic_sea.cell_block(kind, d.sea, d.turned, topside)
+        if known.contains(name) { continue }
+        marrow.sim_register_block_state(sim, YT_CELLS + kind.to_u32(), name, true, 0, 1.0, whole)
+        known.push(name)
+    }
+    for (i, name) in [(0u32, "minecraft:red_concrete"), (1u32, "minecraft:yellow_concrete"), (2u32, "indcomplex:steel_block"), (3u32, "minecraft:gray_concrete")] {
+        if !known.contains(name) { marrow.sim_register_block_state(sim, YT_GATE + i, name, true, 0, 1.0, whole) }
+    }
+    let (x, z) = d.at(-10, d.basin.half + 4)
+    marrow.WorldWrite.set_block(0, x.to_i32(), 66, z.to_i32(), YT_BOARD)
+    (x, 66, z)
+}
+
+/// How many of the places of a stage hold the block that belongs there, and how many places there are. Where two cells
+/// share a place the later one stands, as with the white stripe on the paint.
+fn yt_standing(d: ic_sea.Dock, h: ic_sea.Hull, stage: u64) -> (u64, u64) needs { marrow.WorldRead } {
+    let cells = h.cells(stage)
+    let (n, all): (u64, u64) = (0, 0)
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let over = false
+        for k in i + 1..cells.len() { if cells[k].u == c.u && cells[k].v == c.v && cells[k].y == c.y { over = true } }
+        if over { continue }
+        all += 1
+        let p = d.cell(h, c)
+        if ic_host.block_name(0, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) == ic_sea.cell_block(c.kind, d.sea, d.turned, h.topside) { n += 1 }
+    }
+    (n, all)
+}
+
+/// Gives the player what the stage wants and hands it in.
+fn yt_supply(mut g: Game, dock: u64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let ship = g.waters.sea.slips[dock].ship ?? 0
+    let all: i64 = 0
+    for (part, _there) in g.waters.sea.slips[dock].wants(g.waters.sea.hulls[ship]) {
+        g.trade.give(1, ic_market.Gift { item: part.item.clone(), count: part.count, piece: ic_market.Piece {} })
+        assert tt_count(g, 1, part.item) == part.count
+        all += part.count
+    }
+    let said = tt_click(mut g, 1, ic_sea.YARD_HAND, -1, 0, "")
+    assert said == (if all == 1 { "Handed in 1 part." } else { "Handed in $all parts." })
+    for (part, there) in g.waters.sea.slips[dock].wants(g.waters.sea.hulls[ship]) { assert there == part.count && tt_count(g, 1, part.item) == 0 }
+}
+
+fn yt_until(mut g: Game, most: u64, done: (Game) -> bool) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let n: u64 = 0
+    while !done(g) && n < most {
+        g.tick()
+        n += 1
+    }
+    assert done(g)
+}
+
+fn yt_wet(d: ic_sea.Dock, along: i64, y: i32) -> u32 needs { marrow.WorldRead } {
+    let (x, z) = d.at(along, 3)
+    marrow.WorldRead.get_block(0, x.to_i32(), y, z.to_i32())
+}
+
+test "a yard is bought, a boat is built in it stage by stage, sold out to sea, and the dock pumped dry" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        yard_lots(g.waters.sea.docks, mut g.realty.land)
+        let dock = yt_dock(g)
+        let d = g.waters.sea.docks[dock].clone()
+        let h = g.waters.sea.hulls[0].clone()
+        let board = yt_build(sim, d, h.topside)
+        yt_stand(1, board.0 + 1, board.2)
+        yt_stand(2, board.0 + 1, board.2 + 1)
+        wt_time(sim, 1000)
+        wt_ticks(mut g, 60)
+        let key = g.trade.account(1)
+        let use_board = yt_event(1, SHIP_BOARD, board)
+
+        // Nobody's yet.
+        let _ = g.use_block(use_board)
+        assert gt_chat_has(sim, "Buy this shipyard first") && gt_seen(g, 1).title != "${d.name} - Ship Project"
+        let lot = g.realty.land.lots.find_index({ l => l.key == d.id }) ?? 0
+        let price = g.realty.land.price(g.realty.map, who_is(g, 1, key), lot)
+        g.trade.market.add_personal(key, price + 100000, "test", 0)
+        let sign = g.realty.land.lots[lot].board
+        yt_stand(1, sign.0, sign.2)
+        let _ = g.use_block(yt_event(1, "for_sale_sign", sign))
+        // The corsairs start out thinking little of anybody, and sell to nobody below 0.
+        assert tt_click(mut g, 1, ic_site.LAND_BUY, lot.to_i64(), price, "").starts_with("Needs standing 0 with ") && g.realty.land.deeds.is_empty()
+        let _ = g.lands.realm.set_standing(key, d.nation, 0)
+        let _ = g.use_block(yt_event(1, "for_sale_sign", sign))
+        assert tt_button(gt_seen(g, 1), ic_site.LAND_BUY) == (lot.to_i64(), price)
+        // It tells which ships fit before anybody pays for it: the freighter does not.
+        assert gt_seen(g, 1).widgets.any({ w => w is .Text { text, .. } && text.starts_with("Builds: ") && text.contains("Patrol Boat") && !text.contains("Cargo Freighter") })
+        let _ = tt_click(mut g, 1, ic_site.LAND_BUY, lot.to_i64(), price, "")
+        assert g.realty.land.at(d.x, d.z) is .Owned { .. }
+        yt_stand(1, board.0 + 1, board.2)
+
+        assert g.use_block(use_board) && gt_seen(g, 1).title == "${d.name} - Ship Project"
+        let _ = g.use_block(yt_event(2, SHIP_BOARD, board))
+        assert gt_seen(g, 2).title != "${d.name} - Ship Project"
+        // A freighter is too long for this dock.
+        assert tt_click(mut g, 1, ic_sea.YARD_START, 2, 0, "") == "That ship does not fit this dock."
+        let _ = tt_click(mut g, 1, ic_sea.YARD_PICK, 0, 0, "")
+        assert tt_button(gt_seen(g, 1), ic_sea.YARD_START) == (0, 0)
+        let _ = tt_click(mut g, 1, ic_sea.YARD_START, 0, 0, "")
+        // Each part has the machine beside it that makes it.
+        assert gt_seen(g, 1).widgets.any({ w => w is .List { verb, lines, .. } && verb == ic_sea.YARD_HAND && lines[0].cells[3].contains("Robot Welding Cell") })
+        assert made_on(g.work.t, "patrol_boat") == "Shipyard"
+        for _k in 0..6 { let _ = tt_click(mut g, 1, ic_sea.YARD_HIRE, 0, 0, "") }
+        assert g.waters.sea.slips[dock].welders == 6 && tt_click(mut g, 1, ic_sea.YARD_HIRE, 0, 0, "").starts_with("This yard holds at most 6")
+
+        // Nothing is laid without parts.
+        wt_ticks(mut g, 60)
+        assert g.waters.sea.slips[dock].laid == 0 && g.waters.crew
+        for stage in 0..ic_sea.STAGES {
+            yt_supply(mut g, dock)
+            if stage == 1 {
+                wt_ticks(mut g, 200)
+                let laid = g.waters.sea.slips[dock].laid
+                assert laid > 0 && laid < h.cells(1).len()
+                // The world is left and opened again half way.
+                let data = area_save(g, .Sea)
+                assert (try area_load(mut g, .Sea, data.clone())) is .Ok(_)
+                assert area_save(g, .Sea) == data && g.waters.sea.slips[dock].laid == laid && g.waters.sea.slips[dock].owner == key
+            }
+            yt_until(mut g, 1000, { q => q.waters.sea.slips[dock].stage == stage + 1 })
+            let (stands, all) = yt_standing(d, h, stage)
+            assert stands == all && all > 0
+        }
+        assert gt_chat_has(sim, "the ${h.label} is finished")
+
+        // A day's wages.
+        g.trade.market.now += DAY
+        wt_ticks(mut g, 45)
+        assert wt_unsaid(sim, "welders paid, ${ic_core.money(ic_sea.WAGE * 6)}") == ""
+        assert g.waters.sea.slips[dock].welders == 6
+
+        let before = tt_money(g, 1)
+        assert g.use_block(use_board)
+        let _ = tt_click(mut g, 1, ic_sea.YARD_SELL, 0, 0, "")
+        yt_until(mut g, 400, { q => q.waters.sea.slips[dock].ship is .None })
+        assert tt_money(g, 1) == before + h.payout && g.garage.m.len() == 0
+        // Open water where the hull and the gate were, up to the level of the sea.
+        for along in [-1i64, -9, -40, -(d.basin.long - 3)] { assert yt_wet(d, along, 62) == MT_WATER && yt_wet(d, along, 56) == MT_WATER && yt_wet(d, along, 63) == 0 }
+        for stage in 0..ic_sea.STAGES { assert yt_standing(d, h, stage).0 == 0 }
+
+        assert tt_click(mut g, 1, ic_sea.YARD_START, 0, 0, "").starts_with("The basin must be dry")
+        let _ = tt_click(mut g, 1, ic_sea.YARD_PUMP, 0, 0, "")
+        yt_until(mut g, 400, { q => q.waters.sea.slips[dock].water == .Dry })
+        assert yt_wet(d, -9, 62) == 0 && yt_wet(d, -40, 56) == 0 && ic_host.block_name(0, d.at(0, 3).0.to_i32(), 65, d.at(0, 3).1.to_i32()) == "minecraft:yellow_concrete"
+        assert !g.waters.crew
+    }
+}
+
+test "a scrapped project gives its parts back, and a kept boat floats before the gate" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        yard_lots(g.waters.sea.docks, mut g.realty.land)
+        let dock = yt_dock(g)
+        let d = g.waters.sea.docks[dock].clone()
+        let h = g.waters.sea.hulls[0].clone()
+        let board = yt_build(sim, d, h.topside)
+        yt_stand(1, board.0 + 1, board.2)
+        wt_ticks(mut g, 60)
+        let key = g.trade.account(1)
+        let lot = g.realty.land.lots.find_index({ l => l.key == d.id }) ?? 0
+        let _ = g.lands.realm.set_standing(key, d.nation, 0)
+        assert g.realty.land.buy_lot(g.realty.map, who_is(g, 1, key), lot, { _price, _why => true }).starts_with("Purchased")
+        assert g.use_block(yt_event(1, SHIP_BOARD, board))
+        let _ = tt_click(mut g, 1, ic_sea.YARD_START, 0, 0, "")
+        yt_supply(mut g, dock)
+        wt_ticks(mut g, 400)
+        assert yt_standing(d, h, 0).0 > 0
+        assert tt_click(mut g, 1, ic_sea.YARD_SCRAP, 0, 0, "") == "Scrapped: 2 parts back to you." && tt_count(g, 1, "keel_section") == 2
+        yt_until(mut g, 60, { q => q.waters.sea.slips[dock].ship is .None })
+        assert yt_standing(d, h, 0).0 == 0
+        assert !g.waters.sea.slips[dock].is_used()
+
+        // As if the whole boat had been built.
+        let _ = tt_click(mut g, 1, ic_sea.YARD_START, 0, 0, "")
+        g.waters.sea.slips[dock].stage = ic_sea.STAGES
+        let money = tt_money(g, 1)
+        assert g.use_block(yt_event(1, SHIP_BOARD, board))
+        let _ = tt_click(mut g, 1, ic_sea.YARD_KEEP, 0, 0, "")
+        yt_until(mut g, 600, { q => q.waters.sea.slips[dock].ship is .None })
+        assert g.garage.m.v[0].extra.owner == key
+        assert g.garage.m.len() == 1 && g.garage.m.v[0].profile == g.garage.m.t.profile_id(h.id) && tt_money(g, 1) == money
+        wt_ticks(mut g, 60)
+        assert (g.garage.m.v[0].y - 62.0).abs() < 2.0
+    }
+}

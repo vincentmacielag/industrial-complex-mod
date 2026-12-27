@@ -1,0 +1,118 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What turns and slides on a vehicle by itself: turrets that follow their gunner, doors, and a forklift's fork. All of it
+// goes to the drawing side in `aim_yaw` and `aim_pitch` of the prop; spec\move.md says how.
+
+const PLAIN: u8 = 0
+const TANK_GUN: u8 = 1
+const APC_GUN: u8 = 2
+const CHIN_GUN: u8 = 3
+const DECK_GUN: u8 = 4
+const FORK: u8 = 5
+const DOORS: u8 = 6
+/// As DOORS, and the pilot's action key slides them.
+const SIDE_DOORS: u8 = 7
+const SHIP_GUN: u8 = 8
+/// As DOORS, shut until somebody blows them open.
+const VAULT_DOORS: u8 = 9
+
+fn works_of(id: str) -> u8 {
+    match id {
+        "tank" => TANK_GUN,
+        "apc" => APC_GUN,
+        "attack_helicopter" => CHIN_GUN,
+        "patrol_boat" => DECK_GUN,
+        "gunboat" => SHIP_GUN,
+        "forklift" => FORK,
+        "heavy_lift_helicopter" | "stealth_jet" => DOORS,
+        "transport_helicopter" => SIDE_DOORS,
+        "armored_truck" => VAULT_DOORS,
+        _ => PLAIN,
+    }
+}
+
+const DOORS_OPEN: u8 = 4
+/// What of ours opens an armored truck: anything with one of these in its name.
+const BREACH_WORDS: [str; 10] = ["breach", "thermite", "torch", "drill", "crowbar", "lockpick", "c4", "cutting", "cutter", "explosive_charge"]
+
+fn breaks_in(id: str) -> bool {
+    for w in BREACH_WORDS { if id.contains(w) { return true } }
+    false
+}
+
+/// A click on an armored truck: its back doors want a breaching tool, and behind them is the vault. True opens it.
+fn Garage.at_vault(mut g: Garage, i: u64, r: ic_host.Rider, item: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.behind(i, r) {
+        ic_host.say_bar(r.id, "Armored cab. Try the rear doors.")
+        return false
+    }
+    if g.m.v[i].flags & DOORS_OPEN != 0 { return true }
+    for t in g.tools.breach {
+        if item == 0 || !is_item(item, t) { continue }
+        if !has_one(r, t, true) { return false }
+        g.m.v[i].flags |= DOORS_OPEN
+        g.sound(i, "indcomplex:explosion_big", 0.9, 1.6)
+        g.robbed(i, r.id, true)
+        return false
+    }
+    ic_host.say_bar(r.id, "The vault doors are locked. You will need a breaching charge.")
+    false
+}
+
+/// Before one tick of the driver's controls: what moves the fork and the side doors.
+fn Garage.work_parts(mut g: Garage, i: u64, flags: u32) {
+    let works = g.works[g.m.v[i].profile.to_u64()]
+    if works == SIDE_DOORS && flags & ic_move.IN_ACTION != 0 && g.m.v[i].in_flags & ic_move.IN_ACTION == 0 { g.m.v[i].flags ^= DOORS_OPEN }
+    if g.m.t.hot[g.m.v[i].profile.to_u64()].speed_mul_hooked > 0.0 && flags & ic_move.IN_ACTION != 0 && g.m.v[i].in_flags & ic_move.IN_ACTION == 0 { g.winch_keys.push(g.m.v[i].uid) }
+    if works == FORK {
+        ic_move.forklift_tick_fork(mut g.m, i, true, 0.0)
+        if flags & ic_move.IN_ACTION != 0 && g.m.v[i].in_flags & ic_move.IN_ACTION == 0 { g.fork_keys.push(g.m.v[i].uid) }
+    }
+}
+
+/// Follows the gunner by one tick, in degrees, and has the vehicle drawn again when it shows.
+fn Garage.aim(mut g: Garage, i: u64) {
+    let works = g.works[g.m.v[i].profile.to_u64()]
+    if works == PLAIN { return }
+    let (yaw, pitch) = (g.stands[i].aim_yaw, g.stands[i].aim_pitch)
+    let hull = g.m.v[i].yaw
+    let crew = g.m.v[i].extra.passengers.len()
+    // The second one aboard has the gun; alone it is the driver, but not at sea.
+    let gunner: Option<ic_host.Rider> = if crew > 1 { g.rider_of(g.m.v[i].extra.passengers[1]) } else if crew == 1 && (works == TANK_GUN || works == APC_GUN || works == CHIN_GUN) { g.rider_of(g.m.v[i].extra.passengers[0]) } else { .None }
+    let (to_yaw, to_pitch, manned) = match gunner {
+        .Some(r) => (degrees_between(hull, r.yaw.to_f64()), r.pitch.to_f64(), true),
+        .None => match g.stands[i].crew.look { .Some((y, p)) => (degrees_between(hull, y), p, true), .None => (0.0f64, 0.0f64, false) },
+    }
+    if works == TANK_GUN {
+        // The turret keeps its direction in the world while the hull turns below it. Its gun counts upwards.
+        let world = g.stands[i].turret ?? hull
+        if manned {
+            world += ic_move.clamp_f64(degrees_between(world, hull + to_yaw), -3.2, 3.2)
+            pitch += ic_move.clamp_f64(ic_move.clamp_f64(-to_pitch, -8.0, 20.0) - pitch, -1.6, 1.6)
+        }
+        g.stands[i].turret = .Some(world)
+        yaw = degrees_between(hull, world)
+    } else if works == APC_GUN {
+        yaw = if manned { to_yaw } else { rest(yaw, 0.8) }
+        pitch = if manned { ic_move.clamp_f64(to_pitch, -65.0, 25.0) } else { rest(pitch, 0.8) }
+    } else if works == CHIN_GUN {
+        yaw = if manned { ic_move.clamp_f64(yaw + degrees_between(yaw, to_yaw) * 0.4, -110.0, 110.0) } else { rest(yaw, 0.6) }
+        pitch = if manned { pitch + (ic_move.clamp_f64(to_pitch, -10.0, 50.0) - pitch) * 0.4 } else { rest(pitch, 0.6) }
+    } else if works == DECK_GUN {
+        yaw = if manned { to_yaw } else { rest(yaw, 0.9) }
+        pitch = if manned { ic_move.clamp_f64(to_pitch, -25.0, 45.0) } else { rest(pitch, 0.9) }
+    } else if works == SHIP_GUN {
+        yaw += ic_move.clamp_f64(degrees_between(yaw, to_yaw), -5.0, 5.0)
+        pitch += ic_move.clamp_f64(ic_move.clamp_f64(to_pitch, -35.0, 12.0) - pitch, -3.0, 3.0)
+    } else {
+        if works == VAULT_DOORS { g.m.v[i].door_prog += ((if g.m.v[i].flags & DOORS_OPEN != 0 { 1.0 } else { 0.0 }) - g.m.v[i].door_prog) * 0.12 }
+        // A quarter turn is all the way up or open.
+        let far = if works == FORK { g.m.v[i].extra.fork } else { g.m.v[i].door_prog }
+        pitch = if far < 0.01 { 0.0 } else if far > 0.99 { 90.0 } else { far * 90.0 }
+    }
+    g.stands[i].aim_yaw = yaw
+    g.stands[i].aim_pitch = pitch
+    if ic_move.abs_f64(degrees_between(g.stands[i].shown_yaw, yaw)) > 0.2 || ic_move.abs_f64(pitch - g.stands[i].shown_pitch) > 0.2 { g.stands[i].drawn = false }
+}
+
+fn rest(v: f64, keep: f64) -> f64 { if ic_move.abs_f64(v) < 0.3 { 0.0 } else { v * keep } }

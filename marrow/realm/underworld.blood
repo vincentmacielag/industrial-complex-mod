@@ -1,0 +1,518 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Selling what was stolen: the fence of a crime group, the pawn broker, the launderer who cleans marked
+// cash, and the runner who carries goods to whoever pays best. A fence also has jobs and tips.
+
+const PAWN_RATE: f64 = 0.4
+const FENCE_RATE: f64 = 0.5
+const RIVAL_RATE: f64 = 1.3
+/// What a fence desk pays for money, gold and jewels from a robbery.
+const LOOT_RATE: f64 = 0.7
+const JOB_TICKS: i64 = 48000
+const TIP_TICKS: i64 = 12000
+/// Percent an outside runner and the player's own courier keep, and how far they go to a buyer whose place nobody knows.
+const RUNNER_CUT: i64 = 30
+const COURIER_CUT: i64 = 20
+const SOMEWHERE: f64 = 1200.0
+/// Slots from here on are not the player's own: STORED + 64 times the number of a store + its slot.
+pub const STORED: u64 = 1024
+const LOOT: [(str, i64, str); 4] = [("cash_bundle", 1000, "Marked cash bundle"), ("gold_bar", 8000, "Vault gold bar"), ("bearer_bond", 15000, "Bearer bond"),
+    ("casino_plaque", 10000, "Casino plaque")]
+/// The mark on jewels taken from a case.
+pub const STOLEN: i64 = 1
+
+/// Goods on their way to a buyer: for what, to which site and which group, 0 and "" for a broker.
+@derive(bind.Pack)
+pub struct Parcel { pub item: str, pub count: i64, pub mark: i64, pub sale: i64, pub site: i64, pub gang: str }
+
+/// A courier the player has hired; `free` is false while they are out for anybody.
+pub struct Courier { pub hire: u32, pub name: str, pub free: bool = true }
+
+/// Who would go now, for how many percent; `free` is false when everybody is out. `hire` 0 is an outside runner.
+pub struct Sender { pub hire: u32, pub name: str, pub cut: i64, pub free: bool, pub text: str }
+
+/// A runner or a hired courier on his way. `back` means that a buyer fell away and he brings the goods home.
+@derive(bind.Pack)
+pub struct Trip {
+    pub player: u64
+    pub hire: u32
+    pub name: str
+    pub cut: i64
+    pub left: i64
+    pub back: bool
+    pub told: bool
+    pub items: Vec<Parcel>
+}
+
+/// A stack a runner would take, who pays for it and how long he is on his way.
+pub struct Load { pub slot: u64, pub parcel: Parcel, pub buyer: str, pub seconds: i64 }
+
+/// What a fence said when a player walked up, and the job he has for them.
+pub struct FenceTalk { pub deal: Deal, pub offer: Option<UwJob> }
+
+fn rounded(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+/// The part of its value a fence pays; `gang` is empty for the pawn broker.
+pub fn fence_unit_mult(tables: Tables, gang: str, standing: i64, kind: str, from: str) -> f64 {
+    if gang == "" { return PAWN_RATE }
+    let mult = FENCE_RATE * gang_want(tables, gang, kind) * gang_standing_mult(tables, standing)
+    if gang_rival_of(tables, gang, from) { mult * RIVAL_RATE } else { mult }
+}
+
+fn fence_pay(tables: Tables, gang: str, standing: i64, row: u64, count: i64, from: str) -> i64 {
+    let worth = (table_int(tables.hot_goods, row, 3) * count).to_f64()
+    rounded(worth * fence_unit_mult(tables, gang, standing, tables.hot_goods.text(row, 0).to_owned(), from))
+}
+
+fn Realm.fence_deals(realm: Realm, player: u64, gang: str) -> bool {
+    realm.crime_standing(player, gang) > HOSTILE && realm.crime_heat(player, gang) < TOO_HOT
+}
+
+/// What the groups think of a sale: the buyer likes it, whoever was robbed does not.
+fn Realm.fence_after(mut realm: Realm, tables: Tables, mut d: Deal, player: u64, gang: str, total: i64, origins: Vec<str>) {
+    if gang != "" {
+        if realm.crime_add_standing(tables, player, gang, std.num.clamp(total / 2500, 1, 6), "fenced goods") is .Some(line) { d.said.push(line) }
+    }
+    for from in origins {
+        if from == gang { continue }
+        if realm.crime_add_standing(tables, player, from, -1, "you sold their goods") is .Some(line) { d.said.push(line) }
+    }
+}
+
+fn add_once(mut list: Vec<str>, one: str) {
+    if one == "" { return }
+    for have in list { if have == one { return } }
+    list.push(one.clone())
+}
+
+/// Sells every stolen good the player carries at the desk at `at`.
+pub fn Realm.fence_sell(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, h: Hands, at: Spot3, day: i64) -> Deal {
+    let d = Deal.new()
+    let gang = ""
+    let site: i64 = 0
+    if realm.stash_near(at, 24) is .Some(i) {
+        gang = realm.crime.sites[i].faction.clone()
+        site = realm.crime.sites[i].id
+        realm.find_stash(tables, mut d, player, i)
+        if realm.crime_standing(player, gang) <= HOSTILE {
+            d.said.push("\"You are not welcome here.\" ${gang_name(tables, gang)} knows you.")
+            d.guards.push(site)
+            return d
+        }
+        if realm.crime_heat(player, gang) >= TOO_HOT {
+            d.said.push("\"Too hot. Come back when the heat dies down.\"")
+            return d
+        }
+    }
+    let standing = realm.crime_standing(player, gang)
+    let total: i64 = 0
+    let sold: i64 = 0
+    let own = false
+    let origins: Vec<str> = []
+    for s in h.held {
+        let .Some(row) = hot_row(tables, s.item) else { continue }
+        let from = gang_marked(tables, s.piece.paid)
+        if gang != "" && from == gang { own = true; continue }
+        total += fence_pay(tables, gang, standing, row, s.count, from)
+        sold += s.count
+        add_once(mut origins, from)
+        d.takes.push((s.slot, s.count))
+    }
+    if own {
+        d.said.push("\"That is OUR stuff. You have some nerve.\"")
+        if realm.crime_add_standing(tables, player, gang, -4, "tried to sell their own goods back") is .Some(line) { d.said.push(line) }
+        d.guards.push(site)
+    }
+    if sold == 0 {
+        if !own { d.said.push("Nothing hot to sell. Hold (or carry) stolen goods and right-click.") }
+        return d
+    }
+    let name = gang_name(tables, gang)
+    market.deposit(player, total, if gang == "" { "Pawn back room" } else { "$name fence" }, day, "")
+    d.said.push(if gang == "" { "The broker paid ${ic_core.money(total)} for $sold hot items (40%, a pawn broker lowballs; a faction fence pays more)." }
+        else { "$name paid ${ic_core.money(total)} for $sold hot items." })
+    realm.fence_after(tables, mut d, player, gang, total, origins)
+    d
+}
+
+// ---- jobs and tips ----
+
+fn Realm.job_of(realm: Realm, player: u64) -> Option<u64> {
+    for i in 0..realm.crime.jobs.len() { if realm.crime.jobs[i].player == player { return .Some(i) } }
+    .None
+}
+
+fn Realm.drop_job(mut realm: Realm, player: u64) { realm.crime.jobs = realm.crime.jobs.filter { j => j.player != player } }
+
+pub fn job_text(tables: Tables, job: UwJob, now: i64) -> str {
+    "Job for ${gang_name(tables, job.faction)}: rob a ${gang_name(tables, job.target)} stash. ${ic_core.money(job.pay)}, ${std.num.max(0, (job.deadline - now) / MINUTE)} min left."
+}
+
+/// What a group pays for, best first, with the price for this player.
+pub fn Realm.fence_buys(realm: Realm, tables: Tables, player: u64, gang: str) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    let standing = realm.crime_standing(player, gang)
+    let t = tables.gang_wants
+    for row in 0..t.len() {
+        if t.text(row, 0) != gang { continue }
+        let kind = t.text(row, 1).to_owned()
+        let label = tables.hot_goods.text(tables.hot_goods.row(kind) ?? 0, 2).to_owned()
+        out.push((label, rounded(fence_unit_mult(tables, gang, standing, kind, "") * 100.0)))
+    }
+    out
+}
+
+/// Tells a trusted player where the nearest site is that they do not know. A made man hears of every group's.
+fn Realm.fence_tip(mut realm: Realm, tables: Tables, mut d: Deal, player: u64, gang: str, at: Spot3, now: i64) {
+    let standing = realm.crime_standing(player, gang)
+    if standing < TRUSTED || now - (realm.crime.tips.lookup(player) ?? -99999) <= TIP_TICKS { return }
+    let found: Option<u64> = .None
+    let best: i64 = 0
+    for i in 0..realm.crime.sites.len() {
+        let s = realm.crime.sites[i]
+        if realm.knows_stash(player, s.id) || (standing < MADE && !gang_rival_of(tables, gang, s.faction)) { continue }
+        let far = (s.x - at.x) * (s.x - at.x) + (s.y - at.y) * (s.y - at.y) + (s.z - at.z) * (s.z - at.z)
+        if found is .None || far < best { best = far; found = .Some(i) }
+    }
+    let .Some(i) = found else { return }
+    realm.crime.tips.insert(player, now)
+    let s = realm.crime.sites[i]
+    d.said.push("\"Between us: ${gang_name(tables, s.faction)} has a place at ${s.x} ${s.z}.\"")
+    realm.find_stash(tables, mut d, player, i)
+}
+
+/// The player walks up to a fence desk with nothing to sell.
+pub fn Realm.fence_talk(mut realm: Realm, tables: Tables, player: u64, at: Spot3, now: i64, mut rng: ic_core.Rng) -> FenceTalk {
+    let d = Deal.new()
+    let .Some(i) = realm.stash_near(at, 24) else {
+        d.said.push("Back-room broker: hold hot goods and right-click. I pay 40%. A faction's own fence pays better, if you can find one.")
+        return FenceTalk { deal: d, offer: .None }
+    }
+    let gang = realm.crime.sites[i].faction.clone()
+    let tier = realm.crime.sites[i].tier
+    realm.find_stash(tables, mut d, player, i)
+    let standing = realm.crime_standing(player, gang)
+    d.said.push("== ${gang_name(tables, gang)} fence ==  standing $standing (${gang_tier(tables, standing)}), heat ${realm.crime_heat(player, gang)}")
+    let buys = "Buys: "
+    for b in realm.fence_buys(tables, player, gang) { buys.push("${b.0} ${b.1}%, ") }
+    d.said.push(buys)
+    let rivals = gang_rivals(tables, gang)
+    d.said.push("Goods stolen from ${gang_name(tables, rivals[0])} pay +30%. Their own goods they refuse.")
+    if standing <= HOSTILE {
+        d.said.push("\"Get out.\"")
+        d.guards.push(realm.crime.sites[i].id)
+        return FenceTalk { deal: d, offer: .None }
+    }
+    realm.fence_tip(tables, mut d, player, gang, at, now)
+    if realm.job_of(player) is .Some(j) {
+        if realm.crime.jobs[j].deadline >= now {
+            d.said.push(job_text(tables, realm.crime.jobs[j], now))
+            return FenceTalk { deal: d, offer: .None }
+        }
+        realm.drop_job(player)
+        d.said.push("Your last job ran out of time.")
+    }
+    if standing < 10 {
+        d.said.push("Fence goods here to earn standing. At 10 they start offering jobs.")
+        return FenceTalk { deal: d, offer: .None }
+    }
+    let targets: Vec<str> = []
+    for r in rivals { for s in realm.crime.sites { if s.faction == r && s.crates.len() > 0 { add_once(mut targets, r) } } }
+    if targets.len() == 0 {
+        d.said.push("No jobs right now: none of their rivals' stashes are known.")
+        return FenceTalk { deal: d, offer: .None }
+    }
+    let target = targets[rng.next_int(targets.len())].clone()
+    let pay = rounded((6000 + 2500 * tier).to_f64() * (if standing >= MADE { 1.5 } else { 1.0 }))
+    FenceTalk { deal: d, offer: .Some(UwJob { player: player, faction: gang, target: target, deadline: now + JOB_TICKS, pay: pay }) }
+}
+
+/// The player takes the job a fence offered.
+pub fn Realm.take_job(mut realm: Realm, tables: Tables, offer: UwJob, now: i64) -> str {
+    if realm.job_of(offer.player) is .Some(_) { return "Finish the job you have first." }
+    let job = offer.clone()
+    job.deadline = now + JOB_TICKS
+    let text = job_text(tables, job, now)
+    realm.crime.jobs.push(job)
+    "Job taken. $text Find one with the Underworld app or the rumours."
+}
+
+/// What people in town whisper about crime groups.
+pub fn Realm.crime_rumours(realm: Realm, tables: Tables, player: u64, at: Spot3, mut rng: ic_core.Rng) -> Vec<str> {
+    let out: Vec<str> = []
+    let best: i64 = 900 * 900
+    let found: Option<u64> = .None
+    for i in 0..realm.crime.sites.len() {
+        let s = realm.crime.sites[i]
+        let far = (s.x - at.x) * (s.x - at.x) + (s.y - at.y) * (s.y - at.y) + (s.z - at.z) * (s.z - at.z)
+        if far < best && !realm.knows_stash(player, s.id) { best = far; found = .Some(i) }
+    }
+    if found is .Some(i) {
+        let s = realm.crime.sites[i]
+        let kind = if s.city { "a back-street stash house" } else { "a warehouse out in the open country" }
+        out.push("They say ${gang_name(tables, s.faction)} keeps hot goods in $kind somewhere around ${rounded(s.x.to_f64() / 64.0) * 64}, ${rounded(s.z.to_f64() / 64.0) * 64}. Guards, a locked crate and a fence inside.")
+    }
+    if rng.next_int(3) == 0 {
+        let id = tables.gangs.text(rng.next_int(tables.gangs.len()), 0).to_owned()
+        out.push("If you hold goods you took from ${gang_name(tables, gang_rivals(tables, id)[0])}, ${gang_name(tables, id)} pays extra for them. Never offer them their own goods back.")
+    }
+    out
+}
+
+// ---- loot and marked cash ----
+
+/// What a stack from a robbery is worth, 0 when it is none.
+pub fn loot_value(tables: Tables, s: ic_market.Held) -> i64 {
+    for l in LOOT { if l.0 == s.item { return (if s.piece.paid > 0 { s.piece.paid } else { l.1 }) * s.count } }
+    if s.piece.paid != STOLEN { return 0 }
+    if tables.jewelry.row(s.item) is .Some(row) { table_int(tables.jewelry, row, 4) * s.count } else { 0 }
+}
+
+/// A fence desk takes money, gold, bonds and stolen jewels for 70 percent.
+pub fn loot_redeem(tables: Tables, mut market: ic_market.Market, player: u64, h: Hands, day: i64) -> Deal {
+    let d = Deal.new()
+    let total: i64 = 0
+    let n: i64 = 0
+    for s in h.held {
+        let worth = loot_value(tables, s)
+        if worth == 0 { continue }
+        total += worth
+        n += s.count
+        d.takes.push((s.slot, s.count))
+    }
+    if n == 0 { return d }
+    let pay = rounded(total.to_f64() * LOOT_RATE)
+    market.deposit(player, pay, "Fence", day, "")
+    d.said.push("Fence paid ${ic_core.money(pay)} for $n items (70% of ${ic_core.money(total)})")
+    d
+}
+
+/// Whether a fence of the Ledger talks to a player: in the back of a front he looks at who comes in, at a hideout
+/// nobody got past the guards for nothing.
+pub fn ledger_fence_talks(rep: i64, in_front: bool) -> bool { rep >= MEMBER_REP || !in_front }
+
+pub const LEDGER_FENCE_WORDS: str = "Stolen goods? Gold, bonds, plaques, whatever fell off a truck. Seventy cents on the dollar, no questions. Goods lifted from a crew are hotter: fifty cents. I don't haggle."
+
+/// A fence of the Ledger takes loot for 70 percent and what was lifted from a crew for 50, but no marked cash: that goes
+/// to the launderer. What he takes and pays, and how many things that is.
+pub fn ledger_fence_offer(tables: Tables, h: Hands) -> (Vec<(u64, i64)>, i64, i64) {
+    let takes: Vec<(u64, i64)> = []
+    let loot: i64 = 0
+    let hot: i64 = 0
+    let n: i64 = 0
+    for s in h.held {
+        if s.item == "cash_bundle" || s.item == "hot_cash" { continue }
+        let (a, b) = (loot_value(tables, s), hot_unit(tables, s.item) * s.count)
+        if a == 0 && b == 0 { continue }
+        if b > 0 { hot += b } else { loot += a }
+        n += s.count
+        takes.push((s.slot, s.count))
+    }
+    (takes, (loot.to_f64() * LOOT_RATE).to_i64() + (hot.to_f64() * FENCE_RATE).to_i64(), n)
+}
+
+pub fn ledger_fence_sell(tables: Tables, mut market: ic_market.Market, player: u64, h: Hands, day: i64) -> Deal {
+    let d = Deal.new()
+    let (takes, pay, n) = ledger_fence_offer(tables, h)
+    if n == 0 {
+        d.said.push("Nothing I'd buy on you. (Cash goes to the launderer.)")
+        return d
+    }
+    d.takes = takes
+    market.deposit(player, pay, "fence sale", day, "")
+    d.said.push("$n items, $$$pay to your account. Pleasure.")
+    d
+}
+
+/// The share of marked cash the launderer pays out, 0 while he does not know the player.
+pub fn launder_rate(rep: i64) -> f64 { if rep >= MADE { 0.85 } else if rep >= TRUSTED { 0.72 } else if rep >= 10 { 0.6 } else { 0.0 } }
+
+pub fn launder_words(rep: i64) -> str {
+    if rep < 10 { return "I don't know you." }
+    "Marked cash comes in, clean money goes out. My rate for you is ${(launder_rate(rep) * 100.0).to_i64()}%."
+}
+
+/// Turns marked bundles and the hot cash of crime groups into clean money.
+pub fn Realm.launder(realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, h: Hands, day: i64) -> Deal {
+    let d = Deal.new()
+    let rate = launder_rate(realm.ledger_rep(player))
+    if rate == 0.0 { return d }
+    let total: i64 = 0
+    let n: i64 = 0
+    for s in h.held {
+        if s.item != "cash_bundle" && s.item != "hot_cash" { continue }
+        total += if s.item == "hot_cash" { hot_unit(tables, s.item) * s.count } else { loot_value(tables, s) }
+        n += s.count
+        d.takes.push((s.slot, s.count))
+    }
+    if n == 0 {
+        d.said.push("No bundles on you.")
+        return d
+    }
+    let pay = (total.to_f64() * rate).to_i64()
+    market.deposit(player, pay, "laundered cash", day, "")
+    d.said.push("$n bundles, $$$total dirty, $$$pay clean. Deposited.")
+    d
+}
+
+// ---- the runner ----
+
+/// What whoever goes for `cut` percent keeps of a sale, rounded up.
+pub fn runner_cut(sale: i64, cut: i64) -> i64 { (sale * cut + 99) / 100 }
+
+/// The player's own courier if one is in, else an outside runner; only one of those works for a player at a time.
+pub fn Realm.sender(realm: Realm, player: u64, hired: Vec<Courier>) -> Sender {
+    for h in hired {
+        let out = !h.free
+        for t in realm.crime.trips { if t.player == player && t.hire == h.hire { out = true } }
+        if !out { return Sender { hire: h.hire, name: h.name.clone(), cut: COURIER_CUT, free: true, text: "Your courier ${h.name} takes $COURIER_CUT%." } }
+    }
+    let any = hired.len() > 0
+    for t in realm.crime.trips {
+        if t.player == player && t.hire == 0 {
+            return Sender { hire: 0, name: "", cut: RUNNER_CUT, free: false, text: if any { "Your courier and a runner are out. Wait for one." } else { "Your runner is still out. Wait for him." } }
+        }
+    }
+    Sender { hire: 0, name: "A runner", cut: RUNNER_CUT, free: true,
+        text: if any { "Your courier is busy. A one-time runner takes $RUNNER_CUT%." }
+            else { "No courier hired. A one-time runner takes $RUNNER_CUT%. A hired courier (Staff page) takes $COURIER_CUT%." } }
+}
+
+/// Every stack he would take, each priced at the best a sale by hand would bring right now.
+pub fn Realm.runner_loads(realm: Realm, tables: Tables, player: u64, h: Hands, x: f64, z: f64) -> Vec<Load> {
+    let out: Vec<Load> = []
+    for s in h.held {
+        let l = Load { slot: s.slot, parcel: Parcel { item: s.item.clone(), count: s.count, mark: s.piece.paid, sale: 0, site: 0, gang: "" }, buyer: "Fence desk", seconds: 0 }
+        let far = SOMEWHERE
+        if hot_row(tables, s.item) is .Some(row) {
+            let from = gang_marked(tables, s.piece.paid)
+            l.parcel.sale = fence_pay(tables, "", 0, row, s.count, from)
+            l.buyer = "Pawn back room"
+            for i in 0..realm.crime.sites.len() {
+                let site = realm.crime.sites[i]
+                if site.faction == from || !realm.knows_stash(player, site.id) || !realm.fence_deals(player, site.faction) { continue }
+                let pay = fence_pay(tables, site.faction, realm.crime_standing(player, site.faction), row, s.count, from)
+                let away = std.f64.sqrt((site.x.to_f64() - x) * (site.x.to_f64() - x) + (site.z.to_f64() - z) * (site.z.to_f64() - z))
+                if pay < l.parcel.sale || (pay == l.parcel.sale && (l.parcel.site == 0 || away >= far)) { continue }
+                l.parcel.sale = pay
+                l.parcel.site = site.id
+                l.parcel.gang = site.faction.clone()
+                l.buyer = "${gang_name(tables, site.faction)} fence"
+                far = away
+            }
+        } else {
+            let rate = LOOT_RATE
+            let wash = launder_rate(realm.ledger_rep(player))
+            if s.item == "cash_bundle" && wash > rate { rate = wash; l.buyer = "Launderer" }
+            l.parcel.sale = std.f64.floor(loot_value(tables, s).to_f64() * rate + 0.000001).to_i64()
+        }
+        if s.slot >= STORED { l.buyer = "${l.buyer}, from storage" }
+        l.seconds = std.num.clamp(120.0 + far / 10.0, 120.0, 480.0).to_i64()
+        if l.parcel.sale > 0 { out.push(l) }
+    }
+    out
+}
+
+/// Sends somebody off with the stacks in `slots`. `shown` is what the player was told they would get.
+pub fn Realm.runner_send(mut realm: Realm, player: u64, hired: Vec<Courier>, loads: Vec<Load>, slots: Vec<u64>, shown: i64) -> Deal {
+    let d = Deal.new()
+    let who = realm.sender(player, hired)
+    if !who.free { d.said.push(who.text.clone()); return d }
+    let sale: i64 = 0
+    let seconds: i64 = 0
+    let items: Vec<Parcel> = []
+    for l in loads {
+        for s in slots {
+            if s != l.slot { continue }
+            sale += l.parcel.sale
+            seconds = std.num.max(seconds, l.seconds)
+            items.push(l.parcel.clone())
+            d.takes.push((l.slot, l.parcel.count))
+        }
+    }
+    if items.len() == 0 { d.said.push("Tick something to sell first."); return d }
+    if items.len() != slots.len() || sale - runner_cut(sale, who.cut) != shown {
+        d.takes = []
+        d.said.push("Your goods or the prices changed. Check the list and press again.")
+        return d
+    }
+    realm.crime.trips.push(Trip { player: player, hire: who.hire, name: who.name.clone(), cut: who.cut, left: seconds * 20, back: false, told: false, items: items })
+    d.said.push("${who.name} left with your goods. About ${(seconds + 59) / 60} min.")
+    d
+}
+
+/// Time passes for everybody who is out for a player who is here. `room` is how many stacks they can still carry.
+/// A courier who was let go on the way brings the goods back.
+pub fn Realm.runner_step(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, hired: Vec<Courier>, ticks: i64, room: i64, day: i64) -> Deal {
+    let d = Deal.new()
+    for i in 0..realm.crime.trips.len() {
+        if realm.crime.trips[i].player != player { continue }
+        let hire = realm.crime.trips[i].hire
+        if hire != 0 && !hired.any({ h => h.hire == hire }) { realm.crime.trips[i].back = true }
+        if !realm.crime.trips[i].back {
+            realm.crime.trips[i].left -= ticks
+            if realm.crime.trips[i].left > 0 { continue }
+            realm.runner_settle(tables, mut market, mut d, i, day)
+        }
+        if realm.crime.trips[i].back { runner_return(mut realm.crime.trips[i], mut d, room) }
+    }
+    realm.crime.trips = realm.crime.trips.filter { t => t.items.len() > 0 }
+    d
+}
+
+/// Time passes for trip `i` while its player is away and a manager is at work. Nothing is sold before the player is
+/// back; what the sale will bring is returned once, when the courier has arrived.
+pub fn Realm.runner_away(mut realm: Realm, i: u64, ticks: i64) -> i64 {
+    if realm.crime.trips[i].back || realm.crime.trips[i].left <= 0 { return 0 }
+    realm.crime.trips[i].left = std.num.max(0, realm.crime.trips[i].left - ticks)
+    if realm.crime.trips[i].left > 0 { return 0 }
+    let sale: i64 = 0
+    for p in realm.crime.trips[i].items { sale += p.sale }
+    sale - runner_cut(sale, realm.crime.trips[i].cut)
+}
+
+/// Pays out what was sold; what no fence takes any more stays with the runner.
+fn Realm.runner_settle(mut realm: Realm, tables: Tables, mut market: ic_market.Market, mut d: Deal, i: u64, day: i64) {
+    let player = realm.crime.trips[i].player
+    let kept: Vec<Parcel> = []
+    let sale: i64 = 0
+    let sold: i64 = 0
+    // Per group that bought: what it paid, and whose goods it got.
+    let buyers: Vec<str> = []
+    let sums: Vec<i64> = []
+    let origins: Vec<Vec<str>> = []
+    for p in realm.crime.trips[i].items {
+        if p.site != 0 && (realm.stash_row(p.site) is .None || !realm.fence_deals(player, p.gang)) { kept.push(p.clone()); continue }
+        sale += p.sale
+        sold += p.count
+        if hot_row(tables, p.item) is .None { continue }
+        let b = buyers.len()
+        for k in 0..buyers.len() { if buyers[k] == p.gang { b = k } }
+        if b == buyers.len() { buyers.push(p.gang.clone()); sums.push(0); origins.push([]) }
+        sums[b] += p.sale
+        add_once(mut origins[b], gang_marked(tables, p.mark))
+    }
+    realm.crime.trips[i].back = kept.len() > 0
+    realm.crime.trips[i].items = kept
+    if sold == 0 { return }
+    let cut = realm.crime.trips[i].cut
+    let get = sale - runner_cut(sale, cut)
+    market.deposit(player, get, "Fence courier", day, "")
+    d.said.push("[Courier] ${realm.crime.trips[i].name} sold $sold item${if sold == 1 { "" } else { "s" }} for ${ic_core.money(sale)} and kept $cut%. You got ${ic_core.money(get)}.")
+    for b in 0..buyers.len() { realm.fence_after(tables, mut d, player, buyers[b], sums[b], origins[b]) }
+}
+
+fn runner_return(mut t: Trip, mut d: Deal, room: i64) {
+    let kept: Vec<Parcel> = []
+    for p in t.items {
+        if d.gifts.len().to_i64() >= room { kept.push(p.clone()); continue }
+        d.gifts.push(ic_market.Gift { item: p.item.clone(), count: p.count, piece: ic_market.Piece { paid: p.mark } })
+    }
+    t.items = kept
+    if t.items.len() == 0 {
+        d.said.push("[Courier] The sale fell through. Your goods are back in your inventory.")
+    } else if !t.told {
+        t.told = true
+        d.said.push("[Courier] The sale fell through. Make room in your inventory to get your goods back.")
+    }
+}

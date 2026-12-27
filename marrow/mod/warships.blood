@@ -1,0 +1,452 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The warships of the nations in the world: where their battles are, what is seen and heard of them, whom their shells
+// hurt and what is left of them. The rules are ic_sea's. They fight on the nations map only, which says where the sea is.
+// With no ship about nothing runs but a look at the war now and then.
+
+const FLEET_MOST: u64 = 12
+const BATTLE_EVERY: u64 = 12000
+const FIRST_BATTLE: u64 = 600
+const FLEET_GAP: i64 = 80
+/// Ships sail while somebody is this near, and are gone when nobody is within `FLEET_LOST`.
+const FLEET_SAILS: i64 = 500
+const FLEET_LOST: i64 = 900
+const FLEET_WATCHED: i64 = 200
+const WARSHIP_FAR: f64 = 320.0
+/// `Mark.who` is a player, or with this bit a vehicle by its `uid`.
+const BOAT: u64 = 0x100_0000_0000
+const SHELL_PROPS: u64 = 0x200_0000_0000
+const WARSHIP_PROPS: u64 = 0x100_0000_0000
+/// The weapons of a ship, eight numbers for each ship.
+const WEAPON_PROPS: u64 = 0x300_0000_0000
+/// A warship with this flag is drawn without its weapons: they stand on it as props of their own.
+const NO_WEAPONS: u32 = 1 << 18
+const SEA_TOP: f64 = 62.0 + WATER_TOP
+
+/// A ship that is still to be put in the water, one a tick.
+@derive(Copy)
+struct Coming { class: u64, side: u64, x: i64, z: i64 }
+
+pub struct Navy {
+    pub fleet: ic_sea.Fleet
+    /// The model of each class.
+    looks: Vec<u32>
+    /// The models of a gun, twin guns, rockets and a machine gun.
+    arms: [u32; 4]
+    coming: Vec<Coming>
+    /// Nations whose ships fight though they are at peace, because an operator said so.
+    drills: Vec<(str, str)> = []
+    battle_at: u64
+    marks: Vec<ic_sea.Mark>
+    /// Players near the ships: what each nation thinks of them, as `Mark.hated_by` has it.
+    moods: Vec<(u32, u32)>
+    bodies: Vec<ic_host.Body>
+}
+
+pub fn Navy.new(nations: ic_core.Table) -> Navy {
+    let ids: Vec<str> = []
+    for r in 0..nations.len() { ids.push(nations.text(r, 0).to_owned()) }
+    let fleet = ic_sea.Fleet.new(move ids)
+    let looks = fleet.names.map { n => ic_scene.model_key("warship_$n") }
+    Navy { fleet: move fleet, looks: looks, arms: [ic_scene.model_key("ship_gun"), ic_scene.model_key("ship_gun_twin"), ic_scene.model_key("ship_missile"), ic_scene.model_key("ship_mg")], coming: [], battle_at: 0, marks: [], moods: [], bodies: [] }
+}
+
+fn warship_prop(id: u64) -> u64 { ic_scene.prop_id(Area.Sea.number(), WARSHIP_PROPS + id) }
+fn weapon_prop(id: u64, i: u64) -> u64 { ic_scene.prop_id(Area.Sea.number(), WEAPON_PROPS + id * 8 + i) }
+fn shell_prop(id: u64) -> u64 { ic_scene.prop_id(Area.Sea.number(), SHELL_PROPS + id) }
+
+fn navy_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.open {
+        // No nations, no warships; but a gunboat's shells fly anywhere.
+        if g.waters.navy.fleet.shells.is_empty() { return }
+        fly_shells(mut g)
+        show_bangs(mut g)
+        return
+    }
+    if g.clock % 400 == 21 { naval_battle(mut g, c, false) }
+    if !g.waters.navy.coming.is_empty() { launch_warship(mut g) }
+    if g.clock % 200 == 11 && !g.waters.navy.fleet.ships.is_empty() { recall_warships(mut g, c) }
+    take_hits(mut g)
+    g.combat.hulls.clear()
+    if g.waters.navy.fleet.ships.is_empty() && g.waters.navy.fleet.shells.is_empty() { return }
+    mark_targets(mut g, c)
+    sail_warships(mut g, c)
+    fly_shells(mut g)
+    show_bangs(mut g)
+}
+
+// ---- battles ----
+
+/// Whether the sea is open and deep for 40 blocks round a place.
+fn open_sea(mut map: ic_site.NatMap, x: i64, z: i64) -> bool {
+    for dx in [-40i64, 0, 40] { for dz in [-40i64, 0, 40] { if map.ground(x + dx, z + dz) > ic_sea.YARD_WATER - 5 { return false } } }
+    true
+}
+
+/// Two fleets meet off the coast every ten minutes while two nations with a coast are at war. `now` does not wait for it.
+fn naval_battle(mut g: Game, c: Crowd, now: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (a, b) = (g.lands.realm.war_a.clone(), g.lands.realm.war_b.clone())
+    if !g.lands.realm.war_between(a, b) || c.count == 0 || !ic_realm.nation_coastal(g.lands.t, a) || !ic_realm.nation_coastal(g.lands.t, b) { return }
+    if !now {
+        if war_short(g, 0.2) { return }
+        if g.waters.navy.battle_at == 0 { g.waters.navy.battle_at = g.clock + FIRST_BATTLE }
+        if g.clock < g.waters.navy.battle_at { return }
+        g.waters.navy.battle_at = g.clock + BATTLE_EVERY
+    }
+    let taken = g.waters.navy.fleet.ships.len() + g.waters.navy.coming.len()
+    if taken >= FLEET_MOST { return }
+    for attempt in 0..10 {
+        let p = g.waters.navy.fleet.rng.next_int(c.count)
+        let (x, z, near, wide) = if attempt < 7 {
+            if c.dims[p] != SEA_DIM { continue }
+            (c.xs[p], c.zs[p], 300i64, 300u64)
+        } else {
+            let home = g.lands.realm.capital_index(if g.waters.navy.fleet.rng.next_int(2) == 0 { a } else { b })
+            if home < 0 { return }
+            let site = g.lands.realm.sites[home.to_u64()]
+            (site.x, site.z, 90i64, 170u64)
+        }
+        let (sin, cos) = ic_core.sin_cos(g.waters.navy.fleet.rng.next_f64() * 6.283185307179586)
+        let far = (near + g.waters.navy.fleet.rng.next_int(wide).to_i64()).to_f64()
+        let (bx, bz) = (x + (cos * far).to_i64(), z + (sin * far).to_i64())
+        if !open_sea(mut g.realty.map, bx, bz) { continue }
+        for s in g.waters.navy.fleet.muster(a, b, bx, bz, FLEET_GAP, FLEET_MOST - taken) {
+            g.waters.navy.coming.push(Coming { class: s.0, side: g.waters.navy.fleet.nations.find_index({ n => n == s.1 }) ?? 0, x: s.2, z: s.3 })
+        }
+        tell_all("Naval battle off the coast: ${ic_realm.nation_name(g.lands.t, a)} vs ${ic_realm.nation_name(g.lands.t, b)} (x $bx, z $bz)")
+        return
+    }
+}
+
+fn in_war(g: Game, nation: str) -> bool { g.waters.navy.drills.any({ d => d.0 == nation || d.1 == nation }) || g.lands.realm.at_war() && (g.lands.realm.war_a == nation || g.lands.realm.war_b == nation) }
+
+fn launch_warship(mut g: Game) {
+    let s = g.waters.navy.coming.pop() ?? return
+    let nation = g.waters.navy.fleet.nations[s.side].clone()
+    // The war may have ended since, and one of them may lie too near the coast.
+    if !in_war(g, nation) || g.realty.map.ground(s.x, s.z) >= ic_sea.YARD_WATER { return }
+    let yaw = (g.waters.navy.fleet.rng.next_f64() * 360.0).to_f32()
+    let _ = g.waters.navy.fleet.launch(s.class, nation, s.x.to_f64() + 0.5, SEA_TOP, s.z.to_f64() + 0.5, yaw)
+}
+
+/// Ships go home when the war is over or nobody is left to see them.
+fn recall_warships(mut g: Game, c: Crowd) {
+    let i: u64 = 0
+    while i < g.waters.navy.fleet.ships.len() {
+        let s = g.waters.navy.fleet.ships[i]
+        if in_war(g, g.waters.navy.fleet.nations[s.side.to_u64()]) && nearest_eyes(c, s.x, s.z) < FLEET_LOST * FLEET_LOST {
+            i += 1
+            continue
+        }
+        hide_warship(mut g, s.id)
+        let _ = g.waters.navy.fleet.ships.swap_remove(i) ?? return
+    }
+}
+
+// ---- whom they may fire at ----
+
+/// A bit for every nation whose ships are after this player.
+fn mood_of(g: Game, key: u64, now: i64) -> u32 {
+    let bits: u32 = 0
+    for n in 0..g.waters.navy.fleet.nations.len() {
+        if g.waters.navy.fleet.resents(key, n, now) || g.lands.realm.standing(g.lands.t, key, g.waters.navy.fleet.nations[n]) <= ic_sea.HATED { bits |= 1u32 << n.to_u32() }
+    }
+    bits
+}
+
+fn mark_targets(mut g: Game, c: Crowd) needs { marrow.WorldRead } {
+    let now = g.trade.market.now
+    if g.clock % 10 == 0 {
+        g.waters.navy.moods.clear()
+        for p in 0..c.count {
+            if c.dims[p] != SEA_DIM || !ic_host.plays_along(c.ids[p]) { continue }
+            let mood = mood_of(g, g.trade.accounts.lookup(c.ids[p]) ?? 0, now)
+            if mood != 0 { g.waters.navy.moods.push((c.ids[p], mood)) }
+        }
+    }
+    g.waters.navy.marks.clear()
+    // A boat is what its riders are, and shells meet it whoever they are.
+    for i in 0..g.garage.m.len() {
+        let v = g.garage.m.v[i]
+        if v.dim != SEA_DIM || !floats(g.garage.m.t.hot[v.profile.to_u64()].kind) { continue }
+        let p = v.profile.to_u64()
+        let mood: u32 = 0
+        for key in v.extra.passengers { if g.garage.rider_of(key) is .Some(r) { for m in g.waters.navy.moods { if m.0 == r.id { mood |= m.1 } } } }
+        let half = g.garage.m.t.width[p] / 2.0
+        g.waters.navy.marks.push(ic_sea.Mark { who: BOAT | v.uid.to_u64(), x: v.x, y: v.y, z: v.z, tall: g.garage.m.t.height[p], vx: v.vx, vz: v.vz, yaw: v.yaw.to_f32(),
+            size: (std.f64.max(half, g.garage.m.t.hot[p].half_length), half), afloat: true, hated_by: mood })
+    }
+    for m in g.waters.navy.moods {
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(m.0) else { continue }
+        if dim != SEA_DIM || riding_boat(g, m.0) { continue }
+        g.waters.navy.marks.push(ic_sea.Mark { who: m.0.to_u64(), x: x, y: y, z: z, tall: 1.8, vx: 0.0, vz: 0.0, hated_by: m.1 })
+    }
+}
+
+fn riding_boat(g: Game, player: u32) -> bool {
+    for i in 0..g.garage.m.len() {
+        if !floats(g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].kind) { continue }
+        for key in g.garage.m.v[i].extra.passengers { if g.garage.rider_of(key) is .Some(r) && r.id == player { return true } }
+    }
+    false
+}
+
+// ---- sailing ----
+
+/// The way out when land lies ahead of a ship, in degrees from its bow.
+fn shore_ahead(mut map: ic_site.NatMap, s: ic_sea.Warship, look: f64) -> Option<f32> {
+    let (ax, az) = s.toward(0.0f32, look)
+    let (hx, hz) = s.toward(0.0f32, look * 0.5)
+    if !on_land(mut map, ax, az) && !on_land(mut map, hx, hz) { return .None }
+    for off in ic_sea.WAYS_OUT {
+        let (x, z) = s.toward(off, look)
+        if !on_land(mut map, x, z) { return .Some(off) }
+    }
+    .Some(180.0f32)
+}
+
+fn on_land(mut map: ic_site.NatMap, x: f64, z: f64) -> bool { map.ground(cell(x), cell(z)) >= ic_sea.YARD_WATER }
+
+/// Whether an operator has set these two nations' ships on each other.
+fn drilling(drills: Vec<(str, str)>, a: str, b: str) -> bool { drills.any({ d => d.0 == a && d.1 == b || d.0 == b && d.1 == a }) }
+
+fn sail_warships(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let realm = g.lands.realm
+    let drills = g.waters.navy.drills.clone()
+    for i in 0..g.waters.navy.fleet.ships.len() {
+        let near = nearest_eyes(c, g.waters.navy.fleet.ships[i].x, g.waters.navy.fleet.ships[i].z)
+        if near >= FLEET_SAILS * FLEET_SAILS { continue }
+        if (g.clock + i) % 5 == 0 { g.waters.navy.fleet.ships[i].shore = shore_ahead(mut g.realty.map, g.waters.navy.fleet.ships[i], g.waters.navy.fleet.lookout(i)) }
+        g.waters.navy.fleet.step(i, g.waters.navy.marks, { a, b => realm.war_between(a, b) || drilling(drills, a, b) }, near < FLEET_WATCHED * FLEET_WATCHED)
+        show_warship(mut g, i)
+        if g.waters.navy.fleet.ships[i].sinking > 0 { continue }
+        for n in 0..g.waters.navy.fleet.box_count(i) {
+            let (min, max) = g.waters.navy.fleet.box(i, n)
+            g.combat.hulls.push(HullBox { id: g.waters.navy.fleet.ships[i].id, dim: SEA_DIM, min: min, max: max })
+        }
+    }
+}
+
+/// What players shot and blew up since the last tick.
+fn take_hits(mut g: Game) needs { marrow.WorldWrite } {
+    let now = g.trade.market.now
+    for h in g.combat.hull_hits {
+        let at = g.waters.navy.fleet.ships.find_index({ s => s.id == h.0 }) ?? continue
+        let s = g.waters.navy.fleet.ships[at]
+        ic_host.noise("minecraft:block.anvil.land", SEA_DIM, s.x, s.y, s.z, 0.4, 1.35, .Neutral)
+        g.waters.navy.fleet.damage(at, h.1.to_f64(), if h.2 == 0 { 0 } else { g.trade.accounts.lookup(h.2) ?? 0 }, now)
+    }
+    g.combat.hull_hits.clear()
+}
+
+fn hide_warship(mut g: Game, id: u64) {
+    g.scene.remove(warship_prop(id))
+    for n in 0..ic_sea.MOUNTS_MOST { g.scene.remove(weapon_prop(id, n)) }
+}
+
+/// The weapons of a ship, each where it points. One that goes down is drawn with those of its model, which lean with it.
+fn show_weapons(mut g: Game, i: u64) {
+    let s = g.waters.navy.fleet.ships[i]
+    for n in 0..ic_sea.MOUNTS_MOST {
+        if s.sinking > 0 {
+            if s.sinking <= 3 { g.scene.remove(weapon_prop(s.id, n)) }
+            continue
+        }
+        let .Some(w) = g.waters.navy.fleet.weapon(i, n) else { return }
+        let model = g.waters.navy.arms[match w.arm { .Gun => if w.twin { 1u64 } else { 0u64 }, .Rocket => 2u64, .MachineGun => 3u64 }]
+        g.scene.put(weapon_prop(s.id, n), ic_scene.Prop { model: model, flags: if w.fires { ic_mesh.MF_FIRE } else { 0 }, x: w.x, y: w.y, z: w.z,
+            yaw: s.yaw.to_f64() / 360.0, aim_yaw: w.yaw.to_f64() / 360.0, aim_pitch: w.up.to_f64() / 360.0, far: WARSHIP_FAR })
+    }
+}
+
+fn show_warship(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let s = g.waters.navy.fleet.ships[i]
+    let class = g.waters.navy.fleet.classes[s.class]
+    let (roll, pitch) = if s.sinking > 0 { s.list() } else { (0.0f64, 0.0f64) }
+    g.scene.put(warship_prop(s.id), ic_scene.Prop { model: g.waters.navy.looks[s.class], look: s.side, flags: if s.sinking > 0 { 0 } else { NO_WEAPONS }, x: s.x, y: s.y, z: s.z, yaw: s.yaw.to_f64() / 360.0,
+        roll: roll / 360.0, pitch: pitch / 360.0, far: WARSHIP_FAR })
+    show_weapons(mut g, i)
+    if s.sinking > 0 {
+        if s.sinking % 6 == 0 { ic_host.puff("minecraft:bubble_pop", SEA_DIM, (s.x, SEA_TOP + 0.1, s.z), (class.half, class.half, class.half), 0.05, 6) }
+        let (wide, long, deck) = (class.half * 0.3, class.long * 0.15, s.y + class.deck)
+        if s.sinking % 4 == 0 { ic_host.puff("minecraft:large_smoke", SEA_DIM, (s.x, deck + 1.5, s.z), (wide, 0.2, long), 0.03, 2) }
+        if s.sinking % 6 == 0 && s.sinking < 200 { ic_host.puff("minecraft:flame", SEA_DIM, (s.x, deck + 1.0, s.z), (wide, 0.1, long), 0.02, 2) }
+        if s.sinking % 10 == 0 {
+            if ic_host.state_id("minecraft:iron_block") is .Some(iron) { ic_host.crumbs(iron, SEA_DIM, (s.x, deck + 2.0, s.z), (wide * 2.0, 0.2, long), 0.2, 2) }
+            ic_host.puff("minecraft:splash", SEA_DIM, (s.x, SEA_TOP + 0.1, s.z), (wide * 3.0, 0.1, long), 0.1, 2)
+        }
+        if s.sinking == 30 || s.sinking == 90 { ic_host.noise("minecraft:entity.generic.explode", SEA_DIM, s.x, s.y, s.z, 2.0, 0.6, .Neutral) }
+    } else if (g.clock + i * 3) % 10 == 0 {
+        let (x, y, z) = s.spot(class.funnel.0, class.funnel.1, class.funnel.2)
+        let hurt = s.hp < class.hp * 0.5
+        ic_host.puff(if hurt { "minecraft:large_smoke" } else { "minecraft:campfire_cosy_smoke" }, SEA_DIM, (x, y, z), (0.3, 0.3, 0.3), 0.02, if hurt { 6 } else { 1 })
+    }
+    if s.sinking == 0 && s.hp < class.hp * 0.25 && (g.clock + i) % 4 == 0 {
+        for along in [-0.2f64, 0.0, 0.2] {
+            let (x, y, z) = s.spot(0.0, class.deck + 0.7, class.long * along)
+            ic_host.puff("minecraft:flame", SEA_DIM, (x, y, z), (class.half * 0.3, 0.1, 0.3), 0.02, 2)
+            ic_host.puff("minecraft:large_smoke", SEA_DIM, (x, y + 0.5, z), (class.half * 0.3, 0.1, 0.3), 0.03, 2)
+        }
+    }
+}
+
+// ---- shells ----
+
+fn fly_shells(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.trade.market.now
+    let k: u64 = 0
+    while k < g.waters.navy.fleet.shells.len() {
+        let was = g.waters.navy.fleet.shells[k]
+        if !g.waters.navy.fleet.meets(k, g.waters.navy.marks, now) && !shell_lands(mut g, k) && g.waters.navy.fleet.shells[k].fly() {
+            let s = g.waters.navy.fleet.shells[k]
+            g.scene.put(shell_prop(s.id), ic_scene.Prop { model: ic_scene.model_key(if s.rocket { "naval_rocket" } else { "naval_shell" }), x: s.x, y: s.y, z: s.z,
+                yaw: std.f64.atan2(-s.vx, s.vz) * TURNS, pitch: std.f64.atan2(-s.vy, ic_core.hypot(s.vx, s.vz)) * TURNS, far: WARSHIP_FAR })
+            ic_host.puff(if s.rocket { "minecraft:flame" } else { "minecraft:smoke" }, SEA_DIM, (s.x, s.y, s.z), (0.0, 0.0, 0.0), 0.0, 1)
+            ic_host.puff("minecraft:large_smoke", SEA_DIM, (s.x, s.y, s.z), (0.0, 0.0, 0.0), 0.01, 1)
+            k += 1
+            continue
+        }
+        g.scene.remove(shell_prop(was.id))
+        let _ = g.waters.navy.fleet.shells.swap_remove(k) ?? return
+    }
+}
+
+/// Whether the shell falls into the sea, onto land or into somebody on its way this tick.
+fn shell_lands(mut g: Game, k: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let s = g.waters.navy.fleet.shells[k]
+    let to = (s.x + s.vx, s.y + s.vy, s.z + s.vz)
+    if to.1 <= SEA_TOP && is_sea(mut g, to.0, to.2) {
+        splash(to.0, to.2)
+        return true
+    }
+    if !ic_host.is_loaded(SEA_DIM, cell(to.0).to_i32(), cell(to.2).to_i32()) { return !g.realty.open || to.1 < g.realty.map.ground(cell(to.0), cell(to.2)).to_f64() }
+    let far = ic_core.sqrt(s.vx * s.vx + s.vy * s.vy + s.vz * s.vz)
+    if far < 1.0e-9 { return false }
+    if ic_host.block_ray(SEA_DIM, [s.x, s.y, s.z], [s.vx / far, s.vy / far, s.vz / far], far) is .Some((hit, _face)) {
+        g.waters.navy.fleet.burst(k, hit[0], hit[1], hit[2])
+        // What bursts on land tears a hole into it.
+        let by = if s.shooter == 0 { 0 } else { present(g, s.shooter) ?? 0 }
+        g.combat.blast(g.clock, SEA_DIM, ic_fight.vec3(hit[0], hit[1], hit[2]), if s.rocket { 2.2 } else { 1.8 }, true, by, false, .Hostile)
+        return true
+    }
+    // Somebody in its way: half a block about its path will do.
+    let (mx, my, mz) = ((s.x + to.0) / 2.0, (s.y + to.1) / 2.0, (s.z + to.2) / 2.0)
+    ic_host.bodies(SEA_DIM, [mx - 2.0, my - 2.0, mz - 2.0], [mx + 2.0, my + 2.0, mz + 2.0], mut g.waters.navy.bodies)
+    for b in g.waters.navy.bodies {
+        if b.dead || b.health <= 0.0 || s.shooter != 0 && b.player != 0 && riding_boat(g, b.player) { continue }
+        let (bx, by, bz) = (b.at[0], (b.min[1] + b.max[1]) / 2.0, b.at[2])
+        let part = std.num.clamp(((bx - s.x) * s.vx + (by - s.y) * s.vy + (bz - s.z) * s.vz) / (far * far), 0.0, 1.0)
+        let (x, y, z) = (s.x + s.vx * part, s.y + s.vy * part, s.z + s.vz * part)
+        if (x - bx).abs() > 0.8 || (y - by).abs() > 1.4 || (z - bz).abs() > 0.8 { continue }
+        g.waters.navy.fleet.burst(k, x, y, z)
+        return true
+    }
+    false
+}
+
+fn is_sea(mut g: Game, x: f64, z: f64) -> bool needs { marrow.WorldRead } {
+    if g.realty.open { return !on_land(mut g.realty.map, x, z) }
+    let (bx, bz) = (cell(x).to_i32(), cell(z).to_i32())
+    ic_host.is_loaded(SEA_DIM, bx, bz) && ic_host.block_name(SEA_DIM, bx, ic_sea.YARD_WATER.to_i32(), bz).starts_with("minecraft:water")
+}
+
+/// A tall white column of water.
+fn splash(x: f64, z: f64) needs { marrow.WorldWrite } {
+    for h in 0..9 {
+        let wide: f64 = if h < 2 { 0.9 } else if h > 6 { 0.8 } else { 0.5 }
+        ic_host.puff("minecraft:splash", SEA_DIM, (x, SEA_TOP + h.to_f64(), z), (wide, wide, wide), 0.2, 14)
+        ic_host.puff("minecraft:cloud", SEA_DIM, (x, SEA_TOP + h.to_f64() + 0.3, z), (wide * 0.5, wide * 0.5, wide * 0.5), 0.02, if h > 5 { 3 } else { 2 })
+    }
+    ic_host.noise("minecraft:entity.generic.splash", SEA_DIM, x, SEA_TOP, z, 3.5, 0.6, .Hostile)
+    ic_host.noise("minecraft:entity.generic.explode", SEA_DIM, x, SEA_TOP, z, 0.8, 1.6, .Hostile)
+}
+
+// ---- what comes of it ----
+
+fn show_bangs(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.waters.navy.fleet.bangs.is_empty() { return }
+    for i in 0..g.waters.navy.fleet.bangs.len() {
+        match g.waters.navy.fleet.bangs[i] {
+            .Fired { arm, x, y, z, dx, dy, dz } => {
+                for k in 0..4 { ic_host.puff("minecraft:campfire_cosy_smoke", SEA_DIM, (x + dx * k.to_f64() * 0.6, y + dy * k.to_f64() * 0.6, z + dz * k.to_f64() * 0.6), (0.1, 0.1, 0.1), 0.02, 2) }
+                ic_host.puff("minecraft:explosion", SEA_DIM, (x + dx, y + dy, z + dz), (0.0, 0.0, 0.0), 0.0, 1)
+                if arm == .Rocket { ic_host.noise("indcomplex:rocket_launch", SEA_DIM, x, y, z, 2.0, 1.0, .Hostile) } else { ic_host.noise("indcomplex:gun_rail", SEA_DIM, x, y, z, 3.0, 0.6, .Hostile) }
+            },
+            .Bullets { x, y, z, to_x, to_y, to_z, heard } => {
+                let far = ic_core.sqrt((to_x - x) * (to_x - x) + (to_y - y) * (to_y - y) + (to_z - z) * (to_z - z))
+                let n = std.f64.min(7.0, far / 4.0).to_i64()
+                for k in 1..n + 1 {
+                    let part = k.to_f64() / (n + 1).to_f64()
+                    ic_host.puff("minecraft:crit", SEA_DIM, (x + (to_x - x) * part, y + (to_y - y) * part, z + (to_z - z) * part), (0.0, 0.0, 0.0), 0.0, 1)
+                }
+                if heard { ic_host.noise("indcomplex:gun_rifle", SEA_DIM, x, y, z, 0.8, 1.25, .Hostile) }
+            },
+            .Burst { x, y, z, reach, damage, shooter, .. } => {
+                let by = if shooter == 0 { 0u32 } else { present(g, shooter) ?? 0 }
+                fireball(x, y, z, 1)
+                ic_host.noise("indcomplex:explosion_big", SEA_DIM, x, y, z, 3.0, 1.1, .Hostile)
+                ic_host.bodies(SEA_DIM, [x - reach, y - reach, z - reach], [x + reach, y + reach, z + reach], mut g.waters.navy.bodies)
+                for b in g.waters.navy.bodies {
+                    // Nobody is hurt by their own shell.
+                    if b.dead || b.health <= 0.0 || by != 0 && b.player == by { continue }
+                    let (dx, dy, dz) = (b.at[0] - x, (b.min[1] + b.max[1]) / 2.0 - y, b.at[2] - z)
+                    let far = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+                    if far <= reach { g.combat.strike(b.id, b.player, if by == 0 { "minecraft:explosion" } else { "minecraft:player_explosion" }, (damage * 0.7 * (1.0 - far / reach)).to_f32(), by, .Nobody) }
+                }
+            },
+            .Struck { who, damage, bullet } => {
+                if who & BOAT == 0 { g.combat.strike(0, who.to_u32(), if bullet { "minecraft:mob_projectile" } else { "minecraft:explosion" }, damage.to_f32(), 0, .Nobody) }
+                else { hit_boat(mut g, (who ^ BOAT).to_u32(), damage) }
+            },
+            .Sinks { ship } => {
+                let s = g.waters.navy.fleet.ships[ship]
+                fireball(s.x, s.y + 2.0, s.z, 2)
+                ic_host.puff("minecraft:large_smoke", SEA_DIM, (s.x, s.y + 3.0, s.z), (3.0, 3.0, 3.0), 0.05, 40)
+                ic_host.noise("indcomplex:explosion_big", SEA_DIM, s.x, s.y, s.z, 4.0, 0.7, .Hostile)
+            },
+            .Gone { ship } => ship_sunk(mut g, ship),
+        }
+    }
+    g.waters.navy.fleet.bangs.clear()
+    g.waters.navy.fleet.ships.retain { s => s.sinking < ic_sea.SINK_TICKS }
+}
+
+fn fireball(x: f64, y: f64, z: f64, big: u32) needs { marrow.WorldWrite } {
+    ic_host.puff("minecraft:explosion_emitter", SEA_DIM, (x, y, z), (0.0, 0.0, 0.0), 0.0, big)
+    ic_host.puff("minecraft:flame", SEA_DIM, (x, y, z), (0.9, 0.9, 0.9), 0.12, 26)
+    ic_host.puff("minecraft:large_smoke", SEA_DIM, (x, y + 0.5, z), (1.0, 1.0, 1.0), 0.06, 22)
+    ic_host.puff("minecraft:lava", SEA_DIM, (x, y, z), (0.6, 0.6, 0.6), 0.2, 8)
+}
+
+fn hit_boat(mut g: Game, uid: u32, damage: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.garage.m.len() {
+        if g.garage.m.v[i].uid != uid || g.garage.stands[i].entity == 0 { continue }
+        let v = g.garage.m.v[i]
+        let _ = g.garage.hurt(mut g.scene, ic_host.Hurt { target: g.garage.stands[i].entity, amount: damage, dim: v.dim, x: v.x, y: v.y, z: v.z })
+        return
+    }
+}
+
+/// The ship is under: what floats up, and what the nations and the papers make of it.
+fn ship_sunk(mut g: Game, ship: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let s = g.waters.navy.fleet.ships[ship]
+    let (nation, class) = (g.waters.navy.fleet.nations[s.side.to_u64()].clone(), g.waters.navy.fleet.names[s.class].clone())
+    let long = g.waters.navy.fleet.classes[s.class].long
+    hide_warship(mut g, s.id)
+    let (x, z) = (cell(s.x), cell(s.z))
+    let nuggets = 8 + g.waters.navy.fleet.rng.next_int(12).to_u32() + long.to_u32() / 4
+    let plates = 1 + g.waters.navy.fleet.rng.next_int(2).to_u32() + s.class.to_u32() / 2
+    let rounds = 6 + g.waters.navy.fleet.rng.next_int(10).to_u32()
+    for (item, count) in [("steel_nugget", nuggets), ("steel_plate", plates), ("rifle_ammo", rounds)] {
+        let off = ((g.waters.navy.fleet.rng.next_f64() - 0.5) * long * 0.4).to_i32()
+        ic_host.drop_item(SEA_DIM, x.to_i32() + off, ic_sea.YARD_WATER.to_i32() + 1, z.to_i32() - off, our(item), count)
+    }
+    ic_host.puff("minecraft:bubble_column_up", SEA_DIM, (s.x, SEA_TOP - 1.0, s.z), (1.5, 1.5, 1.5), 0.1, 30)
+    let now = g.trade.market.now
+    let killer = s.sunk_by(now)
+    let name = if killer == 0 { "" } else { g.trade.market.player_name(killer) }
+    let _ = ic_realm.news_ship_sunk(mut g.trade.market, g.lands.t, nation, class, name, killer != 0, x, ic_sea.YARD_WATER, z, now)
+    if killer == 0 { return }
+    let done = g.lands.realm.ship_sunk(g.lands.t, mut g.trade.market, killer, nation, class, market_day(g))
+    if done.message != "" { tell_present(g, killer, done.message) }
+}

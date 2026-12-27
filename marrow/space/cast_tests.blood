@@ -1,0 +1,111 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn tick_of_event(catalog: Catalog, flight: Flight, name: str) -> f64 {
+    for moment in flight.timeline { if catalog.events[moment.event].name == name { return moment.tick.to_f64() } }
+    -1.0
+}
+
+/// How far beside the middle of its picture a camera has the body it films, in degrees.
+priv fn off_middle(catalog: Catalog, flight: Flight, tick: f64, cam: Cam) -> f64 {
+    let q = flight.pose(catalog, cam.body, tick)
+    let half = q.turned([0.0, tall(flight.model(catalog, cam.body)) / 2.0, 0.0])
+    let way = [q.x + half[0] - cam.eye[0], q.y + half[1] - cam.eye[1], q.z + half[2] - cam.eye[2]]
+    let (sy, cy) = ic_core.sin_cos(cam.yaw.to_f64() / DEGREES)
+    let (sp, cp) = ic_core.sin_cos(cam.pitch.to_f64() / DEGREES)
+    let ahead = way[1] * -sp + (way[2] * cy - way[0] * sy) * cp
+    let far = ic_core.hypot(ic_core.hypot(way[0], way[2]), way[1])
+    ic_core.atan2(ic_core.sqrt(std.f64.max(0.0, far * far - ahead * ahead)), ahead) * DEGREES
+}
+
+test "the webcast changes cameras with the events of a Heron launch, as the original does" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let flight = heron_flight(catalog)
+        assert flight.shot(catalog, -100.0) == Shot { camera: .Pad, booster: true }
+        assert flight.shot(catalog, -30.0) == Shot { camera: .Booster, booster: true }
+        assert flight.shot(catalog, 10.0) == Shot { camera: .Pad, booster: true }
+        let up = tick_of_event(catalog, flight, "liftoff")
+        assert flight.shot(catalog, up + 50.0).camera == .Pad && flight.shot(catalog, up + 150.0).camera == .Track && flight.shot(catalog, up + 230.0).camera == .Chase
+        // Both halves of the rocket in one picture once they are well apart, and one again when the booster has landed.
+        assert !flight.shot(catalog, tick_of_event(catalog, flight, "separation") + 1.0).split
+        assert flight.shot(catalog, tick_of_event(catalog, flight, "upper_ignition") + 1.0).split
+        assert flight.shot(catalog, tick_of_event(catalog, flight, "landing_burn") + 10.0) == Shot { camera: .Booster, booster: true }
+        assert flight.shot(catalog, tick_of_event(catalog, flight, "booster_down") + 10.0) == Shot { camera: .Pad, booster: true }
+        assert !flight.shot(catalog, tick_of_event(catalog, flight, "deploy") + 10.0).split
+        // An engine test never leaves the pad.
+        flight.plan = .Fire
+        flight.prepare(catalog)
+        assert flight.shot(catalog, 50.0).camera == .Pad && flight.shot(catalog, 130.0).camera == .Chase
+    }
+}
+
+test "every camera has what it films in its picture, and none is under the ground" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let flight = heron_flight(catalog)
+        let tick: f64 = -100.0
+        while tick < flight.length().to_f64() {
+            for camera in [Camera.Chase, .Pad, .Track] {
+                let cam = flight.cam(catalog, tick, Shot { camera })
+                assert off_middle(catalog, flight, tick, cam) < 0.1 && cam.eye[1] > HERE.y.to_f64() && cam.fov >= 1.0
+            }
+            // The one on the booster looks down along it, from its own side.
+            let cam = flight.cam(catalog, tick, Shot { camera: .Booster, booster: true })
+            let q = flight.pose(catalog, cam.body, tick)
+            assert ic_core.hypot(ic_core.hypot(cam.eye[0] - q.x, cam.eye[2] - q.z), cam.eye[1] - q.y) < 45.0
+            tick += 50.0
+        }
+    }
+}
+
+test "whoever watches gets the launch under way, else the latest" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let space = heron_site(catalog, MINE)
+        assert space.to_watch({ f => f.owner == MINE }, false) is .None
+        for i in 0..3i64 {
+            let flight = heron_flight(catalog)
+            flight.start = 1000 * (i + 1)
+            if i != 1 { flight.phase = .Done }
+            space.flights.push(flight)
+        }
+        assert space.to_watch({ f => f.owner == MINE }, false) == .Some(1) && space.to_watch({ f => f.owner == MINE }, true) == .Some(2)
+        assert space.to_watch({ f => f.owner == "p:other" }, false) is .None
+        // The record a viewer gets keeps quiet about what will go wrong, and gives the same pictures.
+        let flight = heron_flight(catalog)
+        flight.fault = Fault { kind: .Breakup, at: 700 }
+        let .Some(film) = film_open(catalog, flight.film()) else { assert false }
+        assert film.fault == flight.seen && film.length() == flight.length()
+        assert film.pose(catalog, 1, 2300.0).y == flight.pose(catalog, 1, 2300.0).y
+        assert film_open(catalog, "{}") is .None
+        let both = Shot { camera: .Chase, split: true }
+        assert both.single(10.0).camera == .Chase && both.single(170.0) == Shot { camera: .Booster, booster: true }
+    }
+}
+
+test "the last twenty flights of every owner stay to be seen again, and only their owner may ask for one" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let space = heron_site(catalog, MINE)
+        for i in 0..25i64 {
+            let flight = heron_flight(catalog)
+            flight.id = 100 + i.to_u64()
+            flight.start = 1000 * (i + 1)
+            flight.phase = .Done
+            space.flights.push(flight)
+        }
+        let other = heron_flight(catalog)
+        other.id = 7
+        other.owner = "p:other"
+        other.phase = .Done
+        space.flights.push(other)
+        space.forget_flights()
+        let left = [flight.id for flight in space.flights]
+        assert left.len() == 21 && left[0] == 105 && left[19] == 124 && left[20] == 7
+        let who = Viewer { player: 1, person: "p:1", owner: MINE, owner_name: "Me", pos: HERE, tab: 3, place: .Earth, day: 0, now_ms: 0, world: Conditions { now: 710, seed: 5 } }
+        let deal = Deal { now: 710, stock: [], money: 0, person: .None }
+        space.notices.clear()
+        for id in [105i64, 7, 999] { let _ = space.act(catalog, .Console, who, ic_ui.Action { screen: 1, verb: DO_WATCH, a: id, b: 0 }, mut deal) }
+        assert space.notices.len() == 1 && space.notices[0] is .Watch(1, 105)
+    }
+}

@@ -1,0 +1,385 @@
+namespace ic_mesh
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How a person stands and moves. A stance says where hips, chest, head, hands and feet are; the bones follow from
+// that, so whatever hands hold and wherever feet stand, arms and legs reach it. All in a person's own pixels:
+// looks along +z, right is -x, feet at 0, the top of the head at 32.
+
+pub const HIPS: u64 = 0
+pub const CHEST: u64 = 1
+pub const HEAD: u64 = 2
+pub const ARM_R: u64 = 3
+pub const FORE_R: u64 = 4
+pub const ARM_L: u64 = 5
+pub const LEG_R: u64 = 7
+pub const LEG_L: u64 = 9
+pub const BONES: u64 = 11
+
+/// What a person's prop says in its lowest four flags. Whoever has a `spin` walks, whatever they do.
+pub const DO_STAND: u32 = 0u32
+/// At a panel or a table in front.
+pub const DO_WORK: u32 = 1u32
+pub const DO_HAMMER: u32 = 2u32
+/// On a seat half a block above the prop's floor.
+pub const DO_SIT: u32 = 3u32
+/// On the back, head to the back, on whatever is at the prop's height.
+pub const DO_LIE: u32 = 4u32
+/// With a box in both hands.
+pub const DO_CARRY: u32 = 5u32
+pub const DO_TALK: u32 = 6u32
+/// Sitting with the hands on a wheel.
+pub const DO_DRIVE: u32 = 7u32
+/// The gun at the shoulder; it points where the prop's aim points.
+pub const DO_AIM: u32 = 8u32
+/// Down on one knee, working on something low.
+pub const DO_KNEEL: u32 = 9u32
+/// Ducked, hands over the head.
+pub const DO_HIDE: u32 = 10u32
+pub const DO_DEAD: u32 = 11u32
+/// What DO_WORK is with a pickaxe, a shovel or a jackhammer in hand; nobody has to ask for it.
+pub const DO_DIG: u32 = 12u32
+pub const DO_DRILL: u32 = 13u32
+
+pub const TOOL_SWUNG: u8 = 1u8
+pub const TOOL_DRILL: u8 = 2u8
+
+/// Blocks walked per turn of `phase`, which are two steps: a walker's `spin` is its blocks a second divided by this.
+pub const PERSON_STRIDE: f64 = 1.4
+
+/// Which places a stance holds. Hands and head are told as if the chest stood upright, feet from the ground.
+pub const AT_HIPS: u64 = 0
+/// Degrees: forward, left, to the right side.
+pub const AT_TURN: u64 = 1
+pub const AT_CHEST: u64 = 2
+pub const AT_HEAD: u64 = 3
+pub const AT_HAND_R: u64 = 4
+pub const AT_HAND_L: u64 = 5
+pub const AT_FOOT_R: u64 = 6
+pub const AT_FOOT_L: u64 = 7
+
+const TAU: f32 = 6.2831855f32
+const HIP_HEIGHT: f32 = 12.0f32
+const WAIST: f32 = 14.0f32
+const NECK: f32 = 24.0f32
+const UPPER_ARM: f32 = 4.5f32
+const LOWER_ARM: f32 = 4.5f32
+const HALF_LEG: f32 = 6.0f32
+/// Blows of a pickaxe a second.
+pub const DIGS: f32 = 0.8f32
+/// Degrees the chest turns away from where a long gun points.
+const SIDE_ON: f32 = 52.0f32
+
+/// What moves a person at one moment.
+@derive(Copy)
+pub struct Mood {
+    pub act: u32,
+    pub walking: bool,
+    /// 0 walks, 1 runs.
+    pub run: f32,
+    /// Turns of the legs.
+    pub phase: f32,
+    pub time_t: f32,
+    pub seed: u32,
+    pub look_yaw: f32,
+    pub look_pitch: f32,
+    /// 0 nothing, 1 a long gun, 2 one for one hand.
+    pub gun: u8,
+    /// Where the left hand holds the gun, seen from the right one.
+    pub grip: [f32; 3],
+    /// The left hand has something of its own.
+    pub left: bool = false,
+    /// `TOOL_*`, 0 for a gun or nothing.
+    pub tool: u8 = 0
+}
+
+/// A place and a turn, both of a whole body part or a held thing.
+@derive(Copy)
+pub struct Hold { pub q: anim.Quat, pub at: [f32; 3] }
+
+/// Row by row the eleven matrices Marrow wants.
+/// `other` is where the left hand holds something of its own.
+pub struct Bones { pub rows: [f32; 132], pub hand: Hold, pub other: Hold }
+
+fn turn_part(x: f32) -> f32 { x - std.f32.floor(x) }
+fn wave(x: f32) -> f32 { fast_sin(turn_part(x) * TAU) }
+
+/// Slow wandering between -1 and 1, other for each person.
+fn drift(t: f32, seed: u32, pace: f32) -> f32 {
+    let s = (seed % 97u32).to_f32()
+    (wave(t * pace + s * 0.137f32) + wave(t * pace * 0.618f32 + s * 0.291f32)) * 0.5f32
+}
+
+/// Looks somewhere, stays, looks elsewhere.
+fn glance(t: f32, seed: u32) -> f32 {
+    let x = t * 0.23f32 + (seed % 61u32).to_f32() * 0.31f32
+    let n = std.f32.floor(x)
+    let a = drift(n * 7.3f32, seed, 0.37f32)
+    let b = drift((n + 1.0f32) * 7.3f32, seed, 0.37f32)
+    a + (b - a) * smooth01(math.clamp01((x - n) * 6.0f32))
+}
+
+/// One foot at `u` turns of its own: on the ground it stays where it is while the body goes over it.
+fn step_of(u: f32, run: f32, side: f32) -> [f32; 3] {
+    let long = PERSON_STRIDE.to_f32() * 16.0f32 / 0.9375f32
+    let down = 0.6f32 - 0.22f32 * run
+    let reach = long * down * 0.5f32
+    let z = reach - long * u
+    let y: f32 = 0.0f32
+    if u >= down {
+        let s = (u - down) / (1.0f32 - down)
+        z = -reach + 2.0f32 * reach * smooth01(s)
+        y = fast_sin(s * 3.1415927f32) * (2.2f32 + 2.6f32 * run) + (1.0f32 - s) * (1.0f32 + 2.5f32 * run) * fast_sin(s * 3.1415927f32)
+    }
+    [side * 2.05f32, y + std.f32.abs(z) * 0.15f32, z]
+}
+
+/// How high a pickaxe is, 0 to 1: slowly up, quickly down.
+fn swing_of(m: Mood) -> f32 {
+    let u = turn_part(m.time_t * DIGS + (m.seed % 7u32).to_f32() * 0.143f32)
+    if u < 0.66f32 { smooth01(u / 0.66f32) } else { 1.0f32 - math.clamp01((u - 0.66f32) / 0.16f32) }
+}
+
+pub fn stance(m: Mood) -> [[f32; 3]; 8] {
+    let t = m.time_t
+    let breath = wave(t * 0.24f32 + (m.seed % 31u32).to_f32() * 0.11f32)
+    let shift = drift(t, m.seed, 0.045f32)
+    let s: [[f32; 3]; 8] = [
+        [shift * 0.7f32, -0.12f32, 0.0f32], [0.0f32, 0.0f32, shift * 1.2f32], [breath * 0.9f32, 0.0f32, shift * -1.6f32],
+        [breath * -0.8f32 + 2.0f32, glance(t, m.seed) * 30.0f32, 0.0f32],
+        [-6.5f32, 13.15f32 + breath * 0.12f32, 0.7f32], [6.5f32, 13.15f32 + breath * 0.12f32, 0.7f32],
+        [-2.3f32, 0.0f32, 0.5f32], [2.4f32, 0.0f32, -0.4f32],
+    ]
+    if m.walking {
+        let run = m.run
+        s[AT_FOOT_R] = step_of(turn_part(m.phase), run, -1.0f32)
+        s[AT_FOOT_L] = step_of(turn_part(m.phase + 0.5f32), run, 1.0f32)
+        // Highest when one leg passes the other; in a run the other way round, in the air.
+        let bob = wave(m.phase * 2.0f32 + 0.15f32 + 0.35f32 * run)
+        let swing = wave(m.phase + 0.25f32)
+        s[AT_HIPS] = [wave(m.phase - 0.05f32) * -0.35f32, -1.15f32 - bob * (0.35f32 + 0.5f32 * run) - run * 0.5f32, 0.0f32]
+        s[AT_TURN] = [2.0f32 + 9.0f32 * run, swing * 5.0f32, 0.0f32]
+        s[AT_CHEST] = [1.0f32 + 5.0f32 * run, swing * -9.0f32, 0.0f32]
+        s[AT_HEAD] = [-2.0f32 - 11.0f32 * run, swing * 4.0f32 + glance(t, m.seed) * 9.0f32 * (1.0f32 - run), 0.0f32]
+        let far = 3.6f32 + 1.6f32 * run
+        for k in 0..2u64 {
+            let side = if k == 0 { -1.0f32 } else { 1.0f32 }
+            let z = -swing * side * -far
+            s[AT_HAND_R + k] = [side * (6.4f32 - 0.8f32 * run), 13.5f32 + run * 3.8f32 + std.num.max(z, 0.0f32) * 0.35f32, z + 0.6f32 + 2.2f32 * run]
+        }
+    }
+    let sits = m.act == DO_SIT || m.act == DO_DRIVE
+    if sits && !m.walking {
+        s[AT_HIPS] = [0.0f32, -1.4f32, -1.0f32]
+        s[AT_TURN] = [-5.0f32, 0.0f32, 0.0f32]
+        s[AT_FOOT_R] = [-2.5f32, 4.6f32, 5.0f32]
+        s[AT_FOOT_L] = [2.5f32, 4.6f32, 5.4f32]
+        s[AT_HAND_R] = [-3.6f32, 14.9f32, 5.2f32]
+        s[AT_HAND_L] = [3.6f32, 14.9f32, 5.2f32]
+    }
+    if m.act == DO_DRIVE {
+        let steer = drift(t, m.seed, 0.4f32) * 0.8f32
+        s[AT_HAND_R] = [-3.0f32, 18.3f32 + steer, 7.2f32]
+        s[AT_HAND_L] = [3.0f32, 18.3f32 - steer, 7.2f32]
+        s[AT_HEAD] = [2.0f32, glance(t, m.seed) * 12.0f32, 0.0f32]
+    } else if m.act == DO_WORK && !m.walking {
+        // One hand holds on, the other presses, turns by turns.
+        let n = t * 0.45f32 + (m.seed % 13u32).to_f32() * 0.4f32
+        let first = turn_part(n * 0.5f32) < 0.5f32
+        let push = math.clamp01(wave(n * 2.0f32) * 1.6f32)
+        let across = drift(std.f32.floor(n * 2.0f32), m.seed, 0.29f32) * 2.0f32
+        for k in 0..2u64 {
+            let side = if k == 0 { -1.0f32 } else { 1.0f32 }
+            let busy = (k == 0) == first
+            s[AT_HAND_R + k] = if busy { [side * 3.0f32 + across, 18.4f32 + across * 0.4f32, 6.4f32 + push * 1.5f32] } else { [side * 4.6f32, 16.4f32, 6.0f32] }
+        }
+        s[AT_CHEST] = [6.0f32 + breath, across * -2.0f32, 0.0f32]
+        s[AT_HEAD] = [13.0f32, across * -4.0f32, 0.0f32]
+    } else if m.act == DO_HAMMER && !m.walking {
+        // Slowly up, quickly down.
+        let u = turn_part(t * 1.05f32 + (m.seed % 7u32).to_f32() * 0.143f32)
+        let up = if u < 0.62f32 { smooth01(u / 0.62f32) } else { 1.0f32 - math.clamp01((u - 0.62f32) / 0.14f32) }
+        s[AT_HAND_R] = [-5.0f32 + 1.4f32 * (1.0f32 - up), 15.6f32 + 9.4f32 * up, 7.4f32 - 4.4f32 * up]
+        s[AT_HAND_L] = [3.4f32, 15.6f32, 7.0f32]
+        s[AT_CHEST] = [13.0f32 - 11.0f32 * up, -9.0f32 * up, 0.0f32]
+        s[AT_HEAD] = [16.0f32 - 6.0f32 * up, 7.0f32 * up, 0.0f32]
+        s[AT_FOOT_R] = [-2.8f32, 0.0f32, -1.8f32]
+        s[AT_FOOT_L] = [2.6f32, 0.0f32, 2.0f32]
+        s[AT_HIPS] = [0.0f32, -0.5f32, 0.0f32]
+    } else if m.act == DO_DIG && !m.walking {
+        let up = swing_of(m)
+        s[AT_CHEST] = [24.0f32 - 22.0f32 * up, 0.0f32, 0.0f32]
+        s[AT_HEAD] = [18.0f32 - 12.0f32 * up, 0.0f32, 0.0f32]
+        s[AT_FOOT_R] = [-2.9f32, 0.0f32, -2.0f32]
+        s[AT_FOOT_L] = [2.7f32, 0.0f32, 2.2f32]
+        s[AT_HIPS] = [0.0f32, -1.0f32 + 0.5f32 * up, -0.6f32]
+    } else if m.act == DO_DRILL && !m.walking {
+        s[AT_CHEST] = [6.0f32 + wave(t * 7.0f32) * 0.5f32, 0.0f32, 0.0f32]
+        s[AT_HEAD] = [20.0f32, glance(t, m.seed) * 6.0f32, 0.0f32]
+        s[AT_FOOT_R] = [-3.0f32, 0.0f32, -1.2f32]
+        s[AT_FOOT_L] = [3.0f32, 0.0f32, -0.4f32]
+        s[AT_HIPS] = [0.0f32, -0.5f32, -0.6f32]
+    } else if m.act == DO_LIE || m.act == DO_DEAD {
+        let dead = m.act == DO_DEAD
+        s[AT_HIPS] = [0.0f32, -9.95f32, 0.0f32]
+        s[AT_TURN] = [-90.0f32, 0.0f32, 0.0f32]
+        s[AT_CHEST] = [if dead { 0.0f32 } else { breath * 0.8f32 }, 0.0f32, 0.0f32]
+        s[AT_HEAD] = [if dead { 0.0f32 } else { 8.0f32 }, if dead { 38.0f32 } else { 0.0f32 }, 0.0f32]
+        s[AT_FOOT_R] = [-2.2f32, 2.0f32, 11.9f32]
+        s[AT_FOOT_L] = [if dead { 5.0f32 } else { 2.2f32 }, 2.0f32, 11.4f32]
+        s[AT_HAND_R] = if dead { [-13.0f32, 20.0f32, -0.3f32] } else { [-2.0f32, 16.6f32, 3.4f32] }
+        s[AT_HAND_L] = if dead { [9.5f32, 14.5f32, -0.3f32] } else { [2.0f32, 17.4f32, 3.4f32] }
+    } else if m.act == DO_CARRY {
+        s[AT_HAND_R] = [-5.2f32, 15.2f32, 6.3f32]
+        s[AT_HAND_L] = [5.2f32, 15.2f32, 6.3f32]
+        s[AT_CHEST][0] = -4.0f32
+        s[AT_CHEST][1] *= 0.3f32
+    } else if m.act == DO_TALK && !m.walking {
+        let point = math.clamp01(drift(t, m.seed, 0.31f32) * 2.2f32 + 0.3f32)
+        let beat = wave(t * 1.3f32)
+        s[AT_HAND_R] = [-6.2f32 + 1.4f32 * point, 13.2f32 + (4.3f32 + beat * 0.8f32) * point, 0.7f32 + 5.4f32 * point]
+        let other = math.clamp01(drift(t + 9.0f32, m.seed, 0.23f32) * 2.0f32 - 0.2f32)
+        s[AT_HAND_L] = [6.2f32 - 1.0f32 * other, 13.2f32 + (3.6f32 - beat * 0.7f32) * other, 0.7f32 + 5.2f32 * other]
+        s[AT_HEAD] = [2.0f32 + wave(t * 0.7f32) * 3.5f32, glance(t, m.seed) * 9.0f32, wave(t * 0.31f32) * 3.0f32]
+    } else if m.act == DO_KNEEL && !m.walking {
+        s[AT_HIPS] = [0.0f32, -5.4f32, -0.8f32]
+        s[AT_FOOT_R] = [-2.3f32, 1.4f32, -6.0f32]
+        s[AT_FOOT_L] = [2.5f32, 0.0f32, 4.4f32]
+        s[AT_CHEST] = [16.0f32, wave(t * 0.6f32) * 3.0f32, 0.0f32]
+        s[AT_HEAD] = [14.0f32, 0.0f32, 0.0f32]
+        s[AT_HAND_R] = [-2.4f32, 14.6f32 + wave(t * 1.2f32) * 0.8f32, 6.6f32 + wave(t * 1.2f32 + 0.25f32) * 0.8f32]
+        s[AT_HAND_L] = [2.8f32, 14.2f32, 6.8f32]
+    } else if m.act == DO_HIDE && !m.walking {
+        let shiver = wave(t * 6.0f32) * 0.12f32
+        s[AT_HIPS] = [shiver, -5.2f32, -1.6f32]
+        s[AT_CHEST] = [34.0f32, 0.0f32, 0.0f32]
+        s[AT_HEAD] = [20.0f32, 0.0f32, 0.0f32]
+        s[AT_HAND_R] = [-4.9f32, 27.4f32, 2.0f32]
+        s[AT_HAND_L] = [4.9f32, 27.4f32, 2.0f32]
+        s[AT_FOOT_R][2] = 1.6f32
+    }
+    if m.act == DO_AIM && !m.walking {
+        s[AT_TURN][1] = if m.gun == 1u8 { -24.0f32 } else { 0.0f32 }
+        s[AT_FOOT_R] = [-3.2f32, 0.0f32, -2.6f32]
+        s[AT_FOOT_L] = [2.8f32, 0.0f32, 2.6f32]
+        s[AT_HIPS] = [0.0f32, -0.6f32, 0.0f32]
+    }
+    if m.act == DO_AIM {
+        // Side on behind a long gun, or the left hand does not reach it.
+        let side_on = if m.gun == 1u8 { SIDE_ON + s[AT_TURN][1] } else { 0.0f32 }
+        s[AT_CHEST] = [m.look_pitch * 0.25f32, -side_on, 0.0f32]
+        s[AT_HEAD] = [0.0f32, side_on - s[AT_TURN][1], 0.0f32]
+    }
+    s[AT_HEAD][0] += m.look_pitch
+    s[AT_HEAD][1] += m.look_yaw
+    s
+}
+
+/// Where a gun is held, as if the chest stood upright: across the chest, or at the shoulder.
+pub fn gun_hold(m: Mood) -> Hold {
+    let aims = m.act == DO_AIM
+    if m.act == DO_DIG {
+        // From before the feet up over the head, well clear of the face.
+        let up = swing_of(m)
+        return Hold { q: rotq(0u8, 50.0f32 - 150.0f32 * up), at: [-1.5f32 + up, 17.0f32 + 6.5f32 * up, 5.5f32 + 0.1f32 * up + 6.0f32 * up * (1.0f32 - up)] }
+    }
+    if m.tool == TOOL_DRILL {
+        let shakes = if m.act == DO_DRILL { wave(m.time_t * 9.0f32) * 0.25f32 } else { 0.0f32 }
+        return Hold { q: rotq(0u8, if m.walking { 58.0f32 } else { 84.0f32 }), at: [-3.0f32, 17.0f32 + shakes, 5.4f32] }
+    }
+    if m.gun == 2u8 {
+        if aims { return Hold { q: rotq(0u8, m.look_pitch), at: [-1.8f32, 21.2f32 - m.look_pitch * 0.09f32, 7.0f32] } }
+        return Hold { q: rotq(0u8, 62.0f32), at: [-6.1f32, 14.0f32, 2.4f32] }
+    }
+    if aims { return Hold { q: fqmul(rotq(1u8, SIDE_ON), rotq(0u8, m.look_pitch * 0.75f32)), at: [-4.6f32, 21.2f32 - m.look_pitch * 0.05f32, 2.8f32] } }
+    Hold { q: fqmul(rotq(1u8, 68.0f32), rotq(0u8, 14.0f32)), at: [-4.4f32, 16.8f32, 4.0f32] }
+}
+
+pub fn mix(a: [[f32; 3]; 8], b: [[f32; 3]; 8], t: f32) -> [[f32; 3]; 8] {
+    let out = a
+    for i in 0..8u64 { for k in 0..3u64 { out[i][k] = a[i][k] + (b[i][k] - a[i][k]) * t } }
+    out
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn by(a: [f32; 3], f: f32) -> [f32; 3] { [a[0] * f, a[1] * f, a[2] * f] }
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn unit(a: [f32; 3]) -> [f32; 3] { by(a, 1.0f32 / std.f32.sqrt(std.num.max(dot(a, a), 0.000001f32))) }
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 { std.f32.sqrt(dot(sub(a, b), sub(a, b))) }
+fn turned(q: anim.Quat, v: [f32; 3]) -> [f32; 3] { qrot(q, v[0], v[1], v[2]) }
+
+/// The bone whose own axes now are `x`, `y`, `z` and whose `pivot` now is at `at`.
+fn Bones.set(mut b: Bones, bone: u64, x: [f32; 3], y: [f32; 3], z: [f32; 3], pivot: [f32; 3], at: [f32; 3]) {
+    for r in 0..3u64 {
+        let o = bone * 12 + r * 4
+        b.rows[o] = x[r]
+        b.rows[o + 1] = y[r]
+        b.rows[o + 2] = z[r]
+        b.rows[o + 3] = at[r] - x[r] * pivot[0] - y[r] * pivot[1] - z[r] * pivot[2]
+    }
+}
+
+fn Bones.set_turn(mut b: Bones, bone: u64, h: Hold, pivot: [f32; 3]) {
+    b.set(bone, qrot(h.q, 1.0f32, 0.0f32, 0.0f32), qrot(h.q, 0.0f32, 1.0f32, 0.0f32), qrot(h.q, 0.0f32, 0.0f32, 1.0f32), pivot, h.at)
+}
+
+/// Two bones from `from` to `to`, bent towards `hint`. Their rest is straight down from `rest`.
+fn Bones.limb(mut b: Bones, bone: u64, rest: [f32; 3], upper: f32, lower: f32, from: [f32; 3], to: [f32; 3], hint: [f32; 3], knee: bool) {
+    let way = sub(to, from)
+    let far = std.num.clamp(std.f32.sqrt(dot(way, way)), 1.5f32, upper + lower - 0.01f32)
+    let dir = unit(way)
+    let out = unit(sub(hint, by(dir, dot(hint, dir))))
+    let along = (upper * upper - lower * lower + far * far) / (2.0f32 * far)
+    let high = std.f32.sqrt(std.num.max(0.0f32, upper * upper - along * along))
+    let joint = add(from, add(by(dir, along), by(out, high)))
+    let end = add(from, by(dir, far))
+    let hinge = if knee { cross(out, dir) } else { cross(dir, out) }
+    let y1 = unit(sub(from, joint))
+    let y2 = unit(sub(joint, end))
+    b.set(bone, hinge, y1, cross(hinge, y1), rest, from)
+    b.set(bone + 1, hinge, y2, cross(hinge, y2), [rest[0], rest[1] - upper, rest[2]], joint)
+}
+
+fn euler(a: [f32; 3]) -> anim.Quat { fqmul(rotq(1u8, a[1]), fqmul(rotq(0u8, a[0]), rotq(2u8, a[2]))) }
+
+/// Where a point beside the upright chest is now.
+fn on_chest(chest: Hold, p: [f32; 3]) -> [f32; 3] { add(chest.at, turned(chest.q, [p[0], p[1] - WAIST, p[2]])) }
+
+pub fn Bones.new() -> Bones { Bones { rows: [0.0f32; 132], hand: Hold { q: anim.quat_identity(), at: [0.0f32; 3] }, other: Hold { q: anim.quat_identity(), at: [0.0f32; 3] } } }
+
+/// Sets all bones to a stance. `gun` is held with both hands; without one the hands are where the stance has them.
+pub fn Bones.pose(mut b: Bones, s: [[f32; 3]; 8], gun: Option<Hold>, one_hand: bool, grip: [f32; 3]) {
+    let hips = Hold { q: euler(s[AT_TURN]), at: add([0.0f32, HIP_HEIGHT, 0.0f32], s[AT_HIPS]) }
+    b.set_turn(HIPS, hips, [0.0f32, HIP_HEIGHT, 0.0f32])
+    let chest = Hold { q: fqmul(hips.q, euler(s[AT_CHEST])), at: add(hips.at, turned(hips.q, [0.0f32, WAIST - HIP_HEIGHT, 0.0f32])) }
+    b.set_turn(CHEST, chest, [0.0f32, WAIST, 0.0f32])
+    // The head keeps upright by itself and only bends as far as it is told.
+    let lies = std.f32.abs(s[AT_TURN][0]) > 45.0f32
+    let level = if lies { chest.q } else { rotq(1u8, s[AT_TURN][1] + s[AT_CHEST][1]) }
+    b.set_turn(HEAD, Hold { q: fqmul(level, euler(s[AT_HEAD])), at: on_chest(chest, [0.0f32, NECK, 0.0f32]) }, [0.0f32, NECK, 0.0f32])
+    let hand_r = s[AT_HAND_R]
+    let hand_l = s[AT_HAND_L]
+    if gun is .Some(g) {
+        hand_r = g.at
+        if !one_hand {
+            // As far out on the gun as the arm reaches.
+            let share: f32 = 1.0f32
+            hand_l = add(g.at, turned(g.q, grip))
+            while share > 0.3f32 && apart(hand_l, [6.0f32, 22.0f32, 0.0f32]) > UPPER_ARM + LOWER_ARM {
+                share -= 0.05f32
+                hand_l = add(g.at, turned(g.q, [grip[0], grip[1], grip[2] * share]))
+            }
+        }
+        b.hand = Hold { q: fqmul(chest.q, g.q), at: on_chest(chest, g.at) }
+    }
+    b.other = Hold { q: fqmul(chest.q, rotq(0u8, 62.0f32)), at: on_chest(chest, hand_l) }
+    for k in 0..2u64 {
+        let side = if k == 0 { -1.0f32 } else { 1.0f32 }
+        let shoulder: [f32; 3] = [side * 6.0f32, 22.0f32, 0.0f32]
+        b.limb(ARM_R + k * 2, shoulder, UPPER_ARM, LOWER_ARM, on_chest(chest, shoulder), on_chest(chest, if k == 0 { hand_r } else { hand_l }),
+            turned(chest.q, [side * 0.45f32, -0.5f32, -1.0f32]), false)
+        let hip: [f32; 3] = [side * 2.0f32, HIP_HEIGHT, 0.0f32]
+        b.limb(LEG_R + k * 2, hip, HALF_LEG, HALF_LEG, add(hips.at, turned(hips.q, [side * 2.0f32, 0.0f32, 0.0f32])),
+            if k == 0 { s[AT_FOOT_R] } else { s[AT_FOOT_L] }, turned(hips.q, [side * 0.08f32, 0.0f32, 1.0f32]), true)
+    }
+}

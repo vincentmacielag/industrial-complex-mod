@@ -1,0 +1,1177 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Program wizard templates: lathe pawn/rook/knob/shaft/ring/bullet/rocket and mill text/rect/star/gear/nameplate.
+pub struct Param {
+    pub key: str,
+    pub value: str
+}
+
+fn ascii_lower(s: str) -> str {
+    std.text.lower(s)
+}
+
+fn key_of(name: str) -> str {
+    let bytes: [u8] = ascii_lower(name)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) {
+            out.push(byte)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn param_str(params: Vec<Param>, key: str) -> str {
+    for param in params {
+        if ascii_lower(param.key) == key {
+            return param.value.clone()
+        }
+    }
+    ""
+}
+
+fn param_num(params: Vec<Param>, key: str, def: f64) -> f64 {
+    let s = param_str(params, key)
+    if s.len() == 0 {
+        return def
+    }
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed {
+            ..
+        } => def
+    }
+}
+
+fn param_chain(params: Vec<Param>, a: str, b: str, def: f64) -> f64 {
+    let s = param_str(params, a)
+    if s.len() == 0 {
+        param_num(params, b, def)
+    } else {
+        try {
+            std.num.parse_f64(s)?
+        } catch {
+            std.Malformed {
+                ..
+            } => def
+        }
+    }
+}
+
+// Parse up to 8 numeric section lengths from pipe-separated param text.
+fn parse_list(text: str, default: [f64; 8]) -> Vec<f64> {
+    let nums: Vec<f64> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if (byte >= 48 && byte <= 57) || byte == '-' || byte == '+' || byte == '.' {
+            if num_at(bytes, i) is .Some((value, end_pos)) {
+                nums.push(value)
+                i = end_pos
+                continue
+            }
+        }
+        i += 1
+    }
+    if nums.len() < 2 {
+        let out: Vec<f64> = Vec.with_capacity<f64>(8)
+        for k in 0..8 {
+            out.push(default[k])
+        }
+        return out
+    }
+    if (nums.len() & 1) == 1 {
+        let _ = nums.try_pop()
+    }
+    nums
+}
+
+const LT_HEAD: str = "(GAME SIMULATION ONLY - NOT FOR A REAL MACHINE)"
+
+const LATHE_TOOLS: str = "(T1 OD TURNING NOSE R0.4)\n(T2 GROOVE PART-OFF D2.0)\n(T3 DRILL D6.0)\n(T4 BORING BAR)\n"
+
+struct Prof {
+    start_z: f64
+    start_r: f64
+    kind: Vec<u8>
+    z: Vec<f64>
+    r: Vec<f64>
+    center_z: Vec<f64>
+    center_r: Vec<f64>
+    ccw: Vec<bool>
+}
+
+fn Prof.new(start_z: f64, start_r: f64) -> Prof {
+    Prof { start_z: start_z, start_r: start_r, kind: [], z: [], r: [], center_z: [], center_r: [], ccw: [] }
+}
+
+fn Prof.line(mut profile: Prof, z: f64, r: f64) {
+    profile.kind.push(0)
+    profile.z.push(z)
+    profile.r.push(r)
+    profile.center_z.push(0.0)
+    profile.center_r.push(0.0)
+    profile.ccw.push(false)
+}
+
+// Arc center comes from chord normal offset; negative radius flips the side.
+fn Prof.arc_r(mut profile: Prof, end_z: f64, end_r: f64, radius: f64, ccw: bool) {
+    let start_z = if profile.kind.len() == 0 {
+        profile.start_z
+    } else {
+        profile.z[profile.z.len() - 1]
+    }
+    let start_r = if profile.kind.len() == 0 {
+        profile.start_r
+    } else {
+        profile.r[profile.r.len() - 1]
+    }
+    let dz = end_z - start_z
+    let delta_r = end_r - start_r
+    let chord = ic_core.hypot(dz, delta_r)
+    let height_sq = std.num.max(radius * radius - chord * chord / 4.0, 0.0)
+    let height = ic_core.sqrt(height_sq)
+    let sign: f64 = if ccw {
+        1.0
+    } else {
+        -1.0
+    }
+    if radius < 0.0 {
+        sign = -sign
+    }
+    let unit_z = if chord > 1.0e-12 {
+        -delta_r / chord
+    } else {
+        0.0
+    }
+    let unit_r = if chord > 1.0e-12 {
+        dz / chord
+    } else {
+        0.0
+    }
+    let center_z = (start_z + end_z) / 2.0 + sign * unit_z * height
+    let center_r = (start_r + end_r) / 2.0 + sign * unit_r * height
+    profile.kind.push(1)
+    profile.z.push(end_z)
+    profile.r.push(end_r)
+    profile.center_z.push(center_z)
+    profile.center_r.push(center_r)
+    profile.ccw.push(ccw)
+}
+
+@derive(Copy)
+struct P2 {
+    z: f64,
+    r: f64
+}
+
+@derive(Copy)
+struct XY {
+    x: f64,
+    y: f64
+}
+
+// Sample arcs at <= chord error with at least 2 segments; full circles sweep TAU.
+fn Prof.sample(profile: Prof, chord: f64) -> Vec<P2> {
+    let out: Vec<P2> = [P2 { z: profile.start_z, r: profile.start_r }]
+    let prev_z = profile.start_z
+    let prev_r = profile.start_r
+    for i in 0..profile.kind.len() {
+        let end_z = profile.z[i]
+        let end_r = profile.r[i]
+        if profile.kind[i] == 0 {
+            out.push(P2 { z: end_z, r: end_r })
+        } else {
+            let center_z = profile.center_z[i]
+            let center_r = profile.center_r[i]
+            let ccw = profile.ccw[i]
+            let radius0 = ic_core.hypot(prev_z - center_z, prev_r - center_r)
+            let angle_start = ic_core.atan2(prev_r - center_r, prev_z - center_z)
+            let angle_end = ic_core.atan2(end_r - center_r, end_z - center_z)
+            let sweep = angle_end - angle_start
+            if ic_core.hypot(end_z - prev_z, end_r - prev_r) < 1.0e-9 {
+                sweep = if ccw {
+                    TAU
+                } else {
+                    -TAU
+                }
+            } else if ccw {
+                while sweep <= 1.0e-9 {
+                    sweep += TAU
+                }
+                while sweep > TAU {
+                    sweep -= TAU
+                }
+            } else {
+                while sweep >= -1.0e-9 {
+                    sweep -= TAU
+                }
+                while sweep < -TAU {
+                    sweep += TAU
+                }
+            }
+            let segment_count = std.num.max(std.f64.ceil(std.f64.abs(sweep) * radius0 / chord).to_i64(), 2)
+            let segment: i64 = 1
+            while segment < segment_count {
+                let angle = angle_start + sweep * (segment.to_f64() / segment_count.to_f64())
+                out.push(P2 { z: center_z + radius0 * ic_core.cos(angle), r: center_r + radius0 * ic_core.sin(angle) })
+                segment += 1
+            }
+            out.push(P2 { z: end_z, r: end_r })
+        }
+        prev_z = end_z
+        prev_r = end_r
+    }
+    out
+}
+
+fn gxz(mut text: str, cmd: str, x: f64, z: f64) {
+    text.push("${cmd} X${fixed3(x)} Z${fixed3(z)}\n")
+}
+
+fn gxy(mut text: str, cmd: str, x: f64, y: f64) {
+    text.push("${cmd} X${fixed3(x)} Y${fixed3(y)}\n")
+}
+
+fn lathe_header(diameter: f64, length: f64, title: str, extra: str) -> str {
+    let message = "(STOCK D${fixed3(diameter)} L${fixed3(length)})\n(${title})\n"
+    message.push("${LT_HEAD}\n${LATHE_TOOLS}${extra}")
+    message.push("G21 G18 G90 G7 G95 G97\nG0 X${fixed3(diameter + 4.0)} Z5\n")
+    message
+}
+
+// Roughing removes 1.2 mm passes between tool and stock radius; finish pass emits G2/G3 arcs.
+fn lathe_turn(mut gcode: str, diameter: f64, prof: Prof, f_rough: f64, f_finish: f64) {
+    let big_r = diameter / 2.0
+    let pts = prof.sample(0.6)
+    let rmin = big_r
+    for point in pts {
+        if point.r < rmin {
+            rmin = point.r
+        }
+    }
+    let allow = 0.25
+    let doc = 1.2
+    let passes = std.num.max(std.f64.ceil((big_r - rmin - allow) / doc).to_i64(), 0)
+    gcode.push("T0101 (OD TURNING TOOL)\nM3 S2500\n(ROUGHING - contour parallel, 1.2 mm per pass)\n")
+    let pass_index = passes
+    while pass_index >= 0 {
+        let off = allow + pass_index.to_f64() * doc
+        let offset_profile: Vec<P2> = []
+        for point in pts {
+            offset_profile.push(P2 { z: point.z, r: std.num.min(point.r + off, big_r) })
+        }
+        let keep: Vec<P2> = []
+        for i in 0..offset_profile.len() {
+            let is_full = offset_profile[i].r >= big_r - 1.0e-6
+            let prev = i > 0 && offset_profile[i - 1].r >= big_r - 1.0e-6
+            let next = i + 1 < offset_profile.len() && offset_profile[i + 1].r >= big_r - 1.0e-6
+            if !is_full || !prev || !next {
+                keep.push(offset_profile[i])
+            }
+        }
+        let cut = false
+        for point in keep {
+            if point.r < big_r - 1.0e-6 {
+                cut = true
+            }
+        }
+        if keep.len() >= 2 && cut {
+            gxz(mut gcode, "G0", 2.0 * keep[0].r, 2.0)
+            let first = true
+            for point in keep {
+                gcode.push("G1 X${fixed3(2.0 * point.r)} Z${fixed3(point.z)}")
+                if first {
+                    gcode.push(" F${fixed3(f_rough)}")
+                    first = false
+                }
+                gcode.push("\n")
+            }
+            gcode.push("G0 X${fixed3(diameter + 2.0)}\nG0 Z2\n")
+        }
+        pass_index -= 1
+    }
+    gcode.push("(FINISH PASS - true arcs)\nS3000\n")
+    gxz(mut gcode, "G0", 2.0 * prof.start_r, 2.0)
+    gcode.push("G1 Z${fixed3(prof.start_z)} F${fixed3(f_finish)}\n")
+    let prev_r = prof.start_r
+    let prev_z = prof.start_z
+    for i in 0..prof.kind.len() {
+        if prof.kind[i] == 0 {
+            gxz(mut gcode, "G1", 2.0 * prof.r[i], prof.z[i])
+        } else {
+            let arc_code = if prof.ccw[i] {
+                "G3"
+            } else {
+                "G2"
+            }
+            gcode.push("${arc_code} X${fixed3(2.0 * prof.r[i])} Z${fixed3(prof.z[i])}")
+            gcode.push(" I${fixed3(prof.center_r[i] - prev_r)} K${fixed3(prof.center_z[i] - prev_z)}\n")
+        }
+        prev_r = prof.r[i]
+        prev_z = prof.z[i]
+    }
+    gcode.push("G0 X${fixed3(diameter + 2.0)}\nG0 Z2\n")
+}
+
+fn lathe_groove(mut text: str, diameter: f64, z_ref: f64, r_bottom: f64, reason: str) {
+    text.push("(GROOVE - ${reason})\nT0202 (GROOVING TOOL)\nM3 S1500\nG0 X${fixed3(diameter + 2.0)}\n")
+    text.push("G0 Z${fixed3(z_ref)}\nG1 X${fixed3(2.0 * r_bottom)} F0.03\nG4 P0.3\nG0 X${fixed3(diameter + 2.0)}\n")
+}
+
+fn lathe_part_off(mut text: str, diameter: f64, part_len: f64) {
+    text.push("(PART OFF)\nT0202 (PART-OFF TOOL)\nM3 S1500\nG0 X${fixed3(diameter + 2.0)}\n")
+    text.push("G0 Z${fixed3(-part_len)}\nG1 X0 F0.04\nG0 X${fixed3(diameter + 2.0)}\nG0 Z5\nM5\nM30\n")
+}
+
+fn lathe_job(title: str, diameter: f64, prof: Prof, part_len: f64, grooves: str) -> str {
+    let gcode = lathe_header(diameter, part_len + 6.0, title, "")
+    lathe_turn(mut gcode, diameter, prof, 0.15, 0.06)
+    if grooves.len() > 0 {
+        gcode.push(grooves)
+    }
+    lathe_part_off(mut gcode, diameter, part_len)
+    gcode
+}
+
+pub fn wizard_chess_pawn() -> str {
+    let profile = Prof.new(0.0, 0.0)
+    profile.arc_r(-7.08, 3.69, 4.5, true)
+    profile.line(-8.9, 2.5)
+    profile.line(-9.8, 2.5)
+    profile.line(-9.8, 5.5)
+    profile.line(-11.4, 5.5)
+    profile.line(-14.5, 3.6)
+    profile.line(-27.0, 7.0)
+    profile.arc_r(-30.0, 9.0, 4.5, false)
+    profile.line(-34.0, 9.0)
+    lathe_job("CHESS PAWN - 34 mm tall, 18 mm base", 22.0, profile, 34.0, "")
+}
+
+pub fn wizard_chess_rook() -> str {
+    let profile = Prof.new(0.0, 0.0)
+    profile.line(0.0, 5.8)
+    profile.line(-0.6, 6.4)
+    profile.line(-5.0, 6.4)
+    profile.line(-8.5, 4.3)
+    profile.line(-21.5, 5.4)
+    profile.arc_r(-26.5, 8.4, 6.0, false)
+    profile.line(-30.0, 8.4)
+    let s = lathe_header(20.0, 36.0, "CHESS ROOK - 30 mm tall", "")
+    lathe_turn(mut s, 20.0, profile, 0.15, 0.06)
+    lathe_groove(mut s, 20.0, -1.8, 5.7, "battlement band under the crown top")
+    lathe_groove(mut s, 20.0, -4.9, 5.7, "second band")
+    lathe_part_off(mut s, 20.0, 30.0)
+    s
+}
+
+pub fn wizard_knob(dia: f64) -> str {
+    let diameter = std.num.max(dia, 8.0)
+    let big_r = diameter / 2.0
+    let fillet = 0.25 * big_r
+    let radius1 = 0.65 * big_r
+    let radius2 = 0.35 * big_r
+    let z_level1 = -(fillet + 0.55 * diameter)
+    let z_level2 = z_level1 - (big_r - radius1) / 0.6
+    let z_level3 = z_level2 - (radius1 - radius2) / 0.6
+    let z_level4 = z_level3 - 0.5 * diameter
+    let profile = Prof.new(0.0, 0.0)
+    profile.line(0.0, big_r - fillet)
+    profile.arc_r(-fillet, big_r, fillet, true)
+    profile.line(z_level1, big_r)
+    profile.line(z_level2, radius1)
+    profile.line(z_level3, radius2)
+    profile.line(z_level4, radius2)
+    let stock_diameter = diameter + 2.0
+    let part_len = -z_level4
+    let gcode = lathe_header(stock_diameter, part_len + 6.0,
+        "KNOB - ${fixed3(diameter)} mm dia with fillet, grip ring and stem", "")
+    lathe_turn(mut gcode, stock_diameter, profile, 0.15, 0.06)
+    lathe_groove(mut gcode, stock_diameter, -(fillet + 1.5), big_r - 0.8, "grip ring")
+    lathe_part_off(mut gcode, stock_diameter, part_len)
+    gcode
+}
+
+pub fn wizard_stepped_shaft(sections: Vec<f64>) -> str {
+    let profile = Prof.new(0.0, 0.0)
+    let radius0 = sections[0] / 2.0
+    profile.line(0.0, if radius0 > 0.5 {
+        radius0 - 0.5
+    } else {
+        0.0
+    })
+    profile.line(-0.5, radius0)
+    let z = 0.0
+    let max_diameter = 0.0
+    let total = 0.0
+    let n = sections.len() / 2
+    let i: u64 = 0
+    while i < n {
+        let section_diameter = sections[i * 2]
+        let len = sections[i * 2 + 1]
+        let radius = section_diameter / 2.0
+        if section_diameter > max_diameter {
+            max_diameter = section_diameter
+        }
+        total += len
+        let z_end = z - len
+        if i + 1 < n {
+            let next_radius = sections[i * 2 + 2] / 2.0
+            if next_radius > radius {
+                profile.line(z_end, radius)
+                profile.line(z_end, next_radius)
+            } else if next_radius < radius {
+                let cone = std.num.min((radius - next_radius) / 0.6, len - 0.1)
+                profile.line(z_end + cone, radius)
+                profile.line(z_end, next_radius)
+            } else {
+                profile.line(z_end, radius)
+            }
+        } else {
+            profile.line(z_end, radius)
+        }
+        z = z_end
+        i += 1
+    }
+    let stock_diameter = max_diameter + 2.0
+    let gcode = lathe_header(stock_diameter, total + 6.0,
+        "STEPPED SHAFT - ${n} steps, total length ${fixed3(total)} mm", "")
+    lathe_turn(mut gcode, stock_diameter, profile, 0.15, 0.06)
+    lathe_part_off(mut gcode, stock_diameter, total)
+    gcode
+}
+
+pub fn wizard_ring(od_in: f64, id_in: f64, width_in: f64) -> str {
+    let outer_diameter = std.num.max(od_in, 10.0)
+    let width = std.num.max(width_in, 2.0)
+    let id = std.num.max(std.num.min(id_in, outer_diameter - 3.0), 3.0)
+    let diameter = outer_diameter + 2.0
+    let big_r = outer_diameter / 2.0
+    let fil = std.num.min(width / 4.0, 0.6)
+    let bore_diameter = if id <= 8.0 {
+        id
+    } else {
+        std.num.min(id - 2.0, 6.0)
+    }
+    let extra = "(T3 DRILL D${fixed3(bore_diameter)})\n"
+    let profile = Prof.new(0.0, 0.0)
+    profile.line(0.0, big_r - fil)
+    profile.arc_r(-fil, big_r, fil, true)
+    profile.line(-width, big_r)
+    let gcode = lathe_header(diameter, width + 6.0,
+        "RING - OD ${fixed3(outer_diameter)} ID ${fixed3(id)} width ${fixed3(width)}", extra)
+    lathe_turn(mut gcode, diameter, profile, 0.15, 0.06)
+    gcode.push("(DRILL - pecking)\nT0303 (DRILL)\nM3 S1800\nG0 X0 Z2\n")
+    let depth = width + 3.2
+    let prev = 0.0
+    let next = 5.0
+    while prev < depth - 1.0e-6 {
+        next = std.num.min(next, depth)
+        if prev > 0.0 {
+            gcode.push("G0 Z${fixed3(-(prev - 0.5))}\n")
+        }
+        gcode.push("G1 Z${fixed3(-next)} F0.08\nG0 Z2\n")
+        prev = next
+        next += 5.0
+    }
+    if id > bore_diameter + 0.01 {
+        gcode.push("(BORE to ${fixed3(id)} mm)\nT0404 (BORING BAR)\nM3 S2200\n")
+        let bore_radius = bore_diameter / 2.0
+        let bore_end_radius = id / 2.0
+        let z_end = -(width + 2.4)
+        while bore_radius < bore_end_radius - 1.0e-6 {
+            bore_radius = std.num.min(bore_radius + 0.5, bore_end_radius)
+            gcode.push("G0 X${fixed3(2.0 * bore_radius)} Z2\nG1 Z${fixed3(z_end)} F0.06\n")
+            gcode.push("G1 X${fixed3(2.0 * (bore_radius - 0.3))}\nG0 Z2\n")
+        }
+    }
+    lathe_part_off(mut gcode, diameter, width)
+    gcode
+}
+
+pub fn wizard_bullet() -> str {
+    let profile = Prof.new(0.0, 0.0)
+    profile.arc_r(-12.0, 4.0, 20.0, true)
+    profile.line(-18.0, 4.0)
+    profile.line(-18.0, 4.6)
+    profile.line(-22.0, 4.6)
+    profile.line(-26.0, 6.2)
+    profile.line(-43.0, 6.2)
+    profile.line(-43.0, 6.5)
+    profile.line(-45.0, 6.5)
+    let s = lathe_header(14.0, 51.0, "DECORATIVE DISPLAY BULLET - profile only, 45 mm", "")
+    lathe_turn(mut s, 14.0, profile, 0.15, 0.06)
+    lathe_groove(mut s, 14.0, -41.0, 5.2, "extractor groove")
+    lathe_part_off(mut s, 14.0, 45.0)
+    s
+}
+
+pub fn wizard_rocket() -> str {
+    let profile = Prof.new(0.0, 0.0)
+    profile.arc_r(-16.0, 5.0, 28.1, true)
+    profile.line(-34.0, 5.0)
+    profile.line(-36.5, 3.5)
+    profile.line(-37.5, 3.5)
+    profile.arc_r(-44.0, 6.6, 7.0, false)
+    profile.line(-44.0, 7.4)
+    profile.line(-46.0, 7.4)
+    let s = lathe_header(16.0, 52.0, "MODEL ROCKET - 46 mm, revolved profile", "")
+    lathe_turn(mut s, 16.0, profile, 0.15, 0.06)
+    lathe_groove(mut s, 16.0, -24.0, 4.6, "stage band")
+    lathe_part_off(mut s, 16.0, 46.0)
+    s
+}
+
+fn mill_header(size_x: f64, size_y: f64, size_z: f64, title: str, extra: str) -> str {
+    let gcode =
+        "(STOCK X${fixed3(size_x)} Y${fixed3(size_y)} Z${fixed3(size_z)} ORIGIN CENTER)\n(${title})\n${LT_HEAD}\n"
+    gcode.push("(T1 D6.0 FLAT 6 mm flat endmill)\n(T2 D3.0 FLAT 3 mm flat endmill)\n")
+    gcode.push("(T3 D1.0 ENGRAVER 1 mm engraver)\n(T4 D10.0 FACE 10 mm face mill)\n")
+    gcode.push("(T5 D6.0 BALL 6 mm ball endmill)\n")
+    if extra.len() > 0 {
+        gcode.push(extra)
+        gcode.push("\n")
+    }
+    gcode.push("G21 G17 G90 G94\nG0 Z25\n")
+    gcode
+}
+
+fn mill_end(mut text: str) {
+    text.push("G0 Z25\nM5\nM30\n")
+}
+
+fn clean_text(text: str) -> str {
+    let bytes: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte >= 97 && byte <= 122 {
+            out.push(byte - 32)
+        } else if (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == '-' || byte == '.'
+            || byte == ' ' {
+            out.push(byte)
+        } else {
+            out.push(' ')
+        }
+    }
+    let cleaned = std.text.from_utf8_lossy(out).trim().clone()
+    if cleaned.len() == 0 {
+        "HI"
+    } else {
+        cleaned
+    }
+}
+
+fn font_strokes(tables: Tables, character: str) -> str {
+    for r in 0..tables.font_t.len() {
+        if tables.font_t.text(r, 0) == character {
+            return tables.font_t.text(r, 1).to_owned()
+        }
+    }
+    ""
+}
+
+fn try_f(bytes: [u8]) -> f64 {
+    try {
+        std.num.parse_f64(std.text.from_utf8_lossy(bytes))?
+    } catch {
+        std.Malformed {
+            ..
+        } => 0.0
+    }
+}
+
+// Font strokes are semicolon-separated polylines of "x,y" points scaled into the text box.
+fn engrave(mut gcode: str, tables: Tables, text: str, cx: f64, cy: f64, max_w: f64, max_h: f64, depth: f64) {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if n == 0 {
+        return
+    }
+    let units = 5.0 * n.to_f64() - 1.0
+    let scale = std.num.min(std.num.min(max_w / units, max_h / 6.0), 2.5)
+    let origin_x = cx - scale * units / 2.0
+    let origin_y = cy - 3.0 * scale
+    gcode.push("(ENGRAVING - ${n} characters, ${fixed3(6.0 * scale)} mm tall)\nT3 M6\nS12000 M3\n")
+    for i in 0..n {
+        let strokes: [u8] = font_strokes(tables, std.text.from_utf8_lossy([bytes[i]]))
+        let start_pos: u64 = 0
+        let j: u64 = 0
+        while j <= strokes.len() {
+            if j == strokes.len() || strokes[j] == ';' {
+                if j > start_pos {
+                    let pts: u64 = 0
+                    let point_start = start_pos
+                    let cursor = start_pos
+                    while cursor <= j {
+                        if cursor == j || strokes[cursor] == ' ' {
+                            if cursor > point_start {
+                                let comma = point_start
+                                while comma < cursor && strokes[comma] != ',' {
+                                    comma += 1
+                                }
+                                if comma < cursor {
+                                    let x_value = try_f(strokes[point_start..comma])
+                                    let y_value = try_f(strokes[comma + 1..cursor])
+                                    let point_x = origin_x + scale * (5.0 * i.to_f64() + x_value)
+                                    let point_y = origin_y + scale * y_value
+                                    if pts == 0 {
+                                        gcode.push("G0 Z1\n")
+                                        gxy(mut gcode, "G0", point_x, point_y)
+                                        gcode.push("G1 Z${fixed3(-depth)} F100\nF300\n")
+                                    } else {
+                                        gxy(mut gcode, "G1", point_x, point_y)
+                                    }
+                                    pts += 1
+                                }
+                            }
+                            cursor += 1
+                            point_start = cursor
+                        } else {
+                            cursor += 1
+                        }
+                    }
+                    if pts > 0 {
+                        gcode.push("G0 Z1\n")
+                    }
+                }
+                start_pos = j + 1
+            }
+            j += 1
+        }
+    }
+}
+
+pub fn wizard_engrave_text(tables: Tables, text: str) -> str {
+    let clean = clean_text(text)
+    let size_x = std.num.clamp(std.f64.ceil(clean.len().to_f64() * 8.0 + 16.0), 50.0, 120.0)
+    let size_y = 28.0
+    let gcode = mill_header(size_x, size_y, 5.0, "ENGRAVED TEXT PLATE", "")
+    engrave(mut gcode, tables, clean, 0.0, 0.0, size_x - 14.0, size_y - 12.0, 0.5)
+    mill_end(mut gcode)
+    gcode
+}
+
+pub fn wizard_nameplate(tables: Tables, text: str) -> str {
+    let clean = clean_text(text)
+    let size_x = std.num.clamp(std.f64.ceil(clean.len().to_f64() * 9.0 + 30.0), 70.0, 120.0)
+    let size_y = 36.0
+    let gcode = mill_header(size_x, size_y, 6.0, "NAMEPLATE - border groove and engraved text", "")
+    let half_x = size_x / 2.0 - 5.0
+    let half_y = size_y / 2.0 - 5.0
+    gcode.push("(BORDER GROOVE - 3 mm flat, 0.8 deep)\nT2 M6\nS10000 M3\nG0 Z2\n")
+    gxy(mut gcode, "G0", -half_x, -half_y)
+    gcode.push("G1 Z-0.8 F150\nF500\n")
+    gxy(mut gcode, "G1", half_x, -half_y)
+    gxy(mut gcode, "G1", half_x, half_y)
+    gxy(mut gcode, "G1", -half_x, half_y)
+    gxy(mut gcode, "G1", -half_x, -half_y)
+    gcode.push("G0 Z2\n")
+    engrave(mut gcode, tables, clean, 0.0, 0.0, size_x - 30.0, size_y - 22.0, 0.5)
+    mill_end(mut gcode)
+    gcode
+}
+
+fn rect_rings(mut gcode: str, half_x_max: f64, half_y_max: f64, step: f64, z: f64) {
+    gcode.push("G1 X0 Y0\nG1 Z${fixed3(z)} F150\nF600\n")
+    let n = std.num.max(std.f64.ceil(std.num.max(half_x_max, half_y_max) / step).to_i64(), 1)
+    let k: i64 = 1
+    while k <= n {
+        let half_x = std.num.min(k.to_f64() * step, half_x_max)
+        let half_y = std.num.min(k.to_f64() * step, half_y_max)
+        gxy(mut gcode, "G1", -half_x, -half_y)
+        gxy(mut gcode, "G1", half_x, -half_y)
+        gxy(mut gcode, "G1", half_x, half_y)
+        gxy(mut gcode, "G1", -half_x, half_y)
+        gxy(mut gcode, "G1", -half_x, -half_y)
+        k += 1
+    }
+}
+
+pub fn wizard_rect_pocket(w_in: f64, h_in: f64, depth_in: f64) -> str {
+    let width = std.num.max(w_in, 6.0)
+    let height = std.num.max(h_in, 6.0)
+    let depth = std.num.max(depth_in, 0.5)
+    let size_x = std.f64.ceil(std.num.max(width + 20.0, 50.0))
+    let size_y = std.f64.ceil(std.num.max(height + 20.0, 40.0))
+    let size_z = std.f64.ceil(depth + 4.0)
+    let big = std.num.min(width, height) >= 12.0
+    let tool_diameter = if big {
+        6.0
+    } else {
+        3.0
+    }
+    let gcode = mill_header(size_x, size_y, size_z,
+        "RECTANGULAR POCKET ${fixed3(width)} x ${fixed3(height)} x ${fixed3(depth)} deep", "")
+    let tool = if big {
+        "T1"
+    } else {
+        "T2"
+    }
+    gcode.push("${tool} M6\nS10000 M3\n")
+    let step = 0.7 * tool_diameter
+    let half_x = width / 2.0 - tool_diameter / 2.0
+    let half_y = height / 2.0 - tool_diameter / 2.0
+    gcode.push("G0 X0 Y0\nG0 Z2\n(ROUGHING - 2 mm steps, 0.2 mm left on walls and floor)\n")
+    let rough = depth - 0.2
+    let z = 0.0
+    while z > -rough + 1.0e-6 {
+        z = std.num.max(z - 2.0, -rough)
+        rect_rings(mut gcode, half_x - 0.2, half_y - 0.2, step, z)
+        gcode.push("G1 X0 Y0\n")
+    }
+    gcode.push("(FINISH - full depth, exact walls)\n")
+    rect_rings(mut gcode, half_x, half_y, step, -depth)
+    gcode.push("G1 X0 Y0\n")
+    mill_end(mut gcode)
+    gcode
+}
+
+pub fn wizard_star_pocket(points_in: f64, outer_in: f64, inner_in: f64, depth_in: f64) -> str {
+    let pts = std.num.clamp(points_in.to_i64(), 3, 12)
+    let outer = std.num.max(outer_in, 6.0)
+    let inner = std.num.max(std.num.min(inner_in, outer - 1.0), 2.0)
+    let depth = std.num.max(depth_in, 0.5)
+    let tool_radius = 1.5
+    let size_x = std.f64.ceil(2.0 * outer + 16.0)
+    let vertex_count = (2 * pts).to_u64()
+    let verts_x: Vec<f64> = Vec.with_capacity<f64>(vertex_count)
+    let verts_y: Vec<f64> = Vec.with_capacity<f64>(vertex_count)
+    for i in 0..vertex_count {
+        let r = if i % 2 == 0 {
+            outer
+        } else {
+            inner
+        }
+        let ang = PI / 2.0 + i.to_f64() * PI / pts.to_f64()
+        verts_x.push(r * ic_core.cos(ang))
+        verts_y.push(r * ic_core.sin(ang))
+    }
+    let offset_x: Vec<f64> = Vec.with_capacity<f64>(vertex_count)
+    let offset_y: Vec<f64> = Vec.with_capacity<f64>(vertex_count)
+    let maxr = 0.0
+    for i in 0..vertex_count {
+        let prev_index = (i + vertex_count - 1) % vertex_count
+        let next_index = (i + 1) % vertex_count
+        let d1x = verts_x[i] - verts_x[prev_index]
+        let d1y = verts_y[i] - verts_y[prev_index]
+        let d2x = verts_x[next_index] - verts_x[i]
+        let d2y = verts_y[next_index] - verts_y[i]
+        let length1 = ic_core.hypot(d1x, d1y)
+        let length2 = ic_core.hypot(d2x, d2y)
+        let n1x = if length1 > 1.0e-12 {
+            -d1y / length1
+        } else {
+            0.0
+        }
+        let n1y = if length1 > 1.0e-12 {
+            d1x / length1
+        } else {
+            0.0
+        }
+        let n2x = if length2 > 1.0e-12 {
+            -d2y / length2
+        } else {
+            0.0
+        }
+        let n2y = if length2 > 1.0e-12 {
+            d2x / length2
+        } else {
+            0.0
+        }
+        let offset_scale = tool_radius / (1.0 + (n1x * n2x + n1y * n2y))
+        let point_x = verts_x[i] + offset_scale * (n1x + n2x)
+        let point_y = verts_y[i] + offset_scale * (n1y + n2y)
+        offset_x.push(point_x)
+        offset_y.push(point_y)
+        maxr = std.num.max(maxr, ic_core.hypot(point_x, point_y))
+    }
+    let gcode = mill_header(size_x, size_x, std.f64.ceil(depth + 4.0),
+        "STAR POCKET ${pts} points, R${fixed3(outer)}/R${fixed3(inner)}, ${fixed3(depth)} deep", "")
+    gcode.push("T2 M6\nS10000 M3\nG0 X0 Y0\nG0 Z2\n")
+    let rings = std.num.max(std.f64.ceil(maxr / 2.0999999999999996).to_i64(), 1)
+    let z = 0.0
+    while z > -depth + 1.0e-6 {
+        z = std.num.max(z - 1.5, -depth)
+        gcode.push("(LEVEL Z${fixed3(z)})\nG1 X0 Y0\nG1 Z${fixed3(z)} F120\nF450\n")
+        let j: i64 = 1
+        while j <= rings {
+            let fraction = j.to_f64() / rings.to_f64()
+            gxy(mut gcode, "G1", offset_x[0] * fraction, offset_y[0] * fraction)
+            for i in 1..(vertex_count + 1) {
+                gxy(mut gcode, "G1", offset_x[i % vertex_count] * fraction, offset_y[i % vertex_count] * fraction)
+            }
+            j += 1
+        }
+    }
+    gcode.push("G1 X0 Y0\n")
+    mill_end(mut gcode)
+    gcode
+}
+
+// Offset polygon points along unit normals of each segment.
+fn offset_path(points: Vec<XY>, reverse: bool, distance: f64) -> Vec<XY> {
+    let n = points.len()
+    let out: Vec<XY> = Vec.with_capacity<XY>(n)
+    for i in 0..n {
+        let a = points[if i == 0 {
+            0
+        } else {
+            i - 1
+        }]
+        let b = points[if i + 1 >= n {
+            n - 1
+        } else {
+            i + 1
+        }]
+        let tangent_x = if reverse {
+            -(b.x - a.x)
+        } else {
+            b.x - a.x
+        }
+        let tangent_y = if reverse {
+            -(b.y - a.y)
+        } else {
+            b.y - a.y
+        }
+        let length = ic_core.hypot(tangent_x, tangent_y)
+        if length < 1.0e-12 {
+            out.push(points[i])
+        } else {
+            out.push(XY { x: points[i].x + distance * tangent_y / length,
+                y: points[i].y - distance * tangent_x / length })
+        }
+    }
+    out
+}
+
+fn cross_xy(a: XY, b: XY, rad: f64) -> XY {
+    let radius_a = ic_core.hypot(a.x, a.y)
+    let radius_b = ic_core.hypot(b.x, b.y)
+    let fraction = std.num.clamp((rad - radius_a) / (if std.f64.abs(radius_b - radius_a) < 1.0e-12 {
+        1.0
+    } else {
+        radius_b - radius_a
+    }), 0.0, 1.0)
+    let x = a.x + (b.x - a.x) * fraction
+    let y = a.y + (b.y - a.y) * fraction
+    let length = ic_core.hypot(x, y)
+    XY { x: x * rad / length, y: y * rad / length }
+}
+
+struct GearOut {
+    pub text: str,
+    pub x: f64,
+    pub y: f64
+}
+
+fn GearOut.new() -> GearOut {
+    GearOut { text: "", x: 0.0, y: 0.0 }
+}
+
+fn GearOut.push_line(mut gear_out: GearOut, line: str) {
+    gear_out.text.push(line)
+    gear_out.text.push("\n")
+}
+
+fn GearOut.rapid(mut gear_out: GearOut, next_x: f64, next_y: f64) {
+    gear_out.text.push("G0 X${fixed3(next_x)} Y${fixed3(next_y)}\n")
+    gear_out.x = next_x
+    gear_out.y = next_y
+}
+
+fn GearOut.feed(mut gear_out: GearOut, next_x: f64, next_y: f64) {
+    gear_out.text.push("G1 X${fixed3(next_x)} Y${fixed3(next_y)}\n")
+    gear_out.x = next_x
+    gear_out.y = next_y
+}
+
+fn GearOut.arc(mut gear_out: GearOut, ccw: bool, next_x: f64, next_y: f64, cx: f64, cy: f64) {
+    let gcode = if ccw {
+        "G3"
+    } else {
+        "G2"
+    }
+    gear_out.push_line(
+        "${gcode} X${fixed3(next_x)} Y${fixed3(next_y)} I${fixed3(cx - gear_out.x)} J${fixed3(cy - gear_out.y)}"
+    )
+    gear_out.x = next_x
+    gear_out.y = next_y
+}
+
+fn tooth_side(radii: Vec<f64>, angles: Vec<f64>, phi: f64, sign: f64) -> Vec<XY> {
+    let out: Vec<XY> = Vec.with_capacity<XY>(radii.len())
+    for j in 0..radii.len() {
+        let angle = phi + sign * angles[j]
+        out.push(XY { x: radii[j] * ic_core.cos(angle), y: radii[j] * ic_core.sin(angle) })
+    }
+    out
+}
+
+fn left_start(pts: Vec<XY>, root_off: f64) -> (u64, XY) {
+    let n = pts.len()
+    let j: u64 = 0
+    while j < n && ic_core.hypot(pts[j].x, pts[j].y) < root_off {
+        j += 1
+    }
+    if j == 0 {
+        return (0, pts[0])
+    }
+    if j >= n {
+        return (n - 1, pts[n - 1])
+    }
+    (j, cross_xy(pts[j - 1], pts[j], root_off))
+}
+
+// Gear profile uses involute tooth angles, root/tip radii, bore and offset polygon for compensation.
+pub fn wizard_gear(teeth_in: f64, module_in: f64, thickness_in: f64) -> str {
+    let teeth = std.num.clamp(teeth_in.to_i64(), 8, 60).to_u64()
+    let module = std.num.max(module_in, 0.8)
+    let thickness = std.num.max(thickness_in, 1.0)
+    let pitch_radius = module * teeth.to_f64() / 2.0
+    let rtip = pitch_radius + module
+    let root_radius = pitch_radius - 1.25 * module
+    let alpha = 20.0 * PI / 180.0
+    let base_radius = pitch_radius * ic_core.cos(alpha)
+    let half_tooth_angle = PI / (2.0 * teeth.to_f64())
+    let radii: Vec<f64> = []
+    let tooth_start_radius = std.num.max(root_radius, base_radius)
+    if root_radius < base_radius {
+        radii.push(root_radius)
+    }
+    for j in 0..7 {
+        radii.push(tooth_start_radius + (rtip - tooth_start_radius) * j.to_f64() / 6.0)
+    }
+    let angles: Vec<f64> = Vec.with_capacity<f64>(radii.len())
+    let inv_alpha = ic_core.tan(alpha) - alpha
+    for j in 0..radii.len() {
+        let r = std.num.max(radii[j], base_radius)
+        let ratio = std.num.min(base_radius / r, 1.0)
+        let a = ic_core.acos(ratio)
+        angles.push(std.num.max(half_tooth_angle + inv_alpha - (ic_core.tan(a) - a), 0.01))
+    }
+    let point_count = radii.len()
+    let root_gap = TAU * root_radius / teeth.to_f64() - 2.0 * root_radius * angles[0]
+    let tool_diameter = if root_gap >= 6.8 {
+        6.0
+    } else if root_gap >= 3.4 {
+        3.0
+    } else {
+        1.5
+    }
+    let tool_number: i64 = if root_gap >= 6.8 {
+        1
+    } else if root_gap >= 3.4 {
+        2
+    } else {
+        6
+    }
+    let tool_def = if tool_number == 6 {
+        "(T6 D1.5 FLAT 1.5 mm flat endmill)"
+    } else {
+        ""
+    }
+    let tool_radius = tool_diameter / 2.0
+    let side = std.f64.ceil(2.0 * (rtip + tool_diameter + 5.0))
+    let title = "SPUR GEAR ${teeth} teeth, module ${fixed3(module)}, ${fixed3(thickness)} thick"
+    let output = GearOut.new()
+    output.text.push(mill_header(side, side, thickness, title, tool_def))
+    let step_down = if tool_diameter >= 6.0 {
+        3.0
+    } else if tool_diameter >= 3.0 {
+        1.5
+    } else {
+        0.8
+    }
+    let through = thickness + 0.2
+    output.push_line("T${tool_number} M6")
+    let spindle_speed: i64 = if tool_diameter >= 6.0 {
+        9000
+    } else {
+        12000
+    }
+    output.push_line("S${spindle_speed} M3")
+    let bore = std.num.max(std.num.max(pitch_radius * 0.5, 2.0 * tool_radius + 1.5), 4.0)
+    let bore_cut_radius = bore / 2.0 - tool_radius
+    output.push_line("(CENTRE BORE dia ${fixed3(bore)})")
+    output.push_line("G0 X0 Y0")
+    output.push_line("G0 Z2")
+    let z = 0.0
+    while z > -through + 1.0e-6 {
+        z = std.num.max(z - step_down, -through)
+        output.push_line("G1 X0 Y0")
+        output.push_line("G1 Z${fixed3(z)} F100")
+        if bore_cut_radius > 0.05 {
+            output.push_line("G1 X${fixed3(bore_cut_radius)} Y0 F300")
+            output.x = bore_cut_radius
+            output.y = 0.0
+            output.arc(true, bore_cut_radius, 0.0, 0.0, 0.0)
+        }
+    }
+    output.push_line("G1 X0 Y0")
+    output.push_line("G0 Z2")
+    let root_off = root_radius + tool_radius
+    let starts_left: Vec<XY> = []
+    let ends_right: Vec<XY> = []
+    let corner_l: Vec<XY> = []
+    let corner_r: Vec<XY> = []
+    let left_arc_points: Vec<XY> = []
+    let right_arc_points: Vec<XY> = []
+    let left_pts: Vec<Vec<XY>> = []
+    let right_pts: Vec<Vec<XY>> = []
+    for tooth_index in 0..teeth {
+        let phi = TAU * tooth_index.to_f64() / teeth.to_f64()
+        let left_side = tooth_side(radii, angles, phi, -1.0)
+        let right_side = tooth_side(radii, angles, phi, 1.0)
+        let left_offset = offset_path(left_side, false, tool_radius)
+        let right_offset = offset_path(right_side, true, tool_radius)
+        let (left_index, sector_start) = left_start(left_offset, root_off)
+        starts_left.push(sector_start)
+        let left_list: Vec<XY> = []
+        let index = if left_index < point_count {
+            left_index
+        } else {
+            point_count - 1
+        }
+        while index < point_count {
+            left_list.push(left_offset[index])
+            index += 1
+        }
+        left_pts.push(left_list)
+        let right_index: i64 = point_count.to_i64() - 1
+        let right_start_index = right_index
+        while right_index >= 0 && ic_core.hypot(right_offset[right_index.to_u64()].x,
+            right_offset[right_index.to_u64()].y) >= root_off {
+            right_index -= 1
+        }
+        let entry_point = if right_index == right_start_index {
+            right_offset[point_count - 1]
+        } else if right_index < 0 {
+            right_offset[0]
+        } else {
+            cross_xy(right_offset[(right_index + 1).to_u64()], right_offset[right_index.to_u64()], root_off)
+        }
+        ends_right.push(entry_point)
+        let right_list: Vec<XY> = Vec.with_capacity<XY>(point_count)
+        let walk_index: i64 = point_count.to_i64() - 1
+        while walk_index > right_index && walk_index >= 0 {
+            right_list.push(right_offset[walk_index.to_u64()])
+            walk_index -= 1
+        }
+        right_pts.push(right_list)
+        corner_l.push(left_side[point_count - 1])
+        corner_r.push(right_side[point_count - 1])
+        let corner_left = left_side[point_count - 1]
+        let corner_right = right_side[point_count - 1]
+        let angle_left = ic_core.atan2(corner_left.y, corner_left.x)
+        let angle_right = ic_core.atan2(corner_right.y, corner_right.x)
+        left_arc_points.push(XY {
+            x: corner_left.x + tool_radius * ic_core.cos(angle_left),
+            y: corner_left.y + tool_radius * ic_core.sin(angle_left)
+        })
+        right_arc_points.push(XY {
+            x: corner_right.x + tool_radius * ic_core.cos(angle_right),
+            y: corner_right.y + tool_radius * ic_core.sin(angle_right)
+        })
+    }
+    output.push_line("(OUTER CONTOUR - through, ${fixed3(step_down)} mm per level)")
+    let cut_z = 0.0
+    let contour_start = starts_left[0]
+    output.rapid(contour_start.x, contour_start.y)
+    while cut_z > -through + 1.0e-6 {
+        cut_z = std.num.max(cut_z - step_down, -through)
+        output.push_line("G1 Z${fixed3(cut_z)} F100")
+        output.push_line("F450")
+        output.x = contour_start.x
+        output.y = contour_start.y
+        for tooth_index in 0..teeth {
+            let left_list = left_pts[tooth_index]
+            for i in 0..left_list.len() {
+                let point = left_list[i]
+                if ic_core.hypot(point.x - output.x, point.y - output.y) >= 1.0e-4 {
+                    output.feed(point.x, point.y)
+                }
+            }
+            output.arc(true, left_arc_points[tooth_index].x, left_arc_points[tooth_index].y, corner_l[tooth_index].x,
+                corner_l[tooth_index].y)
+            output.arc(true, right_arc_points[tooth_index].x, right_arc_points[tooth_index].y, 0.0, 0.0)
+            let right_list = right_pts[tooth_index]
+            if right_list.len() > 0 {
+                output.arc(true, right_list[0].x, right_list[0].y, corner_r[tooth_index].x, corner_r[tooth_index].y)
+                for point_index in 1..right_list.len() {
+                    output.feed(right_list[point_index].x, right_list[point_index].y)
+                }
+            }
+            let end_point = ends_right[tooth_index]
+            if ic_core.hypot(end_point.x - output.x, end_point.y - output.y) > 1.0e-4 {
+                output.feed(end_point.x, end_point.y)
+            }
+            let nxt = starts_left[((tooth_index + 1) % teeth)]
+            let diff = ic_core.atan2(nxt.y, nxt.x) - ic_core.atan2(output.y, output.x)
+            while diff < -PI {
+                diff += TAU
+            }
+            while diff > PI {
+                diff -= TAU
+            }
+            if diff > 0.0 && diff < PI / 2.0 {
+                output.arc(true, nxt.x, nxt.y, 0.0, 0.0)
+            } else {
+                output.feed(nxt.x, nxt.y)
+            }
+        }
+    }
+    output.push_line("G0 Z25")
+    output.push_line("M5")
+    output.push_line("M30")
+    output.text
+}
+
+// Template keys ignore case and punctuation; unknown keys fail with unknown template message.
+pub fn wizard_generate(tables: Tables, name: str, params: Vec<Param>) -> Result<str, str> {
+    let key = key_of(name)
+    if key == "chesspawn" || key == "pawn" {
+        .Ok(wizard_chess_pawn())
+    } else if key == "chessrook" || key == "rook" {
+        .Ok(wizard_chess_rook())
+    } else if key == "knob" {
+        .Ok(wizard_knob(param_chain(params, "dia", "diameter", 24.0)))
+    } else if key == "steppedshaft" || key == "shaft" {
+        .Ok(wizard_stepped_shaft(parse_list(param_str(params, "sections"), [8.0, 12.0, 12.0, 14.0, 16.0, 14.0, 20.0,
+            10.0])))
+    } else if key == "ring" {
+        .Ok(wizard_ring(param_num(params, "od", 22.0), param_num(params, "id", 14.0), param_num(params, "width", 8.0)))
+    } else if key == "bullet" {
+        .Ok(wizard_bullet())
+    } else if key == "rocket" || key == "rocketmodel" {
+        .Ok(wizard_rocket())
+    } else if key == "engravetext" || key == "text" {
+        let text = param_str(params, "text")
+        .Ok(wizard_engrave_text(tables, if text.len() > 0 {
+            text
+        } else {
+            "HELLO"
+        }))
+    } else if key == "rectpocket" || key == "pocket" {
+        .Ok(wizard_rect_pocket(param_num(params, "w", 30.0), param_num(params, "h", 20.0), param_num(params, "depth",
+            4.0)))
+    } else if key == "starpocket" || key == "star" {
+        .Ok(wizard_star_pocket(param_num(params, "points", 5.0), param_num(params, "outerr", 18.0), param_num(params,
+            "innerr", 8.0), param_num(params, "depth", 3.0)))
+    } else if key == "gear" || key == "gearprofile" {
+        .Ok(wizard_gear(param_num(params, "teeth", 16.0), param_num(params, "module", 2.0), param_num(params,
+            "thickness", 5.0)))
+    } else if key == "nameplate" {
+        let text = param_str(params, "text")
+        .Ok(wizard_nameplate(tables, if text.len() > 0 {
+            text
+        } else {
+            "VINNY"
+        }))
+    } else {
+        .Err("unknown template: ${name}")
+    }
+}

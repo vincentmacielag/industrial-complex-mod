@@ -1,0 +1,261 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn ht_use(item: str, x: i32, z: i32) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { dim: 0, x: x, y: 63, z: z, player_id: 1, face: 1, flags: 0, item_hash: item_hash(item), ..ic_host.event() }
+}
+
+/// A click on the first hired guard, with that item in the hand.
+fn ht_click(mut g: Game, item: str) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let id = g.folk.cast.id_of(Area.Fight.number(), g.combat.guards.hired[0].key) ?? 0
+    for a in g.folk.actors { if a.id == id { return people_item(mut g, ic_host.Event { entity: a.entity, ..ht_use(item, a.x.to_i32(), a.z.to_i32()) }) } }
+    false
+}
+
+fn ht_body(g: Game) -> ic_people.Body { g.folk.crowd.bodies[g.folk.crowd.find(g.folk.cast.id_of(Area.Fight.number(), g.combat.guards.hired[0].key) ?? 0) ?? 0] }
+
+/// Player 1 with money, a contract and a radio from Ironclad, and the contract used on the floor at z = 6.
+fn ht_hire(mut g: Game, sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    wt_ground(sim)
+    for _t in 0..5 { g.tick() }
+    assert ic_host.set_player_stack_meta(1, 0, 0, 0, 0)
+    let me = g.trade.account(1)
+    g.trade.market.deposit(me, 10000, "a test", 0, "")
+    let had = g.trade.market.balance(me)
+    ironclad_counter(mut g, 1)
+    assert g.trade.market.balance(me) == had - 2500
+    let .Some((slot, _st)) = find_item(1, item_hash("ironclad_guard_contract")) else {
+        assert false
+        return 0
+    }
+    marrow.sim_set_player_selected_slot(sim, 1, slot.to_u32())
+    assert g.use_item(ht_use("ironclad_guard_contract", GT_X, 6))
+    // paid once, at the counter; the guide pays 150 for the first worker
+    assert g.trade.market.balance(me) >= had - 2500 && find_item(1, item_hash("ironclad_guard_contract")) is .None
+    for _t in 0..30 { g.tick() }
+    assert g.combat.guards.hired.len() == 1 && ic_people.same_block(ic_people.body_block(ht_body(g)), ic_people.block(0, GT_X, 64, 6))
+    me
+}
+
+test "a click on Ironclad's man sells the contract, and used on the floor it brings a guard who takes orders" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    // only who is alive uses a contract
+    let v = marrow.player_vitals_empty()
+    v.health = 20.0
+    marrow.sim_set_player_vitals(sim, 1, .Some(v))
+    pt_town(mut g, pt_row(-6, 3, "industrial_npc", "officer", "ironclad_security", "Gus Reyes", "soldier"))
+    provide { marrow.SimHost(sim) } {
+        pt_run(sim, mut g, 40)
+        let key = g.trade.account(1)
+        let all = g.trade.market.balance(key)
+        assert g.trade.market.charge(key, all, "test", 0)
+        assert pt_visit(mut g, -6) && pt_carries(g, "ironclad_guard_contract") == 0 && gt_chat_has(sim, "Ironclad Security: a guard contract is $$2,500.")
+        g.trade.market.pay(key, 2500, "test", 0)
+        assert pt_visit(mut g, -6) && g.trade.market.balance(key) == 0
+        assert pt_carries(g, "ironclad_guard_contract") == 1 && pt_carries(g, "guard_radio") == 1
+        for item in ["ironclad_guard_contract", "guard_radio"] {
+            let .Some((slot, _st)) = find_item(1, item_hash(item)) else {
+                assert false
+                return
+            }
+            marrow.sim_set_player_selected_slot(sim, 1, slot.to_u32())
+            if item == "guard_radio" {
+                assert ht_click(mut g, item) && g.combat.guards.hired[0].duty == .Follow
+            } else {
+                assert g.use_item(ht_use(item, 4, 6)) && pt_carries(g, item) == 0
+                pt_run(sim, mut g, 30)
+                assert g.combat.guards.hired.len() == 1 && g.combat.guards.hired[0].owner == key
+                assert ic_people.same_block(ic_people.body_block(ht_body(g)), ic_people.block(0, 4, 64, 6))
+            }
+        }
+    }
+}
+
+test "a contract from the counter posts a guard who holds, follows or patrols as the radio says, also after a load" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _me = ht_hire(mut g, sim)
+        // a second contract comes without a second radio
+        ironclad_counter(mut g, 1)
+        let radios: u32 = 0
+        for s in 0u16..36u16 { if is_item(ic_host.player_stack_get(1, s).bits, item_hash("guard_radio")) { radios += 1 } }
+        assert radios == 1
+        let .Some((slot, _st)) = find_item(1, item_hash("guard_radio")) else {
+            assert false
+            return
+        }
+        marrow.sim_set_player_selected_slot(sim, 1, slot.to_u32())
+        // follow: not from near, but up to three blocks from far
+        assert ht_click(mut g, "guard_radio") && g.combat.guards.hired[0].duty == .Follow
+        wt_stand(GT_X.to_f64() + 20.5)
+        for _t in 0..400 { g.tick() }
+        assert std.f64.abs(ht_body(g).x - (GT_X.to_f64() + 20.5)) < 3.6
+        // too far to walk
+        wt_stand(GT_X.to_f64() - 30.5)
+        for _t in 0..20 { g.tick() }
+        assert std.f64.abs(ht_body(g).x - (GT_X.to_f64() - 30.5)) < 3.6
+        // hold: right there
+        assert ht_click(mut g, "guard_radio") && g.combat.guards.hired[0].duty == .Hold
+        let post = ic_people.body_block(ht_body(g))
+        wt_stand(GT_X.to_f64() - 15.5)
+        for _t in 0..200 { g.tick() }
+        assert ic_people.same_block(ic_people.body_block(ht_body(g)), post)
+        // two points, then the guard
+        assert g.use_item(ht_use("guard_radio", GT_X - 25, 0)) && g.use_item(ht_use("guard_radio", GT_X - 15, 0))
+        assert radio_route(g, g.trade.account(1)).len() == 2 && ic_host.item_word(ic_host.player_stack_get(1, slot).meta, KEY_POINTS) == .Some(2)
+        assert ht_click(mut g, "guard_radio") && g.combat.guards.hired[0].duty == .Patrol && radio_route(g, g.trade.account(1)).len() == 0
+        assert ic_host.item_word(ic_host.player_stack_get(1, slot).meta, KEY_POINTS) == .Some(0)
+        let (low, high) = (ht_body(g).x, ht_body(g).x)
+        for _t in 0..1500 {
+            g.tick()
+            low = std.num.min(low, ht_body(g).x)
+            high = std.num.max(high, ht_body(g).x)
+        }
+        let to_b = g.combat.guards.hired[0].to_b
+        assert high > GT_X.to_f64() - 17.5
+        for _t in 0..1500 {
+            g.tick()
+            low = std.num.min(low, ht_body(g).x)
+        }
+        assert low < GT_X.to_f64() - 22.5 || !to_b
+        assert g.use_item(ht_use("guard_radio", GT_X, 3))
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        let (old, new) = (g.combat.guards.hired[0], h.combat.guards.hired[0])
+        assert new.owner == old.owner && new.duty == .Patrol && ic_people.same_block(new.a, old.a) && ic_people.same_block(new.b, old.b) && ic_people.same_block(new.at, old.at)
+        assert h.combat.guards.radios.len() == 1 && h.combat.guards.radios[0].route.len() == 1
+        for _t in 0..30 { h.tick() }
+        assert h.folk.cast.id_of(Area.Fight.number(), new.key) is .Some(_) && h.combat.guards.angry.len() == 1
+    }
+}
+
+test "the radio keeps eight points, the ninth click starts a new round, and Ironclad's guard walks between the first two" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = ht_hire(mut g, sim)
+        let .Some((slot, _st)) = find_item(1, item_hash("guard_radio")) else {
+            assert false
+            return
+        }
+        marrow.sim_set_player_selected_slot(sim, 1, slot.to_u32())
+        for n in 0..8i32 {
+            assert g.use_item(ht_use("guard_radio", GT_X + n, 3))
+            assert radio_route(g, me).len() == n.to_u64() + 1
+        }
+        let all = radio_route(g, me)
+        for n in 0..8i32 { assert ic_people.same_block(all[n.to_u64()], ic_people.block(0, GT_X + n, 64, 3)) }
+        assert g.use_item(ht_use("guard_radio", GT_X + 20, 3))
+        let fresh = radio_route(g, me)
+        assert fresh.len() == 1 && ic_people.same_block(fresh[0], ic_people.block(0, GT_X + 20, 64, 3))
+        // three points: the third is not theirs
+        assert g.use_item(ht_use("guard_radio", GT_X + 22, 3)) && g.use_item(ht_use("guard_radio", GT_X + 24, 3))
+        assert ht_click(mut g, "guard_radio")
+        let h = g.combat.guards.hired[0]
+        assert h.duty == .Patrol && h.a.x == GT_X + 20 && h.b.x == GT_X + 22 && radio_route(g, me).len() == 0
+    }
+}
+
+test "a hired guard shoots monsters and raiders near the owner, spares the owner, and turns on whoever attacks" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _me = ht_hire(mut g, sim)
+        let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: GT_X.to_f64() - 7.5, y: 64.0, z: 12.5 }, 0.45, 1.4, 10.0)
+        let husk = marrow.sim_add_entity(sim, "minecraft:husk", 0, marrow.Vec3d { x: GT_X.to_f64() + 10.5, y: 64.0, z: 12.5 }, 0.3, 1.95, 20.0)
+        marrow.sim_set_entity_flags(sim, husk, marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_MOB)
+        for _t in 0..300 {
+            g.tick()
+            if ft_health(husk.bits) < 20.0 { break }
+        }
+        assert ft_health(husk.bits) < 20.0 && ft_health(cow.bits) == 10.0
+        assert marrow.WorldWrite.entity_despawn(husk)
+        for _t in 0..20 { g.tick() }
+        assert g.combat.guards.angry[0].g.target == 0
+        // a hit by the owner is forgiven and no crime, one by somebody else is neither
+        let m = g.folk.cast.find(g.folk.cast.id_of(Area.Fight.number(), g.combat.guards.hired[0].key) ?? 0) ?? 99
+        fighter_struck(mut g, m, 1, false)
+        assert g.combat.guards.angry[0].g.target == 0 && g.lands.realm.stars(g.trade.account(1)) == 0
+        // an alarm is not theirs to answer
+        raise_alarm(mut g, ic_fight.Spot { dim: 0, x: GT_X, y: 64, z: 6 }, 2, 40, false, 1)
+        assert g.combat.guards.angry[0].g.target == 0
+        hired_defend(mut g, 1, .Player { player: 2 })
+        assert g.combat.guards.angry[0].g.target == g.trade.account(2) && g.trade.account(2) != 0
+        // even while fighting they leave a drill beside them alone, and a camera does not count them
+        let post = spot_in(body_at(ht_body(g)), 0)
+        assert guards_at_drill(g, 0, v3(middle(post))) == 0 && !g.combat.guarded(g.folk, g.camp.war, post)
+        g.combat.guards.angry[0].g.forgive(g.trade.account(2))
+        // somebody of the cast is only shot on sight as a raider
+        g.folk.show(.Work, [wt_person(7, GT_X + 10, 16)])
+        for _t in 0..60 { g.tick() }
+        assert g.combat.guards.angry[0].g.target == 0
+        g.folk.show(.Work, [ic_people.Part { raider: true, ..wt_person(7, GT_X + 10, 16) }])
+        for _t in 0..60 { g.tick() }
+        assert g.combat.guards.angry[0].quarry is .Some(.Person { .. })
+        // a bandit who goes for the owner or for the guard is a garrison's business, Ironclad's wait for the first hit
+        let bandit = wt_person(8, GT_X + 10, 16)
+        for who in [g.trade.account(1), PERSON_FOE | g.combat.guards.angry[0].id.to_u64()] {
+            g.folk.show(.Work, [bandit.clone()])
+            for _t in 0..60 { g.tick() }
+            assert g.combat.guards.angry[0].g.target == 0
+            let b = g.folk.cast.find(g.folk.cast.id_of(Area.Work.number(), bandit.key) ?? 0) ?? 0
+            g.folk.cast.members[b].after = who
+            for _t in 0..30 { g.tick() }
+            assert g.combat.guards.angry[0].g.target == 0
+            g.combat.guards.angry[0].garrison = true
+            for _t in 0..30 { g.tick() }
+            assert g.combat.guards.angry[0].quarry is .Some(.Person { .. })
+            g.combat.guards.angry[0].garrison = false
+            bandit.key += 1
+        }
+        for hits_owner in [true, false] {
+            g.folk.show(.Work, [bandit.clone()])
+            for _t in 0..60 { g.tick() }
+            assert g.combat.guards.angry[0].g.target == 0
+            let by: Someone = .Person { area: Area.Work.number(), key: bandit.key, id: g.folk.cast.id_of(Area.Work.number(), bandit.key) ?? 0 }
+            if hits_owner { hired_defend(mut g, 1, by) } else { hired_struck(mut g, g.combat.guards.angry[0].id, by) }
+            assert g.combat.guards.angry[0].quarry == .Some(by) && g.combat.guards.angry[0].g.target != 0
+            bandit.key += 1
+        }
+        // an officer who does the same is the law, for a garrison too
+        g.combat.guards.angry[0].garrison = true
+        g.folk.show(.Work, [ic_people.Part { guard: true, ..bandit.clone() }])
+        for _t in 0..30 { g.tick() }
+        g.folk.cast.members[g.folk.cast.find(g.folk.cast.id_of(Area.Work.number(), bandit.key) ?? 0) ?? 0].after = g.trade.account(1)
+        for _t in 0..30 { g.tick() }
+        assert g.combat.guards.angry[0].g.target == 0
+        // but a crime group's guard is no law. To hit one is no crime, no star lasts longer because one sees the player, and
+        // Ironclad's guard, who lets such a one be, steps in with the first shot at the owner
+        g.combat.guards.angry[0].garrison = false
+        g.folk.show(.Work, [ic_people.Part { guard: true, attacker: true, ..wt_person(98, GT_X + 10, 16) }])
+        for _t in 0..60 { g.tick() }
+        assert g.combat.guards.angry[0].g.target == 0
+        let first = g.folk.cast.id_of(Area.Work.number(), 98) ?? 0
+        fighter_struck(mut g, g.folk.cast.find(first) ?? 99, 1, false)
+        for _t in 0..600 {
+            g.tick()
+            if g.combat.guards.angry[0].g.target != 0 { break }
+        }
+        assert g.combat.guards.angry[0].g.target == (PERSON_FOE | first.to_u64())
+        assert g.lands.realm.stars(g.trade.account(1)) == 0 && !g.lands.realm.police_sees(g.trade.account(1), g.lands.realm.now)
+        // a garrison shoots them on sight, and they shoot back
+        g.combat.guards.angry[0].garrison = true
+        g.folk.show(.Work, [ic_people.Part { guard: true, attacker: true, ..wt_person(99, GT_X + 10, 16) }])
+        let (hired, gang) = (PERSON_FOE | g.combat.guards.angry[0].id.to_u64(), g.folk.cast.id_of(Area.Work.number(), 99) ?? 0)
+        for _t in 0..600 {
+            g.tick()
+            if g.combat.guards.angry.any({ f => f.id == gang && f.g.target == hired }) { break }
+        }
+        assert g.combat.guards.angry.any({ f => f.id == gang && f.g.target == hired })
+        g.folk.show(.Work, [])
+        // whoever dies stays dead and is not posted again
+        g.folk.cast.died(mut g.folk.crowd, g.folk.cast.members[g.folk.cast.find(g.folk.cast.id_of(Area.Fight.number(), g.combat.guards.hired[0].key) ?? 0) ?? 0].id)
+        for _t in 0..3 { g.tick() }
+        assert g.combat.guards.hired.len() == 0 && g.combat.guards.angry.len() == 0
+    }
+}

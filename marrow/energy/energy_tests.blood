@@ -1,0 +1,216 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn root() -> str needs { std.sys.Fs } { if std.sys.Fs.exists("ic/data") ?? false { "ic" } else { "../../../ic" } }
+
+fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${root()}/$path") ?? "" }
+
+fn tables() -> Tables needs { std.sys.Fs } {
+    let texts: Map<str, str> = Map.new()
+    for f in TABLE_FILES { texts.insert(f.clone(), read("data/$f")) }
+    Tables.load_text({ rel => texts.lookup_str(rel) ?? "" })
+}
+
+fn opened() -> Energy needs { std.sys.Fs } {
+    let e = Energy.new(tables())
+    e.open()
+    e
+}
+
+fn plant(e: Energy, key: str) -> u64 { e.t.sites.find_index({ s => s.key == key }) ?? 9999 }
+
+test "the map's plants and substations are all there" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        assert e.t.kinds.len() == 9 && e.t.sites.len() == 18 && e.t.substations.len() == 77
+        for s in e.t.sites { assert s.slots.len() > 0 }
+        for f in e.t.families { assert f.price[0] > 0 && f.price[1] >= f.price[0] && f.price[2] >= f.price[1] }
+        assert e.t.part("steam_blade_set_m") == e.t.family("steam_blade_set").map({ move f => (f, 1u64) })
+        assert e.t.part("shaft") is .None && e.t.part_name("steam_blade_set_m") == "Steam Turbine Blade Set (M)"
+    }
+}
+
+/// The table keeps fractions as the bits of an f64.
+fn bits(t: ic_core.Table, r: u64, column: str) -> f64 { std.f64.from_bits(t.int(r, t.col(column)).to_u64()) }
+
+test "oracle: the type factor, size and kinds of parts of every plant" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        let rows = ic_core.Table.parse(read("data/oracle/oracle_plants.tsv"))
+        assert rows.len() == 9
+        for r in 0..rows.len() {
+            let .Some(k) = e.t.kind(rows.text(r, rows.col("type"))) else { assert false; return }
+            let kind = e.t.kinds[k]
+            assert kind.title == rows.text(r, rows.col("title")) && kind.factor == bits(rows, r, "price_factor")
+            assert std.f64.abs(kind.pays() - bits(rows, r, "type_factor")) < 0.000001
+            assert fit(0, 2) == bits(rows, r, "fit_s2") && fit(1, 2) == bits(rows, r, "fit_m2")
+            let buys = false
+            for f in kind.families { if e.t.families[f].id == "transformer" { buys = true } }
+            assert buys == (rows.text(r, rows.col("buys_transformer")) == "true" || rows.text(r, rows.col("buys_transformer")) == "1")
+        }
+    }
+}
+
+test "oracle: every order of the original's finished world comes out the same" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        let rows = ic_core.Table.parse(read("data/oracle/energy_orders.tsv"))
+        let (r, seen) = (0u64, 0u64)
+        while r < rows.len() {
+            let id = rows.int(r, 0)
+            let p = plant(e, rows.text(r, rows.col("plant")))
+            let (scale, extra) = (rows.int(r, rows.col("scale")).to_u64(), rows.int(r, rows.col("extra")).to_u64())
+            let created = rows.int(r, rows.col("created"))
+            e.orders = []
+            let dice = order_dice(e.t.sites[p].key, scale, extra, created / DAY)
+            e.invent(p, scale, extra, created, mut dice)
+            assert e.orders.len() == 1
+            let o = e.orders[0].clone()
+            assert o.expires == rows.int(r, rows.col("expires"))
+            let i: u64 = 0
+            while r < rows.len() && rows.int(r, 0) == id {
+                let l = o.lines[i].clone()
+                assert l.item == rows.text(r, rows.col("item")) && l.count == rows.int(r, rows.col("qty")) && l.each == rows.int(r, rows.col("unit"))
+                i += 1
+                r += 1
+            }
+            assert i == o.lines.len()
+            seen += 1
+        }
+        assert seen == 96
+    }
+}
+
+test "orders are thought of once a day, never too many at once, and run out" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        e.order_step(0)
+        let first = e.orders.len()
+        e.order_step(200)
+        assert first > 18 && e.orders.len() == first
+        for day in 1i64..12 {
+            e.order_step(day * DAY)
+            for p in 0..e.plants.len() {
+                for s in 0u64..3 { assert e.orders.filter({ o => o.plant == p && o.extra == 0 && o.scale == s }).len() <= SCALES[s].most }
+                for x in 1u64..3 { assert e.orders.filter({ o => o.plant == p && o.extra == x }).len() <= 1 }
+            }
+        }
+        assert !e.orders.any({ o => o.created == 0 })
+    }
+}
+
+fn one_order(p: u64) -> Order {
+    Order { id: 1, plant: p, scale: 0, extra: 0, created: 0, expires: 100000, lines: [Wanted { item: "steam_blade_set_m", count: 4, done: 0, each: 100 }], helpers: [] }
+}
+
+test "selling fills orders first, shares the bonus, then sells at a price that sinks and comes back" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        let p = plant(e, "coal@ostrand")
+        let .Some((family, size)) = e.t.part("steam_blade_set_m") else { assert false; return }
+        e.orders.push(one_order(p))
+        let a = e.sell(p, 7, "steam_blade_set_m", 1, 1.0, false, 0)
+        assert a.taken == 1 && a.money == 100 && a.bonuses.is_empty() && a.standing == 0
+        let price = e.price(p, family, size, 1.0, 0)
+        let b = e.sell(p, 8, "steam_blade_set_m", 5, 1.0, false, 0)
+        assert b.taken == 5 && b.money > 300 + price && b.money < 300 + 2 * price && e.orders.is_empty()
+        assert b.bonuses.len() == 2 && b.bonuses[0].to == 7 && b.bonuses[0].amount == 300 && b.bonuses[1].amount == 900
+        assert b.said.contains("3 on contracts") && b.standing >= 2
+        assert e.price(p, family, size, 1.0, 0) < price && e.price(p, family, size, 1.0, 15 * DAY) >= price * 99 / 100
+        assert e.plants[p].shown[0] == "steam_blade_set_m" && e.plants[p].shown[1] == "steam_blade_set_m"
+        assert e.sell(p, 7, "bread", 3, 1.0, false, 0).taken == 0
+        let solar = plant(e, "solar@red_mesa")
+        if solar < e.plants.len() { assert e.sell(solar, 7, "steam_blade_set_m", 3, 1.0, false, 0).said.contains("does not buy") }
+        for i in 0..e.t.sites.len() {
+            if !e.t.kinds[e.t.sites[i].kind].certified { continue }
+            assert e.sell(i, 7, "steam_blade_set_m", 1, 1.0, false, 0).said.contains("grade A or B")
+            assert e.sell(i, 7, "steam_blade_set_m", 1, 1.0, true, 0).taken == 1
+        }
+    }
+}
+
+test "a hit shuts a plant down until the right part comes or ten minutes pass" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        let p = plant(e, "coal@ostrand")
+        let nation = e.t.sites[p].nation.clone()
+        for i in 0..e.plants.len() { if i != p && e.t.sites[i].nation == nation { e.blast(e.t.sites[i].middle, 0) } }
+        let m = e.t.sites[p].middle
+        e.blast(ic_work.Pos.new(m.x + e.t.sites[p].half + 1, m.y, m.z), 7)
+        assert e.nation_has_power(nation)
+        e.blast(m, 7)
+        assert !e.nation_has_power(nation) && e.nation_has_power("verdant") && e.need(p) is .Some("turbine_rotor")
+        let .Some((rotor, _)) = e.t.part("turbine_rotor_m") else { assert false; return }
+        assert e.is_urgent(p, rotor)
+        // Another rotor does not do, nor does anything else.
+        for other in ["steam_blade_set_m", "generator_rotor_m"] { assert e.sell(p, 7, other, 1, 1.0, false, 8).taken == 1 && e.need(p) is .Some(_) }
+        let page = ic_ui.Page.new("Test")
+        e.buys_tab(mut page, PlantLook { plant: p, group: 0, at_desk: false, here: (0, 0) }, [], 8)
+        assert page.widgets.any({ q => q is .List { lines, .. } && lines.any({ l => l.cells[0] == "! Turbine Rotor" && l.tones[0] == .Bad && l.tones[2] == .Good }) })
+        let s = e.sell(p, 7, "turbine_rotor_m", 1, 1.0, false, 8)
+        assert s.said.contains("urgent") && e.need(p) is .None && e.nation_has_power(nation)
+        e.blast(m, 14)
+        e.repair_step(13 + REPAIR_TICKS)
+        assert e.need(p) is .Some(_)
+        e.news = []
+        e.repair_step(14 + REPAIR_TICKS)
+        assert e.need(p) is .None && e.news.any({ n => n.1.contains("running again after repairs") })
+    }
+}
+
+fn saved(e: Energy) -> Vec<u8> {
+    let out: Vec<u8> = []
+    e.save(mut out)
+    out
+}
+
+fn loads(mut e: Energy, data: Vec<u8>) fails { std.Malformed, bind.TooLarge } {
+    let bytes: [u8] = data
+    let r = bind.reader(bytes)?
+    e.load(bytes, mut r)?
+    bind.finished(bytes, r)?
+}
+
+fn is_refused(data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let e = Energy.new(tables())
+    try {
+        loads(mut e, data)?
+        false
+    } catch { _ => true }
+}
+
+test "the save brings everything back" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        e.order_step(5 * DAY)
+        let p = plant(e, "coal@ostrand")
+        let _ = e.sell(p, 7, "steam_blade_set_m", 2, 1.0, false, 5 * DAY)
+        e.blast(e.t.sites[p].middle, 5 * DAY)
+        let bytes = saved(e)
+        let back = Energy.new(tables())
+        loads(mut back, bytes.clone())?
+        assert saved(back) == bytes && back.plants == e.plants && back.orders == e.orders && back.gluts == e.gluts && back.next_order == e.next_order
+        let none = Energy.new(tables())
+        loads(mut none, saved(Energy.new(tables())))?
+        assert none.plants.is_empty() && none.nation_has_power("ostrand")
+        // Wherever a save breaks off it is refused, and so is one with something behind its end.
+        for part in 0..20u64 { assert is_refused(bytes[0..bytes.len() * part / 20].to_vec()) }
+        assert is_refused(bytes[0..bytes.len() - 1].to_vec())
+        bytes.push(0)
+        assert is_refused(bytes)
+    }
+}
+
+test "pages show what can be done" {
+    provide { std.sys.SystemFs } {
+        let e = opened()
+        e.order_step(0)
+        let p = plant(e, "coal@ostrand")
+        let held: Vec<Carried> = [Carried { slot: 4, item: "steam_blade_set_m", count: 2, quality: 1.3, certified: true }, Carried { slot: 5, item: "bread", count: 2, quality: 1.0, certified: false }]
+        let look = PlantLook { plant: p, group: 0, here: (0, 0), at_desk: true }
+        let buys = e.page_plants(TAB_BUYS, look, held, 0)
+        assert buys.widgets.filter({ w => w is .Button { verb: SELL_STACK, .. } }).len() == 1
+        assert e.page_plants(TAB_ORDERS, look, held, 0).widgets.len() > 5
+        assert e.page_plants(TAB_MAP, look, held, 0).widgets.any({ w => w is .Land { markers, .. } && markers.len() == e.t.sites.len() + 1 })
+        assert Energy.new(tables()).page_plants(TAB_BUYS, look, held, 0).widgets.len() == 1
+    }
+}

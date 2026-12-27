@@ -1,0 +1,122 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn mx_names(m: ic_move.Move, i: u64, t: u64) -> str {
+    let rng = ic_core.Rng.new(5)
+    let names: Vec<str> = []
+    for f in damage_fx(m, i, t, mut rng) { names.push(f.name.clone()) }
+    std.text.join(names, " ")
+}
+
+test "a vehicle smokes from half its hull, burns from a fifth, and a tank's fire starts earlier" {
+    let g = Garage.new()
+    let car = g.add(g.m.t.profile_id("pickup_truck"), 0, 0.5, 64.0, 0.5, 0.0)
+    let tank = g.add(g.m.t.profile_id("tank"), 0, 20.5, 64.0, 0.5, 0.0)
+    for (share, seen, tanks) in [(1.0f64, "", ""), (0.51, "", ""), (0.5, "campfire_cosy_smoke", "campfire_cosy_smoke"), (0.24, "campfire_cosy_smoke", "flame large_smoke lava"),
+        (0.2, "flame large_smoke smoke", "flame large_smoke lava")] {
+        g.m.v[car].health = g.m.t.max_health[g.m.v[car].profile.to_u64()] * share
+        g.m.v[tank].health = g.m.t.max_health[g.m.v[tank].profile.to_u64()] * share
+        assert mx_names(g.m, car, 4) == seen
+        assert mx_names(g.m, tank, 4) == tanks
+    }
+    g.m.v[car].flags = BURNS
+    assert mx_names(g.m, car, 12) == "flame flame large_smoke campfire_signal_smoke lava electric_spark"
+    g.m.v[tank].wrecked = 1
+    assert mx_names(g.m, tank, 30) == "campfire_signal_smoke flame large_smoke"
+}
+
+test "a broken part smokes and sparks where it is, whichever way the vehicle looks" {
+    let g = Garage.new()
+    let h = g.add(g.m.t.profile_id("helicopter"), 0, 0.0, 64.0, 0.0, 90.0)
+    g.m.v[h].dmg = ENG
+    assert mx_names(g.m, h, 6) == "smoke"
+    g.m.v[h].dmg = ENG | ENG_DEAD
+    assert mx_names(g.m, h, 6) == "large_smoke electric_spark"
+    g.m.v[h].dmg = TAIL
+    let rng = ic_core.Rng.new(5)
+    let tail = damage_fx(g.m, h, 3, mut rng)
+    // At yaw 90 ahead is -x, so the tail is at +x.
+    assert tail.len() == 1 && std.f64.abs(tail[0].at.0 - 4.0) < 0.01 && std.f64.abs(tail[0].at.2) < 0.01 && tail[0].at.1 == 65.6
+}
+
+test "what happens to a vehicle is told once, and nothing of what it already had when it came" {
+    let whole = Seen { known: true, fuel: 0.2 }
+    assert seen_news(Seen {}, Seen { known: true, dmg: 3, burns: true, alarm: 1 }) == 0
+    assert seen_news(whole, whole) == 0
+    assert seen_news(whole, Seen { dmg: ENG, ..whole }) == NEW_PART && seen_news(Seen { dmg: ENG, ..whole }, Seen { dmg: ENG, ..whole }) == 0
+    assert seen_news(Seen { dmg: ENG, ..whole }, whole) == 0
+    assert seen_news(whole, Seen { burns: true, ..whole }) == NEW_FIRE
+    assert seen_news(whole, Seen { fuel: 0.15, ..whole }) == NEW_LOW && seen_news(Seen { fuel: 0.01, ..whole }, Seen { fuel: 0.0, ..whole }) == NEW_EMPTY
+    assert seen_news(Seen { fuel: 0.1, ..whole }, whole) == 0
+    // The alarm: the first tick, then every tenth, and not again while the count stands.
+    let rings: u64 = 0
+    for k in 1u64..81u64 { if seen_news(Seen { alarm: k.to_u16() - 1, ..whole }, Seen { alarm: k.to_u16(), ..whole }) == NEW_ALARM { rings += 1 } }
+    assert rings == 9 && seen_news(Seen { alarm: 80, ..whole }, Seen { alarm: 80, ..whole }) == 0
+}
+
+test "a car crackles while it burns, warns of low and empty fuel only with somebody in it, and its alarm has two tones" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(40, MT_STONE)
+        let g = Garage.new()
+        let i = g.add(g.m.t.profile_id("pickup_truck"), 0, 0.5, 64.0, 0.5, 0.0)
+        g.stands[i].entity = 1
+        let full = g.m.t.fuel_cap[g.m.v[i].profile.to_u64()]
+        let out = g.m.t.rules.fuel_out_level
+        let bits = "minecraft:block.note_block.bit"
+        g.m.v[i].fuel = full
+        g.effects(i, 0)
+        g.m.v[i].fuel = out + full * 0.1
+        g.effects(i, 1)
+        assert rt_alone(sim, bits).is_empty()
+        // Player 2 stands beside it and hears nothing.
+        let _ = marrow.sim_add_player(sim, 2, 0, marrow.Vec3d { x: 2.5, y: 64.0, z: 0.5 })
+        mt_vitals(sim, 0, 20.0)
+        let .Some(r) = ic_host.rider(1) else { assert false; return }
+        g.m.v[i].extra.passengers.push(r.key)
+        g.riders.push(r)
+        g.m.v[i].fuel = full
+        g.effects(i, 2)
+        g.m.v[i].fuel = out + full * 0.1
+        g.effects(i, 3)
+        g.m.v[i].fuel = out
+        g.effects(i, 4)
+        assert rt_alone(sim, bits) == [(1u32, 0.8f32, 1.4f32), (1, 0.8, 0.6)] && rt_sounds(sim, bits).is_empty()
+        for k in 1u16..22u16 {
+            g.m.v[i].extra.break_ticks = k
+            g.effects(i, 4 + k.to_u64())
+        }
+        assert rt_sounds(sim, bits) == [(2.0, 1.44), (2.0, 1.8), (2.0, 1.44)]
+        assert rt_sounds(sim, "minecraft:block.fire.ambient").is_empty()
+        g.m.v[i].flags |= BURNS
+        for t in 40u64..80u64 { g.effects(i, t) }
+        assert rt_sounds(sim, "minecraft:block.fire.ambient") == [(1.2, 0.9), (1.2, 0.9)]
+    }
+}
+
+test "the wind under a rotor is strongest at the ground, and a burning helicopter over water goes in the end" {
+    assert washed(0) == 3 && washed(5) == 3 && washed(6) == 2 && washed(15) == 1
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(40, MT_WATER)
+        let g = Garage.new()
+        let scene = ic_scene.Scene.new()
+        let clock: u64 = 100
+        let h = g.add(g.m.t.profile_id("helicopter"), 0, 0.5, 70.0, 0.5, 0.0)
+        mt_run(mut g, mut scene, mut clock, 12)
+        g.m.v[h].rotor_speed = 50.0
+        mt_run(mut g, mut scene, mut clock, 3)
+        assert g.stands[h].seen.known && !g.stands[h].seen.burns
+        // a part breaks with a crack, once, and a fire starts with a bang
+        g.m.v[h].dmg |= ENG
+        mt_run(mut g, mut scene, mut clock, 3)
+        assert rt_sounds(sim, "minecraft:block.anvil.break") == [(0.9, 0.7)] && rt_sounds(sim, "minecraft:entity.generic.explode").is_empty()
+        g.m.v[h].flags |= BURNS
+        g.m.v[h].burn_ticks = 5
+        mt_run(mut g, mut scene, mut clock, 2)
+        assert g.stands[h].seen.burns && rt_sounds(sim, "minecraft:entity.generic.explode") == [(0.9, 1.3)]
+        mt_run(mut g, mut scene, mut clock, 10)
+        assert g.m.len() == 0
+    }
+}

@@ -1,0 +1,722 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The guns of army vehicles and the crews that drive them, on Marrow's pretend server.
+
+/// Puts player 1 there with their body, which the simulator leaves behind when a player is moved.
+fn mg_stand(x: f64, y: f64, z: f64) needs { marrow.WorldWrite } {
+    assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: x, y: y, z: z }, 0.0, 0.0)
+    assert marrow.WorldWrite.entity_set_pose(marrow.player_entity(1), x, y, z, 0.0, 0.0)
+}
+
+/// A vehicle of the player's, who sits in it and looks along +z.
+fn mg_aboard(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, id: str, z: f64) -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    mt_vitals(sim, 0, 20.0)
+    let i = g.garage.add(g.garage.m.t.profile_id(id), 0, 0.5, 64.0, z, 0.0)
+    for _k in 0..12 { g.tick() }
+    let .Some(r) = ic_host.rider(1) else { return i }
+    g.garage.m.v[i].extra.passengers.push(r.key)
+    g.garage.sit(i, g.clock)
+    mt_vitals(sim, g.garage.stands[i].entity, 20.0)
+    mg_stand(0.5, 65.0, z)
+    i
+}
+
+test "a tank's gunner fires shells and bullets that leave the tank alone, and each gun waits its time" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    let far = ft_zombie(sim, 40.5)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(100, MT_STONE)
+        let g = Game.new()
+        let t = mg_aboard(sim, mut g, "tank", 0.5)
+        assert g.garage.ammo_line(t) == "SHELLS 20   MG 600"
+        g.garage.gripped(1, ATTACK_DOWN)
+        g.tick()
+        assert g.garage.stands[t].arms.second == 19 && g.combat.rules.projectiles.len() == 1
+        assert g.combat.rules.projectiles[0].payload_item == ic_fight.BREAKS && g.combat.rules.projectiles[0].vz > 2.4
+        // The muzzle flashes, and is dark again long before the next shot.
+        g.tick()
+        let tank = prop_of_uid(g.garage.m.v[t].uid)
+        assert g.scene.get(tank) is .Some(p) && p.flags & ic_mesh.MF_FIRE != 0
+        for _k in 0..5 { g.tick() }
+        assert g.scene.get(tank) is .Some(p) && p.flags & ic_mesh.MF_FIRE == 0
+        for _k in 0..54 { g.tick() }
+        // It went off where the zombie stood, and the tank took nothing.
+        assert g.combat.rules.projectiles.len() == 0 && ft_health(far) < 20.0
+        assert g.garage.m.v[t].health == g.garage.m.t.max_health[g.garage.m.v[t].profile.to_u64()] && g.garage.stands[t].arms.second == 19
+        for _k in 0..25 { g.tick() }
+        assert g.garage.stands[t].arms.second == 18
+        g.garage.gripped(1, 0)
+        let had = g.garage.stands[t].arms.rounds
+        g.garage.gripped(1, USE_DOWN)
+        for _k in 0..20 { g.tick() }
+        assert had - g.garage.stands[t].arms.rounds == 10
+        g.garage.gripped(1, 0)
+        for _k in 0..5 { g.tick() }
+        assert had - g.garage.stands[t].arms.rounds == 10
+    }
+}
+
+test "an empty gun takes ammunition from the player, a click loads more, and what is left is in the save" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(100, MT_STONE)
+        let g = Game.new()
+        let j = mg_aboard(sim, mut g, "fighter_jet", 0.5)
+        g.garage.stands[j].arms.rounds = 0
+        g.garage.gripped(1, USE_DOWN)
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[j].arms.rounds == 0 && g.garage.stands[j].arms.gun > g.clock
+        assert ic_host.set_player_stack_meta(1, 5, our("rifle_ammo"), 2, 0)
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[j].arms.rounds > 10 && ic_host.player_stack_get(1, 5).count == 1
+        g.garage.gripped(1, MISSILE_DOWN)
+        g.tick()
+        assert g.garage.stands[j].arms.missiles == 1 && g.combat.rules.projectiles.len() == 1 && g.combat.rules.projectiles[0].kind == ic_fight.PROJ_MISSILE
+        let .Some(r) = ic_host.rider(1) else { return }
+        assert ic_host.set_player_stack_meta(1, 6, our("tactical_missile"), 1, 0)
+        assert g.garage.load_arms(j, r, our("tactical_missile")) && g.garage.stands[j].arms.missiles == 2
+        assert !g.garage.load_arms(j, r, our("tactical_missile"))
+        let left = g.garage.stands[j].arms.rounds
+        assert g.garage.rearm_cost(j) == ((400 - left).to_i64() * 2 + 4) / 5
+        assert (try move_load(mut g, move_save(g))) is .Ok { .. }
+        assert g.garage.stands[0].arms.rounds == left && g.garage.stands[0].arms.missiles == 2
+        // Empty rocket pods fire nothing and say where to go.
+        let pods = g.garage.add(g.garage.m.t.profile_id("attack_helicopter"), 0, -20.5, 64.0, -20.5, 0.0)
+        g.garage.stands[pods].arms.second = 1
+        let flying = g.combat.rules.projectiles.len()
+        g.rocket(pods, .Some(r), ic_fight.vec3(0.0, 0.0, 1.0), mt_crowd())
+        assert g.combat.rules.projectiles.len() == flying + 1 && !kt_bar(sim, "Out of rockets")
+        g.garage.stands[pods].arms.big = 0
+        g.rocket(pods, .Some(r), ic_fight.vec3(0.0, 0.0, 1.0), mt_crowd())
+        assert g.combat.rules.projectiles.len() == flying + 1 && kt_bar(sim, "Out of rockets - rearm at an ammunition crate")
+    }
+}
+
+test "crews of two nations find each other and fight until one burns; what is stolen fights for nobody" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(120, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        assert g.garage.enlist("no_such_thing", "ostrand", 0, 0.0, 64.0, 0.0, 0.0) == 0
+        let a = g.garage.enlist("tank", "ostrand", 0, 30.5, 64.0, -20.5, 0.0)
+        let b = g.garage.enlist("apc", "ironhaven", 0, 30.5, 64.0, 25.5, 180.0)
+        assert g.garage.lives(a) && g.garage.lives(b)
+        g.garage.order(a, 30.5, 0.0, ["ironhaven"])
+        // The apc has no foes and goes its round.
+        for _k in 0..60 { g.tick() }
+        let .Some(i) = g.garage.m.find(b) else { return }
+        assert ic_move.abs_f64(g.garage.m.v[i].x - 30.5) + ic_move.abs_f64(g.garage.m.v[i].z - 25.5) > 0.5
+        for _k in 0..1500 {
+            if !g.garage.lives(b) { break }
+            g.tick()
+        }
+        assert !g.garage.lives(b) && g.garage.lives(a)
+        let .Some(k) = g.garage.m.find(a) else { return }
+        // A save in between changes nothing.
+        assert (try move_load(mut g, move_save(g))) is .Ok { .. }
+        assert g.garage.lives(a) && g.garage.army_place(a) is .Some(_)
+        g.garage.m.v[k].extra.stolen = true
+        assert !g.garage.lives(a)
+        for _k in 0..3 { g.tick() }
+    }
+}
+
+test "a hotwired tank is its thief's own after three minutes far away, but not with that army's crews about" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(100, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        let i = g.garage.add(g.garage.m.t.profile_id("tank"), 0, 0.5, 64.0, 6.5, 0.0)
+        g.garage.m.v[i].extra.faction = "ostrand"
+        g.garage.m.v[i].extra.stolen = true
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[i].entity != 0
+        // Still near the place it was taken from.
+        for k in 1..200u64 { g.garage.getaways_tick(k * 20) }
+        assert g.garage.m.v[i].extra.stolen
+        g.garage.m.v[i].extra.theft_x = 500.0
+        let guard = g.garage.enlist("tank", "ostrand", 0, 60.5, 64.0, 6.5, 0.0)
+        for k in 1..200u64 { g.garage.getaways_tick(k * 20) }
+        assert g.garage.m.v[i].extra.stolen
+        g.garage.dismiss(mut g.scene, guard)
+        for k in 1..180u64 { g.garage.getaways_tick(k * 20) }
+        assert g.garage.m.v[i].extra.stolen
+        g.garage.getaways_tick(20)
+        assert !g.garage.m.v[i].extra.stolen && g.garage.m.v[i].extra.owned
+    }
+}
+
+test "a crew shoots at a player its nation hates and at one who shot it, but at nobody else" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(120, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        let a = g.garage.enlist("apc", "ostrand", 0, 20.5, 64.0, 20.5, 0.0)
+        for _k in 0..40 { g.tick() }
+        let .Some(i) = g.garage.m.find(a) else { return }
+        assert g.garage.stands[i].crew.prey == .Nobody && g.garage.stands[i].arms.gun == 0
+        let _ = g.garage.harm(mut g.scene, i, 10.0, 1, .Some((0.5, 65.0, 0.5)), false)
+        // Its armor stops most of it.
+        assert g.garage.m.v[i].health > g.garage.m.t.max_health[g.garage.m.v[i].profile.to_u64()] - 3.5
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[i].crew.prey == .Body { id: ic_host.player_body(1) } && g.garage.stands[i].arms.gun > 0
+        // Enough: another half a minute would kill them, and nobody shoots at the dead.
+        assert ft_health(ic_host.player_body(1)) > 0.0
+        g.garage.stands[i].arms.gun = g.clock + 100000
+        g.garage.stands[i].crew.angry.clear()
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[i].crew.prey == .Nobody
+        let .Some(r) = ic_host.rider(1) else { return }
+        nation_standing(mut g, r.key, "ostrand", -200, "Test")
+        assert g.lands.realm.standing(g.lands.t, r.key, "ostrand") <= HATED
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[i].crew.prey != .Nobody
+    }
+}
+
+test "an army's jet flies its round high above the ground, and shoots at a tank its nose points at" {
+    let sim = mt_sim(32)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(180, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        let j = g.garage.enlist("fighter_jet", "ostrand", 0, 0.5, 120.0, 0.5, 0.0)
+        let lowest = 1.0e9
+        for _k in 0..400 {
+            g.tick()
+            if g.garage.army_place(j) is .Some((_d, _x, y, _z)) { lowest = std.num.min(lowest, y) }
+        }
+        assert g.garage.lives(j) && lowest > 90.0
+        let t = g.garage.enlist("tank", "ironhaven", 0, 0.5, 64.0, 30.5, 0.0)
+        g.garage.order(j, 0.0, 0.0, ["ironhaven"])
+        // Like the original's it passes 30 blocks above what it is after, so the gun only bears on the way down.
+        let .Some(k) = g.garage.m.find(j) else { return }
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[k].crew.prey == .Vehicle { uid: t }
+        let .Some(i) = g.garage.m.find(t) else { return }
+        // Put on its way down with its nose on the tank, it fires; pointed past the tank it does not.
+        g.garage.m.v[k].x = g.garage.m.v[i].x
+        g.garage.m.v[k].y = 94.0
+        g.garage.m.v[k].z = g.garage.m.v[i].z - 80.0
+        let s = g.garage.m.body(i)
+        let (lo, hi) = (v3(s.lo), v3(s.hi))
+        let (yaw, pitch, _far) = ic_move.gun_at(g.combat.rules.t.mth, 0.0, (lo.y + hi.y) / 2.0 - 94.55, 80.0)
+        let who = Crowd { count: 0, ids: [0; 1024], dims: [0; 1024], xs: [0; 1024], ys: [0; 1024], zs: [0; 1024] }
+        g.garage.m.v[k].yaw = yaw.to_f64() + 20.0
+        g.garage.m.v[k].pitch = pitch.to_f64()
+        g.garage.stands[k].arms.gun = 0
+        g.crew_fire(k, g.garage.rack(k).gun, lo, hi, who)
+        assert g.garage.stands[k].arms.gun == 0
+        g.garage.m.v[k].yaw = yaw.to_f64()
+        g.crew_fire(k, g.garage.rack(k).gun, lo, hi, who)
+        assert g.garage.stands[k].arms.gun > g.clock
+        assert g.garage.m.v[i].health < g.garage.m.t.max_health[g.garage.m.v[i].profile.to_u64()]
+        assert g.garage.lives(j)
+    }
+}
+
+test "the cash truck drives to its end, waits there and comes home; shots and a charge at its doors are a robbery" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(120, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        // The simulator knows no heights by itself.
+        for x in [0i32, 2000] { marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, 13, 63) }
+        assert send_truck(mut g, (0.0, 10.0), (0.0, 25.0)) == 0
+        let uid = send_truck(mut g, (0.0, 10.0), (0.0, 70.0))
+        assert uid != 0 && send_truck(mut g, (0.0, 10.0), (0.0, 70.0)) == 0
+        let cash: u32 = 0
+        for c in g.garage.m.v[g.garage.m.find(uid) ?? 0].extra.cargo { cash += c.count }
+        assert cash >= 4 && cash <= 96
+        let farthest = 0.0
+        let ticks: u64 = 0
+        // Out, fifteen seconds there, back, fifteen seconds here, and it is gone.
+        while ticks < 3000 && g.garage.m.find(uid) is .Some(i) {
+            farthest = std.num.max(farthest, g.garage.m.v[i].z)
+            if ticks == 100 { assert (try move_load(mut g, move_save(g))) is .Ok { .. } }
+            g.tick()
+            ticks += 1
+        }
+        assert farthest > 60.0 && ticks > 700 && ticks < 3000 && g.garage.haul.len() == 0
+        // Far from the spawn town, whose guards only warn.
+        marrow.sim_set_chunks_loaded(sim, 0, 117, -4, 133, 7, true)
+        marrow.WorldWrite.fill_box(0, 1900, 63, -40, 2100, 63, 100, MT_STONE)
+        mg_stand(2010.5, 64.0, 0.5)
+        g.tick()
+        let other = send_truck(mut g, (2000.0, 10.0), (2000.0, 70.0))
+        assert other != 0
+        for _k in 0..30 { g.tick() }
+        let .Some(i) = g.garage.m.find(other) else { return }
+        // Bare hands do not open its back doors.
+        let .Some(who) = ic_host.rider(1) else { return }
+        assert !g.garage.at_vault(i, ic_host.Rider { x: g.garage.m.v[i].x, z: g.garage.m.v[i].z + 4.0, ..who }, 0)
+        assert kt_bar(sim, "Armored cab. Try the rear doors.")
+        assert !g.garage.at_vault(i, ic_host.Rider { x: g.garage.m.v[i].x, z: g.garage.m.v[i].z - 4.0, ..who }, 0) && g.garage.robberies.len() == 0
+        assert kt_bar(sim, "The vault doors are locked. You will need a breaching charge.")
+        let _ = g.garage.harm(mut g.scene, i, 1.0, 1, .None, false)
+        let _ = g.garage.harm(mut g.scene, i, 1.0, 1, .None, false)
+        assert g.garage.robberies.len() == 1 && !g.garage.robberies[0].opened
+        g.tick()
+        assert g.garage.robberies.len() == 0 && g.lands.realm.stars(g.trade.account(1)) == 2
+        // Both guards are out and after the robber.
+        assert g.combat.guards.sent.len() == 2 && g.combat.guards.angry.len() == 2
+        let _ = g.garage.harm(mut g.scene, i, 1.0, 1, .None, false)
+        g.tick()
+        assert g.combat.guards.sent.len() == 2
+        g.garage.m.v[i].flags |= DOORS_OPEN
+        assert !g.trade.market.news.stories.any({ s => s.headline.starts_with("Armored cash truck hit by ") })
+        g.garage.robbed(i, 1, true)
+        let hit = false
+        for _k in 0..200 {
+            kt_tick(mut g)
+            if ft_health(ic_host.player_body(1)) < 20.0 { hit = true }
+        }
+        assert hit
+        let told: i64 = 0
+        for s in g.trade.market.news.stories { if s.headline.starts_with("Armored cash truck hit by ") { told += 1 } }
+        assert told == 1 && g.lands.realm.stars(g.trade.account(1)) >= 2
+        // Rolled to a stop, it waits there with its doors open.
+        let at = g.garage.m.v[i].z
+        for _k in 0..60 { g.tick() }
+        assert g.garage.truck_place() is .Some((_, true)) && ic_move.abs_f64(g.garage.m.v[i].z - at) < 0.1
+        // Whoever stands at the open doors takes the bundles out, each worth $1,000, and there are no more than were in it.
+        let (sin, cos) = ic_core.sin_cos(g.garage.m.v[i].yaw * 0.017453292519943295)
+        mg_stand(g.garage.m.v[i].x + sin * 4.0, 64.0, g.garage.m.v[i].z - cos * 4.0)
+        let .Some(robber) = ic_host.rider(1) else { return }
+        let .Some(vault) = g.garage.click(mut g.scene, i, robber, ic_host.broken_event(0, [2000, 64, 0], "minecraft:air", 1), g.clock) else {
+            assert "the vault" == "shut"
+            return
+        }
+        assert g.open(1, vault)
+        let inside: i64 = 0
+        for c in g.garage.m.v[i].extra.cargo { inside += c.count.to_i64() }
+        assert inside >= 4 && tt_count(g, 1, "cash_bundle") == 0
+        for _k in 0..2 { for slot in 0..move_slots(g, vault) { assert gt_do(mut g, 1, ic_ui.VERB_SLOT, slot.to_i64(), ic_host.CLICK_MOVE.to_i64()) } }
+        let worth: i64 = 0
+        for h in g.trade.held(1) { worth += ic_realm.loot_value(g.lands.t, h) }
+        assert tt_count(g, 1, "cash_bundle") == inside && worth == inside * 1000
+        // Who dies with it has nothing left of it, and the police take it from whom they arrest.
+        player_died(mut g, 1)
+        assert tt_count(g, 1, "cash_bundle") == 0
+        g.garage.m.v[i].extra.cargo[0] = ic_move.CargoStack { item: our("cash_bundle"), count: 5 }
+        assert gt_do(mut g, 1, ic_ui.VERB_SLOT, 0, ic_host.CLICK_MOVE.to_i64()) && tt_count(g, 1, "cash_bundle") == 5
+        assert arrest_player(mut g, 1) && tt_count(g, 1, "cash_bundle") == 0 && gt_chat_has(sim, "5 stolen items confiscated")
+    }
+}
+
+test "a tank's shell and a vehicle's bullets hit a player after the tick: armor takes its part and the gunner gets the kill" {
+    // A shell of the player's tank, a bullet of the player's, one of an army's crew.
+    for way in 0..3u64 {
+        let bare: f32 = 0.0
+        for armed in [false, true] {
+            let sim = mt_sim(16)
+            defer marrow.sim_close(move sim)
+            let _ = marrow.sim_add_player(sim, 2, 0, marrow.Vec3d { x: 1.5, y: 64.0, z: 0.5 })
+            let g = Game.new()
+            provide { marrow.SimHost(sim) } {
+                mt_floor(60, MT_STONE)
+                ft_duel(sim, mut g, armed)
+                let t = mg_aboard(sim, mut g, "tank", -31.5)
+                let _ = g.desk.blows_due()
+                if way == 0 {
+                    g.garage.gripped(1, ATTACK_DOWN)
+                    for _k in 0..60 { if g.desk.blows.is_empty() { g.tick() } }
+                } else {
+                    g.bullet(Shot { i: t, by: if way == 1 { 1 } else { 0 }, from: ic_fight.vec3(0.5, 65.0, -20.0), way: ic_fight.vec3(0.0, 0.0, 1.0), far: 60.0, damage: 6.0, pitch: 1.0 }, mt_crowd())
+                    g.tick()
+                }
+                // Nothing happened to them yet.
+                assert ft_health(ic_host.player_body(2)) == 20.0
+                assert g.desk.blows.len() == 1
+                assert g.desk.blows[0].player == 2 && g.desk.blows[0].by == (if way == 2 { 0u32 } else { 1u32 })
+                let first = g.desk.blows[0].amount
+                let left = ft_land(sim, mut g)
+                assert left[0] > 0.0
+                if armed { assert left[0] < bare } else { assert left[0] == first }
+                bare = left[0]
+            }
+        }
+    }
+}
+
+test "the camera behind a vehicle leaves F5 to the player, east and west of the middle" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        for x in [20.5f64, -20.5] {
+            ic_host.camera_put(x, 70.0, x, 90.0, 10.0)
+            let (flags, at) = std.sync.Shared.with_mutex<marrow.SimState, (u32, marrow.Vec3d)>(sim, |mut st: marrow.SimState| -> (u32, marrow.Vec3d) { (st.detached_camera.flags, st.camera_pos) })
+            assert flags & marrow.CAM_DETACH_ACTIVE != 0 && at.x == x && at.z == x
+            assert flags & marrow.CAM_DETACH_SHOW_LOCAL_PLAYER != 0 && flags & marrow.CAM_DETACH_LOCK_FIRST_PERSON == 0
+        }
+        ic_host.camera_free()
+        assert std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 { st.detached_camera.flags }) == 0
+    }
+}
+
+test "an army's helicopter wears its nation's colour until it is stolen, and no other vehicle does" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(100, MT_STONE)
+        let g = Game.new()
+        g.tick()
+        let red = (g.trade.market.nation_color("ostrand") & 0xFFFFFF).to_u32()
+        assert red == 0xFF5555
+        let side = -20.5
+        for kind in ["attack_helicopter", "transport_helicopter", "heavy_lift_helicopter", "helicopter"] {
+            let i = g.garage.add(g.garage.m.t.profile_id(kind), 0, side, 64.0, -20.5, 0.0)
+            side += 20.0
+            let id = prop_of_uid(g.garage.m.v[i].uid)
+            // Nobody's: plain.
+            g.tick()
+            assert g.scene.get(id) is .Some(p) && p.look == 0
+            g.garage.m.v[i].extra.faction = "ostrand"
+            g.tick()
+            assert g.scene.get(id) is .Some(p) && p.look == red
+            // Stolen, and later its thief's own: plain again, though it stands still.
+            g.garage.m.v[i].extra.stolen = true
+            g.tick()
+            assert g.scene.get(id) is .Some(p) && p.look == 0
+            g.garage.m.v[i].extra.stolen = false
+            g.garage.m.v[i].extra.owned = true
+            g.tick()
+            assert g.scene.get(id) is .Some(p) && p.look == 0
+        }
+        let t = g.garage.add(g.garage.m.t.profile_id("tank"), 0, 0.5, 64.0, 20.5, 0.0)
+        g.garage.m.v[t].extra.faction = "ostrand"
+        g.tick()
+        assert g.scene.get(prop_of_uid(g.garage.m.v[t].uid)) is .Some(p) && p.look != red
+    }
+}
+
+test "hotwiring an army vehicle sets off an alarm with two stars, and a hit on the vehicle ends it" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        let i = g.garage.add(g.garage.m.t.profile_id("apc"), 0, -3.5, 64.0, -0.5, 0.0)
+        g.garage.m.v[i].extra.faction = "ostrand"
+        for _k in 0..12 { g.tick() }
+        let .Some(r) = ic_host.rider(1) else { return }
+        assert g.garage.click(mut g.scene, i, r, ic_host.broken_event(0, [-4, 64, -1], "minecraft:air", 1), g.clock) is .None
+        assert g.garage.m.v[i].extra.hotwirer == r.key && g.garage.alarms.len() == 1
+        g.tick()
+        assert g.garage.alarms.len() == 0 && g.lands.realm.stars(g.trade.account(1)) == 2
+        for _k in 0..20 { g.tick() }
+        assert g.garage.m.v[i].extra.hotwirer == r.key
+        let _ = g.garage.harm(mut g.scene, i, 1.0, 0, .None, false)
+        assert g.garage.m.v[i].extra.hotwirer == 0
+        for _k in 0..100 { g.tick() }
+        assert !g.garage.m.v[i].extra.stolen
+    }
+}
+
+test "a vehicle pushes animals ahead and aside, but no players, no other vehicles and nothing while it stands" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    let left = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: -19.6, y: 64.0, z: -20.0 }, 0.9, 1.4, 10.0).bits
+    let right = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: -21.4, y: 64.0, z: -20.0 }, 0.9, 1.4, 10.0).bits
+    provide { marrow.SimHost(sim) } {
+        let g = Garage.new()
+        // The world has to know our entities, or none of them is told from a cow.
+        for k in 0..g.hulls.len() { marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), g.hulls[k], 2000 + k.to_u32()) }
+        g.learn_numbers()
+        let i = g.add(g.m.t.profile_id("pickup_truck"), 0, -20.5, 64.0, -20.5, 0.0)
+        let other = g.add(g.m.t.profile_id("pickup_truck"), 0, -20.5, 64.0, -19.5, 0.0)
+        for k in [i, other] { g.mind(k, Crowd { count: 1, ids: [1; 1024], dims: [0; 1024], xs: [-20; 1024], ys: [64; 1024], zs: [-20; 1024] }) }
+        g.shove(i, 0.0, 0.05)
+        assert ic_host.body(left) is .Some(calm) && calm.speed == [0.0, 0.0, 0.0]
+        // It drives along +z: both go that way and up, each to its own side.
+        g.shove(i, 0.0, 0.5)
+        assert ic_host.body(left) is .Some(a) && a.speed[0] > 0.45 && a.speed[1] > 0.2 && a.speed[2] > 0.15
+        assert ic_host.body(right) is .Some(b) && b.speed[0] < -0.45 && b.speed[1] > 0.2 && b.speed[2] > 0.15
+        assert ic_host.body(g.stands[other].entity) is .Some(c) && c.speed == [0.0, 0.0, 0.0]
+    }
+}
+
+test "the cash truck goes to a port within 700 blocks of the town, else somewhere near, and not at all when switched off" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        // It starts three blocks on its way from 24, -17.
+        for x in 20..29i32 { for z in -21..-12i32 { marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z, 63) } }
+        let g = Game.new()
+        g.waters.sea.ports = []
+        let (x, z) = truck_goal(mut g, (24.0, -17.0))
+        let far = ic_core.hypot(x - 24.0, z + 17.0)
+        assert far >= 139.9 && far <= 220.1
+        g.waters.sea.ports = [ic_sea.Port { pos: ic_sea.Pos { x: 24, y: 63, z: 690 }, name: "Too far", layout: .None }, ic_sea.Port { pos: ic_sea.Pos { x: -400, y: 63, z: -300 }, name: "Port", layout: .None }]
+        assert truck_goal(mut g, (24.0, -17.0)) == (-400.0, -300.0)
+        let c = Crowd { count: 1, ids: [1; 1024], dims: [0; 1024], xs: [0; 1024], ys: [64; 1024], zs: [0; 1024] }
+        g.clock = 6000
+        assert g.settings.set("vehicles.convoysEnabled", "off").0
+        truck_tick(mut g, c)
+        assert g.garage.haul.len() == 0
+        assert g.settings.set("vehicles.convoysEnabled", "on").0 && g.settings.set("vehicles.convoyIntervalSeconds", "300").0
+        truck_tick(mut g, c)
+        assert g.garage.haul.len() == 0
+        g.clock = 3000
+        truck_tick(mut g, c)
+        assert g.garage.haul.len() == 1
+    }
+}
+
+test "of 40 vehicles near a player only the 5 that move ask who is in their way, once a tick each" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(120, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        for row in 0..5 { for k in 0..8 {
+            let i = g.garage.add(g.garage.m.t.profile_id("pickup_truck"), 0, -24.5 + 7.0 * k.to_f64(), 64.0, -29.5 + 7.0 * row.to_f64(), 0.0)
+            g.garage.m.v[i].fuel = 30.0
+        } }
+        for _k in 0..40 { g.tick() }
+        let near: u64 = 0
+        for s in g.garage.stands { if s.entity != 0 { near += 1 } }
+        assert near == 40
+        let still = g.garage.asked_ways
+        for _k in 0..10 { g.tick() }
+        assert g.garage.asked_ways == still
+        // The first five of the front row drive off, away from the others.
+        for i in 32..37u64 { g.garage.stands[i].hand = Hand { on: true, fwd: 1.0 } }
+        for _k in 0..20 { g.tick() }
+        let before = g.garage.asked_ways
+        for _k in 0..10 { g.tick() }
+        assert g.garage.asked_ways == before + 50
+    }
+}
+
+test "a destroyed tank leaves its scrap once and is lost: no plate mends the hulk, and no tank falls out of it" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        let i = g.garage.add(g.garage.m.t.profile_id("tank"), 0, -3.5, 64.0, -6.5, 0.0)
+        for _k in 0..12 { g.tick() }
+        let .Some(r) = ic_host.rider(1) else { return }
+        let _ = g.garage.harm(mut g.scene, i, 1000000.0, 0, .None, false)
+        assert g.garage.m.v[i].wrecked != 0
+        let scrap = fx_dropped(sim)
+        assert scrap >= 2
+        for _k in 0..5 { g.tick() }
+        let left = g.garage.m.v[i].wreck_timer
+        let _ = g.garage.harm(mut g.scene, i, 1000.0, 1, .None, false)
+        // Only the shot that blew it up was heard.
+        assert rt_sounds(sim, "minecraft:block.anvil.land").len() == 1
+        assert g.garage.m.v[i].wreck_timer <= left && fx_dropped(sim) == scrap
+        assert g.garage.click(mut g.scene, i, r, ic_host.Event { item_hash: our("titanium_plate"), ..ic_host.broken_event(0, [-4, 64, -7], "minecraft:air", 1) }, g.clock) is .None
+        assert g.garage.m.v[i].health == 0.0 && g.garage.m.v[i].extra.passengers.len() == 0
+        g.garage.m.v[i].wreck_timer = 1
+        for _k in 0..60 { g.tick() }
+        assert g.garage.stands.len() == 0 && fx_dropped(sim) == scrap
+        // It banged once, when it blew up; the hulk went without a sound.
+        assert rt_sounds(sim, "indcomplex:explosion_big") == [(2.0f32, 0.8f32)]
+    }
+}
+
+test "a vehicle shot into flames sounds of the hit and one bang, and of one more when it is burnt out" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        let i = g.garage.add(g.garage.m.t.profile_id("pickup_truck"), 0, -12.5, 64.0, -12.5, 0.0)
+        for _k in 0..12 { g.tick() }
+        let _ = g.garage.harm(mut g.scene, i, 1000.0, 0, .None, false)
+        for _k in 0..5 { g.tick() }
+        // What burns is past harm.
+        let _ = g.garage.harm(mut g.scene, i, 1000.0, 0, .None, false)
+        g.tick()
+        assert rt_sounds(sim, "minecraft:block.anvil.land").len() == 1
+        assert rt_sounds(sim, "minecraft:entity.generic.explode") == [(0.9f32, 1.3f32)]
+        assert g.garage.stands.len() == 1 && rt_sounds(sim, "indcomplex:explosion_big").is_empty()
+        for _k in 0..140 { g.tick() }
+        assert g.garage.stands.len() == 0 && rt_sounds(sim, "indcomplex:explosion_big") == [(1.4f32, 1.0f32)]
+        assert rt_sounds(sim, "minecraft:entity.generic.explode").len() == 1
+    }
+}
+
+/// So many ticks; how many blows the player was dealt in them. The simulated world does not tell the garage of hits, so what a blast does
+/// to a vehicle shows in the health of its entity.
+fn mg_blows(mut g: Game, ticks: u64) -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let n: u64 = 0
+    for _k in 0..ticks {
+        g.tick()
+        n += g.desk.blows_due().len()
+    }
+    n
+}
+
+/// A shell of tank `t`, fired by its crew, comes down between two tanks.
+fn mg_shell_down(mut g: Game, t: u64) needs { marrow.Net } {
+    let who = Crowd { count: 0, ids: [0; 1024], dims: [0; 1024], xs: [0; 1024], ys: [0; 1024], zs: [0; 1024] }
+    g.send_off(t, 0, ic_fight.PROJ_SHELL, ic_fight.vec3(3.5, 70.0, -20.5), ic_fight.vec3(0.0, -1.0, 0.0), 0, who)
+    g.crews_in_flight()
+}
+
+test "a tank's shell spares it and who sits in it, an army's also bystanders and its other tanks" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(100, MT_STONE)
+        let g = Game.new()
+        let t = mg_aboard(sim, mut g, "tank", -20.5)
+        let friend = g.garage.add(g.garage.m.t.profile_id("tank"), 0, 8.5, 64.0, -20.5, 0.0)
+        for _k in 0..12 { g.tick() }
+        let (own, other) = (g.garage.stands[t].entity, g.garage.stands[friend].entity)
+        assert ft_health(own) == 20.0 && ft_health(other) == 20.0
+        let .Some(r) = ic_host.rider(1) else { return }
+        // Down between the two: the crew's own shell, though nobody is named as the gunner.
+        mg_shell_down(mut g, t)
+        assert mg_blows(mut g, 12) == 0 && g.combat.rules.projectiles.len() == 0
+        let left = ft_health(other)
+        assert ft_health(own) == 20.0 && left < 20.0 && left > 0.0
+        // Now both are an army's, and the player stands beside them.
+        g.garage.m.v[t].extra.passengers.clear()
+        for i in [t, friend] { g.garage.m.v[i].extra.faction = "ostrand" }
+        mt_vitals(sim, 0, 20.0)
+        mg_stand(3.5, 64.0, -17.5)
+        for _k in 0..12 { g.tick() }
+        assert !g.hated_by(t, r)
+        mg_shell_down(mut g, t)
+        assert mg_blows(mut g, 12) == 0 && g.combat.rules.projectiles.len() == 0
+        assert ft_health(own) == 20.0 && ft_health(other) == left
+        // One who shot at the tank is hurt, however long ago, but not just after coming back from death.
+        g.garage.stands[t].crew.on = true
+        g.garage.provoke(t, 1, 0)
+        g.garage.stands[t].crew.on = false
+        g.clock += 100000
+        assert g.hated_by(t, r)
+        let _ = g.lands.realm.rule_respawn(g.lands.t, r.key, g.lands.realm.now)
+        assert !g.hated_by(t, r)
+        g.lands.realm.rules.spared.clear()
+        mg_shell_down(mut g, t)
+        assert g.combat.bystanders.is_empty() && mg_blows(mut g, 12) > 0
+    }
+}
+
+test "a tank that moves breaks the leaves ahead of it, but no stone, nothing while it stands and nothing on protected land" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, 9601, "minecraft:oak_leaves", true, 0, 0.2, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+    marrow.sim_add_tag(sim, std.hash.xxh64("minecraft:leaves", 0), resource.key_from_bits(std.hash.xxh64("minecraft:oak_leaves", 0)))
+    provide { marrow.SimHost(sim) } {
+        let g = Game.new()
+        let i = g.garage.add(g.garage.m.t.profile_id("tank"), 0, -20.5, 64.0, -20.5, 0.0)
+        marrow.WorldWrite.set_block(0, -21, 65, -18, 9601)
+        marrow.WorldWrite.set_block(0, -20, 65, -18, MT_STONE)
+        marrow.WorldWrite.set_block(0, -21, 65, -10, 9601)
+        g.garage.m.v[i].vz = 0.01
+        g.crush_plants(i)
+        assert ic_host.get_block(0, -21, 65, -18) == 9601
+        g.garage.m.v[i].vz = 0.3
+        g.combat.fixtures.zones.push(Zone { dim: 0, min_x: -30, min_z: -30, max_x: -10, max_z: -10 })
+        g.crush_plants(i)
+        assert ic_host.get_block(0, -21, 65, -18) == 9601
+        g.combat.fixtures.zones.clear()
+        g.crush_plants(i)
+        assert ic_host.get_block(0, -21, 65, -18) == 0 && ic_host.get_block(0, -20, 65, -18) == MT_STONE && ic_host.get_block(0, -21, 65, -10) == 9601
+    }
+}
+
+test "vehicles and pumps that nobody is near cost nothing: no effects, no grid, no look at the pump each tick" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        for k in 0..20 {
+            let i = g.garage.add(g.garage.m.t.profile_id("pickup_truck"), 0, -900.5 - 8.0 * k.to_f64(), 64.0, -900.5, 0.0)
+            g.garage.m.v[i].health = 10.0
+        }
+        assert g.garage.pump_at(0, -900, 64, -920) == 0
+        for _k in 0..40 { g.tick() }
+        assert !g.garage.stands.any({ s => s.entity != 0 || s.seen.known }) && !g.garage.gridded && g.garage.pumps[0].away
+        // One near the player has all of it.
+        let near = g.garage.add(g.garage.m.t.profile_id("pickup_truck"), 0, -6.5, 64.0, -6.5, 0.0)
+        g.garage.stands[near].hand = Hand { on: true, fwd: 1.0 }
+        g.garage.m.v[near].fuel = 30.0
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[near].seen.known && g.garage.gridded && !g.garage.stands[0].seen.known
+    }
+}
+
+test "alone in an APC or attack helicopter the driver has the gun, but no rockets, and an APC's barrel goes up to 65" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(100, MT_STONE)
+        let g = Game.new()
+        let a = mg_aboard(sim, mut g, "apc", 0.5)
+        g.garage.gripped(1, USE_DOWN)
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[a].arms.rounds < 300
+        g.garage.riders[0].pitch = -80.0
+        g.garage.aim(a)
+        assert g.garage.stands[a].aim_pitch == -65.0
+        g.garage.riders[0].pitch = 80.0
+        g.garage.aim(a)
+        assert g.garage.stands[a].aim_pitch == 25.0
+        g.garage.gripped(1, 0)
+        g.garage.m.v[a].extra.passengers = []
+        let h = mg_aboard(sim, mut g, "attack_helicopter", -30.5)
+        g.garage.gripped(1, USE_DOWN | MISSILE_DOWN)
+        for _k in 0..12 { g.tick() }
+        assert g.garage.stands[h].arms.rounds < 300 && g.garage.stands[h].arms.second == 14
+        // With a gunner aboard the pilot only flies.
+        g.garage.m.v[h].extra.passengers.push(999)
+        assert g.garage.gun_seat(h, 1)
+        let left = g.garage.stands[h].arms.rounds
+        g.garage.stands[h].arms.gun = 0
+        let .Some(r) = ic_host.rider(1) else { return }
+        g.fire_seat(h, 0, r, USE_DOWN, 0, mt_crowd())
+        assert g.garage.stands[h].arms.rounds == left
+    }
+}
+
+test "out of a helicopter nobody lands behind a wall or in its stub wings, and in the air just beside it" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(100, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Garage.new()
+        let .Some(r) = ic_host.rider(1) else { return }
+        let h = g.add(g.m.t.profile_id("helicopter"), 0, -20.5, 64.0, -20.5, 0.0)
+        let half = g.m.t.width[g.m.v[h].profile.to_u64()] * 0.5 + 0.9
+        let wall = (cell(-20.5 + half - 0.3) - 1).to_i32()
+        marrow.WorldWrite.fill_box(0, wall, 64, -40, wall, 68, -5, MT_STONE)
+        g.step_out(h, 0, r)
+        let .Some((_d, x, y, _z, _yaw)) = ic_host.server_player_pose(1) else { assert false; return }
+        assert x < -20.5 && y == 64.0
+        let a = g.add(g.m.t.profile_id("attack_helicopter"), 0, 20.5, 64.0, 10.5, 0.0)
+        g.step_out(a, 0, r)
+        assert ic_host.server_player_pose(1) is .Some(at) && at.3 > 13.2 && at.2 == 64.0
+        g.m.v[a].y = 100.0
+        g.m.v[a].on_ground = 0
+        g.step_out(a, 0, r)
+        assert ic_host.server_player_pose(1) is .Some(up) && up.2 == 100.0 && up.1 > 21.5
+    }
+}

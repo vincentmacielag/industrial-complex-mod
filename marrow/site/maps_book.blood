@@ -1,0 +1,299 @@
+namespace ic_site
+// What a player has on their map: the marks of every layer, which layers show, the place picked, and the page beside the map.
+
+pub const MAP_SEARCH: u32 = 10
+pub const MAP_CLOSER: u32 = 11
+pub const MAP_WIDER: u32 = 12
+pub const MAP_ME: u32 = 13
+pub const MAP_ALL: u32 = 14
+pub const MAP_LAYER: u32 = 15
+pub const MAP_FOUND: u32 = 16
+pub const MAP_GO: u32 = 17
+pub const MAP_STOP: u32 = 18
+pub const MAP_BACK: u32 = 19
+pub const MAP_PRESS: u32 = 20
+pub const MAP_ARROWS: u32 = 21
+
+const found_most: u64 = 60
+const off_ink: u32 = 0x4B5563FF
+
+pub struct MapBook {
+    /// By the place of their layer in LAYERS.
+    pub marks: Vec<Vec<Mark>>
+    /// A bit for each layer that shows.
+    pub on: u32
+    picked: Option<(u64, str)>
+    pub query: str
+    /// What the search found, as the page lists it.
+    found: Vec<(u64, u64)>
+    /// Everything that is on the map now, by layer and place; what is picked shows even when its layer does not.
+    pub seen: Vec<(u64, u64)>
+    /// The waypoint, the places of their work, and whether those show.
+    pub goal: Option<Goal>
+    pub ways: Vec<Goal>
+    pub arrows: bool
+    /// Goes up with every change.
+    pub count: u64
+}
+
+pub fn MapBook.new() -> MapBook {
+    let b = MapBook { marks: [], on: 0, picked: .None, query: "", found: [], seen: [], goal: .None, ways: [], arrows: true, count: 0 }
+    for i in 0..LAYERS.len() {
+        b.marks.push([])
+        if LAYERS[i].on { b.on |= 1u32 << i.to_u32() }
+    }
+    b
+}
+
+/// Another world: nothing of the last one stays but the choice of layers.
+pub fn MapBook.forget(mut b: MapBook) {
+    let (on, count) = (b.on, b.count + 1)
+    b = MapBook.new()
+    b.on = on
+    b.count = count
+}
+
+pub fn MapBook.shows(b: MapBook, layer: u64) -> bool { b.on >> layer.to_u32() & 1 == 1 }
+
+fn MapBook.changed(mut b: MapBook) {
+    b.count += 1
+    b.seen.clear()
+    for l in 0..b.marks.len() { if b.shows(l) { for i in 0..b.marks[l].len() { b.seen.push((l, i)) } } }
+    if b.chosen() is .Some((l, i)) { if !b.shows(l) { b.seen.push((l, i)) } }
+}
+
+pub fn MapBook.hear(mut b: MapBook, layer: Layer, move marks: Vec<Mark>) {
+    b.marks[layer.place()] = marks
+    b.changed()
+}
+
+/// Which layers the player turned on or off, by name, as it is kept on their computer.
+pub fn MapBook.choice(b: MapBook) -> str {
+    let out: Vec<str> = []
+    for i in 0..LAYERS.len() { if b.shows(i) != LAYERS[i].on { out.push(LAYERS[i].id.clone()) } }
+    std.text.join(out, ",")
+}
+
+pub fn MapBook.choose(mut b: MapBook, text: str) {
+    for id in text.split(",") { for i in 0..LAYERS.len() { if LAYERS[i].id == id { b.toggle(i) } } }
+}
+
+pub fn MapBook.toggle(mut b: MapBook, layer: u64) {
+    b.on ^= 1u32 << layer.to_u32()
+    b.changed()
+}
+
+pub fn MapBook.pick(mut b: MapBook, at: Option<(u64, u64)>) {
+    b.picked = match at { .Some((l, i)) => .Some((l, b.marks[l][i].id.clone())), .None => .None }
+    b.changed()
+}
+
+/// The layer and place of what is picked, as long as it is there.
+pub fn MapBook.chosen(b: MapBook) -> Option<(u64, u64)> {
+    let .Some((l, id)) = b.picked else { return .None }
+    let i = b.marks[l].find_index({ m => m.id == id })?
+    .Some((l, i))
+}
+
+/// What a symbol looks like: its own way or its layer's.
+pub fn look_of(layer: u64, m: Mark) -> (ic_ui.Icon, u32) { (m.icon ?? LAYERS[layer].icon, if m.ink != 0 { m.ink } else { LAYERS[layer].ink }) }
+
+/// Picks what lies under a pixel of the window; again on the same spot goes on to the next thing there.
+pub fn MapBook.click(mut b: MapBook, v: MapView, px: f64, py: f64) {
+    let hit: Vec<(f64, u64, u64)> = []
+    for (l, i) in b.seen {
+        let m = b.marks[l][i]
+        let (x, y) = v.spot(m.x.to_f64(), m.z.to_f64())
+        let far = ic_core.hypot(x - px, y - py)
+        let inside = m.w > 0 && std.f64.abs(x - px) <= m.w.to_f64() * v.scale() / 2.0 && std.f64.abs(y - py) <= m.d.to_f64() * v.scale() / 2.0
+        if far <= 6.0 || inside { hit.push((far, l, i)) }
+    }
+    if hit.is_empty() {
+        b.pick(.None)
+        return
+    }
+    hit.sort_by { a, c => a.0.cmp(c.0) }
+    let next: u64 = 0
+    if b.chosen() is .Some((l, i)) { if hit.find_index({ h => h.1 == l && h.2 == i }) is .Some(at) { next = (at + 1) % hit.len() } }
+    b.pick(.Some((hit[next].1, hit[next].2)))
+}
+
+/// Every place with the text in its name, the nearest first, whether its layer shows or not.
+pub fn MapBook.find(b: MapBook, text: str, here: (f64, f64)) -> Vec<(u64, u64)> {
+    let wanted = text.trim().lower()
+    let hits: Vec<(f64, u64, u64)> = []
+    for l in 0..b.marks.len() {
+        for i in 0..b.marks[l].len() {
+            let m = b.marks[l][i]
+            if m.name.lower().contains(wanted) { hits.push((ic_core.hypot(m.x.to_f64() - here.0, m.z.to_f64() - here.1), l, i)) }
+        }
+    }
+    hits.sort_by { x, y => x.0.cmp(y.0) }
+    hits.map { h => (h.1, h.2) }
+}
+
+/// The page beside the map: the layers, what a search found, or all about the place picked.
+pub fn MapBook.page(mut b: MapBook, map: NatMap, names: Vec<str>, here: (f64, f64)) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Map")
+    let searching = b.query.trim() != ""
+    p.field(MAP_SEARCH, 0, "Search by name", b.query, 40)
+    p.button(MAP_CLOSER, 0, 0, "+")
+    p.button(MAP_WIDER, 0, 0, "-")
+    p.button(MAP_ME, 0, 0, "Me")
+    p.button(MAP_ALL, 0, 0, "All")
+    if b.goal is .Some(g) {
+        p.row("Waypoint", g.name, .Accent)
+        p.button(MAP_STOP, 0, 0, "No waypoint")
+    }
+    if !b.ways.is_empty() { p.button(MAP_ARROWS, 0, 0, if b.arrows { "Arrow to your work: on" } else { "Arrow to your work: off" }) }
+    if b.chosen() is .Some((l, i)) {
+        p.tab = 2
+        let m = b.marks[l][i]
+        p.heading(m.name)
+        p.text(if l == 0 { "Town" } else { LAYERS[l].name }, .Muted)
+        if m.text != "" { p.text(m.text, .Plain) }
+        let (far, ride) = way_words(std.f64.floor(ic_core.hypot(m.x.to_f64() - here.0, m.z.to_f64() - here.1) + 0.5).to_i64())
+        p.text(far, .Plain)
+        p.text(ride, .Warn)
+        p.text("x ${m.x}, z ${m.z}", .Muted)
+        p.button(MAP_GO, 0, 0, "Set waypoint")
+        if m.button != "" { p.button(MAP_PRESS, 0, 0, m.button) }
+        p.button(MAP_BACK, 0, 0, "Back")
+    } else if searching {
+        p.tab = 1
+        b.found = b.find(b.query, here)
+        let lines: Vec<ic_ui.Line> = []
+        for k in 0..std.num.min(b.found.len(), found_most) {
+            let (l, i) = b.found[k]
+            let (icon, ink) = look_of(l, b.marks[l][i])
+            lines.push(ic_ui.Line { a: k.to_i64(), cells: [b.marks[l][i].name.clone()], symbol: .Some((icon, ink << 8 | 255)) })
+        }
+        if lines.is_empty() { p.text("Nothing with that name.", .Muted) } else { p.widgets.push(.List { verb: MAP_FOUND, heads: [], widths: [1], lines: lines, show: 255 }) }
+        if b.found.len() > found_most { p.text("${b.found.len() - found_most} more: type more of the name.", .Muted) }
+    } else {
+        let lines: Vec<ic_ui.Line> = []
+        for l in 0..LAYERS.len() {
+            let on = b.shows(l)
+            lines.push(ic_ui.Line { a: l.to_i64(), cells: [if on { "${LAYERS[l].name} (${b.marks[l].len()})" } else { LAYERS[l].name.clone() }],
+                symbol: .Some((LAYERS[l].icon, if on { LAYERS[l].ink << 8 | 255 } else { off_ink })), tone: if on { .Plain } else { .Muted }, chosen: on })
+        }
+        p.widgets.push(.List { verb: MAP_LAYER, heads: [], widths: [1], lines: lines, show: 255 })
+        p.text("Click a row to show or hide it. Click a place on the map for details.", .Muted)
+        if map.nations.len() > 0 {
+            p.heading("Nations")
+            let key: Vec<ic_ui.Line> = []
+            for i in 0..std.num.min(names.len(), NATION_INKS.len()) { key.push(ic_ui.Line { a: 0, cells: [names[i].clone()], symbol: .Some((.Dot, NATION_INKS[i] << 8 | 255)) }) }
+            key.push(ic_ui.Line { a: 0, cells: ["Insurgents"], symbol: .Some((.Dot, 0x7F1D1DFF)) })
+            p.widgets.push(.List { verb: 0, heads: [], widths: [1], lines: key, show: 255 })
+        }
+    }
+    p
+}
+
+/// Does what was clicked beside the map; true when the server has to hear of it.
+pub fn MapBook.act(mut b: MapBook, mut v: MapView, a: ic_ui.Action, here: (f64, f64)) -> bool {
+    if a.verb == MAP_CLOSER || a.verb == MAP_WIDER { v.zoom_at(if a.verb == MAP_CLOSER { 1.6 } else { 0.625 }, v.w / 2.0, v.h / 2.0) }
+    else if a.verb == MAP_ME { v.center(here.0, here.1, 1.0) }
+    else if a.verb == MAP_ALL { v.zoom_all() }
+    else if a.verb == MAP_LAYER && a.a >= 0 && a.a.to_u64() < LAYERS.len() { b.toggle(a.a.to_u64()) }
+    else if a.verb == MAP_FOUND && a.a >= 0 && a.a.to_u64() < b.found.len() {
+        let (l, i) = b.found[a.a.to_u64()]
+        // The marks may have changed since the page was made.
+        if i < b.marks[l].len() {
+            b.pick(.Some((l, i)))
+            v.center(b.marks[l][i].x.to_f64(), b.marks[l][i].z.to_f64(), 6.0)
+        }
+    } else if a.verb == MAP_BACK { b.pick(.None) }
+    else if a.verb == MAP_STOP { b.head_for(.None) }
+    else if a.verb == MAP_ARROWS {
+        b.arrows = !b.arrows
+        b.count += 1
+    }
+    else if a.verb == MAP_GO {
+        if b.chosen() is .Some((l, i)) { b.head_for(.Some(Goal { name: b.marks[l][i].name.clone(), x: b.marks[l][i].x, z: b.marks[l][i].z })) }
+    }
+    a.verb == MAP_PRESS
+}
+
+pub fn MapBook.head_for(mut b: MapBook, move goal: Option<Goal>) {
+    b.goal = goal
+    b.count += 1
+}
+
+/// The name of the waypoint when the player has just come to it, which ends it.
+pub fn MapBook.arrive(mut b: MapBook, x: f64, z: f64) -> Option<str> {
+    let g = b.goal.clone()?
+    if g.far(x, z) >= g.near { return .None }
+    b.head_for(.None)
+    .Some(g.name)
+}
+
+/// The names for the window: the picked one, capitals and friends always, the rest once it is close. The caller, who can
+/// measure them, breaks them into lines before they go to `place_names`.
+pub fn MapBook.names(b: MapBook, v: MapView, towns_only: bool) -> Vec<Name> {
+    let out: Vec<Name> = []
+    let chosen: Option<(u64, u64)> = if towns_only { .None } else { b.chosen() }
+    for (l, i) in b.seen {
+        if towns_only && l != 0 { continue }
+        let m = b.marks[l][i]
+        let picked = if chosen is .Some((cl, ci)) { cl == l && ci == i } else { false }
+        let first = m.icon == .Some(.Capital) || LAYERS[l].layer == .Players
+        let (x, y) = v.spot(m.x.to_f64(), m.z.to_f64())
+        if (picked || first || v.near()) && x >= 0.0 && y >= 0.0 && x <= v.w && y <= v.h {
+            out.push(Name { x: x, y: y, rank: if picked { 0 } else if first { 1 } else { 2 }, lines: [m.name.clone()], wide: 0.0 })
+        }
+    }
+    out
+}
+
+fn book_fixture() -> MapBook {
+    let b = MapBook.new()
+    b.hear(.Towns, [Mark { id: "a", name: "Ostburg", x: 0, z: 0, icon: .Some(.Capital), text: "Capital. Ostrand Union" }, Mark { id: "b", name: "Burgdorf", x: 5000, z: 0 }])
+    b.hear(.LandSale, [Mark { id: "lot", name: "Lot in Burgdorf", x: 5010, z: 0, w: 1000, d: 1000 }])
+    b
+}
+
+fn act_on(verb: u32, a: i64) -> ic_ui.Action { ic_ui.Action { screen: 0, verb: verb, a: a } }
+
+test "a search finds places on layers that are off, and picking one goes there" {
+    let b = book_fixture()
+    let v = MapView.new(0.0, 0.0)
+    b.query = " BURG"
+    let p = b.page(NatMap.none(), [], (5009.0, 0.0))
+    assert p.tab == 1 && p.widgets.any({ w => if w is .List { lines, .. } { lines.len() == 3 && lines[0].cells[0] == "Lot in Burgdorf" && lines[2].cells[0] == "Ostburg" } else { false } })
+    assert !b.act(mut v, act_on(MAP_FOUND, 0), (0.0, 0.0)) && v.x == 5010.0 && v.zoom == 6.0
+    assert b.seen.len() == 3
+    let card = b.page(NatMap.none(), [], (5010.0, 600.0))
+    assert card.tab == 2 && card.widgets.any({ w => if w is .Text { text, .. } { text == "600 m away" } else { false } })
+    assert !b.act(mut v, act_on(MAP_GO, 0), (0.0, 0.0)) && b.goal == .Some(Goal { name: "Lot in Burgdorf", x: 5010, z: 0 })
+    // It goes, and with it the card.
+    b.hear(.LandSale, [])
+    assert b.chosen() is .None && b.page(NatMap.none(), [], (0.0, 0.0)).tab == 1
+    b.query = "nowhere"
+    assert b.page(NatMap.none(), [], (0.0, 0.0)).widgets.any({ w => if w is .Text { text, .. } { text == "Nothing with that name." } else { false } })
+}
+
+test "clicking the same spot goes through what lies there, and layers stay as they were chosen" {
+    let b = book_fixture()
+    assert b.choice() == ""
+    let v = MapView { w: 200.0, h: 200.0, ..MapView.new(5000.0, 0.0) }
+    v.center(5000.0, 0.0, 16.0)
+    b.toggle(Layer.LandSale.place())
+    b.click(v, 100.0, 100.0)
+    assert b.chosen() == .Some((0, 1))
+    b.click(v, 100.0, 100.0)
+    assert b.chosen() == .Some((Layer.LandSale.place(), 0))
+    b.click(v, 100.0, 100.0)
+    assert b.chosen() == .Some((0, 1))
+    b.click(v, 5.0, 5.0)
+    assert b.chosen() is .None
+    let other = MapBook.new()
+    other.choose(b.choice())
+    assert b.choice() == "land_sale" && other.on == b.on
+    assert b.names(v, false).len() == 2 && b.names(v, true).len() == 1
+    // Another world: the layers stay, what was on them goes.
+    b.head_for(.Some(Goal { name: "a", x: 0, z: 0 }))
+    b.forget()
+    assert b.choice() == "land_sale" && b.goal is .None && b.seen.is_empty()
+}
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only

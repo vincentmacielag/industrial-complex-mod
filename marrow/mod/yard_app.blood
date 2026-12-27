@@ -1,0 +1,214 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The shipyards of a player and of their companies on the tablet: what is built where, its welders, the parts it waits for,
+// and the ship orders one can bid on. Laying a keel, handing in and launching stay at the yard's own board.
+
+/// The kind of a `View` of this page.
+const YARDS_VIEW: u32 = 5
+const YARDS_HIRE: u32 = 60
+const YARDS_FIRE: u32 = 61
+/// Buys what is missing of a part for the price `b` that the button showed. `a` is the dock and, from 1000 on, the part's `yard_part_no`.
+const YARDS_BUY: u32 = 62
+const YARDS_BID: u32 = 63
+
+/// Who pays for a dock: "b:..." of the company it belongs to, or "p:..." of its owner.
+fn yard_account(g: Game, dock: u64) -> str {
+    let company = yard_company(g, dock)
+    if company != "" { return company }
+    let .Some(deed) = yard_deed(g, dock) else { return "" }
+    ic_sea.player_account(g.realty.land.deeds[deed].owner.key)
+}
+
+/// The docks this player has a part in, with that part.
+fn my_yards(g: Game, key: u64) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    if key == 0 || !g.realty.open { return out }
+    for dock in 0..g.waters.sea.docks.len() {
+        let account = yard_account(g, dock)
+        if account == "" { continue }
+        let rank = g.trade.rank(account, key)
+        if rank >= 0 { out.push((dock, rank)) }
+    }
+    out
+}
+
+/// A part as one number that changes with the ship and its stage, so that a button of an older page never means another part.
+fn yard_part_no(s: ic_sea.Slip, kind: u64) -> i64 { (((s.ship ?? 0) * 100 + s.stage) * 100 + kind).to_i64() }
+
+/// What the stage being built still lacks: the row of the part, its item and how many.
+fn yard_lacks(g: Game, dock: u64) -> Vec<(u64, str, i64)> {
+    let out: Vec<(u64, str, i64)> = []
+    let slip = g.waters.sea.slips[dock]
+    let .Some(ship) = slip.ship else { return out }
+    if !slip.open() || slip.finished() { return out }
+    let wants = slip.wants(g.waters.sea.hulls[ship])
+    for i in 0..wants.len() {
+        let left = wants[i].0.count - wants[i].1
+        if left > 0 { out.push((i, wants[i].0.item.clone(), left)) }
+    }
+    out
+}
+
+/// Ship orders this player may bid on and has an empty dock for, by their place on the board.
+fn ship_offers(g: Game, key: u64, yards: Vec<(u64, i64)>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let m = g.trade.market
+    for i in 0..m.board.contracts.len() {
+        let c = m.board.contracts[i]
+        if !c.launch_only || c.state != 0 || c.kind != 0 || m.now >= c.close_at || m.tier_of(m.rep(key)).to_i64() < c.tier || m.bid_amount(c.id, key) > 0 { continue }
+        let .Some(ship) = g.waters.sea.hulls.find_index({ h => h.id == c.item }) else { continue }
+        for (dock, rank) in yards {
+            if rank >= ic_market.PARTNER && g.waters.sea.slips[dock].ship is .None && g.waters.sea.docks[dock].takes(g.waters.sea.hulls[ship]) {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Whether this dock is empty, takes the ship of this order, and its part-owner may build there.
+fn ship_offers_at(g: Game, contract: u64, yard: (u64, i64)) -> bool {
+    let at = g.trade.market.contract_at(contract)
+    if at < 0 || yard.1 < ic_market.PARTNER || g.waters.sea.slips[yard.0].ship is .Some(_) { return false }
+    let item = g.trade.market.board.contracts[at.to_u64()].item.clone()
+    let .Some(ship) = g.waters.sea.hulls.find_index({ h => h.id == item }) else { return false }
+    g.waters.sea.docks[yard.0].takes(g.waters.sea.hulls[ship])
+}
+
+/// A tenth below the most the buyer pays.
+fn ship_bid(budget: i64) -> i64 { budget * 9 / 10 }
+
+fn minutes_to(at: i64, now: i64) -> i64 { std.num.max(0, (at - now) / 1200) }
+
+fn yards_page(g: Game, key: u64) -> Option<ic_ui.Page> {
+    let yards = my_yards(g, key)
+    let page = ic_ui.Page.new("Shipyards")
+    if yards.is_empty() {
+        page.text("You have no shipyard. Each one has a For Sale board at its gate.", .Muted)
+        return .Some(page)
+    }
+    let m = g.trade.market
+    for (dock, rank) in yards { yard_part(g, dock, rank, mut page) }
+    page.heading("Ship orders")
+    let any = false
+    for c in m.board.contracts {
+        if !c.launch_only { continue }
+        if c.state == 1 && c.winner == key {
+            page.row("${m.item_name(c.item)}: won", "${ic_core.money(c.win_bid)}, launch her within ${minutes_to(c.deliver_by, m.now)} min", .Good)
+            any = true
+        } else if c.state == 0 && m.now < c.close_at && m.bid_amount(c.id, key) > 0 {
+            page.row("${m.item_name(c.item)}: your bid", "${ic_core.money(m.bid_amount(c.id, key))}, closes in ${minutes_to(c.close_at, m.now)} min", .Accent)
+            any = true
+        }
+    }
+    for i in ship_offers(g, key, yards) {
+        let c = m.board.contracts[i]
+        page.row(m.item_name(c.item), "up to ${ic_core.money(c.budget)}, the lowest bid wins", .Plain)
+        page.button(YARDS_BID, c.id.to_i64(), 0, "Bid ${ic_core.money(ship_bid(c.budget))}")
+        any = true
+    }
+    if !any { page.text("No order that an empty dock of yours could build.", .Muted) }
+    .Some(page)
+}
+
+/// One dock. Employees look; only owners and partners get buttons.
+fn yard_part(g: Game, dock: u64, rank: i64, mut page: ic_ui.Page) {
+    let m = g.trade.market
+    let d = g.waters.sea.docks[dock]
+    let slip = g.waters.sea.slips[dock]
+    let orders = rank >= ic_market.PARTNER
+    page.heading(d.name)
+    if slip.ship is .Some(ship) {
+        let h = g.waters.sea.hulls[ship]
+        page.row(h.label, if slip.water != .Dry { slip.water.label() } else if slip.finished() { "finished: launch her at the dock" } else { "stage ${slip.stage + 1} of ${ic_sea.STAGES}: ${h.stages[slip.stage].name}" }, .Accent)
+        if slip.open() && !slip.finished() { page.bar("Work", slip.work.to_i64(), h.stages[slip.stage].work.to_i64(), .Accent) }
+    } else { page.row("Slip", if slip.water == .Dry { "empty: pick a ship at the project board" } else { slip.water.label() }, .Muted) }
+    page.row("Welders", "${slip.welders} of ${d.basin.welders}, ${ic_core.money(ic_sea.WAGE)} each per day", .Plain)
+    if orders {
+        page.button_if(YARDS_HIRE, dock.to_i64(), 0, "Hire a welder for ${ic_core.money(ic_sea.HIRE)}", if slip.full_crew(d) { "This yard holds at most ${d.basin.welders} welders." } else { "" })
+        if slip.welders > 0 { page.button(YARDS_FIRE, dock.to_i64(), 0, "Let a welder go") }
+    }
+    let payer = if yard_company(g, dock) == "" { "you" } else { "the company" }
+    for (kind, item, left) in yard_lacks(g, dock) {
+        let price = m.base(item) * left
+        page.row("$left x ${m.item_name(item)}", if price > 0 { ic_core.money(price) } else { "cannot be bought: make it and take it to the dock" }, .Warn)
+        if price > 0 && orders { page.button(YARDS_BUY, dock.to_i64() + 1000 * yard_part_no(slip, kind), price, "Buy for ${ic_core.money(price)} (paid by $payer)") }
+    }
+}
+
+/// Takes money for a dock from whoever it belongs to. False when there is not enough.
+fn yard_pays(mut g: Game, dock: u64, key: u64, sum: i64, why: str) -> bool {
+    let company = yard_company(g, dock)
+    if company == "" { return g.trade.market.charge(key, sum, why, g.trade.market.now / DAY) }
+    if g.trade.purse(company, key) < sum { return false }
+    g.trade.post(company, key, -sum, why, false)
+    true
+}
+
+fn yards_act(mut g: Game, player: u32, key: u64, act: ic_ui.Action) -> str needs { marrow.WorldRead } {
+    let yards = my_yards(g, key)
+    if act.a < 0 { return "" }
+    if act.verb == YARDS_BID {
+        for i in ship_offers(g, key, yards) {
+            let (id, budget) = (g.trade.market.board.contracts[i].id, g.trade.market.board.contracts[i].budget)
+            if id != act.a.to_u64() { continue }
+            let said = g.trade.market.contract_bid(key, id, ship_bid(budget), g.trade.market.now)
+            // The order belongs to whoever owns the first empty dock that takes the ship.
+            if g.trade.market.bid_amount(id, key) > 0 {
+                for y in yards {
+                    if !ship_offers_at(g, id, y) { continue }
+                    let account = yard_account(g, y.0)
+                    g.work.contract_taken(id, account, true)
+                    g.trade.market.bid_for(id, key, account)
+                    break
+                }
+            }
+            return said
+        }
+        return "That order is gone, or no dock here is free for it."
+    }
+    let dock = (if act.verb == YARDS_BUY { act.a % 1000 } else { act.a }).to_u64()
+    let .Some(at) = yards.find_index({ y => y.0 == dock }) else { return "That is not your dock." }
+    if yards[at].1 < ic_market.PARTNER { return "Only the owner or a partner can do that." }
+    match act.verb {
+        YARDS_HIRE => {
+            if g.waters.sea.slips[dock].full_crew(g.waters.sea.docks[dock]) { return "This yard holds at most ${g.waters.sea.docks[dock].basin.welders} welders." }
+            if !yard_pays(mut g, dock, key, ic_sea.HIRE, "Welder hiring fee") { return "You need ${ic_core.money(ic_sea.HIRE)} for the hiring fee." }
+            g.waters.sea.slips[dock].hire(key, g.trade.market.now / DAY)
+            "Welder hired."
+        },
+        YARDS_FIRE => {
+            if g.waters.sea.slips[dock].welders == 0 { return "" }
+            g.waters.sea.slips[dock].welders -= 1
+            "Welder let go."
+        },
+        YARDS_BUY => yards_buy(mut g, player, key, dock, act.a / 1000, act.b),
+        _ => "",
+    }
+}
+
+fn yards_buy(mut g: Game, player: u32, key: u64, dock: u64, part: i64, shown: i64) -> str needs { marrow.WorldRead } {
+    let .Some(ship) = g.waters.sea.slips[dock].ship else { return "Nothing to buy." }
+    let kind = (part % 100).to_u64()
+    if yard_part_no(g.waters.sea.slips[dock], kind) != part { return "Nothing to buy." }
+    // Parts that wait at the dock cost nothing and go first.
+    let sharers = yard_sharers(g, player, key, dock)
+    let _ = g.waters.sea.slips[dock].hand_in(g.waters.sea.hulls[ship], key, sharers, kind, 0)
+    let lacks = yard_lacks(g, dock)
+    let .Some(i) = lacks.find_index({ l => l.0 == kind }) else { return "The dock has enough of these." }
+    let (_row, item, left) = lacks[i].clone()
+    let price = g.trade.market.base(item) * left
+    if price <= 0 { return "Nothing to buy." }
+    if price > shown { return "The price is now ${ic_core.money(price)}. Press again." }
+    if !yard_pays(mut g, dock, key, price, "Ship parts: ${left}x ${g.trade.market.item_name(item)}") { return "You need ${ic_core.money(price)}." }
+    let _ = g.waters.sea.slips[dock].hand_in(g.waters.sea.hulls[ship], key, sharers, kind, left)
+    "Bought into the dock for ${ic_core.money(price)}."
+}
+
+/// Only for those with a yard, so that nobody else has it on the tablet.
+fn yards_app(g: Game, key: u64, mut out: Vec<App>) {
+    if !my_yards(g, key).is_empty() {
+        out.push(App { order: 44, label: "Shipyards", item: "indcomplex:$SHIP_BOARD", color: 0x155E75FF, badge: 0, view: View { area: .Sea, kind: YARDS_VIEW, anchored: false } })
+    }
+}

@@ -1,0 +1,310 @@
+namespace ic_people
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn purse(player: u64, money: i64) -> ic_market.Market needs { std.sys.Fs } {
+    let market = ic_market.Market.new(ic_market.Tables.load())
+    market.ensure_account(player, "", 0)
+    let _ = set_money(mut market, player, money)
+    market
+}
+
+priv fn set_money(mut market: ic_market.Market, player: u64, money: i64) -> i64 {
+    let index = market.acct.p_idx.lookup(player) ?? 0
+    market.acct.p_bal[index] = money
+    money
+}
+
+test "oracle every worker grade and movers' price matches the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let grades = oracle_table("staff_grade.tsv")
+        assert grades.len() == 66
+        for row in 0..grades.len() {
+            let units = std.num.parse_f64(grades.text(row, 0)) ?? -1.0
+            assert grade_for(tables, units, table_int(grades, row, 1)) == table_int(grades, row, 2)
+        }
+        let prices = oracle_table("staff_move_price.tsv")
+        assert prices.len() == 400
+        for row in 0..prices.len() {
+            let distance = std.num.parse_f64(prices.text(row, 3)) ?? -1.0
+            let quote = move_quote(table_int(prices, row, 0), table_int(prices, row, 1), table_int(prices, row, 2), distance)
+            assert quote.fee == table_int(prices, row, 4)
+            assert quote.seconds == table_int(prices, row, 5)
+        }
+    }
+}
+
+test "oracle workers train, take courses and lead as in the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let table = oracle_table("staff_training.tsv")
+        assert table.len() == 560
+        let market = purse(1, 0)
+        let training = Training.new()
+        for row in 0..table.len() {
+            if row % 40 == 0 { training = Training.new() }
+            let role = table.text(row, 1)
+            let op = table.text(row, 2)
+            let arg = table_int(table, row, 3)
+            let now = table_int(table, row, 5)
+            let before = set_money(mut market, 1, if table.text(row, 4) == "true" { 1000000 } else { 0 })
+            let result = ""
+            // The original tells a promotion through its progress feed, which a fake player does not get, so the
+            // file's chat column is empty and proves nothing about these two texts.
+            let was = training.grade(tables)
+            if !trainable(role) {
+                if op == "course" || op == "promote" { result = "That worker is not yours or not loaded." }
+            } else if op == "work" {
+                assert training.work(tables, arg, now) == (training.grade(tables) > was)
+            } else if op == "course" {
+                result = buy_course(tables, mut training, "Tess", mut market, 1, now, 0)
+            } else if op == "promote" {
+                result = promote(tables, mut training, "Tess", worker_wage(tables, role), mut market, 1, 0)
+            } else if op == "time" {
+                let due = training.course_end > 0 && now >= training.course_end
+                assert training.course_over(now) == due
+            }
+            assert result == table.text(row, 6)
+            if before > 0 { assert before - market.personal_balance(1) == table_int(table, row, 7) }
+            assert training.units == (std.num.parse_f64(table.text(row, 8)) ?? -1.0)
+            let grade = training.grade(tables)
+            assert grade == table_int(table, row, 9)
+            assert "${training.foreman}" == table.text(row, 10)
+            assert trip_items(grade) == table_int(table, row, 11)
+            assert round_items(grade) == table_int(table, row, 12)
+            assert worker_wage(tables, role) * wage_mult(training) == table_int(table, row, 13)
+        }
+    }
+}
+
+test "oracle office staff are hired, paid, warned and lost as in the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let table = oracle_table("staff_roster.tsv")
+        assert table.len() == 1800
+        let market = purse(1, 0)
+        let roster = Roster.new()
+        for row in 0..table.len() {
+            let run = table_int(table, row, 0)
+            if row % 60 == 0 {
+                roster = Roster.new()
+                roster.next_id = 1 + run * 5
+                let _ = set_money(mut market, 1, 0)
+            }
+            let at = roster.of(tables, 1, "")
+            let op = table.text(row, 1)
+            let .Some(kind) = STAFF.find_index({ s => staff_key(s) == table.text(row, 2) }) else { assert false; return }
+            let staff = STAFF[kind]
+            let amount = table_int(table, row, 3)
+            let day = table_int(table, row, 4)
+            let result = ""
+            let told: Vec<str> = []
+            if op == "money" {
+                market.add_personal(1, amount, "gift", 0)
+            } else if op == "hire" {
+                result = roster.hire(tables, at, mut market, 1, staff, day)
+            } else if op == "fire" {
+                result = roster.fire(at, market, 1, staff)
+            } else if op == "spend" {
+                result = "${roster.employers[at].spend(mut market, amount, "Parts", 0)}"
+            } else {
+                told = roster.wages(tables, at, mut market, day)
+            }
+            assert result == table.text(row, 5) || (result == "" && table.text(row, 5) == "null")
+            assert market.personal_balance(1) == table_int(table, row, 6)
+            assert roster.employers[at].room(0) == table_int(table, row, 7)
+            let people: Vec<str> = []
+            for hire in roster.employers[at].hires {
+                people.push("${hire.id},${hire.name(tables)},${staff_key(hire.staff)},${hire.last_day},"
+                    .concat("${hire.owed},${hire.warned}"))
+            }
+            assert join_pipe(people) == table.text(row, 8)
+            assert join_pipe(roster.employers[at].log) == table.text(row, 9)
+            assert join_pipe(told) == table.text(row, 10)
+        }
+    }
+}
+
+test "a company's staff listen to owner and partners, and work while one of them is online" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let market = purse(1, 1000000)
+        market.ensure_account(2, "", 0)
+        market.ensure_account(3, "", 0)
+        assert market.draft_biz(1, "Gear Works", 0, false, [ic_market.PartIn { u: 1, name: "Ann", share: 100 }], 0) == ""
+        assert market.sign_draft(1, market.biz.drafts[0].id.clone(), 0) == ""
+        let company = market.companies_of(1)[0]
+        market.biz.list[company].members.push(ic_market.Member { u: 2, role: 1, name: "Bo" })
+        market.biz.list[company].members.push(ic_market.Member { u: 3, role: 0, name: "Cy" })
+        market.biz.list[company].balance = 1000
+        let roster = Roster.new()
+        let at = roster.of(tables, 1, market.biz.list[company].id)
+        assert roster.hire(tables, at, mut market, 3, .Courier, 1) == "Only the owner or a partner can hire."
+        assert roster.hire(tables, at, mut market, 2, .Courier, 1) == ""
+        assert market.biz.list[company].balance == 650
+        assert roster.employers[at].boss(market, [3]) == 0
+        assert roster.employers[at].boss(market, [3, 2]) == 2
+        assert roster.employers[at].boss(market, [2, 1]) == 1
+        assert roster.of(tables, 1, "") != at
+    }
+}
+
+priv fn hand(id: u32, x: f64, foreman: bool) -> Hand {
+    let training = Training.new()
+    training.foreman = foreman
+    Hand { id: id, owner: 1, dim: 0, x: x, y: 64.0, z: 0.0, trainable: true, training: training }
+}
+
+test "a foreman leads six near workers, keeps them, and loses who walks off" {
+    provide { std.sys.SystemFs } {
+        let rules = Tables.load().staff_rules
+        let hands: Vec<Hand> = [hand(1, 0.0, true)]
+        for id in 2..=9u32 { hands.push(hand(id, id.to_f64(), false)) }
+        let stranger = hand(10, 1.0, false)
+        stranger.owner = 2
+        hands.push(stranger)
+        lead_sections(rules, mut hands, 1000)
+        let led: u64 = 0
+        for one in hands { if one.training.led(1000) { led += 1 } }
+        assert led == 6 && !hands[9].training.led(1000) && !hands[0].training.led(1000)
+        hands[1].x = 60.0
+        for now in 1020..1101i64 { if now % 20 == 0 { lead_sections(rules, mut hands, now) } }
+        assert !hands[1].training.led(1100)
+        led = 0
+        for one in hands { if one.training.led(1100) { led += 1 } }
+        assert led == 6
+    }
+}
+
+priv fn thing(key: str, kind: LoadKind, move cells: Vec<Block>, move refs: Vec<Block>, stay: str) -> Load {
+    Load { key: key.clone(), label: key.clone(), kind: kind, at: cells[0], cells: if kind == .Crew { [] } else { cells }, refs: refs,
+        stay: stay.clone(), group: 0 }
+}
+
+test "linked things move together, and a machine stays with a worker who stays" {
+    let mill = block(0, 5, 64, 5)
+    let chest = block(0, 7, 64, 5)
+    let saw = block(0, 9, 64, 9)
+    let loads: Vec<Load> = [
+        thing("mill", .Machine, [mill, block(0, 6, 64, 5)], [], ""),
+        thing("chest", .Storage, [chest], [], ""),
+        thing("saw", .Machine, [saw], [], ""),
+        thing("Tess", .Crew, [block(0, 5, 64, 6)], [mill, chest], ""),
+        thing("Omar", .Crew, [block(0, 9, 64, 8)], [saw], "belongs to someone else"),
+    ]
+    link_loads(mut loads)
+    let going = chosen_loads(loads, ["chest"])
+    assert going.len() == 3 && going[0].key == "mill" && going[2].key == "Tess"
+    assert loads[2].stay == "Omar (stays) works on it"
+    assert chosen_loads(loads, ["saw", "Omar"]).len() == 0
+}
+
+priv fn yard(at: Block) -> Ground {
+    if at.y < 80 { return .Firm }
+    // a wall through the middle of the lot
+    if at.x == 105 { .Other } else { .Free }
+}
+
+test "property: a workshop lands on free floor, nothing overlaps, and links stay whole" (seed: u64) {
+    let rng = ic_core.Rng.new(seed.to_i64())
+    let loads: Vec<Load> = []
+    for number in 0..5i32 {
+        let x = number * 3
+        let cells: Vec<Block> = [block(0, x, 64, 0)]
+        if rng.next_int(2) == 0 { cells.push(block(0, x + 1, 64, 0)) }
+        if rng.next_int(2) == 0 { cells.push(block(0, x, 65, 0)) }
+        let refs: Vec<Block> = if number > 0 && rng.next_int(3) == 0 { [block(0, x - 3, 64, 0)] } else { [] }
+        loads.push(thing("t$number", .Machine, cells, refs, ""))
+    }
+    let side = 4 + rng.next_int(12).to_i32()
+    let lot = Lot { dim: 0, x0: 100, z0: 100, x1: 100 + side, z1: 100 + side, floor: 80 }
+    let layout = lay_out(loads, block(0, 0, 64, 0), lot, yard)
+    let used: Vec<Block> = []
+    let down: u64 = 0
+    for index in 0..loads.len() {
+        let .Some(landing) = layout.landings[index] else { continue }
+        down += 1
+        for cell in loads[index].cells {
+            let at = landing.of(cell)
+            assert at.x >= 100 && at.x <= 100 + side && at.z >= 100 && at.z <= 100 + side && at.x != 105 && at.y >= 80
+            for other in used { assert !same_block(other, at) }
+            used.push(at)
+        }
+        for ref in loads[index].refs {
+            for other in 0..loads.len() {
+                if same_block(loads[other].at, ref) { assert layout.landings[other] is .Some(_) }
+            }
+        }
+    }
+    assert down == layout.down
+    if side >= 15 { assert down == 5 }
+}
+
+test "movers are paid when hired, refunded when cancelled, and block a sale" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let market = purse(1, 1000)
+        let roster = Roster.new()
+        let at = roster.of(tables, 1, "")
+        let movers = Movers.new()
+        let loads: Vec<Load> = [thing("chest", .Storage, [block(0, 0, 64, 0)], [], "")]
+        let ask = MoveRequest { hirer: 1, from_employer: at, to_employer: at, from_lot: 3, to_lot: 4, both_built: true,
+            distance: 100.0 }
+        assert movers.hire(roster, mut market, ask, loads, 0, 0) == ""
+        assert market.personal_balance(1) == 250 && movers.busy(3) == "Cancel your movers first." && movers.busy(5) == ""
+        assert movers.hire(roster, mut market, ask, loads, 0, 0) == "You already have movers waiting. One job at a time."
+        assert movers.due(60 * 20 - 1) is .None && movers.due(60 * 20) == .Some(0)
+        assert movers.cancel(roster, mut market, 1, 0) && !movers.cancel(roster, mut market, 1, 0)
+        assert market.personal_balance(1) == 1000 && movers.busy(3) == ""
+    }
+}
+
+test "a changed block ends the routes through it for whoever comes later" {
+    let walk = Walk.new()
+    walk.routes[0] = Route { goal: block(0, 9, 64, 0), len: 2, whole: true, users: 0, used_at: 5, made_at: 5 }
+    walk.points[0] = block(0, 0, 64, 0)
+    walk.points[1] = block(0, 9, 64, 0)
+    assert walk.join(block(0, 0, 64, 0), block(0, 9, 64, 0), 10) is .Some(_)
+    walk.block_changed(block(0, 4, 64, 0))
+    assert walk.join(block(0, 0, 64, 0), block(0, 9, 64, 0), 10) is .None
+}
+
+priv fn click(at: Block, holds: bool) -> Clicked { Clicked { at: at, machine: .None, holds_items: holds, name: "Chest" } }
+
+test "a worker is sent to pickup and delivery, says why they wait, and comes back from a save" {
+    let loader = worker_new(7, "hauler", "Tess")
+    loader.post = Post.new(5, block(0, 1, 64, 1))
+    let chest = block(0, 4, 64, 4)
+    let crate = block(0, 9, 64, 9)
+    assert loader.needs_route() && loader.walks_to(0) is .None
+    assert loader.assign(click(chest, false)) == "That block holds no items. Sneak + right-click a chest or machine."
+    assert loader.assign(click(chest, true)) == "Tess takes from the Chest at 4 64 4. Now sneak + right-click where to deliver."
+    assert loader.needs_route() && loader.assign(click(chest, true)).starts_with("That is the pickup.")
+    assert loader.assign(click(crate, true)) == "Tess moves stock from 4, 64, 4 to the Chest at 9 64 9."
+    assert loader.walks_to(0) is .Some(at) && same_block(at, chest)
+    let view = RouteView { source: .Fine, target: .Fine, source_text: "the Chest", target_text: "the Crate", anything: false,
+        fits: false, hand_text: "", distance: 2.0 }
+    assert loader.job_text(view, 0) == "Waiting: nothing to take at the pickup. From the Chest to the Crate."
+    view.anything = true
+    assert loader.job_text(view, 0).starts_with("Waiting: the delivery is full or does not take these items.")
+    view.fits = true
+    view.distance = 12.4
+    for _i in 0..9 { let _ = loader.no_way(true) }
+    assert loader.job_text(view, 0) == "Walking to the pickup (12 blocks away). From the Chest to the Crate."
+    assert !loader.no_way(true) && loader.job_text(view, 0).starts_with("Can't find a way to the pickup (12 blocks away).")
+    assert !loader.no_way(false) && loader.job_text(view, 0).starts_with("Walking")
+    view.target = .Gone
+    assert loader.job_text(view, 0).starts_with("Waiting: there is no chest or machine at the delivery (9, 64, 9) any more.")
+    loader.post.hand = .Some(Carried { item: 77, count: 12, meta: 3, from: chest })
+    assert loader.walks_to(0) is .Some(at) && same_block(at, crate)
+    assert loader.give_up(crate, "Crate", 100) == "Tess: Can't walk to the Crate at 9, 64, 9: clear a path to it."
+    assert loader.walks_to(6099) is .None && loader.walks_to(6100) is .Some(_)
+    provide { std.sys.SystemFs } {
+        let people = People.new(Tables.load())
+        people.workers.add(7, mut loader)
+        let back = reopened(saved(people))?
+        let post = back.workers.workers[0][0].post
+        assert post.id == 0 && post.source is .Some(from) && same_block(from, chest)
+        assert post.target is .Some(to) && same_block(to, crate) && same_block(post.hired_at, block(0, 1, 64, 1))
+        assert post.hand is .Some(hand) && hand.item == 77 && hand.count == 12 && hand.meta == 3 && same_block(hand.from, chest)
+    }
+}

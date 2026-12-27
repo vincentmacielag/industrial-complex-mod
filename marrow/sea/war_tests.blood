@@ -1,0 +1,190 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn class_named(f: Fleet, id: str) -> u64 { f.names.find_index({ n => n == id }) ?? 99 }
+
+test "gunners aim as high as in the original" {
+    let t = provide { std.sys.Host } { yard_rows("sea_aim.tsv") }
+    for row in 0..t.len() {
+        let rocket = t.int(row, 3) == 1
+        let up = elevation(t.num(row, 1), t.num(row, 2), if rocket { ROCKET_SPEED } else { SHELL_SPEED }, if rocket { ROCKET_FALLS } else { SHELL_FALLS })
+        if t.text(row, 4) == "NaN" { assert up != up } else { assert (up - t.num(row, 4)).abs() < 1.0e-9 }
+    }
+}
+
+test "a shell meets a hull where it does in the original" {
+    let t = provide { std.sys.Host } { yard_rows("sea_warhull.tsv") }
+    let f = Fleet.new(["ostrand"])
+    let struck: i64 = 0
+    for row in 0..t.len() {
+        f.ships = []
+        let _ = f.launch(class_named(f, t.text(row, 1)), "ostrand", 0.0, 0.0, 0.0, t.num(row, 2).to_f32())
+        let y = f.ships[0].y
+        let hit = f.hits(0, t.num(row, 3), y + t.num(row, 4), t.num(row, 5))
+        assert hit == (t.int(row, 6) == 1)
+        if hit { struck += 1 }
+    }
+    assert struck > 100 && struck < t.len().to_i64() - 100
+}
+
+test "a warship patrols, closes in and turns its broadside as in the original" {
+    let t = provide { std.sys.Host } { yard_rows("sea_warsail.tsv") }
+    let row: u64 = 0
+    // With the sums done as the original does them only the last bits differ, even after a minute.
+    let (worst, where) = (0.0f64, "")
+    while row < t.len() {
+        let (kind, class) = (t.int(row, 2), t.text(row, 1).to_owned())
+        let f = Fleet.new(["ostrand", "ironhaven"])
+        let c = class_named(f, class)
+        let x = if kind == 1 { -142.0 } else if kind == 2 { -12.0 } else { 0.0 }
+        let _ = f.launch(c, "ostrand", x, 200.0 + f.classes[c].draft, -32.0, (30 + 80 * kind).to_f32())
+        if kind > 0 { let _ = f.launch(class_named(f, "patrol"), "ironhaven", 8.0, 200.0 + f.classes[class_named(f, "patrol")].draft, 8.0, 0.0f32) }
+        for tick in 1i64..=1200 {
+            f.ships[0].load = [100; 6]
+            f.step(0, [], { a, b => a != b }, true)
+            if tick % 20 != 0 { continue }
+            let s = f.ships[0]
+            let off = std.f64.max((s.x - t.num(row, 4)).abs(), (s.z - t.num(row, 5)).abs())
+            if off > worst {
+                worst = off
+                where = "${t.text(row, 0)} $class $kind"
+            }
+            assert half_turn(s.yaw - t.num(row, 6).to_f32()).abs() < 1.0e-3f32
+            assert half_turn(s.aim_yaw - t.num(row, 9).to_f32()).abs() < 1.0e-3f32 && (s.aim_pitch - t.num(row, 10).to_f32()).abs() < 1.0e-3f32
+            row += 1
+        }
+    }
+    assert if worst < 1.0e-9 { "" } else { "$worst at $where" } == ""
+}
+
+test "two fleets at war fire at each other until one goes down, and only at those they may" {
+    let f = Fleet.new(["ostrand", "valemont", "verdant"])
+    let a = f.launch(class_named(f, "destroyer"), "ostrand", 0.0, 63.0, 0.0, 0.0f32)
+    let _ = f.launch(class_named(f, "patrol"), "valemont", 50.0, 63.0, 0.0, 180.0f32)
+    let _ = f.launch(class_named(f, "patrol"), "verdant", 60.0, 63.0, 60.0, 180.0f32)
+    let (fired, bullets, sunk, gone): (i64, i64, i64, i64) = (0, 0, 0, 0)
+    for now in 0i64..6000 {
+        for i in 0..f.ships.len() { f.step(i, [], { x, y => x != "verdant" && y != "verdant" }, true) }
+        let k: u64 = 0
+        while k < f.shells.len() {
+            // The sea lies at 63.
+            let met = f.meets(k, [], now)
+            if met || !f.shells[k].fly() || f.shells[k].y < 63.0 { let _ = f.shells.swap_remove(k) ?? break } else { k += 1 }
+        }
+        for b in f.bangs {
+            match b {
+                .Fired { .. } => { fired += 1 },
+                .Bullets { .. } => { bullets += 1 },
+                .Sinks { ship } => {
+                    sunk += 1
+                    assert f.nations[f.ships[ship].side.to_u64()] == "valemont" && f.ships[ship].sunk_by(now) == 0
+                },
+                .Gone { .. } => { gone += 1 },
+                _ => {},
+            }
+        }
+        f.bangs.clear()
+        if gone > 0 { break }
+    }
+    assert fired > 3 && bullets > 0 && sunk == 1 && gone == 1
+    // Nobody touched the third, and nobody is left to fire at.
+    assert f.ships[2].hp == 70.0 && f.ships[0].id == a
+    for _t in 0..60 { f.step(0, [], { x, y => x != "verdant" && y != "verdant" }, true) }
+    assert f.ships[0].aim == .Nobody
+}
+
+test "a player is left alone until they hurt a ship, and then for ten minutes" {
+    let f = Fleet.new(["ostrand"])
+    let _ = f.launch(class_named(f, "corvette"), "ostrand", 0.0, 63.0, 0.0, 0.0f32)
+    let me = Mark { who: 7, x: 40.0, y: 63.0, z: 0.0, tall: 1.8, vx: 0.0, vz: 0.0 }
+    for _t in 0..200 { f.step(0, [me], { _a, _b => true }, true) }
+    assert f.ships[0].aim == .Nobody && f.bangs.is_empty()
+    // Their shell: from no side, so it meets any ship but the one it left.
+    f.fire(false, (0.0, 66.0, f.ships[0].z), (0.1, 0.0, 0.0), NO_SIDE, 0, 7)
+    f.shells[0].x = f.ships[0].x
+    assert f.meets(0, [], 1000) && f.ships[0].hp == 160.0 - 48.0 && f.resents(7, 0, 1000) && f.resents(7, 0, 12999) && !f.resents(7, 0, 13000) && !f.resents(8, 0, 1000)
+    f.bangs.clear()
+    let hated = Mark { hated_by: 1, ..me }
+    for _t in 0..400 { f.step(0, [hated], { _a, _b => true }, true) }
+    assert f.ships[0].aim == .Mark { who: 7 } && f.bangs.any({ b => b is .Struck { who: 7, bullet: true, .. } })
+    f.damage(0, 500.0, 7, 2000)
+    assert f.ships[0].sunk_by(2100) == 7 && f.ships[0].sunk_by(3300) == 0
+}
+
+test "the hit boxes cover a ship from stern to bow and turn with it" {
+    let f = Fleet.new(["ostrand"])
+    // Ten slices of hull or fewer, the houses, and every gun and launcher.
+    for (id, boxes) in [("patrol", 6u64), ("corvette", 14), ("frigate", 16), ("destroyer", 19)] {
+        f.ships = []
+        let _ = f.launch(class_named(f, id), "ostrand", 100.0, 63.0, 50.0, 0.0f32)
+        let (c, y) = (f.classes[f.ships[0].class], f.ships[0].y)
+        assert f.box_count(0) == boxes
+        let (first, last) = (f.box(0, 0), f.box(0, if id == "patrol" { 4 } else { 9 }))
+        assert (first.0[2] - (50.0 - c.long / 2.0)).abs() < 1.0e-6 && (last.1[2] - (50.0 + c.long / 2.0)).abs() < 1.0e-6 && first.0[1] == y
+        for n in 0..boxes {
+            let (min, max) = f.box(0, n)
+            assert min[0] < max[0] && min[1] < max[1] && min[2] < max[2] && (max[0] - 100.0) <= c.half
+        }
+        f.ships[0].yaw = 90.0f32
+        // With the bow to the west the stern lies in the east. A quarter turn as a float is 4.4e-8 too long, so 55 blocks out it is off by 2.4e-6.
+        let (min, max) = f.box(0, 0)
+        assert (max[0] - (100.0 + c.long / 2.0)).abs() < 1.0e-5 && (min[2] + max[2] - 100.0).abs() < 1.0e-5
+    }
+}
+
+test "land ahead turns a ship away whatever it was about" {
+    let f = Fleet.new(["ostrand"])
+    let _ = f.launch(class_named(f, "patrol"), "ostrand", 0.0, 63.0, 0.0, 0.0f32)
+    for _t in 0..100 { f.step(0, [], { _a, _b => false }, true) }
+    assert f.ships[0].yaw.abs() < 1.0f32 && f.ships[0].z > 5.0
+    f.ships[0].shore = .Some(90.0f32)
+    for _t in 0..40 { f.step(0, [], { _a, _b => false }, true) }
+    assert f.ships[0].yaw > 60.0f32
+}
+
+test "a battle has two to four ships a side and never more than there is room for" {
+    let f = Fleet.new(["ironhaven", "valemont"])
+    for _k in 0..40 {
+        let all = f.muster("ironhaven", "valemont", 1000, 500, 80, 12)
+        let first = all.filter { s => s.1 == "ironhaven" }.len()
+        assert first >= 2 && first <= 4 && all.len() - first >= 2 && all.len() - first <= 4
+        for s in all { assert (s.1 != "ironhaven" || f.names[s.0] != "patrol") && (s.2 < 1000) == (s.1 == "ironhaven") && (s.3 - 500).abs() < 40 }
+        assert f.muster("ironhaven", "valemont", 0, 0, 80, 3).len() == 3
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady(mut f: Fleet, marks: Vec<Mark>, ticks: u64) {
+    for _t in 0..ticks { for i in 0..f.ships.len() { f.step(i, marks, { _a, _b => false }, true) } }
+}
+
+test "ships on patrol allocate nothing" {
+    let f = Fleet.new(["ostrand", "valemont"])
+    for i in 0..12 { let _ = f.launch(i % 4, if i % 2 == 0 { "ostrand" } else { "valemont" }, i.to_f64() * 50.0, 63.0, 0.0, 0.0f32) }
+    steady(mut f, [], 200)
+    assert f.ships.len() == 12
+}
+
+test "every weapon of a warship turns by itself: to the target five degrees a tick, and back to its rest" {
+    let f = Fleet.new(["ostrand"])
+    let _ = f.launch(class_named(f, "destroyer"), "ostrand", 0.0, 63.0, 0.0, 0.0f32)
+    assert f.weapon(0, 5) is .Some(_) && f.weapon(0, 6) is .None
+    for _t in 0..60 { f.step(0, [], { _a, _b => true }, true) }
+    let .Some(aft) = f.weapon(0, 2) else { assert false; return }
+    let .Some(rockets) = f.weapon(0, 3) else { assert false; return }
+    // At rest the aft gun and the rockets look astern, the rockets up.
+    assert aft.twin && aft.yaw.abs() == 180.0f32 && aft.up == 0.0f32 && !aft.fires && rockets.arm == .Rocket && rockets.up == 40.0f32
+    let foe = Mark { who: 7, x: 90.0, y: 63.0, z: 0.0, tall: 1.8, vx: 0.0, vz: 0.0, hated_by: 1 }
+    let flashed = false
+    let was = aft.yaw
+    for _t in 0..300 {
+        f.step(0, [foe], { _a, _b => true }, true)
+        let .Some(now) = f.weapon(0, 2) else { assert false; return }
+        assert half_turn(now.yaw - was).abs() <= 5.001f32
+        was = now.yaw
+        if now.fires { flashed = true }
+    }
+    // It lifts its barrels to reach that far, and points where the ship aims.
+    let .Some(aimed) = f.weapon(0, 2) else { assert false; return }
+    let .Some(mg) = f.weapon(0, 4) else { assert false; return }
+    assert flashed && aimed.up > 0.0f32 && half_turn(aimed.yaw - (f.ships[0].aim_yaw - f.ships[0].yaw)).abs() < 5.0f32 && mg.up == 0.0f32
+}

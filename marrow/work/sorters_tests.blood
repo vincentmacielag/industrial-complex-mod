@@ -1,0 +1,108 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Only our own stores: no chest of the game takes or gives anything.
+layer Shelves.Shut: Shelves {
+    fn put(_at: Pos, _pile: Pile, _simulate: bool) -> u32 { 0 }
+    fn take(_at: Pos, _pile: Pile) -> u32 { 0 }
+}
+
+fn so_chests(w: Work, halls: Vec<u64>, feeds: Vec<bool>) -> Vec<SortChest> {
+    let out: Vec<SortChest> = []
+    for i in 0..halls.len() {
+        let c = Cell { role: .Store, idx: i }
+        let piles: Vec<Pile> = []
+        for n in 0..w.slot_count(c) {
+            let st = w.slot(c, n)
+            if !st.is_empty() { piles.push(Pile { bits: w.t.items.hashes[st.id.to_u64()], meta: 0, count: st.count, stack: st, slot: n }) }
+        }
+        out.push(SortChest { at: w.place_of(c).pos, store: .Some(c), hall: halls[i], piles: piles, feeds: feeds[i], holds: false })
+    }
+    out
+}
+
+fn so_round(mut w: Work, halls: Vec<Hall>, mut chests: Vec<SortChest>, made: Vec<bool>, crew: u64, from: u64) -> SortRound needs { Shelves } {
+    let run = w.sort_goods(halls, mut chests, made, [], crew, from)
+    w.sort_tidy(halls, mut chests, crew, from, move run)
+}
+
+fn so_count(w: Work, store: u64, item: str) -> i64 {
+    let n: i64 = 0
+    for st in w.containers[store].items { if !st.is_empty() && st.id == w.t.item(item) { n += st.count.to_i64() } }
+    n
+}
+
+test "sorters: stock goes to the machines, parts to the warehouse, and the same things lie together" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(3)
+        // a workshop with a lathe that is fed from bin 0, a bin 1 beside it, and bins 2 and 3 in the warehouse
+        for x in 0i64..4 { let _ = stand(mut w, "part_bin", pos(x * 4, 64, 0), 0) }
+        let lathe = stand(mut w, "manual_lathe", pos(40, 64, 0), 0)
+        w.machines[lathe].job = w.t.job("shaft") + 1
+        let made = w.t.made()
+        assert made[w.t.item("shaft").to_u64()] && !made[w.t.item("steel_ingot").to_u64()]
+        w.containers[2].items[0] = Stack.of(w.t.item("steel_ingot"), 60)
+        w.containers[2].items[5] = Stack.of(w.t.item("carbide_insert"), 3)
+        w.containers[1].items[0] = Stack.of(w.t.item("shaft"), 5)
+        w.containers[3].items[0] = Stack.of(w.t.item("shaft"), 2)
+        provide { Shelves.Shut } {
+            let halls: Vec<Hall> = [w.hall("Workshop", "", false, false, [lathe]), w.hall("Warehouse", "", true, false, [])]
+            let chests = so_chests(w, [0, 0, 1, 1], [true, false, false, false])
+            let round = so_round(mut w, halls, mut chests, made, 1, 0)
+            // steel for eight runs, one insert, and the finished shafts where shafts lie already
+            assert so_count(w, 0, "steel_ingot") == 8 && so_count(w, 2, "steel_ingot") == 52
+            assert so_count(w, 0, "carbide_insert") == 1 && so_count(w, 2, "carbide_insert") == 2
+            assert so_count(w, 1, "shaft") == 0 && so_count(w, 3, "shaft") == 7
+            assert round.said == "Carried 5 ${w.t.items.name(w.t.item("shaft"))} from Workshop to the warehouse." && round.went.len() == 3
+
+            // the next round finds nothing to do
+            chests = so_chests(w, [0, 0, 1, 1], [true, false, false, false])
+            assert so_round(mut w, halls, mut chests, made, 1, 0).said == "Nothing to sort: everything is where it belongs."
+
+            // a building that keeps to itself gets nothing from another company's warehouse
+            w.containers[0].items[0] = Stack.empty()
+            let apart: Vec<Hall> = [w.hall("Workshop", "acme", false, true, [lathe]), w.hall("Warehouse", "", true, false, [])]
+            chests = so_chests(w, [0, 0, 1, 1], [true, false, false, false])
+            let _ = so_round(mut w, apart, mut chests, made, 1, 0)
+            assert so_count(w, 0, "steel_ingot") == 0
+
+            // eight stacks a round for one sorter; part stacks are joined and go where most of them lie
+            for i in 0..12u64 { w.containers[3].items[i] = Stack.of(w.t.item("steel_ingot"), 1) }
+            w.containers[3].items[12] = Stack.of(w.t.item("shaft"), 7)
+            let total = so_count(w, 2, "steel_ingot") + so_count(w, 3, "steel_ingot")
+            for _i in 0..3 {
+                chests = so_chests(w, [0, 0, 1, 1], [true, false, false, false])
+                let _ = so_round(mut w, apart, mut chests, made, 1, 0)
+            }
+            assert so_count(w, 3, "steel_ingot") == 0 && so_count(w, 2, "steel_ingot") == total
+            chests = []
+            assert so_round(mut w, [], mut chests, made, 1, 0).said.starts_with("Waiting: there is no finished facility")
+        }
+    }
+}
+test "sorters: a chest that ships goods out gets what it sent before, gives nothing back, and stays as it is" {
+    provide { std.sys.SystemFs } {
+        let w = new_work(3)
+        // bin 0 in the workshop, bins 1 and 2 in the warehouse, of which 1 ships out
+        for x in 0i64..3 { let _ = stand(mut w, "part_bin", pos(x * 4 - 8, 64, -3), 0) }
+        let lathe = stand(mut w, "manual_lathe", pos(40, 64, 0), 0)
+        w.machines[lathe].job = w.t.job("shaft") + 1
+        let made = w.t.made()
+        w.containers[0].items[0] = Stack.of(w.t.item("shaft"), 5)
+        w.containers[1].items[0] = Stack.of(w.t.item("steel_ingot"), 30)
+        w.containers[2].items[0] = Stack.of(w.t.item("shaft"), 9)
+        provide { Shelves.Shut } {
+            let halls: Vec<Hall> = [w.hall("Workshop", "", false, false, [lathe]), w.hall("Warehouse", "", true, false, [])]
+            let shafts = w.t.items.hashes[w.t.item("shaft").to_u64()]
+            for sent in [true, false] {
+                let chests = so_chests(w, [0, 1, 1], [true, false, false])
+                chests[1].ship = true
+                let run = w.sort_goods(halls, mut chests, made, if sent { [shafts] } else { [] }, 1, 0)
+                let _ = w.sort_tidy(halls, mut chests, 1, 0, move run)
+                // the lathe wants steel, but not out of that chest
+                assert so_count(w, 1, "steel_ingot") == 30 && so_count(w, 0, "steel_ingot") == 0 && so_count(w, 0, "shaft") == 0
+                assert so_count(w, 1, "shaft") == 5 && so_count(w, 2, "shaft") == (if sent { 9 } else { 14 })
+                w.containers[0].items[0] = Stack.of(w.t.item("shaft"), 5)
+            }
+        }
+    }
+}

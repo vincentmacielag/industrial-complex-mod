@@ -1,0 +1,274 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Fire, gas, water and sparks of a flight, all worked out from its record and the tick, so they are the same live, late and in
+// a replay (`Effects.java`, `BigFx.java`). Flames, the trail and the cloud at the ground come from the models themselves.
+
+/// A soft round puff: `size` is half as wide as it is. `hot` ones shine by themselves.
+@derive(Copy)
+pub struct Fog { pub x: f64, pub y: f64, pub z: f64, pub size: f64, pub rgba: u32, pub hot: bool }
+
+const HULL: f64 = 2.5
+/// Height and width of the outlines of a ship's flaps, in pixels.
+const AFT_FLAP: [(f64, f64); 4] = [(14.0, 24.0), (50.0, 36.0), (96.0, 35.0), (152.0, 18.0)]
+const FORE_FLAP: [(f64, f64); 4] = [(366.0, 22.0), (384.0, 27.0), (410.0, 24.0), (452.0, 9.0)]
+const FULL_TURN: f64 = 6.283185307179586
+
+/// A steady "random" number from 0 to 1 for `n`.
+@overflow(wrap)
+priv fn steady(n: i64) -> f64 {
+    let h = n.to_u64() * 0x9E37_79B9_7F4A_7C15u64
+    h = (h ^ (h >> 29)) * 0xBF58_476D_1CE4_E5B9u64
+    h = h ^ (h >> 32)
+    (h >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn part_of_one(x: f64) -> f64 { x - std.f64.floor(x) }
+priv fn unit(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }
+
+priv fn fog(mut out: Vec<Fog>, at: [f64; 3], size: f64, strength: f64, rgb: u32, hot: bool) {
+    let a = std.f64.clamp(strength, 0.0, 255.0).to_u32()
+    if a >= 3 && size > 0.0 { out.push(Fog { x: at[0], y: at[1], z: at[2], size: size, rgba: (rgb << 8) | a, hot: hot }) }
+}
+
+/// A point of a body, from its engine end in its own frame, in the world.
+pub fn Pose.point(q: Pose, x: f64, y: f64, z: f64) -> [f64; 3] {
+    let v = q.turned([x, y, z])
+    [q.x + v[0], q.y + v[1], q.z + v[2]]
+}
+
+priv fn mixed(a: u32, b: u32, k: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8u32, 0u32] {
+        let (x, y) = (((a >> shift) & 255).to_f64(), ((b >> shift) & 255).to_f64())
+        out |= (x + (y - x) * k).to_u32() << shift
+    }
+    out
+}
+
+/// The tick of an event on the flight as far as it is known.
+pub fn Flight.tick_of(flight: Flight, catalog: Catalog, name: str) -> Option<f64> {
+    for moment in flight.timeline { if catalog.events[moment.event].name == name { return .Some(moment.tick.to_f64()) } }
+    .None
+}
+
+/// Everything soft that hangs around a flight at a tick.
+pub fn Flight.effects(flight: Flight, catalog: Catalog, tick: f64) -> Vec<Fog> {
+    let out: Vec<Fog> = []
+    if flight.never_lit() { return out }
+    if flight.plan is .Ascent { flight.deluge(tick, mut out) }
+    if tick < 0.0 { return out }
+    for body in 0..flight.bodies() { flight.body_effects(catalog, body, tick, mut out) }
+    if flight.plan is .Ascent && flight.tick_of(catalog, "hot_staging") is .Some(hot) { flight.staging(catalog, tick - hot, tick, mut out) }
+    if flight.big() && flight.tick_of(catalog, "catch") is .Some(caught) { flight.sparks(catalog, caught, tick, mut out) }
+    if flight.plan is .Return { flight.plasma(catalog, tick, mut out) }
+    for name in ["booster_lost", "ascent_fail", "ship_lost"] {
+        if flight.tick_of(catalog, name) is .Some(at) { flight.blast(catalog, at, tick - at, name == "booster_lost", mut out) }
+    }
+    out
+}
+
+/// Glow and flash of burning engines, the wind an entry burn fires into, gas jets of what swings round, and the ring of
+/// vapour around what falls back through the speed of sound.
+priv fn Flight.body_effects(flight: Flight, catalog: Catalog, body: u64, tick: f64, mut out: Vec<Fog>) {
+    let q = flight.pose(catalog, body, tick)
+    if !q.visible { return }
+    let model = flight.model(catalog, body)
+    let big = flight.big()
+    let at = [q.x, q.y, q.z]
+    if q.lit != 0 {
+        let small = model == "cricket"
+        let thin = if small { unit(q.height / 220.0) } else { unit((q.height - 8000.0) / 55_000.0) }
+        let power = 1.0
+        let relit = false
+        for back in [2.0f64, 6.0, 12.0, 20.0, 30.0] {
+            if flight.pose(catalog, body, tick - back).lit != 0 { continue }
+            power = back / 30.0
+            relit = back <= 6.0
+            break
+        }
+        if big { fog(mut out, [at[0], at[1] - 2.5, at[2]], (if model == "argosy_ship" { 4.0 } else { 6.0 }) * power * (1.0 + thin), 75.0 - 45.0 * thin, 0xFFA868, true) }
+        else if model != "heron_upper" {
+            if relit { fog(mut out, [at[0], at[1] - 0.5, at[2]], if small { 2.5 } else { 4.5 }, 210.0 * (1.0 - power * 3.0), 0xFFF2C8, true) }
+            fog(mut out, [at[0], at[1] - 1.2, at[2]], (if small { 2.2 } else { 3.5 }) * power * (1.0 + 2.0 * thin), 70.0 - 40.0 * thin, 0xFF9C38, true)
+        }
+        if !big && q.speed > 700.0 && q.height > 15_000.0 && q.y < flight.pose(catalog, body, tick - 1.0).y {
+            for k in 0..4i64 {
+                let n = k + std.f64.floor(tick).to_i64()
+                fog(mut out, [at[0] + (steady(n) - 0.5) * 1.5, at[1] - 1.5 - k.to_f64(), at[2] + (steady(n + 9) - 0.5) * 1.5], 3.5 + k.to_f64(), 90.0 - 18.0 * k.to_f64(), 0xFF6A20, true)
+            }
+        }
+    } else if q.height > 1000.0 && std.f32.abs(q.pitch - flight.pose(catalog, body, tick - 4.0).pitch) > 0.6 {
+        let top = match model {
+            "heron_booster" => 24.0,
+            "heron_stack" => 37.0,
+            "heron_upper" => 5.0,
+            _ => if big { tall(model) - 7.0 } else { 4.0 },
+        }
+        let burst = part_of_one(tick / 6.0)
+        for k in 1..5i64 {
+            let far = k.to_f64()
+            fog(mut out, q.point((if big { 2.6 } else { 1.0 }) + far * 0.8 + burst, top, 0.0), 0.35 + far * (if big { 0.35 } else { 0.22 }), 150.0 - 28.0 * far, 0xF4F8FF, true)
+        }
+    }
+    if big && q.height <= 20_000.0 && q.speed >= 310.0 && q.speed <= 380.0 && flight.pose(catalog, body, tick - 4.0).speed > q.speed {
+        let k = 1.0 - std.f64.abs(q.speed - 345.0) / 35.0
+        for j in 0..24i64 {
+            let (sin, cos) = ic_core.sin_cos(FULL_TURN * j.to_f64() / 24.0)
+            fog(mut out, [q.x + cos * 4.6, q.y + tall(model) * 0.55 + steady(j) - 0.5, q.z + sin * 4.6], 1.4, 130.0 * k, 0xF4F8FF, true)
+        }
+    }
+}
+
+/// The deck sprays water from just before ignition until the rocket is well clear, and steam rolls far out from it.
+priv fn Flight.deluge(flight: Flight, tick: f64, mut out: Vec<Fog>) {
+    let (x, y, z) = (flight.mount.x.to_f64() + 0.5, flight.mount.y.to_f64(), flight.mount.z.to_f64() + 0.5)
+    if tick >= -80.0 && tick <= 200.0 {
+        let on = unit(std.f64.min((tick + 80.0) / 40.0, (200.0 - tick) / 60.0))
+        for k in 0..90i64 {
+            let (sin, cos) = ic_core.sin_cos(steady(k) * FULL_TURN)
+            let life = part_of_one((tick + 4000.0) * (0.03 + 0.02 * steady(k + 1)) + steady(k + 2))
+            let far = 2.2 + life * (2.0 + 6.0 * steady(k + 3))
+            let up = 4.2 + life * (3.0 + 3.0 * steady(k + 4)) - life * life * 9.0
+            fog(mut out, [x + cos * far, y + std.f64.max(0.3, up), z + sin * far], 0.3 + life * 0.9, 170.0 * on * (1.0 - life * 0.7), 0xD6ECFF, false)
+        }
+    }
+    if tick >= 0.0 && tick <= 800.0 {
+        let fade = unit(std.f64.min(tick / 30.0, (800.0 - tick) / 380.0))
+        for k in 0..60i64 {
+            let (sin, cos) = ic_core.sin_cos(steady(k + 500) * FULL_TURN)
+            let wave = part_of_one(tick * (0.006 + 0.004 * steady(k + 501)) + steady(k + 502))
+            if tick < 60.0 && wave > tick / 60.0 { continue }
+            let far = 4.0 + ic_core.sqrt(wave) * (14.0 + 26.0 * steady(k + 503))
+            let glows = tick < 200.0 && wave < 0.12
+            fog(mut out, [x + cos * far, y + 0.6 + wave * wave * 16.0 * steady(k + 504), z + sin * far], 2.2 + wave * 6.5, 170.0 * fade * (1.0 - wave * 0.85),
+                if glows { 0xFFD8B0 } else if k % 3 == 0 { 0xC9C5BE } else { 0xEBE9E6 }, glows)
+        }
+    }
+}
+
+/// The ship lights while still on the booster: a white core, tongues of fire out of the slots of the ring, bent back down
+/// along the booster, and a cloud that stays where the two parted.
+priv fn Flight.staging(flight: Flight, catalog: Catalog, age: f64, tick: f64, mut out: Vec<Fog>) {
+    if age < 0.0 || age >= 90.0 { return }
+    let ring = BOOSTER_LENGTH - 0.9
+    if age < 50.0 {
+        let q = flight.pose(catalog, 0, tick)
+        if !q.visible { q = flight.pose(catalog, 1, tick) }
+        let fade = std.f64.min(1.0, (50.0 - age) / 20.0)
+        let grow = std.f64.min(1.0, age / 8.0)
+        for k in 0..8i64 {
+            let (sin, cos) = ic_core.sin_cos(FULL_TURN * k.to_f64() / 8.0)
+            fog(mut out, q.point(sin * 2.4, ring, cos * 2.4), 1.7, 190.0 * fade, 0xFFF0C8, true)
+        }
+        for k in 0..11i64 {
+            let (sin, cos) = ic_core.sin_cos(FULL_TURN * (k.to_f64() + 0.5 * steady(k + 710)) / 11.0)
+            let flick = 0.75 + 0.25 * steady(k + 700 + std.f64.floor(age / 3.0).to_i64() * 97)
+            let long = (2.4 + 2.2 * steady(k + 701)) * grow * flick + 0.4
+            let drop = (3.5 + 4.0 * steady(k + 702)) * grow * flick
+            for n in 0..7i64 {
+                let u = n.to_f64() / 7.0
+                let far = 2.5 + ic_core.sin(u * 1.5707963267948966) * long
+                fog(mut out, q.point(sin * far, ring - u * u * drop + ic_core.sin(u * 3.0) * 0.4, cos * far), 1.35 * (0.5 + 1.3 * u) * (1.0 - 0.6 * u * u), 190.0 * fade * (1.0 - u),
+                    if u < 0.2 { 0xFFF4C8 } else if u < 0.45 { 0xFFA838 } else if u < 0.7 { 0xF06820 } else { 0x903820 }, true)
+            }
+        }
+    }
+    let q = flight.pose(catalog, 1, tick - std.f64.min(age, 40.0) * 0.2)
+    for k in 0..34i64 {
+        let (sin, cos) = ic_core.sin_cos(FULL_TURN * steady(k + 1200))
+        let far = 2.6 + ic_core.sqrt(age) * (0.2 + 0.35 * steady(k + 1201))
+        let fire = age < 10.0 && k % 3 == 0
+        fog(mut out, q.point(cos * far, BOOSTER_LENGTH - 1.0 + (steady(k + 1202) - 0.7) * (2.0 + age * 0.12), sin * far), 1.3 + ic_core.sqrt(age) * 0.36 + steady(k + 1203),
+            70.0 * (1.0 - age / 90.0) * std.f64.min(1.0, age / 5.0), if fire { 0xFFC890 } else if k % 2 == 0 { 0xE4E0DA } else { 0xB8B4B0 }, fire)
+    }
+}
+
+/// Sparks where the tower's arms take the catch pins.
+priv fn Flight.sparks(flight: Flight, catalog: Catalog, caught: f64, tick: f64, mut out: Vec<Fog>) {
+    let age = tick - caught + 4.0
+    if age < 0.0 || age >= 34.0 { return }
+    let back = flight.plan is .Return
+    let q = flight.pose(catalog, if back { 0 } else { 1 }, caught)
+    let pin = if back { SHIP_PIN } else { BOOSTER_PIN }
+    let (sin, cos) = ic_core.sin_cos(-q.yaw.to_f64() / DEGREES)
+    for side in [-1.0f64, 1.0f64] {
+        for k in 0..9i64 {
+            fog(mut out, [q.x + side * 2.8 * cos + (steady(k + 900) - 0.5) * age * 0.35, q.y + pin + steady(k + 901) * 0.4 * age * 0.35 - age * age * 0.004,
+                q.z - side * 2.8 * sin + (steady(k + 902) - 0.5) * age * 0.35], 0.14, 255.0 * (1.0 - age / 34.0), 0xFFD060, true)
+        }
+    }
+}
+
+/// How hard the air burns on a returning ship, from 0 to 1.
+pub fn Flight.entry_heat(flight: Flight, catalog: Catalog, tick: f64) -> f64 {
+    if !(flight.plan is .Return) { return 0.0 }
+    let .Some(entry) = flight.tick_of(catalog, "entry") else { return 0.0 }
+    let through = flight.tick_of(catalog, "entry_end")
+    let .Some(end) = (if through is .Some(_) { through } else { flight.tick_of(catalog, "ship_lost") }) else { return 0.0 }
+    if tick < entry || tick >= end { return 0.0 }
+    unit(std.f64.min((tick - entry) / 120.0, (end - tick) / 160.0 + (if through is .None { 1.0 } else { 0.0 })))
+}
+
+/// How wide a ship is at a height, from its axis.
+priv fn hull_at(y: f64) -> f64 {
+    if y <= 20.0 { return HULL }
+    let t = unit((y - 20.0) / 10.0)
+    std.f64.max(0.1, HULL * ic_core.pow(1.0 - t * t, 0.62))
+}
+
+/// The air burns on the belly: a skin that is white in the middle and red at the sides, the bow shock before it, a rim along
+/// the flaps, and wisps that leave the sides and the flap tips.
+priv fn Flight.plasma(flight: Flight, catalog: Catalog, tick: f64, mut out: Vec<Fog>) {
+    let power = flight.entry_heat(catalog, tick)
+    let q = flight.pose(catalog, 0, tick)
+    if power <= 0.01 || !q.visible { return }
+    for row in 0..12i64 {
+        let y = 1.0 + 2.5 * row.to_f64()
+        let ends = std.f64.min(1.0, std.f64.min((y + 0.5) / 2.5, (31.0 - y) / 2.0))
+        let flick = 0.88 + 0.12 * ic_core.sin(tick * 0.8 - y * 0.9)
+        for col in 0..5i64 {
+            let turn = (col.to_f64() - 2.0) * 0.6
+            let side = ic_core.cos(turn * 0.95)
+            let (sin, cos) = ic_core.sin_cos(turn)
+            fog(mut out, q.point(sin * (hull_at(y) + 0.3), y, cos * (hull_at(y) + 0.3)), 1.7, 95.0 * power * side * ends * flick, mixed(0xFF5820, 0xFFE4B0, side * side), true)
+        }
+        fog(mut out, q.point(0.0, y, hull_at(y) + 1.2), 1.2, 110.0 * power * ends * flick, 0xFFF0C8, true)
+    }
+    let fold = (1.0 - unit(q.flaps.to_f64())) * 68.0 / DEGREES
+    let (fold_sin, fold_cos) = ic_core.sin_cos(fold)
+    for side in [-1.0f64, 1.0f64] {
+        for outline in [AFT_FLAP, FORE_FLAP] {
+            for (up, wide) in outline {
+                fog(mut out, q.point(side * (hull_at(up / 16.0) * 16.0 - 1.2 + wide * fold_cos) / 16.0, up / 16.0, (2.6 * fold_cos - wide * fold_sin) / 16.0), 0.75, 170.0 * power, 0xFFC880, true)
+            }
+        }
+        for k in 0..5i64 {
+            let y = [3.0f64, 12.5, 22.0, 4.5, 24.5][k.to_u64()]
+            let x = hull_at(y) * 0.98
+            if k >= 3 { x = hull_at(y) + (if k == 3 { 2.9 } else { 1.5 }) * fold_cos }
+            let long = (if k >= 3 { 4.2 } else { 3.2 }) * (0.8 + 0.2 * ic_core.sin(tick * 0.6 + k.to_f64() * 2.1 + side))
+            for n in 0..6i64 {
+                let u = n.to_f64() / 6.0
+                fog(mut out, q.point(side * (x + u * long * 0.75) + ic_core.sin(tick * 0.5 + k.to_f64() - u * 5.0) * u * 0.25, y - u * 1.2, 0.3 - u * long * 0.55), 0.55 + 1.1 * u,
+                    105.0 * power * (1.0 - u) * std.f64.min(1.0, 0.35 + u * 3.0), if u < 0.3 { 0xFFC880 } else if u < 0.65 { 0xFF7040 } else { 0xB03878 }, true)
+            }
+        }
+    }
+}
+
+/// A lost booster or a broken rocket: a fireball and smoke, for fifteen seconds. Nothing in the world is touched.
+priv fn Flight.blast(flight: Flight, catalog: Catalog, at: f64, age: f64, booster: bool, mut out: Vec<Fog>) {
+    if age < 0.0 || age > 300.0 { return }
+    let body: u64 = 0
+    if booster { for i in 1..flight.bodies() { if flight.model(catalog, i).ends_with("_booster") { body = i } } }
+    let q = flight.pose(catalog, body, at - 1.0)
+    let big = flight.big()
+    for k in 0..26i64 {
+        let way = [steady(k) - 0.5, steady(k + 40) - 0.2, steady(k + 80) - 0.5]
+        let long = std.f64.max(0.001, ic_core.hypot(ic_core.hypot(way[0], way[1]), way[2]))
+        let far = ic_core.sqrt(std.f64.min(1.0, age / 30.0)) * (3.0 + 9.0 * steady(k + 120)) * (if big { 2.2 } else { 1.0 }) / long
+        let (x, y, z) = (q.x + way[0] * far, q.y + 2.0 + way[1] * far + age * 0.04 * steady(k + 160), q.z + way[2] * far)
+        fog(mut out, [x, y + 1.0, z], 1.5 + age * 0.025, 150.0 * std.f64.min(1.0, age / 20.0) * (1.0 - age / 300.0), 0x4A4540, false)
+        if age < 60.0 { fog(mut out, [x, y, z], (if big { 5.0 } else { 2.0 }) + age * 0.06, 230.0 * (1.0 - age / 60.0), if k % 3 == 0 { 0xFFE080 } else { 0xFF6A10 }, true) }
+    }
+}

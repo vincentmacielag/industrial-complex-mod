@@ -1,0 +1,459 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What players wear: armor against bullets and blasts, night vision, and the power suit.
+
+const SLOT_FEET: u16 = 36
+const FULL_CHARGE: i32 = 12000
+const KEY_ENERGY: str = "indcomplex:energy"
+const KEY_NVG: str = "indcomplex:nvg"
+const KEY_MODS: str = "indcomplex:suit_mods"
+// Which changes to the wearer are written on a piece, see `body_code`.
+const KEY_BODY: str = "indcomplex:worn"
+const MAX_ACTS: u64 = 8
+/// Suit keys come as two bytes on the trigger's channel: this and the act, then its argument.
+pub const SUIT_KEY: u8 = 0x80
+pub const SUIT_KEY_MISSILES: u8 = 3
+pub const SUIT_KEY_BLASTER: u8 = 4
+pub const SUIT_KEY_FIRE: u8 = 6
+pub const SUIT_KEY_NVG: u8 = 8
+
+/// One player's armor from tick to tick.
+pub struct Wear {
+    /// 0 while they are away.
+    pub player: u32
+    /// Their account.
+    key: u64
+    /// They have worn a part of the power suit. Its switch, its weapon and what it has to wait for are then kept until the
+    /// server stops, also while it is off.
+    suited: bool = false
+    pub suit: ic_fight.Suit
+    pub acts: Vec<(u8, u8)>
+    peak: f64
+    in_air: bool
+    warned: bool
+    warned_at: i64
+    /// Night vision that is ours to take away again.
+    goggles: bool
+}
+
+/// What is on the body right now: head, chest, legs, feet.
+struct Worn {
+    stacks: [ic_host.StackInfo; 4]
+    ids: [i32; 4]
+    /// The fifth stands for all armor that is not ballistic.
+    pieces: [ic_fight.ArmorPiece; 5]
+    energy: i32
+    mods: u8
+    nvg: bool
+}
+
+pub enum Hurt { Keep, Cancel, Now { amount: f32 } }
+
+fn body_slot(i: u64) -> u16 { SLOT_FEET + 3 - i.to_u16() }
+
+fn worn_items(t: ic_fight.Tables) -> Map<u64, u32> {
+    let out: Map<u64, u32> = Map.new()
+    for i in 0..t.armor_pieces.len() { for k in item_keys("indcomplex:${t.armor_pieces[i].id}") { out.insert(k, i.to_u32()) } }
+    out
+}
+
+fn Combat.worn(c: Combat, player: u32) -> Worn needs { marrow.WorldRead } {
+    let none = ic_fight.armor_piece_empty()
+    let w = Worn { stacks: [ic_host.StackInfo {}; 4], ids: [-1; 4], pieces: [none, none, none, none, none], energy: 0, mods: 0, nvg: false }
+    for i in 0..4u64 {
+        let st = ic_host.player_stack_get(player, body_slot(i))
+        if st.count == 0 { continue }
+        let .Some(n) = c.pieces.lookup(st.bits) else { continue }
+        let d = c.rules.t.armor_pieces[n.to_u64()]
+        if d.tier < 0 { continue }
+        w.stacks[i] = st
+        w.ids[i] = n.to_i32()
+        w.pieces[i] = ic_fight.ArmorPiece { present: true, ballistic: true, tier: d.tier.to_u8(), slot: i.to_u8(), defense: d.defense }
+        if i == 0 { w.nvg = (ic_host.item_word(st.meta, KEY_NVG) ?? 0) != 0 }
+        if i == 1 && w.is_exo(c, 1) {
+            w.energy = ic_host.item_word(st.meta, KEY_ENERGY) ?? FULL_CHARGE / 2
+            w.mods = (ic_host.item_word(st.meta, KEY_MODS) ?? 0).to_u8()
+        }
+    }
+    w
+}
+
+fn Worn.is_exo(w: Worn, c: Combat, i: u64) -> bool { w.pieces[i].present && w.pieces[i].tier.to_i32() == c.rules.t.armor_exo }
+fn Worn.any(w: Worn) -> bool { w.pieces[0].present || w.pieces[1].present || w.pieces[2].present || w.pieces[3].present }
+
+// ---- damage ----
+
+fn is_one_of(hash: u64, names: [str]) -> bool {
+    for n in names { if hash == ic_host.hash_of("minecraft:${n}") { return true } }
+    false
+}
+
+/// What armor makes of a hit. Called by the game in the middle of it.
+pub fn Combat.hurt_on(mut c: Combat, h: ic_host.HitInfo) -> Hurt needs { marrow.WorldRead, marrow.WorldWrite } {
+    if h.player == 0 { return .Keep }
+    let w = c.worn(h.player)
+    if !w.any() { return .Keep }
+    let bullet = h.projectile && h.direct
+    let blast = !bullet && h.blast
+    let fire = is_one_of(h.weapon, ["in_fire", "on_fire", "campfire", "lava", "hot_floor", "fireball", "unattributed_fireball"])
+    let fall = is_one_of(h.weapon, ["fall", "ender_pearl", "stalagmite"])
+    // Steel and vanilla armor stop a little of a bullet too.
+    if ic_host.armor_points(h.player) is .Some(points) {
+        let rest = points
+        for i in 0..4u64 { if w.pieces[i].present { rest -= w.pieces[i].defense } }
+        if rest > 0 { w.pieces[4] = ic_fight.ArmorPiece { present: true, ballistic: false, tier: 0, slot: ic_fight.ARMOR_NONE, defense: rest } }
+    }
+    let r = ic_fight.armor_incoming(c.rules.t, w.pieces, w.energy, 0, 0, true, bullet, blast, fire, fall, h.amount)
+    if r.canceled { return .Cancel }
+    if !r.applied { return .Keep }
+    let whole = true
+    if r.wear {
+        for i in 0..4u64 { if w.pieces[i].present && ic_host.wear_item(h.player, body_slot(i)) && i == 1 { whole = false } }
+    }
+    if whole && r.energy_after != w.energy { let _ = ic_host.set_item_word(h.player, body_slot(1), ic_host.player_stack_get(h.player, body_slot(1)), KEY_ENERGY, r.energy_after) }
+    .Now { amount: r.after }
+}
+
+// ---- every tick ----
+
+fn suit_shoots(act: u8) -> bool { act == SUIT_KEY_MISSILES || act == SUIT_KEY_BLASTER || act == SUIT_KEY_FIRE }
+
+fn Game.press_suit(mut g: Game, player: u32, act: u8, arg: u8) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !(suit_shoots(act) && g.disarmed(player)) { g.combat.suit_key(player, act, arg) }
+}
+
+pub fn Combat.suit_key(mut c: Combat, player: u32, act: u8, arg: u8) needs { marrow.WorldRead } {
+    let i = c.wear_of(player)
+    if act <= SUIT_KEY_NVG && c.wears[i].acts.len() < MAX_ACTS { c.wears[i].acts.push((act, arg)) }
+}
+
+fn Combat.wear_known(mut c: Combat, player: u32) -> Option<u64> needs { marrow.WorldRead } {
+    let away = false
+    for i in 0..c.wears.len() {
+        if c.wears[i].player == player { return .Some(i) }
+        away = away || c.wears[i].player == 0
+    }
+    if !away { return .None }
+    let key = ic_host.account_key(player)
+    for i in 0..c.wears.len() {
+        if c.wears[i].player == 0 && c.wears[i].key == key {
+            c.wears[i].player = player
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn Combat.wear_of(mut c: Combat, player: u32) -> u64 needs { marrow.WorldRead } {
+    if c.wear_known(player) is .Some(i) { return i }
+    c.wears.push(Wear { player: player, key: ic_host.account_key(player), suit: ic_fight.Suit.new(0), acts: [], peak: 0.0, in_air: false, warned: false, warned_at: 0, goggles: false })
+    c.wears.len() - 1
+}
+
+fn Combat.wear_all(mut c: Combat, now: u64, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for p in players {
+        let w = c.worn(p)
+        let i = c.wear_known(p) ?? c.wears.len()
+        if i == c.wears.len() {
+            if !w.any() { continue }
+            i = c.wear_of(p)
+        }
+        c.wear_one(now, i, mut w, who, players)
+    }
+}
+
+fn Combat.wear_one(mut c: Combat, now: u64, n: u64, mut w: Worn, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let player = c.wears[n].player
+    let acts = std.mem.replace(mut c.wears[n].acts, [])
+    let .Some(m) = ic_host.motion(player) else { return }
+    let .Some(a) = ic_host.aim(player) else { return }
+    if !a.alive { return }
+    let t = now.to_i64()
+    let had = w.energy
+    let had_nvg = w.nvg
+    let exo = ic_fight.armor_exo_pieces(c.rules.t, w.pieces)
+    let powered = ic_fight.armor_powered(c.rules.t, w.pieces, w.energy)
+    let head: i32 = if w.pieces[0].present { w.pieces[0].tier.to_i32() } else { -1 }
+    let speed = m.speed[0] * m.speed[0] + m.speed[2] * m.speed[2]
+    let d = ic_fight.armor_drain(t, powered, exo, w.energy, speed, m.sprinting, w.nvg)
+    if d.active {
+        w.energy = d.energy_after
+        if d.sound { ic_host.sound(ic_host.hash_of("minecraft:block.beacon.deactivate"), a.dim, a.eye, 1.0, 0.6) }
+    }
+    if t % 20 == 5 && w.is_exo(c, 1) { c.auto_load(t, n, mut w, a) }
+
+    let f = ic_fight.armor_full_tick(ic_fight.armor_full_power_set(c.rules.t, w.pieces, w.energy), m.burning, t)
+    if f.clear_fire { ic_host.douse(player) }
+    if f.grant_fire_res { ic_host.effect(player, "minecraft:fire_resistance", 60) }
+    for k in acts { if k.0 == SUIT_KEY_NVG { c.toggle_goggles(n, mut w, a, head, powered) } }
+    let left = if c.wears[n].goggles { ic_host.effect_left(player, "minecraft:night_vision") } else { 0 }
+    let h = ic_fight.armor_head_tick(c.rules.t, head, w.nvg, powered, t, 0, 0, true, left > 0, true, false, left.to_i64())
+    w.nvg = h.nvg_after
+    if h.grant_effect {
+        ic_host.effect(player, "minecraft:night_vision", 300)
+        c.wears[n].goggles = true
+    }
+    if h.remove_effect {
+        ic_host.effect(player, "minecraft:night_vision", 0)
+        c.wears[n].goggles = false
+    }
+    if h.wear_called { let _ = ic_host.wear_item(player, body_slot(0)) }
+    if exo > 0 { c.wears[n].suited = true }
+    if c.wears[n].suited { c.suit_tick(now, n, mut w, a, m, acts, exo, who, players) }
+
+    if w.nvg != had_nvg && w.pieces[0].present { let _ = ic_host.set_item_word(player, body_slot(0), ic_host.player_stack_get(player, body_slot(0)), KEY_NVG, if w.nvg { 1 } else { 0 }) }
+    if w.energy != had && w.is_exo(c, 1) { let _ = ic_host.set_item_word(player, body_slot(1), ic_host.player_stack_get(player, body_slot(1)), KEY_ENERGY, w.energy) }
+    c.set_body(player, w, c.wears[n].suit.on, m.sprinting)
+    if !w.any() && !c.wears[n].goggles && !c.wears[n].suited { let _ = c.wears.swap_remove(n) ?? return }
+}
+
+fn Combat.auto_load(mut c: Combat, t: i64, n: u64, mut w: Worn, a: ic_host.Aim) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = c.wears[n].player
+    let cells: Vec<i32> = []
+    let at: Vec<u16> = []
+    if w.energy <= FULL_CHARGE / 20 {
+        for s in 0..ic_host.OFF_HAND + 1 {
+            let st = ic_host.player_stack_get(player, s)
+            if !is_ammo_slot(s) || st.count == 0 || !is_item(st.bits, item_hash("power_cell")) { continue }
+            cells.push(ic_host.item_word(st.meta, KEY_ENERGY) ?? FULL_CHARGE)
+            at.push(s)
+        }
+    }
+    let r = ic_fight.armor_auto_load(c.rules.t, w.energy, cells, t, c.wears[n].warned, c.wears[n].warned_at)
+    c.wears[n].warned = r.has_warn
+    c.wears[n].warned_at = r.warn_at
+    if r.loaded && r.cell_index >= 0 {
+        let s = at[r.cell_index.to_u64()]
+        let st = ic_host.player_stack_get(player, s)
+        if st.count == 1 && ic_host.set_item_word(player, s, st, KEY_ENERGY, r.cell_energy_after) {
+            w.energy = r.chest_energy
+            ic_host.sound(ic_host.hash_of("minecraft:block.beacon.activate"), a.dim, a.eye, 0.8, 1.6)
+        }
+    }
+    if r.message.len() > 0 { ic_host.say_bar(player, r.message) }
+}
+
+fn Combat.toggle_goggles(mut c: Combat, n: u64, mut w: Worn, a: ic_host.Aim, head: i32, powered: bool) needs { marrow.WorldWrite } {
+    let player = c.wears[n].player
+    let r = ic_fight.armor_toggle_nvg(c.rules.t, head, w.nvg, powered, c.wears[n].goggles, true, 0)
+    if r.message.len() > 0 { ic_host.say_bar(player, r.message) }
+    if r.nvg_after == w.nvg { return }
+    w.nvg = r.nvg_after
+    ic_host.sound(ic_host.hash_of(if w.nvg { "minecraft:ui.button.click" } else { "minecraft:block.lever.click" }), a.dim, a.eye, 0.6, if w.nvg { 1.8 } else { 1.2 })
+    if w.nvg {
+        ic_host.effect(player, "minecraft:night_vision", 300)
+        c.wears[n].goggles = true
+    } else if r.effect_removed {
+        ic_host.effect(player, "minecraft:night_vision", 0)
+        c.wears[n].goggles = false
+    }
+}
+
+// ---- the power suit ----
+
+fn suit_act(k: u8) -> Option<ic_fight.SuitAct> {
+    match k { 0 => .Some(.Jump), 1 => .Some(.Double), 2 => .Some(.Hover), 3 => .Some(.Missiles), 4 => .Some(.Blaster), 5 => .Some(.Toggle), 6 => .Some(.Fire), 7 => .Some(.Cycle), _ => .None }
+}
+
+fn Combat.suit_tick(mut c: Combat, now: u64, n: u64, mut w: Worn, a: ic_host.Aim, m: ic_host.Motion, acts: [(u8, u8)], exo: i32, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let player = c.wears[n].player
+    let t = now.to_i64()
+    let me = ic_host.player_body(player)
+    let look = ic_fight.view_vector(c.rules.t.mth, a.pitch, a.yaw)
+    let s = c.wears[n].suit
+    s.energy = w.energy
+    let shells: Option<u16> = .None
+    let count = 0i32
+    if w.mods & ic_fight.SUIT_LAUNCHER != 0 && acts.len() > 0 {
+        for k in 0u16..36u16 {
+            let st = ic_host.player_stack_get(player, k)
+            if st.count == 0 || !is_item(st.bits, item_hash("grenade_40mm")) { continue }
+            if shells is .None { shells = .Some(k) }
+            count += st.count.to_i32()
+        }
+    }
+    let feet = v3(m.at)
+    let wearer = ic_fight.Wearer { id: me, vehicle: a.vehicle, pieces: exo, mods: w.mods, creative: a.creative, on_ground: m.on_ground, in_water: m.in_water, riding: a.vehicle != 0,
+        flying: m.flying, sprinting: m.sprinting, walking: m.speed[0] * m.speed[0] + m.speed[2] * m.speed[2] > 0.002, sneaking: m.sneaking, grenades: count,
+        pos: feet, vel: v3(m.speed), eye: v3(a.eye), look: look, fall: 0.0 }
+    let chest = w.is_exo(c, 1)
+    let work = std.mem.replace(mut c.suit_work, ic_fight.SuitWork.new())
+    let rng = ic_fight.LegacyRng.from_seed(now * 7919 + player.to_u64())
+    let noise = ic_fight.Gaussian.new(t * 7919 + player.to_i64())
+    for k in acts {
+        let .Some(act) = suit_act(k.0) else { continue }
+        // Only what shoots needs to know who stands around.
+        if suit_shoots(k.0) { c.look_around(player, a, 64.0) } else { c.targets.clear() }
+        work.begin(wearer)
+        s.act(wearer, chest, act, k.1.to_i32(), t, c.targets, { p, q => clip_blocks(a.dim, p, q) }, mut noise, mut work)
+        c.suit_do(now, player, a, w.mods, wearer, work, shells, who, players)
+        if work.moved { wearer.vel = work.vel }
+    }
+    work.begin(wearer)
+    let on_foot = m.on_ground || m.in_water || a.vehicle != 0
+    // Landing: how far it was down from the highest point.
+    let fell = if c.wears[n].in_air && on_foot { c.wears[n].peak - feet.y } else { 0.0 }
+    c.wears[n].peak = if on_foot || m.flying { feet.y } else { std.num.max(c.wears[n].peak, feet.y) }
+    c.wears[n].in_air = !on_foot && !m.flying
+    let pounding = s.slamming
+    c.flown.clear()
+    if (pounding && m.on_ground) || fell > 3.0 {
+        ic_host.bodies(a.dim, [feet.x - 9.0, feet.y - 3.0, feet.z - 9.0], [feet.x + 9.0, feet.y + 3.0, feet.z + 9.0], mut c.bodies)
+        for b in c.bodies { if b.health > 0.0 { c.flown.push(c.flight_body(ic_fight.Projectile.new_projectile(ic_fight.PROJ_RPG, 0, 0), b)) } }
+    }
+    s.tick(wearer, t, t, { => !clip_blocks(a.dim, feet, ic_fight.vec_add3(feet, 0.0, -3.0, 0.0)).hit }, c.flown, mut work)
+    s.launch(wearer, a.dim.to_u32(), mut rng, mut work)
+    c.suit_do(now, player, a, w.mods, wearer, work, shells, who, players)
+    w.energy = s.energy
+    if c.suit_sync {
+        c.suit_sync = false
+        let waits: Vec<u16> = []
+        for at in [s.jump_at, s.double_at, s.slam_at, s.missiles_at, s.blaster_at, s.grenade_at] { waits.push(std.num.clamp(at - t, 0, 60000).to_u16()) }
+        tell_news(player, .SuitState { flags: (if s.powered(wearer) { 1u8 } else { 0 }) | (if s.on { 2 } else { 0 }) | (if s.double_used { 4 } else { 0 }) | s.weapon.index() << 3, waits: waits })
+    }
+    if fell > 3.0 && m.on_ground { c.stomp(player, a.dim, feet, me, ic_fight.armor_fall(c.rules.t, w.pieces, w.energy, fell.to_f32(), 1.0, pounding), mut w, who, players) }
+    c.wears[n].suit = s
+    c.suit_work = work
+}
+
+/// Fills `c.targets` with the living around a player.
+fn Combat.look_around(mut c: Combat, player: u32, a: ic_host.Aim, far: f64) needs { marrow.WorldRead } {
+    c.look_for_targets(player, a, v3(a.eye), far)
+}
+
+/// Does in the world what the suit's rules came to.
+fn Combat.suit_do(mut c: Combat, now: u64, player: u32, a: ic_host.Aim, mods: u8, w: ic_fight.Wearer, work: ic_fight.SuitWork, shells: Option<u16>, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if work.moved { ic_host.set_speed(player, at3(work.vel)) }
+    if work.say.len() > 0 { ic_host.say_bar(player, work.say) }
+    if work.used_grenade && shells is .Some(k) {
+        let st = ic_host.player_stack_get(player, k)
+        if st.count > 0 { let _ = ic_host.set_player_stack_meta(player, k, st.bits, st.count - 1, st.meta) }
+    }
+    for h in work.hits {
+        c.strike(h.target, ic_host.player_of(h.target), if h.knock > 0.0 { "minecraft:player_attack" } else { "indcomplex:bullet" }, h.damage, player, .Nobody)
+        if h.knock > 0.0 && ic_host.body(h.target) is .Some(b) { ic_host.push(b, thrown_back(h.away.x, h.away.z, h.knock, h.away.y)) }
+        c.marks.push(Mark { player: player, target: h.target, head: false, until: now + MARK_TICKS })
+        if h.knock == 0.0 { tell_news(player, .Hit { head: false, kill: false }) }
+    }
+    for p in work.shots { c.launch(p.kind, a.dim, player, ic_fight.vec3(p.x, p.y, p.z), ic_fight.vec3(p.vx, p.vy, p.vz), p.target, who, players) }
+    for f in work.fx {
+        // hovering and the arm minigun go on tick after tick, but are not heard in each
+        let every: u64 = match f { .Hover => 6, .Minigun => 2, _ => 1 }
+        if now % every == 0 { for s in suit_sounds(f, work.tone) { ic_host.sound(ic_host.hash_of(s.0), a.dim, a.eye, s.1, s.2) } }
+        let to = if f == .Blaster || f == .Minigun { work.impact } else { w.pos }
+        tell_near(who, players, a.dim, a.eye, 0, .Suit { player: player, fx: suit_fx(f), x: w.pos.x, y: w.pos.y, z: w.pos.z, tx: to.x, ty: to.y, tz: to.z })
+    }
+    if work.sync { c.suit_sync = true }
+}
+
+fn suit_fx(f: ic_fight.SuitFx) -> u8 {
+    match f { .Jump => 0, .Thruster | .Hover => 1, .SlamStart => 2, .Slam => 3, .Missiles => 4, .Launch => 5, .Blaster => 6, .SpinUp => 7, .Minigun => 8, .Grenade => 9, .Toggle => 10, .Cycle => 11 }
+}
+
+fn suit_sounds(f: ic_fight.SuitFx, tone: f32) -> Vec<(str, f32, f32)> {
+    match f {
+        .Jump => [("minecraft:block.piston.extend", 1.0, tone), ("minecraft:entity.iron_golem.step", 1.0, 0.6)],
+        .Thruster => [("minecraft:item.firecharge.use", 1.0, 0.7)],
+        .Hover => [("minecraft:item.firecharge.use", 0.35, 1.4)],
+        .SlamStart => [("minecraft:item.firecharge.use", 1.0, 0.5)],
+        .Slam => [("minecraft:block.anvil.land", 1.2, 0.45), ("minecraft:entity.generic.explode", 0.9, 1.0), ("minecraft:entity.iron_golem.damage", 1.0, 0.5)],
+        .Missiles => [],
+        .Launch => [("minecraft:entity.firework_rocket.launch", 1.2, 0.9)],
+        .Blaster => [("minecraft:entity.ender_dragon.shoot", 0.5, 1.8), ("minecraft:item.firecharge.use", 0.6, 1.6)],
+        .SpinUp => [("minecraft:block.piston.contract", 0.5, tone)],
+        .Minigun => [("indcomplex:gun_rifle", 0.45, 1.35)],
+        .Grenade => [("minecraft:entity.firework_rocket.blast", 1.0, 0.6), ("minecraft:block.dispenser.launch", 1.0, 0.5)],
+        .Toggle => [("minecraft:ui.button.click", 0.6, tone)],
+        .Cycle => [("minecraft:ui.button.click", 0.6, 1.5)],
+    }
+}
+
+/// As the game knocks back: away along the ground, and up a little.
+fn thrown_back(x: f64, z: f64, strength: f64, up: f64) -> [f64; 3] {
+    let far = std.f64.sqrt(x * x + z * z)
+    if far < 1.0e-5 { return [0.0, up, 0.0] }
+    [x / far * strength, up + std.num.min(0.4, strength), z / far * strength]
+}
+
+/// A heavy landing that was no ground pound.
+fn Combat.stomp(mut c: Combat, player: u32, dim: i32, at: ic_fight.Vec3, me: u64, f: ic_fight.FallOutcome, mut w: Worn, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if !f.stomped { return }
+    w.energy = f.chest_energy_after
+    for b in c.bodies {
+        if !ic_fight.armor_stomp_reach(at, b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2], !b.dead && b.health > 0.0, b.id == me, f.params.radius) { continue }
+        c.strike(b.id, b.player, "minecraft:mob_attack", f.params.damage, player, .Nobody)
+        ic_host.push(b, thrown_back(b.at[0] - at.x, b.at[2] - at.z, f.params.knockback, 0.0))
+    }
+    for s in [("minecraft:block.anvil.land", 1.0f32, 0.55f32), ("minecraft:entity.iron_golem.damage", 1.0f32, 0.5f32), ("minecraft:entity.generic.explode", 0.5f32, 1.6f32)] { ic_host.sound(ic_host.hash_of(s.0), dim, at3(at), s.1, s.2) }
+    tell_near(who, players, dim, at3(at), 0, .Suit { player: player, fx: 12, x: at.x, y: at.y, z: at.z, tx: at.x, ty: at.y, tz: at.z })
+}
+
+// ---- what armor does to the body ----
+
+/// Weight in thousandths, then whether the suit is powered, its abilities are on, and it sprints.
+fn body_code(slow: f64, full: bool, on: bool, sprint: bool) -> i32 {
+    std.f64.round(slow * 1000.0).to_i32() | (if full { 1024 } else { 0 }) | (if full && on { 2048 } else { 0 }) | (if full && on && sprint { 4096 } else { 0 })
+}
+
+/// The first piece carries all changes to the wearer, so they add up just as the original's do.
+fn Combat.set_body(c: Combat, player: u32, w: Worn, on: bool, sprint: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mods = ic_fight.armor_mods(c.rules.t, w.pieces, w.energy)
+    let want = body_code(-mods.speed, mods.step > 0.0, on, sprint)
+    for i in 0..4u64 {
+        if w.ids[i] < 0 { continue }
+        let st = ic_host.player_stack_get(player, body_slot(i))
+        if st.bits != w.stacks[i].bits { continue }
+        if (ic_host.item_word(st.meta, KEY_BODY) ?? 0) != want {
+            let d = c.rules.t.armor_pieces[w.ids[i].to_u64()]
+            let tier = c.rules.t.armor_tiers[d.tier.to_u64()]
+            let at = match i { 0 => "head", 1 => "chest", 2 => "legs", _ => "feet" }
+            let list: Vec<ic_host.BodyMod> = []
+            list.push(ic_host.BodyMod { kind: "armor", id: "marrow:armor.${at}", amount: d.defense.to_f64(), times: false })
+            if tier.toughness > 0.0 { list.push(ic_host.BodyMod { kind: "armor_toughness", id: "marrow:armor.${at}", amount: tier.toughness.to_f64(), times: false }) }
+            if tier.knockback > 0.0 { list.push(ic_host.BodyMod { kind: "knockback_resistance", id: "marrow:armor.${at}", amount: tier.knockback.to_f64(), times: false }) }
+            if want & 1023 != 0 { list.push(ic_host.BodyMod { kind: "movement_speed", id: "indcomplex:armor_speed", amount: mods.speed, times: true }) }
+            if want & 1024 != 0 {
+                list.push(ic_host.BodyMod { kind: "step_height", id: "indcomplex:exo_step", amount: mods.step + (if on { 1.4 } else { 0.0 }), times: false })
+                list.push(ic_host.BodyMod { kind: "attack_damage", id: "indcomplex:exo_strength", amount: mods.attack, times: false })
+                list.push(ic_host.BodyMod { kind: "block_break_speed", id: "indcomplex:exo_mining", amount: mods.mining, times: true })
+                list.push(ic_host.BodyMod { kind: "knockback_resistance", id: "indcomplex:exo_kb", amount: mods.kb, times: false })
+            }
+            if want & 4096 != 0 { list.push(ic_host.BodyMod { kind: "movement_speed", id: "indcomplex:exo_sprint", amount: 0.75, times: true }) }
+            ic_host.set_body_mods(player, body_slot(i), st, list, at, KEY_BODY, want)
+        }
+        want = 0
+    }
+}
+
+// ---- things used in the hand ----
+
+/// Modules, cells and the chestplate itself; true when it was one of these.
+fn Combat.use_gear(mut c: Combat, player: u32, a: ic_host.Aim, st: ic_host.StackInfo) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let bit = if is_item(st.bits, item_hash("exo_minigun")) { ic_fight.SUIT_MINIGUN } else if is_item(st.bits, item_hash("exo_grenade_launcher")) { ic_fight.SUIT_LAUNCHER } else { 0u8 }
+    if bit != 0 {
+        let w = c.worn(player)
+        if !w.is_exo(c, 1) { ic_host.say_bar(player, "Wear the exo chestplate (power armor), then right-click to install.") }
+        else if w.mods & bit != 0 { ic_host.say_bar(player, "Already installed.") }
+        else if ic_host.set_item_word(player, body_slot(1), w.stacks[1], KEY_MODS, (w.mods | bit).to_i32()) {
+            if !a.creative { let _ = ic_host.set_player_stack_meta(player, a.slot, st.bits, st.count - 1, st.meta) }
+            ic_host.sound(ic_host.hash_of("minecraft:block.anvil.use"), a.dim, a.eye, 0.8, 1.4)
+            ic_host.say_bar(player, "${if bit == ic_fight.SUIT_MINIGUN { "Arm minigun" } else { "Grenade launcher" }} installed on the exo chestplate. Cycle weapons with the suit weapon key.")
+        }
+        return true
+    }
+    if !is_item(st.bits, item_hash("exo_chestplate")) { return false }
+    let off = ic_host.player_stack_get(player, ic_host.OFF_HAND)
+    let cell = off.count == 1 && is_item(off.bits, item_hash("power_cell"))
+    let sneaks = match ic_host.motion(player) { .Some(m) => m.sneaking, .None => false }
+    let r = ic_fight.armor_exo_use(c.rules.t, cell, off.count == 0, if cell { ic_host.item_word(off.meta, KEY_ENERGY) ?? FULL_CHARGE } else { 0 },
+        ic_host.item_word(st.meta, KEY_ENERGY) ?? FULL_CHARGE / 2, sneaks)
+    if !r.handled { return false }
+    if r.kind == 1 || r.kind == 3 {
+        if !ic_host.set_item_word(player, a.slot, st, KEY_ENERGY, r.self_after) { return true }
+        if r.kind == 1 { let _ = ic_host.set_item_word(player, ic_host.OFF_HAND, off, KEY_ENERGY, r.other_after) }
+        else { let _ = ic_host.set_item_word(player, ic_host.OFF_HAND, ic_host.StackInfo { bits: item_hash("power_cell"), count: 1 }, KEY_ENERGY, r.cell_energy) }
+        ic_host.sound(ic_host.hash_of(if r.kind == 1 { "minecraft:block.beacon.activate" } else { "minecraft:block.beacon.deactivate" }), a.dim, a.eye, 0.8, if r.kind == 1 { 1.6 } else { 1.4 })
+    }
+    if r.message.len() > 0 { ic_host.say_bar(player, r.message) }
+    true
+}

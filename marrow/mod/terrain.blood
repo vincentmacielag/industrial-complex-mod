@@ -1,0 +1,161 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The blocks around something that moves, as collision boxes. What a kind of block looks like is asked once.
+
+@derive(Copy)
+struct Shape { known: bool = false, water: bool = false, soft: bool = false, first: u32 = 0, count: u32 = 0 }
+
+pub struct Terrain {
+    shapes: Vec<Shape>
+    boxes: Vec<ic_move.Solid>
+    cells: Vec<u32>
+    lo: [i64; 3]
+    size: [u64; 3]
+    /// What the last `look` found.
+    pub near: Vec<ic_move.Solid>
+    raw: Vec<f32>
+}
+
+const WATER_TOP: f64 = 0.8888889
+
+pub fn Terrain.new() -> Terrain { Terrain { shapes: [], boxes: [], cells: [], lo: [0, 0, 0], size: [0, 0, 0], near: [], raw: Vec.filled<f32>(384, 0.0) } }
+
+fn cell(v: f64) -> i64 { std.f64.floor(v).to_i64() }
+
+fn Terrain.shape(mut t: Terrain, state: u32) -> Shape needs { marrow.WorldRead } {
+    let i = state.to_u64()
+    if i < t.shapes.len() && t.shapes[i].known { return t.shapes[i] }
+    let (water, n) = ic_host.block_shape(state, mut t.raw.view_of_mut())
+    let s = Shape { known: true, water: water, soft: ic_host.soft_ground(state), first: t.boxes.len().to_u32(), count: n.to_u32() }
+    for b in 0..n {
+        t.boxes.push(ic_move.Solid { lo: [t.raw[b * 6].to_f64(), t.raw[b * 6 + 1].to_f64(), t.raw[b * 6 + 2].to_f64()],
+            hi: [t.raw[b * 6 + 3].to_f64(), t.raw[b * 6 + 4].to_f64(), t.raw[b * 6 + 5].to_f64()] })
+    }
+    // Numbers this high are no block states.
+    if i < 1_000_000 {
+        while t.shapes.len() <= i { t.shapes.push(Shape {}) }
+        t.shapes[i] = s
+    }
+    s
+}
+
+/// Fills `near` with the boxes of all blocks that may reach into `area`; false where the world is not loaded.
+pub fn Terrain.look(mut t: Terrain, dim: i32, area: ic_move.Solid) -> bool needs { marrow.WorldRead } {
+    t.near.clear()
+    // One lower than the area: a fence is taller than its block.
+    t.lo = [cell(area.lo[0]), cell(area.lo[1]) - 1, cell(area.lo[2])]
+    for a in 0..3 { t.size[a] = (cell(area.hi[a]) - t.lo[a] + 1).to_u64() }
+    let n = t.size[0] * t.size[1] * t.size[2]
+    while t.cells.len() < n { t.cells.push(0) }
+    if !ic_host.blocks(dim, t.lo[0], t.lo[1], t.lo[2], t.size[0], t.size[1], t.size[2], mut t.cells[0..n]) { return false }
+    for i in 0..n {
+        let state = t.cells[i]
+        if state == 0 { continue }
+        if state == ic_host.UNLOADED { return false }
+        let s = t.shape(state)
+        if s.count == 0 { continue }
+        let at = [(t.lo[0] + (i % t.size[0]).to_i64()).to_f64(), (t.lo[1] + (i / (t.size[0] * t.size[2])).to_i64()).to_f64(),
+            (t.lo[2] + (i / t.size[0] % t.size[2]).to_i64()).to_f64()]
+        for b in s.first..s.first + s.count {
+            let box = t.boxes[b.to_u64()]
+            for a in 0..3 {
+                box.lo[a] += at[a]
+                box.hi[a] += at[a]
+            }
+            t.near.push(box)
+        }
+    }
+    true
+}
+
+/// Whether water of the last `look` stands around the feet or higher of `body`.
+pub fn Terrain.wet(t: Terrain, body: ic_move.Solid) -> bool {
+    for y in cell(body.lo[1] + 0.001)..cell(body.hi[1] - 0.001) + 1 {
+        for z in cell(body.lo[2] + 0.001)..cell(body.hi[2] - 0.001) + 1 {
+            for x in cell(body.lo[0] + 0.001)..cell(body.hi[0] - 0.001) + 1 {
+                if t.water_at(x, y, z) && y.to_f64() + (if t.water_at(x, y + 1, z) { 1.0 } else { WATER_TOP }) >= body.lo[1] + 0.001 { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a box of the last `look` stands in `body`.
+pub fn Terrain.blocked(t: Terrain, body: ic_move.Solid) -> bool {
+    for s in t.near { if s.meets(body) { return true } }
+    false
+}
+
+/// Whether something of the last `look` is on the straight line between two points.
+pub fn Terrain.between(t: Terrain, from: [f64; 3], to: [f64; 3]) -> bool {
+    for s in t.near {
+        let (enter, leave) = (0.0f64, 1.0f64)
+        for a in 0..3 {
+            let d = to[a] - from[a]
+            if d == 0.0 {
+                if from[a] < s.lo[a] || from[a] > s.hi[a] { leave = -1.0 }
+                continue
+            }
+            let (p, q) = ((s.lo[a] - from[a]) / d, (s.hi[a] - from[a]) / d)
+            enter = std.f64.max(enter, std.f64.min(p, q))
+            leave = std.f64.min(leave, std.f64.max(p, q))
+        }
+        if enter <= leave { return true }
+    }
+    false
+}
+
+/// Whether what `body` stands on is soft.
+pub fn Terrain.soft(t: Terrain, body: ic_move.Solid) -> bool {
+    t.shape_at(cell((body.lo[0] + body.hi[0]) / 2.0), cell(body.lo[1] - 1.0e-5), cell((body.lo[2] + body.hi[2]) / 2.0)).soft
+}
+
+fn Terrain.water_at(t: Terrain, x: i64, y: i64, z: i64) -> bool { t.shape_at(x, y, z).water }
+
+fn Terrain.shape_at(t: Terrain, x: i64, y: i64, z: i64) -> Shape {
+    let d = [x - t.lo[0], y - t.lo[1], z - t.lo[2]]
+    for a in 0..3 { if d[a] < 0 || d[a] >= t.size[a].to_i64() { return Shape {} } }
+    let state = t.cells[(d[1].to_u64() * t.size[2] + d[2].to_u64()) * t.size[0] + d[0].to_u64()].to_u64()
+    if state < t.shapes.len() { t.shapes[state] } else { Shape {} }
+}
+
+/// The surface of the water near height `y`, not a number where there is none.
+pub fn Terrain.surface(mut t: Terrain, dim: i32, x: f64, y: f64, z: f64) -> f64 needs { marrow.WorldRead } {
+    let column: [u32; 12] = [0; 12]
+    let low = cell(y) - 5
+    if !ic_host.blocks(dim, cell(x), low, cell(z), 1, 12, 1, mut column) { return f64.NAN }
+    for k in 0..12 {
+        let state = column[11 - k]
+        if state != 0 && state != ic_host.UNLOADED && t.shape(state).water { return (low + 11 - k.to_i64()).to_f64() + WATER_TOP }
+    }
+    f64.NAN
+}
+/// The surface over a submarine whose keel is at `y`, however deep; not a number when it is out of the water.
+pub fn Terrain.surface_over(mut t: Terrain, dim: i32, x: f64, y: f64, z: f64) -> f64 needs { marrow.WorldRead } {
+    let column: [u32; 65] = [0; 65]
+    if !ic_host.blocks(dim, cell(x), cell(y), cell(z), 1, 65, 1, mut column) { return f64.NAN }
+    let k: u64 = 0
+    while k < 65 && column[k] != 0 && column[k] != ic_host.UNLOADED && t.shape(column[k]).water { k += 1 }
+    if k == 0 { f64.NAN } else { (cell(y) + k.to_i64() - 1).to_f64() + 0.9 }
+}
+
+/// The nearest open water within four blocks where `body` has room, level with it or a little below.
+pub fn Terrain.water_near(mut t: Terrain, dim: i32, x: f64, y: f64, z: f64, width: f64, height: f64) -> Option<(f64, f64, f64)> needs { marrow.WorldRead } {
+    if !t.look(dim, ic_move.Solid { lo: [x - 5.0, y - 3.0, z - 5.0], hi: [x + 5.0, y + 2.0, z + 5.0] }) { return .None }
+    let best = f64.MAX
+    let out: Option<(f64, f64, f64)> = .None
+    for cy in cell(y) - 3..cell(y) + 1 {
+        for cz in cell(z) - 4..cell(z) + 5 {
+            for cx in cell(x) - 4..cell(x) + 5 {
+                if !t.water_at(cx, cy, cz) || t.water_at(cx, cy + 1, cz) { continue }
+                let (px, py, pz) = (cx.to_f64() + 0.5, cy.to_f64() + WATER_TOP - 0.30, cz.to_f64() + 0.5)
+                let far = (px - x) * (px - x) + (py - y) * (py - y) + (pz - z) * (pz - z)
+                if far < best && !t.blocked(ic_move.body_at(px, py + 0.1, pz, width - 0.2, height - 0.2)) {
+                    best = far
+                    out = .Some((px, py, pz))
+                }
+            }
+        }
+    }
+    out
+}

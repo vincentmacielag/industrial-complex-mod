@@ -1,0 +1,206 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(bind.Pack)
+pub struct HeldShare { pub p: u64, pub co: str, pub n: i64 }
+
+@derive(bind.Pack)
+pub struct StockPoint { pub co: str, pub price: f64 }
+
+@derive(bind.Pack)
+pub struct Award { pub co: str, pub n: i64 }
+
+@derive(bind.Pack)
+pub struct StockState {
+    pub hist: Vec<StockPoint>, pub held: Vec<HeldShare>, pub awards: Vec<Award>,
+    pub last_day: i64
+}
+
+pub fn StockState.new() -> StockState { StockState { hist: [], held: [], awards: [], last_day: -1 } }
+
+pub fn Market.stock_init(mut market: Market) {
+    for company_index in market.p.listed {
+        let company_id = market.p.co_id[company_index]
+        let exists = market.stocks.hist.filter { point => point.co == company_id }.len() > 0
+        if !exists {
+            market.stocks.hist.push(StockPoint { co: company_id.clone(), price: market.p.co_start[company_index] })
+        }
+    }
+}
+
+pub fn Market.stock_price(market: Market, company_id: str) -> f64 {
+    let price: f64 = 0.0
+    let found = false
+    for point in market.stocks.hist {
+        if point.co == company_id {
+            price = point.price
+            found = true
+        }
+    }
+    if found { return price }
+    let company_index = market.co_index(company_id)
+    if company_index >= 0 { market.p.co_start[company_index.to_u64()] } else { 0.0 }
+}
+
+pub fn Market.stock_history_len(market: Market, company_id: str) -> u64 {
+    market.stocks.hist.filter {
+        point => point.co == company_id
+    }.len()
+}
+
+pub fn Market.stock_history_at(market: Market, company_id: str, wanted_index: u64) -> f64 {
+    let position: u64 = 0
+    for point in market.stocks.hist {
+        if point.co == company_id {
+            if position == wanted_index { return point.price }
+            position += 1
+        }
+    }
+    0.0
+}
+
+pub fn Market.award_add(mut market: Market, issuer_name: str, amount: i64) {
+    let company_id = issuer_name.clone()
+    if market.p.award_map.lookup(issuer_name) is .Some(mapped) { company_id = mapped }
+    for award in mut market.stocks.awards {
+        if award.co == company_id {
+            award.n += amount
+            return
+        }
+    }
+    market.stocks.awards.push(Award { co: company_id.clone(), n: amount })
+}
+
+priv fn award_count(market: Market, company_id: str) -> i64 {
+    for award in market.stocks.awards { if award.co == company_id { return award.n } }
+    0
+}
+
+pub fn Market.stock_new_day(mut market: Market, day: i64) {
+    market.stock_init()
+    let rng = ic_core.Rng.new(day * rule_int(market, "stock_seed_mul") + rule_int(market, "stock_seed_add"))
+    let drift = rule_float(market, "stock_drift")
+    let drift_add = rule_float(market, "stock_drift_add")
+    let award_rate = rule_float(market, "stock_award")
+    let award_cap = rule_float(market, "stock_award_cap")
+    let rev = rule_float(market, "stock_revert")
+    let clamp_low = rule_float(market, "stock_clamp_low")
+    let clamp_high = rule_float(market, "stock_clamp_high")
+    let keep = rule_int(market, "stock_hist").to_u64()
+    let sale = sale_supplier(market, day)
+    for company_index in market.p.listed {
+        let company_id = market.p.co_id[company_index]
+        let previous_price = market.stock_price(company_id)
+        let move_rate = (rng.next_f64() - 0.5) * drift + drift_add
+        let award_total = award_count(market, company_id).to_f64()
+        move_rate += award_rate * (if award_total > award_cap { award_cap } else { award_total })
+        if company_id == "keystone_steel" && event_active(market, day, 0) {
+            move_rate += rule_float(market, "event_steel_stock_move")
+        }
+        if (company_id == "northgate_arms" || company_id == "helix_propulsion" || company_id == "ironvale_defense")
+        && event_active(market, day,
+            3) {
+            move_rate += rule_float(market, "event_defense_stock_move")
+        }
+        if company_id == "bluewater_shipping" && event_active(market, day, 2) {
+            move_rate += rule_float(market,
+                "event_port_stock_move")
+        }
+        if company_id == "meridian_motors" && event_active(market, day, 1) {
+            move_rate += rule_float(market, "event_rush_stock_move")
+        }
+        if company_id == sale { move_rate += rule_float(market, "event_sale_stock_move") }
+        let start = market.p.co_start[company_index]
+        move_rate += (start - previous_price) / start * rev
+        let new_price = previous_price * (1.0 + move_rate)
+        let low_price = start * clamp_low
+        let high_price = start * clamp_high
+        let clamped_price = new_price
+        if new_price < low_price { clamped_price = low_price }
+        else if new_price > high_price { clamped_price = high_price }
+        market.stocks.hist.push(StockPoint {
+                co: company_id.clone(), price: std.f64.round(clamped_price * 100.0) / 100.0
+            })
+        let count = market.stocks.hist.filter { point => point.co == company_id }.len()
+        while count > keep {
+            let oldest_index: u64 = market.stocks.hist.len()
+            let found = false
+            for index in 0..market.stocks.hist.len() {
+                if !found && market.stocks.hist[index].co == company_id {
+                    oldest_index = index
+                    found = true
+                }
+            }
+            let fresh: Vec<StockPoint> = []
+            for index in 0..market.stocks.hist.len() {
+                if index != oldest_index {
+                    fresh.push(market.stocks.hist[index].clone())
+                }
+            }
+            market.stocks.hist = fresh
+            count -= 1
+        }
+    }
+    market.stocks.last_day = day
+}
+
+pub fn Market.stock_dividends(mut market: Market, day: i64) {
+    let div = rule_float(market, "stock_dividend")
+    let paid_holders: Vec<u64> = []
+    for index in 0..market.stocks.held.len() {
+        let holder = market.stocks.held[index].p
+        if paid_holders.contains(holder) { continue }
+        paid_holders.push(holder)
+        let total: f64 = 0.0
+        for holding in market.stocks.held {
+            if holding.p == holder && holding.n > 0 {
+                total += market.stock_price(holding.co) * holding.n.to_f64() * div
+            }
+        }
+        let payout = jround(total)
+        if payout >= 1 { market.pay(holder, payout, "Dividends", day) }
+    }
+}
+
+pub fn Market.stock_tick(mut market: Market, day: i64) {
+    if market.stocks.last_day < 0 { market.stocks.last_day = day - 1 }
+    let steps: i64 = 0
+    while market.stocks.last_day < day && steps < 5 {
+        let next_day = market.stocks.last_day + 1
+        market.stock_new_day(next_day)
+        market.stock_dividends(next_day)
+        market.stocks.awards = []
+        market.stocks.last_day = next_day
+        steps += 1
+    }
+    if market.stocks.last_day < day { market.stocks.last_day = day }
+}
+
+pub fn Market.stock_buy(mut market: Market, player: u64, company_id: str, quantity_in: i64, day: i64) -> str {
+    let company_index = market.co_index(company_id)
+    if company_index < 0 || !market.p.co_listed[company_index.to_u64()] { return "Not a listed company." }
+    let max_quantity = rule_int(market, "stock_max_trade")
+    let quantity = if quantity_in < 1 { 1 } else if quantity_in > max_quantity { max_quantity } else { quantity_in }
+    let ticker = market.p.co_ticker[company_index.to_u64()].clone()
+    let fee = rule_float(market, "stock_fee")
+    let cost = ceil_i(market.stock_price(company_id) * quantity.to_f64() * (1.0 + fee))
+    if !market.charge(player, cost, "Bought $quantity $ticker", day) {
+        return "Not enough money: need ${ic_core.money(cost)}."
+    }
+    market.add_hold(player, company_id, quantity)
+    ""
+}
+
+pub fn Market.stock_sell(mut market: Market, player: u64, company_id: str, quantity_in: i64, day: i64) -> str {
+    let company_index = market.co_index(company_id)
+    if company_index < 0 || !market.p.co_listed[company_index.to_u64()] { return "Not a listed company." }
+    let ticker = market.p.co_ticker[company_index.to_u64()].clone()
+    let owned = market.find_hold(player, company_id)
+    let max_quantity = rule_int(market, "stock_max_trade")
+    let quantity = if quantity_in <= 0 { if owned < max_quantity { owned } else { max_quantity } } else { quantity_in }
+    if owned < quantity || quantity < 1 { return "You don't own that many shares." }
+    let fee = rule_float(market, "stock_fee")
+    let proceeds = jround(market.stock_price(company_id) * quantity.to_f64() * (1.0 - fee))
+    market.add_hold(player, company_id, -quantity)
+    market.deposit(player, proceeds, "Sold $quantity $ticker", day, "")
+    ""
+}

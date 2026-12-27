@@ -1,0 +1,766 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const CA_BLOCKS: u32 = 43000
+const CA_GRASS: u32 = 43001
+
+/// The nation map's own ground round 0, 0 with a piece of land on it that player 1 owns, who has a lot of money. Without
+/// `mapped` the same ground is that of an ordinary world.
+fn ca_game(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mapped: bool = true) -> Game needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, std.sys.Fs } {
+    let g = st_game()
+    let plans = std.sys.Fs.read("ic/mod/${ic_build.PLANS_FILE}") ?? []
+    let plans_are_there = !plans.is_empty()
+    assert plans_are_there
+    g.build.firms.book = ic_build.Book.read(plans)
+    let names: Vec<str> = ["minecraft:dirt", "minecraft:grass_block", "minecraft:scaffolding[bottom=false,distance=0,waterlogged=false]", "minecraft:barrier"]
+    for s in ic_build.STUFF { if s != "minecraft:air" && !names.contains(s) { names.push(s.clone()) } }
+    if g.build.firms.book.building("gatehouse", 0, 0, 0, 0, 0, .Some(60), { _, _ => 60 }) is .Some(p) {
+        for s in p.palette { if !ic_build.is_air(s) && !names.contains(s) { names.push(s.clone()) } }
+    }
+    for i in 0..names.len() {
+        let first = !names[0..i].any({ n => bare_block(n) == bare_block(names[i]) })
+        marrow.sim_register_block_state(sim, CA_BLOCKS + i.to_u32(), names[i], first, marrow.BLOCK_FULL_CUBE, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    }
+    // as in the game, where grass is not in "minecraft:dirt"
+    let (dirt, grass) = (std.hash.xxh64("minecraft:dirt", 0), std.hash.xxh64("minecraft:grass_block", 0))
+    marrow.sim_add_named_tag(sim, 0, "minecraft:dirt", [dirt])
+    marrow.sim_add_named_tag(sim, 0, "minecraft:grass_blocks", [grass])
+    marrow.sim_add_named_tag(sim, 0, "minecraft:substrate_overworld", [dirt, grass])
+    marrow.sim_set_chunks_loaded(sim, 0, -4, -4, 3, 3, true)
+    for x in -32i32..32i32 {
+        for z in -32i32..32i32 {
+            let y = std.f64.ceil(g.realty.map.height(x.to_f64(), z.to_f64())).to_i32() - 1
+            marrow.WorldWrite.fill_box(0, x, y - 20, z, x, y - 1, z, CA_BLOCKS)
+            marrow.WorldWrite.set_block(0, x, y, z, CA_GRASS)
+            for kind in [marrow.HEIGHTMAP_WORLD_SURFACE, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES] { marrow.sim_set_heightmap_y(sim, 0, kind, x, z, y) }
+        }
+    }
+    if !mapped {
+        // the generator knows the ground as the crew finds it
+        for x in -31i32..31 { for z in -31i32..31 {
+            let y = std.f64.ceil(g.realty.map.height(x.to_f64(), z.to_f64())).to_i32()
+            marrow.sim_set_gen_column(sim, 0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, x, z, marrow.GenColumnSample { height: y, sea_level: 63, biome_hash: 0 })
+        } }
+        g.realty.map = ic_site.NatMap.none()
+        g.realty.open = false
+    }
+    // the other player is not on the plot
+    gt_move(2, 0, 300.5)
+    for _i in 0..45 { g.tick() }
+    let key = g.trade.account(1)
+    g.trade.market.add_personal(key, 999000, "test", 0)
+    // the guide has paid for the first land already
+    let who = g.tablet.state.reader(key)
+    g.tablet.state.readers[who].done.push("property")
+    g.realty.land.deeds = [ic_site.Deed { id: 5, what: .Chunk, area: ic_site.Area { x0: -30, z0: -30, x1: 30, z1: 30 }, owner: ic_site.Person { key: key, name: "P" },
+        company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" }]
+    g
+}
+
+/// The Sites app with the gatehouse surveyed where the player stands.
+fn ca_survey(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    tb_app(mut g, 1, "Sites")
+    let _ = tt_click(mut g, 1, ic_build.NEW_BUILD, 0, 0, "")
+    let _ = tt_click(mut g, 1, ic_build.PICK_LAYOUT, g.campus.layouts.len().to_i64() + 4, 0, "")
+    assert tt_click(mut g, 1, ic_build.SURVEY, 0, 0, "").starts_with("The builders are surveying the ground.")
+    for _i in 0..60 { g.tick() }
+}
+
+/// Ticks until the first order is there or a lot of time is over; buildings go up fast.
+fn ca_until(mut g: Game, ticks: u64, done: (ic_build.Order) -> bool) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _ in 0..ticks {
+        if done(g.campus.orders[0]) { return true }
+        for k in 0..g.build.firms.jobs.len() { if g.build.firms.jobs[k].ticks > 40 { g.build.firms.jobs[k].ticks = 40 } }
+        g.tick()
+    }
+    if done(g.campus.orders[0]) { return true }
+    let o = g.campus.orders[0]
+    let parts = o.status()
+    for s in o.slots { parts.push(" | ${ic_build.STAGES[s.step.stage()]} ${s.cursor}/${s.size} over ${s.is_over()} job ${s.job} ${s.waiting}") }
+    for j in g.build.firms.jobs { parts.push(" | job ${j.id} ${j.next}/${j.steps} ticks ${j.elapsed}/${j.ticks} paused ${j.paused}") }
+    let _ = dbg(parts)
+    false
+}
+
+test "campus: a gatehouse is surveyed, paid step by step, built on levelled ground and is the owner's" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim)
+        ca_survey(mut g)
+        assert g.campus.orders.len() == 1 && g.campus.orders[0].phase == .Review && gt_chat_has(sim, "The survey is finished.")
+        // a meadow is nobody's
+        assert g.campus.orders[0].left_alone() == ""
+        let start = tt_money(g, 1)
+        let (id, _) = tt_button(gt_seen(g, 1), ic_build.CONFIRM)
+        let take = g.campus.orders[0].deposit()
+        assert take > 0 && tt_click(mut g, 1, ic_build.CONFIRM, id, 0, "").starts_with("Confirmed.")
+        assert start - tt_money(g, 1) == take
+        // a company cannot close while it pays for this, nor while this goes up on its land
+        g.campus.orders[0].company = "b2"
+        assert area_closes(g, .Campus, "b2").starts_with("Builders are working on a company order.") && area_closes(g, .Campus, "b4") == ""
+        assert company_bound(g, "b2").starts_with("Builders are working on an order this company paid for.") && company_bound(g, "b4") == ""
+        g.campus.orders[0].company = ""
+        let d = g.realty.land.deed(g.campus.orders[0].deed) ?? 0
+        g.realty.land.deeds[d].company = "b2"
+        assert area_closes(g, .Campus, "b2").starts_with("Builders are working on this company's land.")
+        g.realty.land.deeds[d].company = ""
+        // out of the way; the deposit is not enough for the building
+        gt_move(1, 0, 28.5)
+        assert ca_until(mut g, 3000, { o => o.waiting.starts_with("Waiting: stage 5 (buildings) needs") })
+        assert g.campus.orders[0].slots[2].state == .Done && g.build.firms.jobs.is_empty()
+        // on a company's land the page of companies is told that it stands still
+        g.realty.land.deeds[d].company = "b2"
+        let stall = g.trade.stall(1)
+        company_facts(mut g, stall, "")
+        g.realty.land.deeds[d].company = ""
+        assert g.trade.stalls[stall].look.stopped == [("b2", "Building order ${g.campus.orders[0].id}: ${g.campus.orders[0].waiting}")]
+        for x in g.campus.orders[0].area.x0 + 3..g.campus.orders[0].area.x1 - 2 {
+            let at = ic_build.Place { x: x, y: g.campus.orders[0].floor, z: g.campus.orders[0].area.z0 + 3 }
+            assert state_at(at) != 0
+        }
+        // through a save, then the rest of the money
+        let data = campus_save(g)
+        assert (try campus_load(mut g, move data)) is .Ok(_)
+        let need = g.campus.orders[0].still_needed()
+        assert tt_click(mut g, 1, ic_build.PAY, id, -1, "").starts_with("Paid ${ic_core.money(need)} into the site account.")
+        assert ca_until(mut g, 20, { o => o.slots[3].state == .Working })
+        assert g.build.firms.jobs.len() == 1 && g.build.firms.jobs[0].owner == 0 && !g.build.firms.jobs[0].rolled.is_empty()
+        // nothing goes up round somebody who stands there
+        let y = g.campus.orders[0].floor.to_f64() + 1.0
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 0.5, y: y, z: 0.5 }, 0.0, 0.0)
+        for _i in 0..3 { g.tick() }
+        let built = g.build.firms.jobs[0].next
+        for _i in 0..10 { g.tick() }
+        assert g.build.firms.jobs[0].next == built && g.campus.orders[0].waiting == "Waiting: you are standing where the gatehouse goes. Step off the plot."
+        gt_move(1, 0, 28.5)
+        assert ca_until(mut g, 1200, { o => o.phase == .Done })
+        assert g.build.firms.jobs[0].done && bu_stands(g, 0) && g.build.firms.jobs[0].owner == g.trade.account(1)
+        for _i in 0..20 { g.tick() }
+        assert gt_chat_has(sim, "[Builders] The gatehouse is finished at 0, 0.") && gt_chat_has(sim, "[Builders] The whole order is finished.")
+        assert start - tt_money(g, 1) == g.campus.orders[0].total
+        // nobody else is asked twice to build there
+        gt_move(1, 0, 0.5)
+        tb_app(mut g, 1, "Sites")
+        let _ = tt_click(mut g, 1, ic_build.NEW_BUILD, 0, 0, "")
+        assert tt_click(mut g, 1, ic_build.SURVEY, 0, 0, "") == "Something is already built on that spot."
+    }
+}
+
+test "campus: in a world without the nation map the ground is what the generator made, not what somebody piled up or dug out" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim, false)
+        let there = st_game()
+        // three of earth on one spot, a hole of three in another
+        for (x, up) in [(5i32, 3i32), (0, -3)] {
+            let foot = std.f64.ceil(there.realty.map.height(x.to_f64(), x.to_f64())).to_i32() - 1
+            marrow.WorldWrite.fill_box(0, x, foot - 2, x, x, foot + 3, x, 0)
+            marrow.WorldWrite.fill_box(0, x, foot - 3, x, x, foot + up, x, CA_BLOCKS)
+            for kind in [marrow.HEIGHTMAP_WORLD_SURFACE, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES] { marrow.sim_set_heightmap_y(sim, 0, kind, x, x, foot + up) }
+        }
+        ca_survey(mut g)
+        for _i in 0..600 { if g.campus.orders.len() == 1 && g.campus.orders[0].phase != .Review { g.tick() } }
+        assert g.campus.orders.len() == 1 && g.campus.orders[0].phase == .Review
+        let a = g.campus.orders[0].area
+        for (x, z) in [(5i64, 5i64), (0, 0), (a.x0, a.z0), (a.x1, a.z1)] { assert g.campus.orders[0].natural(x, z) == std.f64.ceil(there.realty.map.height(x.to_f64(), z.to_f64())).to_i64() - 1 }
+    }
+}
+
+test "campus: only the crane's mast is the builders', and what somebody put where its arm turns stays" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim)
+        ca_survey(mut g)
+        let cells = ic_build.crane_cells(g.campus.orders[0].floor, 8, 8, 12)
+        let mast = ic_build.crane_mast(cells)
+        let theirs = cells[mast.len()]
+        assert mast.len() == 12 && theirs.x != 8
+        for at in mast { ic_host.put_state(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), crew_number("minecraft:barrier")) }
+        ic_host.put_state(0, theirs.x.to_i32(), theirs.y.to_i32(), theirs.z.to_i32(), crew_number("minecraft:barrier"))
+        g.campus.orders[0].crane = cells
+        assert campus_break(g, ic_host.broken_event(0, [mast[3].x, mast[3].y, mast[3].z], "minecraft:barrier", 1)) && gt_chat_has(sim, "[Builders] That is the builders' crane.")
+        assert !campus_break(g, ic_host.broken_event(0, [theirs.x, theirs.y, theirs.z], "minecraft:barrier", 1))
+        g.campus.orders[0].phase = .Cancelled
+        for _i in 0..41 { g.tick() }
+        assert g.campus.orders[0].crane.is_empty() && mast.all({ at => state_at(at) == 0 }) && state_at(theirs) != 0
+    }
+}
+
+test "campus: a company's building on the map cannot be broken, built into or blown up, nor where its place stands a second time" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, 9201, "minecraft:stone", true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        g.campus.companies = read_company_sites(std.sys.Fs.read_text("ic/mod/$COMPANY_SITES_FILE") ?? "")
+        assert g.campus.companies.len() == 30
+        g.tick()
+        g.combat.towns = []
+        // Quillon's branch in Valemont, from the block under its floor to its roof
+        let wall = ic_host.Event { x: 1087, y: 67, z: -2185, ..st_event(1, 0, "concrete") }
+        assert g.break_block(wall) && gt_chat_has(sim, "This is company property.") && g.place(wall) && g.place(ic_host.Event { x: 1137, y: 83, z: -2135, ..wall })
+        for out in [ic_host.Event { x: 1086, ..wall }, ic_host.Event { y: 66, ..wall }, ic_host.Event { y: 84, ..wall }, ic_host.Event { z: -2186, ..wall }, ic_host.Event { dim: 1, ..wall }] { assert !company_refused(g, out) }
+        marrow.sim_set_chunk_loaded(sim, 0, 1087 >> 4, -2185 >> 4, true)
+        for x in 1086i32..1088 { marrow.WorldWrite.set_block(0, x, 67, -2185, 9201) }
+        marrow.sim_begin_explosion(sim, [(1086, 67, -2185), (1087, 67, -2185)], [])
+        g.blown_up(0, ic_fight.vec3(1086.5, 67.5, -2184.5), 4.0)
+        let (gone, _) = marrow.sim_end_explosion(sim)
+        assert gone == [(1086, 67, -2185)]
+        for x in 1086i64..1088 { g.combat.rubble.push(Rubble { dim: 0, at: [x, 67, -2185], state: 9201, drops: false, by: 1 }) }
+        towns_fall(mut g)
+        assert ic_host.get_block(0, 1087, 67, -2185) == 9201
+
+        g.realty.open = false
+        assert !company_refused(g, wall)
+        g.built.twins = [ic_site.Twin.new("Quillon", [ic_site.Area { x0: 1080, z0: -2190, x1: 1140, z1: -2130 }], 68, (1088, -2160), (0, 0), 80, 0)]
+        assert company_refused(g, ic_host.Event { x: -1, y: 79, z: -25, ..wall }) && !company_refused(g, ic_host.Event { x: -2, y: 79, z: -25, ..wall }) && !company_refused(g, wall)
+    }
+}
+
+test "campus: a finished Factory of the home park gets a helipad on its roof for those who share it, until it is pulled down" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let names = ["minecraft:stone", "minecraft:sea_lantern", "minecraft:light_gray_concrete", "minecraft:black_concrete", "minecraft:yellow_concrete", "minecraft:white_concrete", "minecraft:gray_concrete"]
+    for i in 0..names.len() { marrow.sim_register_block_state(sim, 9401 + i.to_u32(), names[i], true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+    marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 3, 3, true)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        g.realty.land = ic_site.Land.new(ic_site.SiteTables.load_text(site_table), "${LOT_ROWS}\nhall\tFactory\t\tfactory\t0\t0\t45\t37\t64\t110000\t0\t3\t40\t32\t4\t65\t1", KEPT_ROWS)
+        let (owner, partner) = (g.trade.account(1), g.trade.account(2))
+        g.realty.land.deeds = [ic_site.Deed { id: 6, what: .Lot { key: "hall" }, area: ic_site.Area { x0: 0, z0: 0, x1: 45, z1: 37 }, owner: ic_site.Person { key: owner, name: "Ann" },
+            company: "", paid: 0, sign: "", partners: [ic_site.Person { key: partner, name: "Bob" }], heirs: [], heirs_of: "" }]
+        for (x, y, z) in [(36i32, 76i32, 18i32), (8, 76, 18), (22, 78, 32), (22, 76, 4)] {
+            marrow.WorldWrite.set_block(0, x, y, z, 9401)
+            marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z, y)
+        }
+        // not while the hall goes up
+        g.estate.park.jobs = [ParkJob { lot: "hall", clear: false }]
+        g.clock = 207
+        let c = ft_crowd()
+        roof_pads(mut g, c)
+        assert g.waters.company.pads.is_empty()
+        g.estate.park.jobs = []
+        roof_pads(mut g, c)
+        let pad = ic_sea.Pos { x: 22, y: 79, z: 18 }
+        assert g.pad_for(owner, 0, 0) == .Some(pad) && g.pad_for(partner, 0, 0) == .Some(pad) && g.pad_for(owner + partner + 1, 0, 0) is .None
+        // the H, its lamps, the deck round it and its rim; nothing is filled in below
+        assert ic_host.get_block(0, 22, 78, 18) == 9406 && ic_host.get_block(0, 16, 78, 18) == 9402 && ic_host.get_block(0, 14, 78, 18) == 9407 && ic_host.get_block(0, 11, 78, 18) == 9403
+        assert ic_host.get_block(0, 22, 77, 18) == 0
+        // one of their own may stand on it, and a second look builds nothing
+        g.waters.company.add_pad(ic_sea.Pad { at: ic_sea.Pos { x: 22, y: 80, z: 18 }, owner: owner })
+        roof_pads(mut g, c)
+        assert g.waters.company.pads.len() == 2 && g.pad_for(partner, 0, 0) == .Some(pad)
+        let sold = std.mem.replace(mut g.realty.land.deeds, [])
+        assert g.pad_for(partner, 0, 0) is .None
+        roof_pads(mut g, c)
+        assert g.waters.company.pads.map({ p => p.owner }) == [owner]
+        // a Complex comes with a pad painted on its roof: that one is taken, and no other is built
+        g.realty.land.deeds = sold
+        let hall = g.realty.land.lots.find_index({ l => l.key == "hall" }) ?? 0
+        g.realty.land.lots[hall].tier = COMPLEX_TIER
+        marrow.WorldWrite.set_block(0, 22, 78, 18, 0)
+        marrow.WorldWrite.set_block(0, 17, 77, 33, 9405)
+        roof_pads(mut g, c)
+        assert g.pad_for(partner, 0, 0) == .Some(ic_sea.Pos { x: 17, y: 78, z: 33 }) && ic_host.get_block(0, 22, 78, 18) == 0
+    }
+}
+
+test "campus: residents and the crew itself do not stop the work" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    // with these the people near a player are entities, as in the game
+    marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), content.id_hash("indcomplex", "industrial_npc"), 1)
+    marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), content.id_hash("indcomplex", "town_npc"), 2)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim)
+        ca_survey(mut g)
+        let who = pt_settle(mut g, 0, 0)
+        let (id, _) = tt_button(gt_seen(g, 1), ic_build.CONFIRM)
+        let _ = tt_click(mut g, 1, ic_build.CONFIRM, id, 0, "")
+        let _ = tt_click(mut g, 1, ic_build.PAY, id, -1, "")
+        gt_move(1, 0, 28.5)
+        for _i in 0..60 { g.tick() }
+        let area = g.campus.orders[0].area
+        let resident = pt_actor(g, who)
+        assert area.has(whole(resident.x), whole(resident.z)) && ic_host.person_health(resident.entity) is .Some(_)
+        assert g.folk.actors.any({ a => a.id != who && area.has(whole(a.x), whole(a.z)) })
+        // The first of the crew has the shovel, the others pickaxes.
+        let crew = Area.Campus.number()
+        assert g.folk.cast.members.count({ m => m.area == crew && m.held == "iron_shovel" }) == 1
+        assert g.folk.cast.members.count({ m => m.area == crew && m.held == "iron_pickaxe" }) == 2
+        assert ca_until(mut g, 3000, { o => o.phase == .Done })
+        assert g.build.firms.jobs[0].done
+    }
+}
+
+test "campus: skipping and cancelling a site give the money back, and a stranger can do neither" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim)
+        ca_survey(mut g)
+        let start = tt_money(g, 1)
+        let (id, _) = tt_button(gt_seen(g, 1), ic_build.CONFIRM)
+        let _ = tt_click(mut g, 1, ic_build.CONFIRM, id, 0, "")
+        gt_move(1, 0, 28.5)
+        let _ = tt_click(mut g, 1, ic_build.PAY, id, -1, "")
+        assert ca_until(mut g, 3000, { o => o.slots[3].state == .Working })
+        let other = g.trade.account(2)
+        assert site_drop(mut g, other, 0) == "That order is not open." && site_skip(mut g, other, 0, 3) == "That order is not running."
+        assert site_skip(mut g, g.trade.account(1), 0, 0) == "Only a building can be skipped."
+        assert tt_click(mut g, 1, ic_build.SKIP, id, 3, "").starts_with("Left out. ")
+        assert g.build.firms.jobs.is_empty() && g.campus.orders[0].slots[3].state == .Skipped
+        assert ca_until(mut g, 5, { o => o.phase == .Done })
+        let o = g.campus.orders[0].clone()
+        assert start - tt_money(g, 1) == o.spent && o.spent + o.refunded == o.total && o.refunded > 0
+        tb_app(mut g, 1, "Sites")
+        let _ = tt_click(mut g, 1, ic_build.CLEAR_ORDER, id, 0, "")
+        assert g.campus.orders[0].cleared
+        // the list leads to the launch sites and back
+        let _ = tt_button(gt_seen(g, 1), ic_build.LAUNCH_SITE)
+        let _ = tt_click(mut g, 1, ic_build.LAUNCH_SITE, 0, 0, "")
+        assert gt_seen(g, 1).title == "Launch Site"
+        let _ = tt_click(mut g, 1, ic_ui.VERB_BACK, 0, 0, "")
+        assert gt_seen(g, 1).title == "Sites"
+    }
+}
+
+// ---- equipment ----
+
+/// A field with a finished power yard on it that player 1 ordered.
+fn ca_yard(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, std.sys.Fs } {
+    let g = bu_game(sim)
+    let key = g.trade.account(1)
+    g.trade.market.add_personal(key, 900000, "test", 0)
+    let area = ic_site.Area { x0: -24, z0: -16, x1: 23, z1: 15 }
+    g.build.firms.jobs.push(ic_build.Job { id: 9, owner: key, firm: "ironbridge_construction", what: "power_yard", run: .None, grounds: [], tier: 0, look: 0, rot: 0, x: 0, z: 0, floor: 60,
+        area: area, paid: 0, before: .None, done: true, gates: [], open: false, low: ic_build.Place { x: 0, y: 0, z: 0 }, wide: 1, deep: 1, palette: [], cells: [], kinds: [], next: 0, steps: 0,
+        ticks: 0, elapsed: 0, scaffold: [] })
+    g
+}
+
+fn ca_equipment(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    tb_app(mut g, 1, "Builders")
+    let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+    let (target, _) = tt_button(gt_seen(g, 1), ic_build.EQUIP)
+    let _ = tt_click(mut g, 1, ic_build.EQUIP, target, 0, "")
+}
+
+test "campus: bought equipment is brought by an installer and is the buyer's, and what is not in yet can be given back" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_yard(sim)
+        let key = g.trade.account(1)
+        gt_move(1, 0, 40.5)
+        let start = tt_money(g, 1)
+        // a spot something else stands in is not sold
+        let t = job_target(g.build.firms.book, g.build.firms.jobs[0]) ?? return
+        let first = equip_offers(mut g, t)[0].clone()
+        let .Some(at) = g.build.firms.book.placed(g.build.firms.jobs[0], first.spot) else { return }
+        let (x, y, z) = whole_place(at.low)
+        ic_host.put_state(0, x, y, z, BU_BLOCKS + 1)
+        let shut = equip_offers(mut g, t)[0].clone()
+        assert shut.fit is .Blocked { by } && by.ends_with(" at $x, $y, $z")
+        assert equip_buy(mut g, key, [t.clone()], ["power_yard/${first.spot.id}"]).starts_with("Nothing to buy there") && tt_money(g, 1) == start
+        ic_host.put_state(0, x, y, z, 0)
+        ca_equipment(mut g)
+        assert gt_seen(g, 1).title == "Equipment: bought and installed for you"
+        let (target, pick) = tt_button(gt_seen(g, 1), ic_build.BUY_PACK)
+        // nor anything at another price than the button showed
+        assert tt_click(mut g, 1, ic_build.BUY_PACK, target, pick - ic_build.SHOWN, "") == PRICE_CHANGED && tt_money(g, 1) == start
+        assert tt_click(mut g, 1, ic_build.BUY_PACK, target, pick, "") == "Bought. The crew installs it item by item."
+        let lines = g.campus.equip.lines.clone()
+        let paid: i64 = 0
+        for l in lines { paid += l.paid }
+        assert lines.len() > 1 && start - tt_money(g, 1) == paid
+        assert equip_pack(mut g, key, job_target(g.build.firms.book, g.build.firms.jobs[0]) ?? return, "", true).starts_with("Nothing to buy there")
+        // a stranger gets nothing back
+        let last = lines[lines.len() - 1].clone()
+        assert equip_refund(mut g, g.trade.account(2), last.id.to_i64()) == "That is not your order."
+        assert equip_refund(mut g, key, last.id.to_i64()) == "Paid back to the account that paid." && start - tt_money(g, 1) == paid - last.paid
+        let owned = g.trade.owned.len()
+        for _i in 0..3000 { if !g.campus.equip.lines.is_empty() { g.tick() } }
+        assert g.campus.equip.lines.is_empty() && g.trade.owned.len() == owned + lines.len() - 1
+        // the last of the news goes out a little later
+        for _i in 0..20 { g.tick() }
+        for l in lines { if l.id != last.id { assert g.trade.owned.any({ o => o.owner == key }) && gt_chat_has(sim, "Equipment: The ${equip_name(g.trade.market, l.item)} is installed at ") } }
+        // what stands counts as installed
+        let offers = equip_offers(mut g, job_target(g.build.firms.book, g.build.firms.jobs[0]) ?? return)
+        assert offers.filter({ o => o.fit is .Filled }).len() == lines.len() - 1
+    }
+}
+
+test "campus: money for equipment comes back when its building is gone, and whoever is in the spot is asked to move" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_yard(sim)
+        let key = g.trade.account(1)
+        let t = job_target(g.build.firms.book, g.build.firms.jobs[0]) ?? return
+        let start = tt_money(g, 1)
+        let first = equip_offers(mut g, t)[0].clone()
+        let .Some(at) = g.build.firms.book.placed(g.build.firms.jobs[0], first.spot) else { return }
+        let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: at.low.x.to_f64() + 0.5, y: at.low.y.to_f64(), z: at.low.z.to_f64() + 0.5 }, 0.9, 1.4, 10.0)
+        assert cow.bits != 0
+        assert equip_buy(mut g, key, [t], ["power_yard/${first.spot.id}"]) == ""
+        for _i in 0..12 { g.tick() }
+        assert g.campus.equip.lines.len() == 1 && g.campus.equip.lines[0].why == "Somebody is standing in the spot."
+        // through a save, then the building goes
+        let data = campus_save(g)
+        assert (try campus_load(mut g, move data)) is .Ok(_)
+        assert g.campus.equip.lines.len() == 1 && g.campus.equip.visits.len() == 1
+        g.build.firms.jobs = []
+        for _i in 0..21 { g.tick() }
+        assert g.campus.equip.lines.is_empty() && tt_money(g, 1) == start
+    }
+}
+
+test "campus: a machine the installer set down goes back on its item at the price that was paid for it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_yard(sim)
+        g.build.firms.jobs[0].what = "factory"
+        let t = job_target(g.build.firms.book, g.build.firms.jobs[0]) ?? return
+        gt_move(1, 0, 46.5)
+        assert equip_buy(mut g, g.trade.account(1), [t], ["factory/weld", "factory/laser"]) == ""
+        // data\market\items.tsv: 65,000 and a tenth for the installer
+        assert g.campus.equip.lines.any({ l => l.item == "robot_weld_cell" && l.paid == 71500 })
+        for _i in 0..3000 { if !g.campus.equip.lines.is_empty() { g.tick() } }
+        // the price of a laser cutter never rose, so it carries none
+        assert g.campus.equip.lines.is_empty() && g.trade.owned.len() == 2 && g.trade.stamps.len() == 1 && g.trade.stamps[0].paid == 65000
+        let at = g.trade.stamps[0]
+        let back = machine_back(mut g, ic_host.Event { player_id: 1, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32(), block_hash: our("robot_weld_cell"), ..ic_host.event() })
+        assert g.trade.name_of(back.bits) == "robot_weld_cell" && ic_host.marks_read(back.meta).0.paid == 65000 && g.trade.stamps.is_empty()
+    }
+}
+
+test "campus: my places sell the equipment of a building on the land, and what is on its way can be given back there" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_yard(sim)
+        let key = g.trade.account(1)
+        g.realty.land.deeds = [ic_site.Deed { id: 5, what: .Chunk, area: ic_site.Area { x0: -30, z0: -30, x1: 30, z1: 30 }, owner: ic_site.Person { key: key, name: "P" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" }]
+        tb_app(mut g, 1, "My Businesses")
+        let places = ot_lines(g, 1, DO_PLACE)
+        assert places.len() == 1
+        let _ = tt_click(mut g, 1, DO_PLACE, places[0].a, 0, "")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, PLACE_MACHINES.to_i64(), 0, "")
+        let name = equip_name(g.trade.market, "gen_gas")
+        assert ot_row(g, 1, "All of it: Equipment, 2 machines") >= 0 && ot_row(g, 1, "Full equipment screen") >= 0
+        let row = ot_row(g, 1, "$name: 2 free spots")
+        assert row >= 0
+        let _ = tt_click(mut g, 1, DO_ROW, row, 0, "")
+        assert ot_says(gt_seen(g, 1), "installed each. 0 in place. Paid from your own money.")
+        let start = tt_money(g, 1)
+        let _ = tt_click(mut g, 1, DO_OPEN, 0, 0, "")
+        let (target, spot) = tt_button(gt_seen(g, 1), ic_build.BUY_SPOT)
+        assert target == ic_build.job_key(9) && spot % ic_build.SHOWN == 0
+        assert tt_click(mut g, 1, ic_build.BUY_SPOT, target, spot + ic_build.SHOWN, "") == PRICE_CHANGED && tt_money(g, 1) == start
+        assert tt_click(mut g, 1, ic_build.BUY_SPOT, target, spot, "").starts_with("Bought.")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_BACK, 0, 0, "")
+        assert ot_row(g, 1, "$name: 1 free spot") >= 0
+        // it leads to the spot that is paid, whose button gives the money back
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, ic_ui.OF_MOVES.to_i64(), 0, "")
+        let _ = tt_click(mut g, 1, DO_ROW, ot_row(g, 1, "$name on its way"), 0, "")
+        assert ot_says(gt_seen(g, 1), "Paid ${ic_core.money(start - tt_money(g, 1))}. The crew installs it when the building is ready.")
+        let _ = tt_click(mut g, 1, DO_OPEN, 0, 0, "")
+        let (line, _) = tt_button(gt_seen(g, 1), ic_build.REFUND)
+        assert tt_click(mut g, 1, ic_build.REFUND, line, 0, "") == "Paid back to the account that paid." && tt_money(g, 1) == start
+        // the page tells how the land stands with power as soon as something there draws any
+        assert ot_says(gt_seen(g, 1), "Without own generators the site runs on the town grid.")
+        let _ = g.work.put(ic_work.Place { kind: g.work.t.machine("manual_lathe"), pos: ic_work.Pos.new(28, 61, 28), face: 0, dim: 0 })
+        for _i in 0..45 { g.tick() }
+        assert ot_says(gt_seen(g, 1), "Power: Needs 5 kW, own generators 0 kW, grid bill ${ic_core.money(g.work.grid_fee(0))} a day (town power not ordered).")
+    }
+}
+
+test "campus: a dock takes a headquarters on its deck without work on the ground, and nothing else" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim)
+        yard_lots(g.waters.sea.docks, mut g.realty.land)
+        let d = g.waters.sea.docks[yt_dock(g)].clone()
+        let (x0, z0, x1, z1) = d.bounds()
+        let key = g.trade.account(1)
+        g.realty.land.deeds = [ic_site.Deed { id: 6, what: .Lot { key: d.id.clone() }, area: ic_site.Area { x0: x0, z0: z0, x1: x1, z1: z1 }, owner: ic_site.Person { key: key, name: "P" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" }]
+        marrow.sim_set_chunks_loaded(sim, 0, ((x0 >> 4) - 2).to_i32(), ((z0 >> 4) - 2).to_i32(), ((x1 >> 4) + 2).to_i32(), ((z1 >> 4) + 2).to_i32(), true)
+        let (x, z) = d.middle()
+        yt_stand(1, x, z)
+        tb_app(mut g, 1, "Sites")
+        let _ = tt_click(mut g, 1, ic_build.NEW_BUILD, 0, 0, "")
+        // the first layout is too big a thing for a dock, whatever its size
+        assert g.campus.orders.is_empty() && gt_seen(g, 1).widgets.any({ w => w is .Button { verb, why, .. } && verb == ic_build.SURVEY && why == "This land is too small for that layout." })
+        let singles = g.campus.layouts.len().to_i64()
+        let _ = tt_click(mut g, 1, ic_build.PICK_LAYOUT, singles + 3, 0, "")
+        assert tt_click(mut g, 1, ic_build.SURVEY, 0, 0, "") == "Only a headquarters can go on a dock lot. Other buildings need deeded land."
+        let _ = tt_click(mut g, 1, ic_build.PICK_LAYOUT, singles, 0, "")
+        assert tt_click(mut g, 1, ic_build.SURVEY, 0, 0, "") == SURVEYING
+        assert ca_until(mut g, 200, { o => o.phase == .Review })
+        let o = g.campus.orders[0]
+        assert o.is_on_dock() && o.floor == ic_sea.YARD_DECK && o.note == "" && o.slots.map({ s => s.step }) == [ic_build.Step.Foundation, ic_build.Step.Building]
+        assert launch_plots(g, key).is_empty()
+    }
+}
+
+test "campus: the marks on the floor name what goes there" {
+    let m = FloorMark { x: 10, y: 61, z: 10, wide: 4, deep: 2, kind: 0, item: "Steam Turbine" }
+    assert crosses(m, (8.0, 62.6, 11.0), (0.8, -0.3, 0.0)) && !crosses(m, (8.0, 62.6, 11.0), (-0.8, -0.3, 0.0)) && !crosses(m, (0.0, 62.6, 11.0), (1.0, -0.1, 0.0))
+    let sent: Vec<FloorMark> = [m.clone()]
+    let text = std.json.encode(sent)
+    let raw: [u8] = text
+    assert marks_unpack(raw) == .Some([FloorMark { x: 10, y: 61, z: 10, wide: 4, deep: 2, kind: 0, item: "Steam Turbine" }]) && marks_unpack([1u8, 2]) is .None
+}
+
+// ---- the launch site ----
+
+test "campus: a launch site is ordered with its machines on the player's land, and dropping it gives their money back" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim)
+        let key = g.trade.account(1)
+        g.trade.market.add_personal(key, 99000000, "test", 0)
+        g.realty.land.deeds[0].area = ic_site.Area { x0: -96, z0: -96, x1: 95, z1: 95 }
+        tb_app(mut g, 1, "Launch Site")
+        assert gt_seen(g, 1).title == "Launch Site"
+        let start = tt_money(g, 1)
+        let (shown, b) = tt_button(gt_seen(g, 1), ic_build.LAUNCH_ORDER)
+        assert shown == 0
+        let said = tt_click(mut g, 1, ic_build.LAUNCH_ORDER, shown, b, "")
+        assert said == "The builders are surveying. Open Sites to check and confirm the buildings. The equipment is paid and is installed as the buildings stand."
+        assert g.campus.orders.len() == 1 && g.campus.orders[0].layout == "launch_site" && g.campus.equip.lines.len() == 9
+        let paid: i64 = 0
+        for l in g.campus.equip.lines { paid += l.paid }
+        assert start - tt_money(g, 1) == paid
+        // one order on a piece of land
+        assert launch_plots(g, key).is_empty() && ic_build.promised(g.campus.orders).len() == 5
+        assert site_drop(mut g, key, 0) == "The order is dropped. No money was taken and no block was changed."
+        for _i in 0..21 { g.tick() }
+        assert g.campus.equip.lines.is_empty() && tt_money(g, 1) == start
+    }
+}
+
+test "campus: land for a launch site is not bought without the money for the machines that go with it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_game(sim)
+        let key = g.trade.account(1)
+        let (mx, mz, _, _) = CA_LIVE
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: mx.to_f64() + 0.5, y: 70.0, z: mz.to_f64() + 0.5 }, 90.0, 0.0)
+        tb_app(mut g, 1, "Launch Site")
+        let (shown, b) = tt_button(gt_seen(g, 1), ic_build.LAUNCH_ORDER)
+        // enough for the land alone
+        g.trade.market.add_personal(key, shown + 5000 - tt_money(g, 1), "test", 0)
+        let start = tt_money(g, 1)
+        assert shown > 0 && start == shown + 5000
+        let said = tt_click(mut g, 1, ic_build.LAUNCH_ORDER, shown, b, "")
+        assert said.starts_with("Not enough money: this costs ") && said.ends_with(" and you have ${ic_core.money(start)}. Nothing was paid.")
+        assert tt_money(g, 1) == start && g.realty.land.deeds.len() == 1 && g.campus.orders.is_empty()
+        g.trade.market.add_personal(key, 99000000, "test", 0)
+        assert tt_click(mut g, 1, ic_build.LAUNCH_ORDER, shown, b, "").starts_with("You bought a 192 x 192 parcel")
+        assert g.realty.land.deeds.len() == 2 && g.campus.orders.len() == 1 && g.campus.equip.lines.len() == 9
+    }
+}
+
+/// Land with a finished launch site as player 1 may order it, of which only the ground kept for the Anvil pad (job 21) and
+/// the power yard (job 22) matter here, and the Launch Site app open.
+fn ca_kept_ground(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net, std.sys.Fs } {
+    let g = ca_game(sim)
+    let key = g.trade.account(1)
+    g.trade.market.add_personal(key, 99000000, "test", 0)
+    g.realty.land.deeds[0].area = ic_site.Area { x0: -96, z0: -96, x1: 95, z1: 95 }
+    let l = ic_build.index_by(g.campus.layouts, { q => q.id == "launch_site" }) ?? 999
+    let wish = order_wish(g, key, plots_of(g, key)[0], g.build.firms.book.site_firms()[0], 0, 100)
+    let made = layout_made(mut g, l, wish)
+    let .Ok(o) = made else {
+        assert "no launch site" == ""
+        return g
+    }
+    for (piece, id) in [("launch_ground", 21u64), ("launch_power", 22u64)] {
+        let s = ic_build.index_by(o.slots, { q => q.step == .Building && q.piece == piece }) ?? 999
+        let j = o.job(s, id)
+        j.owner = key
+        j.floor = 66
+        j.done = true
+        g.build.firms.jobs.push(j)
+    }
+    tb_app(mut g, 1, "Launch Site")
+    g
+}
+
+test "campus: the Anvil pad is added later on the ground kept for it, with its machines and two turbines, and takes the ground's place" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_kept_ground(sim)
+        let key = g.trade.account(1)
+        let start = tt_money(g, 1)
+        let (job, _) = tt_button(gt_seen(g, 1), ic_build.LAUNCH_ADD)
+        assert job == 21
+        assert tt_click(mut g, 1, ic_build.LAUNCH_ADD, job, 0, "") == "$SURVEYING The Anvil equipment is paid."
+        // data\building\spots.tsv: the pad needs 19 machines, and two more turbines go into the yard
+        let lines = g.campus.equip.lines.clone()
+        assert lines.len() == 21 && lines.filter({ l => l.job == 22 && l.item == "gen_steam" }).len() == 2 && lines.filter({ l => l.piece == "launch_anvil" }).len() == 19
+        let paid: i64 = 0
+        for l in lines { paid += l.paid }
+        assert start - tt_money(g, 1) == paid
+        assert ic_build.promised(g.campus.orders).len() == 1 && tt_click(mut g, 1, ic_build.LAUNCH_ADD, job, 0, "") == ORDER_THERE
+        // the chunks the survey asks for are here
+        marrow.sim_set_chunks_loaded(sim, 0, -8, -8, 7, 7, true)
+        // it stands on the floor the ground has, whatever lies round it
+        for _i in 0..300 { if g.campus.orders[0].phase == .Survey { g.tick() } }
+        assert g.campus.orders[0].phase == .Review && g.campus.orders[0].floor == 66 && g.campus.orders[0].over == 21
+        g.campus.orders[0].seen = true
+        assert site_confirm(mut g, key, 0, false).starts_with("Confirmed.")
+        // once the pad stands the kept ground is off the books, and the machines wait for the pad
+        let s = ic_build.index_by(g.campus.orders[0].slots, { q => q.step == .Building }) ?? 999
+        let pad = g.campus.orders[0].job(s, 30)
+        pad.done = true
+        g.build.firms.jobs.push(pad)
+        g.campus.orders[0].slots[s].job = 30
+        finish_piece(mut g, 0, s, g.build.firms.jobs.len() - 1)
+        assert g.build.firms.jobs.map({ j => j.id }) == [22, 30] && g.build.firms.jobs[1].owner == key && kept_grounds(g, key).is_empty()
+        equip_sweep(mut g)
+        assert g.campus.equip.lines.filter({ l => l.job == 30 }).len() == 19
+    }
+}
+
+test "campus: the crew takes up the ground kept for the Anvil pad, hollows it once filled too, but not what somebody put there" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_kept_ground(sim)
+        let key = g.trade.account(1)
+        let land = g.build.firms.jobs[0].area.grow(3)
+        let lowest: i64 = 999
+        let highest: i64 = 0
+        for z in land.z0..land.z1 + 1 {
+            for x in land.x0..land.x1 + 1 {
+                let y = std.f64.ceil(g.realty.map.height(x.to_f64(), z.to_f64())).to_i64() - 1
+                lowest = std.num.min(lowest, y)
+                highest = std.num.max(highest, y)
+            }
+        }
+        // all of it was a hollow, which the crew of the launch site filled
+        let floor = highest + 2
+        g.build.firms.jobs[0].floor = floor
+        let .Some(kept) = kept_plan(g, 21) else {
+            assert "no plan" == ""
+            return
+        }
+        let .Some(pad) = g.build.firms.book.building("launch_anvil", 0, g.build.firms.jobs[0].look, 0, 0, 0, .Some(floor), { _, _ => floor }) else {
+            assert "no pad" == ""
+            return
+        }
+        let names: Vec<str> = []
+        for palette in [kept.palette.clone(), pad.palette.clone()] { for s in palette { if ic_host.state_id(s) is .None && !ic_build.is_air(s) && !names.contains(s) { names.push(s.clone()) } } }
+        for i in 0..names.len() {
+            let first = !names[0..i].any({ n => bare_block(n) == bare_block(names[i]) })
+            marrow.sim_register_block_state(sim, CA_BLOCKS + 500 + i.to_u32(), names[i], first, marrow.BLOCK_FULL_CUBE, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        }
+        marrow.sim_add_named_tag(sim, 0, "minecraft:substrate_overworld", [std.hash.xxh64("minecraft:dirt", 0), std.hash.xxh64("minecraft:grass_block", 0), std.hash.xxh64("minecraft:coarse_dirt", 0)])
+        marrow.sim_set_chunks_loaded(sim, 0, -8, -8, 7, 7, true)
+        marrow.WorldWrite.fill_box(0, land.x0.to_i32(), lowest.to_i32() - 20, land.z0.to_i32(), land.x1.to_i32(), floor.to_i32() - 1, land.z1.to_i32(), CA_BLOCKS)
+        marrow.WorldWrite.fill_box(0, land.x0.to_i32(), floor.to_i32(), land.z0.to_i32(), land.x1.to_i32(), floor.to_i32(), land.z1.to_i32(), CA_GRASS)
+        let edge: Vec<ic_build.Place> = []
+        for n in 0..kept.cells.len() {
+            if kept.cells[n] == ic_build.NOTHING { continue }
+            let at = kept.place(n)
+            let name = kept.palette[kept.cells[n].to_u64()]
+            ic_host.put_state(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), ic_host.state_id(name) ?? 0)
+            if name == "minecraft:black_concrete" { edge.push(at) }
+        }
+        for z in land.z0..land.z1 + 1 {
+            for x in land.x0..land.x1 + 1 {
+                for kind in [marrow.HEIGHTMAP_WORLD_SURFACE, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES] { marrow.sim_set_heightmap_y(sim, 0, kind, x.to_i32(), z.to_i32(), floor.to_i32()) }
+            }
+        }
+        assert edge.len() > 24
+        gt_move(1, 0, -200.5)
+        let _ = tt_click(mut g, 1, ic_build.LAUNCH_ADD, 21, 0, "")
+        assert ca_until(mut g, 300, { o => o.phase == .Review })
+        g.campus.orders[0].seen = true
+        assert site_confirm(mut g, key, 0, false).starts_with("Confirmed.") && site_pay(mut g, key, 0, -1).starts_with("Paid")
+        // one spot of the edge is somebody's by now
+        let theirs = edge[0]
+        ic_host.put_state(0, theirs.x.to_i32(), theirs.y.to_i32(), theirs.z.to_i32(), g.campus.stuff[ic_build.LINE_STUFF.to_u64()])
+        let f = ic_build.index_by(g.campus.orders[0].slots, { q => q.step == .Foundation }) ?? 999
+        assert ca_until(mut g, 3000, { o => o.slots[f].job != 0 || o.slots[f].waiting != "" })
+        assert g.campus.orders[0].slots[f].waiting == "" && g.campus.orders[0].slots[f].job != 0
+        assert ic_host.block_name(0, theirs.x.to_i32(), theirs.y.to_i32(), theirs.z.to_i32()) == "minecraft:yellow_concrete"
+        assert !edge[1..edge.len()].any({ at => ic_host.block_name(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()) == "minecraft:black_concrete" })
+    }
+}
+
+test "campus: a dropped Anvil pad gives the money for its machines back, and without a power yard there are no turbines" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = ca_kept_ground(sim)
+        let key = g.trade.account(1)
+        let start = tt_money(g, 1)
+        assert launch_add(mut g, g.trade.account(2), ic_build.LaunchWish {}, 0, 100, 21) == "That reserved ground is not there any more."
+        let _ = g.build.firms.jobs.try_remove(1)
+        let said = tt_click(mut g, 1, ic_build.LAUNCH_ADD, 21, 0, "")
+        assert said == "Turbines not bought: the power yard is not standing. $SURVEYING The Anvil equipment is paid."
+        assert g.campus.equip.lines.len() == 19 && tt_money(g, 1) < start
+        assert site_drop(mut g, key, 0) == "The order is dropped. No money was taken and no block was changed."
+        equip_sweep(mut g)
+        assert g.campus.equip.lines.is_empty() && tt_money(g, 1) == start && kept_grounds(g, key).len() == 1
+        // buildings only, when no equipment is wanted
+        let _ = tt_click(mut g, 1, ic_build.LAUNCH_GEAR, 0, 0, "")
+        assert tt_click(mut g, 1, ic_build.LAUNCH_ADD, 21, 0, "") == SURVEYING && g.campus.equip.lines.is_empty() && tt_money(g, 1) == start
+    }
+}
+
+/// Where tools/assets/gen_campus_proof.py buys its launch site: the middle, the price of the land and its ground.
+const CA_LIVE: (i64, i64, i64, i64) = (-1440, 1440, 31000, 68)
+
+test "campus: the live run's land is free, even and has the price it is bought for" {
+    provide { std.sys.SystemFs } {
+        let g = Game.new()
+        g.realty.map = ic_site.NatMap.load(std.sys.Fs.read("ic/mod/${MAP_FILE}") ?? [])
+        let who = who_of(g, 1)
+        let best: (i64, i64, i64, i64) = (0, 0, 0, 0)
+        let least: f64 = 999.0
+        for i in -12i64..13 { for j in -12i64..13 {
+            let (x, z) = (i * 192 + 96, j * 192 + 96)
+            let q = g.realty.land.quote(mut g.realty.map, who, .M, x, z)
+            if !q.no.is_empty() || q.coast { continue }
+            let (low, high): (f64, f64) = (999.0, 0.0)
+            for a in 0i64..13 { for b in 0i64..13 {
+                let h = g.realty.map.height((q.area.x0 + a * 16).to_f64(), (q.area.z0 + b * 16).to_f64())
+                low = std.f64.min(low, h)
+                high = std.f64.max(high, h)
+            } }
+            if high - low < least {
+                least = high - low
+                best = (x, z, q.price, std.f64.ceil(g.realty.map.height(x.to_f64(), z.to_f64())).to_i64())
+            }
+        } }
+        let want = CA_LIVE
+        assert "${best.0} ${best.1} ${best.2} ${best.3}" == "${want.0} ${want.1} ${want.2} ${want.3}"
+    }
+}
+
+test "campus: the builders' crane is a head on pieces of mast, works only while the site does" {
+    let g = Game.new()
+    let cells = ic_build.crane_cells(70, 20, 20, 18)
+    assert ic_build.crane_high(cells) == 18 && cells[0].y == 71 && cells[17].x == 20 && cells[18].x != 20
+    show_crane(mut g, cells, true)
+    assert g.scene.len() == 6
+    assert g.scene.get(crane_prop(cells[0], 0)) is .Some(head) && head.y == 88.0 && head.spin > 0.0
+    // The lowest piece ends in the ground.
+    assert g.scene.get(crane_prop(cells[0], 5)) is .Some(low) && low.y == 68.0
+    show_crane(mut g, cells, false)
+    assert g.scene.get(crane_prop(cells[0], 0)) is .Some(rest) && rest.spin == 0.0 && rest.phase == 0.0
+}

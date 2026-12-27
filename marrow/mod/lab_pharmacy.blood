@@ -1,0 +1,179 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Pharmacies and the houses of the four medicine makers: their counters, and what can be broken open there. What is inside,
+// how long a cut takes and when it is full again are ic_work's rules.
+
+const PHARMACY: str = "citycare_pharmacy"
+/// The kinds of ic_work's cabinets, by number.
+const CABINETS: [str; 4] = ["drug_cabinet", "lab_fridge", "data_safe", "pharma_till"]
+const TILL: u8 = 3
+const CUT_REACH: i64 = 6
+
+/// Where the original builds them: the company, the middle of its campus, and half its size along x and z.
+const CAMPUSES: [(str, i64, i64, i64, i64); 4] = [("halvorsen_biologics", -761, -1617, 28, 24), ("meridian_pharma", 699, -458, 28, 24),
+    ("calloway_therapeutics", 301, 2064, 28, 24), ("kestrel_biosciences", -6071, -1915, 28, 24)]
+
+/// Somebody cutting a cabinet open.
+@derive(Copy)
+pub struct Cutting { player: u32, dim: i32, x: i32, y: i32, z: i32, kind: u8, end: i64, total: i64 }
+
+fn campus_at(dim: i32, x: i32, z: i32) -> str {
+    if dim != 0 { return "" }
+    for c in CAMPUSES { if (x.to_i64() - c.1).abs() <= c.3 + 2 && (z.to_i64() - c.2).abs() <= c.4 + 2 { return c.0.clone() } }
+    ""
+}
+
+fn cabinet_kind(block: u64) -> Option<u8> {
+    for i in 0..CABINETS.len() { if content.id_hash("indcomplex", CABINETS[i]) == block { return .Some(i.to_u8()) } }
+    .None
+}
+
+/// The counter of a company; false when there is nobody to deal with.
+fn pharma_counter(mut g: Game, ev: ic_host.Event, company: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.trade.account(ev.player_id) != 0 && market_counter(mut g, ev.player_id, ic_market.Desk { company: company.clone(), person: true }, ev.dim, ev.x, ev.y, ev.z)
+}
+
+/// A click on one of the blocks of a pharmacy or a campus; false for any other block.
+fn pharma_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if ev.block_hash == content.id_hash("indcomplex", "pharmacy_counter") { return pharma_counter(mut g, ev, PHARMACY) }
+    if ev.block_hash == content.id_hash("indcomplex", "pharma_desk") {
+        let company = campus_at(ev.dim, ev.x, ev.z)
+        return pharma_counter(mut g, ev, if company == "" { CAMPUSES[0].0 } else { company })
+    }
+    if ev.block_hash == content.id_hash("indcomplex", DEALER) { return dealer_use(mut g, ev) }
+    let .Some(kind) = cabinet_kind(ev.block_hash) else { return false }
+    let i = cabinet_here(mut g, ev, kind)
+    if !ic_work.cabinet_check(mut g.work, i) {
+        ic_host.say_bar(ev.player_id, "Empty. It is restocked in about ${ic_work.cabinet_minutes_left(g.work, i)} min.")
+        return true
+    }
+    if kind == TILL {
+        break_open(mut g, ev.player_id, i)
+        return true
+    }
+    let ticks = ic_work.cabinet_cut_ticks(kind, tool_in_hand(g, ev.player_id))
+    if ticks < 0 {
+        ic_host.say_bar(ev.player_id, "Locked. Hold ${ic_work.cabinet_need(kind)} on it. Opening it sounds the alarm.")
+        return true
+    }
+    for c in g.labs.cutting { if c.player == ev.player_id && c.x == ev.x && c.y == ev.y && c.z == ev.z && c.dim == ev.dim { return true } }
+    g.labs.cutting = g.labs.cutting.filter { c => c.player != ev.player_id }
+    g.labs.cutting.push(Cutting { player: ev.player_id, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, kind: kind, end: g.work.time + ticks, total: ticks })
+    ic_host.say_bar(ev.player_id, "Cutting... stay close and keep the tool in hand.")
+    true
+}
+
+const DEALER: str = "street_dealer"
+
+/// The dealer of a drug lab sells to whoever his people do not dislike.
+fn dealer_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(ev.player_id)
+    let site = g.lands.realm.stash_near(table_spot(ev.x, ev.y, ev.z), 40) ?? u64.MAX
+    if key == 0 || site == u64.MAX || g.lands.realm.crime.sites[site].kind != "drug_lab" {
+        ic_host.say_bar(ev.player_id, "\"I don't know you.\"")
+        return true
+    }
+    let d = ic_realm.Deal { said: [], takes: [], gifts: [], guards: [] }
+    g.lands.realm.find_stash(g.lands.t, mut d, key, site)
+    for line in d.said { let _ = ic_host.tell(ev.player_id, line) }
+    let standing = g.lands.realm.crime_standing(key, g.lands.realm.crime.sites[site].faction)
+    if standing < -14 {
+        ic_host.say_bar(ev.player_id, "\"Not selling to you. Get lost.\" (standing $standing: you need to be at least neutral)")
+        return true
+    }
+    pharma_counter(mut g, ev, "street_dealers")
+}
+
+fn tool_in_hand(g: Game, player: u32) -> str needs { marrow.WorldRead } {
+    let h = held_by(g, player)
+    if h.is_empty() { "" } else { g.work.t.items.ids[h.id.to_u64()].clone() }
+}
+
+fn cabinet_index(g: Game, dim: i32, at: ic_work.Pos) -> Option<u64> {
+    for i in 0..g.work.cabinets.len() { if g.work.cabinets[i].dim == dim && g.work.cabinets[i].pos == at { return .Some(i) } }
+    .None
+}
+
+/// Only cabinets that somebody touched are kept.
+fn cabinet_here(mut g: Game, ev: ic_host.Event, kind: u8) -> u64 {
+    let at = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    if cabinet_index(g, ev.dim, at) is .Some(i) { return i }
+    g.work.cabinets.push(ic_work.Cabinet { pos: at, dim: ev.dim, kind: kind, open: false, due: 0, hq: campus_at(ev.dim, ev.x, ev.z) != "" })
+    g.work.cabinets.len() - 1
+}
+
+/// Shows a cabinet open or closed, as it is turned.
+fn show_cabinet(c: ic_work.Cabinet, open: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (c.pos.x.to_i32(), c.pos.y.to_i32(), c.pos.z.to_i32())
+    let name = ic_host.block_name(c.dim, x, y, z)
+    if !name.starts_with("indcomplex:${CABINETS[c.kind.to_u64()]}") { return }
+    let _ = ic_host.set_named_block(c.dim, x, y, z, name.replace("open=${!open}", "open=${open}"))
+}
+
+fn break_open(mut g: Game, player: u32, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let loot = ic_work.cabinet_open(mut g.work, i, g.work.t)
+    let c = g.work.cabinets[i]
+    let (x, y, z) = (c.pos.x.to_i32(), c.pos.y.to_i32(), c.pos.z.to_i32())
+    show_cabinet(c, true)
+    let name = ic_host.block_name(c.dim, x, y, z)
+    let (dx, dz): (i32, i32) = if name.contains("facing=north") { (0, -1) } else if name.contains("facing=west") { (-1, 0) } else if name.contains("facing=east") { (1, 0) } else { (0, 1) }
+    for s in loot {
+        // Stolen money is one marked bundle that is worth the sum.
+        if s.id == g.work.t.item("cash_bundle") {
+            let bundle = ic_host.marks_write(marks_of(ic_market.Piece { paid: s.count.to_i64() })) ?? 0
+            ic_host.drop_item_meta(c.dim, x + dx, y, z + dz, content.id_hash("indcomplex", "cash_bundle"), 1, bundle)
+        } else { drop_held(c.dim, x + dx, y, z + dz, held_of(g, s)) }
+    }
+    ic_host.noise(if c.kind == TILL { "indcomplex:cash_register" } else { "minecraft:block.iron_trapdoor.open" }, c.dim, x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, 1.0, 0.7)
+    let stars: i64 = if c.hq { 3 } else if c.kind == TILL { 1 } else { 2 }
+    // Twice, as in the original: the alarm, and then the deed itself.
+    raise_alarm(mut g, ic_fight.Spot { dim: c.dim, x: x, y: y, z: z }, player, if c.hq { 80 } else { 40 }, true, stars, "you robbed a drug store or lab")
+    wanted_for(mut g, player, stars, 1, "you robbed a drug store or lab")
+    ic_host.say_bar(player, if c.kind == TILL { "Till emptied." } else { "Opened. The alarm is going off." })
+    if c.hq || c.kind != TILL {
+        let headline = if c.hq { "Break-in at a pharmaceutical lab: drug stock and research data stolen" } else { "Pharmacy robbed: controlled drugs taken" }
+        let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "crime", headline: headline, flags: 2, x: c.pos.x, y: c.pos.y, z: c.pos.z }, g.trade.market.now)
+    }
+}
+
+fn pharma_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.work.time
+    let i: u64 = 0
+    while i < g.labs.cutting.len() {
+        let c = g.labs.cutting[i]
+        let at = ic_work.Pos.new(c.x.to_i64(), c.y.to_i64(), c.z.to_i64())
+        let near = match ic_host.server_player_pose(c.player) {
+            .Some((dim, x, y, z, _yaw)) => dim == c.dim && at.dist_sqr(ic_work.Pos.new(std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64(), std.f64.floor(z).to_i64())) <= CUT_REACH * CUT_REACH,
+            .None => false,
+        }
+        let cabinet = cabinet_index(g, c.dim, at)
+        let holds = ic_work.cabinet_cut_ticks(c.kind, tool_in_hand(g, c.player)) >= 0
+        let shut = match cabinet { .Some(k) => !g.work.cabinets[k].open, .None => false }
+        let left = c.end - now
+        if !near || !holds || !shut || left <= 0 {
+            let _ = g.labs.cutting.swap_remove(i) ?? return
+            if near && holds && shut { if cabinet is .Some(k) { break_open(mut g, c.player, k) } } else if near { ic_host.say_bar(c.player, "Cut interrupted.") }
+            continue
+        }
+        if left % 7 == 0 { ic_host.noise("minecraft:block.chain.break", c.dim, c.x.to_f64() + 0.5, c.y.to_f64() + 0.5, c.z.to_f64() + 0.5, 0.9, 0.7 + (left % 21).to_f64() * 0.02) }
+        if left % 10 == 0 {
+            ic_host.puff("minecraft:crit", c.dim, (c.x.to_f64() + 0.5, c.y.to_f64() + 0.6, c.z.to_f64() + 0.5), (0.3, 0.3, 0.3), 0.05, 4)
+            ic_host.say_bar(c.player, "Cutting ${100 - left * 100 / std.num.max(1, c.total)}%")
+        }
+        i += 1
+    }
+    // A cabinet that is full again is closed and forgotten, as soon as its place is loaded.
+    if now % 100 != 32 { return }
+    let k: u64 = 0
+    while k < g.work.cabinets.len() {
+        let c = g.work.cabinets[k]
+        let cut = false
+        for one in g.labs.cutting { if one.x.to_i64() == c.pos.x && one.y.to_i64() == c.pos.y && one.z.to_i64() == c.pos.z { cut = true } }
+        if c.open || cut || !ic_host.is_loaded(c.dim, c.pos.x.to_i32(), c.pos.z.to_i32()) {
+            k += 1
+            continue
+        }
+        show_cabinet(c, false)
+        let _ = g.work.cabinets.swap_remove(k) ?? return
+    }
+}

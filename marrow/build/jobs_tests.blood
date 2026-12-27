@@ -1,0 +1,390 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A missing file fails here by name; an empty table would let a test pass without comparing anything.
+fn jt_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("ic/$path") ?? []
+    if data.is_empty() { data = std.sys.Fs.read("../../../ic/$path") ?? [] }
+    if data.is_empty() { let _ = dbg("ic/$path is missing from this copy of the tree") }
+    let file_is_there = !data.is_empty()
+    assert file_is_there
+    data
+}
+
+fn jt_table(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    ic_core.Table.parse(std.text.from_utf8(jt_file("data/oracle/$name.tsv")) ?? "")
+}
+
+fn jt_book() -> Book needs { std.sys.Fs } { Book.read(jt_file("mod/$PLANS_FILE")) }
+
+const jt_seed: u64 = 14695981039346656037
+
+/// The same sum of names and places as BuildOracle.hash.
+@overflow(wrap)
+fn jt_add(sum: u64, text: str) -> u64 {
+    let h = sum
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()) * 1099511628211 }
+    h
+}
+
+fn jt_hex(n: u64) -> str {
+    let out = ""
+    let left = n
+    loop {
+        let digit = left % 16
+        out = "${"0123456789abcdef"[digit..digit + 1]}$out"
+        left = left / 16
+        if left == 0 { return out }
+    }
+}
+
+fn jt_hash(p: Plan) -> str {
+    let sum = jt_seed
+    for i in 0..p.cells.len() {
+        if p.cells[i] == NOTHING { continue }
+        let at = p.place(i)
+        // the chain has a new name since the original wrote this
+        sum = jt_add(sum, "${at.x} ${at.y} ${at.z} ${p.palette[p.cells[i].to_u64()].replace("minecraft:iron_chain", "minecraft:chain")}\n")
+    }
+    jt_hex(sum)
+}
+
+fn jt_number(name: str) -> u32 { (std.hash.xxh64(name, 0) & 4294967295).to_u32() }
+
+/// The flat world of the oracle: grass at 60, three of dirt, stone.
+layer Ground.Flat: Ground {
+    fn state(at: Place) -> u32 {
+        jt_number(if at.y > 60 { "minecraft:air" } else if at.y == 60 { "minecraft:grass_block[snowy=false]" }
+            else if at.y > 56 { "minecraft:dirt" } else { "minecraft:stone" })
+    }
+    fn states(low: Place, wide: i64, tall: i64, deep: i64) -> Vec<u32> {
+        let out: Vec<u32> = []
+        for y in low.y..low.y + tall {
+            let state = jt_number(if y > 60 { "minecraft:air" } else if y == 60 { "minecraft:grass_block[snowy=false]" }
+                else if y > 56 { "minecraft:dirt" } else { "minecraft:stone" })
+            for _ in 0..wide * deep { out.push(state) }
+        }
+        out
+    }
+    fn bits(state: u32) -> u32 {
+        if state == jt_number("minecraft:air") { AIR | LOOSE } else if state == jt_number("minecraft:stone") { ROCK } else { SOIL }
+    }
+    fn number(name: str) -> u32 { jt_number(name) }
+    fn top(_x: i64, _z: i64) -> i64 { 60 }
+    fn label(_state: u32) -> str { "Stone" }
+    fn block(state: u32) -> str { if state == jt_number("minecraft:air") { "minecraft:air" } else { "minecraft:dirt" } }
+}
+
+fn jt_job(what: str, tier: i64, look: i64, rot: i64) -> Job {
+    Job { id: 1, owner: 1, firm: "", what: what.clone(), run: .None, grounds: [], tier: tier, look: look, rot: rot, x: 200, z: 201, floor: 0,
+        area: ic_site.Area { x0: 0, z0: 0, x1: 0, z1: 0 }, paid: 0, before: .None, done: false, gates: [], open: false, low: Place { x: 0, y: 0, z: 0 },
+        wide: 1, deep: 1, palette: [], cells: [], kinds: [], next: 0, steps: 0, ticks: 0, elapsed: 0, scaffold: [] }
+}
+
+/// Works a job out with `room` for each tick, and tells how many it took.
+fn jt_survey(mut j: Job, b: Book, move s: Survey, room: u64) -> (Option<str>, u64) needs { Ground } {
+    let ticks: u64 = 1
+    let left = Budget.new(room)
+    while !(s.load(b, mut left) && s.step(mut left)) {
+        left = Budget.new(room)
+        ticks += 1
+        assert ticks < 100000
+    }
+    if s.why != "" { return (.Some(s.why.clone()), ticks) }
+    s.give(mut j)
+    (.None, ticks)
+}
+
+/// The same in one go. `others` stand on the same ground.
+fn jt_plan(mut j: Job, b: Book, p: Plan, others: Vec<Plan>) -> Option<str> needs { Ground } {
+    let s = Survey.new(Sketch.of(.Some(p.clone())), [], j, -63)
+    s.among(others.map { o => Sketch.of(.Some(o.clone())) })
+    jt_survey(mut j, b, s, u64.MAX).0
+}
+
+/// What is left to build, as a plan.
+fn jt_left(j: Job) -> Plan {
+    let top = j.low.y
+    for i in 0..j.cells.len() { top = std.num.max(top, j.place(i).y) }
+    let p = Plan.room(j.low, Place { x: j.low.x + j.wide - 1, y: top, z: j.low.z + j.deep - 1 })
+    p.palette = j.palette.clone()
+    for i in 0..j.cells.len() { p.put(j.place(i), j.kinds[i]) }
+    p
+}
+
+test "the price list costs what it did, with refunds and upgrades" {
+    provide { std.sys.SystemFs } {
+        let b = jt_book()
+        assert b.firms.len() == 3 && b.walls.len() == 3 && b.pieces.len() > 60
+        let t = jt_table("build_prices")
+        assert t.len() == 267
+        for r in 0..t.len() {
+            let f = b.firms[b.firm(t.text(r, 0).to_owned()) ?? 99]
+            let p = b.pieces[b.piece(t.text(r, 1).to_owned()) ?? 999]
+            let tier = t.int(r, 2).to_u64()
+            assert f.price(p, tier) == t.int(r, 3)
+            assert (if tier + 1 < p.tiers.len() { f.upgrade_price(p, tier) } else { -1 }) == t.int(r, 4)
+        }
+        let w = jt_table("build_wall_prices")
+        assert w.len() == 135
+        for r in 0..w.len() {
+            let f = b.firms[b.firm(w.text(r, 0).to_owned()) ?? 99]
+            let wall = b.walls[b.wall(w.text(r, 1).to_owned()) ?? 99]
+            let tier = w.int(r, 2).to_u64()
+            assert f.wall_price(wall, tier, w.int(r, 3)) == w.int(r, 4)
+            assert (if tier < 2 { f.wall_upgrade(wall, tier, w.int(r, 3)) } else { -1 }) == w.int(r, 5)
+        }
+        let back = jt_table("build_refunds")
+        assert back.len() == 300
+        for r in 0..back.len() { assert refund(back.int(r, 0), back.int(r, 1), back.int(r, 2), back.int(r, 3)) == back.int(r, 4) }
+    }
+}
+
+fn jt_hill(x: i64, z: i64) -> i64 {
+    let n = std.i64.div_floor(x, 5) * 7 + std.i64.div_floor(z, 6) * 3
+    60 + ((n % 4) + 4) % 4
+}
+
+test "walls are laid over hills block for block as before" {
+    provide { std.sys.SystemFs } {
+        let b = jt_book()
+        let t = jt_table("build_walls")
+        assert t.len() == 180
+        for r in 0..t.len() {
+            let gate: Option<Column> = .None
+            let at = t.text(r, 6).to_owned()
+            if at != "" { gate = .Some(Column { x: std.num.parse_i64(at.split(",")[0]) ?? 0, z: std.num.parse_i64(at.split(",")[1]) ?? 0 }) }
+            let run = WallRun { x1: t.int(r, 2), z1: t.int(r, 3), x2: t.int(r, 4), z2: t.int(r, 5), gate: gate }
+            let .Some(p) = b.wall_plan(t.text(r, 0).to_owned(), t.int(r, 1), run, { x, z => jt_hill(x, z) }) else {
+                assert false
+                return
+            }
+            let blocks: i64 = 0
+            for c in p.cells { if c != NOTHING { blocks += 1 } }
+            assert blocks == t.int(r, 7)
+            let high = p.high()
+            assert p.low == Place { x: t.int(r, 8), y: t.int(r, 9), z: t.int(r, 10) }
+            assert high == Place { x: t.int(r, 11), y: t.int(r, 12), z: t.int(r, 13) }
+            assert p.floor == t.int(r, 14) && p.gates.len().to_i64() == t.int(r, 15)
+            assert jt_hash(p) == t.text(r, 16).to_owned()
+        }
+    }
+}
+
+test "every building is ordered block for block as before, with its crew, scaffolding and time" {
+    provide { std.sys.SystemFs, Ground.Flat } {
+        let b = jt_book()
+        let t = jt_table("build_orders")
+        assert t.len() == 133
+        for r in 0..t.len() {
+            let what = t.text(r, 1).to_owned()
+            let j = jt_job(what, t.int(r, 2), t.int(r, 3), t.int(r, 4))
+            let .Some(p) = b.building(what, j.tier, j.look, j.rot, j.x, j.z, .None, { _, _ => 60 }) else {
+                assert false
+                return
+            }
+            assert jt_plan(mut j, b, p, []) == .None
+            assert j.area == ic_site.Area { x0: t.int(r, 5), z0: t.int(r, 6), x1: t.int(r, 7), z1: t.int(r, 8) }
+            assert j.floor == t.int(r, 9) && j.steps == t.int(r, 10)
+            let f = b.firms[b.firm(t.text(r, 0).to_owned()) ?? 99]
+            assert crew_ticks(j.steps, f.speed) == t.int(r, 12)
+            assert scaffold_spots(j.area).len().to_i64() * 4 == t.int(r, 13) && crew_size(j.steps) == t.int(r, 14)
+            assert j.gates.len().to_i64() == t.int(r, 15)
+            assert jt_hash(jt_left(j)) == t.text(r, 16).to_owned()
+            // saved while it goes up, it has the same blocks in the same order, and little of them is in the save
+            j.next = j.cells.len() / 3
+            j.roll()
+            let (kept, jobs): (Vec<u8>, Vec<Job>) = ([], [j.clone()])
+            bind.Pack.pack(saved_jobs(jobs), mut kept.items)
+            let bytes: [u8] = kept
+            let reader = bind.reader(bytes)?
+            let back: Vec<Job> = bind.Pack.unpack(bytes, mut reader)?
+            assert wake_jobs(mut back)
+            let (whole, again): (Vec<u8>, Vec<u8>) = ([], [])
+            bind.Pack.pack(jobs, mut whole.items)
+            bind.Pack.pack(back, mut again.items)
+            assert again == whole && back[0].cells.len() == j.cells.len() && kept.len() < 60000
+        }
+    }
+}
+
+test "a job in a save that makes no sense is refused" {
+    let j = jt_job("watchtower", 0, 0, 0)
+    j.palette = ["a", "b"]
+    j.cells = [9, 5, 6, 7]
+    j.kinds = [1, 0, 0, 1]
+    j.steps = 4
+    j.next = 2
+    // one that was never rolled up is saved all the same
+    let all = saved_jobs([j.clone()])
+    assert all[0].cells.is_empty() && wake_jobs(mut all) && all[0].cells == j.cells && all[0].kinds == j.kinds
+    let good = all[0].rolled.clone()
+    assert good.len() == 8
+    for (steps, next, wide, kinds) in [(3i64, 2u64, 1i64, 2u64), (5, 2, 1, 2), (4, 5, 1, 2), (4, 2, 0, 2), (4, 2, 1, 1)] {
+        let bad = saved_jobs([j.clone()])
+        bad[0].steps = steps
+        bad[0].next = next
+        bad[0].wide = wide
+        while bad[0].palette.len() > kinds { let _ = bad[0].palette.pop() ?? "" }
+        assert !wake_jobs(mut bad)
+    }
+    // whatever stands in the place of one byte is refused or read, and never stops the server
+    for i in 0..good.len() { for b in 0..256u64 {
+        let bad = saved_jobs([j.clone()])
+        bad[0].rolled[i] = b.to_u8()
+        let _ = wake_jobs(mut bad)
+        bad[0].rolled = good[0..i].to_vec()
+        assert !wake_jobs(mut bad)
+    } }
+}
+
+test "a crew takes its time, digs from the top, builds from the bottom and hangs doors last" {
+    provide { std.sys.SystemFs, Ground.Flat } {
+        let b = jt_book()
+        let j = jt_job("watchtower", 0, 0, 1)
+        // set into the ground, so that there is something to dig
+        let .Some(p) = b.building("watchtower", 0, 0, 1, 200, 201, .Some(57), { _, _ => 60 }) else {
+            assert false
+            return
+        }
+        assert jt_plan(mut j, b, p, []) == .None
+        j.ticks = crew_ticks(j.steps, 1.0)
+        j.roll()
+        let turn: u64 = 0
+        let y: i64 = 1000
+        for i in 0..j.cells.len() {
+            let state = j.palette[j.kinds[i].to_u64()]
+            let now: u64 = if is_air(state) { 0 } else if is_delicate(state) { 2 } else { 1 }
+            assert now >= turn
+            if now > turn { y = if now == 0 { 1000 } else { -1000 } }
+            turn = now
+            let at = j.place(i).y
+            assert if now == 0 { at <= y } else { at >= y }
+            y = at
+        }
+        assert turn == 2
+        let ticks: i64 = 0
+        while !j.is_over() {
+            j.next += j.due()
+            j.elapsed += 1
+            ticks += 1
+        }
+        assert ticks == j.ticks && j.percent() == 99 && j.built() == j.steps
+        j.finish()
+        assert j.percent() == 100 && !j.take_back() && j.rolled.is_empty() && saved_jobs([j])[0].rolled.is_empty()
+    }
+}
+
+test "pieces sold one by one count against a refund once they are up" {
+    provide { std.sys.SystemFs, Ground.Flat } {
+        let b = jt_book()
+        // a mount, a pad, a tank, a console and a dish; three tanks, a dish, eight sections, a console and two arms
+        for (what, pieces) in [("space_orbit_site", 5i64), ("space_catch_tower", 15i64), ("watchtower", 0i64)] {
+            let j = jt_job(what, 0, 0, 0)
+            let .Some(p) = b.building(what, 0, 0, 0, j.x, j.z, .None, { _, _ => 60 }) else {
+                assert false
+                return
+            }
+            assert jt_plan(mut j, b, p, []) == .None
+            assert j.kept({ _ => 1 }) == 0
+            j.next = j.cells.len()
+            assert j.kept({ _ => 1 }) == pieces
+            assert j.kept({ s => if s == "indcomplex:tracking_dish" { 30000 } else { 0 } }) == (if pieces > 0 { 30000 } else { 0 })
+        }
+    }
+}
+
+test "the crew keeps off chests, other buildings and what somebody built" {
+    provide { std.sys.SystemFs, Ground.Flat } {
+        let b = jt_book()
+        let .Some(p) = b.building("watchtower", 0, 0, 0, 200, 201, .Some(57), { _, _ => 60 }) else {
+            assert false
+            return
+        }
+        let j = jt_job("watchtower", 0, 0, 0)
+        let why = jt_plan(mut j, b, p, [p.clone()]) ?? ""
+        assert why.starts_with("That overlaps another of your buildings at 19")
+        // one tier up: what the lower one had elsewhere goes, and the order can be taken back
+        assert jt_plan(mut j, b, p, []) == .None
+        j.before = .Some(5600)
+        j.tier = 1
+        assert j.take_back() && j.tier == 0 && j.paid == 5600 && j.done
+    }
+}
+
+/// The lower tier of a tower that is rebuilt where it stands.
+fn jt_lower(what: str, rot: i64, on: Option<i64>) -> Vec<Sketch> { if on is .Some(_) { [Sketch.new(what, 0, 0, rot, 200, 201, on)] } else { [] } }
+
+test "a survey in small portions finds what one in a single go finds, and keeps to its room in every tick" {
+    provide { std.sys.SystemFs, Ground.Flat } {
+        let b = jt_book()
+        // a building with its ground measured, one that is turned, and a tower that is rebuilt a tier higher
+        for (what, tier, rot, floor) in [("med_works", 0i64, 0i64, false), ("gatehouse", 0i64, 1i64, false), ("watchtower", 1i64, 0i64, true)] {
+            let on: Option<i64> = if floor { .Some(57) } else { .None }
+            let whole = jt_job(what, tier, 0, rot)
+            let (no, once) = jt_survey(mut whole, b, Survey.new(Sketch.new(what, tier, 0, rot, 200, 201, on), jt_lower(what, rot, on), whole, -63), u64.MAX)
+            assert no == .None && once == 1 && whole.steps > 0
+            let part = jt_job(what, tier, 0, rot)
+            let (none, ticks) = jt_survey(mut part, b, Survey.new(Sketch.new(what, tier, 0, rot, 200, 201, on), jt_lower(what, rot, on), part, -63), 700)
+            assert none == .None && part.cells == whole.cells && part.kinds == whole.kinds && part.palette == whole.palette
+            assert part.low == whole.low && part.floor == whole.floor && part.area == whole.area && part.gates.len() == whole.gates.len()
+            // every place is read, filled and weighed; what cannot be parted has a tick of its own
+            let box = part.wide * part.deep * (part.place(part.cells.len() - 1).y - part.low.y)
+            assert ticks.to_i64() >= box * 2 / 700
+        }
+    }
+}
+
+test "the largest plan is unpacked over several ticks, and is the same as in one go" {
+    provide { std.sys.SystemFs, Ground.Flat } {
+        let b = jt_book()
+        let d = Sketch.new("aerospace_works", 0, 4, 0, 200, 201, .Some(57))
+        let (had, ticks) = (0u64, 0u64)
+        loop {
+            let room = Budget.new(SURVEY_ROOM)
+            let asked = d.heights.len()
+            let over = d.lay(b, mut room)
+            let got = d.file.got.pos.len()
+            assert got - had <= SURVEY_ROOM && d.heights.len() - asked <= SURVEY_ROOM / HEIGHT + 1 && ticks < 20
+            had = got
+            ticks += 1
+            if over { break }
+        }
+        let .Some(whole) = b.pack.load(plan_key("piece", "aerospace_works", 0, 4)) else {
+            assert "the largest plan is missing" == ""
+            return
+        }
+        assert ticks >= 3 && whole.pos.len() > 200000
+        assert d.file.got.pos == whole.pos && d.file.got.idx == whole.idx && d.file.got.pal == whole.pal && d.file.got.ground_y == whole.ground_y
+        assert d.plan.wide == 160 && d.plan.tall == whole.h
+    }
+}
+
+test "the bars of a finished building are found a portion at a time, each of them once" {
+    provide { std.sys.SystemFs, Ground.Flat } {
+        let b = jt_book()
+        let j = jt_job("watchtower", 0, 0, 0)
+        let .Some(p) = b.building("watchtower", 0, 0, 0, 200, 201, .Some(57), { _, _ => 60 }) else {
+            assert false
+            return
+        }
+        assert jt_plan(mut j, b, p, []) == .None
+        let ties = j.palette.map { s => joins(s) }
+        let want: Vec<Place> = []
+        for i in 0..p.cells.len() { if p.cells[i] != NOTHING && joins(p.palette[p.cells[i].to_u64()]) { want.push(p.place(i)) } }
+        assert want.len() == 16
+        let met: Vec<Place> = []
+        let at: u64 = 0
+        let ticks: u64 = 0
+        while at < j.kinds.len() {
+            let room: u64 = 12
+            let found: u64 = 0
+            while j.next_tie(ties, mut at, mut room) is .Some(q) {
+                met.push(q)
+                found += 1
+            }
+            assert found <= 2
+            ticks += 1
+        }
+        assert ticks >= 8 && met.len() == want.len() && want.all({ q => met.contains(q) })
+    }
+}

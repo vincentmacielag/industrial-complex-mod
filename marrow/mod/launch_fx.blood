@@ -1,0 +1,126 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The effects of launches near a player. The server sends the record of each flight when it changes and now and then for who
+// came later; the client works the effects out by itself (`ic_space.Flight.effects`).
+
+/// So many blocks around a mount they are seen, and for so many ticks after the end of a flight.
+const FX_NEAR: i64 = 1500
+const FX_AFTER: i64 = 220
+const FX_EVERY: i64 = 60
+
+/// What of a flight was told last.
+@derive(Copy, Eq)
+struct Filmed { id: u64, x: i64, z: i64, fired: u64, on: bool }
+
+fn tell_flights(mut g: Game) needs { marrow.Net } {
+    let now = g.cosmos.now
+    let flights = [flight.clone() for flight in g.cosmos.space.flights if now - flight.start < flight.length() + FX_AFTER]
+    for i in g.cosmos.awake { for flight in g.cosmos.space.companies[i].flight { flights.push(flight.clone()) } }
+    let told: Vec<Filmed> = []
+    for flight in flights {
+        let state = Filmed { id: flight.id, x: flight.mount.x, z: flight.mount.z, fired: flight.fired, on: flight.active() }
+        let same = false
+        for t in g.cosmos.filmed { if t == state { same = true } }
+        told.push(state)
+        if same && now % FX_EVERY != 0 { continue }
+        let news: SpaceNews = .Flight { film: flight.film(), tick: std.num.clamp(now - flight.start, -100_000, 100_000).to_i32() }
+        let raw = space_news_pack(news)
+        for person in g.cosmos.people { if person.dim == 0 && near(person.pos, flight.mount, FX_NEAR) { let _ = ic_host.send_player(person.player, ic_host.channel_hash(CH_SPACE), raw) } }
+    }
+    g.cosmos.filmed = told
+}
+
+// ---- the client's side
+
+/// A flight nearby: at the second `since` it was at the tick `from`.
+pub struct FlightSeen { flight: ic_space.Flight, from: f64, since: f64 }
+
+pub struct LaunchView { catalog: Option<ic_space.Catalog>, flights: Vec<FlightSeen> }
+
+pub fn LaunchView.new() -> LaunchView { LaunchView { catalog: .None, flights: [] } }
+
+pub fn LaunchView.hear(mut v: LaunchView, film: str, tick: i32, now: f64) {
+    if v.catalog is .None { v.catalog = .Some(space_catalog()) }
+    let .Some(catalog) = v.catalog else { return }
+    let .Some(flight) = ic_space.film_open(catalog, film) else { return }
+    let seen = FlightSeen { flight, from: tick.to_f64(), since: now }
+    for i in 0..v.flights.len() {
+        let (from, since) = (v.flights[i].from, v.flights[i].since)
+        if v.flights[i].flight.id != seen.flight.id || v.flights[i].flight.mount != seen.flight.mount || v.flights[i].flight.start != seen.flight.start { continue }
+        // Small differences are the way of the packet.
+        if (from + (now - since) * 20.0 - seen.from).abs() <= 4.0 {
+            seen.from = from
+            seen.since = since
+        }
+        v.flights[i] = move seen
+        return
+    }
+    v.flights.push(move seen)
+}
+
+/// What there is to draw at the second `now`.
+pub fn LaunchView.fog(mut v: LaunchView, now: f64) -> Vec<ic_mesh.Fog> {
+    let out: Vec<ic_mesh.Fog> = []
+    v.flights.retain { f => f.from + (now - f.since) * 20.0 < f.flight.length().to_f64() + 300.0 }
+    let .Some(catalog) = v.catalog else { return out }
+    for f in v.flights { flight_fog(f.flight, catalog, f.from + (now - f.since) * 20.0, mut out) }
+    out
+}
+
+fn flight_fog(flight: ic_space.Flight, catalog: ic_space.Catalog, tick: f64, mut out: Vec<ic_mesh.Fog>) {
+    for f in flight.effects(catalog, tick) { out.push(ic_mesh.Fog { x: f.x, y: f.y, z: f.z, size: f.size.to_f32(), tint: f.rgba, hot: f.hot }) }
+}
+
+/// The catalog as a client needs it: without prices.
+fn space_catalog() -> ic_space.Catalog { ic_space.Catalog.new(space_table, { _item => 0 }, { item => item.clone() }) }
+
+/// What there is to draw of the flight on the webcast.
+pub fn CastView.fog(v: CastView, now: f64) -> Vec<ic_mesh.Fog> {
+    let out: Vec<ic_mesh.Fog> = []
+    if v.flight is .Some(flight) && v.catalog is .Some(catalog) { flight_fog(flight, catalog, v.time(now), mut out) }
+    out
+}
+
+// ---- the Argosy's payload slot, which only the webcast's cameras ever see
+
+/// Ticks before "deploy" at which the door starts to open, and after that when the first of eight satellites leaves, how long
+/// after it each other one does, when the door shuts and how long it takes (`PayloadSlot.java`).
+const SLOT_LEAD: f64 = 40.0
+const SLOT_FIRST: f64 = 50.0
+const SLOT_EVERY: f64 = 22.0
+const SLOT_COUNT: u64 = 8
+const SLOT_SHUTS: f64 = 255.0
+const SLOT_MOVE: f64 = 30.0
+/// Keys of the slot and its satellites, which no flight or rocket has.
+const SLOT_KEYS: u64 = 1 << 40
+
+fn eased(v: f64) -> f64 {
+    let k = std.f64.clamp(v, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// The slot on the ship and the satellites that have left it. A flight with people aboard carries none.
+fn payload_props(flight: ic_space.Flight, catalog: ic_space.Catalog, tick: f64) -> Vec<(u64, ic_scene.Prop)> {
+    let out: Vec<(u64, ic_scene.Prop)> = []
+    if !(flight.plan is .Ascent) || flight.capsule { return out }
+    let ship = flight.pose(catalog, 2, tick)
+    let .Some(deploy) = flight.tick_of(catalog, "deploy") else { return out }
+    if !ship.visible { return out }
+    let age = tick - deploy + SLOT_LEAD
+    let open = if age < 0.0 { 0.0 } else { eased(age / SLOT_MOVE) * (1.0 - eased((age - SLOT_SHUTS) / SLOT_MOVE)) }
+    let gone: u64 = if age < SLOT_FIRST { 0 } else { std.num.min(SLOT_COUNT, ((age - SLOT_FIRST) / SLOT_EVERY).to_u64() + 1) }
+    // Those that wait step down once the lowest has left.
+    let slide = if gone == 0 { 0.0 } else { 4.6 * (1.0 - eased((age - SLOT_FIRST - (gone - 1).to_f64() * SLOT_EVERY - 6.0) / 12.0)) }
+    let seen: u64 = if open <= 0.05 { 0 } else { std.num.min(if slide > 1.0 { 2 } else { 3 }, SLOT_COUNT - gone) }
+    let at = ic_scene.Prop { model: ic_scene.model_key("payload_slot"), look: seen.to_u32(), flags: if open > 0.02 && (age / 8.0).to_i64() % 2 == 0 { ic_mesh.MF_HEAD } else { 0 },
+        x: ship.x, y: ship.y, z: ship.z, yaw: ship.yaw.to_f64() / 360.0, pitch: ship.pitch.to_f64() / 360.0, aim_yaw: slide / 36.0, aim_pitch: open / 8.0, far: SPACE_FAR }
+    out.push((ic_scene.prop_id(Area.Space.number(), SLOT_KEYS), at))
+    for i in 0..gone {
+        let past = age - SLOT_FIRST - i.to_f64() * SLOT_EVERY
+        let wings = eased((past - 34.0) / 50.0)
+        let p = ship.point(0.0, (288.6 - 0.5 * std.f64.max(0.0, past - 14.0)) / 16.0, (-18.0 - 1.9 * past) / 16.0)
+        out.push((ic_scene.prop_id(Area.Space.number(), SLOT_KEYS + 1 + i), ic_scene.Prop { model: ic_scene.model_key("flat_satellite"), look: 0, flags: 0, x: p[0], y: p[1], z: p[2],
+            roll: std.f64.sin(past * 0.02) * 4.0 * wings / 360.0, aim_yaw: 0.0, aim_pitch: wings / 4.0, ..at }))
+    }
+    out
+}

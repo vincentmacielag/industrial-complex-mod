@@ -1,0 +1,619 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// How a fort looks block by block: the builders' templates laid along the wall, corners cut to fit, towers and guns behind
+// it, everything joined up and founded on the ground. The original's FortPieces.
+
+const FORT_AIR: str = "minecraft:air"
+const NO_BLOCK: u16 = 65535
+
+/// How a block meets the ones beside it.
+@derive(Copy, Eq)
+enum Joint { Air, Bars, Wall, Stairs, Chain, Full, Other }
+
+/// Words in the names of blocks that do not fill their place.
+const NOT_FULL: [str; 17] = ["_slab", "_bed[", "door", "ladder", "lantern", "lectern", "_rod", "plate", "button", "indcomplex:light_", "camera", "barrier", "torch", "carpet", "indcomplex:command_post", "indcomplex:ammo_dump", "indcomplex:barracks"]
+
+fn joint(state: str) -> Joint {
+    if state == FORT_AIR { return .Air }
+    if state.contains("_stairs") { return .Stairs }
+    if state.contains("_bars") || state.contains("_pane") || (state.contains("_fence") && !state.contains("_gate")) { return .Bars }
+    if state.contains("_wall[") { return .Wall }
+    if state.contains("chain[") { return .Chain }
+    if NOT_FULL.any({ w => state.contains(w) }) { .Other } else { .Full }
+}
+
+/// A piece of the builders: x along the wall, z across it with the front to the south, y 0 is the ground.
+pub struct FortTemplate {
+    pub w: i64, pub d: i64
+    /// The box of its blocks, and the number of a state for every place in it.
+    pub low: Spot, pub wide: i64, pub tall: i64, pub deep: i64
+    pub cells: Vec<u16>
+    pub palette: Vec<str>
+    pub gate: Vec<Spot>
+    pub marks: Vec<(str, Spot)>
+}
+
+/// An empty one with room from `low` to `high`.
+fn FortTemplate.room(w: i64, d: i64, low: Spot, high: Spot) -> FortTemplate {
+    let (wide, tall, deep) = (high.x - low.x + 1, high.y - low.y + 1, high.z - low.z + 1)
+    FortTemplate { w: w, d: d, low: low, wide: wide, tall: tall, deep: deep, cells: Vec.filled<u16>((wide * tall * deep).to_u64(), NO_BLOCK), palette: [], gate: [], marks: [] }
+}
+
+fn FortTemplate.slot(t: FortTemplate, x: i64, y: i64, z: i64) -> Option<u64> {
+    let (a, b, c) = (x - t.low.x, y - t.low.y, z - t.low.z)
+    if a < 0 || b < 0 || c < 0 || a >= t.wide || b >= t.tall || c >= t.deep { return .None }
+    .Some(((b * t.deep + c) * t.wide + a).to_u64())
+}
+
+fn FortTemplate.at(t: FortTemplate, x: i64, y: i64, z: i64) -> u16 { match t.slot(x, y, z) { .Some(i) => t.cells[i], .None => NO_BLOCK } }
+
+fn FortTemplate.put(mut t: FortTemplate, x: i64, y: i64, z: i64, n: u16) { if t.slot(x, y, z) is .Some(i) { t.cells[i] = n } }
+
+fn FortTemplate.is_air(t: FortTemplate, n: u16) -> bool { t.palette[n.to_u64()] == FORT_AIR }
+
+/// The number of air in its palette.
+fn FortTemplate.air(mut t: FortTemplate) -> u16 {
+    for i in 0..t.palette.len() { if t.palette[i] == FORT_AIR { return i.to_u16() } }
+    t.palette.push(FORT_AIR.clone())
+    (t.palette.len() - 1).to_u16()
+}
+
+/// The highest block of a column up to `most`, chains left out when asked.
+fn FortTemplate.top(t: FortTemplate, x: i64, z: i64, from: i64, most: i64, chains: bool) -> i64 {
+    let top: i64 = 0
+    for y in from..most + 1 {
+        let n = t.at(x, y, z)
+        if n == NO_BLOCK { continue }
+        let j = joint(t.palette[n.to_u64()])
+        if j != .Air && (chains || j != .Chain) { top = y }
+    }
+    top
+}
+
+/// The gate with 4 blocks of clear height: a beam in the way moves up one, the leaves are 4 high.
+fn FortTemplate.high_gate(g: FortTemplate) -> FortTemplate {
+    let high = Spot { x: g.low.x + g.wide - 1, y: g.low.y + g.tall, z: g.low.z + g.deep - 1 }
+    let out = FortTemplate.room(g.w, g.d, g.low, Spot { y: std.num.max(high.y, 4), ..high })
+    out.palette = g.palette.clone()
+    out.gate = g.gate.clone()
+    out.marks = g.marks.clone()
+    let air = out.air()
+    let beam = false
+    for x in 1..g.w - 1 { for z in g.low.z..high.z + 1 {
+        let n = g.at(x, 4, z)
+        if n != NO_BLOCK && !g.is_air(n) && !g.gate.contains(Spot { x: x, y: 4, z: z }) { beam = true }
+    } }
+    for x in g.low.x..high.x + 1 { for z in g.low.z..high.z + 1 {
+        for y in g.low.y..high.y + 1 {
+            let n = g.at(x, y, z)
+            if n == NO_BLOCK { continue }
+            if !beam { out.put(x, y, z, n) }
+            else if y >= 4 { out.put(x, y + 1, z, n) }
+            else {
+                out.put(x, y, z, n)
+                if y == 3 { out.put(x, 4, z, if x == 0 || x == g.w - 1 { n } else { air }) }
+            }
+        }
+    } }
+    for x in 1..g.w - 1 { for z in 0..g.d {
+        let (three, four) = (Spot { x: x, y: 3, z: z }, Spot { x: x, y: 4, z: z })
+        if g.gate.contains(three) {
+            if !g.gate.contains(four) { out.gate.push(four) }
+            out.put(x, 4, z, out.at(x, 3, z))
+        } else if !g.gate.contains(four) { out.put(x, 4, z, air) }
+    } }
+    out
+}
+
+/// Every template of the builders, and the gates made higher.
+pub struct FortBook { pub names: Vec<(str, i64)>, pub all: Vec<FortTemplate> }
+
+fn FortBook.add(mut b: FortBook, id: str, tier: i64, move t: FortTemplate) {
+    b.all.push(if id.ends_with("_gate") { t.high_gate() } else { t })
+    b.names.push((id.clone(), tier))
+}
+
+fn nums(text: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in text.split(",") { out.push(std.num.parse_i64(part) ?? 0) }
+    out
+}
+
+/// "x,y,z;x,y,z" as places.
+fn places_in(text: str) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    if text == "" { return out }
+    for part in text.split(";") {
+        let n = nums(part)
+        out.push(Spot { x: n[0], y: n[1], z: n[2] })
+    }
+    out
+}
+
+/// Out of the table war/forts.tsv: a row for each template, its blocks as runs along x of x,y,z,count,state.
+pub fn FortBook.read(t: ic_core.Table) -> FortBook {
+    let out = FortBook { names: [], all: [] }
+    for r in 0..t.len() {
+        let runs: Vec<Vec<i64>> = []
+        for part in t.text(r, 7).to_owned().split(";") { runs.push(nums(part)) }
+        let low = Spot { x: runs[0][0], y: runs[0][1], z: runs[0][2] }
+        let high = low
+        for q in runs {
+            low = Spot { x: std.num.min(low.x, q[0]), y: std.num.min(low.y, q[1]), z: std.num.min(low.z, q[2]) }
+            high = Spot { x: std.num.max(high.x, q[0] + q[3] - 1), y: std.num.max(high.y, q[1]), z: std.num.max(high.z, q[2]) }
+        }
+        let f = FortTemplate.room(t.int(r, 2), t.int(r, 3), low, high)
+        f.gate = places_in(t.text(r, 4).to_owned())
+        for part in t.text(r, 6).to_owned().split("|") { f.palette.push(part.clone()) }
+        for q in runs { for i in 0..q[3] { f.put(q[0] + i, q[1], q[2], q[4].to_u16()) } }
+        if t.text(r, 5) != "" { for part in t.text(r, 5).to_owned().split(";") {
+            let n = nums(part)
+            f.marks.push((part.split(",")[0].clone(), Spot { x: n[1], y: n[2], z: n[3] }))
+        } }
+        out.add(t.text(r, 0).to_owned(), t.int(r, 1), move f)
+    }
+    out
+}
+
+/// Whoever plans has looked with `whole` first.
+fn FortBook.of(b: FortBook, id: str, tier: i64) -> u64 {
+    for i in 0..b.names.len() { if b.names[i].1 == tier && b.names[i].0 == id { return i } }
+    0
+}
+
+const TEMPLATES: [str; 13] = ["fence_segment", "twall_segment", "hesco_segment", "fence_gate", "twall_gate", "hesco_gate", "watchtower", "bunker", "command_post", "barracks", "ammo_dump", "pit_sandbag", "pit_concrete"]
+
+/// Whether every template is there.
+pub fn FortBook.whole(b: FortBook) -> bool {
+    for id in TEMPLATES { for tier in 0..3i64 { if !b.names.any({ n => n.0 == id && n.1 == tier }) { return false } } }
+    true
+}
+
+fn FortBook.segment(b: FortBook, w: FortWall, tier: i64) -> u64 { b.of("${w.id()}_segment", tier) }
+
+/// How far a wall reaches in and out from its middle line.
+fn FortBook.inner(b: FortBook, w: FortWall, tier: i64) -> i64 { b.all[b.segment(w, tier)].d / 2 }
+fn FortBook.outer(b: FortBook, w: FortWall, tier: i64) -> i64 {
+    let d = b.all[b.segment(w, tier)].d
+    d - 1 - d / 2
+}
+
+/// Height of the solid wall above its floor.
+fn wall_height(w: FortWall, tier: i64) -> i64 { if w == .Hesco && tier == 2 { 5 } else { 3 + tier } }
+
+/// What the ground under a piece is filled up with.
+fn footing(w: FortWall) -> str {
+    match w { .Fence => "indcomplex:fort_cobblestone", .Twall => "indcomplex:fort_polished_andesite", .Hesco => "indcomplex:fort_sandstone" }
+}
+
+/// One stretch as it will be; nothing stands on it with .Nothing.
+pub struct RingSpec { pub at: Stretch, pub piece: FortPiece, pub wall: FortWall, pub tier: i64, pub floor: i64 }
+/// A piece inside the wall: its north-west cell and the side its front looks to.
+@derive(Copy)
+pub struct YardSpec { pub cell: Cell, pub piece: FortPiece, pub tier: i64, pub floor: i64, pub face: i64 }
+
+/// The blocks of one piece, with numbers in the palette of the plan.
+pub struct FortBuilt { pub spots: Vec<Spot>, pub states: Vec<u16>, pub gate: Vec<Spot>, pub marks: Vec<(str, Spot)> }
+
+pub struct FortPlan { pub built: Vec<FortBuilt>, pub palette: Vec<str> }
+
+@derive(Copy)
+struct Laid { at: Spot, kind: u16, owner: u64, floor: i64, foot: FortWall, raw: bool }
+
+struct Canvas {
+    laid: Vec<Laid>, index: Map<i64, u64>
+    palette: Vec<str>, joints: Vec<Joint>
+    /// The number here of a template's state after a turn: template, state, turn.
+    turned: Map<i64, u16>
+    built: Vec<FortBuilt>
+}
+
+/// What puts the blocks of a piece: its number, its floor, and what goes under it.
+@derive(Copy)
+struct Hand { owner: u64, floor: i64, foot: FortWall }
+
+fn spot_key(s: Spot) -> i64 { ((s.x + 2097152) << 34) | ((s.z + 2097152) << 12) | (s.y + 2048) }
+
+fn Canvas.kind(mut c: Canvas, state: str) -> u16 {
+    for i in 0..c.palette.len() { if c.palette[i] == state { return i.to_u16() } }
+    c.palette.push(state.clone())
+    c.joints.push(joint(state))
+    (c.palette.len() - 1).to_u16()
+}
+
+fn Canvas.put(mut c: Canvas, at: Spot, kind: u16, h: Hand, raw: bool) {
+    let l = Laid { at: at, kind: kind, owner: h.owner, floor: h.floor, foot: h.foot, raw: raw }
+    let key = spot_key(at)
+    if c.index.lookup(key) is .Some(i) { c.laid[i] = l } else {
+        c.index.insert(key, c.laid.len())
+        c.laid.push(l)
+    }
+}
+
+fn Canvas.text(mut c: Canvas, at: Spot, state: str, h: Hand, raw: bool) {
+    let n = c.kind(state)
+    c.put(at, n, h, raw)
+}
+
+fn Canvas.joint_at(c: Canvas, at: Spot) -> Joint { match c.index.lookup(spot_key(at)) { .Some(i) => c.joints[c.laid[i].kind.to_u64()], .None => .Air } }
+
+/// State `n` of template `t`, turned so that its front looks to `side`.
+fn Canvas.from(mut c: Canvas, b: FortBook, t: u64, n: u16, side: i64) -> u16 {
+    let key = (t.to_i64() << 20) | (n.to_i64() << 2) | side
+    if c.turned.lookup(key) is .Some(k) { return k }
+    let k = c.kind(ic_site.rotate_state(b.all[t].palette[n.to_u64()], turn_to(side)))
+    c.turned.insert(key, k)
+    k
+}
+
+/// How often a template turns clockwise until its front, which looks south, looks to a side.
+fn turn_to(side: i64) -> u8 { ((side + 2) & 3).to_u8() }
+
+/// A place `on` steps out from (x, z), towards a side.
+fn off(x: i64, y: i64, z: i64, side: i64, on: i64) -> Spot { Spot { x: x + DX[side.to_u64()] * on, y: y, z: z + DZ[side.to_u64()] * on } }
+
+/// The fort block by block: one entry for each stretch, ring by ring, then one for each piece inside.
+pub fn FortBook.plan(b: FortBook, rings: Vec<Vec<RingSpec>>, inside: Vec<YardSpec>, ground: Survey) -> FortPlan {
+    let c = Canvas { laid: [], index: Map.new(), palette: [FORT_AIR.clone()], joints: [.Air], turned: Map.new(), built: [] }
+    for r in rings {
+        let first = c.built.len()
+        for _s in r { c.built.push(FortBuilt { spots: [], states: [], gate: [], marks: [] }) }
+        c.walls(b, r, first)
+    }
+    // pieces go over the walls
+    let k: u64 = 0
+    for r in rings {
+        for s in r {
+            if s.piece != .Nothing { c.on_wall(b, s, k, ground) }
+            k += 1
+        }
+    }
+    for i in inside {
+        c.built.push(FortBuilt { spots: [], states: [], gate: [], marks: [] })
+        c.in_yard(b, i, k)
+        k += 1
+    }
+    c.footings(ground)
+    c.connect()
+    for l in c.laid {
+        c.built[l.owner].spots.push(l.at)
+        c.built[l.owner].states.push(l.kind)
+    }
+    for i in 0..c.built.len() {
+        let kept: Vec<Spot> = []
+        for g in c.built[i].gate {
+            if c.index.lookup(spot_key(g)) is .Some(n) { if c.laid[n].owner == i && c.laid[n].kind != 0 { kept.push(g) } }
+        }
+        c.built[i].gate = kept
+    }
+    FortPlan { built: c.built, palette: c.palette }
+}
+
+// ---- walls and gates ----
+
+fn Canvas.walls(mut c: Canvas, b: FortBook, ring: Vec<RingSpec>, first: u64) {
+    let i: i64 = 0
+    for s in 0..ring.len() {
+        let r = ring[s]
+        let line = r.at.line()
+        let start = i
+        i += line.len().to_i64()
+        if r.piece == .Nothing { continue }
+        let h = Hand { owner: first + s, floor: r.floor, foot: r.wall }
+        let seg = b.segment(r.wall, r.tier)
+        let (w, d) = (b.all[seg].w, b.all[seg].d)
+        if r.at.bend() == .Straight {
+            let is_gate = r.piece == .VehicleGate || r.piece == .Checkpoint
+            let t = if is_gate { b.of("${r.wall.id()}_gate", r.tier) } else { seg }
+            for k in 0..line.len() {
+                let tx = if is_gate { std.num.min(k.to_i64(), b.all[t].w - 1) } else { (start + k.to_i64()) % w }
+                c.column(b, t, tx, line[k].0, line[k].1, r.at.outward(), h)
+                if !is_gate { continue }
+                for g in b.all[t].gate {
+                    if g.x == tx { c.built[h.owner].gate.push(off(line[k].0, r.floor + g.y, line[k].1, r.at.outward(), g.z - b.all[t].d / 2)) }
+                }
+            }
+            continue
+        }
+        // a corner: a mitred square round the middle of the cell, plain arms outside it
+        let (mx, mz) = (r.at.cell.x * CELL + MID, r.at.cell.z * CELL + MID)
+        let mid: i64 = 0
+        for k in 0..line.len() { if line[k].0 == mx && line[k].1 == mz { mid = k.to_i64() } }
+        let half = d / 2
+        let reach = std.num.max(half, d - 1 - half)
+        let (into, on) = (back(r.at.from), r.at.to)
+        let (n1, n2) = (left(into), left(on))
+        for k in 0..line.len() {
+            let at = k.to_i64()
+            if (at - mid).abs() <= reach { continue }
+            c.column(b, seg, (start + at) % w, line[k].0, line[k].1, if at < mid { n1 } else { n2 }, h)
+        }
+        let convex = r.at.bend() == .CornerOut
+        for dz in -reach..reach + 1 { for dx in -reach..reach + 1 {
+            let (p, q) = (along(dx, dz, n1), along(dx, dz, n2))
+            let one = if convex { p >= q } else { p <= q }
+            let away = if one { p } else { q }
+            let tz = away + half
+            if tz < 0 || tz >= d { continue }
+            let far_on = start + mid + (if one { along(dx, dz, into) } else { along(dx, dz, on) })
+            let side = if one { n1 } else { n2 }
+            let from = off(mx + dx, 0, mz + dz, side, -away)
+            c.stack(b, seg, (far_on % w + w) % w, tz, from.x, from.z, side, h)
+        } }
+    }
+    c.piers(b, ring, first)
+}
+
+fn along(dx: i64, dz: i64, side: i64) -> i64 { dx * DX[side.to_u64()] + dz * DZ[side.to_u64()] }
+
+/// Where two neighbours stand at different heights, the lower side gets a pier up to the higher top.
+fn Canvas.piers(mut c: Canvas, b: FortBook, ring: Vec<RingSpec>, first: u64) {
+    let n = ring.len()
+    for s in 0..n {
+        let next = (s + 1) % n
+        if ring[s].piece == .Nothing || ring[next].piece == .Nothing || ring[s].floor == ring[next].floor { continue }
+        let first_low = ring[s].floor < ring[next].floor
+        let l = if first_low { s } else { next }
+        let up = ring[if first_low { next } else { s }].floor
+        let low = ring[l]
+        let line = low.at.line()
+        let q = line[if first_low { line.len() - 1 } else { 0 }]
+        let side = if first_low { left(low.at.to) } else { left(back(low.at.from)) }
+        let seg = b.segment(low.wall, low.tier)
+        let h = Hand { owner: first + l, floor: low.floor, foot: low.wall }
+        for tz in 0..b.all[seg].d {
+            let top = b.all[seg].top(0, tz, 1, 8, false)
+            let body = b.all[seg].at(0, std.num.min(2, top), tz)
+            if top < 2 || body == NO_BLOCK || b.all[seg].is_air(body) { continue }
+            let kind = c.from(b, seg, body, side)
+            for y in low.floor + top + 1..up + top + 1 { c.put(off(q.0, y, q.1, side, tz - b.all[seg].d / 2), kind, h, false) }
+        }
+    }
+}
+
+/// One slice of a wall across its middle line.
+fn Canvas.column(mut c: Canvas, b: FortBook, t: u64, tx: i64, x: i64, z: i64, out: i64, h: Hand) {
+    for tz in 0..b.all[t].d { c.stack(b, t, tx, tz, x, z, out, h) }
+}
+
+/// One stack of blocks of a template; (x, z) is the point on the middle line it is measured from. The room over it is cleared.
+fn Canvas.stack(mut c: Canvas, b: FortBook, t: u64, tx: i64, tz: i64, x: i64, z: i64, out: i64, h: Hand) {
+    let top = std.num.max(b.all[t].top(tx, tz, 0, 12, true), 4)
+    for y in -4i64..13 {
+        let n = b.all[t].at(tx, y, tz)
+        if n == NO_BLOCK && (y < 1 || y > top) { continue }
+        let kind = if n == NO_BLOCK { 0u16 } else { c.from(b, t, n, out) }
+        c.put(off(x, h.floor + y, z, out, tz - b.all[t].d / 2), kind, h, false)
+    }
+}
+
+// ---- pieces ----
+
+/// A place of a template after its turn, from its middle.
+fn turned_spot(x: i64, y: i64, z: i64, side: i64) -> Spot {
+    match turn_to(side) { 0 => Spot { x: x, y: y, z: z }, 1 => Spot { x: 0 - z, y: y, z: x }, 2 => Spot { x: 0 - x, y: y, z: 0 - z }, _ => Spot { x: z, y: y, z: 0 - x } }
+}
+
+/// A whole template centred on (x, z) with its front to `face`. With `solid` its empty places also replace what is there.
+fn Canvas.stamp(mut c: Canvas, b: FortBook, t: u64, x: i64, z: i64, face: i64, h: Hand, solid: bool) {
+    let (w, d, low) = (b.all[t].w, b.all[t].d, b.all[t].low)
+    for i in 0..b.all[t].cells.len() {
+        let n = b.all[t].cells[i]
+        if n == NO_BLOCK { continue }
+        let k = i.to_i64()
+        let (tx, ty, tz) = (low.x + k % b.all[t].wide, low.y + k / (b.all[t].wide * b.all[t].deep), low.z + k / b.all[t].wide % b.all[t].deep)
+        let q = turned_spot(tx - w / 2, ty, tz - d / 2, face)
+        let at = Spot { x: x + q.x, y: h.floor + q.y, z: z + q.z }
+        if !solid && b.all[t].is_air(n) && c.joint_at(at) != .Air { continue }
+        let kind = c.from(b, t, n, face)
+        c.put(at, kind, h, false)
+    }
+    for (name, m) in b.all[t].marks {
+        let q = turned_spot(m.x - w / 2, m.y, m.z - d / 2, face)
+        let at = Spot { x: x + q.x, y: h.floor + q.y, z: z + q.z }
+        c.built[h.owner].marks.push((name.clone(), at))
+        if name == "command_post" || name == "barracks" || name == "ammo_dump" { c.text(at, "indcomplex:$name", h, true) }
+    }
+}
+
+fn Canvas.on_wall(mut c: Canvas, b: FortBook, r: RingSpec, k: u64, ground: Survey) {
+    let (mx, mz) = (r.at.cell.x * CELL + MID, r.at.cell.z * CELL + MID)
+    let out = if r.at.bend() == .Straight { r.at.outward() } else { left(back(r.at.from)) }
+    let into = back(out)
+    let half = b.inner(r.wall, r.tier)
+    let h = Hand { owner: k, floor: r.floor, foot: r.wall }
+    match r.piece {
+        .CornerTower => {
+            let (p, q) = (right(back(r.at.from)), right(r.at.to))
+            let at = off(mx, 0, mz, p, half + 1)
+            let to = off(at.x, 0, at.z, q, half + 1)
+            c.stamp(b, b.of("watchtower", r.tier), to.x, to.z, q, h, r.tier == 2)
+        },
+        .Watchtower => {
+            let at = off(mx, 0, mz, into, half + 3)
+            c.stamp(b, b.of("watchtower", r.tier), at.x, at.z, into, h, false)
+        },
+        .Gun => c.gun_on_wall(b, r, mx, mz, out, half, h),
+        .Checkpoint => c.checkpoint(r, b.outer(r.wall, r.tier), half, h, ground),
+        .Floodlight | .Camera => {
+            let top: i64 = 0
+            for y in 1i64..13 {
+                let j = c.joint_at(Spot { x: mx, y: r.floor + y, z: mz })
+                if j != .Air && j != .Chain { top = y }
+            }
+            let post = std.num.max(top, wall_height(r.wall, r.tier)) + (if r.piece == .Floodlight { 2 } else { 1 })
+            for y in top + 1..post + 1 { c.text(Spot { x: mx, y: r.floor + y, z: mz }, POST, h, false) }
+            let side = SIDE_NAMES[out.to_u64()]
+            c.text(off(mx, r.floor + post, mz, out, 1), if r.piece == .Floodlight { "indcomplex:light_flood[facing=$side,lit=true,alt=false]" } else { "indcomplex:security_camera[ceiling=false,facing=$side]" }, h, true)
+        },
+        _ => {},
+    }
+}
+
+const SIDE_NAMES: [str; 4] = ["north", "east", "south", "west"]
+const POST: str = "indcomplex:fort_andesite_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]"
+const PANE: str = "minecraft:glass_pane[east=false,north=false,south=false,waterlogged=false,west=false]"
+
+/// A pit on a solid platform just behind the wall, its floor level with the wall walk, steps along the yard side.
+fn Canvas.gun_on_wall(mut c: Canvas, b: FortBook, r: RingSpec, mx: i64, mz: i64, out: i64, half: i64, h: Hand) {
+    let (into, side) = (back(out), right(out))
+    let top = r.floor + wall_height(r.wall, r.tier) - 1
+    let (fill, edge, steps) = match r.wall {
+        .Hesco => ("fort_smooth_sandstone", "fort_cut_sandstone", "fort_sandstone_stairs"),
+        .Twall => ("fort_light_gray_concrete", "fort_polished_andesite", "fort_stone_brick_stairs"),
+        .Fence => ("fort_cobblestone", "fort_polished_andesite", "fort_stone_brick_stairs"),
+    }
+    let full = c.kind("indcomplex:$fill")
+    let corner = c.kind("indcomplex:$edge")
+    let stair = c.kind("indcomplex:$steps[facing=${SIDE_NAMES[side.to_u64()]},half=bottom,shape=straight,waterlogged=false]")
+    let mid = off(mx, 0, mz, into, half + 3)
+    for u in -2i64..3 { for v in -2i64..3 {
+        let at = off(mid.x, 0, mid.z, side, u)
+        for y in r.floor..top { c.put(off(at.x, y, at.z, into, v), if u.abs() == 2 && v.abs() == 2 { corner } else { full }, h, false) }
+    } }
+    c.stamp(b, b.of(if r.tier == 0 { "pit_sandbag" } else { "pit_concrete" }, r.tier), mid.x, mid.z, out, Hand { floor: top, ..h }, true)
+    // the open back of the pit is in the middle of its yard side: a landing there, then steps going down sideways
+    let row = off(mx, 0, mz, into, half + 6)
+    for k in 0..top - r.floor {
+        let at = off(row.x, top - k, row.z, side, 0 - k)
+        c.put(at, if k == 0 { full } else { stair }, h, false)
+        for y in r.floor..at.y { c.put(Spot { y: y, ..at }, full, h, false) }
+        for over in 1i64..4 { c.put(Spot { y: at.y + over, ..at }, 0, h, false) }
+    }
+}
+
+/// The guard's booth inside a checkpoint's gate, and barriers along the road outside.
+fn Canvas.checkpoint(mut c: Canvas, r: RingSpec, outer: i64, half: i64, h: Hand, ground: Survey) {
+    let line = r.at.line()
+    let out = r.at.outward()
+    for u in 0i64..3 { for v in 0i64..3 {
+        let at = off(line[u.to_u64()].0, r.floor, line[u.to_u64()].1, back(out), half + 1 + v)
+        let corner = u != 1 && v != 1
+        let mid = u == 1 && v == 1
+        let door = u == 2 && v == 1
+        c.text(at, "indcomplex:fort_smooth_stone", h, false)
+        for y in 1i64..4 {
+            let state = if corner { "indcomplex:fort_polished_andesite" } else if mid || (door && y < 3) { FORT_AIR } else if y == 2 { PANE } else { "indcomplex:fort_light_gray_concrete" }
+            c.text(Spot { y: r.floor + y, ..at }, state, h, false)
+        }
+        if mid { c.text(Spot { y: r.floor + 3, ..at }, "indcomplex:light_panel[facing=down,lit=true,alt=false]", h, true) }
+        c.text(Spot { y: r.floor + 4, ..at }, "indcomplex:fort_polished_andesite_slab[type=bottom,waterlogged=false]", h, false)
+    } }
+    for u in [0u64, line.len() - 1] { for k in 1i64..3 {
+        let at = off(line[u].0, 0, line[u].1, out, outer + k)
+        c.text(Spot { y: ground.at(at.x, at.z).bed + 1, ..at }, "indcomplex:police_barrier[facing=${SIDE_NAMES[r.at.to.to_u64()]}]", h, true)
+    } }
+}
+
+fn Canvas.in_yard(mut c: Canvas, b: FortBook, i: YardSpec, k: u64) {
+    let (w, d) = i.piece.size()
+    let id = match i.piece {
+        .Watchtower => "watchtower",
+        .Bunker => "bunker",
+        .CommandPost => "command_post",
+        .Barracks => "barracks",
+        .AmmoDump => "ammo_dump",
+        _ => if i.tier == 0 { "pit_sandbag" } else { "pit_concrete" },
+    }
+    // the bunker is 9 wide and its cells are one deep, so it only looks north or south
+    let face = if i.piece == .Bunker && i.face & 1 == 1 { 2 } else { i.face }
+    c.stamp(b, b.of(id, i.tier), i.cell.x * CELL + w * MID, i.cell.z * CELL + d * MID, face, Hand { owner: k, floor: i.floor, foot: .Fence }, true)
+}
+
+// ---- finishing ----
+
+/// Fills under the lowest block of every column, down to the ground, 5 blocks at most.
+fn Canvas.footings(mut c: Canvas, ground: Survey) {
+    let low: Map<i64, u64> = Map.new()
+    let columns: Vec<i64> = []
+    for i in 0..c.laid.len() {
+        let l = c.laid[i]
+        if c.joints[l.kind.to_u64()] == .Air { continue }
+        let key = spot_key(Spot { y: 0, ..l.at })
+        if low.lookup(key) is .Some(k) { if c.laid[k].at.y <= l.at.y { continue } } else { columns.push(key) }
+        low.insert(key, i)
+    }
+    for key in columns {
+        let i = low.lookup(key) ?? continue
+        let l = c.laid[i]
+        if l.raw || l.at.y > l.floor + 1 { continue }
+        let kind = c.kind(footing(l.foot))
+        let stop = std.num.max(ground.at(l.at.x, l.at.z).bed + 1, l.floor - MOST_FOOTING)
+        let y = l.at.y - 1
+        while y >= stop {
+            c.put(Spot { y: y, ..l.at }, kind, Hand { owner: l.owner, floor: l.floor, foot: l.foot }, false)
+            y -= 1
+        }
+    }
+}
+
+/// Joins bars, fences and walls to their neighbours in the plan and bends stairs round corners, as the game would.
+fn Canvas.connect(mut c: Canvas) {
+    for i in 0..c.laid.len() {
+        let l = c.laid[i]
+        if l.raw { continue }
+        let j = c.joints[l.kind.to_u64()]
+        if j == .Bars || j == .Wall {
+            let links = [false; 4]
+            for s in 0..4u64 { links[s] = c.takes(off(l.at.x, l.at.y, l.at.z, s.to_i64(), 1)) }
+            let covered = j == .Wall && c.covered(Spot { y: l.at.y + 1, ..l.at })
+            let state = linked(c.palette[l.kind.to_u64()], links, j == .Wall, covered)
+            c.laid[i].kind = c.kind(state)
+        } else if j == .Stairs {
+            let state = with_prop(c.palette[l.kind.to_u64()], "shape", c.stair_shape(l.at, ic_site.prop_val(c.palette[l.kind.to_u64()], "facing")))
+            c.laid[i].kind = c.kind(state)
+        }
+    }
+}
+
+fn Canvas.covered(c: Canvas, at: Spot) -> bool { c.joint_at(at) != .Air }
+
+/// Whether bars and walls reach out to the block there.
+fn Canvas.takes(c: Canvas, at: Spot) -> bool {
+    let i = c.index.lookup(spot_key(at)) ?? return false
+    if c.laid[i].raw { return false }
+    let j = c.joints[c.laid[i].kind.to_u64()]
+    j == .Bars || j == .Wall || j == .Full
+}
+
+/// The state with another value of one property.
+fn with_prop(state: str, key: str, val: str) -> str {
+    let (name, props) = ic_site.split_state(state)
+    for i in 0..props.len() { if props[i].key == key { props[i].val = val.clone() } }
+    ic_site.make_state(name, props)
+}
+
+/// The state with arms to the sides in `links`, north first.
+fn linked(state: str, links: [bool; 4], is_wall: bool, covered: bool) -> str {
+    let out = state.clone()
+    for s in 0..4u64 {
+        let arm = if !is_wall { if links[s] { "true" } else { "false" } } else if !links[s] { "none" } else if covered { "tall" } else { "low" }
+        out = with_prop(out, SIDE_NAMES[s], arm)
+    }
+    if is_wall {
+        let (n, e, s, w) = (links[0], links[1], links[2], links[3])
+        let bare = (n && s && !e && !w) || (e && w && !n && !s)
+        out = with_prop(out, "up", if bare { "false" } else { "true" })
+    }
+    out
+}
+
+/// The side a stair at this place looks to, or .None when no stair is there.
+fn Canvas.stair_side(c: Canvas, at: Spot) -> Option<i64> {
+    let i = c.index.lookup(spot_key(at))?
+    let l = c.laid[i]
+    if l.raw || c.joints[l.kind.to_u64()] != .Stairs { return .None }
+    .Some(side_named(ic_site.prop_val(c.palette[l.kind.to_u64()], "facing")))
+}
+
+fn side_named(name: str) -> i64 {
+    for s in 0..4u64 { if SIDE_NAMES[s] == name { return s.to_i64() } }
+    0
+}
+
+fn Canvas.stair_shape(c: Canvas, at: Spot, facing: str) -> str {
+    let f = side_named(facing)
+    if c.stair_side(off(at.x, at.y, at.z, f, 1)) is .Some(o) { if o & 1 != f & 1 { return if o == left(f) { "outer_left" } else { "outer_right" } } }
+    if c.stair_side(off(at.x, at.y, at.z, f, -1)) is .Some(o) { if o & 1 != f & 1 { return if o == left(f) { "inner_left" } else { "inner_right" } } }
+    "straight"
+}

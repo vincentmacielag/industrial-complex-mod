@@ -1,0 +1,646 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Everything that is saved, in every area: a game with an entry in every list is saved, read into a new game, and saved again.
+//
+// A list that a save writes in a new place, or that is new, makes this test fail until it is written down here:
+//   - what `SaveWriter` writes field by field stands in the layouts below, in the order of the save;
+//   - what goes through `bind.Pack` is filled by itself, but a new list beside the others needs its line in `sv_game`;
+//   - what is saved in part, or put together by hand for the save, needs a line in `sv_parts` too, or a value that is lost before the first save goes unnoticed. What begins anew
+//     on purpose when the world opens is at rest in `sv_game`. tools\check_names.py finds a line that is missing in either.
+
+// ---- filling by itself ----
+
+/// What `sv_full` writes where one of these is wanted, by the type's name, with every field of its own. Types that share a name each have a line; every other name is a record.
+const SV_ENUMS: [(str, str); 3] = [
+    ("Halt", "\"Limit\""), ("State", "{\"Down\":{\"need\":1,\"until\":2,\"x\":3,\"y\":4,\"z\":5}}"), ("Mode", "\"Sell\""),
+]
+
+/// Where the value that begins at `at` ends.
+fn sv_end(text: [u8], at: u64) -> u64 {
+    let (i, deep, quoted): (u64, i64, bool) = (at, 0, false)
+    while i < text.len() {
+        let c = text[i]
+        if quoted { if c == '"' { quoted = false } } else {
+            if c == '"' { quoted = true }
+            if (c == ',' || c == ']' || c == '}') && deep == 0 { return i }
+            if c == '[' || c == '{' { deep += 1 }
+            if c == ']' || c == '}' { deep -= 1 }
+        }
+        i += 1
+    }
+    i
+}
+
+fn sv_put(text: [u8], from: u64, to: u64, new: str) -> str {
+    let out = text[0..from].to_vec()
+    let mid: [u8] = new
+    for b in mid { out.push(b) }
+    for b in text[to..text.len()] { out.push(b) }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// A value of this type in which no list, map, option or text is empty: what the reader of the save says is missing is put in until nothing is.
+fn sv_full<T: std.Json>() -> T fails { std.json.Bad } {
+    let (text, n): (str, u64) = ("1", 1)
+    for _round in 0..20000 {
+        n = n % 99 + 1
+        match (try std.json.decode<T>(text)) {
+            .Ok(v) => {
+                let now = std.json.encode(v)
+                let raw: [u8] = now
+                let (empty, i): (Option<(u64, u64, str)>, u64) = (.None, 0)
+                while i < raw.len() && empty is .None {
+                    let rest = raw[i..raw.len()]
+                    for (sign, new) in [("[]", "[$n]"), ("{}", "{\"k\":$n}"), ("null", "$n"), (":\"\"", ":\"s$n\""), ("[\"\"", "[\"s$n\"")] {
+                        let s: [u8] = sign
+                        if rest.len() >= s.len() && rest[0..s.len()] == s { empty = .Some((i, i + s.len(), new.clone())) }
+                    }
+                    i += 1
+                }
+                let .Some(hole) = empty else { return v }
+                text = sv_put(raw, hole.0, hole.1, hole.2)
+            },
+            .Err(b) => {
+                let raw: [u8] = text
+                if b.found is .Missing {
+                    let comma = if raw[b.at + 1] == '}' { "" } else { "," }
+                    text = sv_put(raw, b.at + 1, b.at + 1, "\"${b.field ?? ""}\":$n$comma")
+                    continue
+                }
+                let to = sv_end(raw, b.at)
+                let was = std.text.from_utf8(raw[b.at..to].to_vec()) ?? ""
+                let known: Vec<str> = match b.expected { "str" => ["\"s$n\""], "bool" => ["true"], "a list" => ["[$n]"], "an object" => ["{\"k\":$n}"], _ => [] }
+                for (name, value) in SV_ENUMS { if name == b.expected { known.push(value.clone()) } }
+                known.push("{}")
+                let next = match known.find_index({ k => k == was }) { .Some(at) => at + 1, .None => 0 }
+                if next >= known.len() {
+                    // An enum that `SV_ENUMS` lacks.
+                    assert b.format() == ""
+                    fail b
+                }
+                text = sv_put(raw, b.at, to, known[next])
+            },
+        }
+    }
+    std.json.decode<T>("never done")?
+}
+
+/// A value of this type out of a save of nothing but ones: every list, map and text has one entry, and every option is there.
+fn sv_ones<T: bind.Pack>() -> T fails { std.Malformed, bind.TooLarge } {
+    let raw = Vec.filled<u8>(20000, 1)
+    let bytes: [u8] = raw
+    let r = bind.reader(bytes)?
+    bind.Pack.unpack(bytes, mut r)?
+}
+
+fn sv_raw<T: bind.Pack>(x: T) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(x, mut out.items)
+    out
+}
+
+// ---- layouts ----
+
+/// A save written down word for word, each value another number. 1, 2, 4 and 8 are numbers of so many bytes, `f` and `g` long and short fractions, `s` a text, `y` and `o` yes and no,
+/// `+` the length of a list with one entry, which follows. `4=2` is the number 2, `6*8` six numbers, `'semi` this text.
+fn sv_bytes(version: u16, layout: [str]) -> Vec<u8> {
+    let w = ic_core.SaveWriter.new(version)
+    let n: u64 = 0
+    for line in layout { for word in line.split(" ") {
+        if word.starts_with("'") {
+            w.str(word[1..].clone())
+            continue
+        }
+        let many = word.split("*")
+        let (times, what) = if many.len() == 2 { (std.num.parse_u64(many[0]) ?? 0, many[1].clone()) } else { (1u64, word.clone()) }
+        for _i in 0..times {
+            n = n % 99 + 1
+            let given = what.split("=")
+            let v = if given.len() == 2 { std.num.parse_u64(given[1]) ?? 0 } else { n }
+            match given[0].clone() {
+                "1" => w.u8(v.to_u8()),
+                "2" => w.u16(v.to_u16()),
+                "4" => w.u32(v.to_u32()),
+                "8" => w.u64(v),
+                "f" => w.f64(v.to_f64()),
+                "g" => w.u32(std.f32.to_bits(v.to_f32())),
+                "s" => w.str("s$v"),
+                "y" => w.bool(true),
+                "o" => w.bool(false),
+                "+" => w.u32(1),
+                _ => { assert word == "a word of a layout" },
+            }
+        }
+    } }
+    w.finish()
+}
+
+/// A reader of such a layout, for what one part of an area reads itself.
+fn sv_reader(layout: [str]) -> ic_core.SaveReader fails { ic_core.SaveError } { ic_core.SaveReader.new(sv_bytes(1, layout), 1)? }
+
+const SV_WAYS: [str; 1] = ["+ 4 4=2 8=0 8=0 8=3 8=0 2=16385 2=16386 2=16384 2=16385 y o y o"]
+
+const SV_REGIONS: [str; 2] = ["+ 4 + 4*8 + 4 + 8 4 + 4 4", "+ 4 8 4 8 8 + 4"]
+
+fn sv_with(layout: [str], sign: str, new: str) -> Vec<str> { [line.replace(sign, new) for line in layout] }
+
+// ---- the game ----
+
+/// Area `a` read from a layout; what is wrong with that, or "".
+fn sv_read(mut g: Game, a: Area, data: Vec<u8>) -> str {
+    if (try area_load(mut g, a, data.clone())) is .Err(_) { return "${a.name()} cannot be read from its layout in saved_tests.blood\n" }
+    let diff = sv_differs(data, sv_again(mut g, a))
+    if diff == "" { "" } else { "${a.name()} does not save what its layout in saved_tests.blood says: $diff\n" }
+}
+
+/// The save of an area that was just read. Every hired worker has a new body with a new number when the world opens, so the counter of `people` must have gone on by exactly that many. It is put back.
+fn sv_again(mut g: Game, a: Area) -> Vec<u8> {
+    if a == .People {
+        let hired: u64 = 0
+        for crew in g.folk.people.workers.workers { hired += crew.len() }
+        g.folk.people.next_id -= hired
+    }
+    area_save(g, a)
+}
+
+/// Puts a resident of the map into the game, and tells the row.
+fn sv_resident(mut g: Game) -> u64 {
+    let row = g.folk.people.t.towns.rows.len()
+    g.folk.people.t.towns.put_in(ic_core.Table.parse("${PT_HEAD}3\t64\t5\t0.0\ttown_npc\tresident\t\tAda\t\t\t\t3\t64\t5\n"), false)
+    row
+}
+
+/// Where two saves part, or "" for the same.
+fn sv_differs(a: Vec<u8>, b: Vec<u8>) -> str {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return "byte $i is ${a[i]} and then ${b[i]}, of ${a.len()} and ${b.len()} bytes" } }
+    if a.len() == b.len() { "" } else { "${a.len()} bytes and then ${b.len()}, the same up to there" }
+}
+
+/// The first list, map or option in a text of a save that has nothing in it, with what stands before it. What a rocket's record leaves out on purpose does not count.
+fn sv_empty(data: Vec<u8>) -> str {
+    for i in 1..data.len() {
+        for sign in ["[]", "{}", ":null"] {
+            let s: [u8] = sign
+            if i + s.len() > data.len() || data[i..i + s.len()] != s { continue }
+            let from = i - std.num.min(i, 40)
+            let before = std.text.from_utf8(data[from..i].to_vec()) ?? "?"
+            if before.ends_with("\"timeline\":") || before.ends_with("\"rig\"") { continue }
+            return "$before$sign"
+        }
+    }
+    ""
+}
+
+/// What is saved of a sentry, a drone, a hired guard and a player is not all of them, so these have numbers of their own.
+fn sv_fight(mut c: Combat) fails { std.Malformed, bind.TooLarge } {
+    let me = c.rules.player_slot(301)
+    c.rules.players[me].held = sv_ones()?
+    c.rules.players[me].rng_seed = 302
+    c.rules.projectiles = sv_ones()?
+    c.rules.next_projectile = 303
+    c.rules.perks = sv_ones()?
+    let s = ic_fight.Sentry.new(1, 2, 3, 4, 5, 6, "s7")
+    s.mode = 2
+    s.range = 8
+    s.store = 9
+    s.police = true
+    s.ground = !s.ground
+    s.friends = sv_ones()?
+    let rounds: [ic_fight.Round; 4] = [.Can, .Sniper, .Rifle, .Pistol]
+    for i in 0..4u64 { s.slots[i] = ic_fight.Ammo { round: rounds[i], count: 11 + i.to_i32() } }
+    c.posts.all.push(Post { s: s, loaded: false, yaw: 0.0, pitch: 0.0, fired: 0, recoil: 0 })
+    let d = ic_fight.Drone.new(1, .Fpv, 2, 3, ic_fight.vec3(4.0, 5.0, 6.0), ic_fight.vec3(7.0, 8.0, 9.0), 10.0, 11.0)
+    // it holds another height than it is at
+    d.pos.y = 12.0
+    d.pitch = 13.0
+    d.roll = 14.0
+    d.speed = 15.0
+    d.throttle = 16.0
+    d.health = 17.0
+    d.landed = !d.landed
+    c.drones.next = 304
+    c.drones.all.push(Craft { d: d, pilot: 0, health: 0.0, hurt: 0, ring: 10, keys: 0, phase: 0.0, loud: false })
+    c.fixtures.racks.push(Rack { at: sv_ones()?, items: [sv_ones()?, sv_ones()?] })
+    c.fixtures.chargers = sv_ones()?
+    c.fixtures.cameras.push(Watcher { at: sv_ones()?, face: [0, 0], ceiling: false, seen: [], alert: 0 })
+    c.fixtures.security.sirens = sv_ones()?
+    c.launchers = sv_ones()?
+    c.police.barriers.push(Barrier { by: 0, x: 21, y: 22, z: 23 })
+    c.guards.holes = sv_ones()?
+    c.guards.hired.push(Hired { key: 0, owner: 31, at: ic_people.block(1, 32, 33, 34), health: 35.0, duty: .Patrol, order: guard_order(ic_people.block(2, 36, 37, 38), 0.9),
+        a: ic_people.block(3, 39, 40, 41), b: ic_people.block(4, 42, 43, 44) })
+    c.guards.radios = sv_ones()?
+}
+
+/// Puts at least one entry into everything `area_save` writes. What comes back is what a layout has wrong.
+fn sv_game(mut g: Game) -> str fails { std.json.Bad, std.Malformed, bind.TooLarge, ic_core.SaveError } {
+    let said = ""
+
+    g.work.time = 101
+    g.work.day_time = 102
+    g.work.seed = 103
+    g.work.power_ver = 104
+    g.work.power_recomputes = 105
+    g.work.town_ver = 106
+    g.work.bot_next = 107
+    g.work.order_next = 108
+    g.work.drone_next = 109
+    g.work.power_dirty = true
+    g.work.town_dirty = false
+    g.work.raining = true
+    g.work.thundering = false
+    g.work.nation_power_map = sv_ones()?
+    g.work.machines = sv_ones()?
+    g.work.smelters = sv_ones()?
+    g.work.gens = sv_ones()?
+    g.work.batteries = sv_ones()?
+    g.work.lights = sv_ones()?
+    g.work.switches = sv_ones()?
+    g.work.subs = sv_ones()?
+    g.work.zones = sv_ones()?
+    g.work.accts = sv_ones()?
+    g.work.claims = sv_ones()?
+    g.work.sabs = sv_ones()?
+    g.work.pumps = sv_ones()?
+    g.work.refineries = sv_ones()?
+    g.work.tanks = sv_ones()?
+    g.work.oil = sv_ones()?
+    g.work.containers = sv_ones()?
+    // A stack has a byte of its own that tells an inspected one from the rest.
+    g.work.containers[0].grid[0].inspected = true
+    g.work.cncs = sv_ones()?
+    g.work.programs = sv_ones()?
+    g.work.parts = sv_ones()?
+    g.work.belts = sv_ones()?
+    g.work.arms = sv_ones()?
+    g.work.bots = sv_ones()?
+    // What a robot held lies with what it set aside when the world opens.
+    for b in mut g.work.bots { b.hold = .None }
+    g.work.orders = sv_ones()?
+    g.work.placed = sv_ones()?
+    g.work.game_chests = sv_ones()?
+    g.work.bulk = sv_ones()?
+    g.work.letters = sv_ones()?
+    g.work.sides = sv_ones()?
+    g.work.office = sv_ones()?
+    g.work.pad_drones = sv_ones()?
+    g.work.docks = sv_ones()?
+    g.work.drones = sv_ones()?
+    g.work.nodes = sv_ones()?
+    g.work.deals = sv_ones()?
+    g.work.hosting_due = sv_ones()?
+    g.work.balances = sv_ones()?
+    g.work.cabinets = sv_ones()?
+    g.work.cuts = sv_ones()?
+    g.work.news = sv_ones()?
+
+    g.trade.market.acct.p_ids = sv_ones()?
+    g.trade.market.acct.p_names = sv_ones()?
+    g.trade.market.acct.p_bal = sv_ones()?
+    g.trade.market.acct.p_rep = sv_ones()?
+    g.trade.market.acct.hist = sv_ones()?
+    g.trade.market.acct.known = sv_ones()?
+    g.trade.market.acct.inbox = sv_ones()?
+    g.trade.market.biz = sv_ones()?
+    g.trade.market.firm = sv_ones()?
+    g.trade.market.ship = sv_ones()?
+    g.trade.market.haul = sv_ones()?
+    g.trade.market.clients = sv_ones()?
+    g.trade.market.regular = sv_ones()?
+    g.trade.market.marks = sv_ones()?
+    g.trade.market.projects = sv_ones()?
+    g.trade.market.careers = sv_ones()?
+    g.trade.market.rivals = sv_ones()?
+    g.trade.market.bigs = sv_ones()?
+    g.trade.market.board = sv_ones()?
+    g.trade.market.stocks = sv_ones()?
+    g.trade.market.shops = sv_ones()?
+    g.trade.market.lic = sv_ones()?
+    g.trade.market.news = sv_ones()?
+    g.trade.market.away = sv_ones()?
+    g.trade.market.group = sv_ones()?
+    g.trade.market.deals = sv_ones()?
+    g.trade.market.loans = sv_ones()?
+    g.trade.market.facts = sv_ones()?
+    g.trade.market.tills = sv_ones()?
+    g.trade.market.batches = sv_ones()?
+    g.trade.market.dust_sold = sv_ones()?
+    g.trade.market.listings = sv_ones()?
+    g.trade.market.deal_next = 201
+    g.trade.market.seed = 202
+    g.trade.market.dust_day = 203
+    g.trade.market.next_listing = 204
+    g.trade.market.now = 205
+    g.trade.counters = sv_ones()?
+    g.trade.owned = sv_ones()?
+    g.trade.stamps = sv_ones()?
+    g.trade.plates = sv_ones()?
+
+    // Who sits in a vehicle, picks its lock or hangs on a hook is let go on purpose when the world opens, and what counts from the start of the server begins anew.
+    let car: ic_move.Vehicle = sv_ones()?
+    car.driving = 0
+    car.slung = 0
+    car.hooked = 0
+    car.extra.passengers = []
+    car.extra.breaker = 0
+    car.extra.hotwirer = 0
+    car.extra.alarm_until = 0
+    car.extra.wrench_last = 0
+    let cars = ic_move.Move.new(ic_move.Tables.load_text(move_table))
+    cars.next_uid = 7
+    cars.v.push(car)
+    g.garage.m = cars
+    g.garage.stands = [Stand { arms: Arms { rounds: 1, second: 2, missiles: 3 }, crew: Drivers { on: true, holds: true, x: 4.0, z: 5.0, way: [(6.0, 7.0)], foes: ["s8"] } }]
+    g.garage.pumps = [Pump { dim: 1, x: 2, y: 3, z: 4, rules: ic_move.FuelPump { placed_by_player: true, ..ic_move.FuelPump.new() } }]
+    g.garage.hires = sv_ones()?
+    g.garage.hires[0].asked = 0
+    g.garage.hires[0].asking = 0
+    g.garage.sonar = sv_ones()?
+    g.garage.sonar.misses = 0
+    g.garage.sonar.probe = .None
+    g.garage.sonar.spots[0].shown = false
+    // A truck starts its way out of a jam from the beginning.
+    let trip: ic_move.Trip = sv_ones()?
+    trip.age = 0
+    trip.moved_on = 0
+    trip.stuck = 0
+    trip.back = 0
+    trip.back_side = 1.0
+    trip.last_x = 0.0
+    trip.last_z = 0.0
+    g.garage.haul = [Convoy { uid: 7, trip: trip, alone: 1, robbers: [2] }]
+
+    sv_fight(mut g.combat)?
+
+    let row = sv_resident(mut g)
+    // Somebody who settled here and lives, and one of the map's residents, who died: whom the map does not know, or who lives, comes back with the first player near.
+    g.folk.people.next_id = 603
+    g.folk.people.ids = [601, 602]
+    g.folk.people.role_ids = [1, 1]
+    g.folk.people.names = ["s1", "Ada"]
+    g.folk.people.skins = ["s2", "s3"]
+    g.folk.people.groups = ["s4", "s5"]
+    g.folk.people.nations = ["s6", "s7"]
+    g.folk.people.home_x = [604, 3]
+    g.folk.people.home_y = [605, 64]
+    g.folk.people.home_z = [606, 5]
+    g.folk.people.alive = [true, false]
+    g.folk.people.dead_at = [-1, 607]
+    g.folk.people.rows = [ic_people.NO_ROW, row.to_u32()]
+    g.folk.people.lost = sv_ones()?
+    g.folk.people.commerce = sv_ones()?
+    g.folk.people.network = sv_ones()?
+    g.folk.people.workers = sv_ones()?
+    // Whom a worker followed and what he could not reach is looked for again.
+    for crew in mut g.folk.people.workers.workers { for w in mut crew {
+        w.post = ic_people.Post { unreachable: .None, retry_at: 0, still: 0, seen_parts: -1, ..w.post }
+        w.training.leader = 0
+        w.training.led_at = std.i64.MIN / 2
+    } }
+    g.folk.people.roster = sv_ones()?
+    g.folk.people.movers = sv_ones()?
+    g.folk.people.days = sv_ones()?
+    g.folk.hauls = sv_ones()?
+    g.folk.hauls[0].tries = 0
+    said.push(sv_read(mut g, .Regions, sv_bytes(REGIONS_SAVE, SV_REGIONS)))
+    said.push(sv_read(mut g, .Maps, sv_bytes(MAPS_SAVE, ["8 8"])))
+
+    g.waters.sea.days = sv_ones()?
+    g.waters.sea.ships = 251
+    g.waters.sea.ports = sv_ones()?
+    g.waters.sea.jobs = sv_ones()?
+    g.waters.sea.visits = sv_ones()?
+    g.waters.sea.slips[1] = sv_ones()?
+    // A private port has a lane to a port of the map.
+    let far: Option<u32> = .None
+    for i in 0..g.waters.company.atlas.places.len() { if far is .None && g.waters.company.atlas.country_port(i.to_u32()) { far = .Some(i.to_u32()) } }
+    let .Some(end) = far else { return "there is no port on the map\n" }
+    let m = ic_market.Market.new(ic_market.Tables.load_text(market_table))
+    let _ = m.ensure_account(7, "s7", 1)
+    m.add_personal(7, ic_sea.PORT_LICENCE, "", 1)
+    let opened = g.waters.company.open_port(mut m, "p:7", 7, ic_sea.Pos { x: 4, y: 64, z: -6 }, [(end, [(4, -6), (7, -8)])])
+    if !opened.ok { said = "${said}no private port: ${opened.says}\n" }
+    for o in g.waters.company.ports { g.waters.company.atlas.places[o.place.to_u64()].closed = true }
+    let bay = g.waters.company.atlas.bay(-4, 5, 6)
+    g.waters.company.bays = [("s1", bay)]
+    g.waters.company.next = 252
+    g.waters.company.next_port = 254
+    g.waters.company.calls = sv_ones()?
+    g.waters.company.notes = sv_ones()?
+    g.waters.company.vehicles = sv_ones()?
+    g.waters.company.crew = sv_ones()?
+    g.waters.company.trips = sv_ones()?
+    g.waters.company.trips[0].ticks = [1, 2, 3, 4, 5, 6, 7]
+    g.waters.company.trips[0].costs = [8, 9, 10, 11, 12, 13, 14]
+    g.waters.company.stores = sv_ones()?
+    // A stack only writes what it has.
+    g.waters.company.stores[0].slots[0] = ic_sea.Goods { item: 253, count: 2, most: 16, grade: 3, inspected: true, wear: 4, paid: 5, brand: 6, build: 7, used: 1, note: 1 }
+    g.waters.company.landed = sv_ones()?
+    g.waters.company.berths = sv_ones()?
+    g.waters.company.taken = sv_ones()?
+    g.waters.company.earned = sv_ones()?
+    g.waters.company.held = sv_ones()?
+    g.waters.company.fitted = sv_ones()?
+    g.waters.company.owners = sv_ones()?
+    g.waters.company.pads = sv_ones()?
+    g.waters.company.crates = sv_ones()?
+    g.waters.company.booths = sv_ones()?
+    g.waters.company.fares = sv_ones()?
+    g.waters.company.waited = sv_ones()?
+
+    g.rails.joined = true
+    g.rails.passengers = [Passenger { key: 698, line: 699, from: 700 }]
+    g.rails.boards = sv_ones()?
+    g.rails.tried = sv_ones()?
+    g.rails.laying = sv_ones()?
+    g.rails.pad = (1, 701)
+    // A station, and a train whose track has eight points a metre apart.
+    let net: ic_rail.Net = sv_ones()?
+    let along: Vec<f64> = [i.to_f64() for i in 0..8u64]
+    net.lines[0].track = ic_rail.Path.metres(along.clone(), along.clone(), along)
+    net.lines[0].track.flag = Vec.filled<u8>(8, 1)
+    net.lines[0].fastest = 26.0
+    net.lines[0].train.long = ic_rail.train_length(net.lines[0].train.cars)
+    g.rails.net = net
+    g.coasters.next = 702
+    g.coasters.laid = sv_ones()?
+    g.coasters.trains = sv_ones()?
+    g.laps.book = sv_ones()?
+    g.laps.picked = sv_ones()?
+    let _ = g.streets.roads.add(1, "s1", "s2", 9.0, [(0.5, 64.0, 0.5, 1u8), (4.0, 64.25, 3.5, 2u8)])
+    g.streets.fronts = sv_ones()?
+    g.streets.park.refill = sv_ones()?
+    g.streets.park.live = [(0, 703)]
+    g.freight.escorts = sv_ones()?
+    g.freight.guards = sv_ones()?
+    g.freight.guards_out = sv_ones()?
+    g.freight.next_guard = 704
+    g.gunmen.litter = sv_ones()?
+
+    g.cosmos.space = sv_ones()?
+    // Nobody is in the game when the world opens.
+    for away in mut g.cosmos.space.away { away.gone = true }
+    // The film of a flight is made again.
+    for f in mut g.cosmos.space.flights {
+        f.rig = .None
+        f.timeline = []
+    }
+    for c in mut g.cosmos.space.companies { for f in mut c.flight {
+        f.rig = .None
+        f.timeline = []
+    } }
+
+    g.realty.land.deeds = sv_ones()?
+    g.realty.land.trend = sv_ones()?
+    g.realty.land.spared = sv_ones()?
+    g.realty.land.next = 301
+    g.realty.land.week = 302
+    g.realty.launches.known = sv_ones()?
+    g.built.done.insert(5, DoneSquare { bits: Vec.filled<u8>(2048, 3) })
+    g.built.twins = sv_ones()?
+    g.realty.fields = sv_ones()?
+    g.realty.lights.all = sv_ones()?
+    g.built.begun.insert(6, Begun { bits: Vec.filled<u8>(64, 4), fresh: true })
+
+    // It is read as a whole, so that its tables stay.
+    let realm: ic_realm.Realm = sv_ones()?
+    if !g.lands.realm.load(realm.save()) { said = "${said}realm cannot read a save of ones\n" }
+
+    let book: ic_war.Book = sv_ones()?
+    g.camp.war.book = book
+    // What was hot or counted down is at rest when the world opens.
+    g.camp.war.proving_rest()
+
+    g.tablet.state = sv_ones()?
+    g.tablet.computers = sv_ones()?
+    g.labs.lab = sv_ones()?
+    g.offices.desks = sv_ones()?
+    g.offices.frames = sv_ones()?
+    g.offices.scans = sv_ones()?
+
+    // Plants have a list for each part they need, as long as in the tables; orders and gluts name a plant.
+    g.grid.energy.plants = []
+    g.grid.energy.open()
+    let plant: ic_energy.Plant = sv_ones()?
+    while plant.shown.len() < g.grid.energy.t.sites[0].slots.len() { plant.shown.push("s") }
+    g.grid.energy.plants[0] = plant
+    g.grid.energy.orders = sv_ones()?
+    g.grid.energy.orders[0].plant = 0
+    g.grid.energy.gluts = sv_ones()?
+    g.grid.energy.gluts[0].plant = 0
+    g.grid.energy.next_order = 401
+    // Out of a save of nothing but ones come their lists that only the package itself sees. The plot in it has no pad, so it is put in here.
+    let raw = Vec.filled<u8>(20000, 1)
+    let ones: [u8] = raw
+    let r = bind.reader(ones)?
+    g.grid.mines.load(ones, mut r)?
+    let plot: ic_energy.Plot = sv_ones()?
+    plot.pad = 0
+    g.grid.mines.plots.push(plot)
+    g.grid.mill.load(ones, mut r)?
+    // One name of a block, and one hole that was that block.
+    let hole: [u8; 9] = [1, 1, 115, 1, 1, 1, 1, 0, 1]
+    let h = bind.reader(hole)?
+    g.grid.regrow.load(hole, mut h)?
+    g.grid.gear.kept = sv_ones()?
+    g.grid.depots = sv_ones()?
+    g.grid.shows = sv_ones()?
+    g.grid.jacks = sv_ones()?
+
+    let doors: ic_build.SavedDoors = sv_ones()?
+    // Not where the owner's stands, who watches it by himself.
+    doors.watched = [ic_build.Spot { dim: 0, x: 4, y: 5, z: 6 }]
+    g.build.doors.load(doors, g.clock)
+    if sv_raw(doors) != sv_raw(g.build.doors.save(g.clock)) { said = "${said}build does not keep its doors\n" }
+    g.build.firms.next = 501
+    g.build.firms.jobs = sv_ones()?
+    // Three blocks of two kinds, the crew is through with one.
+    let j = g.build.firms.jobs[0].clone()
+    j.palette = ["a", "b"]
+    j.cells = [5, 6, 9]
+    j.kinds = [0, 0, 1]
+    j.steps = 3
+    j.wide = 4
+    j.deep = 2
+    j.roll()
+    g.build.firms.jobs = [j]
+
+    g.estate.book = sv_ones()?
+    g.estate.roads.roads = sv_ones()?
+    g.estate.park.jobs = sv_ones()?
+    // Four points of road over four chunks, two of which are laid.
+    let ways = sv_reader(SV_WAYS)?
+    g.estate.highways = Highways.load(mut ways)?
+    let back = ic_core.SaveWriter.new(1)
+    g.estate.highways.save(mut back)
+    if back.finish() != sv_bytes(1, SV_WAYS) { said = "${said}estate does not keep its highways\n" }
+    g.estate.hangars = sv_ones()?
+
+    g.campus.next = 601
+    g.campus.orders = sv_ones()?
+    g.campus.equip.next = 602
+    g.campus.equip.lines = sv_ones()?
+    said
+}
+
+/// What is saved in part or put together by hand, as it is in the game: all that was filled of it must be in the loaded game too.
+fn sv_parts(g: Game) -> Vec<(str, Vec<u8>)> {
+    // Every hired worker has a new body when the world opens.
+    let crews = g.folk.people.workers.clone()
+    for crew in mut crews.workers { for w in mut crew { w.post.id = 0 } }
+    let ports: Vec<((str, ic_sea.Pos, bool), (str, str, i64), bool)> = []
+    for o in g.waters.company.ports {
+        let p = g.waters.company.atlas.places[o.place.to_u64()]
+        ports.push(((o.name.clone(), o.office, o.licence), (p.nation.clone(), p.owner.clone(), p.land), p.closed))
+    }
+    [
+        ("pumps", sv_raw([((p.dim, p.x, p.y), p.z, p.rules.placed_by_player) for p in g.garage.pumps])),
+        ("cars for hire", sv_raw(g.garage.hires)), ("the sonar", sv_raw(g.garage.sonar)),
+        ("arms and crews", sv_raw(g.garage.stands.map({ s => (s.arms, s.crew.clone()) }))),
+        ("trucks under way", sv_raw(g.garage.haul.map({ c => (c.uid, c.trip.clone()) }))),
+        ("players", sv_raw([(p.id, p.held, p.rng_seed) for p in g.combat.rules.players])), ("projectiles", sv_raw(g.combat.rules.projectiles)),
+        ("sentries", sv_raw(g.combat.posts.all.map({ p => ((p.s.kind, p.s.dim, (p.s.x, p.s.y, p.s.z)), (p.s.owner, p.s.owner_name.clone(), p.s.friends.clone()), ((p.s.mode, p.s.range, p.s.store), (p.s.police, p.s.ground), p.s.slots.to_vec())) }))),
+        ("drones", sv_raw([c.d for c in g.combat.drones.all])),
+        ("cameras", sv_raw([c.at for c in g.combat.fixtures.cameras])), ("barriers", sv_raw([(b.x, b.y, b.z) for b in g.combat.police.barriers])),
+        ("holes in walls", sv_raw(g.combat.guards.holes)),
+        ("hired guards", sv_raw([((h.owner, h.health, h.duty), (h.at, h.order.place), (h.a, h.b)) for h in g.combat.guards.hired])),
+        ("workers", sv_raw(crews)), ("boxes from chest to chest", sv_raw(g.folk.hauls)),
+        ("private ports", sv_raw(ports)), ("notes on goods", sv_raw(g.waters.company.notes)),
+        ("slips", sv_raw(g.waters.sea.slips.map({ s => ic_sea.Slip { cells: [], ..s.clone() } }))),
+        ("power plants", sv_raw(g.grid.energy.plants)), ("pump jacks", sv_raw(g.grid.jacks)), ("building jobs", sv_raw(g.build.firms.jobs)),
+        ("roads", sv_raw(g.streets.roads.roads.map({ r => ((r.kind, r.nation.clone(), r.label.clone()), r.width, r.path.clone()) }))),
+        ("passengers", sv_raw([(p.key, p.line, p.from) for p in g.rails.passengers])), ("litter", sv_raw(g.gunmen.litter)),
+        ("space", sv_raw(g.cosmos.space)), ("the war", sv_raw(g.camp.war.book)), ("the lab", sv_raw(g.labs.lab)),
+        ("the realm", sv_raw(g.lands.realm)), ("mining plots", sv_raw(g.grid.mines.plots)),
+    ]
+}
+
+test "everything that is saved, in every area, comes back, and saved again it is the same to the byte" {
+    provide { std.sys.SystemFs } {
+        let (g, h) = (dt_game(), dt_game())
+        let said = sv_game(mut g)?
+        let _ = sv_resident(mut h)
+        let (all, fresh) = (sv_parts(g), sv_parts(h))
+        for a in AREAS {
+            let first = area_save(g, a)
+            // Nobody has touched that area of the new game yet.
+            if first == area_save(h, a) { said = "$said${a.name()} has nothing in its save\n" }
+            let hole = sv_empty(first)
+            if hole != "" { said = "$said${a.name()} has an empty list in its save: $hole\n" }
+            if (try area_load(mut h, a, first.clone())) is .Err(_) {
+                said = "$said${a.name()} cannot read its own save\n"
+                continue
+            }
+            let diff = sv_differs(first, sv_again(mut h, a))
+            if diff != "" { said = "$said${a.name()} saves something else after a restart: $diff\n" }
+        }
+        let back = sv_parts(h)
+        for i in 0..all.len() {
+            if all[i].1 == fresh[i].1 { said = "$said${all[i].0}: a new game has the same\n" }
+            let diff = sv_differs(all[i].1, back[i].1)
+            if diff != "" { said = "$said${all[i].0}: something is lost before the first save or after it: $diff\n" }
+        }
+        // Prints every area's line in full.
+        std.test.assert_msg(said == "", said)
+    }
+}

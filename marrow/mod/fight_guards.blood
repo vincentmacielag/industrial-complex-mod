@@ -1,0 +1,587 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Guards, reinforcements and breaching charges. An area that puts people into the cast marks those who fight with
+// `Part.guard`; until somebody provokes them they are the area's. Then the rules of ic_fight steer them, and once their
+// grudge is over they get the order back they had. So a bank, a town and a laboratory have the same guards.
+
+const GUARD_EYES: f64 = 1.62
+/// Reinforcements count from here, officers from 1.
+const GUARD_KEYS: u64 = 1u64 << 40
+const LEAVE_ALONE: i64 = 1200
+const STRAY_BURST: i64 = 20
+const STRAY_MEMORY: i64 = 1200
+const STRAY_BLOCKS: f64 = 24.0
+const LEAVE_LATEST: i64 = 3600
+
+/// Somebody who can be shot at; a beast is any creature of the game itself.
+@derive(Copy, Eq)
+pub enum Someone { Player { player: u32 }, Person { area: u8, key: u64, id: u32 }, Beast { body: u64 } }
+
+/// One of the cast who fights, whichever area they are from. The area keeps it as long as the fight goes on.
+pub struct Fighter {
+    pub area: u8, pub key: u64, id: u32, g: ic_fight.Guard, age: i64
+    order: ic_people.Order
+    /// Whose hired guard this is, 0 for nobody's, and whom they protect their owner from right now.
+    owner: u64 = 0
+    pub garrison: bool = false
+    /// How a hired guard shoots, and how far they look round for somebody.
+    pub skill: ic_fight.Skill = ic_fight.Skill {}
+    pub reach: f64 = 56.0
+    quarry: Option<Someone> = .None
+}
+
+/// How it stands after a tick: still at it, nobody left to fight, or no longer there.
+@derive(Copy, Eq)
+pub enum Fray { Busy, Calm, Gone }
+
+/// One of the reinforcements, and how long they have had nothing to do.
+@derive(Copy)
+struct Sent { key: u64, from: ic_people.Block, idle: i64 = 0 }
+
+/// A block that a charge took, and when it comes back.
+@derive(bind.Pack)
+struct Hole { at: ic_fight.Spot, state: str, due: i64 }
+
+pub struct Guards {
+    angry: Vec<Fighter>
+    sent: Vec<Sent>
+    charges: Vec<(ic_fight.Charge, u32)>
+    holes: Vec<Hole>
+    pub hired: Vec<Hired>
+    pub radios: Vec<Radio>
+    next: u64
+    rng: ic_core.Rng
+    noise: ic_fight.Gaussian
+    /// When a player was last warned for a stray shot.
+    warned: Map<u64, i64>
+}
+
+pub fn Guards.new() -> Guards { Guards { angry: [], sent: [], charges: [], holes: [], hired: [], radios: [], next: GUARD_KEYS, rng: ic_core.Rng.new(417), noise: ic_fight.Gaussian.new(418), warned: Map.new() } }
+
+fn spot_in(at: ic_fight.Vec3, dim: i32) -> ic_fight.Spot { ic_fight.Spot { dim: dim, x: std.f64.floor(at.x).to_i32(), y: std.f64.floor(at.y).to_i32(), z: std.f64.floor(at.z).to_i32() } }
+fn spots_near(a: ic_fight.Spot, b: ic_fight.Spot, far: i32) -> bool { a.dim == b.dim && (a.x - b.x).abs() <= far && (a.y - b.y).abs() <= far && (a.z - b.z).abs() <= far }
+fn body_at(b: ic_people.Body) -> ic_fight.Vec3 { ic_fight.vec3(b.x, b.y, b.z) }
+fn in_spawn(at: ic_fight.Spot) -> bool { at.dim == 0 && ic_realm.in_spawn_area(at.x.to_i64(), at.z.to_i64(), 0, 0) }
+
+/// Room for somebody to stand in that block.
+fn stands_free(dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    if !ic_host.is_loaded(dim, x, z) { return false }
+    ic_host.footing(ic_host.get_block(dim, x, y - 1, z)) == .Solid && ic_host.footing(ic_host.get_block(dim, x, y, z)) == .Open && ic_host.footing(ic_host.get_block(dim, x, y + 1, z)) == .Open
+}
+
+/// The highest such place in a column, from `up` blocks above to `up` below.
+fn free_column(dim: i32, x: i32, y: i32, z: i32, up: i32) -> Option<i32> needs { marrow.WorldRead } {
+    for d in 0..up * 2 + 1 { if stands_free(dim, x, y + up - d, z) { return .Some(y + up - d) } }
+    .None
+}
+
+// ---- provoking ----
+
+/// Turns one guard on a player. Guards of the spawn town only warn, until somebody hurt one of them; a hired one spares
+/// the owner, and the owner's company on its land.
+fn guard_provoke(mut g: Game, m: u64, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let (area, number, id) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key, g.folk.cast.members[m].id)
+    let .Some(b) = g.folk.crowd.find(id) else { return }
+    let body = g.folk.crowd.bodies[b]
+    let owner = guard_owner(g, m)
+    if owner != 0 && (owner == key || on_company_land(g, ic_people.body_block(body), key)) { return }
+    let spawn = owner == 0 && in_spawn(spot_in(body_at(body), body.dim))
+    let now = g.lands.realm.now
+    if ic_realm.rule_spawn_guard_calm(ic_realm.SpawnGuardState { ownerless: owner == 0, in_spawn: spawn, lethal: g.lands.realm.rule_is_lethal(key, now) }) {
+        if g.lands.realm.rule_thief_seen(g.lands.t, key, now) { let _ = ic_host.tell(player, "[Security] Stop right there! Put it back or you are under arrest.") }
+        return
+    }
+    let i = g.combat.guards.angry.len()
+    for k in 0..g.combat.guards.angry.len() { if g.combat.guards.angry[k].id == id { i = k } }
+    if i == g.combat.guards.angry.len() { if Fighter.new(g, area, number) is .Some(f) { g.combat.guards.angry.push(f) } else { return } }
+    g.combat.guards.angry[i].g.provoke(key, now, if spawn { ic_fight.SPAWN_GRUDGE } else { ic_fight.GUARD_GRUDGE })
+}
+
+/// An alarm: every guard within `radius` turns on the player. In a crime group's own place only such groups' guards do,
+/// and wherever they are, those stay out of everything else.
+fn guards_alarmed(mut g: Game, at: ic_fight.Spot, player: u32, radius: i32, gang: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if player == 0 { return }
+    for m in 0..g.folk.cast.members.len() {
+        // hired ones look after their owner, not after alarms
+        if !g.folk.cast.members[m].guard || guard_owner(g, m) != 0 { continue }
+        let .Some(b) = g.folk.crowd.find(g.folk.cast.members[m].id) else { continue }
+        let p = spot_in(body_at(g.folk.crowd.bodies[b]), g.folk.crowd.bodies[b].dim)
+        if p.dim != at.dim || (p.x - at.x).abs() > radius || (p.y - at.y).abs() > radius || (p.z - at.z).abs() > radius { continue }
+        if g.folk.cast.members[m].attacker == gang { guard_provoke(mut g, m, player) }
+    }
+}
+
+/// A guard, an officer or a police car at `at` was hit in the middle of a fight with insurgents. The first burst in a minute
+/// is only a warning, no crime.
+fn stray_shot(mut g: Game, player: u32, dim: i32, at: ic_fight.Vec3, whom: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let now = g.lands.realm.now
+    if g.combat.guards.warned.lookup(key) is .Some(was) && now >= was && now - was < STRAY_MEMORY { return now - was <= STRAY_BURST }
+    let fight = false
+    for m in 0..g.folk.cast.members.len() {
+        if !is_insurgent(g.folk, m) { continue }
+        let id = g.folk.cast.members[m].id
+        let .Some(b) = g.folk.crowd.find(id) else { continue }
+        let o = body_at(g.folk.crowd.bodies[b])
+        if g.folk.crowd.bodies[b].dim != dim || (o.x - at.x).abs() > STRAY_BLOCKS || (o.y - at.y).abs() > STRAY_BLOCKS || (o.z - at.z).abs() > STRAY_BLOCKS { continue }
+        fight = fight || g.folk.cast.members[m].after != 0 || g.combat.guards.angry.any({ f => f.id == id && f.g.angry_at(key, now) }) || g.desk.crooks.fighters.any({ f => f.id == id && f.g.angry_at(key, now) })
+    }
+    if !fight { return false }
+    g.combat.guards.warned.insert(key, now)
+    let _ = ic_host.tell(player, "§eWatch your fire! You hit $whom. Hit guards or police again and you are wanted.")
+    true
+}
+
+/// A guard was hit or killed by a player.
+fn guard_struck(mut g: Game, m: u64, player: u32, died: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if player == 0 { return }
+    let .Some(b) = g.folk.crowd.find(g.folk.cast.members[m].id) else { return }
+    let at = spot_in(body_at(g.folk.crowd.bodies[b]), g.folk.crowd.bodies[b].dim)
+    let radius = if died { 40 } else { 36 }
+    if g.folk.cast.members[m].attacker {
+        // a crime group fights its own fights
+        guards_alarmed(mut g, at, player, radius, true)
+        return
+    }
+    let key = g.trade.account(player)
+    let owner = guard_owner(g, m)
+    if owner != 0 {
+        if owner == key { return }
+    }
+    if !died && stray_shot(mut g, player, at.dim, body_at(g.folk.crowd.bodies[b]), "a guard") { return }
+    if owner != 0 { guard_provoke(mut g, m, player) }
+    let _ = g.lands.realm.rule_guard_attacked(g.lands.t, key, ic_realm.GuardAttackState { ownerless: owner == 0, in_spawn: in_spawn(at) }, g.lands.realm.now)
+    let why = if died { "you killed a guard" } else { "you hit a guard" }
+    raise_alarm(mut g, at, player, radius, false, if died { 2 } else { 1 }, why)
+    if died { wanted_for(mut g, player, 2, 1, why) }
+}
+
+/// How many guards hold up a drill at that point right now: each takes one tick of its work away, every tick, so one stops
+/// it and two undo it. Those somebody hired leave it alone.
+pub fn guards_at_drill(g: Game, dim: i32, drill: ic_fight.Vec3) -> i32 needs { marrow.WorldRead } {
+    let n: i32 = 0
+    for a in g.combat.guards.angry {
+        let .Some(b) = g.folk.crowd.find(a.id) else { continue }
+        if g.folk.cast.find(a.id) is .Some(m) && guard_owner(g, m) != 0 { continue }
+        let at = body_at(g.folk.crowd.bodies[b])
+        if g.folk.crowd.bodies[b].dim != dim || !ic_fight.guard_at_drill(a.g, at, drill) { continue }
+        let wall = clip_blocks(dim, ic_fight.vec_add3(at, 0.0, GUARD_EYES, 0.0), drill)
+        // the door it sits on is no wall
+        if !wall.hit || ic_fight.vec_dist_sqr(ic_fight.block_hit_pos(wall), drill) < 2.25 { n += 1 }
+    }
+    n
+}
+
+// ---- every tick ----
+
+/// Somebody as fighters see them.
+@derive(Copy)
+pub struct Threat { pub someone: Someone, dim: i32, eye: ic_fight.Vec3, f: ic_fight.Foe }
+
+const PERSON_FOE: u64 = 1u64 << 63
+
+/// Every player, and with `people` everybody of the cast too: whom fighters could be after this tick. Make it once a
+/// tick for all fighters of an area.
+pub fn threats(g: Game, players: [u32], people: bool) -> Vec<Threat> needs { marrow.WorldRead } {
+    let out: Vec<Threat> = []
+    let still = ic_fight.vec3(0.0, 0.0, 0.0)
+    for player in players {
+        let .Some(key) = g.trade.accounts.lookup(player) else { continue }
+        let .Some(a) = ic_host.aim(player) else { continue }
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+        let speed = match ic_host.body(ic_host.player_body(player)) { .Some(b) => v3(b.speed), .None => still }
+        out.push(Threat { someone: .Player { player: player }, dim: dim, eye: v3(a.eye), f: ic_fight.Foe { id: key, at: ic_fight.vec3(x, y, z), speed: speed, height: 1.8,
+            fair: a.alive && ic_host.plays_along(player) && g.lands.realm.jail_of(key) is .None && !g.lands.realm.rule_is_spared(key, g.lands.realm.now) } })
+    }
+    if !people { return out }
+    for m in 0..g.folk.cast.members.len() { if person_threat(g.folk, m) is .Some(t) { out.push(t) } }
+    out
+}
+
+fn person_threat(f: Folk, m: u64) -> Option<Threat> {
+    let who = f.cast.members[m]
+    let b = f.crowd.find(who.id)?
+    let at = body_at(f.crowd.bodies[b])
+    .Some(Threat { someone: .Person { area: who.area, key: who.key, id: who.id }, dim: f.crowd.bodies[b].dim, eye: ic_fight.vec_add3(at, 0.0, GUARD_EYES, 0.0),
+        f: ic_fight.Foe { id: PERSON_FOE | who.id.to_u64(), at: at, speed: ic_fight.vec3(0.0, 0.0, 0.0), height: 1.8, fair: !who.safe } })
+}
+
+/// Their post is where their area wants them, also when it changes its mind during the fight.
+pub fn Fighter.new(g: Game, area: u8, key: u64) -> Option<Fighter> {
+    let .Some(id) = g.folk.cast.id_of(area, key) else { return .None }
+    let .Some(b) = g.folk.crowd.find(id) else { return .None }
+    let order = g.folk.crowd.bodies[b].order
+    .Some(Fighter { area: area, key: key, id: id, g: ic_fight.Guard.new(), age: 0, order: order })
+}
+
+fn guards_tick(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    charges_tick(mut g, players)
+    if g.lands.realm.now % 20 == 11 { reinforcements(mut g, players) }
+    if g.combat.guards.angry.len() + g.combat.guards.hired.len() == 0 { return }
+    let near = threats(g, players, false)
+    hired_tick(mut g, near)
+    let i = g.combat.guards.angry.len()
+    while i > 0 {
+        i -= 1
+        // the others stay in the list: a shot turns those on the shooter who are not at it yet
+        let a = g.combat.guards.angry.swap_remove(i) ?? break
+        let fray = guard_fights(mut g, mut a, near, who, players)
+        if fray == .Gone || fray == .Calm && a.owner == 0 { continue }
+        let last = g.combat.guards.angry.len()
+        g.combat.guards.angry.push(move a)
+        if i < last { g.combat.guards.angry.swap(i, last) }
+    }
+}
+
+/// One tick of somebody who fights: finds the nearest enemy in sight, keeps their distance, shoots, takes cover, and goes
+/// back to the post when nobody is left. `enemy` says who is one; nobody else is shot at or through. Players somebody was
+/// provoked by are enemies without being asked for. They only shoot while a player is near enough for bodies to be there.
+pub fn person_fights(mut g: Game, mut a: Fighter, near: [Threat], skill: ic_fight.Skill, who: Crowd, players: [u32], enemy: (Someone) -> bool) -> Fray
+    needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (.Some(b), .Some(m)) = (g.folk.crowd.find(a.id), g.folk.cast.find(a.id)) else { return .Gone }
+    let now = g.lands.realm.now
+    let body = g.folk.crowd.bodies[b]
+    let at = body_at(body)
+    let dim = body.dim
+    let eyes = ic_fight.vec_add3(at, 0.0, GUARD_EYES, 0.0)
+    let me = PERSON_FOE | a.id.to_u64()
+    let foes: Vec<ic_fight.Foe> = []
+    for t in near { if t.dim == dim && t.f.id != me { foes.push(ic_fight.Foe { enemy: enemy(t.someone), ..t.f }) } }
+    a.age += 1
+    let here = spot_in(at, dim)
+    let post = g.folk.cast.members[m].post.place
+    let turn = a.g.step(at, ic_fight.vec3(post.x.to_f64() + 0.5, post.y.to_f64(), post.z.to_f64() + 0.5), foes, cast_health(g.folk, m) < 0.6 * g.folk.cast.members[m].full,
+        body.act == .Doing || body.act == .Stuck, a.age, now, if a.owner == 0 && in_spawn(here) { ic_fight.SPAWN_GRUDGE } else { ic_fight.GUARD_GRUDGE }, skill, mut g.combat.guards.rng,
+        { f => !clip_blocks(dim, eyes, threat_eye(near, f)).hit },
+        { x, z, f => match if body.fixed { Option<i32>.None } else { free_column(dim, here.x + x, here.y, here.z + z, 2) } {
+            .Some(y) => {
+                let c = ic_fight.vec3((here.x + x).to_f64() + 0.5, y.to_f64(), (here.z + z).to_f64() + 0.5)
+                if clip_blocks(dim, ic_fight.vec_add3(c, 0.0, 1.6, 0.0), threat_eye(near, f)).hit { .Some(c) } else { .None }
+            },
+            .None => .None,
+        } })
+    let calm = a.g.calm(now)
+    g.folk.cast.members[m].aims = a.g.target != 0
+    g.folk.cast.members[m].after = a.g.target
+    if calm {
+        if g.folk.cast.members[m].fights {
+            g.folk.cast.members[m].fights = false
+            a.order = g.folk.cast.members[m].post
+            let _ = g.folk.crowd.give(a.id, a.order, g.folk.now)
+        }
+        return .Calm
+    }
+    g.folk.cast.members[m].fights = true
+    // who stands on a deck or in a cabin only turns and shoots
+    if !body.fixed && next_order(a.order, ic_people.body_block(body), dim, turn.errand, ic_fight.GUARD_SPEED, a.age) is .Some(order) {
+        a.order = order
+        let _ = g.folk.crowd.give(a.id, order, g.folk.now)
+    }
+    for t in near {
+        if t.f.id != a.g.target { continue }
+        // the law hears from guards where a player is, and the stars do not fade; bandits tell nobody
+        if turn.saw && g.folk.cast.members[m].guard && !g.folk.cast.members[m].attacker && a.age % 10 == 0 { if t.someone is .Player { player } { police_saw(mut g, player) } }
+        if turn.shoots is .Some(_) { let _ = person_fires(mut g, dim, eyes, t, skill, who, players, enemy) }
+    }
+    .Busy
+}
+
+fn threat_eye(near: [Threat], f: ic_fight.Foe) -> ic_fight.Vec3 {
+    for t in near { if t.f.id == f.id { return t.eye } }
+    ic_fight.vec_add3(f.at, 0.0, f.height * 0.85, 0.0)
+}
+
+/// What an errand of the rules is for the crowd. A place that wanders with somebody is only followed twice a second.
+fn next_order(old: ic_people.Order, here: ic_people.Block, dim: i32, e: ic_fight.Errand, speed: f64, age: i64) -> Option<ic_people.Order> {
+    let (place, pace): (ic_people.Block, f64) = match e {
+        .Keep => return .None,
+        .Stop => (here, 1.0),
+        .Go { to, pace } => (ic_people.block(dim, std.f64.floor(to.x).to_i32(), std.f64.floor(to.y + 0.01).to_i32(), std.f64.floor(to.z).to_i32()), pace),
+    }
+    let far = ic_people.block_dist_sqr(place, old.place)
+    if far == 0.0 || e is .Go { .. } && far <= 6.0 && age % 10 != 0 { return .None }
+    .Some(ic_people.Order { place: place, goal: .Guard, speed: ic_people.walk_speed(speed, pace), ..old })
+}
+
+/// One shot of a person's rifle from `eyes` at somebody. Nobody but that one and an `enemy` is hit: a player or person in
+/// the way makes them hold fire, only guards and people of their own area who can be hurt are shot past. False when they held it.
+pub fn person_fires(mut g: Game, dim: i32, eyes: ic_fight.Vec3, at: Threat, skill: ic_fight.Skill, who: Crowd, players: [u32], enemy: (Someone) -> bool) -> bool
+    needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let look = ic_fight.vec_norm(ic_fight.vec_sub(at.eye, eyes))
+    let shot = ic_fight.guard_shot(g.combat.fixtures.security.difficulty, eyes, look, at.f.at, at.f.height, at.f.speed, skill, mut g.combat.guards.noise)
+    let stop = ic_fight.vec_add(shot.from, ic_fight.vec_scale(shot.dir, ic_fight.GUARD_REACH))
+    let wall = clip_blocks(dim, shot.from, stop)
+    if wall.hit { stop = ic_fight.block_hit_pos(wall) }
+    let (a, z) = (at3(shot.from), at3(stop))
+    let min = [0.0f64; 3]
+    let max = [0.0f64; 3]
+    for k in 0..3u64 {
+        min[k] = std.num.min(a[k], z[k]) - 1.0
+        max[k] = std.num.max(a[k], z[k]) + 1.0
+    }
+    ic_host.bodies(dim, min, max, mut g.combat.bodies)
+    let mine = Area.Fight.number()
+    let from: From = .Nobody
+    let shooter: Option<Someone> = .None
+    let gunman = ""
+    for b in g.combat.bodies {
+        let box = ic_fight.ClipBox { min_x: b.min[0], min_y: b.min[1], min_z: b.min[2], max_x: b.max[0], max_y: b.max[1], max_z: b.max[2] }
+        if ic_fight.box_contains(box, eyes) {
+            shooter = someone_there(g.folk, dim, b)
+            gunman = armed(g, b.id)
+            if shooter is .Some(.Person { area, id, .. }) {
+                mine = area
+                from = army_of(g, id)
+            }
+        }
+    }
+    let hit: Option<ic_host.Body> = .None
+    let spared = false
+    let least: f64 = 2.0
+    for b in g.combat.bodies {
+        if b.dead || b.health <= 0.0 { continue }
+        let box = ic_fight.ClipBox { min_x: b.min[0], min_y: b.min[1], min_z: b.min[2], max_x: b.max[0], max_y: b.max[1], max_z: b.max[2] }
+        // that is the one who shoots
+        if ic_fight.box_contains(box, eyes) { continue }
+        let c = ic_fight.aabb_clip(box, shot.from, stop)
+        if !c.hit || c.t >= least { continue }
+        let who_is = someone_there(g.folk, dim, b)
+        let fair = match who_is { .Some(s) => s == at.someone || enemy(s), .None => true }
+        if !fair { if who_is is .Some(.Person { id, .. }) { if g.folk.cast.find(id) is .Some(m) { if g.folk.cast.members[m].guard || g.folk.cast.members[m].area == mine && !g.folk.cast.members[m].safe { continue } } } }
+        least = c.t
+        hit = .Some(b)
+        spared = !fair
+    }
+    if spared { return false }
+    if hit is .Some(b) {
+        g.combat.struck = true
+        if b.player != 0 { g.desk.blows.push(Blow { player: b.player, kind: "indcomplex:bullet", amount: shot.damage, from: from, who: gunman }) } else { ic_host.hurt(b.id, "indcomplex:bullet", shot.damage, 0) }
+        if shooter is .Some(.Person { area, key, id }) {
+            let by: Someone = .Person { area: area, key: key, id: id }
+            if someone_there(g.folk, dim, b) is .Some(.Person { id: struck, .. }) { guard_shot(mut g, struck, id, by) }
+            else if b.player != 0 && !is_law(g.folk, id) { hired_defend(mut g, b.player, by) }
+        }
+        ic_host.push(b, [shot.dir.x * 0.25, 0.05, shot.dir.z * 0.25])
+        stop = ic_fight.clip_point_at(shot.from, stop, least)
+    }
+    tell_near(who, players, dim, at3(shot.from), 0, .Turret { gun: rifle_number(g.combat), what: 0, x: shot.from.x, y: shot.from.y, z: shot.from.z, tx: stop.x, ty: stop.y, tz: stop.z })
+    ic_host.sound(ic_host.hash_of("indcomplex:gun_rifle"), dim, at3(eyes), 2.2, 0.95 + g.combat.guards.rng.next_float() * 0.1, .Hostile)
+    true
+}
+
+/// Which player or person a body is; nobody for an animal or a monster.
+fn someone_there(f: Folk, dim: i32, b: ic_host.Body) -> Option<Someone> {
+    if b.player != 0 { return .Some(.Player { player: b.player }) }
+    let .Some(id) = who_at(f, dim, b.at[0], b.at[1], b.at[2]) else { return .None }
+    match f.cast.find(id) {
+        .Some(m) => .Some(.Person { area: f.cast.members[m].area, key: f.cast.members[m].key, id: id }),
+        // residents and workers
+        .None => .Some(.Person { area: Area.People.number(), key: id.to_u64(), id: id }),
+    }
+}
+
+fn rifle_number(c: Combat) -> u8 {
+    for i in 0..c.rules.t.sentry_kinds.len() { if c.rules.t.sentry_kinds[i].id == "sentry_rifle" { return i.to_u8() } }
+    0
+}
+
+// ---- reinforcements ----
+
+fn near_player(near: [Threat], at: ic_fight.Vec3, dim: i32, far: f64) -> bool {
+    for t in near { if t.dim == dim && ic_fight.vec_dist_sqr(t.f.at, at) < far * far { return true } }
+    false
+}
+
+/// Once a second: sends the waves that are due, and sends home whoever has had nothing to do for a while.
+fn reinforcements(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let s = std.mem.replace(mut g.combat.fixtures.security, ic_fight.Security.new())
+    if s.waves.len() == 0 && s.sites.len() == 0 && g.combat.guards.sent.len() == 0 {
+        g.combat.fixtures.security = move s
+        return
+    }
+    let near = threats(g, players, false)
+    let come: Vec<(u64, ic_fight.Spot, ic_people.Block)> = []
+    let rng = ic_core.Rng.new(g.clock.to_i64())
+    s.tick_waves(g.clock.to_i64(), { w => if culprit(near, w) { .Some(guards_round(g, w.at)) } else { .None } }, { w, n =>
+        let made: i32 = 0
+        for _i in 0..n {
+            if wave_place(w.at, mut rng) is .Some(b) {
+                come.push((w.culprit, w.at, b))
+                made += 1
+            }
+        }
+        made
+    })
+    g.combat.fixtures.security = move s
+    let k = g.combat.guards.sent.len()
+    let gone = false
+    while k > 0 {
+        k -= 1
+        let e = g.combat.guards.sent[k]
+        let busy = false
+        for a in g.combat.guards.angry { busy = busy || a.key == e.key && a.area == Area.Fight.number() }
+        g.combat.guards.sent[k].idle = if busy { 0 } else { e.idle + 20 }
+        let b = g.folk.cast.body_of(g.folk.crowd, Area.Fight.number(), e.key)
+        let alone = match b { .Some(i) => !near_player(near, body_at(g.folk.crowd.bodies[i]), g.folk.crowd.bodies[i].dim, 32.0), .None => true }
+        if b is .Some(_) && e.idle < LEAVE_LATEST && (e.idle < LEAVE_ALONE || !alone) { continue }
+        let _ = g.combat.guards.sent.swap_remove(k) ?? return
+        gone = true
+    }
+    if come.len() == 0 && !gone { return }
+    let first = g.combat.guards.next
+    for c in come {
+        g.combat.guards.sent.push(Sent { key: g.combat.guards.next, from: c.2 })
+        g.combat.guards.next += 1
+    }
+    show_fighters(mut g)
+    for i in 0..come.len() {
+        let player: u32 = 0
+        for t in near { if t.f.id == come[i].0 && t.someone is .Player { player: p } { player = p } }
+        if g.folk.cast.id_of(Area.Fight.number(), first + i) is .Some(id) { if g.folk.cast.find(id) is .Some(m) { guard_provoke(mut g, m, player) } }
+        // one line for each place that gets guards
+        if i > 0 && come[i - 1].1 == come[i].1 { continue }
+        let count: i64 = 0
+        for c in come { if c.1 == come[i].1 { count += 1 } }
+        for t in near { if t.dim == come[i].1.dim && ic_fight.vec_dist_sqr(t.f.at, v3(middle(come[i].1))) < 14400.0 { if t.someone is .Player { player: p } { ic_host.say_bar(p, "Ironclad reinforcements inbound! ($count)") } } }
+    }
+}
+
+/// Is the player a wave is after alive and near its place?
+fn culprit(near: [Threat], w: ic_fight.Wave) -> bool {
+    for t in near { if t.f.id == w.culprit && t.f.fair && t.dim == w.at.dim && ic_fight.vec_dist_sqr(t.f.at, v3(middle(w.at))) <= 12100.0 { return true } }
+    false
+}
+
+fn guards_round(g: Game, at: ic_fight.Spot) -> i32 {
+    let n: i32 = 0
+    for m in g.folk.cast.members {
+        if !m.guard { continue }
+        let .Some(b) = g.folk.crowd.find(m.id) else { continue }
+        let p = spot_in(body_at(g.folk.crowd.bodies[b]), g.folk.crowd.bodies[b].dim)
+        if spots_near(p, at, 70) { n += 1 }
+    }
+    n
+}
+
+/// Somewhere to stand 12 to 21 blocks from the place.
+fn wave_place(at: ic_fight.Spot, mut rng: ic_core.Rng) -> Option<ic_people.Block> needs { marrow.WorldRead } {
+    for _t in 0..40 {
+        let a = rng.next_f64() * 6.283185307179586
+        let far = 12.0 + rng.next_int(10).to_f64()
+        let x = at.x + (std.f64.cos(a) * far).to_i32()
+        let z = at.z + (std.f64.sin(a) * far).to_i32()
+        if free_column(at.dim, x, at.y, z, 6) is .Some(y) { return .Some(ic_people.block(at.dim, x, y, z)) }
+    }
+    .None
+}
+
+fn Guards.parts(gs: Guards, mut out: Vec<ic_people.Part>) {
+    for e in gs.sent {
+        let order = ic_people.Order { role: ic_people.STEADY, place: e.from, goal: .Guard, speed: ic_people.walk_speed(ic_fight.GUARD_SPEED, 0.9) }
+        out.push(ic_people.Part { key: e.key, name: "Ironclad Guard", look: "guard", from: e.from, safe: false, guard: true, health: ic_fight.GUARD_HEALTH, armor: ic_fight.GUARD_ARMOR,
+            held: held_look("guard_rifle"), order: order })
+    }
+    for h in gs.hired {
+        out.push(ic_people.Part { key: h.key, name: "Ironclad Guard", look: "guard", from: h.at, safe: false, guard: true, health: ic_fight.GUARD_HEALTH, armor: ic_fight.GUARD_ARMOR,
+            held: held_look("guard_rifle"), order: h.order })
+    }
+}
+
+// ---- breaching charges ----
+
+/// A click with a charge puts it on that block, before the block itself hears of the click.
+fn plant_charge(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !is_item(ev.item_hash, item_hash("breaching_charge")) { return false }
+    let at = ic_fight.Spot { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }
+    for c in g.combat.guards.charges {
+        if c.0.at == at {
+            ic_host.say_bar(ev.player_id, "A charge is already on that.")
+            return true
+        }
+    }
+    let step: [i32; 3] = match ev.face { 0 => [0, -1, 0], 2 => [0, 0, -1], 3 => [0, 0, 1], 4 => [-1, 0, 0], 5 => [1, 0, 0], _ => [0, 1, 0] }
+    let slot = ic_host.selected_slot(ev.player_id)
+    let st = ic_host.player_stack_get(ev.player_id, slot)
+    if st.count == 0 || !is_item(st.bits, item_hash("breaching_charge")) { return true }
+    if !ic_host.is_creative(ev.player_id) { let _ = take_one(ev.player_id, slot, st) }
+    g.combat.guards.charges.push((ic_fight.Charge { at: at, face_x: step[0], face_y: step[1], face_z: step[2], due: g.clock.to_i64() + ic_fight.CHARGE_FUSE, by: g.trade.account(ev.player_id) }, ev.player_id))
+    ic_host.sound(ic_host.hash_of("minecraft:block.tripwire.attach"), at.dim, middle(at), 1.0, 1.0, .Blocks)
+    ic_host.say_bar(ev.player_id, "Charge planted: 4 seconds. Get back!")
+    true
+}
+
+fn charges_tick(mut g: Game, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.clock.to_i64()
+    if now % 200 == 0 { g.combat.guards.mend(now) }
+    let i = g.combat.guards.charges.len()
+    while i > 0 {
+        i -= 1
+        let (c, player) = g.combat.guards.charges[i]
+        let spot = c.center()
+        match c.tick(now) {
+            .Quiet => {},
+            .Beep => {
+                ic_host.sound(ic_host.hash_of("minecraft:block.note_block.pling"), c.at.dim, at3(spot), 1.2, 2.0, .Blocks)
+                ic_host.dust(0xFF0000, c.at.dim, (spot.x, spot.y, spot.z), 0.05, 3)
+            },
+            .Blast => {
+                let _ = g.combat.guards.charges.swap_remove(i) ?? return
+                breach(mut g, c, if plays_here(players, player) { player } else { 0 })
+            },
+        }
+    }
+}
+
+/// The charge goes off: it hurts whoever stands near and opens what is made to be opened, but digs no hole.
+fn breach(mut g: Game, c: ic_fight.Charge, player: u32) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.combat.blast(g.clock, c.at.dim, c.center(), 2.5, false, 0, false)
+    let back = g.clock.to_i64() + ic_fight.REBUILD_TICKS
+    let vault: Option<ic_fight.Spot> = .None
+    for x in (-1i32)..2i32 { for y in (-1i32)..2i32 { for z in (-1i32)..2i32 {
+        let at = ic_fight.Spot { dim: c.at.dim, x: c.at.x + x, y: c.at.y + y, z: c.at.z + z }
+        let state = ic_host.state_name(ic_host.get_block(at.dim, at.x, at.y, at.z))
+        match ic_fight.breached(state) {
+            .Stands | .Cell => {},
+            .Vault => { if vault is .None { vault = .Some(at) } },
+            .Taken => g.combat.guards.take_out(at, state, back),
+            .Patch => {
+                let all = ic_fight.breach_patch([at.x, at.y, at.z], { b => ic_fight.breached(ic_host.state_name(ic_host.get_block(at.dim, b[0], b[1], b[2]))) == .Patch })
+                for b in all { g.combat.guards.take_out(ic_fight.Spot { dim: at.dim, x: b[0], y: b[1], z: b[2] }, "indcomplex:cracked_vault_wall", back) }
+            },
+        }
+    } } }
+    cells_blown(mut g, player, c.at.dim, c.center().x, c.center().y, c.center().z)
+    if vault is .Some(at) { let _ = vault_blown(mut g, player, at) }
+    if player != 0 { raise_alarm(mut g, c.at, player, 50, true, 3, "you set off a breaching charge") }
+}
+
+fn Guards.take_out(mut gs: Guards, at: ic_fight.Spot, state: str, back: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    ic_host.crush(at.dim, [at.x.to_i64(), at.y.to_i64(), at.z.to_i64()], ic_host.get_block(at.dim, at.x, at.y, at.z))
+    gs.holes.push(Hole { at: at, state: state.clone(), due: back })
+}
+
+/// Puts back what charges took, where the place is loaded and still empty.
+fn Guards.mend(mut gs: Guards, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = gs.holes.len()
+    while i > 0 {
+        i -= 1
+        let at = gs.holes[i].at
+        if now < gs.holes[i].due || !spot_loaded(at) { continue }
+        if ic_host.get_block(at.dim, at.x, at.y, at.z) == 0 { let _ = ic_host.set_named_block(at.dim, at.x, at.y, at.z, gs.holes[i].state) }
+        let _ = gs.holes.swap_remove(i) ?? return
+    }
+}
+
+pub fn Guards.save(gs: Guards, now: i64, mut out: Vec<u8>) {
+    let holes: Vec<Hole> = [Hole { at: h.at, state: h.state.clone(), due: h.due - now } for h in gs.holes]
+    bind.Pack.pack(holes, mut out.items)
+    gs.save_hired(mut out)
+}
+
+pub fn Guards.load(mut gs: Guards, now: i64, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    gs.holes = bind.Pack.unpack(bytes, mut r)?
+    // no charge keeps a hole open for longer than an hour, whatever a damaged save says
+    for h in mut gs.holes { h.due = now + std.num.min(h.due, 72000) }
+    gs.load_hired(bytes, mut r)?
+}

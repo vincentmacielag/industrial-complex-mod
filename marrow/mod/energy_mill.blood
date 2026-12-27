@@ -1,0 +1,214 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The steel mill's app: what a player carries, or has in a container or a mine's warehouse, goes out, and the ingots come
+// to them or into a container of theirs.
+
+const MILL: u32 = 4
+
+/// A place ore can be sent from: a mine's warehouse, a container, or the player's hands when it is neither.
+struct MillSource { name: str, account: str, mine: Option<u64>, box: Option<ic_energy.Spot>, at: (i64, i64) }
+
+fn mill_sources(g: Game, key: u64, here: (i64, i64), places: Vec<ic_energy.Place>) -> Vec<MillSource> needs { marrow.WorldRead } {
+    let own = "p:$key"
+    let out: Vec<MillSource> = [MillSource { name: "What you carry", account: own.clone(), mine: .None, box: .None, at: here }]
+    for s in g.grid.mines.sections {
+        if s.goods.is_empty() || g.trade.rank(s.account, key) < ic_market.PARTNER { continue }
+        let m = g.grid.mines.t.mines[s.mine]
+        out.push(MillSource { name: if s.account == own { m.name.clone() } else { "${m.name} (company)" }, account: s.account.clone(), mine: .Some(s.mine), box: .None, at: (m.middle.x, m.middle.z) })
+    }
+    // What is in a container belongs to whoever has the land; only those who may sign for a company send its goods.
+    for o in places {
+        if !depot_loaded(o.at) { continue }
+        let account = match deed_under(g, o.at) { .Some(d) => if g.realty.land.deeds[d].company == "" { own.clone() } else { deed_account(g.realty.land.deeds[d]) }, .None => own.clone() }
+        if g.trade.rank(account, key) >= ic_market.PARTNER { out.push(MillSource { name: o.name.clone(), account: account, mine: .None, box: .Some(o.at), at: (o.at.x, o.at.z) }) }
+    }
+    out
+}
+
+fn mill_stock(g: Game, player: u32, s: MillSource) -> Vec<ic_energy.Goods> needs { marrow.WorldRead } {
+    if s.mine is .Some(mine) { return match g.grid.mines.store(s.account, mine) { .Some(o) => o.goods.clone(), .None => [] } }
+    let out: Vec<ic_energy.Goods> = []
+    if s.box is .Some(at) {
+        for o in depot_slots(g, at) ?? [] { if g.grid.mill.melt(o.item) is .Some(_) { ic_energy.add_goods(mut out, o.item, o.count) } }
+        return out
+    }
+    // A stack somebody named or marked is left alone.
+    for h in g.trade.held(player) { if h.plain && g.grid.mill.melt(h.item) is .Some(_) { out.push(ic_energy.Goods { item: h.item.clone(), count: h.count }) } }
+    out
+}
+
+/// What is there besides ore and raw metal.
+fn mill_other(g: Game, player: u32, s: MillSource, stock: Vec<ic_energy.Goods>) -> str needs { marrow.WorldRead } {
+    let out: Vec<ic_energy.Goods> = []
+    if s.mine is .Some(_) { for o in stock { if g.grid.mill.melt(o.item) is .None { ic_energy.add_goods(mut out, o.item, o.count) } } }
+    else if s.box is .Some(at) { for o in depot_slots(g, at) ?? [] { if o.item != "?" && g.grid.mill.melt(o.item) is .None { ic_energy.add_goods(mut out, o.item, o.count) } } }
+    else { for h in g.trade.held(player) { if !h.plain || g.grid.mill.melt(h.item) is .None { ic_energy.add_goods(mut out, h.item, h.count) } } }
+    ic_energy.metal_text(out)
+}
+
+/// The accounts whose goods and orders a player may send where they like: their own, and those of companies they own or are a partner in.
+fn mill_accounts(g: Game, key: u64) -> Vec<str> {
+    let out: Vec<str> = ["p:$key"]
+    for b in g.trade.market.biz.list { if b.role(key) >= ic_market.PARTNER { out.push("b:${b.id}") } }
+    out
+}
+
+/// The first of these works that the world placed, not the nearest, and the town if there is none. The one near the spawn town has a name of its own.
+fn works_at(g: Game, kind: str, near_town: str) -> (i64, i64) {
+    for t in g.built.twins { if t.name == kind || t.name == near_town { return t.boxes[0].middle() } }
+    (g.lands.realm.planning.x, g.lands.realm.planning.z)
+}
+
+/// The mills of an ordinary world.
+fn mill_works(g: Game) -> ic_energy.Works {
+    ic_energy.Works { steel: works_at(g, "steel_mill", "Steel Mill"), foundry: works_at(g, "superalloy_foundry", ""), smelter: works_at(g, "aluminum_smelter", ""),
+        titanium: works_at(g, "titanium_works", ""), town: (g.lands.realm.planning.x, g.lands.realm.planning.z) }
+}
+
+/// Ingots this player may order: an alloy that needs research only after they did it.
+fn mill_makes(g: Game, key: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in ic_energy.INGOTS {
+        let shut = false
+        for s in g.work.t.smelts { if s.id == i && s.research != "" && !g.trade.market.knows_node(key, s.research) { shut = true } }
+        if !shut { out.push(i.clone()) }
+    }
+    out
+}
+
+/// Looks up what shops ask today for one more ingot, false when all are known. Every shop is asked, so each tick does one:
+/// all at once would hold up whoever opens the mill first on a day.
+fn mill_price(mut g: Game) -> bool {
+    let day = market_day(g)
+    if g.grid.mill_day != day {
+        g.grid.mill_day = day
+        g.grid.mill_priced = 0
+    }
+    if g.grid.mill_priced >= ic_energy.INGOTS.len() { return false }
+    let ingot = ic_energy.INGOTS[g.grid.mill_priced].clone()
+    let price = g.trade.market.cheapest(ingot, day)
+    g.grid.mill.cheapest.insert(ingot, price)
+    g.grid.mill_priced += 1
+    true
+}
+
+/// Whoever wants to know now gets all of today's prices.
+fn mill_prices(mut g: Game) {
+    if !g.realty.open { g.grid.mill.works = mill_works(g) }
+    while mill_price(mut g) {}
+}
+
+fn PowerGrid.mill_look(mut r: PowerGrid, player: u32) -> u64 {
+    if r.mill_looks.find_index({ l => l.0 == player }) is .Some(i) { return i }
+    r.mill_looks.push((player, ic_energy.MillLook.new()))
+    r.mill_looks.len() - 1
+}
+
+/// The chosen place, what of it is to go, and what the mill would do with it.
+fn mill_quote(mut g: Game, player: u32, key: u64, here: (i64, i64)) -> (MillSource, Vec<ic_energy.Goods>, ic_energy.MillQuote) needs { marrow.WorldRead } {
+    mill_prices(mut g)
+    let i = g.grid.mill_look(player)
+    let places = depots_of(mut g, "", key, here)
+    let sources = mill_sources(g, key, here, places)
+    if g.grid.mill_looks[i].1.to is .Some(at) && !places.any({ o => o.at == at }) { g.grid.mill_looks[i].1.to = .None }
+    if g.grid.mill_looks[i].1.source >= sources.len() { g.grid.mill_looks[i].1.source = 0 }
+    let look = g.grid.mill_looks[i].1
+    let s = sources[look.source]
+    let stock = mill_stock(g, player, s)
+    let off = look.off.clone()
+    // Without a container the ingots come back to where the ore was.
+    let to = match look.to { .Some(at) => (at.x, at.z), .None => s.at }
+    let q = g.grid.mill.quote(s.account, stock.filter({ o => !off.contains(o.item) }), look.choice, s.at, to, look.fee)
+    (MillSource { name: s.name.clone(), account: s.account.clone(), mine: s.mine, box: s.box, at: s.at }, stock, q)
+}
+
+fn mill_page(mut g: Game, player: u32, here: (i64, i64)) -> ic_ui.Page needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let (s, stock, q) = mill_quote(mut g, player, key, here)
+    let names: Vec<str> = []
+    let places = depots_of(mut g, "", key, here)
+    for o in mill_sources(g, key, here, places) { names.push(o.name.clone()) }
+    let accounts = mill_accounts(g, key)
+    let mine = g.grid.mill.orders.filter({ o => accounts.contains(o.account) })
+    let other = mill_other(g, player, s, stock)
+    let i = g.grid.mill_look(player)
+    g.grid.mill.page(s.account, g.grid.mill_looks[i].1, names, stock, mill_makes(g, key), places, q, mine, other, key, g.trade.market.now)
+}
+
+fn mill_act(mut g: Game, player: u32, act: ic_ui.Action, here: (i64, i64)) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let i = g.grid.mill_look(player)
+    match act.verb {
+        ic_energy.MILL_SOURCE => { if act.a >= 0 { g.grid.mill_looks[i].1.source = act.a.to_u64() } },
+        ic_energy.MILL_CHOICE => {
+            let makes = mill_makes(g, key)
+            g.grid.mill_looks[i].1.choice = if act.a >= 0 && act.a.to_u64() < ic_energy.INGOTS.len() && makes.contains(ic_energy.INGOTS[act.a.to_u64()]) { ic_energy.INGOTS[act.a.to_u64()].clone() } else { "" }
+        },
+        ic_energy.MILL_FEE => { g.grid.mill_looks[i].1.fee = !g.grid.mill_looks[i].1.fee },
+        ic_energy.MILL_ITEM => {
+            if act.a < 0 || act.a.to_u64() >= g.grid.mill.melts.len() { return "" }
+            let item = g.grid.mill.melts[act.a.to_u64()].item.clone()
+            if g.grid.mill_looks[i].1.off.contains(item) { g.grid.mill_looks[i].1.off.retain({ o => o != item }) } else { g.grid.mill_looks[i].1.off.push(item) }
+        },
+        ic_energy.MILL_SEND => { return mill_send(mut g, player, key, act.a, here) },
+        ic_energy.MILL_TO_ME => { g.grid.mill_looks[i].1.to = .None },
+        ic_energy.MILL_TO => {
+            let at = ic_energy.spot_from(act.a, act.b)
+            if depot_picked(mut g, "", key, at) is .None { return "That place is gone. Pick another." }
+            g.grid.mill_looks[i].1.to = .Some(at)
+        },
+        ic_energy.MILL_TURN => {
+            let to = g.grid.mill_looks[i].1.to
+            let place = match to { .Some(at) => depot_picked(mut g, "", key, at) ?? "", .None => "" }
+            if to is .Some(_) && place == "" { return "That place is gone. Pick another." }
+            let accounts = mill_accounts(g, key)
+            return g.grid.mill.redirect(act.a, accounts, key, to, place)
+        },
+        _ => {},
+    }
+    ""
+}
+
+fn mill_send(mut g: Game, player: u32, key: u64, agreed: i64, here: (i64, i64)) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (s, _stock, q) = mill_quote(mut g, player, key, here)
+    if q.why != "" { return q.why }
+    if q.stamp() != agreed { return "Prices changed. Check the new numbers." }
+    if g.trade.purse(s.account, key) < q.cash { return "Not enough money (${ic_core.money(q.cash)})." }
+    let to = g.grid.mill_looks[g.grid.mill_look(player)].1.to
+    let place = match to { .Some(at) => depot_picked(mut g, "", key, at) ?? "", .None => "" }
+    for want in q.take {
+        if s.box is .Some(at) {
+            let _ = depot_take(mut g, at, want.item, want.count)
+            continue
+        }
+        if s.mine is .Some(mine) {
+            let _ = g.grid.mines.take(s.account, mine, want.item, want.count)
+            continue
+        }
+        let left = want.count
+        for h in g.trade.held(player) {
+            if left == 0 || !h.plain || h.item != want.item { continue }
+            let n = std.num.min(left, h.count)
+            if take_stack(player, h.slot, n) { left -= n }
+        }
+    }
+    if q.cash > 0 { g.trade.post(s.account, key, -q.cash, "Mill: fee and delivery", false) }
+    "Sent. Order ${g.grid.mill.book(s.account, key, q, g.trade.market.now, to, place)} is on its way."
+}
+
+/// Hands over what has arrived to those who are here: by drone to their pad, else into their hands.
+fn mill_arrivals(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.grid.mill.orders.is_empty() { return }
+    for i in 0..c.count {
+        let key = g.trade.accounts.lookup(c.ids[i]) ?? continue
+        // What a dead player gets is lost when they come back.
+        if ic_host.vitals(c.ids[i]).health <= 0.0 { continue }
+        while g.grid.mill.due(key, g.trade.market.now) is .Some(o) {
+            let gifts = o.out.map({ x => ic_market.Gift { item: x.item.clone(), count: x.count, piece: ic_market.Piece {} } })
+            let rest = fly_in(mut g, c.ids[i], gifts)
+            hand_delivery(mut g, c.ids[i], rest)
+            let _ = ic_host.tell(c.ids[i], "[Mill] Order ${o.id} delivered.")
+            ring(c.ids[i], true)
+        }
+    }
+}

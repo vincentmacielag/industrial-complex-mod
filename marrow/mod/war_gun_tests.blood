@@ -1,0 +1,437 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Mounted guns that shoot. Player 1 owns the chunk they stand in; the guns point along +z.
+
+/// A loaded gun of player 1.
+fn wg_gun(mut g: Game, kind: ic_war.GunKind, x: i64, z: i64, rounds: i64) -> ic_war.Spot needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = ic_war.Spot { x: x, y: 64, z: z }
+    let owner = g.trade.account(1)
+    assert g.camp.war.gun_up(g.combat.rules.t, kind, at, 0.0, owner, rounds)
+    guns_draw(mut g, true)
+    at
+}
+
+/// Something that lives, hostile or not, with so much health that no shot is its last.
+fn wg_beast(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: str, x: f64, z: f64, hostile: bool) -> u64 {
+    let e = marrow.sim_add_entity(sim, kind, 0, marrow.Vec3d { x: x, y: 64.0, z: z }, 0.3, 1.95, 900.0)
+    if hostile { marrow.sim_set_entity_flags(sim, e, marrow.ENTITY_FLAG_HOSTILE | marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_MOB) }
+    e.bits
+}
+
+/// The first gun alone, with a guard at it, for some ticks.
+fn wg_hunts(mut g: Game, ticks: i64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.camp.war.book.guns[0].gunner = .Guard { id: 101 }
+    for _i in 0..ticks {
+        g.lands.realm.now += 1
+        gun_hunts(mut g, 0, ft_crowd())
+    }
+}
+
+test "clicks and hits land on something as big as its type, and each mounted gun has a type of its own" {
+    // a live server makes an entity as big as its type and does not ask what it was spawned with
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = wt_start(sim, mut g, 0)
+        for k in ic_war.GUN_KINDS {
+            let prop = proving_prop(wg_gun(mut g, k, k.row().to_i64() * 4 - 9, -5, 0))
+            let said = "no bench"
+            for b in g.garage.benches {
+                if b.prop == prop { said = "${b.kind == our(GUN_TYPES[k.row()])} ${b.first} ${b.seats} ${b.width.to_f32() == 0.9f32} ${b.height.to_f32() == 1.0f32}" }
+            }
+            assert "${GUN_TYPES[k.row()]}: $said" == "${GUN_TYPES[k.row()]}: true 0 1 true true"
+        }
+        let (et, vehicles) = (ic_core.Table.parse(entities_tsv()), ic_core.Table.parse(move_table("vehicles.tsv")))
+        let asked: Vec<(str, f32, f32)> = [("train", CAR_WIDE.to_f32(), CAR_HIGH.to_f32()), ("coaster_car", 0.98f32, 0.7f32), ("industrial_npc", 0.6f32, 1.8f32), ("town_npc", 0.6f32, 1.8f32)]
+        for kind in 0..8u8 { asked.push((ic_rail.traffic_kind_id(kind), ic_rail.traffic_vehicle_width(kind), ic_rail.traffic_kind_height(kind))) }
+        for (id, wide, high) in asked {
+            let row = et.row(id) ?? et.len()
+            assert row < et.len()
+            let size = type_size(et, row, vehicles)
+            assert "$id ${size.0 == wide} ${size.1 == high}" == "$id true true"
+        }
+        // parts of one name share a type
+        for p in g.garage.parts { for q in g.garage.parts { assert p.kind != q.kind || (p.width == q.width && p.height == q.height) } }
+    }
+}
+
+test "whoever sits at a machine gun fires it with the trigger, through more than one, loads from the bag, and stops when they get off" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        let at = wg_gun(mut g, .Mg50, 5, 0, 100)
+        mt_vitals(sim, 0, 20.0)
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 5.5, y: 64.0, z: -0.4 }, 0.0, 5.0)
+        pt_run(sim, mut g, 12)
+        let seat = rt_seat(g, proving_prop(at))
+        assert seat != 0 && g.use_item(rt_click(seat, false))
+        mt_vitals(sim, seat, 20.0)
+        let first = wg_beast(sim, "minecraft:zombie", 5.5, 7.5, false)
+        let second = wg_beast(sim, "minecraft:zombie", 5.5, 9.5, false)
+        let aside = wg_beast(sim, "minecraft:cow", 8.5, 7.5, false)
+        pt_run(sim, mut g, 3)
+        let gunner: ic_war.Gunner = .Player { key: me }
+        assert g.camp.war.book.guns[0].gunner == gunner && g.combat.mounted.contains(1) && g.camp.war.book.guns[0].rounds == 100
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        pt_run(sim, mut g, 12)
+        // One every three ticks.
+        assert g.camp.war.book.guns[0].rounds >= 95 && g.camp.war.book.guns[0].rounds <= 97 && g.camp.war.book.guns[0].heat > 0
+        assert ft_health(first) < 900.0 && ft_health(second) < 900.0 && ft_health(aside) == 900.0
+        g.combat.trigger(1, 0)
+        pt_run(sim, mut g, 2)
+        let left = g.camp.war.book.guns[0].rounds
+        pt_run(sim, mut g, 20)
+        assert g.camp.war.book.guns[0].rounds == left
+        // A quick tap is one shot.
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        g.combat.trigger(1, 0)
+        pt_run(sim, mut g, 6)
+        assert g.camp.war.book.guns[0].rounds == left - 1
+        // An empty one takes what is in the bag.
+        g.camp.war.book.guns[0].rounds = 0
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        g.combat.trigger(1, 0)
+        pt_run(sim, mut g, 12)
+        assert g.camp.war.book.guns[0].rounds == 0 && gt_chat_has(sim, "Out of ammo")
+        assert ic_host.set_player_stack_meta(1, 5, item_hash("bmg_ammo"), 20, 0)
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        g.combat.trigger(1, 0)
+        pt_run(sim, mut g, 6)
+        assert g.camp.war.book.guns[0].rounds == 19 && ic_host.player_stack_get(1, 5).count == 0
+        mt_vitals(sim, 0, 20.0)
+        pt_run(sim, mut g, 60)
+        g.combat.trigger(1, TRIGGER_DOWN | TRIGGER_PULLED)
+        pt_run(sim, mut g, 6)
+        assert g.camp.war.book.guns[0].gunner == .Nobody && g.combat.mounted.is_empty() && g.camp.war.book.guns[0].rounds == 19
+    }
+}
+
+test "a guard told to man a gun goes to it, shoots monsters with it, and leaves the rifle alone" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 50000)
+        let at = wg_gun(mut g, .Mg30, 5, 0, 1000)
+        wf_guard(mut g, 101, me, 0, 5, 6)
+        pt_run(sim, mut g, 40)
+        assert g.combat.guards.angry.len() == 1
+        let b = g.camp.war.boss(me) ?? 0
+        assert g.camp.war.order(b, 101, .Crew { gun: .None }) == "1 guard mans the nearest gun."
+        for _i in 0..60 {
+            if g.camp.war.book.guns[0].gunner != .Nobody { break }
+            pt_run(sim, mut g, 10)
+        }
+        let gunner: ic_war.Gunner = .Guard { id: 101 }
+        assert g.camp.war.book.guns[0].gunner == gunner && g.camp.war.goes(0) == ic_war.Spot { x: 5, y: 64, z: -1 }
+        pt_run(sim, mut g, 40)
+        assert g.combat.guards.angry.is_empty() && g.camp.war.book.guns[0].rounds == 1000
+        let behind = wg_beast(sim, "minecraft:husk", 5.5, -8.5, true)
+        let cow = wg_beast(sim, "minecraft:cow", 2.5, 8.5, false)
+        pt_run(sim, mut g, 40)
+        assert g.camp.war.book.guns[0].rounds == 1000
+        let husk = wg_beast(sim, "minecraft:husk", 9.5, 8.5, true)
+        pt_run(sim, mut g, 60)
+        assert ft_health(husk) < 900.0 && ft_health(cow) == 900.0 && ft_health(behind) == 900.0 && g.camp.war.book.guns[0].rounds < 1000
+        assert std.f64.abs(g.camp.war.book.guns[0].turned + 26.0) < 6.0
+        // Off to somewhere else: nobody is at the gun, and it is still.
+        let _ = g.camp.war.order(b, 101, .Follow)
+        pt_run(sim, mut g, 12)
+        let left = g.camp.war.book.guns[0].rounds
+        pt_run(sim, mut g, 30)
+        assert g.camp.war.book.guns[0].gunner == .Nobody && g.camp.war.book.guns[0].rounds == left && g.camp.war.gun_at(at) == .Some(0)
+    }
+}
+
+test "a Spike left to itself hits a vehicle of the raiders, hurts who stands by it, and holds fire when its auto is off" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        let _at = wg_gun(mut g, .Spike, 5, -8, 8)
+        let _ = g.garage.add(g.garage.m.t.profile_id("pickup_truck"), 0, 5.5, 64.0, 7.5, 0.0)
+        let uid = g.garage.m.v[0].uid
+        let full = g.garage.m.v[0].health
+        let near = wg_beast(sim, "minecraft:cow", 9.0, 7.5, false)
+        g.camp.war.book.guns[0].auto = false
+        g.camp.foe_rides = [uid]
+        pt_run(sim, mut g, 60)
+        let b = g.camp.war.boss(me) ?? 0
+        war_places(mut g, 1, me, b)
+        assert g.camp.war.book.guns[0].rounds == 8 && g.garage.m.v[0].health == full && g.camp.war.gun_worth(g.combat.rules.t, g.camp.war.bosses[b].places[0]) == 0
+        g.camp.war.book.guns[0].auto = true
+        for _i in 0..80 {
+            if g.camp.war.book.guns[0].rounds < 8 && g.camp.flights.is_empty() { break }
+            pt_run(sim, mut g, 1)
+        }
+        assert g.camp.war.book.guns[0].rounds == 7 && !(g.camp.war.book.guns[0].barrel is .Ready)
+        let hull = match ride_index(g, uid) { .Some(i) => g.garage.m.v[i].health, .None => 0.0 }
+        assert hull < full && ft_health(near) < 900.0
+        // Nothing else is worth a missile.
+        g.camp.foe_rides = []
+        let _husk = wg_beast(sim, "minecraft:husk", 5.5, 3.5, true)
+        pt_run(sim, mut g, 260)
+        assert g.camp.war.book.guns[0].barrel is .Ready && g.camp.war.book.guns[0].rounds == 7
+    }
+}
+
+test "a garrison guard with nobody on foot to fight fires at a vehicle of the raiders, and a rocket goes through its hull" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        wf_guard(mut g, 101, me, 2, 4, 4)
+        let _ = g.garage.add(g.garage.m.t.profile_id("apc"), 0, 12.5, 64.0, 9.5, 0.0)
+        let uid = g.garage.m.v[0].uid
+        let full = g.garage.m.v[0].health
+        pt_run(sim, mut g, 60)
+        assert g.garage.m.v[0].health == full && g.combat.guards.angry.len() == 1
+        g.camp.foe_rides = [uid]
+        pt_run(sim, mut g, 60)
+        // An elite with a rifle: 6 * 1.30 * 1.15, of which the hull lets through three tenths.
+        let gone = full - g.garage.m.v[0].health
+        assert gone > 2.69 * 2.0 - 0.1 && gone < 2.7 * 3.0 + 0.1
+        let left = g.garage.m.v[0].health
+        ride_harmed(mut g, uid, 90.0, Side { owner: me, at: ic_war.Spot { x: 0, y: 64, z: 0 }, player: 0, rocket: true })
+        assert std.f64.abs(left - g.garage.m.v[0].health - 90.0) < 0.01
+    }
+}
+
+test "raiders come in vehicles that go for the objective, leave salvage when wrecked, are gone after the fight, and stay when stolen" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        assert g.command(1, "indc war black_ledger", 4) is .Some(yes) && yes.contains("on its way")
+        wt_wave(sim, mut g)
+        let r = g.camp.war.raid(me) ?? 9
+        assert r == 0 && g.camp.war.raids[0].phase is .Wave { .. }
+        // Three more, whatever this wave brought.
+        let goal = g.camp.war.raids[0].goal
+        let from = ic_war.Spot { x: goal.x + 24, y: goal.y, z: goal.z }
+        let kinds = ["apc", "tank", "apc"]
+        for i in 0..kinds.len() {
+            g.camp.war.raids[0].units.push(ic_war.Unit { id: 9000 + i, name: "x", ally: false, vehicle: "${kinds[i]}", down: false, from: from, to: from, at: from })
+        }
+        let first = g.camp.war.raids[0].units.len() - 3
+        war_ride_out(mut g, 0)
+        let rides: Vec<u32> = []
+        for u in g.camp.war.raids[0].units { if u.ride != 0 { rides.push(u.ride) } }
+        assert rides.len() >= 3 && g.camp.war.book.army.len() == rides.len()
+        // None of them walks as well.
+        pt_run(sim, mut g, 12)
+        assert !g.folk.cast.members.any({ m => m.area == Area.War.number() && m.key >= 18000 && m.key < 18010 })
+        assert g.camp.foe_rides.len() == rides.len() && g.garage.lives(g.camp.war.raids[0].units[first].ride)
+        // One burns out, one is stolen.
+        let wreck = g.garage.m.find(g.camp.war.raids[0].units[first + 1].ride) ?? 0
+        let stolen = g.garage.m.find(g.camp.war.raids[0].units[first + 2].ride) ?? 0
+        g.garage.m.v[wreck].wrecked = 100
+        g.garage.m.v[stolen].extra.stolen = true
+        pt_run(sim, mut g, 12)
+        assert g.camp.war.raids[0].units[first + 1].down && g.camp.war.raids[0].units[first + 2].taken && !g.camp.war.raids[0].units[first + 2].down
+        let kept = g.camp.war.raids[0].units[first + 2].ride
+        // After a restart the raid is gone, and so are its vehicles, but not the stolen one.
+        let gone = g.camp.war.raids[0].units[first].ride
+        g.camp.war.raids = []
+        pt_run(sim, mut g, 12)
+        assert g.garage.m.find(gone) is .None && g.garage.m.find(kept) is .Some(_) && g.camp.war.book.army.is_empty() && g.camp.foe_rides.is_empty()
+    }
+}
+
+test "a shell of nobody's near a raid breaks walls of forts and no ground" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        ft_state(sim, 60, "indcomplex:fort_stone_bricks")
+        for y in 64..67i32 { ic_host.set_block(0, 8, y, 8, 60) }
+        let ground = ic_host.get_block(0, 8, 63, 8)
+        g.combat.fights = [(me, ic_fight.vec3(8.0, 64.0, 8.0))]
+        g.combat.blast(1, 0, ic_fight.vec3(8.5, 65.5, 7.0), 3.0, true, 0, false)
+        assert g.combat.walls_hit.len() > 0
+        war_blasts(mut g)
+        assert ic_host.get_block(0, 8, 65, 8) == 0 && ic_host.get_block(0, 8, 63, 8) == ground && !g.camp.war.book.breaches.is_empty()
+    }
+}
+
+test "a shell of a raid knocks out the owner's sentry and gun beside it until the raid is over, and one of a player none" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        let _at = wg_gun(mut g, .Mg30, -4, -4, 1000)
+        g.place(ic_host.broken_event(0, [-2, 64, -4], "indcomplex:sentry_light", 1))
+        assert g.command(1, "indc war black_ledger", 4) is .Some(yes) && yes.contains("on its way")
+        wt_wave(sim, mut g)
+        assert g.combat.fights.len() == 1
+        let sentry = post_spot(g.combat.posts.all[0].s)
+        g.combat.posts.all[0].s.owner = me
+        g.combat.posts.all[0].s.slots[0] = ic_fight.Ammo { round: .Rifle, count: 40 }
+        g.combat.blast(1, 0, ic_fight.vec3(-3.5, 65.5, -7.0), 1.0, false, 1, false)
+        war_blasts(mut g)
+        assert !g.camp.war.knocked(sentry) && war_gun_list(g, me).all({ e => e.works })
+        g.combat.blast(1, 0, ic_fight.vec3(-3.5, 65.5, -7.0), 1.0, false, 0, false)
+        war_blasts(mut g)
+        assert g.camp.war.knocked(sentry) && g.camp.war.knocked(g.camp.war.book.guns[0].at) && war_gun_list(g, me).all({ e => !e.works })
+        let _husk = wg_beast(sim, "minecraft:husk", -3.5, 5.5, true)
+        wg_hunts(mut g, 60)
+        pt_run(sim, mut g, 3)
+        assert g.camp.war.book.guns[0].rounds == 1000 && g.combat.posts.all[0].s.eff_mode == ic_fight.SENTRY_OFF && g.combat.posts.all[0].s.rounds(g.combat.rules.t) == 40
+        g.camp.war.raids = []
+        pt_run(sim, mut g, 3)
+        assert g.combat.posts.all[0].s.eff_mode != ic_fight.SENTRY_OFF && war_gun_list(g, me).all({ e => e.works })
+        wg_hunts(mut g, 60)
+        assert g.camp.war.book.guns[0].rounds < 1000
+    }
+}
+
+test "a mounted gun takes the vehicles of an army that hates its owner while they are here, and nobody else's" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        mt_vitals(sim, 0, 20.0)
+        let _a = wg_gun(mut g, .Tow, 5, -8, 8)
+        let _b = wg_gun(mut g, .Mg30, 7, -8, 100)
+        let apc = g.garage.enlist("apc", "ostrand", 0, 5.5, 64.0, 6.5, 0.0)
+        let tank = g.garage.enlist("tank", "ostrand", 0, 12.5, 64.0, 6.5, 0.0)
+        pt_run(sim, mut g, 12)
+        let (a, t) = (ride_index(g, apc) ?? 99, ride_index(g, tank) ?? 99)
+        assert g.garage.stands[a].entity != 0 && g.garage.stands[t].entity != 0
+        assert !gun_minds(g, 0, a) && !gun_minds(g, 0, t) && gun_finds(mut g, 0) is .None
+        // who shot at a tank is its foe, whatever the nation thinks
+        g.garage.stands[t].crew.angry.push((me, g.clock + 1000))
+        assert !gun_minds(g, 0, a) && gun_minds(g, 0, t) && !gun_minds(g, 1, t)
+        g.garage.stands[t].crew.angry.clear()
+        nation_standing(mut g, me, "ostrand", -200, "Test")
+        assert gun_minds(g, 0, a) && gun_minds(g, 0, t) && gun_minds(g, 1, a) && !gun_minds(g, 1, t)
+        assert gun_finds(mut g, 0) is .Some(.Ride { uid }) && (uid == apc || uid == tank)
+        // stolen with nobody in it, or with the owner of the gun in it
+        g.garage.m.v[t].extra.stolen = true
+        assert !gun_minds(g, 0, t)
+        g.garage.m.v[t].extra.passengers = [me]
+        assert !gun_minds(g, 0, t)
+        g.garage.m.v[t].extra.passengers = [12345]
+        assert gun_minds(g, 0, t)
+        g.camp.war.book.guns[0].owner = 999
+        assert !gun_minds(g, 0, a) && !gun_minds(g, 0, t)
+    }
+}
+
+test "a shot meets a part of a long helicopter once, west and north of the middle of the world, and a blast there runs through" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        let kind = g.garage.m.t.profile_id("transport_helicopter")
+        let _ = g.garage.add(kind, 0, -5.5, 64.0, -6.5, 0.0)
+        let row = g.garage.parts.find_index({ p => p.profile == kind.to_u64() && p.off == 5.5 }) ?? 999
+        assert row < g.garage.parts.len()
+        g.garage.stands[0].parts = [Part { entity: 0, row: row }]
+        let side = Side { owner: me, at: ic_war.Spot { x: 3, y: 64, z: 3 }, player: 0, rocket: false }
+        // Across the part ahead of it, which reaches from z -2 to 0, where its own box does not.
+        shot_meets(mut g, side, ic_fight.vec3(1.5, 65.0, -0.6), ic_fight.vec3(-12.5, 65.0, -0.6), 0.15)
+        assert g.camp.struck.len() == 1
+        assert g.camp.next_struck() is .Some(s) && s.prey == .Ride { uid: g.garage.m.v[0].uid }
+        // Nothing beside it.
+        shot_meets(mut g, side, ic_fight.vec3(1.5, 65.0, 2.5), ic_fight.vec3(-12.5, 65.0, 2.5), 0.15)
+        assert g.camp.struck.is_empty()
+        g.combat.blast(1, 0, ic_fight.vec3(-8.5, 64.5, -9.0), 3.0, true, 0, false)
+    }
+}
+
+/// So many ticks of the guns of the bases, and nothing else.
+fn wg_flak(mut g: Game, ticks: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for _i in 0..ticks {
+        g.lands.realm.now += 1
+        flak_tick(mut g, g.lands.realm.now)
+    }
+}
+
+test "guns and launchers of a base fire at who flies and is its enemy, and at what was stolen there, and leave everybody else alone" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let cube: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    marrow.sim_register_block_state(sim, 620, "indcomplex:aa_gun", true, 0, 3.0, cube)
+    marrow.sim_register_block_state(sim, 621, "indcomplex:sam_launcher", true, 0, 3.0, cube)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let me = g.trade.account(1)
+        g.regions.camps = [ic_realm.ArmyCamp { nation: "ostrand", base: true, at: (-20, 64, -20), ground: (-20, 64, -20), air: (-20, 90, -20) }]
+        // The map has them, no player put them up.
+        assert is_bare("indcomplex:aa_gun") && is_bare("indcomplex:fuel_pump[aviation=false,facing=west]") && !is_bare("indcomplex:machine_part")
+        ic_host.set_block(0, -6, 64, -9, 620)
+        ic_host.set_block(0, -12, 64, -9, 621)
+        assert told(mut g, Bare { x: -6, y: 64, z: -9, state: "indcomplex:aa_gun" }) && told(mut g, Bare { x: -12, y: 64, z: -9, state: "indcomplex:sam_launcher" })
+        assert told(mut g, Bare { x: -12, y: 64, z: -9, state: "indcomplex:sam_launcher" }) && g.camp.flaks.len() == 2
+        assert wt_model(g, -6, 64, -9).model == ic_scene.model_key("aa_gun") && wt_model(g, -12, 64, -9).model == ic_scene.model_key("sam_launcher")
+        let i = g.garage.add(g.garage.m.t.profile_id("helicopter"), 0, -6.5, 84.0, 20.5, 0.0)
+        g.garage.m.v[i].extra.passengers = [me]
+        g.garage.m.v[i].on_ground = 0
+        let .Some(r) = ic_host.rider(1) else {
+            assert "the player is there" == ""
+            return
+        }
+        g.garage.riders = [ic_host.Rider { key: me, ..r }]
+        let full = g.garage.m.v[i].health
+        let _ = g.lands.realm.set_standing(me, "ostrand", 0)
+        wg_flak(mut g, 40)
+        assert g.garage.m.v[i].health == full && g.camp.flak_missiles.is_empty()
+
+        // Whoever hit something in the camp by hand is fair game for a while.
+        let (gun, now) = (g.camp.flaks.find_index({ f => f.at.x == -6 }) ?? 9, g.lands.realm.now)
+        assert flak_prey(g, gun, now) is .None
+        g.regions.marked = [(me, "ostrand", now + 1)]
+        assert flak_prey(g, gun, now) is .Some(q) && q.0 == g.garage.m.v[i].uid
+        g.regions.marked = []
+        let _ = g.lands.realm.set_standing(me, "ostrand", -40)
+        // A jet ski does not fly, whatever its name.
+        let heli = g.garage.m.v[i].profile
+        g.garage.m.v[i].profile = g.garage.m.t.profile_id("jet_ski")
+        wg_flak(mut g, 40)
+        assert g.garage.m.v[i].health == full && g.camp.flak_missiles.is_empty()
+        g.garage.m.v[i].profile = heli
+        wg_flak(mut g, 8)
+        assert g.camp.flak_missiles.len() == 1
+        assert g.scene.get(flak_prop(g.camp.flak_missiles[0].id)) is .Some(_)
+        let aim = wt_model(g, -6, 64, -9)
+        assert aim.aim_pitch > 0.05 && aim.aim_pitch < 0.15 && std.f64.abs(aim.aim_yaw) < 0.02
+        let flew = g.camp.flak_missiles[0].id
+        wg_flak(mut g, 60)
+        // The missile alone takes 45 less what the hull keeps off, and the next is not ready yet.
+        assert g.garage.m.v[i].health < full - 31.0
+        assert g.camp.flak_missiles.is_empty() && g.scene.get(flak_prop(flew)) is .None
+
+        // On the ground and still it is left alone, unless it was stolen from this base.
+        g.garage.m.v[i].health = full
+        g.garage.m.v[i].on_ground = 1
+        wg_flak(mut g, 200)
+        assert g.garage.m.v[i].health == full
+        let _ = g.lands.realm.set_standing(me, "ostrand", 0)
+        g.regions.alerts = [Alert { camp: 0, until: g.lands.realm.now + 100, car: g.garage.m.v[i].uid, at: (0, 0), hunters: [] }]
+        wg_flak(mut g, 100)
+        assert g.garage.m.v[i].health < full
+        for _i in 0..60 { if g.camp.flak_missiles.len() > 0 { wg_flak(mut g, 1) } }
+        g.garage.m.v[i].health = full
+        wg_flak(mut g, 100)
+        assert g.garage.m.v[i].health == full
+
+        // One that is broken is forgotten, and one that is gone some other way when somebody comes by.
+        let _ = g.break_block(ic_host.broken_event(0, [-6, 64, -9], "indcomplex:aa_gun", 1))
+        assert g.camp.flaks.len() == 1 && wt_model(g, -6, 64, -9).model == 0
+        ic_host.set_block(0, -12, 64, -9, 0)
+        wg_flak(mut g, 4)
+        assert g.camp.flaks.is_empty()
+    }
+}

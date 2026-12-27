@@ -1,0 +1,133 @@
+namespace ic_core
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn jm_oracle_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("ic/data")? {
+        return std.sys.Fs.read_text("ic/data/oracle/$name")?
+    }
+    std.sys.Fs.read_text("../../../ic/data/oracle/$name")?
+}
+
+fn jm_apply(f: str, a: f64, b: f64) -> f64 {
+    if f == "sin" { sin(a) }
+    else if f == "cos" { cos(a) }
+    else if f == "tan" { tan(a) }
+    else if f == "atan" { atan(a) }
+    else if f == "asin" { asin(a) }
+    else if f == "acos" { acos(a) }
+    else if f == "sqrt" { sqrt(a) }
+    else if f == "exp" { exp(a) }
+    else if f == "log" { log(a) }
+    else if f == "pow2" || f == "pow05" || f == "pow3" { pow(a, b) }
+    else if f == "hypot" || f == "hypot2" { hypot(a, b) }
+    else if f == "atan2" { atan2(a, b) }
+    else { 0.0 }
+}
+
+test "oracle: java math raw bits match" {
+    provide { std.sys.SystemFs } {
+        let table = Table.parse(jm_oracle_text("move_math.tsv")?)
+        let fn_col = table.col("fn")
+        let a_col = table.col("a_bits")
+        let b_col = table.col("b_bits")
+        let out_col = table.col("out_bits")
+        let bad: u64 = 0
+        let report = ""
+        for r in 0..table.len() {
+            let function_name = table.text(r, fn_col)
+            let a_text = table.text(r, a_col)
+            let b_text = table.text(r, b_col)
+            let a = std.f64.from_bits(table.int(r, a_col).to_u64())
+            let b = std.f64.from_bits(table.int(r, b_col).to_u64())
+            let bits = std.f64.to_bits(jm_apply(function_name, a, b))
+            let want = table.int(r, out_col).to_u64()
+            // The original never looks at the bits of a NaN, so one is as good as another.
+            let both_nan = std.f64.is_nan(std.f64.from_bits(bits)) && std.f64.is_nan(std.f64.from_bits(want))
+            if bits != want && !both_nan {
+                bad += 1
+                if bad <= 8 {
+                    report.push(" ${function_name}:${r}:${a_text}:${b_text}:${bits}:${want}")
+                }
+            }
+        }
+        std.test.assert_eq("mismatches ${bad}${report}", "${bad}", "0")
+    }
+}
+
+test "oracle: fused sin_cos matches sin and cos oracle rows raw bits" {
+    provide { std.sys.SystemFs } {
+        let table = Table.parse(jm_oracle_text("move_math.tsv")?)
+        let fn_col = table.col("fn")
+        let a_col = table.col("a_bits")
+        let out_col = table.col("out_bits")
+        let checked: u64 = 0
+        for r in 0..table.len() {
+            if table.text(r, fn_col) == "sin" && r + 1 < table.len()
+                && table.text(r + 1, fn_col) == "cos"
+                && table.int(r + 1, a_col) == table.int(r, a_col) {
+                let a = std.f64.from_bits(table.int(r, a_col).to_u64())
+                let (got_sin, got_cos) = sin_cos(a)
+                let want_sin = table.int(r, out_col).to_u64()
+                let want_cos = table.int(r + 1, out_col).to_u64()
+                if std.f64.to_bits(got_sin) != want_sin || std.f64.to_bits(got_cos) != want_cos {
+                    std.test.assert_eq("sin_cos row ${r}", "${std.f64.to_bits(got_sin)}/${std.f64.to_bits(got_cos)}",
+                        "${want_sin}/${want_cos}")
+                }
+                checked += 1
+            }
+        }
+        assert checked > 100
+    }
+}
+
+// The same mix as `mix` in tools/dump/MoveOracle.java, over 256 entries of the sine table.
+@overflow(wrap)
+fn jm_block_hash(mth: MthTable, first: u64) -> u64 {
+    let hash: u64 = 0
+    for i in 0..256u64 {
+        let h = mth.at(first + i).to_bits().to_u64() + (i + 1) * 0x9E37_79B9_7F4A_7C15u64
+        h = (h ^ (h >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+        h = (h ^ (h >> 27)) * 0x94D0_49BB_1331_11EBu64
+        hash += h ^ (h >> 31)
+    }
+    hash
+}
+
+test "oracle: minecraft Mth sin and cos table raw bits match" {
+    provide { std.sys.SystemFs } {
+        let table = Table.parse(jm_oracle_text("move_math_f32.tsv")?)
+        let fn_col = table.col("fn")
+        let a_col = table.col("a_bits")
+        let out_col = table.col("out_bits")
+        let mth = MthTable.new()
+        let bad: u64 = 0
+        let report = ""
+        for r in 0..table.len() {
+            let function_name = table.text(r, fn_col)
+            let got = if function_name == "table" {
+                jm_block_hash(mth, table.int(r, a_col).to_u64())
+            } else {
+                let a = std.f32.from_bits(table.int(r, a_col).to_u32())
+                (if function_name == "sin" { mth.sin(a) } else { mth.cos(a) }).to_bits().to_u64()
+            }
+            let want = table.int(r, out_col).to_u64()
+            if got != want {
+                bad += 1
+                if bad <= 8 {
+                    report.push(" ${function_name}:${r}:${table.text(r, a_col)}:${got}:${want}")
+                }
+            }
+        }
+        std.test.assert_eq("mismatches ${bad}${report}", "${bad}", "0")
+    }
+}
+
+test "Mth.atan2 without its table is the same to the last bit" {
+    let mth = MthTable.new()
+    let rng = Rng.new(9)
+    for _i in 0..4000 {
+        let (y, x) = ((rng.next_f64() - 0.5) * 400.0, (rng.next_f64() - 0.5) * 400.0)
+        assert mth_atan2(y, x) == mth.atan2(y, x)
+    }
+    // It is not the true angle: the original's ships steer by the difference.
+    assert mth_atan2(100.0, 170.0) != atan2(100.0, 170.0)
+}

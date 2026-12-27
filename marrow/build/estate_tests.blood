@@ -1,0 +1,474 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const et_map_file: str = "mod/assets/indcomplex/data/site/natmap.bin"
+
+fn et_area(x0: i64, z0: i64, x1: i64, z1: i64) -> ic_site.Area { ic_site.Area { x0: x0, z0: z0, x1: x1, z1: z1 } }
+
+fn et_square(side: i64) -> Vec<ic_site.Area> { [et_area(0, 0, side - 1, side - 1)] }
+
+fn et_who(key: u64, name: str) -> ic_site.Who { ic_site.Who { key: key, name: name.clone() } }
+
+fn et_land() -> ic_site.Land needs { std.sys.Fs } {
+    let kinds = ic_site.SiteTables.load_text { rel => std.text.from_utf8(jt_file("data/$rel")) ?? "" }
+    let head = "key\tname\tnation\tkind\tx0\tz0\tx1\tz1\ty\tprice\tbare\ttier\tw\td\tsx\tsy\tsz"
+    ic_site.Land.new(move kinds, head, "code\tsay\tx0\tz0\tx1\tz1\tx\tz")
+}
+
+/// A finished building on this ground, its front to the south.
+fn et_job(id: u64, what: str, a: ic_site.Area) -> Job {
+    let j = jt_job(what, 0, 0, 0)
+    j.id = id
+    j.area = a
+    j.done = true
+    j
+}
+
+/// Free ground for a square of this size, found on the real map.
+fn et_free(land: ic_site.Land, mut map: ic_site.NatMap, who: ic_site.Who, size: ic_site.Size) -> ic_site.Area {
+    let found = land.find_free(mut map, who, size, 1500, 1500)
+    let ground_is_free = !found.is_empty()
+    assert ground_is_free
+    found[0]
+}
+
+test "estate: the original's own checks of what fits hold" {
+    provide { std.sys.SystemFs } {
+        let kinds = jt_book().facilities()
+        assert kinds.len() == 19
+        let last: i64 = 0
+        for s in ic_site.SIZES {
+            let n = count_room(et_square(s.side()), []).total()
+            assert n > last
+            last = n
+        }
+        for f in kinds { assert f.w > 0 && f.fits(et_square(448), []) }
+        assert first_look_of("estate_jet_c") == "estate_jet_a" && first_look_of("estate_yard") == "estate_yard"
+        // the sizes the original lists beside its price list
+        for (piece, w, d) in [("hq_small", 17i64, 13i64), ("hq_large", 49, 33), ("factory", 40, 32), ("complex", 64, 48), ("med_works", 38, 30),
+            ("test_site", 48, 48), ("estate_aircraft_a", 97, 65), ("space_orbit_site", 35, 23)] {
+            let f = kinds[index_by(kinds, { k => k.piece == piece }) ?? 99]
+            assert (f.w, f.d) == (w, d)
+        }
+    }
+}
+
+test "estate: lots fill a site without touching each other, its edge or a gap in it" {
+    // two plots that meet at a corner region: a lot may lie across the seam, never over the hole
+    let land = [et_area(0, 0, 95, 95), et_area(96, 0, 191, 95), et_area(0, 96, 95, 191)].to_vec()
+    let taken: Vec<ic_site.Area> = []
+    loop {
+        let .Some(lot) = free_lot(land, taken, 33, 25) else { break }
+        assert covers(land, lot.grow(8)) && !taken.any({ t => t.meets(lot) })
+        taken.push(lot)
+    }
+    assert taken.len() > 3 && taken.any({ t => t.x0 < 96 && t.x1 >= 96 || t.z0 < 96 && t.z1 >= 96 })
+    // front south, then turned to the right
+    let b = et_area(100, 100, 109, 119)
+    assert lot_of(b, 0) == et_area(97, 97, 112, 137) && lot_of(b, 1) == et_area(82, 97, 112, 122)
+    assert lot_of(b, 2) == et_area(97, 82, 112, 122) && lot_of(b, 3) == et_area(97, 97, 127, 122)
+    assert Fits { small: 1, medium: 0, big: 0 }.say() == "Fits about 1 facility: 1 small."
+    assert Fits { small: 1, medium: 2, big: 1 }.say() == "Fits about 4 facilities: 1 big, 2 medium, 1 small (order big ones first)."
+}
+
+test "estate: growing charges the ring only and stays one piece" {
+    let home = et_area(0, 0, 303, 303)
+    let square = et_area(-64, -64, 383, 383)
+    let ring = cut_out(square, [home])
+    let sum: i64 = 0
+    for i in 0..ring.len() {
+        sum += ring[i].size()
+        assert !ring[i].meets(home)
+        for k in 0..i { assert !ring[i].meets(ring[k]) }
+    }
+    assert sum == square.size() - home.size()
+    ring.push(home)
+    assert is_connected(ring)
+    for side in 0..4 {
+        let strip = beside_land(home, side, 96)
+        assert attached(home, strip) && !strip.meets(home) && strip.size() == 304 * 96
+        let plot = beside_land(home, side, -96)
+        assert attached(home, plot) && plot.size() == 96 * 96 && (if side % 2 == 0 { plot.x0 } else { plot.z0 }) % 16 == 0
+    }
+    assert !is_connected([home, et_area(400, 0, 495, 95)]) && !attached(home, et_area(304, 289, 399, 384))
+    assert next_size([et_area(0, 0, 607, 607)]) is .None && next_size([home]) == .Some(.XL)
+    assert size_for(et_area(0, 0, 303, 47)) == .S && size_for(et_area(0, 0, 447, 95)) == .M
+}
+
+test "estate: a site grows, joins the plot next door, and falls apart only at its edge" {
+    provide { std.sys.SystemFs } {
+        let land = et_land()
+        let map = ic_site.NatMap.load(jt_file(et_map_file))
+        let e = Estates.new()
+        let ann = et_who(1, "Ann")
+        let bob = et_who(2, "Bob")
+        // a free M square: its left half is bought first, so there is room beside it
+        let free = et_free(land, mut map, ann, .M)
+        let first = land.sign(ann, .Parcel { size: .S, nation: "" }, et_area(free.x0, free.z0, free.x0 + 95, free.z0 + 95), 9000)
+        let i = e.pick(land, ann, 0, (0, 0)) ?? 99
+        assert e.sites.len() == 1 && e.sites[i].plots == [first] && e.pick(land, bob, 0, (0, 0)) is .None
+        let east = Ask.Beside { side: 3, depth: 96 }
+        assert e.sites[i].offer(land, mut map, bob, [], east).no == "Only Ann, who owns this land, may add to it."
+        assert e.sites[i].offer(land, mut map, ic_site.Who { company: "acme", ..et_who(1, "Ann") }, [], east).no.starts_with("This is your own land.")
+        let o = e.sites[i].offer(land, mut map, ann, [], east)
+        assert o.no == "" && o.parts.len() == 1 && o.parts[0].size == .S
+        assert o.price == land.quote_piece(mut map, ann, .S, et_area(free.x0 + 96, free.z0, free.x0 + 191, free.z0 + 95)).price
+        // too little money, then an older price, then for real
+        assert !e.buy(i, mut land, mut map, ann, [], o, "your own money", o.price - 1, { _n, _w => true }).0
+        assert !e.buy(i, mut land, mut map, ann, [], GrowOffer { ask: east, parts: o.parts.map { p => NewLand { nation: "", ..p } }, price: o.price - 500, after: o.after, no: "" }, "your own money", 1000000, { _n, _w => true }).0
+        assert land.deeds.len() == 1
+        let paid: i64 = 0
+        let (done, said) = e.buy(i, mut land, mut map, ann, [], o, "your own money", 1000000) { n, _w =>
+            paid += n
+            true
+        }
+        assert done && said.starts_with("You added land to your site for ") && paid == o.price && land.deeds.len() == 2 && e.sites[i].plots.len() == 2
+        land.joined = e.extras(land)
+        assert land.joined == [land.deeds[1].id] && land.quote(mut map, ann, .S, 0, 0).held == 1
+        // up to the next size: the lower half
+        let up = e.sites[i].offer(land, mut map, ann, [], .Bigger)
+        assert up.no == ""
+        let ring: i64 = 0
+        for p in up.parts { ring += p.area.size() }
+        assert ring == 192 * 192 - 2 * 96 * 96 && up.parts.all({ p => p.size == .M })
+        // a plot bought by itself next door is joined
+        let below = land.sign(ann, .Parcel { size: .S, nation: "" }, et_area(free.x0 + 96, free.z0 + 96, free.x0 + 191, free.z0 + 191), 9000)
+        let _ = e.site_of(land, land.deed(below) ?? 99)
+        assert e.sites.len() == 2 && e.join(land, bob, e.sites[0].id) == "Only the land owner may join plots."
+        assert e.join(land, ann, e.sites[0].id) == "Joined 1 plot to this site. It counts as one parcel now."
+        assert e.sites.len() == 1 && e.sites[0].plots.len() == 3
+        assert e.join(land, ann, e.sites[0].id) == "No plot of yours touches this site along 16 blocks or more."
+        // first - second - third: the middle one holds the site together
+        assert e.sell_refused(land, [], 1) == "Selling this piece would cut your site in two. Sell an outer piece first."
+        assert e.sell_refused(land, [], 2) == ""
+        let hall = et_job(7, "factory", land.deeds[2].area.grow(-20))
+        assert e.sell_refused(land, [hall], 2).starts_with("A building stands on this piece of your site.")
+        let (x, z) = (land.deeds[2].area.x0, land.deeds[2].area.z1)
+        e.sites[0].keep.push(Place { x: x, y: 64, z: z })
+        assert e.sell_refused(land, [], 2) == "A marked chest stands on this piece at $x, $z. Unmark or move it first."
+        e.sites[0].keep.clear()
+        let out: Vec<ic_site.Payment> = []
+        assert land.sell(ann, 2, mut out).starts_with("Sold back.")
+        e.tidy(land, .Some([]))
+        assert e.sites[0].plots.len() == 2
+        let (raw, again) = (std.buf.new<u8>(), std.buf.new<u8>())
+        bind.Pack.pack(e, mut raw)
+        let r = bind.reader(raw.view_of())?
+        let back: Estates = bind.Pack.unpack(raw.view_of(), mut r)?
+        bind.Pack.pack(back, mut again)
+        assert raw.view_of() == again.view_of() && back.sites.len() == e.sites.len()
+    }
+}
+
+test "estate: a company runs one building of a site, and only its owner decides that" {
+    provide { std.sys.SystemFs } {
+        let land = et_land()
+        let map = ic_site.NatMap.load(jt_file(et_map_file))
+        land.firms.insert("acme", "Acme")
+        let ann = et_who(1, "Ann")
+        let free = et_free(land, mut map, ann, .M)
+        let _ = land.sign(ann, .Parcel { size: .M, nation: "" }, free, 9000)
+        let e = Estates.new()
+        let i = e.pick(land, ann, 0, (0, 0)) ?? 99
+        let ground = et_area(free.x0 + 20, free.z0 + 20, free.x0 + 59, free.z0 + 51)
+        let jobs = [et_job(5, "factory", ground)].to_vec()
+        let (x, z) = ground.middle()
+        let may = ["acme"].to_vec()
+        assert e.sites[i].let_run(land, jobs, et_who(2, "Bob"), 5, "acme", may) == "Only the land owner may give a building to a company."
+        assert e.sites[i].let_run(land, jobs, ann, 5, "other", may).starts_with("Only a company you own")
+        assert e.sites[i].let_run(land, jobs, ann, 6, "acme", may) == "That building is not on this site."
+        assert e.sites[i].let_run(land, jobs, ann, 5, "acme", may) == "Acme runs that building now. Its members and you may use it."
+        assert e.company_at(land, jobs, x, z) == "acme" && e.company_at(land, jobs, ground.x0 - 1, z) == ""
+        assert e.sites[i].share(land, jobs, ann, 5).starts_with("Sorters only take its goods") && e.sites[i].apart == [5]
+        assert e.sites[i].share(land, jobs, ann, 5) == "It shares the warehouse again." && e.sites[i].apart.is_empty()
+        // its page
+        let firms: Vec<(str, str)> = [("acme", "Acme")]
+        let look = SiteLook {}
+        let b = jt_book()
+        look.notes = .Some(e.sites[i].notes(land, map, b.facilities(), jobs))
+        assert e.act(i, mut look, ic_ui.Action { screen: 1, verb: SITE_PICK, a: 5 }, mut land, mut map, ann, jobs, firms, "your own money", 0, { _n, _w => false }) == ""
+        let p = e.page(i, look, b, land, ann, jobs, firms, (x, z))
+        assert p.title == "Your site" && p.widgets.any({ w => w is .Button { verb, b: at, tone, .. } && verb == SITE_RUN && at == 0 && tone == .Accent })
+        assert e.act(i, mut look, ic_ui.Action { screen: 1, verb: SITE_RENAME, text: " Ann's Works " }, mut land, mut map, ann, jobs, firms, "your own money", 0, { _n, _w => false }) == "The site is now called Ann's Works."
+        assert e.page(i, look, b, land, ann, jobs, firms, (x, z)).title == "Ann's Works"
+        // gone with the building, or with the company
+        land.firms = Map.new()
+        assert e.company_at(land, jobs, x, z) == ""
+        e.tidy(land, .Some([]))
+        assert e.sites[i].tenants.is_empty()
+    }
+}
+
+test "estate: a site is filled one order at a time: no road runs into a building and every road joins" {
+    provide { std.sys.SystemFs } {
+        let land = et_square(304)
+        let have: Vec<Stand> = []
+        for (w, d) in [(97i64, 65i64), (65, 49), (49, 33), (48, 36), (64, 48), (33, 25), (49, 33)] {
+            let .Some(p) = propose(land, have, w, d, 0) else { break }
+            assert p.note == "" && p.at.building.size() == w * d
+            assert covers(land, p.ground) && p.at.lot.inside(p.ground) && p.apron.inside(p.at.lot) && !p.apron.meets(p.at.building)
+            for o in have {
+                assert !o.building.meets(p.at.building)
+                for road in p.roads { assert !o.building.meets(road) && road.inside(p.ground) }
+            }
+            // the new road reaches one that was there
+            assert have.is_empty() || p.roads.any({ r => have.any({ o => o.road().grow(1).meets(r) }) })
+            have.push(p.at)
+        }
+        assert have.len() == 7
+        let first = propose(land, [], 97, 65, 0) ?? return
+        let next = propose(land, [], 97, 65, 1) ?? return
+        assert first.at.lot == et_area(8, 8, 110, 93) && !next.at.lot.meets(first.at.lot) && first.at.rot == 0
+        assert first.at.road() == et_area(8, 88, 110, 93) && first.apron == et_area(11, 76, 107, 87)
+        assert first.say((59, 43)) == "Free spot at 59, 43 (0 blocks from you), front south."
+        assert propose(et_square(96), [], 97, 65, 0) is .None
+        // too narrow for it unless it is turned
+        let slim = propose([et_area(0, 0, 101, 200)], [], 97, 65, 0) ?? return
+        assert slim.at.rot == 3 && slim.at.building.width() == 65 && slim.at.road().x1 == slim.at.lot.x1
+        // a wall of buildings across the land
+        let shut = stand_of(et_area(0, 140, 303, 160), 0)
+        assert road_between(land, [shut.building], et_area(20, 20, 60, 25), [et_area(20, 250, 60, 255)]) is .None
+        let round = road_between(land, [et_area(0, 140, 200, 160)], et_area(20, 20, 60, 25), [et_area(20, 250, 60, 255)]) ?? []
+        assert round.len() >= 3 && is_connected_road(round)
+    }
+}
+
+fn is_connected_road(way: Vec<ic_site.Area>) -> bool {
+    for i in 1..way.len() { if !way[i].meets(way[i - 1]) { return false } }
+    true
+}
+
+test "estate: the order for a facility has its road, its paving and its building exactly on the spot" {
+    provide { std.sys.SystemFs } {
+        let map = ic_site.NatMap.load(jt_file(et_map_file))
+        let b = jt_book()
+        let kinds = b.facilities()
+        let c = Choosing {}
+        let land = et_square(304)
+        c.act(b, kinds, FACILITY, (index_by(kinds, { f => f.piece == "factory" }) ?? 0).to_i64())
+        c.seek(kinds, map, land, [])
+        let p = std.mem.replace(mut c.found, .None) ?? return
+        let firm = c.seller(b) ?? 99
+        let wish = Wish { id: 1, owner: 1, firm: firm, deed: 1, land: land[0], front: 0, look: 0 }
+        assert b.lot_order("factory", wish, p, "", { _ => true }) is .Err(_)
+        match b.lot_order("factory", wish, p, "", { _ => false }) {
+            .Err(why) => { assert why == "" },
+            .Ok(o) => {
+                let steps = o.slots.map { s => s.step }
+                assert steps == [Step.Clear, Step.Level, Step.Road, Step.Parking, Step.Foundation, Step.Building]
+                let all: i64 = 0
+                let stands: Vec<Stand> = []
+                for s in o.slots {
+                    if s.step == .Building { stands.push(stand_of(s.area, s.rot)) }
+                    all += s.price
+                    // drawn a little larger than it is planned
+                    let round = p.at.building.grow(3)
+                    if s.step == .Building { assert s.rot == p.at.rot && round.has(s.area.x0, s.area.z0) && round.has(s.area.x1, s.area.z1) }
+                }
+                assert o.area == p.ground && o.total == all && all > b.firms[firm].price(b.pieces[b.piece("factory") ?? 0], 0)
+                // what is on order takes its ground as if it stood
+                assert stands.len() == 1 && standing(land, [], [o.clone()]) == stands
+                assert spot_taken([o.clone()], o.area).starts_with("A build order is waiting on this spot") && spot_taken([o.clone()], et_area(90000, 90000, 90010, 90010)) == ""
+                let begun = o.clone()
+                begun.phase = .Active
+                assert spot_taken([begun], o.area) == "A builder crew is working there."
+            },
+        }
+        // looks: four pieces for one kind, or looks of the piece itself
+        c.act(b, kinds, FACILITY, (index_by(kinds, { f => f.piece == "estate_jet_a" }) ?? 0).to_i64())
+        for want in ["estate_jet_b", "estate_jet_c", "estate_jet_d", "estate_jet_a"] {
+            c.act(b, kinds, FACILITY_LOOK, 0)
+            assert c.piece == want && c.look == 0
+        }
+        c.seek(kinds, map, land, [])
+        c.act(b, kinds, FACILITY_SPOT, 1)
+        c.seek(kinds, map, land, [])
+        assert (std.mem.replace(mut c.found, .None) ?? return).skip == 1
+        // price and size are the same in every look
+        for stem in looked {
+            let a = b.piece("${stem}a") ?? 0
+            for k in ["b", "c", "d"] {
+                let other = b.piece("${stem}$k") ?? 0
+                assert b.pieces[other].base[0] == b.pieces[a].base[0]
+                assert b.size("${stem}$k", 0, 0) is .Some(n) && b.size("${stem}a", 0, 0) is .Some(m) && n.0 == m.0 && n.1 == m.1
+            }
+        }
+        assert plant_rank("estate_aircraft_c") == 6 && plant_rank("estate_jet_d") == 4 && plant_rank("estate_rocket_factory") == 4 && plant_rank("estate_warehouse_a") == 0
+        let plant = et_job(3, "estate_jet_d", et_area(0, 0, 40, 40))
+        plant.floor = 70
+        let jobs = [plant].to_vec()
+        assert rank_at(jobs, Place { x: 40, y: 100, z: 0 }) == 4 && rank_at(jobs, Place { x: 40, y: 101, z: 0 }) == 0 && rank_at(jobs, Place { x: 41, y: 80, z: 0 }) == 0
+    }
+}
+
+test "estate: the build page offers the spot, and ready layouts only where one plot is large enough" {
+    provide { std.sys.SystemFs } {
+        let map = ic_site.NatMap.load(jt_file(et_map_file))
+        let b = jt_book()
+        let kinds = b.facilities()
+        let layouts = read_layouts(std.text.from_utf8(jt_file("data/building/campuses.tsv")) ?? "")
+        let c = Choosing {}
+        let small = [et_area(0, 0, 95, 95), et_area(96, 0, 191, 95)].to_vec()
+        assert largest_plot([et_area(0, 0, 95, 95), et_area(96, 0, 287, 191)]) == 1
+        assert layouts_for(layouts, small[0]).is_empty() && layouts_for(layouts, et_area(0, 0, 191, 191)).len() == 1 && layouts_for(layouts, et_area(0, 0, 303, 303)).len() == 3
+        assert c.page(b, kinds, layouts, small, [], 1, (0, 0)).widgets.any({ w => w is .Text { text, .. } && text.starts_with("Ready layouts need a single plot") })
+        assert c.page(b, kinds, layouts, small, [], 0, (0, 0)).widgets.any({ w => w is .Text { text, .. } && text == "Ports: They need the coast." })
+        c.act(b, kinds, FACILITY, 0)
+        c.seek(kinds, map, small, [])
+        assert c.page(b, kinds, layouts, small, [], 0, (0, 0)).widgets.any({ w => w is .Button { verb, label, .. } && verb == FACILITY_ORDER && label == "Order it here" })
+        c.act(b, kinds, FACILITY, (index_by(kinds, { f => f.piece == "estate_aircraft_a" }) ?? 0).to_i64())
+        c.seek(kinds, map, small, [])
+        assert c.page(b, kinds, layouts, small, [], 0, (0, 0)).widgets.any({ w => w is .Text { text, .. } && text.starts_with("No free spot for it here.") })
+    }
+}
+
+/// A lot of 20 x 20 with a board to the south and one wall of solid blocks across it, a door in the middle.
+fn et_front() -> Look {
+    let l = Look { low: Place { x: -6, y: 63, z: -6 }, wide: 32, tall: LOOK_HIGH, deep: 32, cells: Vec.filled<u8>((32 * 32 * LOOK_HIGH).to_u64(), LOOK_AIR | LOOK_OPEN) }
+    for x in 2i64..18 { for y in 64i64..75 { l.put(x, y, 15, LOOK_WALL) } }
+    for y in 65i64..67 { l.put(9, y, 15, LOOK_DOOR) }
+    l
+}
+
+fn Look.put(mut l: Look, x: i64, y: i64, z: i64, what: u8) { l.cells[(((y - l.low.y) * l.deep + z - l.low.z) * l.wide + x - l.low.x).to_u64()] = what }
+
+test "estate: the owner's name goes over the door as large as it fits, and nowhere without a wall" {
+    let lot = et_area(0, 0, 19, 19)
+    let l = et_front()
+    let door = l.entrance(lot, 64, (12, 65, 20))
+    assert door == .Some(Entrance { at: Place { x: 9, y: 65, z: 15 }, out: 2 })
+    let .Some(d) = door else { return }
+    let .Some(p) = l.name_panel(lot, d, "Acme") else {
+        assert false
+        return
+    }
+    assert p.lines == ["Acme"] && p.scale == 3.0 && p.x == 10.0 && p.z == 16.0 && p.y > 67.0 && p.y < 68.0
+    // A row of windows in the way moves it up.
+    for x in 2i64..18 { l.put(x, 68, 15, LOOK_AIR) }
+    assert l.name_panel(lot, d, "Acme") is .Some(q) && q.y > 69.0
+    // A name wider than the wall is broken at a space.
+    assert l.name_panel(lot, d, "Northwind Trading and Shipping Company Limited") is .Some(q) && q.lines.len() == 2
+    for x in 2i64..18 { for y in 64i64..75 { l.put(x, y, 15, LOOK_OPEN) } }
+    assert l.name_panel(lot, d, "Acme") is .None
+}
+
+test "estate: the board tells the price until it is sold, and headquarters bear a name on their dark board" {
+    provide { std.sys.SystemFs } {
+        let land = et_land()
+        let shop = ic_site.Lot { key: "a", name: "", nation: "saltmarsh", kind: "shop", area: et_area(0, 0, 11, 11), y: 64, price: 7100, bare: false, tier: -1, w: 0, d: 0, board: (4, 65, 13) }
+        let sale = board_lines(land.kinds, shop, 7100, "")
+        assert sale.map({ l => l.text.clone() }) == [shop.title(land.kinds), "Saltmarsh", "12x12 building", "$7,100"] && sale[3].rgba == 0x1A6B2CFF
+        assert board_lines(land.kinds, ic_site.Lot { bare: true, ..shop.clone() }, 7100, "")[0].text == "LAND FOR SALE"
+        let park = board_lines(land.kinds, ic_site.Lot { name: "Garage #1", nation: "", tier: 0, w: 12, d: 12, ..shop.clone() }, 2500, "")
+        assert park.map({ l => l.text.clone() }) == ["LOT 1", "Garage", "12x12 building", "$2,500"]
+        let sold = board_lines(land.kinds, shop, 7100, "Northwind Trading")
+        assert sold.len() == 3 && sold[0].text == "Northwind" && sold[1].text == "Trading" && sold[2].text == "${shop.title(land.kinds)}, Saltmarsh"
+
+        let hq = et_job(1, "hq_small", et_area(100, 200, 119, 215))
+        hq.floor = 64
+        assert hq.hq_name("Acme") is .Some(s) && s.at == Place { x: 110, y: 70, z: 213 } && s.out == 2 && s.z > 213.99 && s.z < 214.1
+        hq.rot = 1
+        assert hq.hq_name("Acme") is .Some(s) && s.at.x == 102 && s.out == 3
+        assert et_job(2, "workshop", et_area(0, 0, 9, 9)).hq_name("Acme") is .None
+    }
+}
+
+test "estate: a road leaves the plot toward the nearest road, goes round what is built, and climbs gently" {
+    let plot = et_area(0, 0, 95, 95)
+    let roads: Vec<RoadSpot> = []
+    for i in 0i64..101 { roads.push(RoadSpot { x: 300, z: i * 4 - 150, level: 150 }) }
+    assert RoadSearch.new(1, plot, [RoadSpot { x: 900, z: 0, level: 140 }], []) is .None
+    // a wall of buildings between, with a gap to the north; the ground rises toward the road
+    let wall = et_area(180, 0, 200, 400)
+    let .Some(s) = RoadSearch.new(1, plot, roads, [et_area(-500, -500, 500, 500)]) else {
+        assert false
+        return
+    }
+    let spots: Vec<RoadSpot> = []
+    for _i in 0..200 { if s.step(100, { x, _z => .Some(64 + std.num.clamp((x - 100) / 20, 0, 10)) }, { x, z => wall.has(x, z) }) is .Road { spots: way } {
+        spots = way
+        break
+    } }
+    assert spots.len() > 40 && spots[0].x == 92 && spots[1].x == 95 && spots[spots.len() - 1].x == 300 && spots[spots.len() - 1].level == 150
+    let road = PlotRoad { deed: 1, state: .Laying, spots: spots.clone(), laid: [] }
+    for i in 1..spots.len() {
+        assert !wall.has(spots[i].x, spots[i].z)
+        assert std.i64.abs(spots[i].level - spots[i - 1].level) <= std.num.max(1, std.num.max(std.i64.abs(spots[i].x - spots[i - 1].x), std.i64.abs(spots[i].z - spots[i - 1].z)))
+    }
+    let mid = spots[20]
+    assert road.column(mid.x, mid.z) is .Some(c) && c.off == 0 && road.column(mid.x + 40, mid.z + 40) is .None
+    assert road.chunks().contains(RoadChunk { x: mid.x >> 4, z: mid.z >> 4 })
+    assert RoadColumn { off: 4, along: 0, level: 131, ends: false }.block() == "minecraft:stone_brick_slab[type=bottom,waterlogged=false]"
+    assert RoadColumn { off: 0, along: 3, level: 130, ends: false }.block() == "minecraft:diorite" && RoadColumn { off: 0, along: 5, level: 130, ends: false }.y() == 64
+
+    // shut in all round there is no road
+    let .Some(shut) = RoadSearch.new(1, plot, roads, []) else { return }
+    let failed = false
+    for _i in 0..400 { if !failed && shut.step(100, { _x, _z => .Some(64) }, { x, _z => x > 120 && x < 140 }) is .Failed { .. } { failed = true } }
+    assert failed
+}
+
+test "estate: every building of the home park stands inside its yard, with its name over the door on either side of the road" {
+    provide { std.sys.SystemFs } {
+        let kinds = ic_site.SiteTables.load_text({ path => std.text.from_utf8(jt_file("data/$path")) ?? "" })
+        let book = jt_book()
+        for tier in 0i64..5 { for south in [true, false] {
+            let (w, d) = (kinds.tiers.int(tier.to_u64(), 8), kinds.tiers.int(tier.to_u64(), 9))
+            let lot = ic_site.Lot { key: "p", name: "", nation: "", kind: "shop", area: et_area(100, 200, 99 + w, 199 + d), y: 64, price: 1, bare: false, tier: tier, w: 0, d: 0,
+                board: (104, 65, if south { 198 + d } else { 201 }) }
+            let .Some(h) = park_house(kinds, lot) else {
+                assert false
+                return
+            }
+            let .Some(p) = book.park_plan(h) else {
+                assert false
+                return
+            }
+            assert h.south == south && h.w == w - 6 && p.floor == 64
+            assert p.area().x0 >= 100 && p.area().z0 >= 200 && p.area().x1 <= 99 + w && p.area().z1 <= 199 + d
+            let .Some(n) = h.name("Northwind Trading") else {
+                assert false
+                return
+            }
+            // the letters hang on a wall, with nothing before them
+            let (x, y) = (std.f64.floor(n.x).to_i64(), std.f64.floor(n.y - 4.0 * n.size).to_i64())
+            let (wall, air) = if south { (h.z + h.d - 1, h.z + h.d) } else { (h.z, h.z - 1) }
+            let behind = p.at(Place { x: x, y: y, z: wall })
+            let before = p.at(Place { x: x, y: y, z: air })
+            assert behind != NOTHING && !is_air(p.palette[behind.to_u64()]) && (before == NOTHING || is_air(p.palette[before.to_u64()]))
+        } }
+        assert park_house(kinds, ic_site.Lot { key: "p", name: "", nation: "", kind: "shop", area: et_area(0, 0, 9, 9), y: 64, price: 1, bare: false, tier: -1, w: 0, d: 0, board: (4, 65, 8) }) is .None
+        // the ground as the original lays it, worked out from its own formula
+        let (lot, park) = (et_area(0, 0, 9, 9), et_area(-30, -34, 292, 112))
+        for (x, z, block) in [(0i64, 4i64, "yellow_concrete"), (0, 7, "stone"), (1, 7, "stone"), (2, 7, "gravel"), (4, 6, "stone"), (6, 4, "gravel"), (5, 5, "andesite")] {
+            assert yard_block(lot, park, x, z) == "minecraft:$block"
+        }
+    }
+}
+
+/// Where tools/assets/gen_estate_proof.py buys its land: the middle, the price and the height of its ground.
+const ET_LIVE: str = "-1440 1440 31000 68"
+
+test "estate: the live run's land is free, even and has the price it is bought for" {
+    provide { std.sys.SystemFs } {
+        let map = ic_site.NatMap.load(jt_file(et_map_file))
+        let land = et_land()
+        let best = ""
+        let least: f64 = 999.0
+        for i in -12i64..13 { for j in -12i64..13 {
+            let (x, z) = (i * 192 + 96, j * 192 + 96)
+            let q = land.quote(mut map, et_who(1, "Ann"), .M, x, z)
+            if !q.no.is_empty() || q.coast { continue }
+            let (low, high): (f64, f64) = (999.0, 0.0)
+            for a in 0i64..13 { for b in 0i64..13 {
+                let h = map.height((q.area.x0 + a * 16).to_f64(), (q.area.z0 + b * 16).to_f64())
+                low = std.f64.min(low, h)
+                high = std.f64.max(high, h)
+            } }
+            if high - low < least {
+                least = high - low
+                best = "$x $z ${q.price} ${std.f64.ceil(map.height(x.to_f64(), z.to_f64())).to_i64()}"
+            }
+        } }
+        assert best == ET_LIVE
+    }
+}

@@ -1,0 +1,425 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The way of a line and what is built, against the original on real terrain: `tools\dump\LineOracle.java`.
+
+const FLOOR_OF_NOWHERE: i64 = -4096
+
+/// The heights the original asked for in one search. A place it never looked at is far under the sea, so a wrong look shows.
+struct Heights { of: Map<(i64, i64), i64>, looks: u64 = 0, seen: Map<(i64, i64), bool> = Map.new(), again: u64 = 0, strange: u64 = 0 }
+
+layer Terrain.Asked(land: std.sync.Shared<std.sync.Mutex<Heights>>): Terrain {
+    fn height(x: i64, z: i64) -> i64 { std.sync.Shared.with_mutex<Heights, i64>(land, |mut h: Heights| -> i64 {
+        h.looks += 1
+        if h.seen.lookup((x, z)) is .Some(_) { h.again += 1 }
+        h.seen.insert((x, z), true)
+        if h.of.lookup((x, z)) is .None { h.strange += 1 }
+        h.of.lookup((x, z)) ?? FLOOR_OF_NOWHERE
+    }) }
+}
+
+/// Looks at places the original never asked for.
+fn strange_looks(land: std.sync.Shared<std.sync.Mutex<Heights>>) -> u64 { std.sync.Shared.with_mutex<Heights, u64>(land, |mut h: Heights| -> u64 { h.strange }) }
+
+fn looked_again(land: std.sync.Shared<std.sync.Mutex<Heights>>) -> u64 { std.sync.Shared.with_mutex<Heights, u64>(land, |mut h: Heights| -> u64 { h.again }) }
+
+/// How often the land was looked at since this was last asked.
+fn looks_since(land: std.sync.Shared<std.sync.Mutex<Heights>>) -> u64 { std.sync.Shared.with_mutex<Heights, u64>(land, |mut h: Heights| -> u64 { std.mem.replace(mut h.looks, 0) }) }
+
+/// Hills of up to twenty blocks with a river across, for as far as one likes.
+layer Terrain.Hills(land: std.sync.Shared<std.sync.Mutex<Heights>>): Terrain {
+    fn height(x: i64, z: i64) -> i64 {
+        std.sync.Shared.with_mutex<Heights, ()>(land, |mut h: Heights| -> () { h.looks += 1 })
+        if x > 2500 && x < 2600 { return 55 }
+        let (a, _) = ic_core.sin_cos(x.to_f64() / 170.0)
+        let (b, _) = ic_core.sin_cos(z.to_f64() / 90.0)
+        80 + std.f64.floor(a * 9.0 + b * 11.0).to_i64()
+    }
+}
+
+fn heights_of(t: ic_core.Table, line: i64) -> Heights {
+    let of: Map<(i64, i64), i64> = Map.new()
+    for r in 0..t.len() { if whole(t, r, "line") == line { of.insert((whole(t, r, "x"), whole(t, r, "z")), whole(t, r, "height")) } }
+    Heights { of: of }
+}
+
+/// Points of the original's way `what` for a line.
+fn route_of(t: ic_core.Table, line: i64, what: str) -> (Vec<f64>, Vec<f64>) {
+    let (x, z): (Vec<f64>, Vec<f64>) = ([], [])
+    for r in 0..t.len() {
+        if whole(t, r, "line") != line || t.text(r, t.col("what")) != what { continue }
+        x.push(real(t, r, "x"))
+        z.push(real(t, r, "z"))
+    }
+    (x, z)
+}
+
+test "oracle: the way round water, hills, kept land and other lines" {
+    provide { std.sys.SystemFs } {
+        let (ways, kept, ground, routes, wet) = (oracle("line_ways"), oracle("line_kept"), oracle("line_ground"), oracle("line_routes"), oracle("line_water"))
+        assert ways.len() == 7 && wet.len() == 7
+        // what comes of a search does not depend on how much of it is done at a time
+        for (looks, w) in all_of([1, 250], ways.len()) {
+            let line = whole(ways, w, "line")
+            let (land, others): (Vec<Tract>, Vec<(i64, i64)>) = ([], [])
+            for r in 0..kept.len() {
+                if whole(kept, r, "line") != line { continue }
+                let p = Tract { x0: whole(kept, r, "x0"), z0: whole(kept, r, "z0"), x1: whole(kept, r, "x1"), z1: whole(kept, r, "z1") }
+                if kept.text(r, kept.col("what")) == "land" { land.push(p) } else { others.push((p.x0, p.z0)) }
+            }
+            let sea = whole(ways, w, "sea")
+            let s = Search.new(LINE_WAY, (whole(ways, w, "ax"), whole(ways, w, "az")), (whole(ways, w, "bx"), whole(ways, w, "bz")), sea, move land, move others)
+            let land_of = std.sync.Shared.new_mutex<Heights>(heights_of(ground, line))
+            defer std.sync.Shared.release_mutex<Heights>(move land_of)
+            let (x, z) = route_of(routes, line, "eased")
+            provide { Terrain.Asked(land_of) } {
+                while !s.over() {
+                    s.run(looks)
+                    assert looks_since(land_of) <= looks
+                }
+                same_int(looked_again(land_of).to_i64(), 0, "places looked at twice", w)
+                same_int(strange_looks(land_of).to_i64(), 0, "places the original did not look at", w)
+                let wade = Wade {}
+                while wade.step(x, z, sea) {}
+                same(wade.part(), real(wet, w, "part"), "water", w)
+                same(wade.longest, real(wet, w, "longest"), "bridge", w)
+            }
+            same_int(if s.found() { 0 } else { 1 }, whole(wet, w, "failed"), "failed", w)
+            if !s.found() { continue }
+            let (wx, wz) = route_of(routes, line, "way")
+            same_int(s.route.len().to_i64(), wx.len().to_i64(), "corners", w)
+            for i in 0..wx.len() {
+                same(s.route[i].0, wx[i], "x of way $line", i)
+                same(s.route[i].1, wz[i], "z of way $line", i)
+            }
+            // the same with both stations before it, made gentle
+            let (ex, ez): (Vec<f64>, Vec<f64>) = ([], [])
+            for i in [-180.0f64, -90.0, 0.0] {
+                ex.push(wx[0] + i + 0.5)
+                ez.push(wz[0] + 0.5)
+            }
+            for i in 1..wx.len() - 1 {
+                ex.push(wx[i])
+                ez.push(wz[i])
+            }
+            for i in [0.0f64, -90.0, -180.0] {
+                ex.push(wx[wx.len() - 1] + i + 0.5)
+                ez.push(wz[wz.len() - 1] + 0.5)
+            }
+            relax(mut ex, mut ez)
+            same_int(ex.len().to_i64(), x.len().to_i64(), "gentle corners", w)
+            for i in 0..x.len() {
+                same(ex[i], x[i], "x of gentle way $line", i)
+                same(ez[i], z[i], "z of gentle way $line", i)
+            }
+        }
+    }
+}
+
+fn all_of(looks: [u64], ways: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for l in looks { for w in 0..ways { out.push((l, w)) } }
+    out
+}
+
+/// A line of six kilometres over hills and a river, planned with so many looks a tick. Also the most looks of any tick.
+fn long_plan(looks: u64) -> (Line, u64) needs { std.test.Asserts } {
+    let land = std.sync.Shared.new_mutex<Heights>(Heights { of: Map.new() })
+    defer std.sync.Shared.release_mutex<Heights>(move land)
+    let n = Net.new()
+    let p = Plan.new(mut n, "Long", Stop { name: "A", nation: "", x: 0, z: 0 }, Stop { name: "B", nation: "", x: 6000, z: 700 }, 63, [Tract { x0: 3000, z0: -60, x1: 3200, z1: 420 }])
+    let most: u64 = 0
+    let line = Line.new(0, "", Path.new(), 0, 0)
+    for _ in 0..200000 {
+        let now = provide { Terrain.Hills(land) } { p.step(mut n, looks) }
+        most = std.num.max(most, looks_since(land))
+        match now {
+            .Going => {},
+            .Failed(why) => {
+                assert why == ""
+                break
+            },
+            .Ready(l) => {
+                line = l
+                break
+            },
+        }
+    }
+    (line, most)
+}
+
+test "no tick of a long plan looks at the land more often than it may, and the line is the same" {
+    let (a, few) = long_plan(1)
+    let (b, many) = long_plan(256)
+    assert few == 1 && many <= 256 && many > 200
+    assert a.track.len() > 6000 && a.track.x == b.track.x
+    assert a.track.z == b.track.z && a.track.y == b.track.y
+    assert a.track.flag == b.track.flag
+}
+
+// ---- blocks ----
+
+/// A piece of the original's world: its columns, from `low` up, as the numbers of `line_blocks`.
+struct World {
+    names: Vec<str>
+    what: Vec<Matter>
+    stops: Vec<bool>
+    low: i64
+    columns: Map<(i64, i64), Vec<u32>>
+    /// Writes to land the original did not note.
+    lost: u64
+    /// How often it was looked at or changed since this was last asked.
+    work: u64
+    air: u32
+}
+
+layer Plot.Memory(old: std.sync.Shared<std.sync.Mutex<World>>): Plot {
+    fn column(x: i64, low: i64, z: i64) -> Vec<u32> { std.sync.Shared.with_mutex<World, Vec<u32>>(old, |mut w: World| -> Vec<u32> {
+        w.work += 1
+        let out: Vec<u32> = []
+        for y in low..low + 32 { out.push(w.state(x, y, z)) }
+        out
+    }) }
+    fn put(x: i64, y: i64, z: i64, state: u32) -> () { std.sync.Shared.with_mutex<World, ()>(old, |mut w: World| -> () { w.put(x, y, z, state) }) }
+    fn floor(x: i64, z: i64) -> i64 { std.sync.Shared.with_mutex<World, i64>(old, |mut w: World| -> i64 { w.floor(x, z) }) }
+    fn matter(state: u32) -> Matter { std.sync.Shared.with_mutex<World, Matter>(old, |mut w: World| -> Matter { w.what[state.to_u64()] }) }
+    fn number(name: str) -> u32 { std.sync.Shared.with_mutex<World, u32>(old, |mut w: World| -> u32 {
+        w.work += 1
+        w.number(name)
+    }) }
+}
+
+fn unpacked(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if text.is_empty() { return out }
+    for run in text.split(" ") {
+        let parts = run.split("*")
+        for _ in 0..std.num.parse_u64(parts[1]) ?? 0 { out.push((std.num.parse_u64(parts[0]) ?? 0).to_u32()) }
+    }
+    out
+}
+
+fn World.state(w: World, x: i64, y: i64, z: i64) -> u32 {
+    let .Some(c) = w.columns.get_view((x, z)) else { return w.air }
+    if y < w.low || y >= w.low + c.len().to_i64() { w.air } else { c[(y - w.low).to_u64()] }
+}
+
+fn World.floor(mut w: World, x: i64, z: i64) -> i64 {
+    w.work += 1
+    let .Some(c) = w.columns.get_view((x, z)) else { return w.low }
+    let k = c.len()
+    while k > 0 && !w.stops[c[k - 1].to_u64()] { k -= 1 }
+    w.low + k.to_i64() - 1
+}
+
+fn World.put(mut w: World, x: i64, y: i64, z: i64, state: u32) {
+    w.work += 1
+    let c = w.columns.lookup((x, z)) ?? []
+    if y < w.low || y >= w.low + c.len().to_i64() {
+        w.lost += 1
+        return
+    }
+    c[(y - w.low).to_u64()] = state
+    w.columns.insert((x, z), move c)
+}
+
+/// The number of a state in the original's list; a new one when it never met it, so that no column can match by chance.
+fn World.number(mut w: World, name: str) -> u32 {
+    // the original's word for a part of a lamp post
+    let old = name.replace("part_base=", "part=")
+    for i in 0..w.names.len() { if w.names[i] == old { return i.to_u32() } }
+    w.names.push(name.clone())
+    w.what.push(.Other)
+    w.stops.push(true)
+    (w.names.len() - 1).to_u32()
+}
+
+fn world_of(blocks: ic_core.Table) -> World {
+    let w = World { names: [], what: [], stops: [], low: 0, columns: Map.new(), lost: 0, work: 0, air: 0 }
+    for r in 0..blocks.len() {
+        w.names.push(blocks.text(r, blocks.col("name")).to_owned())
+        w.what.push(match blocks.text(r, blocks.col("what")) { "air" => .Air, "tree" => .Tree, "loose" => .Loose, "road" => .Road, _ => .Other })
+        w.stops.push(blocks.text(r, blocks.col("stops")) == "1")
+    }
+    w.air = w.number("minecraft:air")
+    w
+}
+
+fn World.visit(mut w: World, sites: ic_core.Table, columns: ic_core.Table, site: i64) {
+    for r in 0..sites.len() { if whole(sites, r, "site") == site { w.low = whole(sites, r, "low") } }
+    w.columns = Map.new()
+    for r in 0..columns.len() {
+        if whole(columns, r, "site") == site { w.columns.insert((whole(columns, r, "x"), whole(columns, r, "z")), unpacked(columns.text(r, columns.col("before")).to_owned())) }
+    }
+}
+
+/// Every column of a site is what the original made of it. Returns how many it changed.
+fn World.compare(w: World, columns: ic_core.Table, site: i64) -> u64 needs { std.test.Asserts } {
+    let changed: u64 = 0
+    for r in 0..columns.len() {
+        if whole(columns, r, "site") != site { continue }
+        let after = columns.text(r, columns.col("after"))
+        if !after.is_empty() { changed += 1 }
+        let want = unpacked((if after.is_empty() { columns.text(r, columns.col("before")) } else { after }).to_owned())
+        let (x, z) = (whole(columns, r, "x"), whole(columns, r, "z"))
+        for k in 0..want.len() {
+            let got = w.state(x, w.low + k.to_i64(), z)
+            if got != want[k] { std.test.assert_eq("site $site at $x ${w.low + k.to_i64()} $z", w.names[got.to_u64()], w.names[want[k].to_u64()]) }
+        }
+    }
+    same_int(w.lost.to_i64(), 0, "blocks outside", site.to_u64())
+    changed
+}
+
+/// The most one column may take, which is all that a tick goes over its room.
+const COLUMN_WORK: u64 = 60
+
+fn work_since(old: std.sync.Shared<std.sync.Mutex<World>>) -> u64 { std.sync.Shared.with_mutex<World, u64>(old, |mut w: World| -> u64 { std.mem.replace(mut w.work, 0) }) }
+
+/// Those who build, once they know their blocks. They learn no more of them at a time than they are told to.
+fn hands_of(old: std.sync.Shared<std.sync.Mutex<World>>, move laying: Laying) -> Works needs { Plot, std.test.Asserts } {
+    let hands = Works.new(Net.new(), 63, move laying)
+    let _ = work_since(old)
+    while !hands.learn(5) { assert work_since(old) <= 5 }
+    assert work_since(old) == 0
+    hands
+}
+
+/// Those who go on with a line after the world was left and entered again.
+fn after_restart(old: std.sync.Shared<std.sync.Mutex<World>>, hands: Works) -> Works needs { Plot, std.test.Asserts } {
+    let laying = Laying.new()
+    match try read_packed<Laying>(packed(hands.laying)) { .Ok { value } => laying = value, .Err { .. } => std.test.assert_eq("a save", "refused", "") }
+    hands_of(old, move laying)
+}
+
+test "oracle: bed, bank, viaduct, tunnel and crossing, block for block, however little a tick does and with restarts" {
+    provide { std.sys.SystemFs } {
+        let (sites, columns, tracks, crossings) = (oracle("line_sites"), oracle("line_columns"), oracle("line_tracks"), oracle("line_crossings"))
+        let old = std.sync.Shared.new_mutex<World>(world_of(oracle("line_blocks")))
+        defer std.sync.Shared.release_mutex<World>(move old)
+        let kinds = [false, false, false]
+        for room in [1u64, 1000] {
+            let (first, crossed): (u64, u64) = (0, 0)
+            while first < tracks.len() {
+                let site = whole(tracks, first, "site")
+                let track = Path.new()
+                let r = first
+                while r < tracks.len() && whole(tracks, r, "site") == site {
+                    track.add(short(tracks, r, "x"), short(tracks, r, "y"), short(tracks, r, "z"), whole(tracks, r, "flag").to_u8())
+                    if whole(tracks, r, "flag") < 3 { kinds[whole(tracks, r, "flag").to_u64()] = true }
+                    r += 1
+                }
+                first = r
+                let line = Line.new(1, "Test", move track, 1, 2)
+                std.sync.Shared.with_mutex<World, ()>(old, |mut w: World| -> () { w.visit(sites, columns, site) })
+                provide { Plot.Memory(old) } {
+                    let hands = hands_of(old, Laying.new())
+                    let ticks: u64 = 0
+                    while !line.runs() {
+                        let before = line.laid
+                        hands.lay(mut line, room)
+                        assert work_since(old) < room + COLUMN_WORK
+                        // to open it is work enough for a tick
+                        assert !line.runs() || line.laid == before + 1
+                        ticks += 1
+                        if room == 1 && ticks % 7 == 0 { hands = after_restart(old, hands) }
+                    }
+                }
+                assert std.sync.Shared.with_mutex<World, u64>(old, |mut w: World| -> u64 { w.compare(columns, site) }) > 200
+                for c in line.crossings {
+                    same_int(site, whole(crossings, crossed, "site"), "site of crossing", crossed)
+                    same_int(c.at.to_i64(), whole(crossings, crossed, "at"), "crossing", crossed)
+                    same_int(c.x, whole(crossings, crossed, "x"), "x of crossing", crossed)
+                    same_int(c.y, whole(crossings, crossed, "y"), "y of crossing", crossed)
+                    same_int(c.z, whole(crossings, crossed, "z"), "z of crossing", crossed)
+                    crossed += 1
+                }
+            }
+            assert crossed == crossings.len() && crossed > 0
+        }
+        assert kinds[0] && kinds[1] && kinds[2]
+    }
+}
+
+test "oracle: a station on three hills, whichever way it faces, block for block, however little a tick does" {
+    provide { std.sys.SystemFs } {
+        let (sites, columns, stations) = (oracle("line_sites"), oracle("line_columns"), oracle("line_stations"))
+        let old = std.sync.Shared.new_mutex<World>(world_of(oracle("line_blocks")))
+        defer std.sync.Shared.release_mutex<World>(move old)
+        assert stations.len() == 3
+        for (room, r) in all_of([1, 1000], stations.len()) {
+            let site = whole(stations, r, "site")
+            let s = Station { id: 1, name: "Test", nation: "", x: whole(stations, r, "x"), y: whole(stations, r, "y"), z: whole(stations, r, "z"),
+                ux: whole(stations, r, "ux"), uz: whole(stations, r, "uz"), side: whole(stations, r, "side") }
+            std.sync.Shared.with_mutex<World, ()>(old, |mut w: World| -> () { w.visit(sites, columns, site) })
+            provide { Plot.Memory(old) } {
+                let hands = hands_of(old, Laying.new())
+                let done: Option<u64> = .Some(0)
+                while done is .Some(k) {
+                    done = hands.station(s, k, room)
+                    assert work_since(old) < room + COLUMN_WORK
+                }
+            }
+            assert std.sync.Shared.with_mutex<World, u64>(old, |mut w: World| -> u64 { w.compare(columns, site) }) > 4000
+            let heads = s.lamps()
+            assert heads.len() == 14
+            assert std.sync.Shared.with_mutex<World, bool>(old, |mut w: World| -> bool { heads.all({ p => w.names[w.state(p.0, p.1, p.2).to_u64()].contains("part=head") }) })
+        }
+    }
+}
+
+layer Terrain.Flat: Terrain { fn height(_x: i64, _z: i64) -> i64 { 70 } }
+layer Terrain.Strait: Terrain { fn height(x: i64, _z: i64) -> i64 { if x > 700 && x < 1100 { 40 } else { 70 } } }
+
+test "a line is planned in small steps, built over its stations and then runs" {
+    let n = Net.new()
+    let plan = Plan.new(mut n, "West - East", Stop { name: "West", nation: "", x: 0, z: 0 }, Stop { name: "East", nation: "", x: 1500, z: 40 }, 63, [])
+    assert plan.a.ux == 1 && plan.b.ux == -1 && plan.a.side == 1
+    let looks: u64 = 0
+    let line: Option<Line> = .None
+    provide { Terrain.Flat } {
+        while line is .None {
+            looks += 1
+            match plan.step(mut n, 64) { .Going => {}, .Ready(l) => line = .Some(l), .Failed(why) => std.test.assert_eq("plan", why, "") }
+        }
+    }
+    let .Some(l) = line else { return }
+    assert looks > 20 && looks < 400
+    assert plan.a.y == 70 && plan.b.y == 70 && !l.runs()
+    assert std.f64.abs(l.track.length() - 1680.0) < 4.0
+    // straight through both stations
+    assert l.track.x[0] == -89.5 && l.track.z[90] == 0.5 && l.next_land(false).has(-89, 20)
+}
+
+/// Steps in the land that come again every five kilometres.
+layer Terrain.Steps: Terrain { fn height(x: i64, z: i64) -> i64 { 70 + ((x % 5000 + 5000) % 5000) / 50 % 7 + ((z % 5000 + 5000) % 5000) / 70 % 5 } }
+
+/// A line of a kilometre and a half that begins `off` blocks east and south of (4300, 4300). Points of a track are 32-bit
+/// numbers, as in the original: from 4096 to 8192 blocks out, on either side, they are equally fine.
+fn stepped_line(off: i64) -> Option<Line> {
+    let n = Net.new()
+    let plan = Plan.new(mut n, "Steps", Stop { name: "A", nation: "", x: 4300 + off, z: 4300 + off }, Stop { name: "B", nation: "", x: 5700 + off, z: 4600 + off }, 63, [])
+    provide { Terrain.Steps } { for _ in 0..20000 { match plan.step(mut n, 64) { .Going => {}, .Ready(l) => return .Some(l), .Failed(_) => return .None } } }
+    .None
+}
+
+test "a line west and north of the middle of the world lies as the same line does east and south of it" {
+    let (.Some(east), .Some(west)) = (stepped_line(0), stepped_line(-10000)) else { assert "two lines" == ""; return }
+    same_int(west.track.len().to_i64(), east.track.len().to_i64(), "points", 0)
+    for i in 0..east.track.len() {
+        same(west.track.x[i] + 10000.0, east.track.x[i], "x", i)
+        same(west.track.y[i], east.track.y[i], "y", i)
+        same(west.track.z[i] + 10000.0, east.track.z[i], "z", i)
+    }
+}
+
+test "no line crosses a wide sea or leaves a town that shuts it in" {
+    let n = Net.new()
+    let sea = Plan.new(mut n, "Over the sea", Stop { name: "A", nation: "", x: 0, z: 0 }, Stop { name: "B", nation: "", x: 2000, z: 0 }, 63, [])
+    let shut = Plan.new(mut n, "Through a wall", Stop { name: "C", nation: "", x: 0, z: 0 }, Stop { name: "D", nation: "", x: 2000, z: 0 }, 63, [Tract { x0: 900, z0: -2000, x1: 960, z1: 2000 }])
+    let said: Vec<str> = []
+    provide { Terrain.Strait } {
+        while said.is_empty() { if sea.step(mut n, 512) is .Failed(why) { said.push(why) } }
+        while said.len() == 1 { if shut.step(mut n, 512) is .Failed(why) { said.push(why) } }
+    }
+    assert said[0].starts_with("too much water") && said[1] == "no way leads there"
+}

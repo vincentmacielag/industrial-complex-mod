@@ -1,0 +1,533 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const EN_LAMP: str = "indcomplex:light_highbay[alt=false,facing=down,lit=false,off=false]"
+
+/// A world with the nation map, where a lamp's states are known.
+fn en_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = gt_sim()
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    marrow.sim_register_block_state(sim, 9101, EN_LAMP, true, 0, 1.0, whole)
+    marrow.sim_register_block_state(sim, 9102, EN_LAMP.replace("lit=false", "lit=true"), true, 0, 1.0, whole)
+    sim
+}
+
+fn en_game() -> Game needs { std.sys.Fs } {
+    let g = st_game()
+    g.grid.lamps = ic_energy.Lamps.load(std.sys.Fs.read("ic/mod/${ic_energy.LAMPS_FILE}") ?? [])
+    g.grid.sheds.pack = ic_site.Pack.parse(std.sys.Fs.read("ic/mod/$SHED_FILE") ?? [])
+    g
+}
+
+/// The same with the plots of the mines on sale.
+fn en_mines() -> Game needs { std.sys.Fs } {
+    let g = en_game()
+    g.realty.land.add_lots(energy_table("energy/mine_lots.tsv"))
+    g
+}
+
+test "a plot at a mine is rented, worked by a crew, and its ore sold or melted" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_mines()
+        for _i in 0..45 { g.tick() }
+        let key = g.trade.account(1)
+        g.trade.market.pay(key, 500_000, "Test", 0)
+        let pad = g.grid.mines.t.pads[0].area
+        gt_move(1, 0, pad.x0.to_f64() + 5.5)
+        assert g.open(1, View { area: .Energy, kind: MINES, id: 1, anchored: false }) && gt_seen(g, 1).title == "Mines"
+        assert tt_click(mut g, 1, ic_energy.PLOT_RENT, 0, 1500, "").contains("Buy access")
+        let _ = tt_click(mut g, 1, ic_energy.MINE_ACCESS, 0, 65_000, "")
+        let money = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_energy.PLOT_RENT, 0, 1500, "").starts_with("Plot rented") && tt_money(g, 1) == money - 1500
+        let lot = pad_lot(g, 0) ?? 9999
+        assert g.realty.land.deed_of(lot) is .Some(_) && claims_of(g, key)[0] == .Mine && claims_of(g, g.trade.account(2))[0] == .Taken
+        let _ = tt_click(mut g, 1, ic_energy.PLOT_OPEN, 0, 0, "")
+        assert gt_seen(g, 1).title.contains("plot 1")
+        let _ = tt_click(mut g, 1, ic_energy.HIRE, 6, 0, "")
+        assert g.grid.mines.plots[0].crew.miners == 6
+        // "My Businesses" has the plot for whoever rents it, and nobody else.
+        let account = "p:$key"
+        let rows: Vec<Chore> = []
+        mine_duties(g, account, mut rows)
+        assert rows.len() == 2 && rows[0].duty.title.ends_with(": 6 miners, 0 robots") && rows[0].duty.stir == .Going && rows[1].duty.title.ends_with(": 6")
+        // Fired and hired again from the row, by nobody else. With all six there is no room for one more.
+        assert rows[0].does.len() == 1 && press_row(mut g, 2, rows[0].does[0]) == "That plot is not yours." && g.grid.mines.plots[0].crew.miners == 6
+        let _ = press_row(mut g, 1, rows[0].does[0])
+        assert g.grid.mines.plots[0].crew.miners == 5
+        rows.clear()
+        mine_duties(g, account, mut rows)
+        let _ = press_row(mut g, 1, rows[1].does[0])
+        assert rows[1].does.len() == 2 && g.grid.mines.plots[0].crew.miners == 6
+        rows.clear()
+        g.grid.mines.plots[0].halt = .Battery
+        mine_duties(g, account, mut rows)
+        mine_duties(g, "p:${g.trade.account(2)}", mut rows)
+        assert rows.len() == 2 && rows[0].duty.alert == "A mine has stopped: robots need battery packs."
+        g.grid.mines.plots[0].halt = .None
+        let places: Vec<Holding> = []
+        mine_places(g, g.trade.account(2), mut places)
+        assert places.is_empty()
+        mine_places(g, key, mut places)
+        assert places.len() == 1 && places[0].kind == "Mine"
+        // Whoever comes to the claim sees them at work.
+        en_go(1, ic_work.Pos.new(pad.middle().0, 70, pad.middle().1))
+        g.grid.mines.plots[0].crew.robots = 2
+        for _i in 0..25 { g.tick() }
+        let mine = Area.Energy.number()
+        assert g.folk.cast.members.count({ m => m.area == mine && m.name.ends_with("'s miner") }) == 6
+        assert g.folk.cast.members.count({ m => m.area == mine && m.name.ends_with("'s mining robot") }) == 2
+        // Whose they are reads so over their heads, and robots look like robots.
+        for m in g.folk.cast.members {
+            if m.area != mine { continue }
+            let robot = m.name.ends_with("robot")
+            assert your_crew(g, m.id, 1) == (if robot { "Your mining robot" } else { "Your miner" }) && your_crew(g, m.id, 2) == ""
+            assert (look_of_person(g.folk, m.id) & 511 == ic_mesh.person_look("mining_robot", "", "", "")) == robot
+        }
+        // Pickaxe and jackhammer are in what people around them see.
+        for m in g.folk.cast.members {
+            if m.area != mine { continue }
+            let look = look_of_person(g.folk, m.id)
+            assert look != 0 && look == ic_mesh.person_gear(look, if m.name.ends_with("robot") { "jackhammer" } else { "iron_pickaxe" }, "") && look != ic_mesh.person_gear(look, "", "")
+        }
+        // Without batteries the robots stand still and say why, the miners go on.
+        g.grid.mines.plots[0].halt = .Battery
+        for _i in 0..25 { g.tick() }
+        for k in 0..g.folk.cast.members.len() {
+            let one = g.folk.cast.members[k]
+            if one.area != mine { continue }
+            assert (one.post.goal == .Stand) == one.name.ends_with("robot") && (crew_says(g, k) == "Stopped: needs a battery pack") == one.name.ends_with("robot")
+        }
+        g.grid.mines.plots[0].halt = .None
+        g.grid.mines.plots[0].crew.robots = 0
+        gt_move(1, 0, pad.x0.to_f64() + 5.5)
+        for _i in 0..ic_energy.DAY + 200 { g.tick() }
+        assert !g.grid.mines.plots[0].last.is_empty()
+        // Its ore goes to the mill, and comes back as ingots.
+        assert g.open(1, View { area: .Energy, kind: MILL, anchored: false }) && gt_seen(g, 1).title == "Mill"
+        let _ = tt_click(mut g, 1, ic_energy.MILL_SOURCE, 1, 0, "")
+        let (stamp, _b) = tt_button(gt_seen(g, 1), ic_energy.MILL_SEND)
+        assert tt_click(mut g, 1, ic_energy.MILL_SEND, stamp, 0, "").starts_with("Sent. Order 1")
+        g.trade.market.now = g.grid.mill.orders[0].arrive
+        let made = g.grid.mill.orders[0].out[0]
+        let item = made.item.clone()
+        for _i in 0..25 { g.tick() }
+        assert g.grid.mill.orders.is_empty() && tt_count(g, 1, item) > 0
+        let bytes = energy_save(g)
+        let back = en_mines()
+        energy_load(mut back, bytes.clone())?
+        assert energy_save(back) == bytes && back.grid.mines.plots.len() == 1
+        let _ = tt_click(mut g, 1, ic_energy.MILL_SOURCE, 0, 0, "")
+        // What ore sells for is counted as the plot's takings, once.
+        for s in mut g.grid.mines.sections { s.goods.push(ic_energy.Goods { item: "minecraft:raw_iron", count: 20 }) }
+        assert g.open(1, View { area: .Energy, kind: PLOT, id: 0, anchored: false })
+        let (day, had) = (g.trade.market.now / DAY, tt_money(g, 1))
+        let before = g.trade.market.took(places[0].till, day)
+        assert tt_click(mut g, 1, ic_energy.SELL_NOW, 0, 0, "").starts_with("Sold for") && tt_money(g, 1) > had
+        assert g.trade.market.took(places[0].till, day) - before == tt_money(g, 1) - had
+        g.grid.mines.give_up(0)
+        g.realty.land.end_lease(lot)
+        assert g.realty.land.deed_of(lot) is .None
+    }
+}
+
+test "both reactors run on their own fuel, light their whole range, and stand in the world" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        for (id, fuel, wrong, range) in [("gen_reactor", "reactor_fuel_assembly", "fusion_fuel_cell", 128i64), ("gen_fusion", "fusion_fuel_cell", "reactor_fuel_assembly", 192)] {
+            let g = Game.new()
+            // Put down as a player does it, with all of its blocks.
+            assert !g.place(ic_host.Event { x: 10, y: 64, z: 0, face: 1, ..st_event(1, 10, id) }) && g.work.gens.len() == 1
+            let at = g.work.gens[0].pos
+            for _i in 0..5 { g.tick() }
+            assert !g.work.grid_powered(0, at.offset(range - 2, 0, 0))
+            assert ic_work.gen_add_fuel(mut g.work.gens[0], g.work.t, ic_work.Stack.of(g.work.t.item(wrong), 1)) == 0
+            assert ic_work.gen_add_fuel(mut g.work.gens[0], g.work.t, ic_work.Stack.of(g.work.t.item(fuel), 1)) == 1 && g.work.gens[0].fuel == 144_000
+            for _i in 0..5 { g.tick() }
+            assert g.work.gens[0].running && g.work.gens[0].fuel < 144_000
+            assert g.work.grid_powered(0, at.offset(range - 2, 0, 0)) && !g.work.grid_powered(0, at.offset(range + 2, 0, 0))
+            // What its owner has researched: a fifth less fuel, half as far again. What is for the other one, or a stranger's, gives nothing.
+            let (key, stranger) = (g.trade.account(1), g.trade.account(2))
+            let (own, other) = if id == "gen_reactor" { ("e3", "e3b") } else { ("e3b", "e3") }
+            for (who, node) in [(key, other.clone()), (stranger, own.clone()), (stranger, "e4")] { g.trade.market.fact_add(who, "node_$node", 1) }
+            for _i in 0..45 { g.tick() }
+            assert !g.work.gens[0].saves && !g.work.grid_powered(0, at.offset(range + 2, 0, 0))
+            for node in [own.clone(), "e4"] { g.trade.market.fact_add(key, "node_$node", 1) }
+            for _i in 0..45 { g.tick() }
+            let left = g.work.gens[0].fuel
+            for _i in 0..100 { g.tick() }
+            std.test.assert_eq("fuel in 100 ticks", "${left - g.work.gens[0].fuel}", "80")
+            assert g.work.grid_powered(0, at.offset(range * 3 / 2 - 2, 0, 0)) && !g.work.grid_powered(0, at.offset(range * 3 / 2 + 2, 0, 0))
+            let .Some(c) = g.work.cell_at(0, at) else { assert false; return }
+            let body = ic_work.cells(g.work.t.machines[g.work.t.machine(id).to_u64()], at, g.work.place_of(c).face)
+            assert body.len() > 8
+            for p in body { assert g.work.look(0, p) is .Some(_) }
+            // One that nobody put down goes by the research of whoever has the land.
+            let bare = Game.new()
+            let who = bare.trade.account(1)
+            let _ = bare.work.put(ic_work.Place { kind: bare.work.t.machine(id), pos: ic_work.Pos.new(10, 64, 0), face: 0, dim: 0 })
+            bare.work.claims.push(ic_work.Claim { key: "7", owner: "p:$who", holder: "p:$who", x0: 0, z0: -10, x1: 30, z1: 10, name: "Plot 7" })
+            for node in [own.clone(), "e4"] { bare.trade.market.fact_add(who, "node_$node", 1) }
+            know_reactors(mut bare)
+            assert bare.work.gens[0].saves && bare.work.gens[0].far
+            bare.work.claims = []
+            know_reactors(mut bare)
+            assert !bare.work.gens[0].saves && !bare.work.gens[0].far
+        }
+    }
+}
+
+test "services set up what a player carries and grease it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = Game.new()
+        let key = g.trade.account(1)
+        g.trade.market.pay(key, 50_000, "Test", 0)
+        // A floor to stand on, of blocks the game knows as firm.
+        marrow.sim_register_block_state(sim, 1, "minecraft:stone", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+        for x in -20i32..20 { for z in -20i32..20 { marrow.WorldWrite.set_block(0, x, 63, z, 1) } }
+        let cheap = g.trade.meta_of("manual_mill", ic_host.Marks { paid: 777 })
+        assert ic_host.set_player_stack_meta(1, 0, g.work.t.items.hashes[g.work.t.item("manual_mill").to_u64()], 1, cheap)
+        assert g.open(1, View { area: .Energy, kind: SERVICES, anchored: false }) && gt_seen(g, 1).title == "Services"
+        let money = tt_money(g, 1)
+        assert tt_click(mut g, 1, DO_CALL, 0, 0, "") == "You are healthy. No charge."
+        assert tt_click(mut g, 1, DO_INSTALL, 0, 0, "").starts_with("Installed 1 machines") && tt_money(g, 1) == money - MACHINE_FEE
+        assert g.trade.stamps.len() == 1 && g.trade.stamps[0].paid == 777
+        g.tick()
+        assert tt_click(mut g, 1, DO_INSTALL, 0, 0, "").starts_with("You are not carrying")
+        assert tt_click(mut g, 1, DO_SERVICE, 1, 0, "").starts_with("Serviced 1 machines") && g.work.machines[0].serviced_until > g.work.time
+        assert tt_click(mut g, 1, DO_SERVICE, 0, 0, "").starts_with("No machine of yours")
+        // Poison calls for the doctor at full health too; what does good does not.
+        marrow.sim_set_player_effects(sim, 1, [marrow.ActiveEffect { effect_hash: content.canonical_parse_hash("minecraft:speed"), amplifier: 0, duration_ticks: 200 }])
+        assert tt_click(mut g, 1, DO_CALL, 0, 0, "") == "You are healthy. No charge."
+        marrow.sim_set_player_effects(sim, 1, [marrow.ActiveEffect { effect_hash: content.canonical_parse_hash("minecraft:poison"), amplifier: 0, duration_ticks: 200 }])
+        let before = tt_money(g, 1)
+        assert tt_click(mut g, 1, DO_CALL, 0, 0, "") == "Patched up." && tt_money(g, 1) == before - CALL_FEE
+    }
+}
+
+fn en_plant(g: Game, key: str) -> u64 { g.grid.energy.t.sites.find_index({ s => s.key == key }) ?? 9999 }
+
+fn en_go(player: u32, at: ic_work.Pos) needs { marrow.WorldWrite } {
+    assert marrow.WorldWrite.player_teleport(player, 0, marrow.Vec3d { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 1.5 }, 90.0, 0.0)
+}
+
+/// A lamp of the country without a battery of its own, and its chunk.
+fn en_lamp(mut g: Game, nation: str) -> Option<ic_work.Pos> {
+    let list: Vec<ic_work.Pos> = []
+    for cx in -600i32..600 {
+        for cz in -600i32..600 {
+            if !g.grid.lamps.any(cx, cz) || g.realty.map.nation(cx.to_i64() * 16 + 8, cz.to_i64() * 16 + 8) != nation { continue }
+            g.grid.lamps.of(cx, cz, mut list)
+            for at in list { if !ic_work.emergency(g.work, at) { return .Some(at) } }
+        }
+    }
+    .None
+}
+
+test "every lamp of the towns comes out with its chunk" {
+    provide { std.sys.SystemFs } {
+        let l = en_game().grid.lamps
+        let (chunks, count, most) = (0u64, 0u64, 0u64)
+        let out: Vec<ic_work.Pos> = []
+        for cx in -780i32..780 {
+            for cz in -970i32..780 {
+                if !l.any(cx, cz) { continue }
+                l.of(cx, cz, mut out)
+                for at in out { assert at.x >> 4 == cx.to_i64() && at.z >> 4 == cz.to_i64() && at.y >= -64 && at.y < 320 }
+                chunks += 1
+                count += out.len()
+                most = std.num.max(most, out.len())
+            }
+        }
+        assert chunks == 14380 && count == 156446 && most == 106
+        assert !ic_energy.Lamps.load([1u8, 2, 3]).any(0, 0)
+    }
+}
+
+/// So many other chunks with town lamps.
+fn en_lamp_chunks(g: Game, but: (i32, i32), most: u64) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for cx in -600i32..600 {
+        for cz in -600i32..600 {
+            if out.len() == most { return out }
+            if (cx, cz) != but && g.grid.lamps.any(cx, cz) { out.push((cx, cz)) }
+        }
+    }
+    out
+}
+
+test "a town's lamps burn while a plant feeds the country, go out with it, and come back" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_game()
+        g.tick()
+        assert g.grid.ready && g.grid.energy.plants.len() == 18 && g.work.subs.len() == 77
+        let .Some(at) = en_lamp(mut g, "ostrand") else {
+            assert false
+            return
+        }
+        let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+        // The lamps of a chunk are looked at when it loads, whatever loads with it.
+        marrow.sim_set_chunk_loaded(sim, 0, x >> 4, z >> 4, true)
+        marrow.WorldWrite.set_block(0, x, y, z, 9101)
+        g.chunk_stands(x >> 4, z >> 4)
+        let others = en_lamp_chunks(g, (x >> 4, z >> 4), 70)
+        for (cx, cz) in others {
+            marrow.sim_set_chunk_loaded(sim, 0, cx, cz, true)
+            g.chunk_stands(cx, cz)
+        }
+        for _i in 0..100 { g.tick() }
+        assert marrow.WorldRead.get_block(0, x, y, z) == 9102 && g.grid.lamped.len() == 71 && g.grid.fresh.is_empty()
+        // All others leave: the next round strikes them off.
+        for (cx, cz) in others { marrow.sim_set_chunk_loaded(sim, 0, cx, cz, false) }
+        // A blast five blocks from a substation cuts its town off, one ten blocks away does not.
+        let sub = g.work.subs[0].at.pos
+        plant_shaken(mut g, 0, sub.x.to_f64() + 10.5, sub.y.to_f64(), sub.z.to_f64() + 0.5, 4.0)
+        assert g.work.subs[0].until == 0
+        plant_shaken(mut g, 0, sub.x.to_f64() + 5.5, sub.y.to_f64(), sub.z.to_f64() + 0.5, 1.0)
+        assert g.work.subs[0].until > 0
+        g.work.subs[0].until = 0
+        for p in 0..18 { if g.grid.energy.t.sites[p].nation == "ostrand" { en_blast(mut g, g.grid.energy.t.sites[p].middle) } }
+        assert !g.grid.energy.nation_has_power("ostrand")
+        for _i in 0..100 { g.tick() }
+        assert marrow.WorldRead.get_block(0, x, y, z) == 9101 && g.grid.lamped == [(x >> 4, z >> 4)]
+        // On land whose own generators carry it the lamp burns all the same, until more is drawn than they give.
+        g.work.claims = [ic_work.Claim { key: "LOT:1", owner: "p:1", holder: "p:1", x0: at.x - 4, z0: at.z - 4, x1: at.x + 4, z1: at.z + 4 }]
+        for (demand, state) in [(5i64, 9102u32), (61, 9101)] {
+            g.work.grids = [ic_work.OwnGrid { lands: [0], supply: 60, demand: demand }]
+            grid_chunk(mut g, x >> 4, z >> 4)
+            assert marrow.WorldRead.get_block(0, x, y, z) == state
+        }
+        g.work.claims = []
+        g.work.grids = []
+        g.grid.energy.repair_step(g.trade.market.now + ic_energy.REPAIR_TICKS)
+        for _i in 0..100 { g.tick() }
+        assert marrow.WorldRead.get_block(0, x, y, z) == 9102
+    }
+}
+
+fn en_blast(mut g: Game, at: ic_work.Pos) { plant_shaken(mut g, 0, at.x.to_f64(), at.y.to_f64(), at.z.to_f64(), 4.0) }
+
+test "rock that a rocket or TNT blows out of a mine grows back, and TNT cuts a substation and stops a plant" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, 9201, "minecraft:stone", true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_mines()
+        g.tick()
+        g.combat.towns = []
+        let m = g.grid.mines.t.mines[0].middle
+        let (x, y, z) = (m.x.to_i32(), m.y.to_i32() - 1, m.z.to_i32())
+        marrow.sim_set_chunk_loaded(sim, 0, x >> 4, z >> 4, true)
+        for i in 0i32..2 { marrow.WorldWrite.set_block(0, x + i, y, z, 9201) }
+        g.combat.rubble.push(Rubble { dim: 0, at: [x.to_i64(), y.to_i64(), z.to_i64()], state: 9201, drops: false, by: 1 })
+        towns_fall(mut g)
+        assert ic_host.get_block(0, x, y, z) == 0 && g.grid.regrow.cells.len() == 1
+        marrow.sim_begin_explosion(sim, [(x + 1, y, z)], [])
+        g.blown_up(0, ic_fight.vec3(x.to_f64(), y.to_f64(), z.to_f64()), 4.0)
+        let (gone, _) = marrow.sim_end_explosion(sim)
+        assert gone.len() == 1 && g.grid.regrow.cells.len() == 2
+        // A warehouse stays whole.
+        g.combat.keeps = [(ic_site.Area { x0: m.x, z0: m.z, x1: m.x + 1, z1: m.z }, m.y - 1)]
+        marrow.sim_begin_explosion(sim, [(x + 1, y, z)], [])
+        g.blown_up(0, ic_fight.vec3(x.to_f64(), y.to_f64(), z.to_f64()), 4.0)
+        let (kept, _) = marrow.sim_end_explosion(sim)
+        assert kept.is_empty() && g.grid.regrow.cells.len() == 2
+        let sub = g.work.subs[0].at.pos
+        g.blown_up(0, ic_fight.vec3(sub.x.to_f64() + 3.5, sub.y.to_f64(), sub.z.to_f64()), 4.0)
+        assert g.work.subs[0].until > 0
+        let p = en_plant(g, "coal@ostrand")
+        let hall = g.grid.energy.t.sites[p].middle
+        g.blown_up(0, ic_fight.vec3(hall.x.to_f64(), hall.y.to_f64(), hall.z.to_f64()), 4.0)
+        assert g.grid.energy.plants[p].state != .Running
+    }
+}
+
+test "whoever cuts a town's power at its panel is wanted, and it is in the papers" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_game()
+        g.tick()
+        let panel = g.work.subs[0].at.pos
+        let me = g.trade.account(1)
+        en_go(1, panel)
+        assert ic_work.sabotage_start(mut g.work, "1", 0).starts_with("Sabotaging")
+        for _i in 0..70 { g.tick() }
+        assert g.work.subs[0].until == 0 && g.lands.realm.stars(me) == 0
+        for _i in 0..20 { g.tick() }
+        assert g.work.subs[0].until > 0 && g.lands.realm.stars(me) == 2
+        assert g.trade.market.news.stories.any({ s => s.kind == "crime" && s.headline == "Substation sabotaged: blackout" && s.x == panel.x })
+    }
+}
+
+test "the clerk of a plant buys parts, pays, and tells who is near" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_game()
+        for _i in 0..45 { g.tick() }
+        let p = en_plant(g, "coal@ostrand")
+        // Every plant has one clerk of its own among the people of the map, and a second one nowhere.
+        let served: Vec<u64> = []
+        let row: u64 = 99999
+        for i in 0..g.folk.people.t.towns.rows.len() {
+            let man = g.folk.people.t.towns.rows[i]
+            if man.company != PLANT_DESK { continue }
+            let mine = g.grid.energy.plant_near(man.at.x.to_i64(), man.at.z.to_i64(), CREW_BLOCKS) ?? 999
+            assert mine < 999 && !served.contains(mine)
+            served.push(mine)
+            if mine == p { row = i }
+        }
+        assert served.len() == g.grid.energy.t.sites.len()
+        let stand = g.folk.people.t.towns.rows[row].at
+        let at = ic_work.Pos.new(stand.x.to_i64(), stand.y.to_i64(), stand.z.to_i64())
+        // People appear on loaded ground, as beings the game knows.
+        marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), content.id_hash("indcomplex", "industrial_npc"), 1)
+        marrow.sim_register_block_state(sim, STONE, "minecraft:stone", true, 0, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+        marrow.sim_set_chunks_loaded(sim, 0, (at.x >> 4).to_i32() - 3, (at.z >> 4).to_i32() - 3, (at.x >> 4).to_i32() + 3, (at.z >> 4).to_i32() + 3, true)
+        for x in -4..5i32 { for z in -4..5i32 { ic_host.set_block(0, at.x.to_i32() + x, at.y.to_i32() - 1, at.z.to_i32() + z, STONE) } }
+        en_go(1, at)
+        // People only move while the world's clock runs.
+        pt_run(sim, mut g, 45)
+        let staff = Area.People.number()
+        let clerk = g.folk.cast.members.find_index({ m => m.area == staff && m.key == row }) ?? 9999
+        let a = pt_actor(g, g.folk.cast.members[clerk].id)
+        assert std.f64.abs(a.x - at.x.to_f64() - 0.5) < 1.0 && std.f64.abs(a.z - at.z.to_f64() - 0.5) < 1.0
+        assert std.f64.abs(a.y - at.y.to_f64()) < 1.0
+        assert pt_click(mut g, 1, a.x, a.y, a.z)
+        assert gt_seen(g, 1).title == "Power Plants"
+        g.grid.energy.orders = []
+        let money = tt_money(g, 1)
+        gt_give(g, 1, 0, "steam_blade_set_m", 2)
+        let _ = gt_do(mut g, 1, ic_ui.VERB_TAB, 0, 0)
+        let (slot, count) = tt_button(gt_seen(g, 1), ic_energy.SELL_STACK)
+        assert slot == 0 && count == 2 && tt_click(mut g, 1, ic_energy.SELL_STACK, slot, count, "").starts_with("Paid ")
+        assert tt_money(g, 1) > money + 500 && tt_count(g, 1, "steam_blade_set_m") == 0
+        en_blast(mut g, at)
+        for _i in 0..25 { g.tick() }
+        assert gt_chat_has(sim, "shut down safely")
+        // Away from the plant its people are gone.
+        gt_move(1, 0, 0.5)
+        pt_run(sim, mut g, 45)
+        assert !g.folk.cast.members.any({ m => m.area == staff && m.key == row })
+    }
+}
+
+test "town power is ordered for a lot of one's own and paid by the day" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_game()
+        for _i in 0..45 { g.tick() }
+        gt_move(1, 0, 11.5)
+        assert g.use_block(ic_host.Event { x: 12, z: 6, ..st_event(1, 12, "for_sale_sign") })
+        let (lot, price) = tt_button(gt_seen(g, 1), ic_site.LAND_BUY)
+        let _ = tt_click(mut g, 1, ic_site.LAND_BUY, lot, price, "")
+        for _i in 0..110 { g.tick() }
+        assert g.work.claims.len() == 1 && g.work.accts.len() == 1 && ic_work.town_powered(g.work, 0, ic_work.Pos.new(15, 65, 0))
+        assert g.open(1, View { area: .Energy, kind: TOWN_POWER, anchored: false }) && gt_seen(g, 1).title == "Town power"
+        let money = tt_money(g, 1)
+        g.work.accts[0].free_until = 0
+        assert !ic_work.town_powered(g.work, 0, ic_work.Pos.new(15, 65, 0))
+        assert tt_click(mut g, 1, ic_energy.SUBSCRIBE, 0, 1, "").contains(" a day from your bank")
+        assert tt_money(g, 1) == money - ic_work.claim_fee(g.work.claims[0]) && ic_work.town_powered(g.work, 0, ic_work.Pos.new(15, 65, 0))
+        // Generators of its own light it when the town does not, and the page says so.
+        g.work.accts[0].paid_until = 0
+        g.work.grids.push(ic_work.OwnGrid { lands: [0], supply: 60, demand: 5 })
+        assert g.open(1, View { area: .Energy, kind: TOWN_POWER, anchored: false }) && gt_seen(g, 1).value(g.work.claims[0].name) == "On, own generators"
+    }
+}
+
+/// Fuel gets dearer with a war, and the papers write of it once.
+test "a war moves the price of fuel, and it is in the news" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_game()
+        fuel_news(mut g)
+        assert !g.trade.market.news.stories.any({ s => s.headline.starts_with("Fuel ") })
+        let calm = ic_work.barrel_price(g.work, 2)
+        let shop = g.trade.market.markup("ridgeway_fuel", "fuel_barrel", 0)
+        let ostrand = g.trade.market.co_index("ostrand").to_u64()
+        let low: i64 = 0
+        while g.trade.market.buy_factor(ostrand, "explosive_charge", low) > 1.02 { low += 1 }
+        let pays = g.trade.market.buy_factor(ostrand, "explosive_charge", low)
+        // One war is a tenth: dearer, and too little for the papers.
+        g.lands.realm.war_a = "ostrand"
+        g.lands.realm.war_b = "valemont"
+        fuel_news(mut g)
+        assert g.lands.realm.wars() == 1 && ic_work.barrel_price(g.work, 2) > calm
+        assert std.f64.abs(g.trade.market.markup("ridgeway_fuel", "fuel_barrel", 0) / shop - 1.1) < 0.000001
+        assert g.trade.market.buy_factor(ostrand, "explosive_charge", low) > pays
+        assert !g.trade.market.news.stories.any({ s => s.headline.starts_with("Fuel ") })
+        // What the price was half an hour ago: a move that size is news.
+        g.work.oil.fuel_last_price = 40.0
+        fuel_news(mut g)
+        fuel_news(mut g)
+        assert g.trade.market.news.stories.count({ s => s.kind == "oil" && s.headline.starts_with("Fuel jumps to ") }) == 1
+        // Peace: the shops are back where they were.
+        g.lands.realm.war_a = ""
+        g.lands.realm.war_b = ""
+        fuel_news(mut g)
+        assert g.trade.market.markup("ridgeway_fuel", "fuel_barrel", 0) == shop && g.trade.market.buy_factor(ostrand, "explosive_charge", low) == pays
+    }
+}
+
+/// Packs, robots and tools of a mine cost what the shops ask the one who buys.
+test "a mine shops where its buyer is known, dearer with a port closed and cheaper with a satellite" {
+    let sim = en_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = en_mines()
+        for _i in 0..45 { g.tick() }
+        let key = g.trade.account(1)
+        let calm: i64 = 1
+        while g.trade.market.fee_factor(ic_market.Desk {}, calm) > 1.11 { calm += 1 }
+        let closed: i64 = 1
+        while closed < 2000 && g.trade.market.fee_factor(ic_market.Desk {}, closed) < 1.2 { closed += 1 }
+        assert closed < 2000
+        for day in [calm, closed] {
+            g.trade.market.now = day * 24000
+            let extra: f64 = if day == closed { 0.15 } else { 0.0 }
+            for item in [ic_energy.PACK, ic_energy.ROBOT, ic_energy.JACKHAMMER] {
+                // By hand: the cheapest of all who send things, and of those this player has met.
+                let any: i64 = 0
+                let met: i64 = 0
+                let bare: i64 = 0
+                for c in g.trade.market.p.suppliers.clone() {
+                    let id = g.trade.market.p.co_id[c].clone()
+                    let unit = g.trade.market.unit(id, item, day, 1)
+                    if unit <= 0 || g.trade.market.p.in_person[c] { continue }
+                    let price = std.f64.round(unit.to_f64() * (1.1 + extra)).to_i64()
+                    if any == 0 || price < any { any = price }
+                    if g.trade.market.knows(key, id) && (met == 0 || price < met) {
+                        met = price
+                        bare = std.f64.round(unit.to_f64() * (1.0 + extra)).to_i64()
+                    }
+                }
+                let right = if met > 0 { met } else { any }
+                assert any > 0 && mine_price(mut g, key, false, item) == right
+                if met > 0 { assert mine_price(mut g, key, true, item) == bare }
+            }
+        }
+        // Who has met everybody pays the least anybody asks, and what nobody sells costs a quarter over its worth.
+        for c in g.trade.market.p.suppliers.clone() { g.trade.market.meet(key, g.trade.market.p.co_id[c].clone()) }
+        let least = g.trade.market.delivered(ic_energy.PACK, closed)
+        assert mine_price(mut g, key, false, ic_energy.PACK) == least
+        // On a plot the satellite counts for its owner while they are here.
+        g.grid.mines.owned(0, "p:$key", key)
+        mine_shop(mut g, 0, key)
+        let dear = g.grid.mines.plots[0].shop
+        g.combat.rules.perk_add(key, "comms")
+        mine_shop(mut g, 0, key)
+        assert dear.pack == least && g.grid.mines.plots[0].shop.pack < dear.pack && g.grid.mines.plots[0].shop.robot < dear.robot
+        let _ = g.trade.accounts.remove(1)
+        mine_shop(mut g, 0, key)
+        assert g.grid.mines.plots[0].shop == dear && mine_buyer(g.trade, "p:$key", 0) == key
+    }
+}

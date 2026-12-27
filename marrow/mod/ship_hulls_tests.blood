@@ -1,0 +1,121 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+test "only hull plates mend a ship, and the last hit blows it up and leaves plates" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(60, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Garage.new()
+        let scene = ic_scene.Scene.new()
+        let i = g.add(g.m.t.profile_id("patrol_boat"), 0, 20.5, 64.0, 0.5, 0.0)
+        let .Some(who) = ic_host.rider(1) else { assert false; return }
+        let r = ic_host.Rider { creative: false, ..who }
+        let whole = g.m.v[i].health
+        g.hurt_ship(mut scene, i, whole * 0.4, 0)
+        assert g.m.len() == 1 && (g.m.v[i].health - whole * 0.6).abs() < 0.001
+        assert ic_host.set_player_stack_meta(1, 0, our("steel_plate"), 1, 0) && ic_host.set_player_stack_meta(1, 1, our("hull_plate"), 3, 0)
+        assert !g.mend(i, r, our("steel_plate"), 100) && g.mend(i, r, our("hull_plate"), 100)
+        assert (g.m.v[i].health - whole * 0.85).abs() < 0.001 && ic_host.player_stack_get(1, 1).count == 2
+        assert g.mend(i, r, our("hull_plate"), 100) && g.m.v[i].health == whole && !g.mend(i, r, our("hull_plate"), 100)
+        assert ic_host.player_stack_get(1, 0).count == 1 && ic_host.player_stack_get(1, 1).count == 1
+        g.hurt_ship(mut scene, i, whole, 0)
+        assert g.m.len() == 0
+    }
+}
+
+test "a freighter shows as many containers as its hold is full" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(60, MT_STONE)
+        let g = Garage.new()
+        let i = g.add(g.m.t.profile_id(FREIGHTER), 0, 20.5, 64.0, 0.5, 0.0)
+        assert g.m.v[i].extra.cargo.len() == 54
+        for (used, seen) in [(1u64, 1u8), (6, 1), (7, 2), (18, 3), (54, 4), (0, 0)] {
+            for k in 0..54u64 { g.m.v[i].extra.cargo[k] = if k < used { ic_move.CargoStack { item: our("gear"), count: 1 } } else { ic_move.CargoStack {} } }
+            g.m.v[i].look = 9
+            g.stands[i].drawn = true
+            g.show_load(i)
+            assert g.m.v[i].look == seen && !g.stands[i].drawn
+            assert prop_of(g.m, i, 1).look == seen.to_u32()
+        }
+        // The same again is not sent again.
+        g.stands[i].drawn = true
+        g.show_load(i)
+        assert g.stands[i].drawn
+    }
+}
+
+test "a program card that floats up from a sunk ship still says what it is" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let g = lt_game()
+        let .Some(card) = g.work.write_card(ic_work.Program { kind: 0, name: "Pin", text: "G21\nM30" }) else { assert false; return }
+        let i = g.garage.add(g.garage.m.t.profile_id("patrol_boat"), 0, 20.5, 64.0, 0.5, 0.0)
+        g.garage.m.v[i].extra.cargo = [ic_move.CargoStack { item: our("program_card"), count: 1, wear: card.wear }]
+        g.garage.hurt_ship(mut g.scene, i, 100000.0, 0)
+        g.tick()
+        assert g.garage.m.len() == 0 && lying_lines(sim) == ["Lathe program, 2 lines", "Right-click to edit. Put it in a desktop CNC machine to run it."]
+    }
+}
+
+test "a ship is its owner's: a stranger gets no wheel, no hold and nothing into the bag, a colleague does" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(60, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let g = Game.new()
+        let owner: u64 = 777
+        let b = g.garage.add(g.garage.m.t.profile_id("patrol_boat"), 0, -3.5, 64.0, -6.5, 0.0)
+        for _k in 0..12 { g.tick() }
+        let .Some(r) = ic_host.rider(1) else { assert false; return }
+        let click = mt_use(0, g.garage.stands[b].entity, .None)
+        let sneak = ic_host.Event { flags: SNEAKING_USE, ..click }
+        // Of an old save, and nobody's.
+        assert !g.ship_click(click)
+        g.garage.m.v[b].extra.owner = owner
+        assert move_item(mut g, click) && g.garage.m.v[b].extra.passengers.len() == 0 && kt_bar(sim, "You are not on the crew.")
+        assert g.ship_click(sneak)
+        // Behind one of the crew a stranger may ride, but not move up to the wheel.
+        g.garage.m.v[b].extra.passengers = [owner, r.key]
+        assert !g.ship_click(click) && g.ship_click(sneak)
+        g.guard_wheels()
+        assert g.garage.m.v[b].extra.passengers.len() == 2
+        g.garage.m.v[b].extra.passengers = [r.key]
+        g.guard_wheels()
+        assert g.garage.m.v[b].extra.passengers.len() == 0
+        // Two companies of one group.
+        for (id, who) in [("acme", owner), ("bolt", r.key)] {
+            g.trade.market.biz.list.push(ic_market.Biz { id: id.clone(), name: "Acme", color: 0, parent: "top", members: [ic_market.Member { u: who, name: "Ann", role: ic_market.OWNER }] })
+        }
+        assert g.ship_open_to(b, r.key) && !g.ship_open_to(b, 5)
+        g.trade.market.biz.list[1].parent = ""
+        assert !g.ship_open_to(b, r.key)
+        g.garage.m.v[b].extra.owner = r.key
+        let _ = move_item(mut g, sneak)
+        assert g.garage.m.len() == 1 && ic_host.player_stack_get(1, 0).count == 0
+        let _ = move_item(mut g, click)
+        assert g.garage.m.v[b].extra.passengers.len() == 1
+        g.guard_wheels()
+        assert g.garage.m.v[b].extra.passengers.len() == 1
+    }
+}
+
+test "whoever puts a boat on the water owns it" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(60, MT_WATER)
+        mt_vitals(sim, 0, 20.0)
+        let g = Garage.new()
+        let scene = ic_scene.Scene.new()
+        let boat = g.items[g.m.t.profile_id("patrol_boat").to_u64()]
+        assert ic_host.set_player_stack_meta(1, 0, boat, 1, 0)
+        assert g.used(mut scene, mt_use(boat, 0, .Some((-10.5, 64.0, -10.5))), 100).0
+        let .Some(r) = ic_host.rider(1) else { assert false; return }
+        assert g.m.len() == 1 && g.m.v[0].extra.owner == r.key
+    }
+}

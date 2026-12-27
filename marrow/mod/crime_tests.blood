@@ -1,0 +1,405 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A tick as the game runs it: the blows land after it.
+fn kt_tick(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.tick()
+    for b in g.desk.blows_due() { b.land() }
+}
+
+fn kt_death(player: u32, x: f64, kind: str) -> marrow.PlayerDeathEvent {
+    marrow.PlayerDeathEvent { player_id: player, dim: 0, pos: marrow.Vec3d { x: x, y: 64.0, z: 0.5 }, damage_type_hash: marrow.damage_type_hash(kind),
+        attacker: ai.ENTITY_NULL, direct: ai.ENTITY_NULL, is_direct: false, is_projectile: false, keep_inventory: false }
+}
+
+fn kt_hit(player: u32, by: u32, natural: bool) -> ic_host.HitInfo {
+    ic_host.HitInfo { target: 0, player: player, weapon: 0, amount: 4.0, direct: true, projectile: false, by: by, natural: natural }
+}
+
+/// What everybody reads when player 1 dies, where the game would say `game`.
+fn kt_line(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, g: Game, kind: str, by: u64, game: str) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    marrow.sim_set_death_event_text(sim, game, "", "")
+    death_line(g, marrow.PlayerDeathEvent { attacker: ai.EntityId { bits: by }, ..kt_death(1, 0.0, kind) })
+    marrow.sim_death_event_text(sim, marrow.DEATH_TEXT_PLAIN) ?? ""
+}
+
+test "the line about a death says who shot somebody and with what" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_player_name(sim, 1, "Bob")
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let ann = ic_host.player_body(2)
+        marrow.sim_set_entity_display_name(sim, ai.EntityId { bits: ann }, "Ann")
+        assert kt_line(sim, g, "indcomplex:bullet", ann, "Bob was shot by Ann") == "Bob was shot by Ann"
+        let sword = g.work.t.items.id("steel_sword")
+        marrow.sim_set_entity_item(sim, ai.EntityId { bits: ann }, marrow.ENTITY_HAND_MAIN, marrow.StackHandle { key: resource.key_from_bits(g.work.t.items.hashes[sword.to_u64()]), amount: 1, aux_val: 0 })
+        assert kt_line(sim, g, "indcomplex:bullet", ann, "Bob was shot by Ann") == "Bob was shot by Ann using ${g.work.t.items.name(sword)}"
+        // the name somebody gave a weapon stays, and so does what the game says of other deaths
+        assert kt_line(sim, g, "indcomplex:bullet", ann, "Bob was shot by Ann using Old Bess") == "Bob was shot by Ann using Old Bess"
+        assert kt_line(sim, g, "minecraft:mob_attack", ann, "Bob was slain by Ann") == "Bob was slain by Ann" && kt_line(sim, g, "minecraft:fall", 0, "Bob fell") == "Bob fell"
+        assert kt_line(sim, g, "indcomplex:bullet", 0, "%1$$s was shot by %2$$s") == "Bob was shot"
+        g.desk.blows.push(Blow { player: 1, kind: "minecraft:mob_attack", amount: 1.0, from: .Police, who: "Police Officer" })
+        let _ = g.desk.blows_due()
+        assert kt_line(sim, g, "minecraft:mob_attack", 0, "%1$$s was slain by %2$$s") == "Bob was slain by Police Officer"
+    }
+}
+
+test "who dies at the hands of a nation's people loses standing, and comes back with a Tablet, clean and protected" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        let _ = g.lands.realm.set_standing(me, "ostrand", 0)
+        let _ = g.lands.realm.raise_stars(me, 3, 0)
+        assert tt_count(g, 1, "tablet") == 1
+        // a fall in the tick of a blow is still a fall
+        g.desk.blows.push(Blow { player: 1, kind: "indcomplex:bullet", amount: 1.0, from: .Nation { id: "ostrand" } })
+        let _ = g.desk.blows_due()
+        crime_death(mut g, kt_death(1, 2000.0, "minecraft:fall"))
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == 0 && tt_count(g, 1, "tablet") == 0
+        // in the spawn town nothing is lost
+        crime_death(mut g, kt_death(1, 0.0, "indcomplex:bullet"))
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == 0
+        crime_death(mut g, kt_death(1, 2000.0, "indcomplex:bullet"))
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == -8 && gt_chat_has(sim, "[Standing] Ostrand Union soldiers killed you. Your standing with them drops by 8.")
+        crime_rose(mut g, 1)
+        assert g.lands.realm.stars(me) == 0 && tt_count(g, 1, "tablet") == 1
+        assert gt_chat_has(sim, "[Tablet] Your Tablet is back in your inventory.") && gt_chat_has(sim, "[Respawn] You are off the radar for 15 seconds.")
+        crime_rose(mut g, 1)
+        assert tt_count(g, 1, "tablet") == 1
+        // guards and monsters do nothing to them; falls and other players do
+        assert hit_spared(mut g, kt_hit(1, 0, false)) && !hit_spared(mut g, kt_hit(1, 0, true)) && !hit_spared(mut g, kt_hit(1, 2, false)) && !hit_spared(mut g, kt_hit(2, 0, false))
+        for _i in 0..290 { kt_tick(mut g) }
+        assert hit_spared(mut g, kt_hit(1, 0, false)) && !gt_chat_has(sim, "Respawn protection over.")
+        for _i in 0..20 { kt_tick(mut g) }
+        assert !hit_spared(mut g, kt_hit(1, 0, false)) && gt_chat_has(sim, "Respawn protection over.")
+        // hitting somebody ends it at once
+        crime_rose(mut g, 1)
+        assert !hit_spared(mut g, kt_hit(0, 1, false)) && !hit_spared(mut g, kt_hit(1, 0, false))
+        // who comes in without a Tablet gets one
+        assert take_stack(1, tt_slot(g, 1, "tablet").to_u64(), 1)
+        g.leave(1)
+        for _i in 0..59 { kt_tick(mut g) }
+        assert tt_count(g, 1, "tablet") == 0
+        for _i in 0..25 { kt_tick(mut g) }
+        assert tt_count(g, 1, "tablet") == 1
+    }
+}
+
+test "/spawn takes a player who stands still to the plaza, and /back returns them" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _i in 0..5 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        assert g.command(1, "back", 0) == .Some("Nowhere to go back to: use /spawn first.")
+        assert g.command(1, "spawn", 0) == .Some("") && gt_chat_has(sim, "Travelling in 5 s. Stand still...")
+        travel_harmed(mut g, 1)
+        assert gt_chat_has(sim, "Travel cancelled: you took damage.")
+        assert g.command(1, "spawn", 0) == .Some("")
+        for _i in 0..99 { kt_tick(mut g) }
+        assert (ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)).1 == GT_X.to_f64() + 0.5
+        // the plaza is not loaded yet: they wait for it, and it is held for them
+        for _i in 0..50 { kt_tick(mut g) }
+        assert gt_chat_has(sim, "Welcome to the Industrial Exchange.") && gt_chat_has(sim, "Travelling to 0 10 ...")
+        marrow.sim_set_chunks_loaded(sim, 0, -2, -2, 2, 2, true)
+        for _i in 0..3 { kt_tick(mut g) }
+        // loaded, but nobody knows yet how high the ground is
+        assert (ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)).1 == GT_X.to_f64() + 0.5 && g.lands.realm.travel.calms.len() == 1
+        marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, 0, 10, 71)
+        for _i in 0..3 { kt_tick(mut g) }
+        let (_d, x, y, z, yaw) = ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)
+        assert x == 0.5 && y == 71.0 && z == 10.5 && yaw.abs() == 180.0 && g.lands.realm.travel.calms.len() == 0
+        assert (g.command(1, "spawn", 0) ?? "").starts_with("Fast travel cooling down: ")
+        let _ = g.lands.realm.raise_stars(me, 1, 0)
+        assert g.command(1, "back", 0) == .Some("Can't fast travel while wanted.")
+        g.lands.realm.clear_stars(me)
+        assert g.command(1, "back", 0) == .Some("")
+        for _i in 0..105 { kt_tick(mut g) }
+        assert (ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)).1 == GT_X.to_f64() + 0.5 && gt_chat_has(sim, "Back where you were: 2000, 64, 0")
+        // nobody travels after a step to the side
+        let _ = g.command(1, "back", 0)
+        assert g.lands.realm.travel.pending.len() == 0 && g.lands.realm.travel.calms.len() == 0
+    }
+}
+
+test "who logs out while the land loads arrives by /back on their return, a trip to the plaza is off" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _i in 0..5 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        for y in [70.0f64, ON_GROUND] {
+            let c = g.lands.realm.calm_move(g.lands.t, me, 0, 900.5, y, 900.5, 0.0, 0.0, g.lands.realm.now, false)
+            assert c.waiting && !ic_host.loaded(0, 900.5, 900.5)
+            travel_step(mut g, [1])
+            assert ic_host.loaded(0, 900.5, 900.5) && g.lands.realm.travel.calms.len() == 1
+            // gone: nobody asks for the land any more
+            for _i in 0..400 { marrow.sim_advance_frame(sim) }
+            travel_step(mut g, [])
+            assert !ic_host.loaded(0, 900.5, 900.5) && g.lands.realm.travel.calms.len() == (if y == ON_GROUND { 0u64 } else { 1u64 })
+            for _i in 0..3 { kt_tick(mut g) }
+            for _i in 0..400 { marrow.sim_advance_frame(sim) }
+            let (_d, x, h, _z, _yaw) = ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)
+            assert x == 900.5 && h == 70.0 && g.lands.realm.travel.calms.len() == 0
+        }
+    }
+}
+
+test "the officer at the front desk opens the page, and a guard at spawn arrests who was warned" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        let id = lt_station(mut g)
+        for _t in 0..45 { kt_tick(mut g) }
+        let desk = g.folk.cast.id_of(Area.Fight.number(), g.combat.police.cops[0].key) ?? 0
+        let .Some(v) = people_click(mut g, 1, 0, desk) else {
+            assert false
+            return
+        }
+        assert v.kind == REALM_FRONT_DESK && v.x == 22 && g.open(1, v) && gt_seen(g, 1).title == "Front Desk"
+        g.combat.police.cops[0].station = -1
+        assert people_click(mut g, 1, 0, desk) is .None
+        g.combat.police.cops[0].station = id
+        // nobody near: the thief gets away
+        let me = g.trade.account(1)
+        assert g.lands.realm.rule_thief_seen(g.lands.t, me, g.lands.realm.now)
+        for _t in 0..115 { kt_tick(mut g) }
+        assert gt_chat_has(sim, "[Security] You got away this time.") && g.lands.realm.jail_of(me) is .None && fx_heard(sim, "indcomplex:law_busted") == 0
+        let _ = wt_guard(mut g, 10, 10)
+        assert g.lands.realm.rule_thief_seen(g.lands.t, me, g.lands.realm.now + 400)
+        for _t in 0..520 { kt_tick(mut g) }
+        assert g.lands.realm.jail_of(me) is .Some(_) && gt_chat_has(sim, "BUSTED!") && fx_heard(sim, "indcomplex:law_busted") == 1
+    }
+}
+
+test "a stolen car costs a star and standing, a lock that holds calls the police, and they know a stolen car" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        for _t in 0..5 { kt_tick(mut g) }
+        g.lands.realm.sites = [ic_realm.Site { nation: "ostrand", capital: true, x: 0, y: 64, z: 0, name: "Test" }]
+        let me = g.trade.account(1)
+        let .Some(r) = ic_host.rider(1) else {
+            assert false
+            return
+        }
+        let car = g.garage.add(g.garage.m.t.profile_id("car_sedan"), 0, -3.5, 64.0, -5.5, 0.0)
+        // nobody breaks into a car before it stands in the world
+        for _t in 0..MIND_TICKS { kt_tick(mut g) }
+        assert g.garage.stands[car].entity != 0
+        let strict = ic_realm.policy_of(g.lands.t, "ostrand").police
+        let (stolen, held) = (0u64, 0u64)
+        for _k in 0..60 {
+            if stolen > 0 && held > 0 { break }
+            g.lands.realm.clear_stars(me)
+            g.garage.m.v[car].extra.passengers = []
+            g.garage.m.v[car].extra.locked = true
+            g.garage.m.v[car].extra.hot = false
+            g.garage.m.v[car].extra.alarm_until = 0
+            let now = g.garage.m.v[car].extra.clone()
+            g.garage.m.v[car].extra = ic_move.VehicleExtra { breaker: r.key, break_ticks: 0, break_x: r.x, break_y: r.y, break_z: r.z, break_hp: r.health, ..now }
+            let had = g.lands.realm.standing(g.lands.t, me, "ostrand")
+            kt_tick(mut g)
+            assert g.garage.strict == [(g.garage.m.v[car].uid, strict)]
+            let notes = fx_heard(sim, "minecraft:block.note_block.pling")
+            for _t in 0..80 { kt_tick(mut g) }
+            let heard = fx_heard(sim, "minecraft:block.note_block.pling") - notes
+            let after = g.lands.realm.standing(g.lands.t, me, "ostrand")
+            if g.garage.m.v[car].extra.hot {
+                stolen += 1
+                assert g.lands.realm.stars(me) == 1 && after == had - 4 && heard < 12
+            } else {
+                held += 1
+                assert g.lands.realm.stars(me) == 2 && after == had && heard >= 16
+            }
+        }
+        assert stolen > 0 && held > 0
+        // Driven past the police: they must be near and see it.
+        g.garage.m.v[car].extra.hot = false
+        g.garage.m.v[car].extra.passengers = []
+        g.lands.realm.clear_stars(me)
+        let _ = lt_station(mut g)
+        for _t in 0..45 { kt_tick(mut g) }
+        assert !g.combat.police.cops.is_empty() && !g.combat.police.cars.is_empty()
+        g.lands.realm.now = 20000
+        // the simulator tells nobody that they sit, so the seat is taken only now
+        g.garage.m.v[car].extra.hot = true
+        g.garage.m.v[car].extra.passengers = [r.key]
+        for (cars, x, y, known) in [(false, -3.5f64, 64.0f64, true), (false, -3.5f64, 40.0f64, false), (true, -3.5f64, 40.0f64, true), (true, -90.5f64, 64.0f64, false)] {
+            let kept = g.combat.police.cars.clone()
+            if !cars { g.combat.police.cars.clear() }
+            g.lands.realm.clear_stars(me)
+            g.garage.m.v[car].x = x
+            g.garage.m.v[car].y = y
+            car_thieves(mut g)
+            assert g.lands.realm.stars(me) == (if known { 3 } else { 0 })
+            g.combat.police.cars = kept
+        }
+        // Whoever drives an honest car is left alone.
+        g.garage.m.v[car].extra.hot = false
+        g.garage.m.v[car].x = -3.5
+        g.garage.m.v[car].y = 64.0
+        car_thieves(mut g)
+        assert g.lands.realm.stars(me) == 0
+    }
+}
+
+test "a sound goes out under the slider the original plays it under" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        ic_host.noise("indcomplex:law_cell_door", 0, -3.5, 64.0, -8.5, 1.0, 0.8)
+        ic_host.noise("indcomplex:law_busted", 0, -3.5, 64.0, -8.5, 1.0, 1.0, .Players)
+        ic_host.sound(ic_host.hash_of("indcomplex:gun_rifle"), 0, [-3.5, 64.0, -8.5], 1.0, 1.0)
+        for s in [ic_host.Slider.Hostile, .Neutral, .Ambient, .Records] { ic_host.sound(ic_host.hash_of("indcomplex:law_taser"), 0, [-3.5, 64.0, -8.5], 1.0, 1.4, s) }
+        let went = std.sync.Shared.with_mutex(sim, |mut st: marrow.SimState| -> Vec<u16> { st.sounds.map({ s => s.flags }) })
+        // Minecraft's own numbers of its sliders: blocks 4, players 7, hostile 5, neutral 6, ambient 8, records 2.
+        let want: Vec<u16> = []
+        for n in [4u8, 7, 7, 5, 6, 8, 2] { want.push(marrow.encode_client_sound_flags(n, false) ?? 0) }
+        assert went == want
+        for s in [ic_host.Slider.Players, .Hostile] { ic_host.sound_to(1, "indcomplex:law_taser", 1.0, 1.0, s) }
+        assert marrow.sim_player_sounds(sim).map({ s => s.flags }) == [marrow.encode_client_sound_flags(n, true) ?? 0 for n in [7u8, 5]]
+        // What the player's own game plays: a launch under blocks, the drone's mark and the webcast as the game's own screens do (0).
+        let bell = ic_host.hash_of("minecraft:block.note_block.bell")
+        let (space, drone) = (SpaceView.new(), DroneView.new())
+        for voice in [0u64, 9] { space.hear(.Sound { sound: bell, volume: 1.0, pitch: 1.0, dx: 0.0, dy: 0.0, dz: 0.0, voice: voice, stop: false }) }
+        ic_host.client_noise("indcomplex:spindle_loop", (0.5, 64.0, 0.5), 0.35, 1.0, .Blocks)
+        assert ic_host.my_voice(bell, 10, [0.5, 64.0, 0.5], 1.0, .Start, .Neutral)
+        drone.marked(0)
+        let catalog = ic_space.Catalog.new(space_table, { _item => 0 }, { item => item.clone() })
+        let cast = CastView.new()
+        cast.hear(st_flight(catalog, .Hop, .Cricket).film(), "Me", 0, true, 10.0)
+        cast.go(10.0, -1.0)
+        cast.sound(10.1)
+        let alone = std.sync.Shared.with_mutex(sim, |mut st: marrow.SimState| -> Vec<u8> { st.sounds.map({ s => marrow.sound_flags_source(s.flags) }) })
+        assert alone[went.len()..].to_vec() == [4u8, 4, 4, 6, 0, 0]
+    }
+}
+
+/// Whether player 1 read this above the hotbar.
+fn kt_bar(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, needle: str) -> bool {
+    for m in marrow.sim_player_messages(sim) { if m.player_id == 1 && m.kind == marrow.MSG_KIND_ACTIONBAR && m.text.contains(needle) { return true } }
+    false
+}
+
+/// How often a sound was played.
+fn kt_played(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str) -> u64 {
+    std.sync.Shared.with_mutex(sim, |mut st: marrow.SimState| -> u64 { st.sounds.filter({ s => s.sound_hash == content.canonical_parse_hash(name) }).len() })
+}
+
+/// All that was sent to player 1's screen about the law, as it comes out there.
+fn kt_heard(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<LawNews> {
+    let ch = ic_host.channel_hash(CH_LAW)
+    std.sync.Shared.with_mutex(sim, |mut st: marrow.SimState| -> Vec<LawNews> {
+        let out: Vec<LawNews> = []
+        for p in st.sent {
+            if p.channel != ch { continue }
+            if p.target is .Player { player_id } { if player_id == 1 { if law_unpack(p.payload) is .Some(n) { out.push(n) } } }
+        }
+        out
+    })
+}
+
+test "the server tells a screen of stars, a big story, an arrest and the sentence, and nothing while nothing changes" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        lt_ground(sim, 41)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        let _ = lt_station(mut g)
+        for _t in 0..85 { kt_tick(mut g) }
+        assert kt_heard(sim) == [.Stars { stars: 0, fade: 0, alarm: 0, rows: 0 }, .Jail { secs: 0, bail: 0 }]
+        let _ = g.lands.realm.raise_stars(g.trade.account(1), 2, 0)
+        for _t in 0..20 { kt_tick(mut g) }
+        let news = kt_heard(sim)
+        assert news.len() == 4 && news[2] is .Stars { stars, fade, .. } && stars == 2 && fade > 0
+        // the panel goes below the game's effect icons; an effect without one takes no room
+        let (good, icon) = (marrow.ENTITY_EFFECT_FLAG_BENEFICIAL, marrow.ENTITY_EFFECT_FLAG_SHOW_ICON)
+        for want in [(good, 0u8), (good | icon, 1u8), (icon, 2u8)] {
+            marrow.sim_set_entity_effects(sim, marrow.player_entity(1), [marrow.EntityEffect { effect_hash: 7, amplifier: 0, duration_ticks: 900, flags: want.0 }])
+            for _t in 0..20 { kt_tick(mut g) }
+            let last: u8 = 9
+            for n in kt_heard(sim) { if n is .Stars { rows, .. } { last = rows } }
+            assert last == want.1
+        }
+        let _ = g.command(1, "indc news breaking heist First Industrial Bank robbed", 2)
+        assert arrest_player(mut g, 1)
+        for _t in 0..20 { kt_tick(mut g) }
+        let (busted, held, story) = (false, false, false)
+        for n in kt_heard(sim) {
+            match n {
+                .Busted { stars, station } => busted = stars == 2 && station != "",
+                .Jail { secs, bail } => held = secs > 0 && bail > 0,
+                .Breaking { headline, .. } => story = story || headline == "First Industrial Bank robbed",
+                .Stars { .. } | .Fade { .. } => {},
+            }
+        }
+        assert busted && held && story
+    }
+}
+
+fn three_diamonds(t: ic_realm.Tables, seed: i64) -> bool {
+    let rng = ic_core.Rng.new(seed)
+    for _i in 0..3 { if ic_realm.casino_reel(t, mut rng) != 5 { return false } }
+    true
+}
+
+test "the paper hears of a jackpot, an orbit and a stolen tank, and new big stories go over the screens once" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { kt_tick(mut g) }
+        let me = g.trade.account(1)
+        let slot = rt_block(1, "slot_machine", 2, 3)
+        g.place(slot)
+        give_chips(g, 1, 500)
+        // a seed that turns up three diamonds
+        let seed = 0i64
+        while !three_diamonds(g.lands.t, seed) { seed += 1 }
+        g.lands.rng = ic_core.Rng.new(seed)
+        assert g.use_block(slot)
+        let pay = ic_core.money(g.lands.realm.casino.tables[0].pay_amt)
+        assert gt_chat_has(sim, "hit the $pay JACKPOT at the Golden Spindle!")
+        let last = g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].clone()
+        assert last.headline.ends_with("hits the $pay jackpot at the Golden Spindle") && last.big
+        assert g.desk.story == .Some(last.id - 1)
+        kt_tick(mut g)
+        assert g.desk.story == .Some(last.id)
+        story_orbit(mut g, me, "Weather Satellite")
+        assert g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].headline.ends_with(" puts a Weather Satellite into orbit")
+    }
+}
+
+test "what a screen hears of the law comes through whole, and half a packet is nothing" {
+    let all: Vec<LawNews> = [.Stars { stars: 5, fade: 24, alarm: 60, rows: 2 }, .Busted { stars: 4, station: "Ostrand Police" }, .Jail { secs: 300, bail: 10000 },
+        .Breaking { label: "HEIST", headline: "First Industrial Bank robbed", color: 0x4060C0FF }, .Fade { ticks: 80, text: "riding in the back of the van..." }]
+    for n in all {
+        let raw = law_pack(n)
+        assert law_unpack(raw) == .Some(n.clone())
+        for k in 0..raw.len() { assert law_unpack(raw[0..k]) is .None }
+    }
+    let v = LawView.new()
+    v.hear(.Fade { ticks: 80, text: "a ride" }, 100.0)
+    assert v.darkness(99.0) == 0.0 && v.darkness(100.5) == 0.5 && v.darkness(102.0) == 1.0 && v.darkness(103.5) == 0.5 && v.darkness(104.0) == 0.0
+    v.hear(.Stars { stars: 2, fade: 21, alarm: 0, rows: 0 }, 100.0)
+    assert v.stars == 2 && v.fade_at == 121.0 && v.alarm_at == 100.0
+    for _i in 0..6 { v.hear(.Breaking { label: "WAR", headline: "War", color: 1 }, 100.0) }
+    assert v.stories.len() == 4 && v.rings
+    assert two_lines("one two three four", 9.0, { t => t.len().to_f32() }) == ["one two", "three"]
+    assert two_lines("one", 9.0, { t => t.len().to_f32() }) == ["one"]
+}

@@ -1,0 +1,266 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hired movers: what they would take from a property and for how much, the wait for their truck, and the move itself.
+// Who may hire, the price and where things land are ic_people's; what stands on a lot is listed in move_shop.
+
+const MOVERS_PAGE: u32 = 2
+const MOVE_TO: u32 = 50
+const MOVE_TICK: u32 = 51
+const MOVE_HIRE: u32 = 52
+const MOVE_CANCEL: u32 = 53
+/// How long a list of what stands on a lot is shown before it is made anew.
+const SURVEY_TICKS: u64 = 100
+
+/// What one player looks at. `off` are the things they do not want moved.
+struct MoverDesk { player: u32, from: u64, to: u64, off: Vec<str>, loads: Option<Vec<ic_people.Load>>, until: u64 }
+
+// ---- chunks far from everybody ----
+
+/// Asks for the chunks of this ground.
+fn hold_area(a: ic_site.Area) needs { marrow.WorldWrite } {
+    for cx in (a.x0 >> 4)..(a.x1 >> 4) + 1 { for cz in (a.z0 >> 4)..(a.z1 >> 4) + 1 { ic_host.keep_chunk(0, cx.to_i32(), cz.to_i32()) } }
+}
+
+// ---- properties ----
+
+/// The owner; for a company's property only the company's Owner.
+fn may_move(g: Game, key: u64, d: ic_site.Deed) -> bool {
+    if d.company == "" { return d.owner.key == key }
+    g.trade.market.biz_find(d.company) is .Some(b) && g.trade.market.biz.list[b].role(key) == ic_market.OWNER
+}
+
+/// Lots and buildings this player may move into from there: of the same owner, and never open land.
+fn move_targets(g: Game, key: u64, from: ic_site.Deed) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for d in g.realty.land.deeds {
+        if d.id == from.id || !(d.what is .Lot { .. }) || d.company != from.company || !may_move(g, key, d) || d.company == "" && d.owner.key != from.owner.key { continue }
+        out.push(d.id)
+    }
+    out
+}
+
+fn deed_place(land: ic_site.Land, d: ic_site.Deed) -> str {
+    let (x, z) = d.area.middle()
+    "${if d.what is .Lot { .. } { if d.sign != "" { d.sign.clone() } else { land.title(d) } } else { "Land" }} at $x, $z"
+}
+
+fn move_distance(a: ic_site.Area, b: ic_site.Area) -> f64 {
+    let (p, q) = (a.middle(), b.middle())
+    std.f64.sqrt(((p.0 - q.0) * (p.0 - q.0) + (p.1 - q.1) * (p.1 - q.1)).to_f64())
+}
+
+fn mover_lot(land: ic_site.Land, d: ic_site.Deed) -> ic_people.Lot needs { marrow.WorldRead } {
+    let a = d.area
+    ic_people.Lot { dim: 0, x0: a.x0.to_i32(), z0: a.z0.to_i32(), x1: a.x1.to_i32(), z1: a.z1.to_i32(), floor: match land.lot(d) { .Some(l) => floor_in(a, land.lots[l].y), .None => NO_FLOOR } }
+}
+
+const MOVER_FLOORS: i64 = 15
+const ROOF_HIGH: i64 = 32
+
+/// The height people walk on: the level with the most open floor, floor under a roof counting four times. The lowest wins a tie.
+fn floor_in(a: ic_site.Area, y0: i64) -> i32 needs { marrow.WorldRead } {
+    let (wide, deep) = (a.width(), a.depth())
+    let states = states_of(ic_build.Place { x: a.x0, y: y0 - 1, z: a.z0 }, wide, ROOF_HIGH, deep)
+    let firm: Map<u32, bool> = Map.new()
+    for s in states { if !firm.contains(s) { firm.insert(s, ic_host.footing(s) == .Solid) } }
+    let open = Vec.filled<i64>(MOVER_FLOORS.to_u64(), 0)
+    for k in 0..(wide * deep).to_u64() {
+        let layer = (wide * deep).to_u64()
+        let top = ROOF_HIGH.to_u64() - 1
+        while top > 0 && states[top * layer + k] == 0 { top -= 1 }
+        for j in 0..open.len() { if states[(j + 1) * layer + k] == 0 && firm.lookup(states[j * layer + k]) == .Some(true) { open[j] += if top > j + 1 { 4 } else { 1 } } }
+    }
+    let best: u64 = 1
+    let most: i64 = 0
+    for j in 0..open.len() { if open[j] > most {
+        most = open[j]
+        best = j
+    } }
+    (y0 + best.to_i64()).to_i32()
+}
+
+// ---- the page ----
+
+fn Estate.mover_desk(mut s: Estate, player: u32, from: u64) -> u64 {
+    let i = ic_build.index_by(s.movers, { d => d.player == player }) ?? s.movers.len()
+    if i == s.movers.len() { s.movers.push(MoverDesk { player: player, from: from, to: 0, off: [], loads: .None, until: 0 }) }
+    if s.movers[i].from != from {
+        s.movers[i].from = from
+        s.movers[i].off = []
+        s.movers[i].loads = .None
+        s.movers[i].until = 0
+    }
+    i
+}
+
+/// Lists what stands there once its chunks are loaded.
+fn survey(mut g: Game, i: u64, key: u64, from: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock < g.estate.movers[i].until && g.estate.movers[i].loads is .Some(_) { return }
+    let d = g.realty.land.deeds[from]
+    if !area_loaded(d.area) {
+        hold_area(d.area)
+        return
+    }
+    g.estate.movers[i].loads = .Some(shop_loads(g, key, d.company, mover_lot(g.realty.land, d)))
+    g.estate.movers[i].until = g.clock + SURVEY_TICKS
+}
+
+fn MoverDesk.ticked(d: MoverDesk) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.loads is .Some(loads) { for l in loads { if l.stay == "" && !d.off.contains(l.key) { out.push(l.key.clone()) } } }
+    out
+}
+
+fn load_text(l: ic_people.Load) -> str { if l.items > 0 { "${l.label} (${l.items} items)" } else { l.label.clone() } }
+
+fn my_move(g: Game, key: u64) -> Option<u64> { ic_build.index_by(g.folk.people.movers.jobs, { j => j.hirer == key }) }
+
+fn movers_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = ic_ui.Page.new("Hire movers")
+    let key = g.trade.account(player)
+    let at = g.realty.land.deed(std.num.max(v.id, 0).to_u64())
+    if at is .None || at is .Some(n) && !may_move(g, key, g.realty.land.deeds[n]) {
+        p.text("Only the owner can hire movers (for company property, the company's Owner).", .Bad)
+        return .Some(p)
+    }
+    let from = at ?? 0
+    let d = g.realty.land.deeds[from].clone()
+    let i = g.estate.mover_desk(player, d.id)
+    p.row("From", deed_place(g.realty.land, d), .Plain)
+    if my_move(g, key) is .Some(j) {
+        let job = g.folk.people.movers.jobs[j]
+        if g.realty.land.deed(job.to_lot.to_u64()) is .Some(t) { p.row("To", deed_place(g.realty.land, g.realty.land.deeds[t]), .Plain) }
+        p.text("Movers arrive in ${std.num.max(0, job.ready_at - g.folk.now) / 20} s.", .Good)
+        p.button_ask(MOVE_CANCEL, job.id, 0, "Cancel movers", "")
+        return .Some(p)
+    }
+    let targets = move_targets(g, key, d)
+    if !targets.contains(g.estate.movers[i].to) { g.estate.movers[i].to = if targets.is_empty() { 0 } else { targets[0] } }
+    if targets.is_empty() { p.text("Movers only deliver into a lot or building, not open land.", .Warn) }
+    let to = g.estate.movers[i].to
+    for id in targets { if g.realty.land.deed(id) is .Some(t) {
+        p.widgets.push(.Button { verb: MOVE_TO, a: id.to_i64(), b: 0, label: "To: ${deed_place(g.realty.land, g.realty.land.deeds[t])}", why: "", ask: false, tone: if id == to { .Accent } else { .Plain } })
+    } }
+    survey(mut g, i, key, from)
+    let desk = g.estate.movers[i]
+    let .Some(loads) = desk.loads else {
+        p.text("Checking...", .Warn)
+        return .Some(p)
+    }
+    let lines: Vec<ic_ui.Line> = []
+    for k in 0..loads.len() {
+        let l = loads[k]
+        let stays = l.stay != ""
+        let goes = !stays && !desk.off.contains(l.key)
+        lines.push(ic_ui.Line { a: k.to_i64(), cells: [if stays { "stays" } else if goes { "[x]" } else { "[  ]" }, load_text(l), l.stay.clone()], tone: if stays { .Muted } else { .Plain }, chosen: goes })
+    }
+    p.widgets.push(.List { verb: MOVE_TICK, heads: ["Take", "What", "Why it stays"], widths: [12, 48, 40], lines: lines, show: 10 })
+    p.text("What belongs together goes together. What does not fit in the new place stays here and costs nothing.", .Muted)
+    let going = ic_people.chosen_loads(loads, desk.ticked())
+    if going.is_empty() {
+        p.text("Nothing ticked.", .Warn)
+        return .Some(p)
+    }
+    let q = ic_people.quote_loads(going, match g.realty.land.deed(to) { .Some(t) => move_distance(d.area, g.realty.land.deeds[t].area), .None => 0.0 })
+    p.row("Price", ic_core.money(q.fee), .Plain)
+    p.row("Truck in", "${q.seconds} s", .Plain)
+    let have = match g.trade.market.biz_find(d.company) { .Some(b) => g.trade.market.biz.list[b].balance, .None => g.trade.market.personal_balance(key) }
+    p.button_ask(MOVE_HIRE, q.fee, 0, "Hire the movers", if to == 0 { "Pick where to move to." } else if have < q.fee { "Not enough money: the movers cost ${ic_core.money(q.fee)}." } else { "" })
+    .Some(p)
+}
+
+fn movers_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let day = g.trade.market.now / DAY
+    let .Some(from) = g.realty.land.deed(std.num.max(v.id, 0).to_u64()) else { return "That property is not there any more." }
+    let d = g.realty.land.deeds[from].clone()
+    let i = g.estate.mover_desk(player, d.id)
+    if act.verb == MOVE_CANCEL {
+        let mine = my_move(g, key) is .Some(j) && g.folk.people.movers.jobs[j].id == act.a
+        return if mine && g.folk.people.movers.cancel(g.folk.people.roster, mut g.trade.market, act.a, day) { "Cancelled. You have your money back." } else { "Too late to cancel." }
+    }
+    if act.verb == MOVE_TO {
+        g.estate.movers[i].to = std.num.max(act.a, 0).to_u64()
+        return ""
+    }
+    let .Some(loads) = g.estate.movers[i].loads.clone() else { return "Checking... try again in a moment." }
+    if act.verb == MOVE_TICK {
+        if act.a < 0 || act.a.to_u64() >= loads.len() || loads[act.a.to_u64()].stay != "" { return "" }
+        let one = loads[act.a.to_u64()].clone()
+        let was_off = g.estate.movers[i].off.contains(one.key)
+        // linked things are ticked together
+        for l in loads { if l.group == one.group {
+            g.estate.movers[i].off = g.estate.movers[i].off.filter { k => k != l.key }
+            if !was_off { g.estate.movers[i].off.push(l.key.clone()) }
+        } }
+        return ""
+    }
+    if act.verb != MOVE_HIRE { return "" }
+    let to = g.estate.movers[i].to
+    let .Some(t) = g.realty.land.deed(to) else { return "Pick where to move to." }
+    let into = g.realty.land.deeds[t].clone()
+    let going = ic_people.chosen_loads(loads, g.estate.movers[i].ticked())
+    let far = move_distance(d.area, into.area)
+    if !going.is_empty() && ic_people.quote_loads(going, far).fee != act.a { return "The price changed. Look again before you hire." }
+    let held = builders_there(g, from)
+    if held == "" { held = builders_there(g, t) }
+    if held != "" { return held }
+    let ask = ic_people.MoveRequest { hirer: key, from_employer: g.folk.people.roster.of(g.folk.people.t, d.owner.key, d.company), to_employer: g.folk.people.roster.of(g.folk.people.t, into.owner.key, into.company),
+        from_lot: d.id.to_i64(), to_lot: into.id.to_i64(), both_built: !is_unbuilt(g, d) && !is_unbuilt(g, into), distance: far }
+    let why = g.folk.people.movers.hire(g.folk.people.roster, mut g.trade.market, ask, going, g.folk.now, day)
+    if why == "" { "Movers booked." } else { why }
+}
+
+// ---- the truck ----
+
+/// Whether whoever hired may still move things there, for the same purse.
+fn is_still_theirs(g: Game, job: ic_people.MoveJob, deed: Option<u64>) -> bool {
+    let .Some(i) = deed else { return false }
+    let d = g.realty.land.deeds[i]
+    may_move(g, job.hirer, d) && d.company == g.folk.people.roster.employers[job.employer].biz
+}
+
+/// Moves the shop of the first job whose movers are there.
+fn movers_tick(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock % 20 != 7 { return }
+    let .Some(j) = g.folk.people.movers.due(g.folk.now) else { return }
+    let job = g.folk.people.movers.jobs[j]
+    let day = g.trade.market.now / DAY
+    let (a, b) = (g.realty.land.deed(job.from_lot.to_u64()), g.realty.land.deed(job.to_lot.to_u64()))
+    if !is_still_theirs(g, job, a) || !is_still_theirs(g, job, b) {
+        let _ = g.folk.people.movers.close(g.folk.people.roster, mut g.trade.market, j, 0, day)
+        g.trade.market.tell(job.hirer, "Movers cancelled and refunded: the property changed hands.")
+        return
+    }
+    let (from, to) = (g.realty.land.deeds[a ?? 0].clone(), g.realty.land.deeds[b ?? 0].clone())
+    if !area_loaded(from.area) || !area_loaded(to.area) {
+        for area in [from.area, to.area] { hold_area(area) }
+        return
+    }
+    let (here, there) = (mover_lot(g.realty.land, from), mover_lot(g.realty.land, to))
+    let ticked = g.folk.people.movers.ticked[j].clone()
+    let any = !ic_people.chosen_loads(shop_loads(g, job.hirer, from.company, here), ticked).is_empty()
+    let done = if any { move_shop(mut g, job.hirer, from.company, here, there, ticked) } else { Moved { went: [], left: 0 } }
+    // what stayed was not carried, so it is not paid for
+    let cost = if done.went.is_empty() { 0 } else if done.left == 0 { job.fee } else { ic_people.quote_loads(done.went, move_distance(from.area, to.area)).fee }
+    let back = g.folk.people.movers.close(g.folk.people.roster, mut g.trade.market, j, cost, day)
+    g.trade.market.tell(job.hirer, if !any { "Movers cancelled and refunded: there was nothing left to take." }
+        else if done.went.is_empty() { "Movers cancelled and refunded: nothing fits there." }
+        else if done.left == 0 { "Movers delivered ${done.went.len()}." }
+        else { "Movers delivered ${done.went.len()}. ${done.left} did not fit and stay where they were${if back > 0 { "; you have ${ic_core.money(back)} back" } else { "" }}." })
+    for desk in mut g.estate.movers { desk.loads = .None }
+}
+
+/// /indc movers list, /indc movers cancel JOB.
+fn movers_command(mut g: Game, words: Vec<str>) -> str {
+    if words.len() == 3 && words[2] == "list" {
+        let out = ""
+        for j in g.folk.people.movers.jobs { out.push("job ${j.id} ${j.from_lot} -> ${j.to_lot}\n") }
+        return "$out${g.folk.people.movers.jobs.len()} jobs"
+    }
+    if words.len() == 4 && words[2] == "cancel" {
+        let id = std.num.parse_i64(words[3]) ?? -1
+        return if g.folk.people.movers.cancel(g.folk.people.roster, mut g.trade.market, id, g.trade.market.now / DAY) { "Cancelled and refunded." } else { "No such job." }
+    }
+    "/indc movers list, /indc movers cancel JOB"
+}

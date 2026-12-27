@@ -1,0 +1,466 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The roads cars know: highways between towns and streets in them, and where they meet. A way along them is a Path.
+
+pub const HIGHWAY: u8 = 0
+pub const STREET: u8 = 1
+pub const TEST_ROAD: u8 = 2
+/// Flags of the points of roads and ways.
+const ON_BRIDGE: u8 = 1
+const IN_STREET: u8 = 2
+
+/// The end of a road joins another road within this many blocks.
+const LINK_REACH: f64 = 36.0
+/// Longer stretches are cut up when a road is recorded.
+const STRETCH: f64 = 6.0
+const NO_ROAD: u64 = u64.MAX
+
+/// Where a road meets another: how far along either, and the gap between.
+@derive(Copy)
+pub struct Link { pub d: f64, pub other: u64, pub other_d: f64, pub gap: f64 }
+
+/// A place on a road, and how far that is from where one asked.
+@derive(Copy)
+pub struct OnRoad { pub road: u64, pub d: f64, pub dist: f64, pub y: f64 }
+
+pub struct Road { pub kind: u8, pub nation: str, pub label: str, pub width: f64, pub path: Path, pub links: Vec<Link> }
+
+/// A stretch of a road in a square of the map, and the number of the next one there.
+@derive(Copy)
+struct Stretch { road: u32, at: u32, next: u32 }
+
+pub struct Roads {
+    pub roads: Vec<Road>
+    /// How many of them came with the map; only the others are saved.
+    pub brought: u64
+    /// The first and last stretch in each square of 16 blocks.
+    squares: Map<u64, (u32, u32)>
+    stretches: Vec<Stretch>
+    unlinked: bool
+    /// The game's own table for arcs, which roads are looked along with.
+    pub mth: ic_core.MthTable
+}
+
+pub fn Roads.new() -> Roads { Roads { roads: [], brought: 0, squares: Map.new(), stretches: [], unlinked: false, mth: ic_core.MthTable.new() } }
+
+fn square(x: i64, z: i64) -> u64 { (x & 0xFFFF_FFFF).to_u64() << 32 | (z & 0xFFFF_FFFF).to_u64() }
+
+fn whole_16(v: f64) -> i64 { std.f64.floor(v).to_i64() >> 4 }
+
+/// Takes a road as it is, with no point left out.
+fn Roads.take(mut r: Roads, move road: Road) -> u64 {
+    let id = r.roads.len()
+    for i in 0..road.path.len() - 1 {
+        let (ax, az, bx, bz) = (road.path.x[i], road.path.z[i], road.path.x[i + 1], road.path.z[i + 1])
+        for cx in whole_16(std.f64.min(ax, bx))..whole_16(std.f64.max(ax, bx)) + 1 {
+            for cz in whole_16(std.f64.min(az, bz))..whole_16(std.f64.max(az, bz)) + 1 {
+                let n = r.stretches.len().to_u32()
+                r.stretches.push(Stretch { road: id.to_u32(), at: i.to_u32(), next: u32.MAX })
+                if r.squares.lookup(square(cx, cz)) is .Some(ends) {
+                    r.stretches[ends.1.to_u64()].next = n
+                    r.squares.insert(square(cx, cz), (ends.0, n))
+                } else { r.squares.insert(square(cx, cz), (n, n)) }
+            }
+        }
+    }
+    r.roads.push(move road)
+    r.unlinked = true
+    id
+}
+
+/// Points on a road, kept apart however near they lie.
+fn Path.put(mut p: Path, x: f64, y: f64, z: f64, flag: u8) {
+    let n = p.x.len()
+    p.far.push(if n == 0 { 0.0 } else { p.far[n - 1] + ic_core.hypot(x - p.x[n - 1], z - p.z[n - 1]) })
+    p.x.push(x)
+    p.y.push(y)
+    p.z.push(z)
+    p.flag.push(flag)
+}
+
+/// Records a road along these points; `.None` when it is too short. One that is known already is not recorded again.
+pub fn Roads.add(mut r: Roads, kind: u8, nation: str, label: str, width: f64, points: Vec<(f64, f64, f64, u8)>) -> Option<u64> {
+    let p = Path.new()
+    for i in 0..points.len() {
+        let b = points[i]
+        if i > 0 {
+            let a = points[i - 1]
+            let cuts = std.f64.ceil(ic_core.hypot(b.0 - a.0, b.2 - a.2) / STRETCH).to_i64()
+            for j in 1..cuts {
+                let t = j.to_f64() / cuts.to_f64()
+                p.put(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3)
+            }
+        }
+        p.put(b.0, b.1, b.2, b.3)
+    }
+    if p.len() < 2 { return .None }
+    for i in 0..r.roads.len() {
+        if r.roads[i].kind == kind && r.roads[i].label == label && std.f64.abs(r.roads[i].path.x[0] - p.x[0]) < 2.0 && std.f64.abs(r.roads[i].path.z[0] - p.z[0]) < 2.0 { return .Some(i) }
+    }
+    .Some(r.take(Road { kind: kind, nation: nation.clone(), label: label.clone(), width: width, path: p, links: [] }))
+}
+
+/// The nearest place on a road within `far` blocks, as the bird flies; `skip` is a road that does not count.
+pub fn Roads.nearest(r: Roads, x: f64, z: f64, far: f64, skip: u64 = u64.MAX) -> Option<OnRoad> {
+    let reach = std.f64.ceil(far / 16.0).to_i64() + 1
+    let (mx, mz) = (whole_16(x), whole_16(z))
+    let best = far
+    let out: Option<OnRoad> = .None
+    for cx in mx - reach..mx + reach + 1 {
+        for cz in mz - reach..mz + reach + 1 {
+            let .Some(ends) = r.squares.lookup(square(cx, cz)) else { continue }
+            let n = ends.0
+            while n != u32.MAX {
+                let s = r.stretches[n.to_u64()]
+                n = s.next
+                let (road, i) = (s.road.to_u64(), s.at.to_u64())
+                if road == skip { continue }
+                let (ax, az) = (r.roads[road].path.x[i], r.roads[road].path.z[i])
+                let (dx, dz) = (r.roads[road].path.x[i + 1] - ax, r.roads[road].path.z[i + 1] - az)
+                let long = dx * dx + dz * dz
+                let t = if long < 1.0e-9 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, ((x - ax) * dx + (z - az) * dz) / long)) }
+                let d = ic_core.hypot(x - (ax + dx * t), z - (az + dz * t))
+                if d < best {
+                    best = d
+                    let (ay, by) = (r.roads[road].path.y[i], r.roads[road].path.y[i + 1])
+                    out = .Some(OnRoad { road: road, d: r.roads[road].path.far[i] + ic_core.sqrt(long) * t, dist: d, y: ay + (by - ay) * t })
+                }
+            }
+        }
+    }
+    out
+}
+
+fn rounded(v: f64) -> i64 { std.f64.floor(v + 0.5).to_i64() }
+
+/// Joins the ends of roads to the roads they come near, when any were added since.
+fn Roads.link(mut r: Roads) {
+    if !r.unlinked { return }
+    r.unlinked = false
+    for i in 0..r.roads.len() { r.roads[i].links = [] }
+    let done: Map<u64, bool> = Map.new()
+    for i in 0..r.roads.len() {
+        for end in [0.0f64, r.roads[i].path.length()] {
+            let (x, _y, z) = r.roads[i].path.at(end)
+            let .Some(h) = r.nearest(x, z, LINK_REACH, i) else { continue }
+            let (a, d, b) = if i < h.road { (i, rounded(end), h.road) } else { (h.road, rounded(h.d), i) }
+            let key = a << 44 | d.to_u64() << 20 | b
+            if done.lookup(key) is .Some(_) { continue }
+            done.insert(key, true)
+            r.join(i, Link { d: end, other: h.road, other_d: h.d, gap: h.dist })
+            r.join(h.road, Link { d: h.d, other: i, other_d: end, gap: h.dist })
+        }
+    }
+}
+
+/// Links of a road are in the order they come along it.
+fn Roads.join(mut r: Roads, road: u64, l: Link) {
+    let at = r.roads[road].links.len()
+    while at > 0 && r.roads[road].links[at - 1].d > l.d { at -= 1 }
+    r.roads[road].links.insert(at, l) ?? return
+}
+
+pub fn Roads.links(mut r: Roads, road: u64) -> u64 {
+    r.link()
+    r.roads[road].links.len()
+}
+
+/// Goes along a road from one place to another, whichever way that is.
+fn Roads.along(r: Roads, mut way: Path, road: u64, from: f64, to: f64) {
+    let street = if r.roads[road].kind == STREET { IN_STREET } else { 0 }
+    let (x, y, z) = r.roads[road].path.at(from)
+    way.add(x, y, z, (r.roads[road].path.flag_at(from) & ON_BRIDGE) | street)
+    let (a, _pa) = r.roads[road].path.find(from)
+    let (b, _pb) = r.roads[road].path.find(to)
+    if to >= from {
+        for i in a + 1..b + 1 { r.point(mut way, road, i, from, to, street) }
+    } else {
+        let i = a
+        while i > b {
+            r.point(mut way, road, i, to, from, street)
+            i -= 1
+        }
+    }
+    let (ex, ey, ez) = r.roads[road].path.at(to)
+    way.add(ex, ey, ez, (r.roads[road].path.flag_at(to) & ON_BRIDGE) | street)
+}
+
+fn Roads.point(r: Roads, mut way: Path, road: u64, i: u64, low: f64, high: f64, street: u8) {
+    if r.roads[road].path.far[i] > low && r.roads[road].path.far[i] < high {
+        way.add(r.roads[road].path.x[i], r.roads[road].path.y[i], r.roads[road].path.z[i], (r.roads[road].path.flag[i] & ON_BRIDGE) | street)
+    }
+}
+
+/// A way at random: along a road, off at some junctions, and back at dead ends, until it is `long` blocks.
+pub fn Roads.wander(mut r: Roads, from: u64, d: f64, ahead: bool, long: f64, mut rng: ic_core.Rng) -> Path {
+    r.link()
+    let way = Path.new()
+    let road = from
+    let at = d
+    let up = ahead
+    let hops: u64 = 0
+    while way.length() < long && hops < 14 {
+        hops += 1
+        let next: Option<Link> = .None
+        let near = 0.0f64
+        for l in r.roads[road].links {
+            if !(if up { l.d > at + 2.0 } else { l.d < at - 2.0 }) { continue }
+            if next is .None || std.f64.abs(l.d - at) < near {
+                next = .Some(l)
+                near = std.f64.abs(l.d - at)
+            }
+        }
+        let long_road = r.roads[road].path.length()
+        if next is .Some(l) {
+            r.along(mut way, road, at, l.d)
+            if rng.next_int(100) >= 55 {
+                at = l.d + (if up { 0.5 } else { -0.5 })
+                if at < 0.0 || at > long_road { break }
+                continue
+            }
+            let (x, y, z) = r.roads[l.other].path.at(l.other_d)
+            way.add(x, y, z, 0)
+            at = l.other_d
+            let on = at < r.roads[l.other].path.length() - 3.0
+            let back = at > 3.0
+            up = on && (!back || rng.next_bool())
+            if !on && !back { break }
+            road = l.other
+            continue
+        }
+        let end = if up { long_road } else { 0.0 }
+        r.along(mut way, road, at, end)
+        // a dead end: turn round
+        at = end
+        up = !up
+        if way.length() > 40.0 && hops > 6 { break }
+    }
+    way
+}
+
+/// From one end of a road to the far one, starting there: the longer half of it.
+pub fn Roads.longer_way(r: Roads, h: OnRoad) -> Path {
+    let way = Path.new()
+    let long = r.roads[h.road].path.length()
+    r.along(mut way, h.road, h.d, if long - h.d >= h.d { long } else { 0.0 })
+    way
+}
+
+/// Places still to be looked at, the nearest first.
+struct Open { heap: Vec<(f64, u64)> }
+
+fn Open.push(mut o: Open, dist: f64, node: u64) {
+    o.heap.push((dist, node))
+    let i = o.heap.len() - 1
+    while i > 0 && o.heap[(i - 1) / 2].0 > o.heap[i].0 {
+        let above = o.heap[(i - 1) / 2]
+        o.heap[(i - 1) / 2] = o.heap[i]
+        o.heap[i] = above
+        i = (i - 1) / 2
+    }
+}
+
+fn Open.pop(mut o: Open) -> Option<(f64, u64)> {
+    if o.heap.is_empty() { return .None }
+    let first = o.heap[0]
+    let _ = o.heap.swap_remove(0) ?? return .None
+    let i: u64 = 0
+    while i * 2 + 1 < o.heap.len() {
+        let k = i * 2 + 1
+        if k + 1 < o.heap.len() && o.heap[k + 1].0 < o.heap[k].0 { k += 1 }
+        if o.heap[k].0 >= o.heap[i].0 { break }
+        let above = o.heap[i]
+        o.heap[i] = o.heap[k]
+        o.heap[k] = above
+        i = k
+    }
+    .Some(first)
+}
+
+const FAR_AWAY: f64 = 1.0e18
+
+/// The shortest way by road between two places, each within `snap` blocks of one; `.None` when no road leads there.
+pub fn Roads.route(mut r: Roads, x1: f64, z1: f64, x2: f64, z2: f64, snap: f64) -> Option<Path> {
+    r.link()
+    let a = r.nearest(x1, z1, snap)?
+    let b = r.nearest(x2, z2, snap)?
+    // Every link of every road is a node; those of a road have numbers in a row.
+    let first: Vec<u64> = []
+    let nodes: Vec<(u64, u64)> = []
+    for i in 0..r.roads.len() {
+        first.push(nodes.len())
+        for k in 0..r.roads[i].links.len() { nodes.push((i, k)) }
+    }
+    let n = nodes.len()
+    let dist = Vec.filled<f64>(n, FAR_AWAY)
+    let from = Vec.filled<u64>(n, NO_ROAD)
+    let goal = if a.road == b.road { std.f64.abs(a.d - b.d) } else { FAR_AWAY }
+    let last = NO_ROAD
+    let open = Open { heap: [] }
+    for k in 0..r.roads[a.road].links.len() {
+        let c = std.f64.abs(r.roads[a.road].links[k].d - a.d)
+        dist[first[a.road] + k] = c
+        open.push(c, first[a.road] + k)
+    }
+    while open.pop() is .Some(q) {
+        let u = q.1
+        if q.0 > dist[u] { continue }
+        let (road, k) = nodes[u]
+        let l = r.roads[road].links[k]
+        // over to the other road
+        let best = NO_ROAD
+        let off = FAR_AWAY
+        for j in 0..r.roads[l.other].links.len() {
+            let d = std.f64.abs(r.roads[l.other].links[j].d - l.other_d)
+            if r.roads[l.other].links[j].other == road && d < off {
+                off = d
+                best = first[l.other] + j
+            }
+        }
+        if best != NO_ROAD && dist[u] + l.gap < dist[best] {
+            dist[best] = dist[u] + l.gap
+            from[best] = u
+            open.push(dist[best], best)
+        }
+        // on along this one
+        for j in 0..r.roads[road].links.len() {
+            let v = first[road] + j
+            let d = dist[u] + std.f64.abs(r.roads[road].links[j].d - l.d)
+            if j != k && d < dist[v] {
+                dist[v] = d
+                from[v] = u
+                open.push(d, v)
+            }
+        }
+        if road == b.road && dist[u] + std.f64.abs(l.d - b.d) < goal {
+            goal = dist[u] + std.f64.abs(l.d - b.d)
+            last = u
+        }
+    }
+    if goal >= FAR_AWAY { return .None }
+    let steps: Vec<u64> = []
+    while last != NO_ROAD && steps.len() < 401 {
+        steps.push(last)
+        last = from[last]
+    }
+    let way = Path.new()
+    let road = a.road
+    let at = a.d
+    for s in 0..steps.len() {
+        let (here, k) = nodes[steps[steps.len() - 1 - s]]
+        let l = r.roads[here].links[k]
+        if here != road {
+            let (x, y, z) = r.roads[here].path.at(at)
+            way.add(x, y, z, 0)
+            road = here
+        }
+        r.along(mut way, road, at, l.d)
+        at = l.d
+        if s + 1 < steps.len() && nodes[steps[steps.len() - 2 - s]].0 != here {
+            let (x, y, z) = r.roads[l.other].path.at(l.other_d)
+            way.add(x, y, z, 0)
+            road = l.other
+            at = l.other_d
+        }
+    }
+    r.along(mut way, road, at, if road == b.road { b.d } else { at })
+    if road != b.road {
+        let (x, y, z) = r.roads[b.road].path.at(b.d)
+        way.add(x, y, z, 0)
+    }
+    if way.len() >= 2 { .Some(way) } else { .None }
+}
+
+/// Degrees of a radian as the short float of the game.
+const ROAD_DEGREES: f64 = 57.2957763671875
+
+/// The way a road runs there, in degrees.
+pub fn Roads.yaw(r: Roads, road: u64, d: f64) -> f32 {
+    let (ax, _ay, az) = r.roads[road].path.at(d - 3.0)
+    let (bx, _by, bz) = r.roads[road].path.at(d + 3.0)
+    (r.mth.atan2(-(bx - ax), bz - az) * ROAD_DEGREES).to_f32()
+}
+
+/// Sine and cosine of a direction as the game rounds it.
+fn direction(yaw: f32) -> (f64, f64) { ic_core.sin_cos((yaw * TRAFFIC_DEG_F32).to_f64()) }
+
+/// The block of the road `dist` blocks on in the direction somebody looks, for roadblocks.
+pub fn Roads.ahead(r: Roads, x: f64, z: f64, yaw: f32, dist: f64) -> Option<(i64, i64, i64)> {
+    let h = r.nearest(x, z, 48.0)?
+    let (sin, cos) = direction(yaw)
+    let (rs, rc) = direction(r.yaw(h.road, h.d))
+    let way = if sin * rs + cos * rc >= 0.0 { dist } else { -dist }
+    let p = r.roads[h.road].path.at(std.f64.max(0.0, std.f64.min(r.roads[h.road].path.length(), h.d + way)))
+    .Some((std.f64.floor(p.0).to_i64(), std.f64.ceil(p.1).to_i64(), std.f64.floor(p.2).to_i64()))
+}
+
+pub fn Roads.metres(r: Roads) -> f64 {
+    let sum = 0.0f64
+    for i in 0..r.roads.len() { sum += std.f64.floor(r.roads[i].path.length()) }
+    sum
+}
+
+/// In half and quarter blocks, as the original keeps them: the first point, and from there each step. Links are found again.
+impl bind.Pack for Road {
+    fn pack(x: Road, mut out: buf<u8>) {
+        bind.Pack.pack(x.kind, mut out)
+        bind.Pack.pack(x.nation, mut out)
+        bind.Pack.pack(x.label, mut out)
+        bind.Pack.pack(x.width, mut out)
+        bind.Pack.pack(x.path.len(), mut out)
+        let last: [i64; 3] = [0; 3]
+        for k in 0..x.path.len() {
+            let at: [i64; 3] = [rounded(x.path.x[k] * 2.0), rounded(x.path.y[k] * 4.0), rounded(x.path.z[k] * 2.0)]
+            for a in 0..3u64 { if k == 0 { bind.Pack.pack(at[a].to_i32(), mut out) } else { bind.Pack.pack((at[a] - last[a]).to_i16(), mut out) } }
+            out.push(x.path.flag[k])
+            last = at
+        }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Road fails { std.Malformed } {
+        let kind: u8 = bind.Pack.unpack(bytes, mut r)?
+        let nation: str = bind.Pack.unpack(bytes, mut r)?
+        let label: str = bind.Pack.unpack(bytes, mut r)?
+        let width: f64 = bind.Pack.unpack(bytes, mut r)?
+        let points: u64 = bind.Pack.unpack(bytes, mut r)?
+        let path = Path.new()
+        let at: [i64; 3] = [0; 3]
+        for k in 0..points {
+            for a in 0..3u64 {
+                if k == 0 {
+                    let first: i32 = bind.Pack.unpack(bytes, mut r)?
+                    at[a] = first.to_i64()
+                } else {
+                    let step: i16 = bind.Pack.unpack(bytes, mut r)?
+                    at[a] += step.to_i64()
+                }
+            }
+            path.put(at[0].to_f64() / 2.0, at[1].to_f64() / 4.0, at[2].to_f64() / 2.0, bind.byte(bytes, mut r)?)
+        }
+        Road { kind: kind, nation: nation, label: label, width: width, path: path, links: [] }
+    }
+}
+
+/// Writes the roads from number `from` on, as a list.
+pub fn Roads.save(r: Roads, mut out: buf<u8>, from: u64) {
+    bind.Pack.pack(r.roads.len() - from, mut out)
+    for i in from..r.roads.len() { bind.Pack.pack(r.roads[i], mut out) }
+}
+
+/// Adds the roads of such a list.
+pub fn Roads.load(mut r: Roads, saved: Vec<Road>) { for o in saved { if o.path.len() >= 2 { let _ = r.take(o.clone()) } } }
+
+/// The roads of a map that comes with the world, joined to each other and ready for use.
+pub fn Roads.of_map(move raw: Vec<u8>) -> Roads fails { ic_core.SaveError } {
+    let all = Roads.new()
+    all.load(read_packed(move raw)?)
+    all.brought = all.roads.len()
+    all.link()
+    all
+}
+
+/// Those of a map, and on top the ones that were laid in this world.
+pub fn Roads.with_own(move map: Roads, own: Roads) -> Roads {
+    let all = map
+    for i in own.brought..own.roads.len() { let _ = all.take(own.roads[i].clone()) }
+    all
+}

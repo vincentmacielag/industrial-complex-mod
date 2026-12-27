@@ -1,0 +1,504 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Mining gear in the game: jackhammer, dynamite, blasting charges and their detonator, ore scanner, drill rig, and the
+// lamp of the hard hat. What each of them does is in energy/gear.blood.
+
+const GEAR_BLOCKS: [str; 2] = ["blasting_charge", "drill_rig"]
+/// The detonator's number, by which its links are found.
+const KEY_DETONATOR: str = "indcomplex:detonator"
+const KEY_WIDE: str = "indcomplex:wide"
+/// How many charges a detonator is linked to, for the line under its name.
+const KEY_LINKS: str = "indcomplex:links"
+const BIT: str = "tungsten_carbide_bit"
+const HANDS_ALL: u16 = 36
+
+/// A block a jackhammer takes along with the one that was hit.
+struct NextDig { player: u32, dim: i32, at: ic_work.Pos, state: u32, plain: bool }
+
+pub struct MiningGear {
+    sticks: Vec<ic_energy.Stick>
+    /// Charges about to go off, each with its time.
+    due: Vec<(ic_energy.ChargeSpot, u64)>
+    digs: Vec<NextDig>
+    /// The blocks being dug are `digs` themselves.
+    digging: bool
+    kept: ic_energy.GearSave
+    thrown: u64
+    names: Map<u32, str>
+}
+
+pub fn MiningGear.new() -> MiningGear { MiningGear { sticks: [], due: [], digs: [], digging: false, kept: ic_energy.GearSave { detonators: [], rigs: [], made: 0 }, thrown: 0, names: Map.new() } }
+
+fn spot_pos(s: ic_energy.ChargeSpot) -> ic_work.Pos { ic_work.Pos.new(s.x, s.y, s.z) }
+fn block_named(dim: i32, at: ic_work.Pos) -> str needs { marrow.WorldRead } { bare_state(ic_host.state_name(ic_host.get_block(dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()))) }
+fn heart(at: ic_work.Pos) -> (f64, f64, f64) { (at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5) }
+
+/// Towns are protected, but not the mines in them.
+fn may_blast(g: Game, dim: i32, at: ic_work.Pos) -> bool {
+    !g.combat.fixtures.protects(dim, at.x.to_f64(), at.z.to_f64()) || dim == 0 && g.grid.ready && g.grid.mines.t.mine_at(at.x, at.z) is .Some(_)
+}
+
+// ---- power cells ----
+
+fn cell_charge(st: ic_host.StackInfo) -> i64 needs { marrow.WorldRead } {
+    if st.count == 0 || !is_item(st.bits, item_hash("power_cell")) { 0 } else { (ic_host.item_word(st.meta, KEY_ENERGY) ?? FULL_CHARGE).to_i64() }
+}
+
+/// Takes charge out of the cells the player carries: all of `want`, or nothing.
+fn drain_cells(player: u32, want: i64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let all: i64 = 0
+    for s in 0..HANDS_ALL { all += cell_charge(ic_host.player_stack_get(player, s)) }
+    if all < want { return false }
+    let left = want
+    for s in 0..HANDS_ALL {
+        let st = ic_host.player_stack_get(player, s)
+        let has = cell_charge(st)
+        let n = std.num.min(has, left)
+        if n > 0 && ic_host.set_item_word(player, s, st, KEY_ENERGY, (has - n).to_i32()) { left -= n }
+    }
+    true
+}
+
+// ---- the jackhammer ----
+
+fn is_hammer(st: ic_host.StackInfo) -> bool { st.count > 0 && is_item(st.bits, item_hash(ic_energy.JACKHAMMER)) }
+fn hammer_charge(st: ic_host.StackInfo) -> i64 needs { marrow.WorldRead } { (ic_host.item_word(st.meta, KEY_ENERGY) ?? (ic_energy.HAMMER_FULL / 2).to_i32()).to_i64() }
+
+fn set_hammer(player: u32, slot: u16, st: ic_host.StackInfo, charge: i64) -> bool needs { marrow.WorldWrite } {
+    ic_host.set_item_word(player, slot, st, KEY_ENERGY, charge.to_i32())
+}
+
+/// Fills jackhammers from a power cell in the same inventory. An empty one is slow in the hand.
+fn hammers_tick(player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in 0..HANDS_ALL {
+        let st = ic_host.player_stack_get(player, s)
+        if !is_hammer(st) { continue }
+        let has = hammer_charge(st)
+        // A new one gets its charge written down, for its bar.
+        if ic_host.item_word(st.meta, KEY_ENERGY) is .None { let _ = set_hammer(player, s, st, has) } else if has < ic_energy.HAMMER_FULL / 2 {
+            for c in 0..HANDS_ALL {
+                let cell = ic_host.player_stack_get(player, c)
+                let there = cell_charge(cell)
+                if there <= 0 { continue }
+                let n = std.num.min(there, ic_energy.HAMMER_FULL - has)
+                if ic_host.set_item_word(player, c, cell, KEY_ENERGY, (there - n).to_i32()) && set_hammer(player, s, st, has + n) { has += n }
+                break
+            }
+        }
+        if has <= 0 && s == ic_host.selected_slot(player) { ic_host.effect(player, "minecraft:mining_fatigue", 15) }
+    }
+}
+
+/// A block was dug: with a charged jackhammer more of the vein, or the blocks beside it, come along in the next tick.
+fn hammer_dug(mut g: Game, ev: ic_host.Event, state: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // In creative mode it is a plain pick: no charge, no vein.
+    if ev.player_id == 0 || state == 0 || ic_host.is_creative(ev.player_id) { return }
+    let slot = ic_host.selected_slot(ev.player_id)
+    let st = ic_host.player_stack_get(ev.player_id, slot)
+    if !is_hammer(st) { return }
+    let charge = hammer_charge(st)
+    if charge <= 0 { return }
+    let _ = set_hammer(ev.player_id, slot, st, std.num.max(0, charge - ic_energy.HAMMER_COST))
+    let at = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    let (x, y, z) = heart(at)
+    ic_host.noise("minecraft:block.piston.contract", ev.dim, x, y, z, 0.6, 1.9, .Players)
+    ic_host.noise("minecraft:block.netherite_block.hit", ev.dim, x, y, z, 0.7, 0.6, .Players)
+    ic_host.puff("minecraft:crit", ev.dim, (x, y, z), (0.3, 0.3, 0.3), 0.2, 6)
+    ic_host.puff("minecraft:poof", ev.dim, (x, y, z), (0.25, 0.25, 0.25), 0.02, 3)
+    if g.grid.gear.digging { return }
+    let name = bare_state(ic_host.state_name(state))
+    let dim = ev.dim
+    if ic_energy.is_ore_block(name) {
+        for q in ic_energy.vein(at, name, charge, { p => block_named(dim, p) }) { hammer_next(mut g, ev.player_id, dim, q, false) }
+    } else if (ic_host.item_word(st.meta, KEY_WIDE) ?? 0) != 0 {
+        let .Some((_dim, eye, look)) = ic_host.sight(ev.player_id) else { return }
+        for q in ic_energy.beside(at, [eye.0, eye.1, eye.2], [look.0, look.1, look.2]) { hammer_next(mut g, ev.player_id, dim, q, true) }
+    }
+}
+
+fn hammer_next(mut g: Game, player: u32, dim: i32, at: ic_work.Pos, plain: bool) needs { marrow.WorldRead } {
+    let state = ic_host.get_block(dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    if state != 0 && state != ic_host.BLOCK_MISSING { g.grid.gear.digs.push(NextDig { player: player, dim: dim, at: at, state: state, plain: plain }) }
+}
+
+/// Digs what came along, each block under the same rules as one dug by hand.
+fn hammers_dig(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.grid.gear.digs.is_empty() { return }
+    g.grid.gear.digging = true
+    for d in std.mem.replace(mut g.grid.gear.digs, []) {
+        let (x, y, z) = (d.at.x.to_i32(), d.at.y.to_i32(), d.at.z.to_i32())
+        let slot = ic_host.selected_slot(d.player)
+        let st = ic_host.player_stack_get(d.player, slot)
+        if ic_host.get_block(d.dim, x, y, z) != d.state || !is_hammer(st) || hammer_charge(st) <= 0 { continue }
+        let kind = ic_host.block_kind(d.state)
+        // Beside a block only what a pickaxe is for comes along.
+        if kind.air || kind.fluid || kind.hardness < 0.0 || d.plain && !ic_host.digs_well(d.player, d.state) { continue }
+        let ev = ic_host.Event { block_state_id: d.state, ..ic_host.broken_event(d.dim, [d.at.x, d.at.y, d.at.z], kind.name, d.player) }
+        if g.break_block(ev) { continue }
+        let free = ic_host.is_creative(d.player)
+        ic_host.dig_away(d.player, d.dim, [d.at.x, d.at.y, d.at.z], d.state, !free)
+        if !free { let _ = ic_host.wear_item(d.player, slot) }
+    }
+    g.grid.gear.digging = false
+}
+
+// ---- blasting ----
+
+/// Clears loose rock and earth in a ball, never ore and never what somebody built, and hurts who stands close a little.
+fn rock_blast(mut g: Game, dim: i32, at: (f64, f64, f64), radius: f64, owner: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let c = ic_work.Pos.new(std.f64.floor(at.0).to_i64(), std.f64.floor(at.1).to_i64(), std.f64.floor(at.2).to_i64())
+    if !may_blast(g, dim, c) {
+        ic_host.puff("minecraft:smoke", dim, (at.0, at.1 + 0.3, at.2), (0.2, 0.2, 0.2), 0.01, 10)
+        return
+    }
+    let rng = ic_core.Rng.new(g.clock.to_i64() * 31 + c.x * 7 + c.z)
+    let drops: Vec<ic_energy.Spoil> = []
+    for (dx, dy, dz) in ic_energy.blast_cells(radius, mut rng) {
+        let p = c.offset(dx, dy, dz)
+        let (x, y, z) = (p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+        let state = ic_host.get_block(dim, x, y, z)
+        if state == 0 || state == ic_host.BLOCK_MISSING { continue }
+        let name = g.grid.gear.name_of(state)
+        if !ic_energy.breakable(name) || !may_blast(g, dim, p) { continue }
+        for s in ic_host.block_leaves(dim, [p.x, p.y, p.z], state, owner, "minecraft:iron_pickaxe", true) { ic_energy.add_spoil(mut drops, s.bits, s.count.to_i64()) }
+        mine_dug(mut g, dim, x, y, z, state)
+        ic_host.set_block(dim, x, y, z, 0)
+    }
+    for d in drops { drop_goods(dim, c, d) }
+    let bodies: Vec<ic_host.Body> = []
+    let far = radius + 1.5
+    ic_host.bodies(dim, [at.0 - far, at.1 - far, at.2 - far], [at.0 + far, at.1 + far, at.2 + far], mut bodies)
+    for b in bodies {
+        let (dx, dy, dz) = (b.at[0] - at.0, b.at[1] - at.1, b.at[2] - at.2)
+        let harm = ic_energy.blast_harm(std.f64.sqrt(dx * dx + dy * dy + dz * dz), radius)
+        if harm <= 0.0 || b.health <= 0.0 { continue }
+        g.combat.struck = true
+        let kind = if owner != 0 { "minecraft:player_explosion" } else { "minecraft:explosion" }
+        // A player is hit after the tick, where armor and what a death costs count.
+        if b.player != 0 { g.desk.blows.push(Blow { player: b.player, kind: kind, amount: harm.to_f32(), from: .Nobody, by: owner }) } else { ic_host.hurt(b.id, kind, harm.to_f32(), owner) }
+    }
+    ic_host.puff("minecraft:explosion_emitter", dim, (at.0, at.1 + 0.2, at.2), (0.0, 0.0, 0.0), 0.0, 1)
+    ic_host.puff("minecraft:large_smoke", dim, (at.0, at.1 + 0.6, at.2), (radius * 0.4, radius * 0.3, radius * 0.4), 0.03, 25)
+    ic_host.noise("indcomplex:explosion_big", dim, at.0, at.1, at.2, 2.2, if radius > 4.0 { 0.7 } else { 1.0 })
+}
+
+/// The name of a block without its properties, asked for once.
+fn MiningGear.name_of(mut m: MiningGear, state: u32) -> str needs { marrow.WorldRead } {
+    if m.names.lookup(state) is .Some(n) { return n.clone() }
+    let name = bare_state(ic_host.state_name(state))
+    m.names.insert(state, name.clone())
+    name
+}
+
+fn drop_goods(dim: i32, at: ic_work.Pos, d: ic_energy.Spoil) needs { marrow.WorldWrite } {
+    let left = d.count
+    while left > 0 {
+        let n = std.num.min(left, 64)
+        ic_host.drop_item(dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), d.item, n.to_u32())
+        left -= n
+    }
+}
+
+fn stick_prop(id: u64) -> u64 { ic_scene.prop_id(Area.Energy.number(), 0x40_0000_0000 + id) }
+
+fn throw_stick(mut g: Game, player: u32, slot: u16, st: ic_host.StackInfo) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, eye, look)) = ic_host.sight(player) else { return }
+    let (moves, grounded): ([f64; 3], bool) = match ic_host.motion(player) { .Some(m) => (m.speed, m.on_ground), .None => ([0.0; 3], true) }
+    g.grid.gear.thrown += 1
+    let rng = ic_core.Rng.new(g.clock.to_i64() * 31 + g.grid.gear.thrown.to_i64())
+    g.grid.gear.sticks.push(ic_energy.Stick { id: g.grid.gear.thrown, dim: dim, owner: player, at: [eye.0, eye.1 - 0.1, eye.2], speed: ic_energy.thrown([look.0, look.1, look.2], moves, grounded, mut rng), fuse: ic_energy.STICK_FUSE })
+    ic_host.noise("minecraft:item.flintandsteel.use", dim, eye.0, eye.1, eye.2, 0.8, 1.0, .Players)
+    if !ic_host.is_creative(player) { let _ = take_one(player, slot, st) }
+    ic_host.set_cooldown(player, item_hash("dynamite_stick"), 15)
+}
+
+fn sticks_fly(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.grid.gear.sticks.len()
+    while i > 0 {
+        i -= 1
+        let s = g.grid.gear.sticks[i]
+        if !ic_host.loaded(s.dim, s.at[0], s.at[2]) { continue }
+        let far = std.f64.sqrt(s.speed[0] * s.speed[0] + s.speed[1] * s.speed[1] + s.speed[2] * s.speed[2])
+        let face: Option<[f64; 3]> = .None
+        if far > 0.000001 && ic_host.block_ray(s.dim, s.at, [s.speed[0] / far, s.speed[1] / far, s.speed[2] / far], far) is .Some((_at, n)) { face = .Some(n) }
+        let wet = ic_host.is_water(ic_host.get_block(s.dim, std.f64.floor(s.at[0]).to_i32(), std.f64.floor(s.at[1]).to_i32(), std.f64.floor(s.at[2]).to_i32()))
+        if s.fly(face, wet) { ic_host.noise("minecraft:block.wood.hit", s.dim, s.at[0], s.at[1], s.at[2], 0.7, 0.9, .Neutral) }
+        if s.fuse <= 0 {
+            g.scene.remove(stick_prop(s.id))
+            let _ = g.grid.gear.sticks.swap_remove(i) ?? s
+            rock_blast(mut g, s.dim, (s.at[0], s.at[1] + 0.2, s.at[2]), ic_energy.STICK_RADIUS, s.owner)
+            continue
+        }
+        g.grid.gear.sticks[i] = s
+        if s.fuse % 2 == 0 {
+            ic_host.puff("minecraft:smoke", s.dim, (s.at[0], s.at[1] + 0.25, s.at[2]), (0.0, 0.0, 0.0), 0.02, 1)
+            ic_host.puff("minecraft:flame", s.dim, (s.at[0], s.at[1] + 0.28, s.at[2]), (0.0, 0.0, 0.0), 0.01, 1)
+        }
+        if s.fuse % 10 == 0 { ic_host.noise("minecraft:item.firecharge.use", s.dim, s.at[0], s.at[1], s.at[2], 0.25, 2.0, .Neutral) }
+        g.scene.put(stick_prop(s.id), ic_scene.Prop { model: ic_scene.model_key(RACK_ITEM), flags: short_name(item_hash("dynamite_stick")), dim: s.dim, x: s.at[0], y: s.at[1] + 0.15, z: s.at[2], far: 64.0 })
+    }
+}
+
+/// Charges that a detonator set off.
+fn charges_fire(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.grid.gear.due.is_empty() { return }
+    let later: Vec<(ic_energy.ChargeSpot, u64)> = []
+    for (s, when) in std.mem.replace(mut g.grid.gear.due, []) {
+        if g.clock < when {
+            later.push((s, when))
+            continue
+        }
+        let at = spot_pos(s)
+        if block_named(s.dim, at) != "indcomplex:blasting_charge" || !may_blast(g, s.dim, at) { continue }
+        ic_host.set_block(s.dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), 0)
+        rock_blast(mut g, s.dim, heart(at), ic_energy.CHARGE_RADIUS, 0)
+    }
+    g.grid.gear.due = later
+}
+
+/// The links of the detonator in this slot; a new one gets its number now.
+fn detonator_of(mut g: Game, player: u32, slot: u16, st: ic_host.StackInfo) -> Option<u64> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id = (ic_host.item_word(st.meta, KEY_DETONATOR) ?? 0).to_i64()
+    if g.grid.gear.kept.detonators.find_index({ d => d.id == id }) is .Some(i) { return .Some(i) }
+    g.grid.gear.kept.made += 1
+    let fresh = g.grid.gear.kept.made
+    if !ic_host.set_item_word(player, slot, st, KEY_DETONATOR, fresh.to_i32()) { return .None }
+    g.grid.gear.kept.detonators.push(ic_energy.Detonator { id: fresh, links: [] })
+    .Some(g.grid.gear.kept.detonators.len() - 1)
+}
+
+/// Writes on the detonator how many charges it is linked to.
+fn note_links(g: Game, player: u32, slot: u16, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let _ = ic_host.set_item_word(player, slot, ic_host.player_stack_get(player, slot), KEY_LINKS, g.grid.gear.kept.detonators[i].links.len().to_i32())
+}
+
+// ---- items in the hand ----
+
+/// A right click into the air, or on a block that does nothing.
+fn gear_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    let slot = if ev.flags & ic_host.FLAG_OFFHAND != 0 { ic_host.OFF_HAND } else { ic_host.selected_slot(player) }
+    let st = ic_host.player_stack_get(player, slot)
+    if st.count == 0 { return false }
+    let sneaks = ev.flags & ic_host.FLAG_SNEAK != 0
+    if is_item(st.bits, item_hash("dynamite_stick")) {
+        if ic_host.cooldown(player, item_hash("dynamite_stick")) <= 0.0 { throw_stick(mut g, player, slot, st) }
+        return true
+    }
+    if is_hammer(st) && sneaks {
+        let wide = (ic_host.item_word(st.meta, KEY_WIDE) ?? 0) == 0
+        let _ = ic_host.set_item_word(player, slot, st, KEY_WIDE, if wide { 1 } else { 0 })
+        ic_host.say_bar(player, if wide { "Jackhammer: 3-wide mode" } else { "Jackhammer: single mode" })
+        gear_click(player, 0.8, if wide { 1.5 } else { 1.0 })
+        return true
+    }
+    if is_item(st.bits, item_hash("ore_scanner")) {
+        if ic_host.cooldown(player, item_hash("ore_scanner")) <= 0.0 { scan_ore(mut g, player) }
+        return true
+    }
+    if !is_item(st.bits, item_hash("remote_detonator")) { return false }
+    if ic_host.cooldown(player, item_hash("remote_detonator")) > 0.0 { return true }
+    let .Some(i) = detonator_of(mut g, player, slot, st) else { return true }
+    if sneaks {
+        g.grid.gear.kept.detonators[i].links = []
+        note_links(g, player, slot, i)
+        ic_host.say_bar(player, "Detonator cleared")
+        return true
+    }
+    if g.grid.gear.kept.detonators[i].links.is_empty() {
+        ic_host.say_bar(player, "No charges linked: right-click a placed Blasting Charge")
+        return true
+    }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return true }
+    let from = ic_energy.ChargeSpot { dim: dim, x: std.f64.floor(x).to_i64(), y: std.f64.floor(y).to_i64(), z: std.f64.floor(z).to_i64() }
+    let fired = g.grid.gear.kept.detonators[i].fire(from, { s => block_named(s.dim, spot_pos(s)) == "indcomplex:blasting_charge" })
+    for (s, wait) in fired { g.grid.gear.due.push((s, g.clock + wait.to_u64())) }
+    note_links(g, player, slot, i)
+    gear_click(player, 1.0, 0.8)
+    ic_host.say_bar(player, if fired.is_empty() { "No linked charge in range" } else { "FIRE IN THE HOLE: ${fired.len()} charge${if fired.len() > 1 { "s" } else { "" }}" })
+    ic_host.set_cooldown(player, item_hash("remote_detonator"), 20)
+    true
+}
+
+fn gear_click(player: u32, volume: f64, pitch: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    ic_host.noise("minecraft:ui.button.click", dim, x, y, z, volume, pitch, .Players)
+}
+
+fn scan_ore(mut g: Game, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !drain_cells(player, ic_energy.SCAN_COST) {
+        ic_host.say_bar(player, "Scanner needs a charged Power Cell in your inventory")
+        return
+    }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let from = ic_work.Pos.new(std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64(), std.f64.floor(z).to_i64())
+    let r = ic_energy.SCAN_BLOCKS
+    let side = (2 * r + 1).to_u64()
+    let states: Vec<u32> = []
+    ic_host.read_box(dim, [from.x - r, from.y - r, from.z - r], side, mut states)
+    // Each kind of block is asked for its name once, not each block.
+    for s in states { if s != 0 && s != ic_host.BLOCK_MISSING { let _ = g.grid.gear.name_of(s) } }
+    let names = g.grid.gear.names.clone()
+    let lines = ic_energy.scan(from, { p => names.lookup(states[box_cell([from.x - r, from.y - r, from.z - r], side, p.x, p.y, p.z)]) ?? "" },
+        { n =>
+            let id = n.replace("indcomplex:", "")
+            let known = g.trade.market.item_name(id)
+            if known == id { "" } else { known }
+        })
+    for i in 0..lines.len() { let _ = ic_host.tell(player, "§${if lines.len() == 1 { "7" } else if i == 0 { "6" } else { "e" }}${lines[i]}") }
+    ic_host.noise("minecraft:block.beacon.activate", dim, x, y, z, 0.5, 2.0, .Players)
+    ic_host.set_cooldown(player, item_hash("ore_scanner"), 40)
+}
+
+// ---- the drill rig ----
+
+fn is_gear(ev: ic_host.Event, block: str) -> bool { ev.block_hash == content.id_hash("indcomplex", block) }
+
+fn rig_at(mut g: Game, dim: i32, at: ic_work.Pos) -> u64 {
+    if g.grid.gear.kept.rigs.find_index({ r => r.dim == dim && r.x == at.x && r.y == at.y && r.z == at.z }) is .Some(i) { return i }
+    g.grid.gear.kept.rigs.push(ic_energy.Rig.new(dim, at))
+    g.grid.gear.kept.rigs.len() - 1
+}
+
+fn gear_place(mut g: Game, ev: ic_host.Event) { if is_gear(ev, "drill_rig") { let _ = rig_at(mut g, ev.dim, ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())) } }
+
+/// What the rig holds falls out when it is taken down.
+fn gear_break(mut g: Game, ev: ic_host.Event) needs { marrow.WorldWrite } {
+    let at = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    let .Some(i) = g.grid.gear.kept.rigs.find_index({ r => r.dim == ev.dim && r.x == at.x && r.y == at.y && r.z == at.z }) else { return }
+    let r = g.grid.gear.kept.rigs[i].clone()
+    let _ = g.grid.gear.kept.rigs.swap_remove(i) ?? r.clone()
+    if r.bit >= 0 { drop_goods(ev.dim, at, ic_energy.Spoil { item: item_hash(BIT), count: 1 }) }
+    if r.cell >= 0 { drop_held(ev.dim, ev.x, ev.y, ev.z, ic_host.item_with_word(item_hash("power_cell"), KEY_ENERGY, r.cell.to_i32())) }
+    for p in r.pending { drop_goods(ev.dim, at, p) }
+}
+
+/// A right click on a charge or a rig; false when the game shall go on with it.
+fn gear_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    let slot = ic_host.selected_slot(player)
+    let st = ic_host.player_stack_get(player, slot)
+    let at = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    let (x, y, z) = heart(at)
+    if is_gear(ev, "blasting_charge") {
+        if st.count == 0 || !is_item(st.bits, item_hash("remote_detonator")) { return false }
+        let .Some(i) = detonator_of(mut g, player, slot, st) else { return true }
+        let had = g.grid.gear.kept.detonators[i].links.len()
+        let said = g.grid.gear.kept.detonators[i].link(ic_energy.ChargeSpot { dim: ev.dim, x: at.x, y: at.y, z: at.z })
+        note_links(g, player, slot, i)
+        if g.grid.gear.kept.detonators[i].links.len() > had { ic_host.noise("minecraft:ui.button.click", ev.dim, x, y, z, 0.8, 1.6, .Players) }
+        ic_host.say_bar(player, said)
+        return true
+    }
+    let i = rig_at(mut g, ev.dim, at)
+    let r = g.grid.gear.kept.rigs[i].clone()
+    if st.count > 0 && r.bit < 0 && is_item(st.bits, item_hash(BIT)) {
+        g.grid.gear.kept.rigs[i].bit = 0
+        let _ = take_one(player, slot, st)
+        ic_host.noise("minecraft:block.iron_trapdoor.close", ev.dim, x, y, z, 0.9, 0.7)
+        ic_host.say_bar(player, "Carbide bit fitted")
+        return true
+    }
+    if st.count > 0 && r.cell < 0 && is_item(st.bits, item_hash("power_cell")) {
+        g.grid.gear.kept.rigs[i].cell = cell_charge(st)
+        let _ = take_one(player, slot, st)
+        ic_host.noise("minecraft:block.iron_trapdoor.close", ev.dim, x, y, z, 0.9, 1.4)
+        ic_host.say_bar(player, "Power Cell fitted")
+        return true
+    }
+    if st.count == 0 && ev.flags & ic_host.FLAG_SNEAK != 0 {
+        if r.bit >= 0 { g.trade.give(player, ic_market.Gift { item: BIT, count: 1, piece: ic_market.Piece {} }) }
+        if r.cell >= 0 { hand_over(mut g, player, ic_host.item_with_word(item_hash("power_cell"), KEY_ENERGY, r.cell.to_i32())) }
+        g.grid.gear.kept.rigs[i].bit = -1
+        g.grid.gear.kept.rigs[i].cell = -1
+        ic_host.say_bar(player, "Bit and cell removed")
+        return true
+    }
+    ic_host.say_bar(player, r.status(g.work.grid_powered(ev.dim, at), ic_energy.BIT_USES, FULL_CHARGE.to_i64()))
+    true
+}
+
+const SIDES_ROUND: [[i64; 3]; 6] = [[0, -1, 0], [0, 1, 0], [0, 0, -1], [0, 0, 1], [-1, 0, 0], [1, 0, 0]]
+
+/// Hands what was drilled to the chests that touch the rig.
+fn rig_unload(mut r: ic_energy.Rig) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for d in SIDES_ROUND {
+        if r.pending.is_empty() { return }
+        let (x, y, z) = ((r.x + d[0]).to_i32(), (r.y + d[1]).to_i32(), (r.z + d[2]).to_i32())
+        if !ic_host.has_inside(r.dim, x, y, z) { continue }
+        for p in mut r.pending {
+            while p.count > 0 {
+                let n = ic_host.storage_put(r.dim, x, y, z, ic_host.StackInfo { bits: p.item, count: std.num.min(p.count, 64).to_u32() }, false)
+                if n == 0 { break }
+                p.count -= n.to_i64()
+            }
+        }
+        r.pending.retain({ p => p.count > 0 })
+    }
+}
+
+/// Every rig takes its turn once in `RIG_PERIOD` ticks, where its land is loaded.
+fn rigs_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = g.grid.gear.kept.rigs.len()
+    while i > 0 {
+        i -= 1
+        if (g.clock + i) % ic_energy.RIG_PERIOD.to_u64() != 0 { continue }
+        let (dim, at) = (g.grid.gear.kept.rigs[i].dim, ic_work.Pos.new(g.grid.gear.kept.rigs[i].x, g.grid.gear.kept.rigs[i].y, g.grid.gear.kept.rigs[i].z))
+        if ic_host.loaded(dim, at.x.to_f64(), at.z.to_f64()) { rig_turn(mut g, i, dim, at) }
+    }
+}
+
+fn rig_turn(mut g: Game, i: u64, dim: i32, at: ic_work.Pos) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let r = g.grid.gear.kept.rigs[i].clone()
+    let grid = g.work.grid_powered(dim, at)
+    if !r.pending.is_empty() { rig_unload(mut r) }
+    let dig = r.next(grid, may_blast(g, dim, at), ic_host.lowest(dim).to_i64(), { p =>
+        let state = ic_host.get_block(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+        if state == 0 || state == ic_host.BLOCK_MISSING { false } else {
+            let k = ic_host.block_kind(state)
+            !k.air && !k.fluid && k.hardness >= 0.0 && may_blast(g, dim, p) && !ic_host.has_inside(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+        }
+    })
+    let (x, y, z) = heart(at)
+    if dig is .Block { at: p } {
+        let (px, py, pz) = (p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+        let state = ic_host.get_block(dim, px, py, pz)
+        for s in ic_host.block_leaves(dim, [p.x, p.y, p.z], state, 0, "minecraft:netherite_pickaxe", false) { ic_energy.add_spoil(mut r.pending, s.bits, s.count.to_i64()) }
+        mine_dug(mut g, dim, px, py, pz, state)
+        ic_host.crush(dim, [p.x, p.y, p.z], state)
+        if r.drilled(grid, ic_energy.BIT_USES) { ic_host.noise("minecraft:entity.item.break", dim, x, y, z, 1.0, 0.8) }
+        ic_host.puff("minecraft:crit", dim, (x, y + 0.6, z), (0.2, 0.1, 0.2), 0.15, 4)
+        ic_host.puff("minecraft:smoke", dim, (x, y + 0.7, z), (0.15, 0.1, 0.15), 0.01, 2)
+        ic_host.noise("minecraft:block.netherite_block.break", dim, x, y, z, 0.7, 0.5)
+        ic_host.noise("minecraft:block.piston.contract", dim, x, y, z, 0.5, 1.7)
+        rig_unload(mut r)
+    }
+    let _ = ic_host.set_state(dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), "working", if dig is .Rest { "false" } else { "true" })
+    g.grid.gear.kept.rigs[i] = move r
+}
+
+// ---- the hard hat ----
+
+/// Its lamp shines by itself where it is dark.
+fn hat_lamp(player: u32, night: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let st = ic_host.player_stack_get(player, body_slot(0))
+    if st.count == 0 || !is_item(st.bits, item_hash("hard_hat")) { return }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let (lamps, sky) = ic_host.light_at(dim, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32())
+    let day = sky.to_i64() - if night { 11 } else { 0 }
+    if std.num.max(lamps.to_i64(), day) <= 7 { ic_host.effect(player, "minecraft:night_vision", 260) }
+}
+
+// ---- time ----
+
+fn gear_tick(mut g: Game, c: Crowd) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    hammers_dig(mut g)
+    sticks_fly(mut g)
+    charges_fire(mut g)
+    rigs_tick(mut g)
+    for i in 0..c.count { if (g.clock + i) % 10 == 3 { hammers_tick(c.ids[i]) } }
+    if g.clock % 20 == 13 {
+        let night = g.work.is_night()
+        for p in c.ids[0..c.count] { hat_lamp(p, night) }
+    }
+}

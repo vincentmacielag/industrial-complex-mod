@@ -1,0 +1,451 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Armor rules: tier data, pieces, incoming/fall damage, movement modifiers, NVG, power and
+// charging station. World/inventory side effects are returned as outcomes for the host.
+
+pub const ARMOR_HEAD: u8 = 0u8
+pub const ARMOR_CHEST: u8 = 1u8
+pub const ARMOR_LEGS: u8 = 2u8
+pub const ARMOR_FEET: u8 = 3u8
+pub const ARMOR_NONE: u8 = 4u8
+pub const ARMOR_MAX_ENERGY: i32 = 12000
+pub const ARMOR_NVG_DURATION: i64 = 300
+pub const ARMOR_FIRE_RES_DURATION: i64 = 60
+
+@derive(Copy)
+pub struct ArmorPiece {
+    pub present: bool
+    pub ballistic: bool
+    pub tier: u8
+    pub slot: u8
+    pub defense: i32
+}
+
+pub fn armor_piece_empty() -> ArmorPiece {
+    ArmorPiece { present: false, ballistic: false, tier: 0u8, slot: ARMOR_NONE, defense: 0 }
+}
+
+pub fn armor_share(slot: u8) -> f32 {
+    if slot == ARMOR_HEAD { 0.2f32 } else if slot == ARMOR_CHEST { 0.4f32 } else if slot == ARMOR_LEGS { 0.25f32 } else if slot == ARMOR_FEET { 0.15f32 } else { 0.0f32 }
+}
+
+pub fn armor_clamp_energy(value: i32) -> i32 {
+    if value < 0 { 0 } else if value > ARMOR_MAX_ENERGY { ARMOR_MAX_ENERGY } else { value }
+}
+
+pub fn armor_piece_bullet(tables: Tables, tier_index: i32, slot: u8) -> f32 {
+    if tier_index < 0 { return 0.0f32 }
+    tables.armor_tiers[tier_index.to_u64()].bullet * armor_share(slot)
+}
+
+pub fn armor_piece_blast(tables: Tables, tier_index: i32, slot: u8) -> f32 {
+    if tier_index < 0 { return 0.0f32 }
+    tables.armor_tiers[tier_index.to_u64()].blast * armor_share(slot)
+}
+
+pub fn armor_exo_pieces(tables: Tables, pieces: [ArmorPiece]) -> i32 {
+    let count: i32 = 0
+    for index in 0..pieces.len() {
+        let piece = pieces[index]
+        if piece.present && piece.ballistic && piece.tier.to_i32() == tables.armor_exo { count += 1 }
+    }
+    count
+}
+
+pub fn armor_powered(tables: Tables, pieces: [ArmorPiece], chest_energy: i32) -> bool {
+    if pieces.len() < 2 { return false }
+    let chest = pieces[1]
+    chest.present && chest.ballistic && chest.tier.to_i32() == tables.armor_exo && chest_energy > 0
+}
+
+pub fn armor_full_power_set(tables: Tables, pieces: [ArmorPiece], chest_energy: i32) -> bool {
+    armor_exo_pieces(tables, pieces) == 4 && armor_powered(tables, pieces, chest_energy)
+}
+
+pub fn armor_reduction(tables: Tables, pieces: [ArmorPiece], is_bullet: bool, is_explosion: bool) -> f32 {
+    if !is_bullet && !is_explosion { return 0.0f32 }
+    let total: f32 = 0.0f32
+    for index in 0..pieces.len() {
+        let piece = pieces[index]
+        if piece.present && piece.ballistic {
+            if is_bullet {
+                total += armor_piece_bullet(tables, piece.tier.to_i32(), piece.slot)
+            } else {
+                total += armor_piece_blast(tables, piece.tier.to_i32(), piece.slot)
+            }
+        }
+    }
+    if is_bullet {
+        let pts: i32 = 0
+        for index in 0..pieces.len() {
+            let piece = pieces[index]
+            if piece.present && !piece.ballistic { pts += piece.defense }
+        }
+        let pts_raw = pts.to_f32() * 0.01f32
+        let pts_cap = if pts_raw < 0.25f32 { pts_raw } else { 0.25f32 }
+        total = 1.0f32 - (1.0f32 - total) * (1.0f32 - pts_cap)
+    }
+    let capped = if total < 0.95f32 { total } else { 0.95f32 }
+    capped
+}
+
+@derive(Copy)
+pub struct WearOutcome {
+    pub damage_after: i32
+    pub broken: bool
+}
+
+pub fn armor_wear(damage: i32, max_damage: i32, unbreakable: bool) -> WearOutcome {
+    if unbreakable || max_damage <= 0 {
+        return WearOutcome { damage_after: damage, broken: false }
+    }
+    let next = damage + 1
+    if next >= max_damage {
+        WearOutcome { damage_after: 0, broken: true }
+    } else {
+        WearOutcome { damage_after: next, broken: false }
+    }
+}
+
+@derive(Copy)
+pub struct IncomingOutcome {
+    pub applied: bool
+    pub canceled: bool
+    pub red: f32
+    pub before: f32
+    pub after: f32
+    pub energy_cost: i32
+    pub energy_after: i32
+    pub wear: bool
+}
+
+pub fn armor_incoming(tables: Tables, pieces: [ArmorPiece], chest_energy: i32, chest_damage: i32, chest_max_damage: i32, chest_unbreakable: bool, is_bullet: bool, is_explosion: bool, is_fire: bool, is_fall: bool, before: f32) -> IncomingOutcome {
+    let full = armor_full_power_set(tables, pieces, chest_energy)
+    if full && (is_fire || is_fall) {
+        return IncomingOutcome {
+            applied: false, canceled: true, red: 0.0f32, before: before, after: before,
+            energy_cost: 0, energy_after: chest_energy, wear: false,
+        }
+    }
+    let red = armor_reduction(tables, pieces, is_bullet, is_explosion)
+    if red > 0.0f32 {
+        let after = before * (1.0f32 - red)
+        let chest_breaks = is_bullet && pieces.len() > 1 && pieces[1].present && pieces[1].ballistic && armor_wear(chest_damage, chest_max_damage, chest_unbreakable).broken
+        let powered_after = armor_powered(tables, pieces, chest_energy) && !chest_breaks
+        let cost: i32 = 0
+        let energy_after = if powered_after {
+            cost = round_f32_i32((before - after) * 4.0f32)
+            armor_clamp_energy(chest_energy - cost)
+        } else if chest_breaks {
+            0
+        } else {
+            chest_energy
+        }
+        return IncomingOutcome {
+            applied: true, canceled: false, red: red, before: before, after: after,
+            energy_cost: cost, energy_after: energy_after, wear: is_bullet,
+        }
+    }
+    IncomingOutcome {
+        applied: false, canceled: false, red: red, before: before, after: before,
+        energy_cost: 0, energy_after: chest_energy, wear: false,
+    }
+}
+
+pub fn armor_slow(tables: Tables, pieces: [ArmorPiece], chest_energy: i32) -> f64 {
+    let powered = armor_powered(tables, pieces, chest_energy)
+    let slow: f64 = 0.0
+    for index in 0..pieces.len() {
+        let piece = pieces[index]
+        if piece.present && piece.ballistic {
+            let tier = tables.armor_tiers[piece.tier.to_u64()]
+            if piece.tier.to_i32() == tables.armor_exo {
+                if powered { slow += tier.slow.to_f64() } else { slow += 0.06f64 }
+            } else {
+                slow += tier.slow.to_f64()
+            }
+        }
+    }
+    slow
+}
+
+@derive(Copy)
+pub struct ArmorMods {
+    pub speed: f64
+    pub step: f64
+    pub attack: f64
+    pub mining: f64
+    pub kb: f64
+}
+
+pub fn armor_mods(tables: Tables, pieces: [ArmorPiece], chest_energy: i32) -> ArmorMods {
+    let slow = armor_slow(tables, pieces, chest_energy)
+    let full = armor_full_power_set(tables, pieces, chest_energy)
+    ArmorMods {
+        speed: if slow == 0.0 { 0.0f64 } else { -slow },
+        step: if full { 0.6f64 } else { 0.0f64 },
+        attack: if full { 5.0f64 } else { 0.0f64 },
+        mining: if full { 0.8f64 } else { 0.0f64 },
+        kb: if full { 1.0f64 } else { 0.0f64 },
+    }
+}
+
+@derive(Copy)
+pub struct FullTick {
+    pub clear_fire: bool
+    pub grant_fire_res: bool
+}
+
+pub fn armor_full_tick(full: bool, on_fire: bool, tick_count: i64) -> FullTick {
+    if !full {
+        return FullTick { clear_fire: false, grant_fire_res: false }
+    }
+    FullTick { clear_fire: on_fire, grant_fire_res: tick_count % 20 == 0 }
+}
+
+@derive(Copy)
+pub struct DrainOutcome {
+    pub active: bool
+    pub energy_after: i32
+    pub raw_energy: i32
+    pub drained: i32
+    pub sound: bool
+}
+
+pub fn armor_drain(tick_count: i64, powered: bool, exo_pieces: i32, chest_energy: i32, vel_sq: f64, sprinting: bool, nvg_on_head: bool) -> DrainOutcome {
+    if !powered || tick_count % 20 != 0 {
+        return DrainOutcome { active: false, energy_after: chest_energy, raw_energy: chest_energy, drained: 0, sound: false }
+    }
+    let mut_drain: i32 = if vel_sq > 0.002 { 5 } else { 1 }
+    if sprinting { mut_drain += 3 }
+    if nvg_on_head && exo_pieces > 0 { mut_drain += 1 }
+    let exo_min = if exo_pieces > 1 { exo_pieces } else { 1 }
+    let drained = mut_drain * exo_min / 4
+    let raw = chest_energy - drained
+    let after = armor_clamp_energy(raw)
+    DrainOutcome { active: true, energy_after: after, raw_energy: raw, drained: drained, sound: raw <= 0 }
+}
+
+@derive(Copy)
+pub struct HeadTickOutcome {
+    pub nvg_after: bool
+    pub grant_effect: bool
+    pub remove_effect: bool
+    pub wear_called: bool
+    pub head_damage_after: i32
+    pub head_broken: bool
+}
+
+pub fn armor_head_tick(tables: Tables, head_tier: i32, head_nvg_on: bool, powered: bool, tick_count: i64, head_damage: i32, head_max_damage: i32, head_unbreakable: bool, effect_present: bool, effect_ambient: bool, effect_visible: bool, effect_duration: i64) -> HeadTickOutcome {
+    let nvg_item = head_tier == tables.armor_tactical || head_tier == tables.armor_exo
+    let nvg_after = head_nvg_on
+    let grant = false
+    let remove = false
+    let wear_called = false
+    let damage_after = head_damage
+    let broken = false
+    if nvg_item && head_nvg_on {
+        if head_tier == tables.armor_exo && !powered {
+            nvg_after = false
+        } else {
+            if tick_count % 40 == 0 { grant = true }
+            if head_tier == tables.armor_tactical && tick_count % 100 == 0 {
+                wear_called = true
+                let worn = armor_wear(head_damage, head_max_damage, head_unbreakable)
+                damage_after = worn.damage_after
+                broken = worn.broken
+            }
+        }
+    } else if tick_count % 20 == 0 {
+        if effect_present && effect_ambient && !effect_visible && effect_duration <= 300 && (!nvg_item || !head_nvg_on) {
+            remove = true
+        }
+    }
+    HeadTickOutcome {
+        nvg_after: nvg_after, grant_effect: grant, remove_effect: remove,
+        wear_called: wear_called, head_damage_after: damage_after, head_broken: broken,
+    }
+}
+
+pub struct AutoLoadOutcome {
+    pub chest_energy: i32
+    pub cell_index: i64
+    pub cell_energy_after: i32
+    pub message: str
+    pub loaded: bool
+    pub has_warn: bool
+    pub warn_at: i64
+}
+
+pub fn armor_auto_load(tables: Tables, chest_energy: i32, cells: [i32], now: i64, has_warn: bool, warn_at: i64) -> AutoLoadOutcome {
+    if chest_energy > 600 {
+        let mut_warn = has_warn
+        let mut_warn_at = warn_at
+        if chest_energy > 3000 {
+            mut_warn = false
+            mut_warn_at = 0
+        }
+        return AutoLoadOutcome {
+            chest_energy: chest_energy, cell_index: -1, cell_energy_after: 0, message: "",
+            loaded: false, has_warn: warn_has(mut_warn), warn_at: warn_value(mut_warn_at),
+        }
+    }
+    let best_index: i64 = -1
+    let best_energy: i32 = 0
+    for index in 0..cells.len() {
+        let value = cells[index]
+        if value > best_energy {
+            best_index = index.to_i64()
+            best_energy = value
+        }
+    }
+    if best_index >= 0 && best_energy > 0 {
+        let room = ARMOR_MAX_ENERGY - chest_energy
+        let add = if best_energy < room { best_energy } else { room }
+        let total = chest_energy + add
+        let chest_after = armor_clamp_energy(total)
+        let cell_after = armor_clamp_energy(best_energy - add)
+        let pct = round_f32_i32(100.0f32 * total.to_f32() / 12000.0f32)
+        let text = tables.message("auto_load_prefix")
+        text.push("${pct}")
+        text.push(tables.message("auto_load_suffix"))
+        return AutoLoadOutcome {
+            chest_energy: chest_after, cell_index: best_index, cell_energy_after: cell_after,
+            message: text, loaded: true, has_warn: false, warn_at: 0,
+        }
+    }
+    if !has_warn || now - warn_at > 600 {
+        let text = if chest_energy <= 0 { tables.message("suit_depleted") } else { tables.message("suit_low") }
+        return AutoLoadOutcome {
+            chest_energy: chest_energy, cell_index: -1, cell_energy_after: 0, message: text,
+            loaded: false, has_warn: true, warn_at: now,
+        }
+    }
+    AutoLoadOutcome {
+        chest_energy: chest_energy, cell_index: -1, cell_energy_after: 0, message: "",
+        loaded: false, has_warn: has_warn, warn_at: warn_at,
+    }
+}
+
+priv fn warn_has(value: bool) -> bool { value }
+priv fn warn_value(value: i64) -> i64 { value }
+
+pub struct ToggleOutcome {
+    pub nvg_after: bool
+    pub message: str
+    pub effect_removed: bool
+}
+
+pub fn armor_toggle_nvg(tables: Tables, head_tier: i32, nvg_on: bool, powered: bool, effect_present: bool, effect_ambient: bool, effect_duration: i64) -> ToggleOutcome {
+    if head_tier != tables.armor_tactical && head_tier != tables.armor_exo {
+        return ToggleOutcome { nvg_after: nvg_on, message: "", effect_removed: false }
+    }
+    let turn_on = !nvg_on
+    if turn_on && head_tier == tables.armor_exo && !powered {
+        return ToggleOutcome { nvg_after: nvg_on, message: tables.message("no_power"), effect_removed: false }
+    }
+    let removed = !turn_on && effect_present && effect_ambient && effect_duration <= 300
+    let message = if turn_on { tables.message("nvg_on") } else { tables.message("nvg_off") }
+    ToggleOutcome { nvg_after: turn_on, message: message, effect_removed: removed }
+}
+
+pub struct ExoUseOutcome {
+    pub handled: bool
+    pub kind: u8
+    pub self_after: i32
+    pub other_after: i32
+    pub other_present: bool
+    pub cell_created: bool
+    pub cell_energy: i32
+    pub message: str
+}
+
+pub fn armor_exo_use(tables: Tables, other_is_cell: bool, other_empty: bool, other_energy: i32, self_energy: i32, shift: bool) -> ExoUseOutcome {
+    if other_is_cell && !shift {
+        let cell = other_energy
+        let room = ARMOR_MAX_ENERGY - self_energy
+        let add = if cell < room { cell } else { room }
+        if add > 0 {
+            let total = self_energy + add
+            let self_after = armor_clamp_energy(total)
+            let other_after = armor_clamp_energy(cell - add)
+            let pct = round_f32_i32(100.0f32 * total.to_f32() / 12000.0f32)
+            let text = tables.message("cell_loaded_prefix")
+            text.push("${pct}")
+            text.push(tables.message("cell_loaded_suffix"))
+            return ExoUseOutcome {
+                handled: true, kind: 1u8, self_after: self_after, other_after: other_after,
+                other_present: true, cell_created: false, cell_energy: 0, message: text,
+            }
+        }
+        return ExoUseOutcome {
+            handled: true, kind: 2u8, self_after: self_energy, other_after: other_energy,
+            other_present: true, cell_created: false, cell_energy: 0, message: tables.message("cell_empty"),
+        }
+    }
+    if shift && other_empty && self_energy > 0 {
+        return ExoUseOutcome {
+            handled: true, kind: 3u8, self_after: 0, other_after: other_energy,
+            other_present: false, cell_created: true, cell_energy: armor_clamp_energy(self_energy), message: "",
+        }
+    }
+    ExoUseOutcome {
+        handled: false, kind: 0u8, self_after: self_energy, other_after: other_energy,
+        other_present: !other_empty, cell_created: false, cell_energy: 0, message: "",
+    }
+}
+
+@derive(Copy)
+pub struct StompParams {
+    pub power: f32
+    pub damage: f32
+    pub radius: f64
+    pub knockback: f64
+    pub energy_cost: i32
+}
+
+pub fn armor_stomp_params(dist: f32) -> StompParams {
+    let raw = (dist - 3.0f32) / 12.0f32 + 0.25f32
+    let power = if raw < 1.0f32 { raw } else { 1.0f32 }
+    StompParams {
+        power: power,
+        damage: 2.0f32 + 8.0f32 * power,
+        radius: 2.5f64 + (3.0f32 * power).to_f64(),
+        knockback: 0.9f64 + power.to_f64(),
+        energy_cost: 60,
+    }
+}
+
+pub fn armor_stomp_reach(origin: Vec3, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64, alive: bool, is_self: bool, radius: f64) -> bool {
+    if !alive || is_self { return false }
+    let qmin_x = origin.x - radius
+    let qmax_x = origin.x + radius
+    let qmin_y = origin.y - 1.5
+    let qmax_y = origin.y + 1.5
+    let qmin_z = origin.z - radius
+    let qmax_z = origin.z + radius
+    qmin_x < max_x && qmax_x > min_x && qmin_y < max_y && qmax_y > min_y && qmin_z < max_z && qmax_z > min_z
+}
+
+@derive(Copy)
+pub struct FallOutcome {
+    pub multiplier: f32
+    pub stomped: bool
+    pub params: StompParams,
+    pub chest_energy_after: i32,
+}
+
+pub fn armor_fall(tables: Tables, pieces: [ArmorPiece], chest_energy: i32, dist: f32, multiplier_in: f32, suit_slam: bool) -> FallOutcome {
+    let none = StompParams { power: 0.0f32, damage: 0.0f32, radius: 0.0, knockback: 0.0, energy_cost: 0 }
+    if !armor_full_power_set(tables, pieces, chest_energy) {
+        return FallOutcome { multiplier: multiplier_in, stomped: false, params: none, chest_energy_after: chest_energy }
+    }
+    if !suit_slam && dist > 3.0f32 {
+        return FallOutcome {
+            multiplier: 0.0f32, stomped: true, params: armor_stomp_params(dist),
+            chest_energy_after: armor_clamp_energy(chest_energy - 60),
+        }
+    }
+    FallOutcome { multiplier: 0.0f32, stomped: false, params: none, chest_energy_after: chest_energy }
+}
+

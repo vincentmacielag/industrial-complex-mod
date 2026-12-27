@@ -1,0 +1,537 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Oracle fixtures come from tools/dump original runs; every column must match by plain equality.
+const SPINDLE_IDS: [str; 4] = ["", "spindle_upgrade_1", "spindle_upgrade_2", "spindle_upgrade_3"]
+
+// Oracle files live under ic/data/oracle (or ../../../ from a test cwd).
+fn oracle_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists("ic/data")? {
+        return std.sys.Fs.read_text("ic/data/oracle/${name}")?
+    }
+    std.sys.Fs.read_text("../../../ic/data/oracle/${name}")?
+}
+
+fn oracle_table(name: str) -> ic_core.Table needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    ic_core.Table.parse(oracle_text(name)?)
+}
+
+fn text_col(t: ic_core.Table, r: u64, n: str) -> str {
+    t.text(r, t.col(n)).to_owned()
+}
+
+fn raw_f64(t: ic_core.Table, r: u64, n: str) -> f64 {
+    std.f64.from_bits(t.int(r, t.col(n)).to_u64())
+}
+
+fn raw_f32(t: ic_core.Table, r: u64, n: str) -> f64 {
+    std.f32.from_bits(t.int(r, t.col(n)).to_u32()).to_f64()
+}
+
+fn itg(t: ic_core.Table, r: u64, n: str) -> i64 {
+    t.int(r, t.col(n))
+}
+
+fn assert_eq(label: str, got: str, want: str) needs { std.test.Asserts } {
+    std.test.assert_eq(label, got, want)
+}
+
+fn assert_int(t: ic_core.Table, r: u64, n: str, expected: i64) {
+    assert itg(t, r, n) == expected
+}
+
+fn assert_f64(t: ic_core.Table, r: u64, n: str, expected: f64) needs { std.test.Asserts } {
+    let got = std.f64.to_bits(expected)
+    let want = t.int(r, t.col(n)).to_u64()
+    if got != want {
+        std.test.assert_eq("${n} row ${r} got ${got} want ${want}", "${got}", "${want}")
+    }
+}
+
+fn assert_f32(t: ic_core.Table, r: u64, n: str, expected: f64) needs { std.test.Asserts } {
+    let want = t.int(r, t.col(n)).to_u64()
+    let bits = std.f32.to_bits(expected.to_f32()).to_u64()
+    if bits != want {
+        std.test.assert_eq("${n} row ${r} bits got ${bits} want ${want}", "${bits}", "${want}")
+    }
+    let wide = std.f64.to_bits(std.f32.from_bits(want.to_u32()).to_f64())
+    let got = std.f64.to_bits(expected)
+    if got != wide {
+        std.test.assert_eq("${n} row ${r} wide got ${got} want ${wide}", "${got}", "${wide}")
+    }
+}
+
+fn assert_bool(t: ic_core.Table, r: u64, n: str, expected: bool) {
+    assert (text_col(t, r, n) == "true") == expected
+}
+
+fn assert_text(t: ic_core.Table, r: u64, n: str, expected: str) {
+    assert text_col(t, r, n) == expected
+}
+
+fn b64d(s: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(s, std.enc.Base64.Standard) ?? []
+}
+
+fn bname(b: BrandDef) -> str {
+    if b.id.len() == 0 {
+        "plain"
+    } else {
+        b.id.clone()
+    }
+}
+
+// Tick time uses the same Machine and speed_mult path as runtime.
+fn tick_total(t: Tables, machine_index: u32, job_index: u32, brand: u8, spindle: u8, powered: bool, crew: f64) -> u32 {
+    let m = Machine.new(t, machine_index, Pos.new(0, 64, 0), 2, brand, 1)
+    m.job = job_index + 1
+    m.crew = crew
+    if spindle > 0 {
+        m.slots[7] = Stack.of(t.item(SPINDLE_IDS[spindle.to_u64()]), 1)
+    }
+    m.powered = powered
+    cycle_ticks(t.jobs[job_index.to_u64()].ticks, speed_mult(t, m, job_index, 0))
+}
+
+test "oracle: clean zone reasons and the state of a ready machine match the original" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let rows = oracle_table("oracle_clean.tsv")?
+        assert rows.len() == 288
+        for r in 0..rows.len() {
+            let kind = t.machine(text_col(rows, r, "machine"))
+            let machine_def = t.machines[kind.to_u64()]
+            let pos = Pos.new(0, 64, 0)
+            let top = pos.y + (std.num.parse_i64(text_col(rows, r, "roof")) ?? -1)
+            let air = false
+            if text_col(rows, r, "unit_x").len() > 0 {
+                let unit = pos.offset(itg(rows, r, "unit_x"), itg(rows, r, "unit_y"), itg(rows, r, "unit_z"))
+                air = (unit.x - pos.x).abs() <= CLEAN_RANGE && (unit.y - pos.y).abs() <= CLEAN_RANGE && (unit.z - pos.z).abs() <= CLEAN_RANGE
+                // An air unit straight above the machine is a roof as well.
+                if unit.x == 0 && unit.z == 0 {
+                    top = std.num.max(top, unit.y)
+                }
+            }
+            let problem = clean_problem(top >= pos.y + machine_def.h.to_i64(), air)
+            assert_text(rows, r, "problem", problem)
+            assert machine_def.clean == (text_col(rows, r, "needed") == "true")
+            let m = Machine.new(t, kind, pos, 2, 0, 1)
+            let job = machine_def.jobs[0]
+            m.job = job + 1
+            m.running = true
+            m.clean = problem.len() == 0
+            for inp in t.jobs[job.to_u64()].inputs {
+                let _ = m.add_stock(t, Stack { inspected: inp.inspected, ..Stack.of(inp.alts[0], inp.count) })
+            }
+            // The town grid is up in the original's test world.
+            tick_machine(t, mut m, 200, true)
+            assert_int(rows, r, "status", m.status.to_i64())
+            assert_text(rows, r, "text", status_text(m.status))
+        }
+    }
+}
+
+test "oracle: jobs machines and all machine-job pairs match the original" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let oracle_jobs = oracle_table("oracle_jobs.tsv")?
+        assert oracle_jobs.len() == 840 && t.jobs.len() == 840
+        for r in 0..oracle_jobs.len() {
+            let jid = text_col(oracle_jobs, r, "job")
+            let job_index = t.job_map.lookup_str(jid) ?? 999999
+            assert job_index < t.jobs.len().to_u32()
+            let j = t.jobs[job_index.to_u64()]
+            assert_text(oracle_jobs, r, "output", t.items.ids[j.output.to_u64()])
+            assert_int(oracle_jobs, r, "out_count", j.out_count.to_i64())
+            assert_text(oracle_jobs, r, "kind", j.kind)
+            assert_int(oracle_jobs, r, "min_tier", j.min_tier.to_i64())
+            assert_int(oracle_jobs, r, "ticks", j.ticks.to_i64())
+            assert_text(oracle_jobs, r, "metal", j.metal)
+            assert_bool(oracle_jobs, r, "graded", j.graded)
+            assert_int(oracle_jobs, r, "size", j.size.to_i64())
+            assert_int(oracle_jobs, r, "insert_level", j.insert_level.to_i64())
+        }
+        let oracle_machines = oracle_table("oracle_machines.tsv")?
+        assert oracle_machines.len() == 94 && t.machines.len() > 94
+        for r in 0..oracle_machines.len() {
+            let machine_index = t.machine_map.lookup_str(text_col(oracle_machines, r, "machine")) ?? 999999
+            assert machine_index < t.machines.len().to_u32()
+            let m = t.machines[machine_index.to_u64()]
+            assert_text(oracle_machines, r, "display", m.display)
+            assert_int(oracle_machines, r, "w", m.w.to_i64())
+            assert_int(oracle_machines, r, "d", m.d.to_i64())
+            assert_int(oracle_machines, r, "h", m.h.to_i64())
+            assert_text(oracle_machines, r, "kind", m.kind)
+            assert_int(oracle_machines, r, "tier", m.tier.to_i64())
+            assert_f32(oracle_machines, r, "speed", m.speed)
+            assert_int(oracle_machines, r, "price", m.price)
+            assert_int(oracle_machines, r, "batch", m.batch.to_i64())
+            assert_int(oracle_machines, r, "max_size", m.max_size.to_i64())
+        }
+        let oracle_machine_jobs = oracle_table("oracle_machine_jobs.tsv")?
+        assert oracle_machine_jobs.len() == 1843
+        for r in 0..oracle_machine_jobs.len() {
+            let mid = text_col(oracle_machine_jobs, r, "machine")
+            let jid = text_col(oracle_machine_jobs, r, "job")
+            let machine_index = t.machine_map.lookup_str(mid) ?? 999999
+            let job_index = t.job_map.lookup_str(jid) ?? 999999
+            assert machine_index < t.machines.len().to_u32() && job_index < t.jobs.len().to_u32()
+            assert can_run(t, machine_index, job_index)
+            let j = t.jobs[job_index.to_u64()]
+            let machine_def = t.machines[machine_index.to_u64()]
+            assert_text(oracle_machine_jobs, r, "kind", j.kind)
+            assert_text(oracle_machine_jobs, r, "metal", j.metal)
+            assert_bool(oracle_machine_jobs, r, "graded", j.graded)
+            assert_int(oracle_machine_jobs, r, "out_count", j.out_count.to_i64())
+            assert_int(oracle_machine_jobs, r, "job_ticks", j.ticks.to_i64())
+            assert_int(oracle_machine_jobs, r, "tier", j.min_tier.to_i64())
+            assert_int(oracle_machine_jobs, r, "size", j.size.to_i64())
+            assert_int(oracle_machine_jobs, r, "max_size", machine_def.max_size.to_i64())
+            assert_int(oracle_machine_jobs, r, "insert_level", j.insert_level.to_i64())
+            let plain_c = tick_total(t, machine_index, job_index, 0, 0, false, 1.0)
+            assert_int(oracle_machine_jobs, r, "total_plain", plain_c.to_i64())
+            for brand_index in 0..t.brands.len() {
+                let b = t.brands[brand_index]
+                let brand_name = bname(b)
+                let got = tick_total(t, machine_index, job_index, brand_index.to_u8(), 0, false, 1.0)
+                assert_int(oracle_machine_jobs, r, "sp_${brand_name}", got.to_i64())
+                assert_f64(oracle_machine_jobs, r, "wear_${brand_name}", brand_wear_for(b, j.metal))
+                assert_f64(oracle_machine_jobs, r, "worse_${brand_name}", b.worse)
+                assert_f64(oracle_machine_jobs, r, "better_${brand_name}", b.better)
+            }
+            assert_f64(oracle_machine_jobs, r, "insert_wear_plain", brand_wear_for(t.brands[0], j.metal))
+            for spindle_level in 1..4 {
+                let got = tick_total(t, machine_index, job_index, 0, spindle_level.to_u8(), false, 1.0)
+                assert_int(oracle_machine_jobs, r, "up_spindle${spindle_level}", got.to_i64())
+            }
+            assert_int(oracle_machine_jobs, r, "up_powered", tick_total(t, machine_index, job_index, 0, 0, true,
+                1.0).to_i64())
+            let crew = raw_f64(oracle_machine_jobs, r, "crew_factor")
+            assert_int(oracle_machine_jobs, r, "total_crew", tick_total(t, machine_index, job_index, 0, 0, false,
+                crew).to_i64())
+            assert_int(oracle_machine_jobs, r, "total_crew_powered", tick_total(t, machine_index, job_index, 0, 0, true,
+                crew).to_i64())
+            assert_int(oracle_machine_jobs, r, "grade_base", grade_base_tier(machine_def.tier))
+            assert_int(oracle_machine_jobs, r, "precision_shift", grade_precision_shift())
+            assert_f64(oracle_machine_jobs, r, "tier1_up", grade_tier1_up(machine_def.tier))
+            assert_f64(oracle_machine_jobs, r, "tier3_down", grade_tier3_down(machine_def.tier))
+            assert_f64(oracle_machine_jobs, r, "tier4_down", grade_tier4_down(machine_def.tier))
+        }
+    }
+}
+
+test "oracle: smelting generators and hosting formulas match the original" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let oracle_smelt = oracle_table("oracle_smelt.tsv")?
+        assert oracle_smelt.len() == 28 && t.smelts.len() == 28
+        for r in 0..oracle_smelt.len() {
+            let rid = text_col(oracle_smelt, r, "recipe")
+            let smelt_index: i64 = -1
+            for i in 0..t.smelts.len() {
+                if t.smelts[i].id == rid {
+                    smelt_index = i.to_i64()
+                }
+            }
+            assert smelt_index >= 0
+            let smelt = t.smelts[smelt_index.to_u64()]
+            let furn = text_col(oracle_smelt, r, "furnace")
+            let kind: u8 = if furn == "CRUCIBLE" {
+                0
+            } else if furn == "ARC" {
+                1
+            } else {
+                2
+            }
+            assert smelt.kind == kind
+            assert_int(oracle_smelt, r, "out_count", smelt.count.to_i64())
+            assert_int(oracle_smelt, r, "ticks", smelt.ticks)
+            assert_text(oracle_smelt, r, "output", t.items.ids[smelt.output.to_u64()])
+            let batch = itg(oracle_smelt, r, "batch")
+            assert t.smelt_batch[kind.to_u64()].to_i64() == batch
+            let heat = itg(oracle_smelt, r, "heat_per_unit")
+            assert t.smelt_heat[kind.to_u64()] == heat
+            assert_int(oracle_smelt, r, "ticks_full", smelt_cycle(smelt.ticks, batch, batch))
+            assert_int(oracle_smelt, r, "ticks_one", smelt_cycle(smelt.ticks, batch, 1))
+            assert_int(oracle_smelt, r, "ticks_half", smelt_cycle(smelt.ticks, batch, batch / 2))
+            assert_int(oracle_smelt, r, "heat_full", batch * heat)
+            assert itg(oracle_smelt, r, "grid_heat") == 0
+            let furnace = Smelter.new(kind)
+            assert_bool(oracle_smelt, r, "needs_research", !may_melt(furnace, smelt))
+            furnace.researched.push(smelt.research.clone())
+            assert may_melt(furnace, smelt)
+        }
+        let oracle_generators = oracle_table("oracle_generators.tsv")?
+        assert oracle_generators.len() == 8 && t.gens.len() == 8
+        let fuel_cols: [str; 10] = ["burn_coal", "burn_charcoal", "burn_coal_block",
+            "burn_planks", "burn_blaze", "burn_lava", "burn_fuel_barrel", "burn_jet", "burn_fission", "burn_fusion"]
+        let fuel_ids: [str; 10] = ["minecraft:coal", "minecraft:charcoal",
+            "minecraft:coal_block", "minecraft:oak_planks", "minecraft:blaze_rod",
+            "minecraft:lava_bucket", "fuel_barrel", "jet_fuel_barrel", "reactor_fuel_assembly", "fusion_fuel_cell"]
+        for r in 0..oracle_generators.len() {
+            let gmid = text_col(oracle_generators, r, "machine")
+            let def = t.gen_map.lookup_str(gmid) ?? 255
+            assert def < 8
+            let gen_def = t.gens[def.to_u64()]
+            assert gen_def.id == def
+            assert_text(oracle_generators, r, "machine", gen_def.machine_id)
+            assert_int(oracle_generators, r, "range", gen_def.range)
+            assert_int(oracle_generators, r, "cap", gen_def.cap)
+            assert_bool(oracle_generators, r, "free", gen_def.free)
+            assert_int(oracle_generators, r, "litre_ticks", gen_def.litre_ticks)
+            let generator = Generator.new(t, gmid, Pos.new(0, 0, 0), 0) ?? gen_fallback()
+            for fuel_index in 0..10 {
+                assert_int(oracle_generators, r, fuel_cols[fuel_index], gen_burn_ticks(t, generator,
+                    t.item(fuel_ids[fuel_index])))
+            }
+        }
+        let oracle_hosting = oracle_table("oracle_hosting.tsv")?
+        assert oracle_hosting.len() == 10
+        for r in 0..oracle_hosting.len() {
+            let site = Site { owner: "", holder: "", lot: 0, coolers: itg(oracle_hosting, r, "coolers"), rating: itg(oracle_hosting, r, "rating").to_f64() }
+            site.have = [itg(oracle_hosting, r, "ai"), itg(oracle_hosting, r, "compute"), itg(oracle_hosting, r, "storage")]
+            site.reckon(itg(oracle_hosting, r, "town") == 1, itg(oracle_hosting, r, "allowed"), itg(oracle_hosting, r, "allowed_ai"))
+            assert_f64(oracle_hosting, r, "load", site.load)
+            assert_int(oracle_hosting, r, "cooled", site.cooled_all())
+            assert_int(oracle_hosting, r, "cooled_ai", site.cooled[AI])
+            assert_bool(oracle_hosting, r, "power", site.power)
+            assert_bool(oracle_hosting, r, "generator", site.generator)
+            assert_bool(oracle_hosting, r, "hot", site.hot)
+            assert_f64(oracle_hosting, r, "gross", site.gross)
+            assert_f64(oracle_hosting, r, "bill", site.bill)
+            assert_f64(oracle_hosting, r, "net", site.net())
+        }
+    }
+}
+
+fn gen_fallback() -> Generator {
+    gen_default(0, Pos.new(0, 0, 0))
+}
+
+fn oracle_wizard_text(t: Tables, id: str) -> str {
+    if id == "pawn" {
+        wizard_chess_pawn()
+    } else if id == "rook" {
+        wizard_chess_rook()
+    } else if id == "knob24" {
+        wizard_knob(24.0)
+    } else if id == "knob40" {
+        wizard_knob(40.0)
+    } else if id == "shaft6" {
+        wizard_stepped_shaft([8.0, 12.0, 12.0, 14.0, 16.0, 14.0, 20.0, 10.0])
+    } else if id == "shaft8" {
+        wizard_stepped_shaft([10.0, 5.0, 16.0, 8.0, 12.0, 12.0, 20.0, 6.0, 8.0, 4.0])
+    } else if id == "ring22" {
+        wizard_ring(22.0, 14.0, 8.0)
+    } else if id == "ring40" {
+        wizard_ring(40.0, 20.0, 12.0)
+    } else if id == "bullet" {
+        wizard_bullet()
+    } else if id == "rocket" {
+        wizard_rocket()
+    } else if id == "text_hello" {
+        wizard_engrave_text(t, "HELLO")
+    } else if id == "text_v2" {
+        wizard_engrave_text(t, "VINNY 2026")
+    } else if id == "plate" {
+        wizard_nameplate(t, "VINNY")
+    } else if id == "plate2" {
+        wizard_nameplate(t, "OLIVER")
+    } else if id == "rect1" {
+        wizard_rect_pocket(30.0, 20.0, 4.0)
+    } else if id == "rect2" {
+        wizard_rect_pocket(80.0, 50.0, 8.0)
+    } else if id == "star1" {
+        wizard_star_pocket(5.0, 18.0, 8.0, 3.0)
+    } else if id == "star2" {
+        wizard_star_pocket(8.0, 30.0, 12.0, 5.0)
+    } else if id == "gear1" {
+        wizard_gear(16.0, 2.0, 5.0)
+    } else if id == "gear2" {
+        wizard_gear(30.0, 1.5, 8.0)
+    } else if id == "gear3" {
+        wizard_gear(50.0, 2.5, 10.0)
+    } else {
+        ""
+    }
+}
+
+test "oracle: all 21 wizard templates match the original text" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let oracle_gcode = oracle_table("oracle_gcode.tsv")?
+        let ids: Vec<str> = ["pawn", "rook", "knob24", "knob40", "shaft6", "shaft8",
+            "ring22", "ring40", "bullet", "rocket", "text_hello", "text_v2", "plate",
+            "plate2", "rect1", "rect2", "star1", "star2", "gear1", "gear2", "gear3"]
+        let seen: u64 = 0
+        for r in 0..oracle_gcode.len() {
+            let id = text_col(oracle_gcode, r, "id")
+            if !ids.contains(id) {
+                continue
+            }
+            seen += 1
+            let want = std.text.from_utf8_lossy(b64d(text_col(oracle_gcode, r, "text_b64")))
+            let generated_lines: Vec<str> = oracle_wizard_text(t, id).split("\n")
+            let wanted_lines: Vec<str> = want.split("\n")
+            assert_eq("wizard ${id} line count", "${generated_lines.len()}", "${wanted_lines.len()}")
+            for i in 0..generated_lines.len() {
+                if generated_lines[i] != wanted_lines[i] {
+                    assert_eq("wizard ${id} line ${i + 1}", generated_lines[i], wanted_lines[i])
+                }
+            }
+        }
+        assert seen == 21
+    }
+}
+
+test "oracle: all oil deposit rows match the original" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let oracle_oil = oracle_table("oracle_oil.tsv")?
+        assert oracle_oil.len() == 200
+        let oil = oil_state_new()
+        for r in 0..oracle_oil.len() {
+            let seed = itg(oracle_oil, r, "seed")
+            oil.cells = Map.new()
+            let x = itg(oracle_oil, r, "x")
+            let z = itg(oracle_oil, r, "z")
+            let cx = itg(oracle_oil, r, "cell_x")
+            let cz = itg(oracle_oil, r, "cell_z")
+            assert std.i64.div_floor(x, 160) == cx && std.i64.div_floor(z, 160) == cz
+            let biome_value = raw_f64(oracle_oil, r, "biome_factor")
+            let d = deposit_cell(t, seed, cx, cz, { _t, _bx, _bz => biome_value })
+            assert_int(oracle_oil, r, "deposit_x", d.x)
+            assert_int(oracle_oil, r, "deposit_z", d.z)
+            assert_bool(oracle_oil, r, "exists", d.exists)
+            assert_int(oracle_oil, r, "radius", d.r)
+            assert_f64(oracle_oil, r, "peak", d.peak)
+            let rich = deposit_rich(d, x.to_f64(), z.to_f64())
+            assert_f64(oracle_oil, r, "rich_at_position", rich)
+            assert_text(oracle_oil, r, "label", oil_label(rich))
+            assert_f64(oracle_oil, r, "public_richness", richness_at(t, mut oil, seed, x, z, { _t, _bx, _bz => biome_value }))
+        }
+    }
+}
+
+test "oracle: every gcode program matches the original" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let oracle_gcode = oracle_table("oracle_gcode.tsv")?
+        assert oracle_gcode.len() == 54
+        for r in 0..oracle_gcode.len() {
+            let id = text_col(oracle_gcode, r, "id")
+            let kind: u8 = if text_col(oracle_gcode, r, "kind") == "LATHE" {
+                CNC_LATHE
+            } else {
+                CNC_MILL
+            }
+            let text = std.text.from_utf8_lossy(b64d(text_col(oracle_gcode, r, "text_b64")))
+            let sim = Sim.new(t, kind, text)
+            let total = sim.total
+            sim.step(1.0e9)
+            let sim_warnings = std.text.join(sim.warnings, "|")
+            let sim_errors = std.text.join(sim.errors, "|")
+            let oracle_errors = text_col(oracle_gcode, r, "errors")
+            assert_eq("gcode ${id} errors", sim_errors, oracle_errors)
+            let orig = b64d(text_col(oracle_gcode, r, "result_b64"))
+            let enc = encode_result(sim, kind)
+            assert sim.result_empty() == (text_col(oracle_gcode, r, "result_empty") == "true")
+            let oracle_warnings = text_col(oracle_gcode, r, "warnings")
+            assert_eq("gcode ${id} warnings", sim_warnings, oracle_warnings)
+            assert_f64(oracle_gcode, r, "total_path", total)
+            if total > 0.0 && text.len() <= 65536 {
+                let run_ticks = std.num.clamp(std.f64.round(total / 2.2).to_i64(), 240, 2000)
+                assert run_ticks == itg(oracle_gcode, r, "run_ticks")
+                let dur = std.num.min(std.num.max(total / 2.2, 240.0), 2000.0)
+                assert_f64(oracle_gcode, r, "rate", total / dur)
+            }
+            assert enc.len() == orig.len()
+            let bad: u64 = 0
+            for byte_index in 0..enc.len() {
+                if enc[byte_index] != orig[byte_index] {
+                    bad += 1
+                }
+            }
+            assert_eq("gcode ${id} result", "${bad}", "0")
+        }
+    }
+}
+
+fn numbers(s: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in s.split(",") { if x.len() > 0 { out.push(std.num.parse_i64(x) ?? -99) } }
+    out
+}
+
+fn spot_row(t: Tables, id: str) -> u32 {
+    for r in 0..t.oil_spots.len() { if t.oil_spots.text(r, 0) == id { return r.to_u32() } }
+    u32.MAX
+}
+
+test "oracle: every step of an oil refinery matches the original" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let rows = oracle_table("oracle_refinery.tsv")?
+        assert rows.len() == 3750
+        let s = Plot.new("check", "p:1")
+        for r in 0..rows.len() {
+            let step = itg(rows, r, "step")
+            let tank = numbers(text_col(rows, r, "tank"))
+            if step == 0 {
+                s = Plot.new("check", "p:1")
+                for id in text_col(rows, r, "units").split(",") { if id.len() > 0 { s.units.push(Unit { spot: spot_row(t, id) }) } }
+                for id in text_col(rows, r, "off").split(",") {
+                    for i in 0..s.units.len() { if id.len() > 0 && s.units[i].spot == spot_row(t, id) { s.units[i].off = true } }
+                }
+                for one in text_col(rows, r, "hand").split(",") {
+                    let part = one.split(":")
+                    for i in 0..s.units.len() { if part.len() == 2 && s.units[i].spot == spot_row(t, part[0]) { s.units[i].hand_until = std.num.parse_i64(part[1])? } }
+                }
+                for one in text_col(rows, r, "tanks").split(",") {
+                    let part = one.split(":")
+                    if part.len() == 2 { s.tanks[std.num.parse_u64(part[0])?] = std.num.parse_i64(part[1])?.to_i8() }
+                }
+                s.crew[OPERATOR].hired = text_col(rows, r, "operator") == "true"
+                s.crew[BARREL_FILLER].hired = text_col(rows, r, "filler") == "true"
+                s.jet_share = itg(rows, r, "share")
+                let limits = numbers(text_col(rows, r, "limits"))
+                for p in 0..PRODUCT_COUNT {
+                    s.stock[p] = OilStock { tank: tank[p], limit: limits[p], barrelled: (itg(rows, r, "barrel") >> p.to_i64()) & 1 == 1 }
+                }
+                continue
+            }
+            s.stock[CRUDE].tank = std.num.min(s.capacity(CRUDE), s.stock[CRUDE].tank + 1000 * (itg(rows, r, "case") % 25))
+            if step % 4 == 0 { let _ = s.carry() }
+            s.refine(t, 360 * step, 360)
+            let filled = numbers(text_col(rows, r, "filled"))
+            for p in 0..PRODUCT_COUNT { assert s.stock[p].tank == tank[p] && s.stock[p].filled == filled[p] }
+            assert s.reserve == itg(rows, r, "reserve")
+            let states = numbers(text_col(rows, r, "states"))
+            for i in 0..s.units.len() {
+                // The original names a missing filler apart from a missing operator; here the page does.
+                let want = if states[i] == 7 { U_NOBODY.to_i64() } else if states[i] == 8 { U_BARRELS_FULL.to_i64() } else { states[i] }
+                assert s.units[i].state.to_i64() == want
+            }
+        }
+    }
+}
+
+test "oracle: pumpjack places, wages and barrel prices match the original" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let t = test_tables()
+        let rows = oracle_table("oracle_oil_plots.tsv")?
+        assert rows.len() == 887
+        for r in 0..rows.len() {
+            let what = text_col(rows, r, "what")
+            let b = itg(rows, r, "b")
+            if what == "place" {
+                let at = pump_places(plot_rect(t, oil_row(t, text_col(rows, r, "a")), "field"))[b.to_u64()]
+                let want = numbers(text_col(rows, r, "value"))
+                assert at.0 == want[0] && at.1 == want[1]
+                continue
+            }
+            let a = itg(rows, r, "a").to_u64()
+            let got = if what == "wage" { wage_part(a, b) } else if what == "price" { price_at(a, b.to_f64() / 100.0) } else { gear_price(a) }
+            assert got == itg(rows, r, "value")
+        }
+    }
+}

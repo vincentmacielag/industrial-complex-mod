@@ -1,0 +1,360 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Go-kart tracks: a timing board, rows of timing strips across the road, and the wrench that ties them together. What a
+// lap is and who is on the board are ic_rail's rules.
+
+/// Somebody moved so far in a tick was put there, not driven.
+const LAP_JUMP: f64 = 12.0
+/// The way of a tick is looked at in steps this long.
+const LAP_STEP: f64 = 0.2
+/// Drivers of every vehicle on the board itself; who clicks it sees all.
+const BOARD_LAPS: u64 = 5
+// What is added to where a board faces says what kind it is, four numbers each: LAP 4, FRAME 8, DOCK 12, OIL 16, SPOT 20,
+// WALL 24. `boards_draw` asks for the highest first.
+/// Added to the way a lap board faces, to tell it from a departure board.
+const LAP_BOARD: u8 = 4
+
+/// Somebody driving, on their way round a track or not.
+@derive(Copy)
+struct LapRun {
+    key: u64
+    /// Their vehicle; another one starts anew.
+    uid: u32
+    x: f64
+    y: f64
+    z: f64
+    top: f64
+    /// The circuit they are timed on and its layout then, 0 for none.
+    circuit: u32 = 0
+    layout: u32 = 0
+    /// The gate they stand on, circuit 0 for none.
+    on: u32 = 0
+    on_gate: u64 = 0
+    round: ic_rail.Round
+    wall0: i64 = 0
+    game0: i64 = 0
+    seen: u64 = 0
+}
+
+pub struct LapBook {
+    book: ic_rail.Laps
+    runs: Vec<LapRun>
+    /// Which circuit each player's wrench was last held to.
+    picked: Vec<(u64, u32)>
+    /// Names of vehicles by their ids.
+    titles: Vec<(str, str)>
+}
+
+fn LapBook.new(t: ic_move.Tables) -> LapBook {
+    let its = ic_core.Table.parse(items_tsv())
+    let titles: Vec<(str, str)> = []
+    for p in 0..t.ids.len() {
+        if times_laps(t, p) && its.row(t.ids[p]) is .Some(r) { titles.push((t.ids[p].clone(), its.text(r, its.col("name")).to_owned())) }
+    }
+    LapBook { book: ic_rail.Laps.new(), runs: [], picked: [], titles: titles }
+}
+
+/// Everything on wheels or tracks is timed.
+fn times_laps(t: ic_move.Tables, profile: u64) -> bool { t.domain[profile] == "land" && t.rule_group[profile] != "small boat" }
+
+fn LapBook.title(b: LapBook, id: str) -> str {
+    for t in b.titles { if t.0 == id { return t.1.clone() } }
+    id.clone()
+}
+
+fn LapBook.lines(b: LapBook, i: u64, each: u64) -> Vec<str> { b.book.circuits[i].lines(each, { v => b.title(v) }) }
+
+fn is_board(block: u64) -> bool { block == content.id_hash("indcomplex", "timing_board") }
+
+fn is_strip(block: u64) -> bool { block == content.id_hash("indcomplex", "timing_gate") }
+
+fn strip_state() -> u32 needs { marrow.WorldRead } { ic_host.state_id("indcomplex:timing_gate") ?? 0 }
+
+fn strip_at(ev: ic_host.Event) -> ic_rail.Strip { ic_rail.Strip { x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64() } }
+
+fn laps_place(mut g: Game, ev: ic_host.Event) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if is_board(ev.block_hash) { let _ = g.laps.book.put_up(ev.dim, strip_at(ev), g.trade.account(ev.player_id)) }
+    // on a slab a kart would ride below the strip
+    if is_strip(ev.block_hash) && !bears_strip(ic_host.get_block(ev.dim, ev.x, ev.y - 1, ev.z)) { refuse(mut g) }
+}
+
+fn bears_strip(under: u32) -> bool needs { marrow.WorldRead } {
+    if under == 0 || under == ic_host.UNLOADED { return false }
+    let boxes: [f32; 48] = [0.0; 48]
+    let n = std.num.min(ic_host.block_shape(under, mut boxes).1, 8)
+    for k in 0..n { if boxes[k * 6 + 4] >= 0.875 { return true } }
+    false
+}
+
+fn laps_break(mut g: Game, ev: ic_host.Event) {
+    if g.laps.book.board(ev.dim, strip_at(ev)) is .Some(i) { g.laps.book.circuits[i].open = false }
+}
+
+/// A strip whose ground is dug away comes off.
+fn strip_falls(ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let strip = strip_state()
+    if strip == 0 || ic_host.get_block(ev.dim, ev.x, ev.y + 1, ev.z) != strip { return }
+    ic_host.set_block(ev.dim, ev.x, ev.y + 1, ev.z, 0)
+    ic_host.drop_item(ev.dim, ev.x, ev.y + 1, ev.z, content.id_hash("indcomplex", "timing_gate"), 1)
+}
+
+/// A click on a board or a strip; true when it was more than a click on a block.
+fn laps_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.flags & OFF_HAND_USE != 0 { return false }
+    let .Some(r) = ic_host.rider(ev.player_id) else { return false }
+    let wrench = g.trade.name_of(ic_host.player_stack_get(r.id, r.slot).bits) == "timing_wrench"
+    if wrench {
+        ic_host.say_bar(r.id, if is_board(ev.block_hash) { pick_board(mut g, ev, r) } else { pick_gate(mut g, ev, r) })
+        return true
+    }
+    if !is_board(ev.block_hash) { return false }
+    if g.laps.book.board(ev.dim, strip_at(ev)) is .Some(i) {
+        for l in g.laps.lines(i, 10) { let _ = ic_host.tell(r.id, l) }
+    } else {
+        let _ = ic_host.tell(r.id, "LAP RECORDS")
+        let _ = ic_host.tell(r.id, "No gates yet")
+    }
+    true
+}
+
+fn may_edit(c: ic_rail.Circuit, r: ic_host.Rider) -> bool needs { marrow.WorldRead } { c.owner == 0 || c.owner == r.key || ic_host.operator(r.id) }
+
+fn pick_board(mut g: Game, ev: ic_host.Event, r: ic_host.Rider) -> str needs { marrow.WorldRead } {
+    let i: u64 = 0
+    if g.laps.book.board(ev.dim, strip_at(ev)) is .Some(at) { i = at } else { i = g.laps.book.put_up(ev.dim, strip_at(ev), r.key) }
+    if g.laps.book.circuits[i].owner == 0 { g.laps.book.circuits[i].owner = r.key }
+    g.laps.book.circuits[i].open = true
+    if !may_edit(g.laps.book.circuits[i], r) { return "This track belongs to someone else" }
+    let id = g.laps.book.circuits[i].id
+    let known = false
+    for p in mut g.laps.picked {
+        if p.0 == r.key {
+            p.1 = id
+            known = true
+        }
+    }
+    if !known { g.laps.picked.push((r.key, id)) }
+    if ev.flags & SNEAKING_USE != 0 {
+        g.laps.book.circuits[i].clear()
+        return "Gates and lap times of this track are cleared"
+    }
+    "Track picked (${g.laps.book.circuits[i].gates.len()} gates). Now right-click the gates in driving order"
+}
+
+fn pick_gate(mut g: Game, ev: ic_host.Event, r: ic_host.Rider) -> str needs { marrow.WorldRead } {
+    let id: u32 = 0
+    for p in g.laps.picked { if p.0 == r.key { id = p.1 } }
+    if id == 0 { return "Right-click a timing board first" }
+    let .Some(i) = g.laps.book.by_id(id) else { return "That timing board is gone" }
+    if g.laps.book.circuits[i].dim != ev.dim { return "Right-click a timing board first" }
+    if !g.laps.book.circuits[i].open { return "That timing board is gone" }
+    if !may_edit(g.laps.book.circuits[i], r) { return "This track belongs to someone else" }
+    let from = strip_at(ev)
+    let at = g.laps.book.circuits[i].at
+    let (dx, dy, dz) = (at.x - from.x, at.y - from.y, at.z - from.z)
+    if dx * dx + dy * dy + dz * dz > ic_rail.GATE_REACH * ic_rail.GATE_REACH { return "Too far from its timing board" }
+    if g.laps.book.gate(ev.dim, from) is .Some(_) { return "That line is already a gate" }
+    let said = g.laps.book.add_gate(i, strip_row(g.laps.book, ev.dim, from))
+    if said != "" { return said }
+    let n = g.laps.book.circuits[i].gates.len()
+    if n == 1 { "Start and finish line set" } else { "Checkpoint ${n - 1} set" }
+}
+
+/// The strips that lie side by side with this one, a step up or down between them allowed.
+fn strip_row(book: ic_rail.Laps, dim: i32, from: ic_rail.Strip) -> Vec<ic_rail.Strip> needs { marrow.WorldRead } {
+    let strip = strip_state()
+    let row: Vec<ic_rail.Strip> = [from]
+    let k: u64 = 0
+    while k < row.len() && row.len() < ic_rail.GATE_LONG {
+        let s = row[k]
+        k += 1
+        for (dx, dz) in [(0i64, -1i64), (0, 1), (-1, 0), (1, 0)] {
+            for up in -1..2i64 {
+                let q = ic_rail.Strip { x: s.x + dx, y: s.y + up, z: s.z + dz }
+                if row.len() >= ic_rail.GATE_LONG || row.contains(q) { continue }
+                if ic_host.get_block(dim, q.x.to_i32(), q.y.to_i32(), q.z.to_i32()) == strip && book.gate(dim, q) is .None { row.push(q) }
+            }
+        }
+    }
+    row
+}
+
+// ---- driving ----
+
+fn laps_tick(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.laps.book.circuits.is_empty() && g.laps.runs.is_empty() { return }
+    let (game, _day) = ic_host.world_time(0) ?? (0, 0)
+    let wall = g.wall_ms
+    for i in 0..g.garage.m.len() {
+        if g.garage.m.v[i].extra.passengers.len() == 0 { continue }
+        let p = g.garage.m.v[i].profile.to_u64()
+        if !times_laps(g.garage.m.t, p) { continue }
+        let .Some(r) = g.garage.rider_of(g.garage.m.v[i].extra.passengers[0]) else { continue }
+        let (x, y, z) = (g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+        let k = g.laps.run_of(r.key, g.garage.m.v[i].uid, x, y, z, g.garage.m.t.max_speed[p])
+        g.laps.runs[k].seen = g.clock
+        let vehicle = g.garage.m.t.ids[p].clone()
+        lap_step(mut g, k, r, g.garage.m.v[i].dim, (x, y, z), wall, game, vehicle)
+        let run = g.laps.runs[k]
+        if run.circuit == 0 || run.round.next == 0 || !run.round.counts || g.clock % 4 != 0 { continue }
+        let best: i64 = 0
+        if g.laps.book.by_id(run.circuit) is .Some(c) { best = g.laps.book.circuits[c].fastest(vehicle) }
+        let record = if best > 0 { "   record ${ic_rail.lap_text(best)}" } else { "" }
+        ic_host.say_bar(r.id, "Lap ${run.round.laps + 1}   ${ic_rail.lap_text(run.so_far(wall, game))}$record")
+    }
+    // who got out has given up the lap
+    let k: u64 = 0
+    while k < g.laps.runs.len() {
+        if g.laps.runs[k].seen == g.clock { k += 1 } else { let _ = g.laps.runs.swap_remove(k) ?? return }
+    }
+}
+
+/// The run of a driver in this vehicle, a new one that begins here when there is none.
+fn LapBook.run_of(mut b: LapBook, key: u64, uid: u32, x: f64, y: f64, z: f64, top: f64) -> u64 {
+    let fresh = LapRun { key: key, uid: uid, x: x, y: y, z: z, top: std.f64.max(0.55, top), round: ic_rail.Round { gates: 0, least: 0 } }
+    for k in 0..b.runs.len() {
+        if b.runs[k].key != key { continue }
+        if b.runs[k].uid != uid { b.runs[k] = fresh }
+        return k
+    }
+    b.runs.push(fresh)
+    b.runs.len() - 1
+}
+
+/// Time since the start: the longer of real time and game time, so that a slow server gives nobody a faster lap.
+fn LapRun.so_far(r: LapRun, wall: i64, game: i64) -> i64 { std.num.max(wall - r.wall0, (game - r.game0) * 50) }
+
+fn LapRun.stop(mut r: LapRun) {
+    r.circuit = 0
+    r.round = ic_rail.Round { gates: 0, least: 0 }
+}
+
+/// Drives a run on to a new place and counts the gates on the way there.
+fn lap_step(mut g: Game, k: u64, r: ic_host.Rider, dim: i32, to: (f64, f64, f64), wall: i64, game: i64, vehicle: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (fx, fy, fz) = (g.laps.runs[k].x, g.laps.runs[k].y, g.laps.runs[k].z)
+    let (dx, dy, dz) = (to.0 - fx, to.1 - fy, to.2 - fz)
+    g.laps.runs[k].x = to.0
+    g.laps.runs[k].y = to.1
+    g.laps.runs[k].z = to.2
+    let dist = ic_core.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > LAP_JUMP {
+        g.laps.runs[k].stop()
+        g.laps.runs[k].on = 0
+        return
+    }
+    if g.laps.runs[k].circuit != 0 {
+        let same = g.laps.book.by_id(g.laps.runs[k].circuit) is .Some(c) && g.laps.book.circuits[c].layout == g.laps.runs[k].layout
+        if !same { g.laps.runs[k].stop() }
+    }
+    let steps = std.num.max(1, std.f64.ceil(dist / LAP_STEP).to_i64())
+    for n in 1..steps + 1 {
+        let part = n.to_f64() / steps.to_f64()
+        let (x, y, z) = (cell(fx + dx * part), cell(fy + dy * part + 0.1), cell(fz + dz * part))
+        let gate = g.laps.book.gate(dim, ic_rail.Strip { x: x, y: y, z: z })
+        // on top of a step the strip lies a block lower
+        if gate is .None { gate = g.laps.book.gate(dim, ic_rail.Strip { x: x, y: y - 1, z: z }) }
+        if gate is .Some(_) {
+            let strip = strip_state()
+            if ic_host.get_block(dim, x.to_i32(), y.to_i32(), z.to_i32()) != strip && ic_host.get_block(dim, x.to_i32(), y.to_i32() - 1, z.to_i32()) != strip { gate = .None }
+        }
+        let .Some((c, at)) = gate else {
+            g.laps.runs[k].on = 0
+            continue
+        }
+        let id = g.laps.book.circuits[c].id
+        if g.laps.runs[k].on == id && g.laps.runs[k].on_gate == at { continue }
+        g.laps.runs[k].on = id
+        g.laps.runs[k].on_gate = at
+        if g.laps.runs[k].circuit != id {
+            // another track's checkpoint means nothing before its start line
+            if at != 0 { continue }
+            g.laps.runs[k].circuit = id
+            g.laps.runs[k].layout = g.laps.book.circuits[c].layout
+            g.laps.runs[k].round = ic_rail.Round { gates: g.laps.book.circuits[c].gates.len().to_i64(), least: ic_rail.least_lap(g.laps.book.circuits[c].length(), g.laps.runs[k].top) }
+        }
+        // when in this tick the line was reached
+        let then = wall - std.f64.floor((1.0 - part) * 50.0 + 0.5).to_i64()
+        let now = if g.laps.runs[k].round.next > 0 { g.laps.runs[k].round.from + g.laps.runs[k].so_far(then, game) } else { then }
+        let did = g.laps.runs[k].round.cross(at.to_i64(), now)
+        if at == 0 {
+            g.laps.runs[k].wall0 = then
+            g.laps.runs[k].game0 = game
+        }
+        lap_news(mut g, c, r, did, g.laps.runs[k].round.last, vehicle)
+    }
+}
+
+fn lap_news(mut g: Game, c: u64, r: ic_host.Rider, did: ic_rail.Crossed, lap: i64, vehicle: str) needs { marrow.WorldWrite } {
+    match did {
+        .Nothing => {},
+        .Started => ic_host.noise("minecraft:block.note_block.pling", r.dim, r.x, r.y, r.z, 0.6, 1.6, .Players),
+        .Split => ic_host.noise("minecraft:block.note_block.hat", r.dim, r.x, r.y, r.z, 0.6, 1.4, .Players),
+        .Missed => { let _ = ic_host.tell(r.id, "§cLap not counted: a checkpoint was missed") },
+        .TooFast => { let _ = ic_host.tell(r.id, "§cLap not counted: too fast to be a full lap") },
+        .Finished => {
+            let had = g.laps.book.circuits[c].fastest(vehicle)
+            let top = g.laps.book.circuits[c].record(vehicle, r.key, g.trade.market.player_name(r.key), lap)
+            let off = if had > 0 { "   ${if lap < had { "-" } else { "+" }}${ic_rail.seconds_text(std.num.max(lap - had, had - lap))}" } else { "" }
+            let _ = ic_host.tell(r.id, "${if top { "§6New track record! " } else { "Lap " }}${ic_rail.lap_text(lap)}$off")
+            ic_host.noise(if top { "minecraft:entity.player.levelup" } else { "minecraft:block.note_block.chime" }, r.dim, r.x, r.y, r.z, 0.7, 1.2, .Players)
+        },
+    }
+}
+
+// ---- the board ----
+
+/// The boards near a player, as departure boards go: a row for each line, the headings with tone 1.
+fn lap_boards(g: Game, dim: i32, x: i64, z: i64, mut out: Vec<BoardView>) needs { marrow.WorldRead } {
+    for i in 0..g.laps.book.circuits.len() {
+        let c = g.laps.book.circuits[i]
+        if !c.open || c.dim != dim { continue }
+        let (dx, dz) = ((c.at.x - x).to_f64(), (c.at.z - z).to_f64())
+        if dx * dx + dz * dz > BOARD_BLOCKS * BOARD_BLOCKS { continue }
+        let state = ic_host.get_block(dim, c.at.x.to_i32(), c.at.y.to_i32(), c.at.z.to_i32())
+        if state == 0 || state == ic_host.UNLOADED { continue }
+        let v = BoardView { x: c.at.x.to_i32(), y: c.at.y.to_i32(), z: c.at.z.to_i32(), turn: LAP_BOARD + facing_turn(ic_host.state_name(state)), name: "", rows: [] }
+        let first = true
+        for l in g.laps.lines(i, BOARD_LAPS) {
+            let raw: [u8] = l
+            let head = first || raw.len() == 0 || raw[0] < 48 || raw[0] > 57
+            v.rows.push(BoardRow { time: "", to: l.clone(), status: "", tone: if head { 1 } else { 0 } })
+            first = false
+        }
+        out.push(move v)
+    }
+}
+
+/// The way a block faces by its state: 0 south, 1 west, 2 north, 3 east.
+fn facing_turn(state: str) -> u8 { if state.contains("=south") { 0 } else if state.contains("=west") { 1 } else if state.contains("=east") { 3 } else { 2 } }
+
+/// How wide the game's font writes a text, in its pixels.
+fn font_width(text: str) -> f64 {
+    let n: i64 = 0
+    let raw: [u8] = text
+    for b in raw {
+        n += match b {
+            33 | 39 | 44 | 46 | 58 | 59 | 105 | 124 => 2,
+            96 | 108 => 3,
+            32 | 34 | 40 | 41 | 42 | 73 | 91 | 93 | 116 | 123 | 125 => 4,
+            60 | 62 | 102 | 107 => 5,
+            64 | 126 => 7,
+            _ => 6,
+        }
+    }
+    n.to_f64()
+}
+
+/// Writes a lap board: on a panel two blocks wide and one and a half high, as large as fits.
+fn lap_board_draw(b: BoardView, mut words: ic_host.FloatWords) {
+    let turn = b.turn - LAP_BOARD
+    let ox = match turn { 1 => -1.0f64, 3 => 1.0f64, _ => 0.0f64 }
+    let oz = match turn { 0 => 1.0f64, 2 => -1.0f64, _ => 0.0f64 }
+    let (x, z) = (b.x.to_f64() + 0.5 + ox * 0.065625, b.z.to_f64() + 0.5 + oz * 0.065625)
+    let widest = 1.0f64
+    for r in b.rows { widest = std.f64.max(widest, font_width(r.to)) }
+    let size = std.f64.min(1.0 / 64.0, std.f64.min(1.875 / widest, 1.375 / (b.rows.len().to_f64() * 10.0)))
+    for i in 0..b.rows.len() {
+        let half = font_width(b.rows[i].to) / 2.0 * size
+        words.lay_flat(b.rows[i].to, x - oz * half, b.y.to_f64() + 1.90625 - i.to_f64() * 10.0 * size, z + ox * half, turn.to_f64() * 90.0, size, if b.rows[i].tone == 1 { 0xFFC040FF } else { 0xFFFFFFFF })
+    }
+}

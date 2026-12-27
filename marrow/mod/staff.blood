@@ -1,0 +1,356 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hired staff in the game: what the shops ask, contracts a manager takes, jobs that wait for players who are
+// away, and the Staff page. Who works and who is paid is ic_work's.
+
+const APP_STAFF: u32 = 4
+const DO_TAKE_ORDER: u32 = 81
+/// Contracts a manager has in hand at once.
+const MANAGED_AT_ONCE: u64 = 2
+const OFFERS_SHOWN: u64 = 12
+const CLOCK_TICKS: i64 = 20
+/// Ten minutes: the least a waiting job has left when its owner is back.
+const AFTER_LOGIN: i64 = 12000
+/// Never bought by a manager: machines, vehicles and weapons.
+const NEVER_BOUGHT: [str; 3] = ["MACHINE", "ARMS", "BOUGHT"]
+const VEHICLES: [str; 5] = ["_truck", "_robot", "_drone", "_plane", "_sword"]
+
+fn for_supply(m: ic_market.Market, id: str) -> bool {
+    let cat = m.category(id)
+    if !m.priced(id) || cat.len() == 0 || id.starts_with("car_") || id.starts_with("manpads") { return false }
+    for x in NEVER_BOUGHT { if cat == x { return false } }
+    for x in VEHICLES { if id.ends_with(x) { return false } }
+    true
+}
+
+/// The cheapest shop on the Market that the order's owner or the boss knows, for `n` pieces sent to the shop.
+/// `comms`: the boss has a Comms Satellite.
+fn Trade.priced(mut t: Trade, boss: u64, who: u64, items: ic_work.Tables, item: u32, n: i64, comms: bool) -> ic_work.Priced {
+    let id = items.items.ids[item.to_u64()].clone()
+    let day = t.market.now / 24000
+    let name = items.items.name(item)
+    let best = ic_work.Priced { price: 0, shop: "" }
+    if for_supply(t.market, id) {
+        let tier = t.market.tier_of(t.market.rep(boss)).to_i64()
+        for key in [who, boss] {
+            for q in t.market.quotes(key, ic_market.Desk { comms: comms }, id, n, day) {
+                if tier >= q.tier && q.total > 0 && (best.price == 0 || q.total < best.price) { best = ic_work.Priced { price: q.total, shop: t.market.p.co_name[q.company].clone() } }
+            }
+        }
+        if best.price > 0 { return best }
+        let other = t.market.sold_elsewhere(boss, id, day)
+        if other.len() > 0 { return ic_work.Priced { price: 0, shop: "${name}: ${other}" } }
+    }
+    let made = ic_work.makers_text(items, item)
+    ic_work.Priced { price: 0, shop: "No shop on the Market sells ${name}${if made.len() == 0 { ": it comes from your mine, well or an in-person trader." } else { ": make it on a ${made}." }}" }
+}
+
+fn Trade.turn(t: Trade, account: str, boss: u64) -> ic_work.Turn {
+    let now = t.market.now
+    ic_work.Turn { day: now / 24000, day_left: 24000 - now % 24000, boss: boss, rate: t.market.away_rate(account, now / 72000), parts: [t.market.base("power_supply"), t.market.base("server_service_kit")] }
+}
+
+fn round(mut w: ic_work.Work, mut t: Trade, i: u64, r: ic_work.Turn, who: u64, comms: bool) -> bool { w.staff_round(i, r, { by, items, item, n => t.priced(who, by, items, item, n, comms) }) }
+
+fn staff_go(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.trade.market.now % CLOCK_TICKS == 1 { job_clocks(mut g) }
+    // Supplies come into the game's own chests too.
+    let due = g.work.time % 40 == 13 && !g.work.office.parcels.is_empty()
+    if due { lend_chests(mut g, true) }
+    let parcels = g.work.parcels_tick()
+    if due { chests_back(mut g) }
+    for p in parcels { hand_parcel(mut g, p) }
+    if g.work.time % 20 == 7 { for k in 0..c.count { if g.trade.accounts.lookup(c.ids[k]) is .Some(key) && !g.trade.greeted.contains(key) { greet(mut g, c.ids[k], key) } } }
+    if g.work.time % 10 != 7 { return }
+    for i in 0..g.work.office.crews.len() {
+        if (i.to_i64() + g.work.time / 10) % (ic_work.STAFF_ROUND / 10) != 0 { continue }
+        let account = g.work.office.crews[i].account.clone()
+        if g.work.office.crews[i].staff.len() == 0 && g.work.office.crews[i].drives.len() == 0 { continue }
+        let boss = g.trade.boss(account)
+        let who = if boss > 0 { boss } else { g.trade.market.account_owner(account) }
+        if who == 0 {
+            // The company is gone, and its staff with it.
+            g.work.office.crews[i].staff = []
+            for d in std.mem.take(mut g.work.office.crews[i].drives) { g.trade.market.pay(d.owner, d.deposit, "Haul deposit back", g.trade.market.now / DAY) }
+            continue
+        }
+        g.work.balances.insert(account.clone(), g.trade.purse(account, 0))
+        let r = g.trade.turn(account, boss)
+        let comms = has_comms(g, who)
+        lend_chests(mut g, true)
+        g.work.promised = [g.work.t.item(id) for id in g.trade.market.promised()]
+        let free = round(mut g.work, mut g.trade, i, r, who, comms)
+        chests_back(mut g)
+        // One thing a round, and the first that finds something to do is the one.
+        if free && (boss == 0 || !firm_manager(mut g, i, account, boss)) && (take_direct(mut g, i, account, boss) || take_work(mut g, i, account, who, boss == 0) || cargo_work(mut g, i, account, who, boss == 0)) { continue }
+        if g.work.office.crews[i].auto && (boss != 0 || g.work.on_shift(account)) { send_driver(mut g, i, account, who, boss == 0) }
+    }
+}
+
+// ---- contracts ----
+
+/// Why this player's robots cannot take an offered contract now, or "".
+fn no_offer(g: Game, key: u64, c: ic_market.Contract) -> str {
+    let tier = g.trade.market.tier_of(g.trade.market.rep(key)).to_i64()
+    if tier < c.tier { return "Needs ${g.trade.market.p.tier_names[c.tier.to_u64()]} reputation." }
+    if !g.work.has_maker(key, g.work.t.item(c.item)) { return "Needs the machine that makes it: ${ic_work.makers_text(g.work.t, g.work.t.item(c.item))}." }
+    if g.trade.market.bid_amount(c.id, key) > 0 { return "Your bid is placed. The lowest bid wins." }
+    for o in g.work.orders { if o.contract == c.id && !o.over() { return "Your robots already have it (order #${o.id})." } }
+    if !g.work.robots_ready(key) { return "You need a tending robot and a Shipping Crate." }
+    ""
+}
+
+/// The offers robots could make, the best paid first.
+fn offered(g: Game) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..g.trade.market.board.contracts.len() {
+        let c = g.trade.market.board.contracts[k]
+        if c.state == 0 && c.kind < 2 && !c.launch_only && c.mark.len() == 0 && g.trade.market.now < c.close_at { out.push(k) }
+    }
+    out.sort_by({ a, b => g.trade.market.board.contracts[b].budget.cmp(g.trade.market.board.contracts[a].budget) })
+    out
+}
+
+/// Takes a quick sale, or bids nine tenths of the budget, for an account. "" when it did not work out.
+fn take_offer(mut g: Game, k: u64, key: u64, account: str, own: bool) -> str {
+    let c = g.trade.market.board.contracts[k].clone()
+    g.work.contract_taken(c.id, account, own)
+    if c.kind == 1 { return if open_order(mut g, k, key) { "Your robots have it." } else { "" } }
+    let now = g.trade.market.now
+    let said = g.trade.market.contract_bid(key, c.id, c.budget * 9 / 10, now)
+    let taken = g.work.contract_account(c.id)
+    g.trade.market.bid_for(c.id, key, taken)
+    said
+}
+
+/// A customer paid for a contract. The manager who took it gets their part, once.
+fn contract_in(mut g: Game, id: u64, pay: i64) {
+    let account = g.work.contract_account(id)
+    if account == "" { return }
+    g.work.balances.insert(account.clone(), g.trade.purse(account, 0))
+    g.work.contract_paid(id, pay)
+}
+
+/// The manager takes one contract the robots can make. Away he makes no bids and nothing for the army. True when he took one.
+fn take_work(mut g: Game, i: u64, account: str, who: u64, away: bool) -> bool {
+    for d in g.work.office.taken.clone() {
+        let at = g.trade.market.contract_at(d.contract)
+        let (state, winner, pay): (u64, u64, i64) = if at < 0 { (2, 0, 0) } else {
+            let c = g.trade.market.board.contracts[at.to_u64()]
+            (c.state, c.winner, c.win_bid)
+        }
+        // Paid, but the robots' order is not ticked off yet, or a person brought the goods.
+        if state == 3 && g.trade.rank(d.account, winner) >= 0 { contract_in(mut g, d.contract, pay) }
+        else if state >= 2 && state != 6 { g.work.office.taken.retain({ t => t.contract != d.contract }) }
+    }
+    if g.trade.rank(account, who) != ic_market.OWNER || g.work.managed(account) >= MANAGED_AT_ONCE || !g.work.robots_ready(who) { return false }
+    for k in offered(g) {
+        let c = g.trade.market.board.contracts[k].clone()
+        if g.work.contract_account(c.id).len() > 0 || away && (c.kind != 1 || g.trade.market.p.defense.contains(c.issuer)) || no_offer(g, who, c).len() > 0 { continue }
+        if take_offer(mut g, k, who, account, false).len() == 0 { continue }
+        g.work.office.crews[i].note("Manager took ${c.qty}x ${g.trade.market.item_name(c.item)} (${ic_core.money(c.budget)} budget)")
+        return true
+    }
+    false
+}
+
+/// The manager accepts one direct order of a customer that the robots can make and send, for the account and not for whoever
+/// the boss pays as. Whether he did; without a boss in the game he does not.
+fn take_direct(mut g: Game, i: u64, account: str, boss: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(player) = present(g, boss) else { return false }
+    let has = g.work.office.taken.count({ d => d.account == account && !d.own && g.trade.market.clients.runs.any({ r => r.direct && r.contract == d.contract }) })
+    if has >= MANAGED_AT_ONCE || g.trade.rank(account, boss) != ic_market.OWNER || !g.work.robots_ready(boss) { return false }
+    let paying = g.trade.market.biz.pay_as.clone()
+    g.trade.market.pay_with(boss, account)
+    let s = g.trade.stall(player)
+    market_tools(mut g, s)
+    let now = g.trade.market.now
+    let took = false
+    for t in g.trade.market.client_singles(g.trade.stalls[s].look, now) {
+        if took || !g.work.has_maker(boss, g.work.t.item(t.item)) { continue }
+        if !g.trade.market.client_accept(g.trade.stalls[s].look, t.client, t.price, now).starts_with("Order accepted") { continue }
+        g.work.contract_taken(g.trade.market.clients.runs[g.trade.market.clients.runs.len() - 1].contract, account, false)
+        g.work.office.crews[i].note("Manager took ${t.qty}x ${g.trade.market.item_name(t.item)} for ${ic_market.client_name(g.trade.market, t.client)} (${ic_core.money(t.price)})")
+        took = true
+    }
+    g.trade.market.biz.pay_as = paying
+    took
+}
+
+/// The staff's log says how a bid for its account went.
+fn bids_told(mut g: Game) {
+    if g.trade.market.closed.is_empty() { return }
+    for (id, what, won) in std.mem.take(mut g.trade.market.closed) {
+        manager_notes(mut g, g.work.contract_account(id), "${if won { "Won" } else { "Lost" }} the bid on $what")
+    }
+    // What a rival got, what is over and what a player brought themselves needs no account any more; a manager still gets his part.
+    let left: Vec<ic_work.Contracted> = []
+    for t in g.work.office.taken {
+        let at = g.trade.market.contract_at(t.contract)
+        let state = if at < 0 { 2u64 } else { g.trade.market.board.contracts[at.to_u64()].state }
+        if state < 2 || state == 6 || state == 3 && !t.own { left.push(t.clone()) }
+    }
+    g.work.office.taken = left
+}
+
+/// A player who pays as a company bid: the order is the company's from now on, for its costs and its pay.
+fn bid_booked(mut g: Game, key: u64, id: i64) {
+    let account = g.trade.pays_with(key)
+    if account.starts_with("b:") && id > 0 { g.work.contract_taken(id.to_u64(), account, true) }
+}
+
+fn offers_list(g: Game, key: u64, mut p: ic_ui.Page) {
+    let shown: u64 = 0
+    let all = offered(g)
+    for k in all {
+        if shown == OFFERS_SHOWN { break }
+        shown += 1
+        let c = g.trade.market.board.contracts[k]
+        let left = "${(c.close_at - g.trade.market.now) / 1200} min left"
+        p.row("${c.qty}x ${g.trade.market.item_name(c.item)}", if c.kind == 1 { "${ic_core.money(c.budget)} quick sale, ${left}" } else { "Up to ${ic_core.money(c.budget)}, lowest bid wins, ${left}" }, .Plain)
+        p.button_if(DO_TAKE_ORDER, c.id.to_i64(), 0, if c.kind == 1 { "Make with robots" } else { "Bid ${ic_core.money(c.budget * 9 / 10)}" }, no_offer(g, key, c))
+    }
+    if all.len() == 0 { p.text("No offers now. New ones come every day.", .Muted) }
+    if all.len() > shown { p.text("${all.len() - shown} more are in the market's contracts.", .Muted) }
+}
+
+fn take_by_hand(mut g: Game, key: u64, id: i64) -> str {
+    let at = if id > 0 { g.trade.market.contract_at(id.to_u64()) } else { -1 }
+    if at < 0 || !offered(g).contains(at.to_u64()) { return "That order is gone." }
+    let c = g.trade.market.board.contracts[at.to_u64()].clone()
+    let why = no_offer(g, key, c)
+    if why.len() > 0 { return why }
+    let said = take_offer(mut g, at.to_u64(), key, g.trade.pays_with(key), true)
+    if said.len() > 0 { said } else { "No robot can take it: you need a tending robot and machines that make it." }
+}
+
+// ---- the Staff page ----
+
+/// The account a Staff page is about: 0 the player's own, else one of their companies.
+fn Trade.staffed(t: Trade, key: u64, id: i64) -> str {
+    let all = t.market.companies_of(key)
+    if id > 0 && id.to_u64() <= all.len() { "b:${t.market.biz.list[all[id.to_u64() - 1]].id}" } else { "p:${key}" }
+}
+
+fn staff_page(mut g: Game, key: u64, v: View) -> Option<ic_ui.Page> {
+    let account = g.trade.staffed(key, v.id)
+    g.work.balances.insert(account.clone(), g.trade.purse(account, 0))
+    let name = if g.trade.company(account) is .Some(at) { g.trade.market.biz.list[at].name.clone() } else { "" }
+    let p = g.work.staff_page(account, name, g.trade.rank(account, key) >= ic_market.PARTNER, v.tab)
+    let all = g.trade.market.companies_of(key)
+    if all.len() > 0 { p.heading("Another account") }
+    if v.id != 0 { p.button(ic_work.DO_STAFF, 0, 0, "Yourself") }
+    for k in 0..all.len() { if v.id != k.to_i64() + 1 { p.button(ic_work.DO_STAFF, k.to_i64() + 1, 0, g.trade.market.biz.list[all[k]].name) } }
+    .Some(p)
+}
+
+fn staff_act(mut g: Game, key: u64, v: View, act: ic_ui.Action) -> str {
+    let account = g.trade.staffed(key, v.id)
+    if g.trade.rank(account, key) < ic_market.PARTNER { return "Only the owner or a partner can do that." }
+    g.work.balances.insert(account.clone(), g.trade.purse(account, key))
+    let said = g.work.staff_act(account, act, g.trade.market.now / 24000)
+    work_books(mut g, key)
+    said
+}
+
+fn parts_now(mut g: Game, key: u64, id: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if id <= 0 || id > u32.MAX.to_i64() { return "" }
+    let .Some(o) = g.work.order_at(id.to_u32()) else { return "That order is gone." }
+    let account = g.work.orders[o].payer()
+    if g.trade.rank(account, key) < ic_market.PARTNER { return "Only the one who pays for this order (owner or partner) can buy its parts." }
+    g.work.balances.insert(account.clone(), g.trade.purse(account, key))
+    let comms = has_comms(g, key)
+    lend_chests(mut g, true)
+    let said = parts_for(mut g.work, mut g.trade, o, key, comms)
+    chests_back(mut g)
+    work_books(mut g, key)
+    said
+}
+
+fn parts_for(mut w: ic_work.Work, mut t: Trade, o: u64, key: u64, comms: bool) -> str { w.buy_parts(o, key, { by, items, item, n => t.priced(key, by, items, item, n, comms) }) }
+
+/// May a hired manager start new work for this account, "p:7" or "b:b3", now? Only with Automatic on and an owner or partner here.
+fn manager_at_work(g: Game, account: str) -> bool {
+    g.work.staff_count(account, ic_work.RUNS_IT) > 0 && g.work.staff_works(account) && g.trade.boss(account) != 0
+}
+
+// ---- away and back ----
+
+/// Goods without a store any more go into their owner's hands, once they are here.
+fn hand_parcel(mut g: Game, p: ic_work.Parcel) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for player in g.trade.accounts.keys_view() {
+        if g.trade.accounts.lookup(player) != .Some(p.owner) { continue }
+        g.trade.give(player, ic_market.Gift { item: p.item.clone(), count: p.count, piece: ic_market.Piece {} })
+        let _ = ic_host.tell(player, "[Manager] Your order is over and its chest is gone: here are the supplies he bought.")
+        return
+    }
+    g.work.office.parcels.push(p.clone())
+}
+
+/// No time runs on a won contract or a freight job while its owner's people are away.
+fn job_clocks(mut g: Game) {
+    let now = g.trade.market.now
+    for k in 0..g.trade.market.board.contracts.len() {
+        if g.trade.market.board.contracts[k].state != 1 || g.trade.market.board.contracts[k].winner == 0 { continue }
+        let c = g.trade.market.board.contracts[k].clone()
+        let account = g.work.contract_account(c.id)
+        if g.trade.boss(if account.len() > 0 { account.clone() } else { "p:${c.winner}" }) != 0 { continue }
+        g.trade.market.board.contracts[k].deliver_by = std.num.max(c.deliver_by + CLOCK_TICKS, now + 2 * CLOCK_TICKS)
+        let known = false
+        for x in mut g.work.office.waited { if x.who == c.winner && x.contract == c.id {
+            x.now = true
+            known = true
+        } }
+        if !known { g.work.office.waited.push(ic_work.Waited { who: c.winner, contract: c.id }) }
+    }
+    g.waters.company.hold_due(g.trade.market, CLOCK_TICKS)
+}
+
+/// What a player reads once at login: what their staff did, and which jobs waited.
+fn greet(mut g: Game, player: u32, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.trade.greeted.push(key)
+    for line in g.trade.market.ship_greets(key) { let _ = ic_host.tell(player, line) }
+    for i in 0..g.work.office.crews.len() {
+        let account = g.work.office.crews[i].account.clone()
+        g.work.balances.insert(account.clone(), g.trade.purse(account, 0))
+    }
+    let r = g.trade.turn("p:${key}", key)
+    let home = welcome(mut g.work, g.trade, key, r)
+    work_books(mut g, key)
+    for n in home.nets { g.trade.history(n.0, n.1, "Staff business while you were away (sales less costs)") }
+    let told = g.trade.market.away_told(key)
+    let lines: Vec<str> = [home.text.clone(), told]
+    let jobs = promises_waited(mut g, key) + g.waters.company.back_home(g.trade.market, key, g.trade.market.now + AFTER_LOGIN)
+    let old = g.work.office.waited.clone()
+    g.work.office.waited = []
+    for x in old {
+        let at = g.trade.market.contract_at(x.contract)
+        if at < 0 || g.trade.market.board.contracts[at.to_u64()].state != 1 { continue }
+        let y = x.clone()
+        if x.who == key && x.now {
+            jobs += 1
+            let least = g.trade.market.now + AFTER_LOGIN
+            if !x.eased && g.trade.market.board.contracts[at.to_u64()].deliver_by < least {
+                g.trade.market.board.contracts[at.to_u64()].deliver_by = least
+                y.eased = true
+            }
+            y.now = false
+        }
+        g.work.office.waited.push(y)
+    }
+    if jobs > 0 { lines.push(if jobs == 1 { "1 job waited while you were away: no time ran on it." } else { "${jobs} jobs waited while you were away: no time ran on them." }) }
+    for s in lines { if s.len() > 0 { let _ = ic_host.tell(player, s) } }
+    let papers = g.trade.market.pending_papers(key)
+    if papers == 0 { return }
+    let words = "[Business] ${if papers == 1 { "You have a paper" } else { "You have $papers papers" }} waiting for your signature."
+    let _ = tell_link(player, "$words ", "[Open papers]", "/companies papers", " or type /companies papers", "green")
+}
+
+fn welcome(mut w: ic_work.Work, t: Trade, key: u64, r: ic_work.Turn) -> ic_work.Homecoming { w.welcome_back(r, { account => t.market.account_owner(account) == key }) }
+
+/// One line in an account's history for money that is already in its balance.
+fn Trade.history(mut t: Trade, account: str, amount: i64, why: str) {
+    let day = t.market.now / 24000
+    if t.company(account) is .Some(at) { t.market.biz.list[at].log.push("D${day}  ${if amount < 0 { "" } else { "+" }}${ic_core.money(amount)}  ${why}") }
+    else { t.market.log_personal(t.market.account_owner(account), amount, why, day) }
+}

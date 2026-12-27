@@ -1,0 +1,213 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// How often a sound of ours was played to anybody so far.
+fn ps_heard(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str) -> i64 {
+    let hash = content.canonical_parse_hash(name)
+    std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut st: marrow.SimState| -> i64 {
+        let n: i64 = 0
+        for s in st.sounds { if s.sound_hash == hash { n += 1 } }
+        n
+    })
+}
+
+/// Founds a company the way a player does, alone and with no money in it. Gives "" or why not.
+fn ps_found(mut m: ic_market.Market, key: u64, name: str, label: str) -> str {
+    let said = m.draft_biz(key, label, 0, false, [ic_market.PartIn { u: key, name: name.clone(), share: 100 }], 0)
+    if said != "" { said } else { m.sign_draft(key, m.biz.drafts[m.biz.drafts.len() - 1].id.clone(), 0) }
+}
+
+/// The slot of a stack that has this on it, -1 for none.
+fn ps_with(player: u32, meta: u32) -> i64 needs { marrow.WorldRead } {
+    for s in 0u16..36 { if ic_host.player_stack_get(player, s).count > 0 && ic_host.player_stack_get(player, s).meta == meta { return s.to_i64() } }
+    -1
+}
+
+test "a named sword goes over the counter and the player market as it is, also over a save, and the till rings" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        let at = ic_host.Event { player_id: 1, block_hash: content.id_hash("indcomplex", "shop_counter"), x: 1, y: 65, z: 1, ..ic_host.event() }
+        g.place(at)
+        assert g.use_block(at)
+        let shaft = g.work.t.items.hashes[g.work.t.item("shaft").to_u64()]
+        let named = ic_host.titled("Old Faithful", ["Made on a Sunday"])
+        assert named != 0 && ic_host.set_player_stack_meta(1, 20, shaft, 1, named)
+        let words = ic_host.meta_text(named) ?? ""
+        assert ic_host.meta_from(words) == .Some(named) && ic_host.meta_text(0) == .Some("")
+        // The pretend server does not read names off an item by itself.
+        marrow.sim_set_player_item_details(sim, 1, 20, marrow.sim_item_details_new(64, 0, 0, 0, 0, "", "Old Faithful", [], [], "", "", []))
+        std.test.assert_eq("stocked", tt_click(mut g, 1, ic_market.DO_STOCK, 20, 0, ""), "Put 1x Old Faithful on the counter.")
+        assert ps_with(1, named) == -1
+        let data = area_save(g, .Market)
+        let back = Game.new()
+        assert (try area_load(mut back, .Market, data.clone())) is .Ok(_)
+        assert area_save(back, .Market) == data && back.trade.market.shops.items[0].piece.extra == words
+        assert g.use_block(ic_host.Event { player_id: 2, ..at })
+        let rung = ps_heard(sim, "indcomplex:cash_register")
+        assert tt_click(mut g, 2, ic_market.DO_BUY, g.trade.market.shops.items[0].id.to_i64(), 1, "").starts_with("Bought 1x")
+        for _i in 0..25 { g.tick() }
+        assert ps_with(2, named) >= 0 && ps_heard(sim, "indcomplex:cash_register") == rung + 1
+        assert gt_chat_has(sim, "bought 1x Old Faithful for")
+        // Its buyer offers it to everybody, thinks better of it, and still has what they bought.
+        tb_app(mut g, 2, "Market")
+        let _ = tt_click(mut g, 2, ic_ui.VERB_TAB, ic_market.TAB_TRADES.to_i64(), 0, "")
+        let _ = tt_click(mut g, 2, ic_market.DO_LIST, ps_with(2, named), 0, "1\n70\n")
+        assert g.trade.market.listings.len() == 1 && ps_with(2, named) == -1 && g.trade.market.listings[0].piece.extra == words
+        let gifts: Vec<ic_market.Gift> = []
+        let _ = g.trade.market.listing_cancel(g.trade.accounts.lookup(2) ?? 0, g.trade.market.listings[0].id, mut gifts)
+        assert gifts.len() == 1
+        g.trade.give(2, gifts[0])
+        assert ps_with(2, named) >= 0
+        // A jingle comes with its line, once, and only for whom it is meant.
+        let won = ps_heard(sim, "indcomplex:contract_win")
+        g.trade.market.chime(g.trade.accounts.lookup(1) ?? 0, true)
+        g.trade.market.chime(77, true)
+        for _i in 0..45 { g.tick() }
+        assert ps_heard(sim, "indcomplex:contract_win") == won + 1 && g.trade.market.chimes.len() == 0
+        // Lines above the hotbar come one after the other, so that each can be read.
+        for line in ["Goal done: A", "Goal done: B"] { g.trade.market.tell_bar(g.trade.accounts.lookup(1) ?? 0, line) }
+        for _i in 0..50 { g.tick() }
+        assert kt_bar(sim, "Goal done: A") && !kt_bar(sim, "Goal done: B")
+        for _i in 0..60 { g.tick() }
+        assert kt_bar(sim, "Goal done: B") && g.trade.market.bars.len() <= 1
+    }
+}
+
+test "people of a company run each other's counters on its land, and nowhere else" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        let at = ic_host.Event { player_id: 1, block_hash: content.id_hash("indcomplex", "shop_counter"), x: 1, y: 65, z: 1, ..ic_host.event() }
+        g.place(at)
+        let (ann, bob) = (g.trade.accounts.lookup(1) ?? 0, g.trade.accounts.lookup(2) ?? 0)
+        g.trade.market.biz.list.push(ic_market.Biz { id: "b7", name: "Acme", color: 0x2563EB, kind: "", members: [ic_market.Member { u: ann, name: "Ann", role: ic_market.OWNER }, ic_market.Member { u: bob, name: "Bob", role: ic_market.EMPLOYEE }] })
+        counter_lands(mut g)
+        assert g.trade.market.shop_land.len() == 0 && g.trade.market.shop_level(0, bob) == 0
+        let near = ic_site.Area { x0: -16, z0: -16, x1: 16, z1: 16 }
+        g.realty.land.deeds.push(ic_site.Deed { id: 900, what: .Chunk, area: near, owner: ic_site.Person { key: ann, name: "Ann" }, company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        counter_lands(mut g)
+        assert g.trade.market.shop_level(0, bob) == 0
+        g.realty.land.deeds[g.realty.land.deeds.len() - 1].company = "b7"
+        assert g.use_block(ic_host.Event { player_id: 2, ..at })
+        assert g.trade.market.shop_land == [(g.trade.counters[0].shop, "b7")] && g.trade.market.shop_level(0, bob) == 2
+    }
+}
+
+/// A company of player 1's with a robot shop and one order for three shafts. Gives back the account of the player.
+fn ps_firm(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game) -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = gt_shop(sim, mut g, 40)
+    // Nothing else may keep the robot busy.
+    g.trade.market.seed = 0
+    g.trade.market.board.contracts = []
+    g.trade.market.biz.list.push(ic_market.Biz { id: "b7", name: "Acme", color: 0x2563EB, kind: "", balance: 5000, members: [ic_market.Member { u: key, name: "Ann", role: ic_market.OWNER }] })
+    g.trade.market.firm.offers.push(ic_market.Offer { biz: "b7", day: market_day(g), n: 0, item: "shaft", qty: 3, pay: 900 })
+    key
+}
+
+fn ps_crated(g: Game) -> i64 { ic_market.offer_fit(crate_goods(g.work, g.trade.market, 0).0, "shaft") }
+
+test "robots make a company's order, and it is handed in from the crate and the hands together, the crate first" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let key = ps_firm(sim, mut g)
+        let look = g.trade.stall(1)
+        let offer = g.trade.market.firm.offers[0].clone()
+        assert g.trade.market.select_biz(key, "b7") == ""
+        g.trade.stalls[look].look.view = ic_market.V_ORDERS
+        tb_app(mut g, 1, "Market")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, ic_market.TAB_COMPANY.to_i64(), 0, "")
+        let id = offer.day * 10
+        assert tt_click(mut g, 1, ic_market.DO_OFFER_MAKE, id + 5, 0, "") == "That order is no longer open."
+        assert tt_click(mut g, 1, ic_market.DO_OFFER_MAKE, id, 0, "").starts_with("Your robots are making it.")
+        assert g.work.orders.len() == 1 && g.work.orders[0].payer() == "b:b7" && g.work.orders[0].pay == 900 && g.work.orders[0].qty == 3
+        assert tt_click(mut g, 1, ic_market.DO_OFFER_MAKE, id, 0, "") == "Your robots are already making it." && g.work.orders.len() == 1
+        assert tt_click(mut g, 1, ic_market.DO_OFFER_STOP, id, 0, "") == "Robot order cancelled." && g.work.orders[0].over()
+        assert tt_click(mut g, 1, ic_market.DO_OFFER_STOP, id, 0, "") == "That order is already finished."
+        assert tt_click(mut g, 1, ic_market.DO_OFFER_MAKE, id, 0, "").starts_with("Your robots are making it.") && g.work.orders.len() == 2
+        for _i in 0..7000 { if g.work.orders[1].over() { break }; g.tick() }
+        std.test.assert_eq("made", "${g.work.orders[1].state} ${ps_crated(g)}", "${ic_work.O_DONE} 3")
+        // One of them is lost; two in the crate and two in the hands are four, of which three go, those in the crate first.
+        for (c, s) in crate_goods(g.work, g.trade.market, 0).1 { let _ = g.work.draw(c, s, g.work.slot(c, s).count - 2) }
+        assert ps_crated(g) == 2 && tt_click(mut g, 1, ic_market.DO_FILL, id, 0, "").starts_with("You carry 2 of 3") && ps_crated(g) == 2
+        g.trade.give(1, ic_market.Gift { item: "shaft", count: 2, piece: ic_market.Piece {} })
+        let had = g.trade.market.biz.list[0].balance
+        assert tt_click(mut g, 1, ic_market.DO_FILL, id, 0, "").starts_with("Filled!")
+        assert ps_crated(g) == 0 && tt_count(g, 1, "shaft") == 1 && g.trade.market.biz.list[0].balance == had + 900
+        assert tt_click(mut g, 1, ic_market.DO_FILL, id, 0, "") == "That order is already filled." && tt_count(g, 1, "shaft") == 1
+    }
+}
+
+test "a company's manager starts its orders and hands them in once, and never makes again what still lies there" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let key = ps_firm(sim, mut g)
+        let day = market_day(g)
+        assert !firm_manager(mut g, 0, "p:${key}", key)
+        g.work.office.crews.push(ic_work.Crew { account: "b:b7" })
+        let crew = g.work.office.crews.len() - 1
+        assert firm_manager(mut g, crew, "b:b7", key) && g.work.orders.len() == 1 && g.trade.market.offer_robot("b7", day, 0) == g.work.orders[0].id
+        assert !firm_manager(mut g, crew, "b:b7", key) && g.work.orders.len() == 1
+        for _i in 0..7000 { if g.work.orders[0].over() { break }; g.tick() }
+        assert ps_crated(g) == 3
+        let had = g.trade.market.biz.list[0].balance
+        // Today is full for the boss: the goods wait, and nothing more is made.
+        g.trade.market.firm.filled = [ic_market.Filled { u: key, day: day, n: 2 }]
+        assert !firm_manager(mut g, crew, "b:b7", key) && ps_crated(g) == 3 && g.work.orders.len() == 1
+        g.trade.market.firm.filled = []
+        assert firm_manager(mut g, crew, "b:b7", key) && ps_crated(g) == 0 && g.trade.market.biz.list[0].balance == had + 900
+        assert !firm_manager(mut g, crew, "b:b7", key) && g.trade.market.biz.list[0].balance == had + 900 && g.trade.market.firm.made.len() == 0
+        // Another one: its goods vanish from the crate, so it is made again; and only an owner's manager works.
+        g.trade.market.firm.offers.push(ic_market.Offer { biz: "b7", day: day, n: 1, item: "shaft", qty: 3, pay: 900 })
+        g.trade.market.offer_made("b7", day, 1, 1)
+        g.trade.market.biz.list[0].members[0].role = ic_market.PARTNER
+        assert !firm_manager(mut g, crew, "b:b7", key) && g.work.orders.len() == 1
+        g.trade.market.biz.list[0].members[0].role = ic_market.OWNER
+        assert firm_manager(mut g, crew, "b:b7", key) && g.work.orders.len() == 2
+    }
+}
+/// A meta with about `kb` thousand letters written on it.
+fn ps_heavy(kb: u64) -> u32 needs { marrow.WorldWrite } { ic_host.titled("Family Bible", Vec.filled<str>(kb, "x".repeat(1000))) }
+
+test "a shop keeps an item with a lot written on it, and what is too much for a save is never taken" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, 0)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let shaft = item_bits("shaft")[0]
+        let (much, most) = (ps_heavy(20), ps_heavy(80))
+        assert much != 0 && most != 0
+        assert ic_host.set_player_stack_meta(1, 20, shaft, 1, much) && g.trade.held_at(1, 20) is .Some(h) && h.keeps()
+        assert ic_host.set_player_stack_meta(1, 20, shaft, 1, most) && g.trade.held_at(1, 20) is .Some(w) && !w.keeps()
+        for v in [View { area: .Realm, kind: REALM_LOCKER }, View { area: .Space, kind: HOLD }] {
+            assert area_room(g, 1, v, 0, ic_host.StackInfo { bits: shaft, count: 1, meta: much }) > 0
+            assert area_room(g, 1, v, 0, ic_host.StackInfo { bits: shaft, count: 1, meta: most }) == 0
+        }
+        let book = ic_host.StackInfo { bits: shaft, count: 1, meta: most }
+        assert ic_host.storage_put(0, 0, 64, 0, book, false) == 1
+        let i = g.garage.add(g.garage.m.t.profile_id("forklift"), 0, 0.5, 64.0, -2.0, 0.0)
+        assert g.fork_take(i, 1) == "The forks cannot carry that block"
+        assert ic_host.get_block(0, 0, 64, 0) == CHEST && ic_host.storage_get(0, 0, 64, 0, 0).meta == most
+    }
+}
+
+test "who swims or sneaks looks from where their eyes are" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        ic_host.set_block(0, 0, 65, 3, STONE)
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 0.5 }, 0.0, 0.0)
+        assert ic_host.standing(1) is .Some(up) && ic_host.look_spot(up, 5.0) is .Some(_)
+        marrow.sim_set_player_eye_height(sim, 1, .Some(0.4))
+        assert ic_host.standing(1) is .Some(low) && ic_host.look_spot(low, 5.0) is .None
+        assert ic_host.sight(1) is .Some((_, eye, _)) && eye.1 < 64.5
+    }
+}

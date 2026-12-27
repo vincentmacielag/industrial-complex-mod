@@ -1,0 +1,220 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn yard_rows(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    let table = ic_core.Table.parse(std.sys.Fs.read_text("ic/data/oracle/$name") ?? (std.sys.Fs.read_text("../../../ic/data/oracle/$name") ?? ""))
+    assert table.len() > 0
+    table
+}
+
+/// The checksum Java's CRC32 gives.
+priv fn crc_of(cells: Vec<Cell>) -> i64 {
+    let crc: u32 = 0xFFFF_FFFF
+    for c in cells {
+        for b in std.bytes.of_str("${c.u},${c.v},${c.y},${c.kind};") {
+            crc = crc ^ b.to_u32()
+            for _k in 0..8 { crc = if (crc & 1) == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 } }
+        }
+    }
+    (crc ^ 0xFFFF_FFFF).to_i64()
+}
+
+priv fn listed(parts: Vec<Part>) -> str { if parts.is_empty() { "-" } else { std.text.join(parts.map({ p => "${p.item}:${p.count}" }), "|") } }
+
+test "every hull is laid block by block as in the original, stage by stage" {
+    let t = provide { std.sys.Host } { yard_rows("sea_hulls.tsv") }
+    let hulls = load_hulls()
+    assert t.len() == hulls.len() * STAGES
+    for row in 0..t.len() {
+        let h = hulls[row / STAGES]
+        let stage = h.stages[row % STAGES]
+        assert h.id == t.text(row, 1) && t.int(row, 2) == (row % STAGES).to_i64()
+        assert stage.name == t.text(row, 7) && stage.work == t.num(row, 8) && listed(stage.need) == t.text(row, 9)
+        assert h.payout == t.int(row, 10) && h.keep == (t.text(row, 11) == "true") && h.buyer == t.text(row, 12) && listed(h.fits) == t.text(row, 13)
+        let cells = h.cells(row % STAGES)
+        let (a, z) = (cells[0], cells[cells.len() - 1])
+        assert cells.len().to_i64() == t.int(row, 3)
+        assert "${a.u},${a.v},${a.y},${a.kind}" == t.text(row, 5) && "${z.u},${z.v},${z.y},${z.kind}" == t.text(row, 6)
+        assert crc_of(cells) == t.int(row, 4)
+    }
+}
+
+test "a cell is the original's block on every dock, whichever way it looks" {
+    let t = provide { std.sys.Host } { yard_rows("sea_hull_blocks.tsv") }
+    let (hulls, docks) = (load_hulls(), load_docks())
+    for row in 0..t.len() {
+        // The one kind no hull of today has.
+        if t.int(row, 5) == 29 { continue }
+        let ship = t.text(row, 4)
+        let dock = t.text(row, 1)
+        let h = hulls.find_index({ h => h.id == ship }) ?? 99
+        let d = docks.find_index({ d => d.id == dock }) ?? 99
+        // The game renamed the chain since.
+        let is = cell_block(t.int(row, 5).to_u8(), docks[d].sea, docks[d].turned, hulls[h].topside).replace("minecraft:iron_chain", "minecraft:chain")
+        assert is == t.text(row, 6)
+    }
+}
+
+test "docks lie where a new world has them, and take the ships that fit" {
+    let t = provide { std.sys.Host } { yard_rows("sea_docks.tsv") }
+    let (hulls, docks) = (load_hulls(), load_docks())
+    assert t.len() == docks.len()
+    for row in 0..t.len() {
+        let d = docks[row]
+        assert d.id == t.text(row, 0) && d.name == t.text(row, 1) && d.nation == t.text(row, 2) && size_name(d.size) == t.text(row, 3) && d.price == t.int(row, 4)
+        assert d.x == t.int(row, 5) && d.z == t.int(row, 6) && d.sea.number().to_i64() == t.int(row, 7) && d.turned == (t.text(row, 8) == "true")
+        assert d.basin.long == t.int(row, 9) && d.basin.half == t.int(row, 10) && d.basin.hall_long == t.int(row, 11) && d.basin.hall_wide == t.int(row, 12) && d.basin.welders == t.int(row, 13)
+        assert d.bounds() == (t.int(row, 14), t.int(row, 15), t.int(row, 16), t.int(row, 17))
+        assert d.middle() == (t.int(row, 18), t.int(row, 19)) && d.at(-31, 9) == (t.int(row, 22), t.int(row, 23))
+        assert std.text.join([h.id.clone() for h in hulls if d.takes(h)], "|") == t.text(row, 24)
+    }
+}
+
+priv fn some_slip() -> (Vec<Hull>, Dock, Slip) {
+    let (hulls, docks) = (load_hulls(), load_docks())
+    let s = Slip {}
+    // A patrol boat in the small dock of Port Marrow.
+    assert s.start(docks[3], hulls, 2, 7) == "That ship does not fit this dock." && s.start(docks[3], hulls, 0, 7) == ""
+    assert s.start(docks[3], hulls, 0, 7) == "A ship is already on the slip."
+    (hulls, docks[3].clone(), s)
+}
+
+test "work waits for parts, welders speed it up, and stages follow each other" {
+    let (hulls, d, s) = some_slip()
+    let h = hulls[0]
+    s.work_on(h, d, false)
+    assert s.work == 0.0 && s.due(h) == 0 && s.cells.len() == 160
+    // One of two keel sections: half the work can be done.
+    assert s.hand_in(h, 7, [], 0, 1) == (1, 1) && s.share(h) == 0.5
+    s.hire(7, 3)
+    s.hire(7, 3)
+    assert s.rate(d, true) == 7.0 && s.rate(d, false) == 1.0
+    for _t in 0..20 { s.work_on(h, d, true) }
+    assert s.work == 75.0 && s.due(h) == 80 && !s.advance(h)
+    // Only what is missing leaves the bag.
+    assert s.hand_in(h, 7, [], 0, 64) == (1, 1) && s.hand_in(h, 7, [], 0, 64) == (0, 0)
+    for _t in 0..11 { s.work_on(h, d, true) }
+    assert s.work == 150.0 && s.due(h) == 160 && !s.advance(h)
+    s.laid = 160
+    assert s.advance(h) && s.stage == 1 && s.given.is_empty() && s.work == 0.0 && s.laid == 0
+    for stage in 1..STAGES {
+        for k in 0..h.stages[stage].need.len() { assert s.hand_in(h, 7, [], k, 64).0 == h.stages[stage].need[k].count }
+        for _t in 0..100 { s.work_on(h, d, true) }
+        s.laid = s.due(h)
+        assert s.advance(h)
+    }
+    assert s.finished() && s.hand_in(h, 7, [], 1, 3) == (1, 1) && s.fitted.len() == 1
+}
+
+test "a scrapped ship gives every part back to whoever brought it, and waiting parts are used first" {
+    let (hulls, d, s) = some_slip()
+    let h = hulls[0]
+    let _ = s.hand_in(h, 7, [], 0, 1)
+    let _ = s.hand_in(h, 8, [], 0, 1)
+    for _t in 0..200 { s.work_on(h, d, false) }
+    s.laid = s.due(h)
+    assert s.advance(h) && s.hand_in(h, 8, [], 0, 4) == (4, 4)
+    assert s.scrap() == 6 && s.waiting(7, []) == 1 && s.waiting(8, []) == 5 && s.waiting(9, []) == 0
+    // The hull goes first: nobody can bring anything to it any more, or start another.
+    assert s.hand_in(h, 7, [], 0, 9) == (0, 0) && s.start(d, hulls, 0, 9) == "A ship is already on the slip."
+    let gone: u64 = 0
+    while s.flow(d) == .Strip { gone += s.strip(h, 100).len() }
+    assert gone == 160 && s.ship is .None
+    // Somebody who shares the yard may take what others left there.
+    assert s.waiting(9, [7, 8]) == 6
+    assert s.start(d, hulls, 0, 9) == "" && s.hand_in(h, 9, [7], 0, 5) == (2, 1) && s.waiting(7, []) == 0
+    s.given_back(0, 1)
+    s.tidy()
+    assert s.back.len() == 1 && s.waiting(8, []) == 4
+    s.given_back(0, 4)
+    s.tidy()
+    assert s.back.is_empty()
+}
+
+test "welders are paid by the day from the day the first came" {
+    let s = Slip {}
+    assert s.wages(5) == 0
+    s.hire(7, 5)
+    s.hire(7, 6)
+    assert s.wages(5) == 0 && s.wages(8) == 2 * 3 * WAGE && s.wages(8) == 0
+    s.welders = 0
+    assert s.wages(20) == 0
+    s.hire(7, 20)
+    assert s.wages(21) == WAGE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_flow(mut s: Slip, d: Dock, ticks: u64) -> (i64, i64) {
+    let (layers, rows): (i64, i64) = (0, 0)
+    for _t in 0..ticks {
+        match s.flow(d) {
+            .Layer { .. } => { layers += 1 },
+            .Gate { .. } => { rows += 1 },
+            _ => {},
+        }
+    }
+    (layers, rows)
+}
+
+test "the dock is flooded, opened, left, closed and pumped out, and every part of the gate moves" {
+    let (hulls, d, s) = some_slip()
+    let h = hulls[0]
+    assert s.launch(h, .Kept) == "The ship is not finished." && s.pump_out() == "Nothing to pump out right now."
+    s.stage = STAGES
+    assert s.launch(h, .Kept) == "" && s.launch(h, .Kept) == "The dock is not dry."
+    // A layer every five ticks, seven of them, and then the basin is found full; then a row of the gate every three.
+    assert count_flow(mut s, d, 40) == (7, 0) && s.water == .Opening
+    assert count_flow(mut s, d, 36) == (0, 12) && s.water == .Opening
+    assert count_flow(mut s, d, 3) == (0, 0) && s.water == .Afloat && s.pump_out() == "The ship has not left yet."
+    let _ = count_flow(mut s, d, 39)
+    // The hull goes before the ship does, all five stages of it.
+    let gone: u64 = 0
+    while s.flow(d) == .Strip { gone += s.strip(h, 500).len() }
+    assert gone == 160 + 478 + 48 + 294 + 530
+    s.hold()
+    assert s.flow(d) == .Sails
+    s.hold()
+    assert s.flow(d) == .Sails
+    s.left()
+    assert !s.flows() && s.pump_out() == ""
+    let _ = s.flow(d)
+    let _ = s.flow(d)
+    assert s.flow(d) == .Gate { row: 11, open: false }
+    let _ = count_flow(mut s, d, 36)
+    assert s.water == .Draining
+    let _ = count_flow(mut s, d, 4)
+    assert s.flow(d) == .Layer { y: YARD_WATER, fill: false, heard: true }
+    let _ = count_flow(mut s, d, 35)
+    assert s.water == .Dry && s.start(d, hulls, 1, 7) == ""
+    s.stage = STAGES
+    assert s.launch(hulls[3], .Kept).starts_with("The navy") && s.launch(hulls[4], .Kept).starts_with("This ship is built for sale")
+}
+
+/// The rows of the list on a yard's board that has this verb.
+priv fn board_rows(d: Dock, hulls: Vec<Hull>, s: Slip, verb: u32) -> Vec<ic_ui.Line> {
+    let p = d.page(hulls, s, 99, Around { bag: [1] }, { id => id.clone() }, { _id => 1 }, { id => "maker of $id" })
+    for w in p.widgets { if w is .List { verb: v, lines, .. } && v == verb { return lines.clone() } }
+    []
+}
+
+test "the board says on which machine each part is made, and which ship may go into a shipping fleet" {
+    let (hulls, d, s) = some_slip()
+    let parts = board_rows(d, hulls, s, YARD_HAND)
+    assert parts.len() == hulls[0].stages[0].need.len() && parts[0].cells == ["keel_section", "0 / 2", "1", "maker of keel_section"]
+    assert d.page(hulls, s, 99, Around { bag: [1] }, { id => id.clone() }, { _id => 1 }, { id => id.clone() }).widgets.any({ w => w is .List { heads, .. } && heads.len() == 4 && heads[3] == "Made in" })
+    for i in 0..hulls.len() {
+        let told = d.page(hulls, Slip {}, i, Around {}, { id => id.clone() }, { _id => 1 }, { id => id.clone() }).widgets.any({ w => w is .Text { text, .. } && text == "Sell it, or take it into your shipping fleet at a Dispatch Desk." })
+        assert told == (hulls[i].id == "coaster")
+    }
+    // Only the coaster, and only in a dock it fits.
+    let offered: u64 = 0
+    for dock in load_docks() {
+        let rows = board_rows(dock, hulls, Slip {}, YARD_PICK)
+        assert rows.len() == hulls.len()
+        for i in 0..rows.len() {
+            let fleet = hulls[i].id == "coaster" && dock.takes(hulls[i])
+            assert (rows[i].cells[2] == "ship or sell") == fleet
+            if fleet { offered += 1 }
+        }
+    }
+    assert offered > 0
+}

@@ -1,0 +1,1095 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Players who press whatever the screens offer. Nothing they do may make or lose a dollar or a thing.
+
+/// One player of the test: what they carry and what they look at.
+struct Hand { look: Look, pack: Vec<Held>, app: u32, id: i64, tab: u32 }
+
+priv fn carry(mut pack: Vec<Held>, item: str, count: i64, piece: Piece) {
+    let slot: u64 = 9
+    while held_at(pack, slot).is_some() { slot += 1 }
+    pack.push(Held { slot: slot, item: item.clone(), count: count, piece: piece.clone(), plain: true })
+}
+
+priv fn take_from(mut pack: Vec<Held>, slot: u64, count: i64) -> bool {
+    let .Some(at) = held_at(pack, slot) else { return false }
+    if count < 1 || pack[at].count < count { return false }
+    pack[at].count -= count
+    if pack[at].count == 0 { pack = pack.filter { h => h.slot != slot } }
+    true
+}
+
+/// Every click the page takes, with the text of its fields.
+priv fn clicks(p: ic_ui.Page) -> Vec<ic_ui.Action> {
+    let out: Vec<ic_ui.Action> = []
+    // Two of one name would take each other's typing and clicks.
+    let names: Vec<str> = []
+    for i in 0..p.widgets.len() {
+        if p.widgets[i] is .Button { .. } || p.widgets[i] is .Field { .. } {
+            let name = ic_ui.widget_id(p.widgets[i], i)
+            assert !names.contains(name)
+            names.push(name)
+        }
+    }
+    for w in p.widgets {
+        if w is .Button { verb, a, b, why, .. } && why == "" { out.push(ic_ui.Action { screen: 0, verb: verb, a: a, b: b }) }
+        if w is .List { verb, lines, .. } && verb != 0 {
+            for line in lines { out.push(ic_ui.Action { screen: 0, verb: verb, a: line.a }) }
+        }
+        if w is .Field { verb, a, .. } { out.push(ic_ui.Action { screen: 0, verb: verb, a: a }) }
+    }
+    out
+}
+
+priv fn typed_by(p: ic_ui.Page, mut rng: ic_core.Rng) -> str {
+    let text = ""
+    for w in p.widgets {
+        if w is .Field { hint, value, .. } {
+            if hint == "Company name" { text.push(if rng.next_int(3) == 0 { "Works ${rng.next_int(30)}" } else { value.clone() }) }
+            else if hint.starts_with("Name of") { text.push("P${rng.next_int(5)}") }
+            else if hint == "Share in %" && rng.next_int(4) > 0 { text.push(value) }
+            else if hint == "Search" { text.push(if rng.next_int(3) == 0 { "steel" } else { "" }) }
+            else if rng.next_int(2) == 0 { text.push(value) } else { text.push("${rng.next_int(400)}") }
+            text.push("\n")
+        }
+    }
+    text
+}
+
+/// All goods, wherever they lie: in hands, on offer to players and on counters. Banknotes are money, counted by value.
+priv fn everything(market: Market, hands: Vec<Hand>) -> (i64, i64) {
+    let all: Vec<(str, i64)> = []
+    for hand in hands { for held in hand.pack { all.push((held.item.clone(), held.count)) } }
+    for l in market.listings { all.push((l.item.clone(), l.count)) }
+    for l in market.shops.items { all.push((l.item.clone(), l.stock)) }
+    for s in market.ship.list { for g in s.goods { all.push((g.item.clone(), g.count)) } }
+    for c in market.marks.cabinets { for d in c.goods { all.push((d.item.clone(), d.count)) } }
+    for p in market.projects { for n in p.given { all.push(("part", n)) } }
+    for b in market.bigs {
+        for n in b.have { all.push(("part", n)) }
+        for stage in 0..b.stage { for need in stage_needs(b.kind, stage) { all.push(("part", need.1)) } }
+    }
+    all = all.filter { one => one.0 != PARCEL }
+    let notes: i64 = 0
+    let goods: i64 = 0
+    for one in all {
+        let value = market.note_value(one.0)
+        if value > 0 { notes += value * one.1 } else { goods += one.1 }
+    }
+    (notes, goods)
+}
+
+/// Accounts, companies and banknotes less what is owed. Unused credit is no money: a debt paid down cuts it.
+priv fn wealth(market: Market, hands: Vec<Hand>) -> i64 { net_money(market) + everything(market, hands).0 }
+
+priv fn goods_total(market: Market, hands: Vec<Hand>) -> i64 { everything(market, hands).1 }
+/// The first text of a page that shows the name of a value instead of the value, as "$note" or "${all}.76".
+fn raw_text(p: ic_ui.Page) -> str {
+    let all: Vec<str> = []
+    for w in p.widgets {
+        match w {
+            .Heading { text } => all.push(text.clone()),
+            .Text { text, .. } => all.push(text.clone()),
+            .Row { key, value, .. } => all.push("$key $value"),
+            .Button { label, why, .. } => all.push("$label $why"),
+            .Item { text, note, .. } => all.push("$text $note"),
+            .Bar { label, .. } => all.push(label.clone()),
+            .List { heads, lines, .. } => {
+                for h in heads { all.push(h.clone()) }
+                for l in lines { for c in l.cells { all.push(c.clone()) } }
+            },
+            _ => {},
+        }
+    }
+    for text in all {
+        let after = text.split("$")
+        for i in 1..after.len() {
+            let c = if after[i].len() > 0 { after[i][0..1] } else { " " }
+            if c == "{" || "abcdefghijklmnopqrstuvwxyz".contains(c) { return text.clone() }
+        }
+    }
+    ""
+}
+
+/// Four players press 600 buttons, and after each one all the money and goods are still there. How often something moved, an
+/// order was delivered, goods were sent off, and a company page answered.
+fn press_buttons(mut market: Market, seed: i64) -> Vec<u64> {
+    let rng = ic_core.Rng.new(seed + 77)
+    market.stock_tick(0)
+    let _ = market.fill_board(9, 0, 1000)
+    for i in 0i64..22 { assert market.client_fill(i) == 1 }
+    assert market.client_fill(22) == 0
+    let hands: Vec<Hand> = []
+    for player in 1u64..=4u64 {
+        market.ensure_account(player, "P$player", 0)
+        market.pay(player, 20000, "test", 0)
+        market.fact_add(player, "orders", 40)
+        let pack: Vec<Held> = []
+        carry(mut pack, "steel_ingot", 64, Piece {})
+        carry(mut pack, "minecraft:coal", 64, Piece {})
+        carry(mut pack, "shaft", 20, Piece { grade: 0, inspected: true })
+        market.here.push(player)
+        // Known to somebody already, so offers and standing deals are on the screen too.
+        for c in 0..CLIENTS.len() { trust_change(mut market, "p$player", CLIENTS[c].0, player.to_i64() * 30) }
+        let pass = Passport { here: "red_mesa", citizen: if player == 2 { "red_mesa" } else { "" } }
+        // Good customers with offers, and what the Quality Mark asks for but the samples.
+        market.fact_add(player, "trust_meridian_motors", player.to_i64() * 75)
+        market.regular.offers.push(RegularOffer { id: player, seller: "p$player", issuer: "meridian_motors", item: "gear", qty: 4, tier: 1, rounds: 4, price: 900 })
+        market.cabinet_put(0, 0, 64, 0, 1)
+        market.marks.cabinets.push(Cabinet { dim: 0, x: player.to_i64(), y: 64, z: 1, owner: player, goods: [Drawer { item: "digital_caliper", count: 1, piece: Piece {} }, Drawer { item: "shaft", count: 5, piece: Piece { grade: 0, inspected: true } }] })
+        market.estates.push(Estate { u: player, labs: LAB_CMM })
+        market.inspected(player, "shaft", 0, 40)
+        learn_skill(mut market, player, 0, 10000, 10)
+        // Two can buy a rival shop out.
+        market.fact_add(player, "rival_wins", 8)
+        if player > 2 { market.pay(player, 200000, "test", 0) }
+        // A desk, a level that opens research, and the parts of the first two projects.
+        market.fact_add(player, "level", 3)
+        carry(mut pack, "carbide_insert", 3, Piece {})
+        carry(mut pack, "aluminum_plate", 20, Piece {})
+        hands.push(Hand { look: Look { player: player, pass: pass, bench: true }, pack: pack, app: APP_MARKET, id: 0, tab: 0 })
+    }
+    // Two shops have begun a power grid: one can still cancel, the other has all goods of the first stage.
+    for player in 3u64..=4u64 { assert market.big_start(player, 0, player.to_i64() * 100, 63, 0, Plot { x: 0, y: 64, z: 0 }, 0).contains("started") }
+    for need in stage_needs(0, 0) { carry(mut hands[3].pack, need.0, need.1, Piece {}) }
+    carry(mut hands[0].pack, "steel_plate", 10, Piece {})
+    // Every second quick job can be handed in right away by somebody.
+    let who: u64 = 0
+    for c in market.board.contracts {
+        if c.kind != 1 { continue }
+        who += 1
+        if who % 2 == 0 { carry(mut hands[who / 2 % 4].pack, c.item, c.qty, Piece {}) }
+    }
+    // Yards 1000 blocks apart, so there are loads to take.
+    for y in 0i64..3 { market.know_stop(Stop { kind: "yard", name: "Yard $y", x: y * 1000, z: 0 }) }
+    // Everybody has won something they can send, and a big order that waits.
+    for player in 1u64..=4u64 {
+        carry(mut hands[player - 1].pack, "shaft", 30, Piece {})
+        market.open_order(Contract { id: 90000 + player, state: 1, item: "shaft", issuer: "meridian_motors", qty: 30, min_grade: -1, budget: 4000, win_bid: 3000, winner: player, deliver_by: 900000 })
+        let big: Vec<Gift> = [Gift { item: "steel_ingot", count: 300, piece: Piece {} }]
+        let _ = hold_order(mut market, player, "Kestrel", Spot {}, mut big, 0)
+    }
+    assert found(mut market, 1, "P1", "One Works", 0) == "" && market.deposit_biz(1, 5000, 0) == ""
+    // A partnership of three, one of whom only works there.
+    let parts: Vec<PartIn> = [PartIn { u: 1, name: "P1", share: 60, start: 1000 }, PartIn { u: 2, name: "P2", share: 40, start: 500, limit: 300 }]
+    assert market.draft_biz(1, "Two Works", 0, true, parts, 0) == ""
+    let paper = market.biz.drafts[0].id.clone()
+    assert market.sign_draft(1, paper, 0) == "" && market.sign_draft(2, paper, 0) == ""
+    assert market.invite(1, 3, "P3") == "" && market.accept_invite(3, "P3", market.biz.list[0].id.clone(), 0) == ""
+    let firm: u64 = 0
+    let _ = market.place_shop(1, "P1")
+    let _ = market.place_shop(2, "P2")
+    let money = wealth(market, hands)
+    let goods = goods_total(market, hands)
+    let moved: u64 = 0
+    let handed: u64 = 0
+    let sent: u64 = 0
+    for step in 0..600 {
+        let at = rng.next_int(4)
+        let now = step.to_i64() * 400
+        if rng.next_int(4) == 0 {
+            hands[at].tab = (if rng.next_int(3) == 0 { TAB_COMPANY.to_u64() } else { rng.next_int(11) }).to_u32()
+            hands[at].app = if rng.next_int(4) == 0 { APP_SHOP } else { APP_MARKET }
+            hands[at].id = rng.next_int(2).to_i64() + 1
+        }
+        // One stays with the orders and one with the shipping until it is done once, whatever the others press.
+        if at == 1 && handed == 0 {
+            hands[at].app = APP_MARKET
+            hands[at].tab = TAB_ORDERS
+        }
+        if at == 2 && sent == 0 {
+            hands[at].app = APP_MARKET
+            hands[at].tab = TAB_SHIPPING
+        }
+        let (app, id, tab) = (hands[at].app, hands[at].id, hands[at].tab)
+        let held = hands[at].pack.clone()
+        for c in market.board.contracts { if c.kind == 1 && c.state == 0 && held_for(held, c.item, -1) >= c.qty && rng.next_int(2) == 0 { hands[at].look.order = c.id } }
+        let .Some(page) = market.page(mut hands[at].look, app, id, tab, held, now) else { continue }
+        assert raw_text(page) == ""
+        let all = clicks(page)
+        if all.len() == 0 { continue }
+        let act = all[rng.next_int(all.len())].clone()
+        for one in all { if (one.verb == DO_DELIVER || one.verb == DO_SHIP || one.verb == DO_HAUL_TAKE || one.verb == DO_TROPHY) && rng.next_int(2) == 0 { act = one.clone() } }
+        act.text = typed_by(page, mut rng)
+        let price: i64 = 0
+        for l in market.listings { if l.id.to_i64() == act.a { price = l.price } }
+        let before = market.loan(at + 1)
+        let site = market.big_at(std.num.max(0, act.a).to_u64())
+        let permit = match site { .Some(i) => BIG_PERMIT[market.bigs[i].kind], .None => 0 }
+        let gifts: Vec<Gift> = []
+        let pack = held.clone()
+        let said = market.act(mut hands[at].look, app, id, tab, act, held, now, mut gifts) {
+            slot, n => take_from(mut pack, slot, n)
+        }
+        for gift in gifts { carry(mut pack, gift.item, gift.count, gift.piece) }
+        hands[at].pack = pack
+        let after = wealth(market, hands)
+        let left = goods_total(market, hands)
+        if app == APP_MARKET && tab == TAB_BUY && said.starts_with("Bought") {
+            // A smaller number typed before the click costs less than the button said, never more.
+            let words = said.split("$")
+            let paid = amount_of(words[1].split(".")[0])
+            // A big order may be sent on at once, for a fee the shipment carries.
+            let fee = if said.contains("See Shipping.") { market.ship.list[market.ship.list.len() - 1].fee } else { 0 }
+            assert paid <= act.b && after == money - paid - fee + before.credit - market.loan(at + 1).credit && left == goods + if act.verb == DO_CATALOG_BUY { 1 } else { hands[at].look.qty }
+        } else if app == APP_MARKET && tab == TAB_SELL && said.starts_with("Sold") {
+            assert after > money && left < goods
+        } else if app == APP_MARKET && tab == TAB_TRADES && said.starts_with("Bought") {
+            assert after == money - jround(price.to_f64() * 0.05) && left == goods
+        } else if app == APP_MARKET && tab == TAB_ORDERS && said.starts_with("Delivered") {
+            let c = market.board.contracts[market.contract_at(act.a.to_u64()).to_u64()]
+            assert after == money + c.win_bid && left == goods - c.qty && c.state == 3
+            handed += 1
+        } else if app == APP_MARKET && tab == TAB_SHIPPING && said.starts_with("Done.") {
+            assert after == money - act.b / WAY_STEP && left == goods
+            sent += 1
+        } else if app == APP_MARKET && tab == TAB_SHIPPING && said.starts_with("Pick up") {
+            assert after == money - market.haul.active[market.haul.active.len() - 1].deposit && left == goods
+        } else if app == APP_MARKET && tab == TAB_COMPANY && said.starts_with("Filled") {
+            assert after > money && left < goods
+        } else if app == APP_MARKET && tab == TAB_PROGRESS && said.starts_with("Trophy") {
+            // Trophies are the one thing given for free, and nobody buys them.
+            assert after == money && left == goods + 1 && !market.priced(gifts[0].item)
+        } else if app == APP_MARKET && tab == TAB_PROGRESS && said.starts_with("You bought") {
+            assert after == money - act.b && left == goods
+        } else if app == APP_MARKET && tab == TAB_PROGRESS && said.starts_with("Started") {
+            assert after == money - LAB_CASH[NODES[act.a.to_u64()].tier] && left == goods
+        } else if app == APP_MARKET && tab == TAB_PROGRESS && said.starts_with("Cancelled: ") {
+            assert after == money + LAB_CASH[NODES[act.a.to_u64()].tier] && left == goods
+        } else if app == APP_MARKET && tab == TAB_PROGRESS && said.starts_with("Cancelled. ") {
+            assert after == money + permit && left == goods
+        } else if app == APP_MARKET && tab == TAB_PROGRESS && said.starts_with("Applied") {
+            assert after == money - MARKS[act.a.to_u64()].fee && left == goods
+            market.inspected(at + 1, "shaft", 0, 3)
+        } else if app == APP_MARKET && tab == TAB_LICENCES && said.starts_with("Issued") {
+            assert after == money - market.licence_price(LICENCE_KINDS[act.b.to_u64()], "red_mesa", at == 1) && left == goods
+        } else if app == APP_MARKET && tab == TAB_SHARES {
+            assert left == goods
+        } else if app == APP_MARKET && tab == TAB_BANK && (act.verb == DO_BORROW || act.verb == DO_RETURN) {
+            assert after == money + before.owed - market.loan(at + 1).owed && left == goods
+        } else {
+            assert after == money && left == goods
+        }
+        if after != money || left != goods { moved += 1 }
+        if tab == TAB_COMPANY && app == APP_MARKET && said != "" { firm += 1 }
+        // Shipments arrive in between: only a contract that is paid makes money, and only its goods go.
+        ship_tick(mut market, now)
+        money = wealth(market, hands)
+        goods = goods_total(market, hands)
+        if money < after || goods > left || (goods == left && money != after) { assert false }
+    }
+    for balance in market.acct.p_bal { assert balance >= 0 }
+    [moved, handed, sent, firm]
+}
+
+test "property: players pressing any button of any market screen never make or lose money or goods" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        let _ = press_buttons(mut market, seed.to_i64())
+    }
+}
+
+test "among those buttons are a delivery, a shipment and a company's own" {
+    provide { std.sys.SystemFs } {
+        // What one run of clicks reaches is chance, so the same few runs are made until each was seen.
+        let seen: Vec<u64> = [0, 0, 0, 0]
+        for seed in 1i64..=12 {
+            if !seen.contains(0) { break }
+            let market = new_market()
+            let did = press_buttons(mut market, seed)
+            for i in 0..4 { seen[i] += did[i] }
+        }
+        assert seen[0] > 5 && !seen.contains(0)
+    }
+}
+
+test "buying: search, a machine asks twice, and only shops within reach sell" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "Alice", 0)
+        market.pay(1, 500000, "test", 0)
+        let look = Look { player: 1 }
+        let gifts: Vec<Gift> = []
+        let find = ic_ui.Action { screen: 0, verb: DO_FIND, text: "steel ingot\n" }
+        assert market.act(mut look, APP_MARKET, 0, TAB_BUY, find, [], 0, mut gifts) { slot, n => false } == ""
+        let .Some(page) = market.page(mut look, APP_MARKET, 0, TAB_BUY, [], 0) else { return }
+        assert look.item == "steel_ingot" && page.value("Your money") == "$501,000"
+        let machine = ""
+        for good in market.p.goods {
+            if machine == "" && good.category == "MACHINE" && market.quotes(1, look.desk, good.id, 1, 0).len() > 0 { machine = good.id.clone() }
+        }
+        look.item = machine.clone()
+        let quote = market.quotes(1, look.desk, machine, 1, 0)[0]
+        let buy = ic_ui.Action { screen: 0, verb: DO_BUY, a: quote.company.to_i64(), b: quote.total, text: "\n1" }
+        assert market.act(mut look, APP_MARKET, 0, TAB_BUY, buy, [], 0, mut gifts) { slot, n => false } == "" && gifts.len() == 0
+        assert market.act(mut look, APP_MARKET, 0, TAB_BUY, buy, [], 0, mut gifts) { slot, n => false }.starts_with("Bought 1x")
+        assert gifts.len() == 1 && market.personal_balance(1) == 501000 - quote.total
+        let there = Desk { company: market.p.co_id[quote.company].clone(), person: true }
+        assert market.quotes(1, there, machine, 1, 0).len() == 1
+        assert market.buy(1, look.desk, quote.company, machine, 1, 1, 0, mut gifts).starts_with("The price is")
+    }
+}
+
+/// Whether the page has a text that starts and ends so.
+priv fn says(p: ic_ui.Page, start: str, end: str) -> bool {
+    for w in p.widgets { if w is .Text { text, .. } && text.starts_with(start) && text.ends_with(end) { return true } }
+    false
+}
+
+test "the market says how much it hides until you meet the seller, and where a thing is sold that nobody here has" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "Alice", 0)
+        let look = Look { player: 1, section: 4 }
+        let known: i64 = 0
+        for at in 0..market.p.goods.len() {
+            let item = market.p.goods[at].id.clone()
+            if market.p.goods[at].category == "MACHINE" && market.quotes(1, look.desk, item, 1, 0).len() > 0 { known += 1 }
+        }
+        let .Some(before) = market.page(mut look, APP_MARKET, 0, TAB_BUY, [], 0) else { return }
+        look.find = "steel ingot"
+        look.item = "steel_ingot"
+        let .Some(steel) = market.page(mut look, APP_MARKET, 0, TAB_BUY, [], 0) else { return }
+        // Keystone Steel and Great Lakes Steel sell it too; Dune Metal Traders only in person.
+        assert says(steel, "+2 more: meet their reps in town", "")
+        look.find = market.item_name("aerostructure_hall")
+        look.item = ""
+        let .Some(hall) = market.page(mut look, APP_MARKET, 0, TAB_BUY, [], 0) else { return }
+        assert look.item == "aerostructure_hall" && says(hall, "Sold by Hartmann Machine Tools", ": visit the Hartmann Machine Store in town once.")
+        for company in 0..market.p.co_id.len() {
+            let id = market.p.co_id[company].clone()
+            market.meet(1, id)
+        }
+        let all: i64 = 0
+        for at in 0..market.p.goods.len() {
+            let item = market.p.goods[at].id.clone()
+            if market.p.goods[at].category == "MACHINE" && market.quotes(1, look.desk, item, 1, 0).len() > 0 { all += 1 }
+        }
+        assert all > known && says(before, "+${all - known} more machines: ", "")
+        look.find = ""
+        let .Some(after) = market.page(mut look, APP_MARKET, 0, TAB_BUY, [], 0) else { return }
+        assert !says(after, "+", "")
+        assert counter_place(market, "ostrand") == "Ostrand Union quartermaster"
+        assert counter_place(market, "red_mesa_machines") == "Machine Dealer in industrial towns"
+        assert counter_place(market, "ostrand_fence") == "The Fence in black market towns"
+        assert counter_place(market, "dust_arms") == "Rasco Guns & Rounds"
+    }
+}
+
+test "orders are listed by the latest deadline and the oldest too, and a section says when its next ship or aircraft order comes" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "Alice", 0)
+        market.board.contracts.clear()
+        // Number, state and due time; the last one is over.
+        for (id, state, due) in [(12u64, 0u64, 500i64), (11, 0, 900), (13, 3, 100)] {
+            market.open_order(Contract { id: id, item: "steel_ingot", issuer: "port_authority", budget: 100, close_at: due, deliver_by: due, qty: 1, state: state })
+        }
+        let look = Look { player: 1, filter: 0 }
+        let listed: Vec<str> = []
+        for sort in 5u64..9 {
+            look.sort = sort
+            let line = ""
+            for at in orders_shown(market, look) { line.push("${market.board.contracts[at].id} ") }
+            listed.push(line)
+        }
+        assert listed == ["12 11 13 ", "11 12 13 ", "13 12 11 ", "11 12 13 "]
+        // Of two places the one that opens first counts, and a part of a minute is a whole one.
+        market.board.ship_waits = [1000 + 90000, 1000 + 72001, 900]
+        market.board.air_waits = [1000 + 1300]
+        look.order_section = 5
+        let .Some(ships) = market.page(mut look, APP_MARKET, 0, TAB_ORDERS, [], 1000) else { return }
+        assert says(ships, "Next ship order in 1h 1m", "")
+        look.order_section = 6
+        let .Some(planes) = market.page(mut look, APP_MARKET, 0, TAB_ORDERS, [], 1000) else { return }
+        assert says(planes, "Next aircraft order in 2m", "")
+        look.order_section = 1
+        let .Some(parts) = market.page(mut look, APP_MARKET, 0, TAB_ORDERS, [], 1000) else { return }
+        assert !says(parts, "Next ", "")
+    }
+}
+
+/// Presses a button of the companies page of this player and gives the line it says.
+priv fn firm_click(mut market: Market, mut look: Look, verb: u32, a: i64, b: i64, text: str) -> str {
+    let gifts: Vec<Gift> = []
+    let act = ic_ui.Action { screen: 0, verb: verb, a: a, b: b, text: text.clone() }
+    let said = market.act(mut look, APP_MARKET, 0, TAB_COMPANY, act, [], 0, mut gifts) { _s, _n => false }
+    assert market.page(mut look, APP_MARKET, 0, TAB_COMPANY, [], 0) is .Some(_)
+    said
+}
+
+test "companies on screen: a partnership signed by both, a hired hand, two companies under a parent" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        for player in 1u64..=3u64 {
+            market.ensure_account(player, "P$player", 0)
+            market.pay(player, 400000, "test", 0)
+        }
+        let one = Look { player: 1 }
+        let two = Look { player: 2 }
+        let three = Look { player: 3 }
+        let start = total_money(market)
+        let _ = firm_click(mut market, mut one, DO_VIEW, V_NEW.to_i64(), 0, "")
+        // The name, share, start money and limit of the first partner, and who comes in.
+        assert firm_click(mut market, mut one, DO_ADD_PART, 0, 0, "Bolt & Co\n100\n2000\n0\nnobody").contains("Nobody called")
+        assert firm_click(mut market, mut one, DO_ADD_PART, 0, 0, "Bolt & Co\n100\n2000\n0\np2") == ""
+        assert firm_click(mut market, mut one, DO_SEND, 0, 0, "Bolt & Co\n70\n2000\n0\n40\n1000\n250").contains("add up to 110%")
+        assert firm_click(mut market, mut one, DO_SEND, 0, 0, "Bolt & Co\n70\n2000\n0\n30\n1000\n250").contains("others have to sign")
+        assert market.biz.list.len() == 0 && total_money(market) == start && market.pending_papers(2) == 1
+        let paper = number_of(market.biz.drafts[0].id)
+        assert firm_click(mut market, mut two, DO_SIGN, paper, 0, "") == "Signed: Bolt & Co."
+        assert market.biz.list.len() == 1 && market.biz.list[0].balance == 3000 && total_money(market) == start
+        assert market.biz.list[0].share(2) == 30 && market.biz.list[0].members[1].limit == 250
+        // Player 2 may not take over, but can hire; the new hand cannot take money out.
+        assert firm_click(mut market, mut two, DO_CLOSE, number_of(market.biz.list[0].id), 0, "") == "Only owners can close the business."
+        assert firm_click(mut market, mut two, DO_INVITE, 0, 0, "P3") == "Invited P3."
+        assert firm_click(mut market, mut three, DO_ANSWER, number_of(market.biz.list[0].id), 1, "").starts_with("Welcome")
+        assert firm_click(mut market, mut three, DO_TAKE_OUT, 0, 0, "100").contains("Only partners")
+        assert firm_click(mut market, mut three, DO_PUT_IN, 0, 0, "$1,500") == "Put in $1,500." && market.biz.list[0].balance == 4500
+        // A second company of player 1 alone, and a parent over both once the partner agrees.
+        let _ = firm_click(mut market, mut one, DO_VIEW, V_NEW.to_i64(), 0, "")
+        assert firm_click(mut market, mut one, DO_SEND, 0, 0, "Gear Works\n100\n500\n0").contains("open for business")
+        assert firm_click(mut market, mut one, DO_VIEW, V_GROUP.to_i64(), 0, "") == ""
+        assert firm_click(mut market, mut one, DO_FOUND_GROUP, 0, 0, "Bolt Group") == "The parent company is founded."
+        let first = number_of(market.biz.list[0].id)
+        assert firm_click(mut market, mut one, DO_GROUP, first, 1, "").contains("must say yes first")
+        assert market.pending_papers(2) == 1
+        assert firm_click(mut market, mut two, DO_GROUP_ANSWER, first, number_of(market.biz.list[2].id), "") == "Answered."
+        assert market.pending_papers(2) == 0
+        assert firm_click(mut market, mut one, DO_GROUP, first, 1, "") == "Done." && market.daughters(market.biz.list[2].id).len() == 1
+        assert total_money(market) == start
+        // Money for another company of the group: a warning, a second press, and the partner has their 30%.
+        market.biz.list[1].parent = market.biz.list[2].id.clone()
+        let _ = market.select_biz(1, market.biz.list[0].id)
+        let (second, had) = (number_of(market.biz.list[1].id), market.personal_balance(2))
+        assert firm_click(mut market, mut one, DO_MOVE, second, 0, "1000").contains("The other $300 is paid to P2 for good.") && market.biz.list[0].balance == 4500
+        assert firm_click(mut market, mut one, DO_MOVE, second, 0, "2000").contains("The other $600") && market.biz.list[0].balance == 4500
+        assert firm_click(mut market, mut one, DO_MOVE, second, 0, "2000") == "Moved $2,000." && market.biz.list[0].balance == 2500
+        assert market.personal_balance(2) == had + 600 && market.biz.list[1].balance == 1900 && total_money(market) == start
+        // What came in this week beside all there ever was.
+        for d in [(0i64, 200i64), (8, 500)] { book(mut market.biz.list[1], d.0, "sales", d.1) }
+        let _ = market.select_biz(1, market.biz.list[1].id)
+        one.view = V_ACCOUNT
+        let .Some(p) = market.page(mut one, APP_MARKET, 0, TAB_COMPANY, [], 8 * 24000) else { assert false; return }
+        assert p.widgets.any({ w => w is .List { heads, lines, .. } && std.text.join(heads, "|") == "|This week|All time" && lines.any({ l => std.text.join(l.cells, "|") == "sales|$$500|$$700" }) })
+        // A week without sales has none, whatever the one before it brought.
+        let .Some(p) = market.page(mut one, APP_MARKET, 0, TAB_COMPANY, [], 15 * 24000) else { assert false; return }
+        assert p.widgets.any({ w => w is .List { lines, .. } && lines.any({ l => std.text.join(l.cells, "|") == "sales|$$0|$$700" }) })
+    }
+}
+
+test "goods ordered inside a group cost their materials and are paid once, and only by whoever owns all of it" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        let job = MakeJob { item: "shaft", inputs: ["steel_ingot"], each: 12.5 }
+        market.works = Works.of(market.p, [Maker { name: "Lathe", kind: "TURNING", price: 900, jobs: [job] }])
+        for player in 1u64..=2u64 {
+            market.ensure_account(player, "P$player", 0)
+            market.pay(player, 600000, "test", 0)
+        }
+        assert found(mut market, 1, "P1", "Dockside", 0) == "" && found(mut market, 1, "P1", "Gear Works", 0) == ""
+        assert market.found_group(1, "P1", "Bolt Group", 0, 0) == ""
+        let ids = [b.id.clone() for b in market.biz.list]
+        assert market.deal_place(1, ids[0], ids[1], "shaft", 1).contains("not in the same group")
+        for i in 0u64..2 { assert market.join_group(1, ids[i], 0) == "" }
+        let one = Look { player: 1 }
+        let shaft = market.good("shaft") ?? 0
+        let _ = firm_click(mut market, mut one, DO_VIEW, V_GROUP.to_i64(), 0, "")
+        let _ = firm_click(mut market, mut one, DO_DEAL_FORM, number_of(ids[0]), 1, "shaft\n3")
+        let _ = firm_click(mut market, mut one, DO_DEAL_FORM, number_of(ids[1]), 2, "shaft\n3")
+        // Three at 12.50 are 38 dollars; another price than the one shown orders nothing.
+        assert firm_click(mut market, mut one, DO_DEAL_ORDER, shaft.to_i64(), 37, "shaft\n3") == "3 cost $$38. Press it again to order." && market.deals.is_empty()
+        assert firm_click(mut market, mut one, DO_DEAL_ORDER, shaft.to_i64(), 38, "shaft\n3") == "Ordered at $$38. Nothing is paid until you hand it over."
+        assert market.deal_place(1, ids[0], ids[2], "shaft", 1).starts_with("A parent company makes nothing")
+        assert market.deal_place(1, ids[0], ids[0], "shaft", 1).starts_with("Pick two") && market.deal_place(1, ids[0], ids[1], "shaft", 641) == "Order 1 to 640 pieces."
+        assert market.deal_place(1, ids[0], ids[1], "steel_ingot", 1).starts_with("Only machine-made") && market.deal_place(2, ids[0], ids[1], "shaft", 1).starts_with("Only someone who owns")
+        let id = market.deals[0].id
+        // Both have it among their open orders; what stands still is said at the company it belongs to, the rest below.
+        market.biz.list[0].today = -250
+        market.biz.list[0].today_day = 0
+        one.stopped = [(ids[0].clone(), "Building order 4: it waits.")]
+        one.loose = [("Plot 7", "No power.")]
+        let .Some(p) = market.page(mut one, APP_MARKET, 0, TAB_COMPANY, [], 0) else { assert false; return }
+        let texts = [text.clone() for w in p.widgets if w is .Text { text, .. }]
+        assert texts.filter({ t => t.contains("Open orders: 1. ") }).len() == 2 && texts.any({ t => t.contains("Today -$$250. Open orders: 1. ") })
+        assert texts.filter({ t => t == "Building order 4: it waits." }).len() == 1 && !texts.any({ t => t.contains("Shared with") })
+        assert texts.filter({ t => t == "Order $id cannot be handed over: $$38 is missing." }).len() == 1
+        assert p.widgets.any({ w => w is .List { verb, lines, .. } && verb == DO_LOOSE && lines.len() == 1 && lines[0].cells[1] == "No power." })
+        assert p.widgets.any({ w => w is .Heading { text, .. } && text == "Yours, not tied to one company" })
+        let held: Vec<Held> = []
+        carry(mut held, "shaft", 2, Piece { grade: 1 })
+        let pack = held.clone()
+        let gifts: Vec<Gift> = []
+        assert market.deal_hand(1, id, held, 0, mut gifts) { s, n => take_from(mut pack, s, n) } == "Dockside needs $$38 and has $$0. Nothing was taken."
+        market.biz.list[0].balance = 100
+        let all = total_money(market)
+        assert market.deal_hand(1, id, held, 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("There are 2 of 3 Shaft") && pack.len() == 1
+        carry(mut held, "shaft", 4, Piece {})
+        pack = held.clone()
+        assert market.deal_hand(2, id, held, 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("Only the one who placed")
+        assert market.deal_hand(1, id, held, 0, mut gifts) { s, n => take_from(mut pack, s, n) } == ""
+        assert market.biz.list[0].balance == 62 && market.biz.list[1].balance == 38 && total_money(market) == all
+        assert gifts.is_empty() && pack.len() == 1 && pack[0].count == 3
+        // Paid is paid: not twice, and not back.
+        assert market.deal_hand(1, id, pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) } == "That order was already handed over."
+        assert market.deal_cancel(1, id).starts_with("It is already paid") && market.biz.list[0].balance == 62
+        assert market.deal_collect(one, id, mut gifts).starts_with("Nothing was collected") && market.deal_collect(Look { player: 2 }, id, mut gifts) == "That order is not open for you."
+        one.spot.free = 1
+        assert market.deal_collect(one, id, mut gifts).starts_with("2 pieces collected. The rest waits") && gifts.len() == 1 && gifts[0].piece.grade == 1
+        assert market.deal_collect(one, id, mut gifts) == "1 pieces collected." && gifts[1].count == 1 && market.deals.is_empty()
+        assert market.deal_collect(one, id, mut gifts) == "That order is gone." && gifts.len() == 2
+        // Whoever has a part in a company must not lose by a sale at cost.
+        market.biz.list[1].members.push(Member { u: 2, role: PARTNER, name: "P2" })
+        assert market.deal_place(1, ids[0], ids[1], "shaft", 1).starts_with("Gear Works is shared with P2.")
+        let .Some(p) = market.page(mut one, APP_MARKET, 0, TAB_COMPANY, [], 0) else { assert false; return }
+        assert p.widgets.any({ w => w is .Text { text, .. } && text.contains("Open orders: 0. ") && text.ends_with(" Shared with P2.") })
+    }
+}
+
+test "a company of a kind gets orders, and is sold whole with its money" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.seed = 5
+        let job = MakeJob { item: "welded_hull_section", inputs: ["steel_ingot"] }
+        market.works = Works.of(market.p, [Maker { name: "Mill", kind: "MILLING", price: 900, jobs: [job] }])
+        for player in 1u64..=2u64 {
+            market.ensure_account(player, "P$player", 0)
+            market.pay(player, 9000, "test", 0)
+            market.here.push(player)
+        }
+        assert found(mut market, 1, "P1", "Dockside", 0) == "" && market.firm_offers(0, 0).len() == 0
+        market.biz.list[0].kind = "marine"
+        assert market.firm_offers(0, 0).len() == 3 && market.firm_offers(0, 1).len() == 6 && market.firm_offers(0, 5).len() == 9
+        let offer = market.firm.offers[0].clone()
+        assert offer.item == "welded_hull_section" && offer.pay == jround((market.base("welded_hull_section") * offer.qty).to_f64() * 1.5) + 250
+        let held: Vec<Held> = []
+        carry(mut held, "welded_hull_section", offer.qty, Piece {})
+        let pack = held.clone()
+        let gifts: Vec<Gift> = []
+        let before = total_money(market)
+        assert market.fill_offer(1, 0, offer.day, offer.n, held, 5, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("Filled!")
+        assert pack.len() == 0 && gifts.len() == 0 && total_money(market) == before + offer.pay && market.biz.list[0].balance == offer.pay
+        assert market.fill_offer(1, 0, offer.day, offer.n, held, 5, mut gifts) { s, n => take_from(mut pack, s, n) } == "That order is already filled."
+        // Sold: the buyer pays the seller, the account goes along, and taking money out first spoils the sale.
+        let now = total_money(market)
+        assert market.offer_firm(1, 0, 2, 5000, 5, "Builders are at work.") == "Builders are at work."
+        assert market.offer_firm(1, 0, 2, 5000, 5) == "" && market.buy_firm(2, market.biz.list[0].id, 5000, 0, 5, "It holds land.").ends_with("right now: It holds land.") && market.pending_papers(2) == 1
+        let id = market.biz.list[0].id.clone()
+        assert market.buy_firm(2, id, 4000, 0, 5).contains("price changed")
+        assert market.withdraw_biz(1, 100, 5) == "" && market.buy_firm(2, id, 5000, 0, 5).contains("less money")
+        assert market.deposit_biz(1, 100, 5) == "" && market.buy_firm(2, id, 5000, offer.pay, 5) == ""
+        assert market.biz.list[0].role(1) < 0 && market.biz.list[0].role(2) == OWNER && market.biz.list[0].share(2) == 100
+        assert total_money(market) == now && market.pending_papers(2) == 0 && market.selected(2) == .Some(0)
+    }
+}
+
+test "customers: two deliveries make a seller known, then they offer orders, and a standing deal goes on by itself" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.seed = 5
+        market.ensure_account(1, "P1", 0)
+        let look = Look { player: 1 }
+        let gifts: Vec<Gift> = []
+        let now: i64 = 100
+        while market.client_fill(now) == 1 { now += 1 }
+        assert market.tally.clients == 22
+        let small: i64 = 0
+        for i in 0..market.board.contracts.len() {
+            let c = market.board.contracts[i].clone()
+            assert c.client && c.qty > 0 && c.budget >= 100
+            if c.tier == 0 { small += 1 }
+            // Nothing a shop sells pays more than the shop asks, so nobody can live off carrying boxes.
+            let shop = market.cheapest(c.item, 0)
+            if shop > 0 && c.min_grade < 0 { assert c.budget <= shop * c.qty + 10 }
+        }
+        assert small >= 6
+        let client = "quillon_computers"
+        trust_change(mut market, "p1", client, 20)
+        let .Some(at) = market.client_offer(look, "p1", client, now) else {
+            assert false
+            return
+        }
+        let price = market.clients.ties[at].price
+        assert market.client_accept(look, client, price + 1, now).contains("changed")
+        assert market.client_accept(look, client, price, now).starts_with("Order accepted")
+        assert market.client_accept(look, client, price, now).contains("no order")
+        let id = market.clients.runs[0].contract
+        let c = market.board.contracts[market.contract_at(id).to_u64()].clone()
+        let pack: Vec<Held> = []
+        carry(mut pack, c.item, c.qty, Piece { grade: if c.min_grade >= 0 { 1 } else { -1 }, own: true })
+        let held = pack.clone()
+        let before = market.personal_balance(1)
+        assert market.hand_in(1, id, held, now, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("Delivered")
+        // At most 2.4 times the list price for own chips, and 2% for trust.
+        let paid = market.personal_balance(1) - before
+        assert paid > c.budget && paid <= jround((market.base(c.item) * c.qty).to_f64() * 2.4 + c.budget.to_f64() * 0.02) + 10
+        market.board_tick(now)
+        assert market.trust("p1", client) == 30 && market.clients.runs.len() == 0
+        // A standing deal of four: the next follows by itself, and one that is late ends it.
+        let deal = ClientRun { contract: 0, seller: "p1", client: client.clone(), who: 1, direct: true, rounds: 4, price: 9000 }
+        id = client_award(mut market, "ram_kit", 4, move deal, now)
+        for round in 2i64..=3 {
+            carry(mut pack, "ram_kit", 4, Piece {})
+            held = pack.clone()
+            assert market.hand_in(1, id, held, now, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("Delivered")
+            market.board_tick(now)
+            assert market.clients.runs.len() == 1 && market.clients.runs[0].round == round
+            id = market.clients.runs[0].contract
+        }
+        assert market.trust("p1", client) == 50
+        market.board_tick(market.board.contracts[market.contract_at(id).to_u64()].deliver_by + 1)
+        assert market.clients.runs.len() == 0 && market.trust("p1", client) == 25
+    }
+}
+
+test "shipping: a big order comes by truck, a contract goes out early and pays a bonus, crates are carried by hand" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.seed = 5
+        market.ensure_account(1, "P1", 0)
+        market.pay(1, 50000, "test", 0)
+        market.here.push(1)
+        market.know_stop(Stop { kind: "town", name: "Old Mill", x: 1000, z: 0, land: 6 })
+        let spot = Spot { x: 0, z: 0, land: 6 }
+        let start = net_money(market)
+        let gifts: Vec<Gift> = [Gift { item: "steel_ingot", count: 300, piece: Piece {} }]
+        assert big_order(market, gifts)
+        assert hold_order(mut market, 1, "Kestrel", spot, mut gifts, 0).contains("Old Mill") && gifts.len() == 0
+        let quotes = market.ship_quotes(spot, 1000, 0, 6, 300, 0, 0, 0)
+        // 80 + 300/2 + 1000 * 0.04 = 270, and the truck takes 75 s and one more per eight blocks.
+        assert quotes[2].fee == 270 && quotes[2].secs == 200 && quotes[3].fee == 160 && quotes[1].why != "" && quotes[4].why != "" && quotes[6].why != ""
+        assert market.ship_send(1, spot, 1, TRUCK, 100, 0).starts_with("It costs")
+        assert market.ship_send(1, spot, 1, TRUCK, 270, 0).starts_with(BOOKED) && net_money(market) == start - 270
+        ship_tick(mut market, 3999)
+        assert market.ship_collect(1, spot, 1, mut gifts).contains("not here yet")
+        ship_tick(mut market, 4000)
+        assert market.ship_collect(1, Spot { x: 200, z: 0 }, 1, mut gifts).starts_with("It lies at") && gifts.len() == 0
+        assert market.ship_collect(1, spot, 1, mut gifts).starts_with("Collected") && gifts[0].count == 300 && market.ship.list.len() == 0
+        gifts.clear()
+        // A won contract: by truck it arrives in the first half of the time, so the fee comes back with 8% of the pay.
+        for id in 501u64..=503 {
+            market.open_order(Contract { id: id, state: 1, item: "shaft", issuer: "meridian_motors", qty: 130, min_grade: -1, budget: 9000, win_bid: 8000, winner: 1, deliver_by: 72000 })
+        }
+        let pack: Vec<Held> = []
+        carry(mut pack, "shaft", 500, Piece {})
+        let held = pack.clone()
+        let before = net_money(market)
+        assert market.ship_contract(1, spot, 501, TRUCK, 185, held, 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with(BOOKED)
+        assert pack[0].count == 370
+        assert net_money(market) == before - 185
+        assert market.deliver_refusal(1, 501, 130, false) == "Its goods are already on the way."
+        ship_tick(mut market, 4000)
+        assert net_money(market) == before + 8000 + 640 && market.ship.list.len() == 0
+        let (item, town) = (market.item_name("shaft"), customer_place(market, "meridian_motors", 0, 0).0)
+        for line in ["§a[Shipping] Truck pickup booked for 300 items from Old Mill, fee $$270. Arrives in about 3 min at your loading spot.",
+            "§a[Shipping] Truck pickup is taking 130x $item to $town. Fee $$185, arrives in about 3 min, express bonus: fee back + 8% of the pay.",
+            "§a[Shipping] Delivered Contract #501: 130x $item to $town. Express bonus +$$825. Fee paid $$185, you net $$8,640."] {
+            assert market.acct.inbox.any({ m => m.p == 1 && m.msg == line })
+        }
+        // The paper has both: the order that was filled, and how it went.
+        let told = [s.headline.clone() for s in market.news.stories if s.kind == "contract"]
+        assert told.len() == 2 && told[0].starts_with("P1 delivers 130x $item to ") && told[1] == "P1 delivered Contract #501: 130x $item by truck pickup"
+        // Nothing else is fast enough: the plane is there in time for 15% of the pay at most.
+        let rush = market.ship_quotes(spot, 1000, 0, 6, 130, 1000, 400, 0)
+        assert rush[rush.len() - 1].way == AIR && rush[rush.len() - 1].fee == 150 && rush[rush.len() - 1].secs == 15
+        // By hand: two crates, both have to be there.
+        held = pack.clone()
+        assert market.ship_contract(1, spot, 502, SELF, 0, held, 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with(BOOKED)
+        let trip = market.ship.list[0].id
+        assert gifts[0].item == PARCEL && gifts[0].count == 2 && gifts[0].piece.load == trip && market.carries(1)
+        assert market.parcel_text(trip, 1) == ["Crate 1/2: ${market.ship.list[0].title}", "Deliver to ${market.ship.list[0].to}", "Hand it over by standing at the drop-off."]
+        // One of its own and one of another shipment, which does not count.
+        carry(mut pack, PARCEL, 1, Piece { load: trip })
+        carry(mut pack, PARCEL, 1, Piece { load: trip + 1 })
+        gifts.clear()
+        held = pack.clone()
+        let there = Spot { x: 1000, z: 3 }
+        assert market.ship_walk(1, there, held, 10, mut gifts) { s, n => take_from(mut pack, s, n) }.contains("need all 2 crates here (you carry 1)")
+        assert market.ship_walk(1, spot, held, 10, mut gifts) { s, n => take_from(mut pack, s, n) }== "" && gifts[0].count == 1 && last_word(market) == "§e[Shipping] Your crates were given out again at the pickup spot."
+        carry(mut pack, PARCEL, 1, Piece { load: gifts[0].piece.load })
+        held = pack.clone()
+        gifts.clear()
+        before = net_money(market)
+        assert market.ship_walk(1, there, held, 10, mut gifts) { s, n => take_from(mut pack, s, n) }== "" && last_word(market).contains("Fee paid $$0, you net $$8,000.")
+        assert net_money(market) == before + 8000 && pack.len() == 2 && pack[0].count == 240 && pack[1].piece.load == trip + 1
+        // The contract is called off while its goods are away: they come back.
+        held = pack.clone()
+        assert market.ship_contract(1, spot, 503, TRUCK, 185, held, 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with(BOOKED)
+        market.set_state(market.contract_at(503).to_u64(), 5)
+        ship_tick(mut market, 9000)
+        assert last_word(market) == "§6[Shipping] Contract #503 is no longer open: your goods came back to you."
+        assert market.ship_collect(1, there, market.ship.list[0].id, mut gifts).starts_with("Collected") && gifts[0].count == 130
+    }
+}
+
+test "big orders: the default way is told when it cannot be, picking them up is one too, and login says what waits" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "P1", 0)
+        market.here.push(1)
+        market.pay(1, 50000, "test", 0)
+        market.know_stop(Stop { kind: "town", name: "Old Mill", x: 1000, z: 0, land: 6 })
+        let spot = Spot { x: 0, z: 0, land: 6 }
+        let look = Look { player: 1 }
+        let none: Vec<Held> = []
+        let gifts: Vec<Gift> = []
+        let press = ic_ui.Action { screen: 0, verb: DO_SHIP_AUTO, a: 0, b: 0, text: "" }
+        for way in [TRUCK, TRAIN, HELI] {
+            assert act_shipping(mut market, mut look, press, none, 0, mut gifts) { _s, _n => false } == "Big orders will ship by default: ${way_name(way)}."
+        }
+        // No helipad: it waits, with the reason and words to click.
+        gifts.push(Gift { item: "steel_ingot", count: 300, piece: Piece {} })
+        assert hold_order(mut market, 1, "Kestrel", spot, mut gifts, 0).starts_with("It waits at the depot in Old Mill")
+        assert market.ship.list[0].stage == HELD && market.acct.inbox.len() == 2
+        assert market.acct.inbox[0].msg.contains("Your default method (Helicopter) isn't possible right now: Needs a helipad")
+        assert market.acct.inbox[1].link == "[Choose delivery]" && market.acct.inbox[1].run == "/ship"
+        for way in [DRONE, BOAT, SELF] {
+            assert act_shipping(mut market, mut look, press, none, 0, mut gifts) { _s, _n => false } == "Big orders will ship by default: ${way_name(way)}."
+        }
+        gifts.push(Gift { item: "steel_ingot", count: 300, piece: Piece {} })
+        assert hold_order(mut market, 1, "Kestrel", spot, mut gifts, 0) == "See Shipping." && last_word(market) == "§a[Shipping] Your order waits for you at Old Mill (1000, 0). Go there to pick it up." && market.ship.list[1].stage == CARRIED
+        let lines = market.ship_greets(1)
+        assert lines.len() == 2 && lines[0].contains("1 paid order(s) wait at the depot") && lines[1].contains("1 shipment(s) in transit")
+        assert market.ship_greets(2).is_empty()
+        // Who gets there has the goods, and the till rings.
+        assert market.ship_walk(1, Spot { x: 1000, z: 0 }, none, 10, mut gifts) { _s, _n => false }== "" && last_word(market) == "§a[Shipping] 300 items picked up at Old Mill." && gifts[0].count == 300 && market.chimes.any({ c => c.player == 1 && !c.win })
+        assert act_shipping(mut market, mut look, press, none, 0, mut gifts) { _s, _n => false } == "Big orders will wait for you to choose." && market.ship.auto.is_empty()
+    }
+}
+
+test "hauling: new offers are near the player, and a company that is short of money is named" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.seed = 5
+        market.ensure_account(1, "P1", 0)
+        market.here.push(1)
+        for x in [0i64, 1000, 2000, 20000, 21000, 22000] { market.know_stop(Stop { kind: "yard", name: "Yard $x", x: x, z: 0 }) }
+        let far = Spot { x: 21000, z: 0 }
+        assert market.haul_board(1, far, 0) is .Some(0)
+        market.stands.push(Stand { u: 1, x: 21000, z: 0 })
+        for k in 0i64..8 {
+            market.haul.boards[0].offers.clear()
+            market.haul.haulers[0].credit = HAUL_REFILL
+            haul_second(mut market, 3 + k * 20)
+            assert market.haul.boards[0].offers.len() == 1 && market.haul.boards[0].offers[0].x0 >= 20000 && market.haul.haulers[0].credit == 0
+        }
+        let id = market.haul.boards[0].offers[0].id
+        market.acct.p_bal[0] = 0
+        assert market.haul_take(1, far, id, 0).starts_with("You need $")
+        market.acct.p_bal[0] = 500
+        assert found(mut market, 1, "P1", "Dockside", 0) == ""
+        set_link(mut market.biz.pay_as, 1, market.biz.list[0].id)
+        assert market.haul_take(1, far, id, 0).starts_with("The company cannot pay the $") && market.haul.active.is_empty()
+        assert way_text(0, 0, 0, -1240) == "1,240 blocks north" && way_text(0, 0, 30, 40) == "50 blocks south-east" && way_text(5, 5, -5, 5) == "10 blocks west"
+    }
+}
+
+test "hauling: a deposit, ten seconds to load, less pay for damage and lateness, and nothing is paid twice" {
+    provide { std.sys.SystemFs } {
+        // 2000 blocks with 2 t: 300 + 2000 * 1.1 = 2500, and 2000 * 1.3 / 7 * 2 + 180 seconds.
+        assert haul_pay(2000, 2, GENERAL) == 2500 && haul_pay(2000, 2, RUSH) == 3120 && haul_deposit(2500) == 380
+        assert haul_limit(2000, GENERAL) == 18457 && haul_pay(4000, 1, GENERAL) == 3150
+        let market = new_market()
+        market.seed = 5
+        market.ensure_account(1, "P1", 0)
+        market.pay(1, 5000, "test", 0)
+        market.here.push(1)
+        let spot = Spot { x: 0, z: 0 }
+        assert market.haul_board(1, spot, 0) is .None
+        for y in 0i64..3 { market.know_stop(Stop { kind: "yard", name: "Yard $y", x: y * 1000, z: 0 }) }
+        let .Some(b) = market.haul_board(1, spot, 0) else {
+            assert false
+            return
+        }
+        assert market.haul.boards[b].offers.len() == 8
+        for load in market.haul.boards[b].offers { assert (load.class == HEAVY) == (load.tonnes >= 4) && dist2(load.x0, load.z0, load.x, load.z) >= HAUL_LEAST }
+        let start = net_money(market)
+        let id = market.haul.boards[b].offers[0].id
+        assert market.haul_take(1, Spot { wanted: true }, id, 0).contains("police") && market.haul_take(1, spot, id, 0).starts_with("Pick up")
+        assert market.haul_take(1, spot, market.haul.boards[b].offers[0].id, 0).contains("already have a load")
+        // Fragile goods for a firm with a name of its own: the page says who gets them and what damage costs.
+        market.haul.active[0].class = FRAGILE
+        market.haul.active[0].firm = "sparrow_tooling"
+        market.haul.active[0].to_firm = "volt_wire"
+        let load = market.haul.active[0].clone()
+        assert net_money(market) == start - load.deposit && load.deposit == haul_deposit(load.pay)
+        let look = Look { player: 1, spot: spot, hauling: true }
+        let page = market.page(mut look, APP_MARKET, 0, TAB_SHIPPING, [], 0) ?? ic_ui.Page.new("")
+        assert page.value("Goes to") == "Volt & Wire Electronics"
+        assert page.widgets.any({ w => w is .Heading { text } && text == "${load.tonnes} t of ${load.goods} for Sparrow Tooling Co. (fragile: damage counts double)" })
+        assert market.haul_work(1, spot, false).contains("driver seat")
+        market.trucks.push(Truck { id: 70, driver: 1, tonnes: 6, dim: 0, x: load.x0 + 40, z: load.z0, health: 1.0 })
+        assert market.haul_work(1, spot, false).starts_with("Drive to")
+        haul_second(mut market, 3)
+        assert !market.acct.inbox.any { m => m.run == "/haul load" }
+        market.trucks[0].x = load.x0
+        // At the yard they are told once what to press.
+        for _k in 0..3 { haul_second(mut market, 3) }
+        assert market.acct.inbox.filter({ m => m.p == 1 && m.run == "/haul load" && m.link == "[Load]" }).len() == 1
+        assert market.haul_work(1, spot, false).starts_with("Loading takes")
+        // Rolling away stops the work.
+        haul_second(mut market, 3)
+        market.trucks[0].x += 1
+        haul_second(mut market, 23)
+        assert market.loadings.len() == 0 && market.haul.active[0].state == WAITS
+        assert market.haul_work(1, spot, false).starts_with("Loading takes")
+        for s in 0i64..10 { haul_second(mut market, s * 20) }
+        assert market.haul.active[0].state == LOADED && market.haul.active[0].truck == 70
+        // The way there in steps a truck can drive, with a tenth of its health lost.
+        let step: i64 = if load.x > load.x0 { 100 } else { -100 }
+        while market.trucks[0].x != load.x + 1 {
+            market.trucks[0].x += step
+            haul_second(mut market, 0)
+        }
+        market.trucks[0].health = 0.9
+        haul_second(mut market, 0)
+        let hurt = 0.2
+        assert std.f64.abs(market.haul.active[0].damage - hurt) < 0.0001
+        let before = net_money(market)
+        assert market.haul_work(1, spot, true).starts_with("Unloading takes")
+        for s in 0i64..12 { haul_second(mut market, s * 20) }
+        assert market.haul.active.len() == 0 && net_money(market) == before + load.deposit + round10(load.pay.to_f64() * (1.0 - hurt))
+        assert market.chimes.any({ c => c.player == 1 && !c.win }) && market.acct.inbox.filter({ m => m.run == "/haul unload" }).len() == 1
+        // The next one is lost on the way: the truck jumps, the cargo is back and pays three quarters; then time runs out.
+        let next = market.haul.boards[b].offers[0].clone()
+        assert market.haul_take(1, spot, next.id, 0).starts_with("Pick up")
+        market.trucks[0].x = next.x0
+        assert market.haul_work(1, spot, false).starts_with("Loading takes")
+        for s in 0i64..10 { haul_second(mut market, s * 20) }
+        market.trucks[0].x += 500
+        haul_second(mut market, 0)
+        assert market.haul.active[0].state == WAITS && market.haul.active[0].lost && market.haul.active[0].worth() == round10(next.pay.to_f64() * 0.75)
+        let left = net_money(market)
+        for _s in 0..=(next.limit * 2 / 20) { haul_second(mut market, 0) }
+        assert market.haul.active.len() == 0 && net_money(market) == left && market.haul.haulers[0].last.contains("deposit is lost")
+    }
+}
+
+test "a shipping crate sends its contract by itself, and a delivery comes out once" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "P1", 0)
+        market.pay(1, 50000, "test", 0)
+        market.here.push(1)
+        market.know_stop(Stop { kind: "town", name: "Old Mill", x: 1000, z: 0, land: 6 })
+        let crate = Spot { land: 6 }
+        for id in 601u64..=604 {
+            market.open_order(Contract { id: id, state: 1, item: "shaft", issuer: "meridian_motors", qty: 100, min_grade: -1, budget: 9000, win_bid: 8000, winner: 1, deliver_by: 72000 })
+        }
+        let pack: Vec<Held> = []
+        carry(mut pack, "shaft", 60, Piece {})
+        let gifts: Vec<Gift> = []
+        // Too little in it, and somebody else's contract: nothing moves.
+        assert market.ship_auto(1, crate, 601, "truck", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) } == "You have 60 of 100 ${market.item_name("shaft")}."
+        assert market.ship_auto(2, crate, 601, "truck", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) } == "That contract is not open for shipping."
+        carry(mut pack, "shaft", 400, Piece {})
+        let start = net_money(market)
+        // The chosen way, also the one without insurance.
+        assert market.ship_auto(1, crate, 601, "truck_u", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("[Shipping] Truck pickup (uninsured) is taking")
+        // The helicopter needs a pad, so the cheapest insured way goes and says so; never the uninsured one.
+        let said = market.ship_auto(1, crate, 602, "heli", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) }
+        assert said.starts_with("[Shipping] Truck pickup is taking")
+        assert market.acct.inbox.filter({ m => m.p == 1 && m.msg.starts_with("[Shipping] Helicopter can't do contract #602 (Needs a helipad") && m.msg.ends_with("): sent by Truck pickup instead.") }).len() == 1
+        // Nobody knows the land it stands on: no truck, but the plane always goes.
+        assert market.ship_auto(1, Spot {}, 603, "", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("[Shipping] Air freight is taking")
+        let left: i64 = 0
+        for h in pack { left += h.count }
+        assert left == 160
+        assert gifts.len() == 0
+        let fees: i64 = 0
+        for s in market.ship.list { fees += s.fee }
+        assert net_money(market) == start - fees
+        // Goods that slip away are not sent, and nothing is paid for.
+        assert market.ship_auto(1, crate, 604, "", pack.clone(), 0, mut gifts) { _s, _n => false } == MOVED
+        assert net_money(market) == start - fees
+        assert market.ship.list.len() == 3
+        // A quick job: taken when its goods go, paid in full without a bonus, and left open when nothing goes.
+        market.ship.list.clear()
+        carry(mut pack, "shaft", 200, Piece {})
+        for id in 611u64..=613 { market.open_order(Contract { id: id, kind: 1, item: "shaft", issuer: "meridian_motors", qty: 50, min_grade: -1, budget: 2000, close_at: 72000, deliver_by: 5 }) }
+        let quick = market.tally.quick
+        assert market.ship_auto(1, crate, 611, "", pack.clone(), 0, mut gifts) { _s, _n => false } == MOVED
+        assert market.ship_auto(1, crate, 611, "", [], 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("The crate holds 0 of 50")
+        assert market.ship_auto(1, crate, 611, "", pack.clone(), 72000, mut gifts) { s, n => take_from(mut pack, s, n) } == "That quick job is closed."
+        let c = market.board.contracts[market.contract_at(611).to_u64()].clone()
+        assert "${c.state} ${c.winner} ${c.win_bid} ${c.deliver_by} ${market.tally.quick}" == "0 0 0 5 $quick"
+        let before = net_money(market)
+        assert market.ship_auto(1, crate, 611, "", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("[Shipping] Truck pickup is taking")
+        assert market.board.contracts[market.contract_at(611).to_u64()].winner == 1
+        assert market.ship_auto(1, crate, 611, "", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) } == "That contract is not open for shipping."
+        let fee = market.ship.list[0].fee
+        ship_tick(mut market, 10000)
+        assert net_money(market) == before - fee + 2000
+        assert market.board.contracts[market.contract_at(611).to_u64()].state == 3
+        // Robbed on the road: the goods are gone, the reputation is not.
+        assert market.ship_auto(1, crate, 612, "truck_u", pack.clone(), 0, mut gifts) { s, n => take_from(mut pack, s, n) }.starts_with("[Shipping] Truck pickup (uninsured) is taking")
+        market.ship.list[0].robbed = true
+        // Only this one may run out: the others would cost reputation.
+        for i in 0..market.board.contracts.len() { if market.board.contracts[i].state == 1 && market.board.contracts[i].id != 612 { market.set_state(i, 3) } }
+        let rep = market.rep(1)
+        assert rep > 0
+        ship_tick(mut market, 10000)
+        assert last_word(market).starts_with("§c[Shipping] Your uninsured Contract #612: 50x ") && last_word(market).contains(" was robbed on the road. The goods are gone.")
+        board_due(mut market, 200000)
+        assert market.board.contracts[market.contract_at(612).to_u64()].state == 4
+        assert market.rep(1) == rep
+        assert gifts.len() == 0
+        // A bought delivery: not before it arrives, not for others, and only once.
+        market.ship.list.clear()
+        let bought: Vec<Gift> = [Gift { item: "steel_ingot", count: 300, piece: Piece {} }]
+        let _ = hold_order(mut market, 1, "Kestrel", crate, mut bought, 0)
+        let id = market.ship.list[0].id
+        assert market.ship_send(1, crate, id, TRUCK, ANY, 0).starts_with(BOOKED)
+        assert market.ship_unload(1, id).len() == 0
+        ship_tick(mut market, 100000)
+        assert market.ship_unload(2, id).len() == 0
+        let out = market.ship_unload(1, id)
+        assert out.len() == 1
+        assert out[0].count == 300
+        assert market.ship_unload(1, id).len() == 0
+        assert market.ship.list.len() == 0
+    }
+}
+
+test "the catalogue sells every machine in every brand after a second click, and none sells back for more" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "P1", 0)
+        let all = catalog_rows(market, Catalog {}, "")
+        assert all.len() == 79
+        for r in all {
+            let item = spec(market, r, "id")
+            assert "$item ${market.base(item)}" == "$item ${market.t.machines.int(r, market.t.machines.col("price"))}"
+            for b in 0..market.t.brands.len() {
+                let brand = market.t.brands.text(b, 0).to_owned()
+                let price = market.catalog_price(item, brand)
+                market.pay(1, price, "test", 0)
+                let had = net_money(market)
+                let gifts: Vec<Gift> = []
+                assert market.buy_machine(1, item, brand, price - 1, 0, mut gifts).starts_with("The price is")
+                assert market.buy_machine(1, item, brand, price, 0, mut gifts).starts_with("Bought ${market.branded_name(item, brand)} for")
+                assert net_money(market) == had - price
+                assert gifts.len() == 1
+                assert gifts[0].piece.brand == brand
+                for bid in market.bids(item, 0, gifts[0].piece, "") { assert "$item $brand ${bid.exact <= price.to_f64()}" == "$item $brand true" }
+            }
+        }
+        let gifts: Vec<Gift> = []
+        assert market.buy_machine(1, "manual_lathe", "nobody", 9999, 0, mut gifts) == "Unknown machine."
+        assert market.buy_machine(1, "steel_ingot", "", 9999, 0, mut gifts) == "Unknown machine."
+        // On the screen: open it, take Grindlow, pick the lathe, press twice.
+        let hartmann = Look.new(1)
+        let row = (market.t.machines.row("manual_lathe") ?? 0).to_i64()
+        assert market.catalog_price("manual_lathe", "grindlow") == 600
+        market.pay(1, 600, "test", 0)
+        let had = net_money(market)
+        for act in [press(DO_CATALOG, 1, 0), press(DO_CATALOG_FILTER, 2, 1), press(DO_CATALOG_PICK, row, 0), press(DO_CATALOG_BUY, row, 600)] {
+            assert act_buy(mut market, mut hartmann, act, 0, mut gifts) == ""
+        }
+        let .Some(page) = market.page(mut hartmann, APP_MARKET, 0, TAB_BUY, [], 0) else {
+            assert false
+            return
+        }
+        let pays = false
+        for w in page.widgets { if w is .Button { label, .. } && label == "Pay ${ic_core.money(600)}?" { pays = true } }
+        assert pays
+        // Another click in between and it asks anew; the police close the door.
+        assert act_buy(mut market, mut hartmann, press(DO_CATALOG_FILTER, 3, 1), 0, mut gifts) == ""
+        assert act_buy(mut market, mut hartmann, press(DO_CATALOG_BUY, row, 600), 0, mut gifts) == ""
+        hartmann.spot.wanted = true
+        assert act_buy(mut market, mut hartmann, press(DO_CATALOG_BUY, row, 600), 0, mut gifts).starts_with("Wanted")
+        hartmann.spot.wanted = false
+        assert gifts.len() == 0
+        assert act_buy(mut market, mut hartmann, press(DO_CATALOG_BUY, row, 600), 0, mut gifts) == ""
+        assert act_buy(mut market, mut hartmann, press(DO_CATALOG_BUY, row, 600), 0, mut gifts) == "Bought Grindlow Manual Lathe for ${ic_core.money(600)} from Hartmann Machine Tools."
+        assert net_money(market) == had - 600
+        assert gifts.len() == 1
+    }
+}
+
+priv fn press(verb: u32, a: i64, b: i64) -> ic_ui.Action { ic_ui.Action { screen: 0, verb: verb, a: a, b: b } }
+
+test "goods go by the next real freight train, else by the general times, and the page says when" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "P1", 0)
+        market.know_stop(Stop { kind: "town", name: "Old Mill", x: 3000, z: 0, land: 6 })
+        market.know_stop(Stop { kind: "station", name: "Near", x: 10, z: 0, land: 6 })
+        // nearer, but across the sea
+        market.know_stop(Stop { kind: "station", name: "Island", x: 5, z: 0, land: 7 })
+        market.know_stop(Stop { kind: "station", name: "Far", x: 2990, z: 0, land: 6 })
+        let spot = Spot { x: 0, z: 0, land: 6 }
+        // The clock of the day is at 10000 while the market has lived 100 ticks. The general train leaves at 12500.
+        market.now = 100
+        market.know_rides([], 10000)
+        let q = market.ship_quotes(spot, 3000, 0, 6, 300, 0, 0, 100)[TRAIN].clone()
+        assert q.why == "" && q.secs == 125 + 240 + 1000 && q.times == "leaves 18:30, arrives 19:18"
+        // A train of their own from Far to Near: what was bought takes it, what is sent away does not.
+        let ride = TrainRide { x0: 2990, z0: 0, x1: 10, z1: 0, leaves: 10400, secs: 200, out: 870, due: 910 }
+        market.know_rides([ride], 10000)
+        let bought = market.ship_quotes(spot, 3000, 0, 6, 300, 0, 0, 100)
+        assert bought[TRAIN].secs == 220 && bought[TRAIN].times == "leaves 14:30, arrives 15:10" && bought[2].times == ""
+        assert market.ship_quotes(spot, 3000, 0, 6, 300, 8000, 100000, 100)[TRAIN].times == q.times
+        // A quarter of a minute later it is that much nearer, and one that should have left goes at once.
+        assert market.ship_quotes(spot, 3000, 0, 6, 300, 0, 0, 400)[TRAIN].secs == 205 && market.ship_quotes(spot, 3000, 0, 6, 300, 0, 0, 900)[TRAIN].secs == 201
+        // Across the sea no train goes, so none is named.
+        assert market.ship_quotes(spot, 3000, 0, 7, 300, 0, 0, 100)[TRAIN].times == ""
+        let gifts: Vec<Gift> = [Gift { item: "steel_ingot", count: 300, piece: Piece {} }]
+        assert hold_order(mut market, 1, "Kestrel", spot, mut gifts, 100).contains("Old Mill")
+        let look = Look { player: 1, spot: spot, job: 2 }
+        let p = ic_ui.Page.new("Shipping")
+        page_shipping(mut market, mut look, [], 100, mut p)
+        let lines: u64 = 0
+        for w in p.widgets { if w is .Text { text, .. } && text == "leaves 14:30, arrives 15:10" { lines += 1 } }
+        assert lines == 1
+        market.pay(1, 5000, "test", 0)
+        assert market.ship_send(1, spot, 1, TRAIN, 100000, 100).ends_with("at Near station.") && market.ship.list[0].eta == 100 + 220 * 20
+    }
+}
+
+test "partners book and pay for what waits for one of them, a helicopter flies to the pad, and a manager hands in for who is away" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.seed = 5
+        for u in [1u64, 2, 3] {
+            market.ensure_account(u, "P$u", 0)
+            market.pay(u, 50000, "test", 0)
+        }
+        assert found(mut market, 1, "P1", "Alpha", 0) == ""
+        market.biz.list[0].members.push(Member { u: 2, name: "P2", role: PARTNER })
+        market.know_stop(Stop { kind: "town", name: "Old Mill", x: 0, z: 0, land: 6 })
+        let stands = Spot { x: HELI_REACH - 50, y: 70, land: 6, pad: .Some((HELI_REACH + 200, 64, 0)) }
+        let gifts: Vec<Gift> = [Gift { item: "steel_ingot", count: 300, piece: Piece {} }]
+        let _ = hold_order(mut market, 1, "Kestrel", stands, mut gifts, 0)
+        let id = market.ship.list[0].id
+        assert shipping_waits(market, 1) == 1 && shipping_waits(market, 2) == 1 && shipping_waits(market, 3) == 0
+        // The range counts from the pad: too far, though they stand nearer, and near enough though they stand too far.
+        assert market.ship_send(2, stands, id, HELI, ANY, 0).starts_with("Too far for a helicopter")
+        stands = Spot { x: HELI_REACH + 100, pad: .Some((HELI_REACH - 100, 64, 8)), ..stands }
+        assert market.ship_send(3, stands, id, HELI, ANY, 0) == "That order is gone."
+        let (one, two) = (market.personal_balance(1), market.personal_balance(2))
+        assert market.ship_send(2, stands, id, HELI, ANY, 0).ends_with("at your helipad.")
+        let s = market.ship.list[0].clone()
+        assert s.owner == 1 && s.x == HELI_REACH - 100 && s.y == 64 && s.z == 8 && s.fee > 0
+        assert market.personal_balance(1) == one && market.personal_balance(2) == two - s.fee
+        let look = Look { player: 2, spot: stands }
+        let page = market.page(mut look, APP_MARKET, 0, TAB_SHIPPING, [], 10) ?? ic_ui.Page.new("")
+        assert page.widgets.any({ w => w is .Item { text, .. } && text == s.title })
+        ship_tick(mut market, s.eta)
+        assert market.ship_collect(2, Spot { x: s.x, z: s.z }, id, mut gifts).contains("not here yet") && gifts.is_empty()
+        assert market.ship_collect(1, Spot { x: s.x, z: s.z }, id, mut gifts).starts_with("Collected")
+        // The goods of a contract are there, and nobody is.
+        market.open_order(Contract { id: 701, state: 1, item: "shaft", issuer: "meridian_motors", qty: 10, min_grade: -1, budget: 9000, win_bid: 8000, winner: 1, deliver_by: 900000 })
+        market.ship.list.push(Shipment { id: 90, stage: TRANSIT, contract: 701, owner: 1, title: "Shafts", eta: 100 })
+        assert market.ship_minded(0, 99) is .None
+        let before = net_money(market)
+        ship_tick(mut market, 100)
+        assert net_money(market) == before && market.ship.list.len() == 1
+        let paid = market.ship_minded(0, 100)
+        assert paid is .Some((_, sum)) && sum == 8000 && net_money(market) == before + 8000 && market.ship.list.is_empty()
+        assert market.away.earned.any({ e => e.net == 8000 })
+        // One that is not open any more waits for its owner.
+        market.ship.list.push(Shipment { id: 91, stage: ARRIVED, contract: 701, owner: 1, title: "Shafts" })
+        assert market.ship_minded(0, 100) is .None && market.ship.list.len() == 1
+    }
+}

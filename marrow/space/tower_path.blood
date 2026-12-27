@@ -1,0 +1,257 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Anvil and the Argosy around their mount. `along` counts away from the tower, so nothing with along >= 0
+// comes nearer to it than the mount; `up` counts from where a rocket stands on the mount.
+
+const BOOSTER_LENGTH: f64 = 40.0
+const SHIP_LENGTH: f64 = 30.0
+const BOOSTER_PIN: f64 = 37.0
+const SHIP_PIN: f64 = 22.0
+const ARMS_ABOVE_TOWER: f64 = 72.0
+pub const MOUNT_TOP: f64 = 5.0
+const PARTING: f64 = 940.0
+const CRASH: f64 = 2620.0
+const HOME_CRASH: f64 = 1900.0
+const FLIP: f64 = 1700.0
+const FLIP_END: f64 = 1790.0
+
+/// Where a body is relative to its launch mount.
+pub struct Place {
+    pub along: f64 = 0.0
+    pub up: f64 = 0.0
+    pub side: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub lit: u64 = 0
+    pub legs: f64 = 0.0
+    pub fins: f64 = 0.0
+    pub flaps: f64 = 0.0
+    pub visible: bool = true
+    pub height: f64 = 0.0
+    pub speed: f64 = 0.0
+    pub toward_pad: f64 = 0.0
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Craft { Stack, Booster, Ship, Home }
+
+@derive(Copy, std.Json)
+pub struct Burn {
+    pub craft: Craft
+    pub from: f64
+    pub to: f64
+    pub engines: u64
+}
+
+@derive(bind.Pack, std.Json)
+pub struct Lane {
+    priv along: Curve
+    priv up: Curve
+    priv pitch: Curve
+    priv height: Curve
+    priv speed: Curve
+}
+
+/// The curves of one big flight, built from its mount, tower and what has gone wrong so far.
+@derive(bind.Pack, std.Json)
+pub struct Rig {
+    priv returning: bool
+    priv caught: f64
+    priv down: f64
+    priv pin: f64
+    priv stack: Lane
+    priv ship: Lane
+    priv main: Lane
+    priv miss: Option<Lane>
+    priv arms: Curve
+}
+
+pub fn Rig.new(catalog: Catalog, plan: Plan, mount: Pos, tower: Pos, onto_booster: bool, fault: Fault) -> Rig {
+    let returning = plan is .Return
+    let stand = mount.y.to_f64() + MOUNT_TOP
+    let parked = std.num.max(tower.y.to_f64() + ARMS_ABOVE_TOWER, stand + BOOSTER_LENGTH + SHIP_PIN + 2.0) - stand
+    let pin = if returning { SHIP_PIN } else { BOOSTER_PIN }
+    let caught = parked - pin
+    let down = if returning && onto_booster { BOOSTER_LENGTH } else { 0.0 }
+    let stack = lane(catalog, "stack", 0.0, 0.0, [])
+    let ship = lane(catalog, "ship", 0.0, 0.0, parting(stack, BOOSTER_LENGTH + SHIP_LENGTH / 2.0))
+    let main = if returning {
+        lane(catalog, "home", caught, down, [])
+    } else {
+        lane(catalog, "booster", caught, down, parting(stack, BOOSTER_LENGTH / 2.0))
+    }
+    let miss: Option<Lane> = .None
+    if fault.kind is .Miss {
+        miss = .Some(miss_lane(catalog, if returning { "home_miss" } else { "booster_miss" }, caught, main, fault.at.to_f64()))
+    }
+    let arms = catalog.curve(if returning { "home_arms" } else { "booster_arms" }, caught, down, .None)
+    Rig { returning, caught, down, pin, stack, ship, main, miss, arms }
+}
+
+/// The first keys of a craft that leaves the stack: it carries on from there, `middle` blocks up the stack's axis.
+priv fn parting(stack: Lane, middle: f64) -> Vec<Key> {
+    [
+        stack.along.leave(PARTING, middle * sin_deg(50.0)),
+        stack.up.leave(PARTING, middle * cos_deg(50.0)),
+        stack.height.leave(PARTING, 0.0),
+        stack.speed.leave(PARTING, 0.0),
+    ]
+}
+
+priv fn lane(catalog: Catalog, craft: str, caught: f64, down: f64, start: Vec<Key>) -> Lane {
+    Lane {
+        along: catalog.curve("${craft}_along", caught, down, start.get_cloned(0)),
+        up: catalog.curve("${craft}_up", caught, down, start.get_cloned(1)),
+        pitch: catalog.curve("${craft}_pitch", caught, down, .None),
+        height: catalog.curve("${craft}_alt", caught, down, start.get_cloned(2)),
+        speed: catalog.curve("${craft}_speed", caught, down, start.get_cloned(3)),
+    }
+}
+
+/// The way down after a missed catch; height and speed hold what they were when it was called off.
+priv fn miss_lane(catalog: Catalog, name: str, caught: f64, from: Lane, at: f64) -> Lane {
+    Lane {
+        along: catalog.curve("${name}_along", caught, 0.0, .Some(from.along.leave(at, 0.0))),
+        up: catalog.curve("${name}_up", caught, 0.0, .Some(from.up.leave(at, 0.0))),
+        pitch: catalog.curve("${name}_pitch", caught, 0.0, .Some(from.pitch.leave(at, 0.0))),
+        height: Curve.new([Key { tick: at, value: from.height.at(at), slope: .None }]),
+        speed: Curve.new([Key { tick: at, value: from.speed.at(at), slope: .None }]),
+    }
+}
+
+priv fn engines(catalog: Catalog, craft: Craft, tick: f64) -> u64 {
+    for burn in catalog.burns {
+        if burn.craft == craft && tick >= burn.from && tick < burn.to { return burn.engines }
+    }
+    0
+}
+
+/// A place on a lane, `below` blocks down the body's axis from the point the lane follows.
+priv fn on_lane(lane: Lane, tick: f64, below: f64, lit: u64) -> Place {
+    let pitch = lane.pitch.at(tick)
+    Place {
+        along: lane.along.at(tick) - below * sin_deg(pitch),
+        up: lane.up.at(tick) - below * cos_deg(pitch),
+        pitch,
+        lit,
+        height: lane.height.at(tick),
+        speed: lane.speed.at(tick),
+    }
+}
+
+/// Bodies of the ascent: 0 the stack, 1 the booster, 2 the ship. The return has one, the ship.
+pub fn Rig.place(rig: Rig, catalog: Catalog, body: u64, at_tick: f64, fault: Fault) -> Place {
+    let failed_at = fault.at.to_f64()
+    let burnt = at_tick >= failed_at && (fault.kind is .Breakup || rig.returning && fault.kind is .Hard)
+    let tick = if burnt { failed_at } else if fault.kind is .Abort { std.num.min(at_tick, 0.0) } else { at_tick }
+    let place = if rig.returning {
+        home(rig, catalog, tick, fault)
+    } else if tick < PARTING {
+        stacked(rig, catalog, body, tick, fault)
+    } else if body == BOOSTER {
+        coming_back(rig, catalog, tick, fault)
+    } else {
+        going_on(rig, catalog, body, tick)
+    }
+    if burnt { place.visible = false }
+    if burnt || fault.kind is .Abort {
+        place.lit = 0
+        place.speed = 0.0
+    }
+    if fault.kind is .Abort { place.height = 0.0 }
+    place
+}
+
+priv fn stacked(rig: Rig, catalog: Catalog, body: u64, tick: f64, fault: Fault) -> Place {
+    let lit: u64 = 0
+    if body == STACK { lit = engines(catalog, .Stack, tick) & fault.running(tick) }
+    if body == UPPER { lit = engines(catalog, .Ship, tick) }
+    let place = on_lane(rig.stack, tick, if body == UPPER { -BOOSTER_LENGTH } else { 0.0 }, lit)
+    place.visible = body == STACK
+    place
+}
+
+/// The ship after separation; the hidden stack eases over to it so that a camera on it does not jump.
+priv fn going_on(rig: Rig, catalog: Catalog, body: u64, tick: f64) -> Place {
+    let place = on_lane(rig.ship, tick, SHIP_LENGTH / 2.0, engines(catalog, .Ship, tick))
+    if body == STACK {
+        let q = smooth((tick - PARTING) / 200.0)
+        let along = rig.stack.along.at(PARTING)
+        let up = rig.stack.up.at(PARTING)
+        place.along = along + (place.along - along) * q + (1.0 - q) * rig.ship.along.rate(PARTING) * (tick - PARTING)
+        place.up = up + (place.up - up) * q + (1.0 - q) * rig.ship.up.rate(PARTING) * (tick - PARTING)
+        place.visible = false
+    }
+    place
+}
+
+priv fn coming_back(rig: Rig, catalog: Catalog, tick: f64, fault: Fault) -> Place {
+    let failed_at = fault.at.to_f64()
+    let place = on_lane(rig.main, tick, BOOSTER_LENGTH / 2.0, engines(catalog, .Booster, tick))
+    if rig.miss is .Some(miss) && tick > failed_at {
+        place = on_lane(miss, tick, BOOSTER_LENGTH / 2.0, if tick < CRASH - 90.0 { 7 } else { 0 })
+        let s = smooth((tick - failed_at) / (CRASH - failed_at))
+        place.height *= 1.0 - s
+        place.speed = if tick >= CRASH { 0.0 } else { place.speed + (90.0 - place.speed) * s }
+        place.visible = tick <= CRASH
+    }
+    place.fins = smooth((tick - PARTING) / 60.0)
+    if fault.kind is .Hard && tick >= failed_at {
+        place.lit = 0
+        place.speed = 0.0
+        place.visible = false
+    }
+    place
+}
+
+priv fn home(rig: Rig, catalog: Catalog, tick: f64, fault: Fault) -> Place {
+    let failed_at = fault.at.to_f64()
+    if rig.miss is .Some(miss) && tick > failed_at {
+        let flat = on_lane(miss, tick, SHIP_LENGTH / 2.0, 0)
+        flat.height *= 1.0 - smooth((tick - failed_at) / (HOME_CRASH - failed_at))
+        if tick >= HOME_CRASH { flat.speed = 0.0 }
+        flat.flaps = 1.0
+        flat.visible = tick <= HOME_CRASH
+        return flat
+    }
+    let place = on_lane(rig.main, tick, SHIP_LENGTH / 2.0, engines(catalog, .Home, tick))
+    place.flaps = if tick < FLIP {
+        smooth((tick - 220.0) / 60.0)
+    } else {
+        1.0 - smooth((tick - FLIP) / (FLIP_END - FLIP))
+    }
+    place
+}
+
+@derive(Copy)
+pub struct Arms {
+    /// 0 open, 1 closed under the pins.
+    pub shut: f64
+    /// Above where a rocket stands on the mount.
+    pub up: f64
+}
+
+const ARM_OPENING: f64 = 40.0
+const ARM_RIDE: f64 = 100.0
+
+pub fn Arms.degrees(arms: Arms) -> f32 {
+    (40.0 - 35.0 * arms.shut).to_f32()
+}
+
+/// The arms close under the pins, ride down with the rocket, open and ride back up.
+pub fn Rig.arms_at(rig: Rig, tick: f64, fault: Fault) -> Arms {
+    let close = if rig.returning { 2050.0 } else { 2750.0 }
+    let end = if rig.returning { 2320.0 } else { 3040.0 }
+    let parked = rig.caught + rig.pin
+    let arms = Arms { shut: 0.0, up: parked }
+    if fault.kind is .Hard {
+        let struck = fault.at.to_f64()
+        arms.shut = smooth((std.num.min(tick, struck) - close) / 50.0) * (1.0 - smooth((tick - struck) / ARM_OPENING))
+    } else if fault.kind is .Fine {
+        arms.shut = smooth((tick - close) / 50.0) * (1.0 - smooth((tick - end) / ARM_OPENING))
+        if tick > close + 50.0 { arms.up = rig.arms.at(tick) + rig.pin }
+        if tick > end + ARM_OPENING {
+            arms.up += (parked - (rig.down + rig.pin)) * smooth((tick - end - ARM_OPENING) / ARM_RIDE)
+        }
+    }
+    arms
+}

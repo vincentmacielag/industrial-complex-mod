@@ -1,0 +1,146 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The big projects in the world: the ground is looked at, the board and the marked site go down, and builders put up what
+// each finished stage adds. Rules, plans and money are ic_market's.
+
+const PROJECT_BOARD: str = "project_board"
+/// Blocks set, and steps of the plan looked at, in one tick.
+const RAISE_BLOCKS: u64 = 150
+const RAISE_STEPS: u64 = 3000
+/// Below and above the floor nothing may be there that somebody built.
+const SITE_BELOW: i64 = 4
+const SITE_ABOVE: i64 = 24
+
+/// The builders at work on one site; never saved, they go over it again after a restart.
+pub struct Raise { id: u64, stage: i64, plan: ic_market.Design, numbers: Vec<u32>, next: u64 }
+
+fn is_project_board(hash: u64) -> bool { hash == content.id_hash("indcomplex", PROJECT_BOARD) }
+
+fn site_area(b: ic_market.Big) -> ic_site.Area {
+    let a = b.area()
+    ic_site.Area { x0: a.0, z0: a.1, x1: a.2, z1: a.3 }
+}
+
+/// What nature makes, which alone gives way to the builders.
+const WILD: u32 = ic_build.AIR | ic_build.LOOSE | ic_build.LOG | ic_build.WILD_LEAVES | ic_build.ROCK | ic_build.SOIL | ic_build.LOOSE_GROUND
+
+/// Trees and plants, which a site is cleared of.
+fn is_growth(state: u32) -> bool needs { marrow.Data, marrow.WorldRead } {
+    let bits = crew_bits(state)
+    bits & (ic_build.LOG | ic_build.WILD_LEAVES | ic_build.PUT_LEAVES) != 0 || (bits & ic_build.LOOSE != 0 && !ic_host.matter(state).fluid)
+}
+
+/// Remembers the answers: a site has tens of thousands of blocks and few kinds.
+fn knows_wild(mut known: Map<u32, bool>, state: u32) -> bool needs { marrow.Data, marrow.WorldRead } {
+    if known.lookup(state) is .Some(wild) { return wild }
+    let wild = crew_bits(state) & WILD != 0
+    known.insert(state, wild)
+    wild
+}
+
+/// The floor height for a site on this ground, or why it will not do.
+fn site_ground(g: Game, a: ic_site.Area) -> (i64, str) needs { marrow.Data, marrow.WorldRead } {
+    if g.realty.open {
+        let no = g.realty.land.project_refused(g.realty.map, a)
+        if no != "" { return (0, no) }
+    }
+    let near = a.grow(ic_market.BIG_APART)
+    if g.trade.market.on_big_site(near.x0, near.z0, near.x1, near.z1) { return (0, "Another project is too close.") }
+    let heights: Vec<i64> = []
+    let water: u64 = 0
+    for x in a.x0..a.x1 + 1 { for z in a.z0..a.z1 + 1 {
+        let (bx, bz) = (x.to_i32(), z.to_i32())
+        let top = if ic_host.is_loaded(0, bx, bz) { ic_host.ground_top(0, bx, bz) } else { Option<i32>.None }
+        let .Some(y) = top else { return (0, "Part of the site is not loaded. Stand closer or raise your view distance.") }
+        while y > -64 && is_growth(ic_host.get_block(0, bx, y, bz)) { y -= 1 }
+        if ic_host.matter(ic_host.get_block(0, bx, y, bz)).fluid { water += 1 }
+        heights.push(y.to_i64())
+    } }
+    let (floor, no) = ic_market.big_floor(move heights, water)
+    if no != "" { return (0, no) }
+    let known: Map<u32, bool> = Map.new()
+    let bedrock = ic_host.state_like("minecraft:bedrock") ?? 0
+    for x in a.x0..a.x1 + 1 { for z in a.z0..a.z1 + 1 { for y in floor - SITE_BELOW..floor + SITE_ABOVE + 1 {
+        let state = ic_host.get_block(0, x.to_i32(), y.to_i32(), z.to_i32())
+        if state != bedrock && !knows_wild(mut known, state) { return (0, "Someone has built or placed something here. Pick untouched ground.") }
+    } } }
+    (floor, "")
+}
+
+/// Marks a project out before the player, or says why not.
+fn site_start(mut g: Game, player: u32, kind: u64) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let no = g.trade.market.big_refusal(key, kind)
+    if no != "" { return no }
+    let .Some((dim, px, py, pz, yaw)) = ic_host.server_player_pose(player) else { return "" }
+    if dim != 0 { return "Projects are built on Earth." }
+    let at = ic_market.Plot { x: whole(px), y: whole(py + 0.01), z: whole(pz) }
+    let (x, z) = ic_market.big_corner(kind, at.x, at.z, way_of_yaw(yaw.to_f64()))
+    let size = ic_market.SITE_SIZE[kind]
+    let (floor, no) = site_ground(g, ic_site.Area { x0: x, z0: z, x1: x + size.0 - 1, z1: z + size.1 - 1 })
+    if no != "" { return no }
+    let (bx, by, bz) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let here = ic_host.matter(ic_host.get_block(0, bx, by, bz))
+    if !here.air && !here.loose { return "Stand in the open: the project board goes where you are." }
+    let had = g.trade.market.bigs.len()
+    let said = g.trade.market.big_start(key, kind, x, floor, z, at, g.trade.market.now / DAY)
+    if g.trade.market.bigs.len() > had {
+        let _ = ic_host.set_named_block(0, bx, by, bz, "indcomplex:$PROJECT_BOARD")
+        sites_kept(mut g)
+    }
+    said
+}
+
+/// The board of a project that was cancelled goes; the marked ground stays.
+fn site_gone(mut g: Game, board: ic_market.Plot) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (board.x.to_i32(), board.y.to_i32(), board.z.to_i32())
+    if ic_host.block_name(0, x, y, z).starts_with("indcomplex:$PROJECT_BOARD") { ic_host.set_block(0, x, y, z, 0) }
+    sites_kept(mut g)
+}
+
+fn sites_kept(mut g: Game) {
+    if g.realty.asked { g.realty.land.keep_projects(g.trade.market.bigs.map { b => site_area(b) }) }
+}
+
+/// Every tick: work for the first site whose ground is here.
+fn sites_tick(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.trade.market.now % VISIT_TICKS == 43 { sites_kept(mut g) }
+    for i in 0..g.trade.market.bigs.len() {
+        let (id, stage) = (g.trade.market.bigs[i].id, g.trade.market.bigs[i].stage)
+        if g.trade.market.bigs[i].built > stage || g.trade.raising.any({ r => r.id == id && r.stage == stage }) { continue }
+        // What was still to do for an earlier stage is in this plan too.
+        g.trade.raising = g.trade.raising.filter { r => r.id != id }
+        let plan = ic_market.design(g.trade.market.bigs[i].kind, stage)
+        let numbers = plan.palette.map { name => if name == "" { 0 } else { ic_host.state_like(name) ?? 0 } }
+        g.trade.raising.push(Raise { id: id, stage: stage, plan: plan, numbers: numbers, next: 0 })
+    }
+    g.trade.raising = g.trade.raising.filter { r => g.trade.market.big_at(r.id).is_some() }
+    if g.trade.raising.len() == 0 { return }
+    let r = g.trade.raising.try_remove(0) ?? return
+    let i = g.trade.market.big_at(r.id) ?? return
+    let low = (g.trade.market.bigs[i].x, g.trade.market.bigs[i].y, g.trade.market.bigs[i].z)
+    let known: Map<u32, bool> = Map.new()
+    let placed: u64 = 0
+    let looked: u64 = 0
+    while r.next < r.plan.steps() && placed < RAISE_BLOCKS && looked < RAISE_STEPS {
+        let (sx, sy, sz, ink) = r.plan.step(r.next)
+        looked += 1
+        if ink == ic_market.INK_NONE {
+            r.next += 1
+            continue
+        }
+        let (x, y, z) = ((low.0 + sx).to_i32(), (low.1 + sy).to_i32(), (low.2 + sz).to_i32())
+        // Other sites go first until somebody is near this one.
+        if !ic_host.is_loaded(0, x, z) { break }
+        r.next += 1
+        let now = ic_host.get_block(0, x, y, z)
+        let want = r.numbers[ink]
+        if now == want || !knows_wild(mut known, now) { continue }
+        let m = ic_host.matter(now)
+        // The foundation only fills holes.
+        if ink == ic_market.INK_FILL && !m.air && !m.loose { continue }
+        ic_host.set_block(0, x, y, z, want)
+        placed += 1
+    }
+    if r.next >= r.plan.steps() { g.trade.market.bigs[i].built = r.stage + 1 } else { g.trade.raising.push(r) }
+}

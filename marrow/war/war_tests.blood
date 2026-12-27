@@ -1,0 +1,728 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const ANN: u64 = 7
+const BOB: u64 = 8
+const LEDGER: str = "black_ledger"
+
+priv fn data(name: str) -> str needs { std.sys.Fs } {
+    for up in ["", "../", "../../", "../../../"] {
+        let text = std.sys.Fs.read_text("${up}ic/data/$name") ?? ""
+        if text != "" { return text }
+    }
+    ""
+}
+
+priv fn rows(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    let t = ic_core.Table.parse(data("oracle/war_$name.tsv"))
+    assert t.len() > 0
+    t
+}
+
+/// Everything a course of events needs, with one player who is in the game.
+struct Scene { w: War, realm: ic_realm.Realm, rt: ic_realm.Tables, market: ic_market.Market, turn: Turn }
+
+priv fn scene() -> Scene needs { std.sys.Fs } {
+    let rt = ic_realm.Tables.read({ name: str => data(name) })
+    let s = Scene { w: War.new(Tables.read({ name: str => data(name) }), 5), realm: ic_realm.Realm.new(ic_realm.Tables.read({ name: str => data(name) })), rt: rt, market: ic_market.Market.new(ic_market.Tables.load()),
+        turn: Turn.new(ic_realm.Clock { day: 10, now: 240000, time: 0 }) }
+    let _ = s.market.ensure_account(ANN, "Ann", 10)
+    s.w.bosses.push(Boss.new(ic_site.Who { key: ANN, name: "Ann" }))
+    s.w.bosses[0].room = 9
+    // in the game for a while: who just came in gets two minutes of grace
+    s.w.bosses[0].since = 0
+    s
+}
+
+priv fn site(worth: i64, machines: i64) -> Place {
+    let all: Vec<Thing> = []
+    for i in 0..machines { all.push(Thing { at: Spot { x: 10 + i * 3, y: 64, z: 20 }, name: "Lathe", worth: 40000 }) }
+    Place { key: 3, name: "Mill", kind: .Workshop, owner: ANN, deeds: [3], land: [ic_site.Area { x0: 0, z0: 0, x1: 47, z1: 47 }], wild: true, nation: "", worth: worth, machines: all,
+        heart: Spot { x: 10, y: 64, z: 20 }, gate: Spot { x: 24, y: 64, z: 45 }, guns: 0 }
+}
+
+priv fn Scene.seconds(mut s: Scene, n: i64) {
+    for _i in 0..n {
+        s.turn.clock.now += STEP
+        s.w.step(0, mut s.realm, s.rt, mut s.market, mut s.turn)
+        s.w.muster_staff(0, mut s.market, mut s.turn)
+        for _k in 0..2 { s.w.fight(0, mut s.realm, s.rt, mut s.market, mut s.turn) }
+    }
+}
+
+/// So many seconds of a fight alone, at the pace the game has it.
+priv fn Scene.fights(mut s: Scene, n: i64) {
+    for _i in 0..n * 2 {
+        s.turn.clock.now += FIGHT_STEP
+        s.w.fight(0, mut s.realm, s.rt, mut s.market, mut s.turn)
+    }
+}
+
+priv fn Scene.heard(s: Scene, text: str) -> bool { s.turn.says.any { q => q.text.contains(text) } }
+priv fn Scene.offered(s: Scene, command: str) -> bool { s.turn.says.any { q => q.link is .Some(l) && l.1 == command } }
+priv fn Scene.front(mut s: Scene) -> Front { s.w.book.fronts[s.w.front(ANN)].clone() }
+priv fn Scene.act(mut s: Scene, what: Deed, source: str) -> str { s.w.act(0, what, source, mut s.realm, s.rt, mut s.market, mut s.turn) }
+priv fn Scene.dislike(mut s: Scene, by: i64) { let _ = s.realm.crime_add_standing(s.rt, ANN, LEDGER, -by, "for the tale") }
+
+/// Answers the raid's wish for ground; true when a wave set out.
+priv fn Scene.sends(mut s: Scene) -> bool {
+    if s.turn.musters.len() == 0 { return false }
+    s.turn.musters = []
+    let i = s.w.raid(ANN) ?? 99
+    let (x, z) = s.w.ways_in(i)[0]
+    s.w.muster(ANN, .Some(Spot { x: x, y: 64, z: z }), mut s.realm, s.rt, mut s.turn)
+    true
+}
+
+test "oracle: times, strengths, prices and directions are the original's" {
+    provide { std.sys.SystemFs } {
+        let t = rows("gap")
+        for r in 0..t.len() { assert gap_ticks(t.int(r, 0), t.int(r, 1), t.num(r, 2)) == t.int(r, 3) }
+        let rules = Tables.read({ name: str => data(name) }).rules
+        t = rows("worth")
+        for r in 0..t.len() {
+            let worth = t.int(r, 0)
+            assert worth_strength(worth) == t.int(r, 1) && attack_strength(rules, worth, true) == t.int(r, 2)
+            assert attack_strength(rules, worth, false) == t.int(r, 3) && loss_budget(worth) == t.int(r, 4)
+        }
+        t = rows("outcome")
+        for r in 0..t.len() { assert outcome(t.int(r, 0), t.int(r, 1)) == [Outcome.Held, Outcome.Half, Outcome.Lost][t.int(r, 2).to_u64()] }
+        t = rows("defence")
+        for r in 0..t.len() {
+            assert Defence { guns: t.int(r, 0), guards: t.int(r, 1), wall: t.int(r, 2), tier: t.int(r, 3), gates: t.int(r, 4), towers: t.int(r, 5) }.value() == t.int(r, 6)
+        }
+        t = rows("prices")
+        for r in 0..t.len() { assert repair_price(t.int(r, 0)) == t.int(r, 2) && buy_back(t.int(r, 0), t.int(r, 1)) == t.int(r, 3) }
+        t = rows("compass")
+        for r in 0..t.len() { assert compass(t.int(r, 0), t.int(r, 1), t.int(r, 2), t.int(r, 3)) == t.text(r, 4) }
+        t = rows("clock")
+        for r in 0..t.len() { assert clock(t.int(r, 0)) == t.text(r, 1) }
+        t = rows("peace")
+        for r in 0..t.len() { assert peace_cost(t.int(r, 0)) == t.int(r, 1) }
+        t = rows("away")
+        for r in 0..t.len() { assert away(ic_site.Area { x0: t.int(r, 0), z0: t.int(r, 1), x1: t.int(r, 2), z1: t.int(r, 3) }, t.num(r, 4), t.num(r, 5)) == t.num(r, 6) }
+    }
+}
+
+test "oracle: deeds that belong together are the original's groups" {
+    provide { std.sys.SystemFs } {
+        let t = rows("merge")
+        for r in 0..t.len() {
+            let deeds: Vec<ic_site.Deed> = []
+            let picked: Vec<u64> = []
+            for part in t.text(r, 0).to_owned().split(";") {
+                let v = part.split(",").map { c => std.num.parse_i64(c) ?? 0 }
+                picked.push(deeds.len())
+                deeds.push(ic_site.Deed { id: v[1].to_u64(), what: if v[0] == 1 { .Chunk } else { .Lot { key: "x" } }, area: ic_site.Area { x0: v[2], z0: v[3], x1: v[2] + 15, z1: v[3] + 15 },
+                    owner: ic_site.Person { key: v[4].to_u64(), name: "" }, company: if v[5] == 1 { "acme" } else { "" }, paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+            }
+            let out = ""
+            for group in merge(deeds, picked) {
+                if out != "" { out.push(";") }
+                for i in 0..group.len() {
+                    if i > 0 { out.push(",") }
+                    out.push("${deeds[group[i]].id}")
+                }
+            }
+            assert out == t.text(r, 1)
+        }
+    }
+}
+
+test "oracle: what raiders carry off is the original's" {
+    provide { std.sys.SystemFs } {
+        let t = rows("take")
+        for r in 0..t.len() {
+            let finds: Vec<Find> = []
+            if t.text(r, 3) != "" {
+                for part in t.text(r, 3).to_owned().split(";") {
+                    let c = part.split(",")
+                    finds.push(Find { chest: 0, slot: 0, item: c[0].clone(), count: std.num.parse_i64(c[1]) ?? 0, piece: ic_market.Piece {}, each: std.num.parse_i64(c[2]) ?? 0 })
+                }
+            }
+            let (picks, taken) = take(finds, t.int(r, 0).to_u64(), t.int(r, 1), t.int(r, 2))
+            let out = ""
+            for p in picks {
+                if out != "" { out.push(";") }
+                out.push("${finds[p.0].item},${p.1},${buy_back(finds[p.0].each, p.1)}")
+            }
+            assert taken == t.int(r, 4) && out == t.text(r, 5)
+        }
+    }
+}
+
+test "oracle: limits, fees and unpaid wages are the original's" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.read({ name: str => data(name) })
+        let t = rows("staff_cap")
+        for r in 0..t.len() {
+            let size = t.int(r, 0) * t.int(r, 1)
+            assert staff_cap(tables.rules, size, false) == t.int(r, 2) && staff_cap(tables.rules, size, true) == t.int(r, 3)
+        }
+        t = rows("fee")
+        for r in 0..t.len() { assert replace_fee(tables, t.int(r, 0)) == t.int(r, 1) }
+        t = rows("payroll")
+        let run: i64 = -1
+        let owed: i64 = 0
+        let warned: i64 = 0
+        let money: i64 = 0
+        for r in 0..t.len() {
+            if t.int(r, 0) != run {
+                run = t.int(r, 0)
+                owed = 0
+                warned = 0
+                money = 0
+            }
+            let wage = t.int(r, 1)
+            owed += t.int(r, 2)
+            money += t.int(r, 3)
+            let (left, told, tell) = wages_due(owed, warned, wage, money)
+            money -= (owed - left) * wage
+            owed = left
+            warned = told
+            assert owed == t.int(r, 4) && money == t.int(r, 5) && tell == (t.int(r, 6) > 0)
+            assert (owed > warned && owed >= 2) == (t.text(r, 7) == "true")
+        }
+    }
+}
+
+test "an attack on a site nobody defends costs goods and repairs, never more" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(600000, 6)]
+        s.dislike(60)
+        s.seconds(5 * 3600)
+        assert s.front().threat is .None && s.front().next > 0
+        for _i in 0..60 { if s.front().threat is .None { s.seconds(600) } }
+        assert s.front().threat is .Some(_) && s.heard("ATTACK WARNING") && s.w.waits(ANN) == 1
+        s.seconds(600)
+        assert s.front().threat is .None && s.front().lost == 1 && s.w.book.harm.len() >= 1
+        assert s.turn.losses.len() == 1
+        let find = Find { chest: 0, slot: 4, item: "steel_ingot", count: 64, piece: ic_market.Piece { grade: 1 }, each: 12 }
+        let l = s.turn.losses.remove(0) ?? return
+        assert s.w.loot(l, [find], 64, mut s.turn) == [(0, 3)]
+        assert s.heard("damaged") && s.heard("3 items")
+        // paying puts all of it right at once
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        let (before, bill) = (s.market.balance(ANN), s.w.book.harm[0].price)
+        for h in s.w.book.harm[1..s.w.book.harm.len()] { bill += h.price }
+        assert s.w.repair(0, .None, mut s.market, 10).starts_with("Repaired") && s.w.book.harm.len() == 0
+        assert s.w.buy_goods(0, mut s.market, mut s.turn) == "Bought back 3 items for $$7."
+        assert before - s.market.balance(ANN) == bill + 7
+        assert s.turn.gifts.len() == 1 && s.turn.gifts[0].1.piece.grade == 1
+        // the same group leaves them alone for two days
+        assert s.front().cooldown.lookup(LEDGER) is .Some(_) || s.front().cooldown.len() == 1
+    }
+}
+
+test "raiders come to every chest once, in an order that changes" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let first = s.w.mixed(20)
+        assert first.len() == 20
+        for i in 0..20u64 { assert first.contains(i) }
+        assert s.w.mixed(20) != first && s.w.mixed(0).len() == 0 && s.w.mixed(1) == [0]
+    }
+}
+
+test "what is not paid for mends itself and comes back with time played" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.lose_goods(site(600000, 6), LEDGER, true, "Lost.", mut s.turn)
+        assert s.w.book.harm.len() == 3 && s.w.broken(0).len() == 3
+        let l = s.turn.losses.remove(0) ?? return
+        let _ = s.w.loot(l, [Find { chest: 0, slot: 0, item: "bolt", count: 64, piece: ic_market.Piece {}, each: 1 }], 64, mut s.turn)
+        s.w.bosses[0].here = true
+        s.seconds(3599)
+        assert s.w.book.harm.len() == 3
+        s.seconds(1)
+        assert s.w.book.harm.len() == 0 && s.heard("mended")
+        s.w.bosses[0].room = 0
+        s.seconds(7200)
+        assert s.turn.gifts.len() == 0
+        s.w.bosses[0].room = 1
+        s.seconds(1)
+        assert s.turn.gifts.len() == 1 && s.front().held.len() == 0 && s.heard("police returned")
+    }
+}
+
+test "whoever owns or shares a site reads of the attack on it, and nobody else" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let p = site(600000, 6)
+        s.w.bosses[0].places = [p.clone()]
+        for key in [BOB, 9u64] { s.w.bosses.push(Boss.new(ic_site.Who { key: key, name: "B" })) }
+        s.w.bosses[1].places = [p.clone()]
+        assert s.w.warnings(ANN, s.rt).is_empty()
+        s.w.warn(0, LEDGER, p, 90, false, mut s.realm, s.rt, mut s.turn)
+        let name = name_of(s.rt, LEDGER)
+        let soon: Vec<Warning> = [Warning { site: p.key, area: p.box(), words: "$name reaches it in about 2 min (your ${p.words()})." }]
+        assert s.w.warnings(ANN, s.rt) == soon
+        assert s.w.warnings(BOB, s.rt) == s.w.warnings(ANN, s.rt) && s.w.warnings(9, s.rt).is_empty()
+        s.seconds(60)
+        let now: Vec<Warning> = [Warning { site: p.key, area: p.box(), words: "$name reaches it in under a minute (your ${p.words()})." }]
+        assert s.w.warnings(ANN, s.rt) == now
+    }
+}
+
+test "guards decide an attack while the owner is away, and peace calls it off" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(600000, 6)]
+        s.market.deposit(ANN, 200000, "x", 10, "Ann")
+        for _i in 0..2 { assert s.w.hire(0, 3, 2, mut s.market, 10).contains("hired and paid") }
+        let p = s.w.bosses[0].places[0].clone()
+        assert s.w.defence(p, s.realm, s.rt, LEDGER) == 0
+        for i in 0..2 { assert s.w.report(i, Spot { x: 20 + i.to_i64() * 9, y: 64, z: 20 }, "Mill", mut s.market, mut s.turn) }
+        assert s.w.defence(p, s.realm, s.rt, LEDGER) == 10
+        s.w.warn(0, LEDGER, p, 60, false, mut s.realm, s.rt, mut s.turn)
+        assert s.heard("should hold")
+        s.seconds(61)
+        assert s.front().won == 1 && s.w.book.harm.len() == 0 && s.heard("beaten off")
+        s.dislike(30)
+        s.w.warn(0, LEDGER, p, 60, false, mut s.realm, s.rt, mut s.turn)
+        let before = s.market.balance(ANN)
+        assert s.act(.Peace, LEDGER) == "Peace with ${name_of(s.rt, LEDGER)} for 7 days."
+        assert before - s.market.balance(ANN) == 8000 && s.front().threat is .None
+        assert stand(s.realm, s.rt, ANN, LEDGER) == 0
+        assert s.act(.Peace, LEDGER).starts_with("You are at peace") && s.act(.Declare, LEDGER).starts_with("You can't")
+    }
+}
+
+test "with the owner there the attack is fought: held off, or lost with the objective" {
+    provide { std.sys.SystemFs } {
+        for holds in [true, false] {
+            let s = scene()
+            s.w.bosses[0].places = [site(600000, 6)]
+            s.w.bosses[0].here = true
+            s.w.bosses[0].x = 80.0
+            s.w.bosses[0].y = 64.0
+            let p = s.w.bosses[0].places[0].clone()
+            s.w.warn(0, LEDGER, p, 60, false, mut s.realm, s.rt, mut s.turn)
+            s.seconds(60)
+            assert s.w.raids.len() == 1 && s.heard("Hold them off!")
+            for _i in 0..20 { if s.turn.musters.len() == 0 { s.seconds(1) } }
+            assert s.sends() && s.w.raids[0].left() == 5
+            if holds {
+                for u in s.w.raids[0].units.clone() { s.w.fell(u.id, u.at, s.rt, mut s.turn) }
+                assert s.turn.drops.len() >= 10
+                s.seconds(1)
+                assert s.w.raids.len() == 0 && s.front().won == 1 && s.turn.losses.len() == 0
+            } else {
+                s.w.raids[0].units[0].at = Spot { x: 12, y: 65, z: 21 }
+                s.seconds(20)
+                let was = s.w.raids[0].hold
+                assert was >= 380
+                // somebody of the owner's on the spot turns the clock back
+                s.w.bosses[0].x = 14.0
+                s.w.bosses[0].z = 20.0
+                s.seconds(5)
+                assert s.w.raids[0].hold == was - 100
+                s.w.bosses[0].x = 80.0
+                s.seconds(60)
+                assert s.w.raids.len() == 0 && s.front().lost == 1 && s.turn.losses.len() == 1 && s.w.book.harm.len() == 3
+            }
+            assert s.front().threat is .None
+        }
+    }
+}
+
+priv fn names(rides: [Mount]) -> str {
+    let out = ""
+    for r in rides { out = "$out${if out == "" { "" } else { " " }}${r.vehicle}+${r.height}" }
+    out
+}
+
+test "vehicles come with the waves the original sends them in, hold what they may and leave salvage" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        assert names(s.w.t.rides(true, false, 1, 24)) == "apc+0" && names(s.w.t.rides(true, true, 1, 25)) == "pickup_truck+0 pickup_truck+0"
+        assert names(s.w.t.rides(true, false, 2, 25)) == "attack_helicopter+30 attack_helicopter+34"
+        assert names(s.w.t.rides(true, true, 2, 25)) == "attack_helicopter+30 transport_helicopter+34"
+        assert names(s.w.t.rides(true, false, 3, 25)) == "fighter_jet+50 fighter_jet+60"
+        assert names(s.w.t.rides(true, false, 4, 0)) == "tank+0 apc+0" && names(s.w.t.rides(true, false, 4, 25)) == "tank+0 tank+0 apc+0"
+        for (strength, n) in [(5i64, 0u64), (6, 1), (31, 1), (32, 2), (63, 2), (64, 3)] { assert s.w.t.rides(false, true, 1, strength).len() == n }
+        assert on_foot(5, 1) == 5 && on_foot(5, 2) == 3 && on_foot(14, 4) == 7
+
+        s.w.drives = true
+        s.w.bosses[0].places = [site(1000, 0)]
+        s.dislike(50)
+        assert s.act(.Declare, LEDGER).starts_with("You are at war")
+        for _i in 0..310 { if s.turn.musters.len() == 0 { s.seconds(1) } }
+        assert s.sends() && s.w.raids[0].left() == 6
+        let truck = s.w.raids[0].units[5].clone()
+        assert truck.vehicle == "pickup_truck"
+        let goal = s.w.raids[0].goal
+        s.w.raids[0].units[5].at = Spot { x: goal.x + 19, y: goal.y, z: goal.z }
+        assert s.w.on_goal(s.w.raids[0])
+        s.w.raids[0].units[5].height = 30
+        assert !s.w.on_goal(s.w.raids[0])
+        s.w.fell(truck.id, truck.at, s.rt, mut s.turn)
+        assert s.turn.drops.len() == 1 && s.turn.drops[0].1.item == "military_salvage" && s.turn.drops[0].1.count >= 2 && s.turn.drops[0].1.count <= 4
+        assert s.w.raids[0].left() == 5
+    }
+}
+
+test "leaving a fight settles it by numbers on the way back in" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let boss = s.w.bosses[0].who.clone()
+        s.w.bosses[0].places = [site(600000, 6)]
+        s.w.bosses[0].here = true
+        s.w.warn(0, LEDGER, s.w.bosses[0].places[0].clone(), 20, true, mut s.realm, s.rt, mut s.turn)
+        s.seconds(20)
+        assert s.w.raids.len() == 1
+        // back within two seconds: the fight goes on
+        s.w.left(ANN)
+        for _i in 0..3 { s.w.deserted() }
+        s.w.bosses.push(Boss.new(boss))
+        s.w.deserted()
+        s.w.left(ANN)
+        for _i in 0..3 { s.w.deserted() }
+        assert s.w.raids.len() == 1 && s.w.bosses.len() == 0
+        // a server that stopped now has a fight under way in its save, and gives a new warning
+        let other = War.new(Tables.read({ name: str => data(name) }), 1)
+        let raw = s.w.save()
+        assert other.load(raw) && other.book.fronts[0].threat is .Some(t) && t.march == .Waiting
+        s.w.deserted()
+        assert s.w.raids.len() == 0
+        s.w.bosses.push(Boss.new(boss))
+        s.w.bosses[0].places = [site(600000, 6)]
+        s.seconds(29)
+        assert s.front().lost == 0
+        s.seconds(3)
+        assert s.front().lost == 1 && s.front().cooldown.len() == 0
+    }
+}
+
+test "with nobody near, a guarded place waits for its owner, and one that raiders hold alone is lost" {
+    provide { std.sys.SystemFs } {
+        for guarded in [true, false] {
+            let s = scene()
+            s.w.bosses[0].places = [site(600000, 6)]
+            s.w.bosses[0].here = true
+            s.w.warn(0, LEDGER, s.w.bosses[0].places[0].clone(), 20, true, mut s.realm, s.rt, mut s.turn)
+            for _i in 0..60 { if s.turn.musters.len() == 0 { s.seconds(1) } }
+            assert s.sends()
+            let goal = s.w.raids[0].goal
+            // 49 blocks away, and the raiders have arrived
+            for u in mut s.w.raids[0].units { u.at = goal }
+            let y = if goal.y == 0 { 64i64 } else { goal.y }
+            assert s.w.raids[0].seen_from(goal.x + 48, y, goal.z) && !s.w.raids[0].seen_from(goal.x + 49, y, goal.z)
+            s.w.raids[0].seen = false
+            s.w.bosses[0].x = goal.x.to_f64() + 49.0
+            if guarded {
+                s.w.book.guards.push(Guard { id: 1, owner: ANN, name: "Bo", tier: 0, post: goal, duty: .Here, task: .Post, owed: 0, warned: 0, day: 10, stray: 0, payer: "", paid: 0 })
+                assert s.w.status(0, s.rt, s.turn.clock.now).contains("waits for somebody to come")
+                // longer than the six minutes a wave has
+                s.fights(420)
+                assert s.w.raids.len() == 1 && s.w.raids[0].hold == 0 && s.w.raids[0].wave == 1 && s.front().lost == 0 && s.front().won == 0
+                // somebody comes: the wave has nearly all its time left, and ends as any other
+                s.w.raids[0].seen = true
+                s.fights(300)
+                assert s.w.raids.len() == 1 && s.w.raids[0].wave == 1
+            } else {
+                s.fights(44)
+                assert s.w.raids.len() == 1 && s.front().lost == 0
+                s.fights(2)
+                assert s.w.raids.len() == 0 && s.front().lost == 1
+            }
+        }
+    }
+}
+
+test "a war goes from its declaration to a surrender" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        assert s.act(.Declare, LEDGER).starts_with("You can't")
+        s.dislike(50)
+        assert s.act(.Declare, LEDGER).starts_with("Claim land")
+        s.w.bosses[0].places = [site(1000, 0)]
+        assert s.act(.Declare, LEDGER).starts_with("You are at war") && s.act(.Declare, "ostrand").starts_with("You can't")
+        assert s.w.raids.len() == 1
+        for wave in 1..6i64 {
+            for _i in 0..310 { if s.turn.musters.len() == 0 { s.seconds(1) } }
+            assert s.sends() && s.w.raids[0].wave == wave && s.w.raids[0].stage == 2 - wave % 2
+            for u in s.w.raids[0].units.clone() { s.w.fell(u.id, u.at, s.rt, mut s.turn) }
+            s.seconds(1)
+        }
+        assert s.w.raids.len() == 0 && s.front().campaign == .Offered { source: LEDGER.clone(), cash: 5000 }
+        s.w.idle(0, s.realm, s.rt, mut s.turn)
+        assert s.w.raids.len() == 0
+        let before = s.market.balance(ANN)
+        assert s.act(.Surrender, "").contains("surrendered") && s.market.balance(ANN) == before + 5000
+        assert s.turn.gifts.len() == 7 && s.front().campaign == .Peace && stand(s.realm, s.rt, ANN, LEDGER) == 0
+    }
+}
+
+test "a war goes for the command post, then the player's own dump, then a safe, then the middle of the land" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(1000, 0)]
+        let goal = s.w.goal_of(s.w.bosses[0])
+        assert goal is .Some(m) && m.y == 0
+        s.w.book.safes = [Spot { x: -5, y: 64, z: -5 }, Spot { x: 7, y: 64, z: 9 }]
+        assert s.w.goal_of(s.w.bosses[0]) == .Some(Spot { x: 7, y: 64, z: 9 })
+        s.w.book.dumps = [Dump { at: Spot { x: 2, y: 64, z: 2 }, owner: BOB, stock: [] }]
+        assert s.w.goal_of(s.w.bosses[0]) == .Some(Spot { x: 7, y: 64, z: 9 })
+        s.w.book.dumps.push(Dump { at: Spot { x: 3, y: 64, z: 3 }, owner: ANN, stock: [] })
+        assert s.w.goal_of(s.w.bosses[0]) == .Some(Spot { x: 3, y: 64, z: 3 })
+        s.w.book.posts = [Spot { x: 4, y: 64, z: 4 }]
+        assert s.w.goal_of(s.w.bosses[0]) == .Some(Spot { x: 4, y: 64, z: 4 })
+        s.w.bosses[0].places[0].wild = false
+        assert s.w.goal_of(s.w.bosses[0]) is .None
+    }
+}
+
+test "what an attack costs is offered in the chat, and a click settles it" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(600000, 6)]
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        let p = s.w.bosses[0].places[0].clone()
+        s.w.asked(0, "pay", mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert s.heard("No attack is on the way.") && !s.offered("/indcthreat pay")
+        s.w.warn(0, LEDGER, p, 60, false, mut s.realm, s.rt, mut s.turn)
+        assert s.offered("/indcthreat pay")
+        s.w.asked(0, "", mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert s.heard("in 1:00. Damaged machines: 0. Held stacks: 0.") && !s.offered("/indcthreat repair") && !s.offered("/indcthreat buy")
+        let before = s.market.balance(ANN)
+        s.w.asked(0, "pay", mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert s.front().threat is .None && s.market.balance(ANN) < before
+        s.w.lose_goods(p, LEDGER, true, "Lost.", mut s.turn)
+        let _ = s.w.loot(s.turn.losses[0].clone(), [], 0, mut s.turn)
+        assert s.offered("/indcthreat repair") && !s.offered("/indcthreat buy")
+        before = s.market.balance(ANN)
+        s.w.asked(0, "repair", mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert s.w.book.harm.len() == 0 && s.market.balance(ANN) < before
+    }
+}
+
+test "goods that raiders hold are bought back from the chat: for their price, once, and only with room for them" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        s.w.lose_goods(site(600000, 6), LEDGER, true, "Lost.", mut s.turn)
+        let l = s.turn.losses.remove(0) ?? return
+        let _ = s.w.loot(l, [Find { chest: 0, slot: 4, item: "steel_ingot", count: 64, piece: ic_market.Piece {}, each: 12 }], 64, mut s.turn)
+        assert s.turn.says.any { q => q.link is .Some(b) && b.0 == "[Buy the goods back: $$7]" && b.1 == "/indcthreat buy" }
+        let before = s.market.balance(ANN)
+        s.w.bosses[0].room = 0
+        s.w.asked(0, "buy", mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert s.heard("1 stacks are still held") && s.market.balance(ANN) == before && s.turn.gifts.len() == 0
+        s.w.bosses[0].room = 9
+        s.w.asked(0, "buy", mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert s.heard("Bought back 3 items for $$7.") && s.market.balance(ANN) == before - 7
+        assert s.turn.gifts.len() == 1 && s.turn.gifts[0].1.count == 3 && s.front().held.len() == 0
+        s.w.asked(0, "buy", mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert s.heard("Nobody is holding any of your goods.") && s.market.balance(ANN) == before - 7 && s.turn.gifts.len() == 1
+    }
+}
+
+test "a war lost costs a tenth of the money and ends it" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.dislike(50)
+        s.w.bosses[0].places = [site(1000, 0)]
+        let _ = s.act(.Declare, LEDGER)
+        for _i in 0..310 { if s.turn.musters.len() == 0 { s.seconds(1) } }
+        assert s.sends()
+        let before = s.market.balance(ANN)
+        s.w.died(ANN, s.rt, mut s.market, mut s.turn)
+        assert s.market.balance(ANN) == before - before / 10 && s.front().campaign == .Peace
+        assert s.turn.losses.len() == 1 && !s.turn.losses[0].share
+        assert s.act(.Declare, LEDGER).starts_with("You can't")
+    }
+}
+
+test "somebody who hates the player asks for war, for a day" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(1000, 0)]
+        s.dislike(70)
+        for _i in 0..200 {
+            if s.front().asked.len() > 0 { break }
+            s.turn.clock.now += DAY
+            s.w.idle(0, s.realm, s.rt, mut s.turn)
+        }
+        assert s.front().asked.len() == 1 && s.heard("wants war") && s.w.waits(ANN) == 1
+        let was = stand(s.realm, s.rt, ANN, LEDGER)
+        assert s.act(.Decline, LEDGER).starts_with("Declined") && stand(s.realm, s.rt, ANN, LEDGER) == was - 5
+        assert s.act(.Accept, LEDGER).starts_with("They do not")
+    }
+}
+
+test "guards are limited by land and money, are replaced, and go when unpaid" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        assert s.w.hire(0, 3, 0, mut s.market, 10).starts_with("Pick one")
+        s.w.bosses[0].places = [Place { land: [ic_site.Area { x0: 0, z0: 0, x1: 15, z1: 15 }], gate: Spot { x: 8, y: 64, z: 14 }, ..site(1000, 0) }]
+        s.market.deposit(ANN, 1000000, "x", 10, "Ann")
+        for _i in 0..4 { assert s.w.hire(0, 3, 0, mut s.market, 10).contains("hired") }
+        assert s.w.hire(0, 3, 0, mut s.market, 10).contains("full: 4 of 4")
+        s.w.book.barracks.push(Spot { x: 3, y: 64, z: 3 })
+        assert s.w.cap(s.w.bosses[0].places[0]) == 8 && s.w.hire(0, 3, 1, mut s.market, 10).contains("hired")
+        for i in 0..5 { assert s.w.reports(i, 0) && s.w.report(i, Spot { x: 2 + i.to_i64(), y: 64, z: 9 }, "Mill", mut s.market, mut s.turn) }
+        assert s.w.wages(ANN) == 900
+        s.w.guard_fell(5, Spot { x: 0, y: 64, z: 0 }, mut s.turn)
+        let now = s.turn.clock.now
+        assert s.heard("2 and a half minutes") && !s.w.reports(4, now + 2999) && s.w.reports(4, now + 3000)
+        assert s.w.staff_at(s.w.bosses[0].places[0]).len() == 5
+        // a day's wages, then two days without money
+        let before = s.market.balance(ANN)
+        s.turn.clock.day = 11
+        s.seconds(2)
+        assert s.market.balance(ANN) == before - 600
+        assert s.market.charge(ANN, s.market.balance(ANN), "x", 11)
+        s.turn.clock.day = 12
+        s.seconds(2)
+        assert s.heard("was not paid") && s.w.book.guards.len() == 5
+        s.turn.clock.day = 13
+        s.seconds(1)
+        assert s.heard("two days without pay") && s.w.book.guards.len() == 1
+        // the replacement waits for the fee
+        assert !s.w.report(0, Spot { x: 1, y: 64, z: 1 }, "Mill", mut s.market, mut s.turn)
+    }
+}
+
+test "a replacement keeps the post and the round of the one who fell, but follows nobody" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(1000, 0)]
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        let post = Spot { x: 5, y: 64, z: 5 }
+        for i in 0..3 {
+            let _ = s.w.hire(0, 3, 0, mut s.market, 10)
+            assert s.w.report(i, post, "Mill", mut s.market, mut s.turn)
+        }
+        let round = [Spot { x: 5, y: 64, z: 5 }, Spot { x: 40, y: 64, z: 5 }].to_vec()
+        s.w.book.guards[0].task = .Patrol
+        s.w.book.guards[0].route = round.clone()
+        s.w.book.guards[1].task = .Follow
+        s.w.book.guards[2].task = .Patrol
+        for i in 0..3 {
+            s.w.guard_fell(s.w.book.guards[i].id, Spot { x: 300, y: 64, z: 300 }, mut s.turn)
+            assert s.w.report(i, Spot { x: 24, y: 64, z: 45 }, "Mill", mut s.market, mut s.turn)
+            assert s.w.book.guards[i].duty == .Here && s.w.book.guards[i].post == post
+        }
+        assert s.w.book.guards[0].task == .Patrol && s.w.book.guards[0].route == round
+        assert s.w.book.guards[1].task == .Post && s.w.book.guards[2].task == .Post
+    }
+}
+
+test "guards follow, keep a post on the owner's land, and leave with the land" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(1000, 0)]
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        let _ = s.w.hire(0, 3, 0, mut s.market, 10)
+        let _ = s.w.hire(0, 3, 0, mut s.market, 10)
+        assert s.w.order(0, 1, .Follow) == "Nobody is there to do it."
+        assert s.w.report(0, Spot { x: 5, y: 64, z: 5 }, "Mill", mut s.market, mut s.turn)
+        assert s.w.order(0, 1, .Follow) == "1 guard follows you."
+        s.w.bosses[0].here = true
+        s.w.bosses[0].x = 200.0
+        assert s.w.order(0, 1, .Post).starts_with("Stand on your own land")
+        s.w.bosses[0].x = 30.5
+        s.w.bosses[0].z = 8.2
+        assert s.w.order(0, 1, .Post) == "1 guard keeps this post." && s.w.book.guards[0].post == Spot { x: 30, y: 0, z: 8 }
+        let before = s.market.balance(ANN)
+        s.w.bosses[0].places = []
+        s.seconds(1)
+        assert s.w.book.guards.len() == 1 && s.market.balance(ANN) == before + 1500 && s.heard("paid back")
+        s.seconds(300)
+        assert s.w.book.guards.len() == 0 && s.heard("no longer yours")
+    }
+}
+
+test "as long as there are names no two guards of a player have the same" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(1000, 0)]
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        let names: Vec<str> = ["Abel", "Boyd", "Cass", "Drew", "Ezra", "Finn", "Gale", "Hugh"]
+        s.w.t.names = names
+        for _i in 0..8 { assert s.w.hire(0, 3, 0, mut s.market, 10).contains("is hired") }
+        for g in s.w.book.guards { assert !s.w.book.guards.any({ o => o.id != g.id && o.name == g.name }) }
+    }
+}
+
+/// A tall building in the middle, a pond in front of the gate.
+priv fn pond(x: i64, z: i64) -> Option<i64> { if x >= 10 && x <= 35 && z >= 10 && z <= 35 { .Some(80) } else if z >= 42 { .None } else { .Some(64) } }
+
+priv fn press(verb: u32, a: i64, b: i64) -> ic_ui.Action { ic_ui.Action { screen: 0, verb: verb, a: a, b: b } }
+
+test "a new guard stands outdoors at street height, apart from the others" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let p = site(1000, 0)
+        let open: Vec<Spot> = []
+        for c in columns(p) { if pond(c.0, c.1) is .Some(y) { open.push(Spot { x: c.0, y: y, z: c.1 }) } }
+        let a = s.w.spot(p, open) ?? Spot { x: 0, y: 0, z: 0 }
+        assert a.y == 64 && a.z > 35 && a.z < 42
+        s.w.book.guards.push(Guard { id: 1, owner: ANN, name: "A", tier: 0, post: a, duty: .Here, task: .Post, owed: 0, warned: 0, day: 0, stray: 0, payer: "", paid: 0 })
+        let b = s.w.spot(p, open) ?? a
+        assert std.num.max((a.x - b.x).abs(), (a.z - b.z).abs()) >= 5
+        assert s.w.spot(p, []) is .None
+    }
+}
+
+test "the pages say what is going on and only offer what can be done" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let look = WarLook.new(ANN)
+        s.w.bosses[0].places = [site(600000, 6)]
+        s.dislike(60)
+        let p = s.w.page_room(mut look, 0, 0, s.realm, s.rt, s.turn.clock)
+        assert look.source == LEDGER && p.value("Standing") == "-60"
+        assert s.w.click(mut look, 0, press(DO_DECLARE, 0, 0), mut s.realm, s.rt, mut s.market, mut s.turn).starts_with("You are at war")
+        assert s.w.status(0, s.rt, s.turn.clock.now).ends_with("attacks in 5:00")
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        let had = s.market.balance(ANN)
+        assert s.w.click(mut look, 0, press(DO_HIRE, 3, 1), mut s.realm, s.rt, mut s.market, mut s.turn).contains("Trained guard")
+        assert s.w.page_staff(look, 0, 1, 100000, 0).value("Guards") == "1 of 8"
+        let _ = s.w.click(mut look, 0, press(DO_GUARD, 1, 0), mut s.realm, s.rt, mut s.market, mut s.turn)
+        assert look.guard == 1 && s.w.click(mut look, 0, press(DO_DISMISS, 1, 0), mut s.realm, s.rt, mut s.market, mut s.turn).ends_with("is let go. $3,500 paid back.")
+        assert s.market.balance(ANN) == had
+        assert s.w.page_staff(look, 0, 0, 0, 0).value("Hired staff") == "0 of 48"
+        // nobody can order or dismiss another player's guard, or repair what is not theirs
+        s.w.bosses.push(Boss.new(ic_site.Who { key: BOB, name: "Bob" }))
+        let _ = s.w.hire(0, 3, 0, mut s.market, 10)
+        assert s.w.dismiss(1, 2, mut s.market, mut s.turn) == "They do not work for you." && s.w.book.guards.len() == 1
+        s.w.lose_goods(site(600000, 6), LEDGER, true, "Lost.", mut s.turn)
+        assert s.w.repair(1, .Some(s.w.book.harm[0].at), mut s.market, 10) == "Nothing to repair there."
+        assert s.w.page_room(mut look, 0, 1, s.realm, s.rt, s.turn.clock).tabs[1] == "Losses (3)"
+    }
+}
+
+test "a save brings everything back, and a damaged one changes nothing" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.w.bosses[0].places = [site(600000, 6)]
+        s.market.deposit(ANN, 100000, "x", 10, "Ann")
+        let _ = s.w.hire(0, 3, 2, mut s.market, 10)
+        s.w.lose_goods(site(600000, 6), LEDGER, true, "Lost.", mut s.turn)
+        s.w.warn(0, LEDGER, s.w.bosses[0].places[0].clone(), 60, false, mut s.realm, s.rt, mut s.turn)
+        s.w.book.posts.push(Spot { x: 1, y: 2, z: -3 })
+        let raw = s.w.save()
+        // the game reads the version from the first two bytes, whatever comes after it
+        assert s.w.book.fronts.len() > 0 && std.bytes.load_u16_le(raw, 0) == SAVE_VERSION
+        let other = War.new(Tables.read({ name: str => data(name) }), 1)
+        let empty = other.save()
+        for cut in 0..raw.len() { assert !other.load(raw[0..cut]) }
+        assert other.save() == empty && other.load(raw) && other.save() == raw
+        assert other.book.posts[0].z == -3 && other.book.guards[0].tier == 2 && other.book.harm.len() == 3
+    }
+}
+
+test "a board that was hit tips over in 14 ticks, slowly at first, a radar leans over in 20, a hulk stays" {
+    let (board, radar) = (0.0f64, 0.0f64)
+    for i in 0..20 {
+        if i == 7 { assert board > 0.05 && board < 0.06 }
+        if i == 13 { assert board < Mark.Board.falls() }
+        board = Mark.Board.falling(board)
+        radar = Mark.Radar.falling(radar)
+        if i == 14 { assert board > 0.2166 }
+        if i == 9 { assert radar > 0.033 && radar < 0.034 }
+    }
+    assert board == Mark.Board.falls() && radar > 0.0666 && Mark.Hulk.falling(0.0) == 0.0
+}

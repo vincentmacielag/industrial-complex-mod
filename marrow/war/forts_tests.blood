@@ -1,0 +1,175 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Forts on flat land of three by three chunks: 36 cells, 20 of them on the wall.
+
+priv fn fort_lots() -> Vec<Lot> { [Lot { area: ic_site.Area { x0: 0, z0: 0, x1: 47, z1: 47 }, owner: ANN, shared: [BOB] }] }
+
+priv fn plain() -> Survey {
+    Survey { x0: -16, z0: -16, w: 80, d: 80, columns: Vec.filled<Column>(6400, Column { bed: 63, water: 0, bar: .Free }), names: [] }
+}
+
+priv fn pick(p: FortPiece, x: i64, z: i64) -> Pick { Pick { piece: p, cell: Cell { x: x, z: z }, wall: .Fence, tier: 0 } }
+
+priv fn stood(p: FortPiece, number: i64, x: i64, z: i64) -> FortWork {
+    FortWork { number: number, cell: Cell { x: x, z: z }, from: 3, to: 1, floor: 63, piece: p, wall: .Fence, tier: 0, price: 1000, spots: [], states: [], built: true, gate: [], marks: [] }
+}
+
+priv fn kinds(picks: Vec<Pick>, p: FortPiece) -> u64 { picks.filter({ k => k.piece == p }).len() }
+
+test "a level of defence puts a whole wall round the land with what belongs to it" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let l = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        // Level 0: a fence and one gate, next to who orders it.
+        let low = l.level(0, 40.0, 60.0)
+        assert low.len() == 20 && kinds(low, .VehicleGate) == 1 && kinds(low, .Wall) == 19 && low.all({ k => k.wall == .Fence && k.tier == 0 })
+        let gate = low.find({ k => k.piece == .VehicleGate }) ?? low[0]
+        assert gate.cell == Cell { x: 4, z: 5 }
+        let mid = l.level(1, 40.0, 60.0)
+        // The checkpoint next to the corner needs the cell behind it, so that corner has no tower.
+        assert kinds(mid, .CornerTower) == 3 && kinds(l.level(1, 20.0, 60.0), .CornerTower) == 4
+        assert kinds(mid, .Checkpoint) == 1 && kinds(mid, .Gun) == 4 && kinds(mid, .AmmoDump) == 0 && kinds(mid, .CommandPost) == 1 && mid.all({ k => k.wall == .Twall })
+        let high = l.level(2, 40.0, 60.0)
+        assert kinds(high, .Checkpoint) == 1 && kinds(high, .VehicleGate) == 1 && kinds(high, .Floodlight) >= 1 && high.all({ k => k.tier == 2 })
+        // All of it can be built together.
+        for picks in [low, mid, high] {
+            let (good, notes) = l.sift(picks)
+            assert good.len() == picks.len() && notes.is_empty()
+        }
+    }
+}
+
+test "what is wanted twice, on a neighbour's place or against the rules is left out with a reason" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let l = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        let (good, notes) = l.sift([pick(.Gun, 2, 0), pick(.Wall, 2, 0), pick(.CommandPost, 2, 2), pick(.Bunker, 3, 3), pick(.CornerTower, 3, 0), pick(.Wall, 9, 9), pick(.Nothing, 1, 0)])
+        assert good.len() == 2 && good[0].piece == .Wall && good[1].piece == .CommandPost
+        assert notes.len() == 4 && notes[0] == "Bunker: Another piece stands there." && notes[1] == "Spot 4: Corner towers go on corners." && notes[3] == "Spot 2: Nothing of yours stands there."
+        assert notes[2] == "Wall: That goes on the wall, not inside it."
+    }
+}
+
+test "what stands is seen, may be changed by its owner alone, and leaves its cells when it is replaced" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let o = FortOrder { id: 1, owner: BOB, depth: 0, state: .Done, price: 2000, items: [stood(.Gun, 3, 2, 0), stood(.CommandPost, 0, 2, 2), stood(.Wall, 9, 2, 1)], palette: [] }
+        s.w.book.forts.push(o)
+        let l = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        // The landowner may change what a partner built; somebody who only shares the land may not.
+        assert l.sift([pick(.Wall, 2, 0)]).0.len() == 1 && l.gaps() == "Ring open at spots 1-2, 4-20."
+        let other = s.w.fort_land(fort_lots(), 0, 77, plain())
+        assert other.sift([pick(.Wall, 2, 0)]).1 == ["Spot 3: Only whoever ordered it, or the landowner, can change this."]
+        // An old wall that the ring has moved away from only comes down.
+        assert l.sift([pick(.Gun, 2, 1)]).1 == ["Gun position: Left from the old wall line. Take it down first."] && l.sift([pick(.Nothing, 2, 1)]).0.len() == 1
+        assert l.sift([pick(.Gun, 2, 0)]).1 == ["Spot 3: That is already there."] && l.sift([pick(.Barracks, 3, 3)]).1 == ["Barracks: Another piece stands there."]
+        // Whoever takes the command post away has its cells for something else.
+        assert l.sift([pick(.Watchtower, 2, 2)]).0.len() == 1
+        assert l.level(1, 0.0, 0.0).all({ k => k.cell != Cell { x: 2, z: 0 } })
+    }
+}
+
+test "a crew takes three seconds a piece, and a cancel pays back what is not built" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let spots: Vec<Spot> = []
+        for i in 0..500i64 { spots.push(Spot { x: i, y: 64, z: 0 }) }
+        let a = FortWork { spots: spots.clone(), states: Vec.filled<u16>(500, 0), built: false, ..stood(.Wall, 1, 0, 0) }
+        let b = FortWork { spots: spots.clone(), states: Vec.filled<u16>(500, 0), built: false, ..stood(.Wall, 2, 1, 0) }
+        s.w.book.forts.push(FortOrder { id: 1, owner: ANN, depth: 0, price: 2000, items: [a, b], palette: ["minecraft:stone"] })
+        assert s.w.fort_running(ANN) == .Some(0) && s.w.fort_running(BOB) is .None && s.w.book.forts[0].unbuilt() == 2000
+        let ticks: i64 = 0
+        while s.w.book.forts[0].next == 0 {
+            let n = s.w.book.forts[0].due()
+            assert n <= 9
+            s.w.book.forts[0].items[0].placed += n
+            let _ = s.w.book.forts[0].ticked()
+            ticks += 1
+        }
+        assert ticks == 60 && s.w.book.forts[0].items[0].built && s.w.book.forts[0].unbuilt() == 1000
+        s.w.book.forts[0].items[1].placed = 101
+        let same = War.new(Tables.read({ name: str => data(name) }), 1)
+        assert same.load(s.w.save()) && same.book.forts[0].unbuilt() == 798
+        assert s.w.book.forts[0].cancel() == 798 && s.w.book.forts[0].state == .Cancelled && s.w.book.forts[0].cancel() == 0 && s.w.fort_running(ANN) is .None
+    }
+}
+test "the plan is picked on a map, priced, and starts over with another wall line" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        let l = s.w.fort_land(fort_lots(), 0, ANN, plain())
+        let o = FortLook.new(ANN)
+        let _ = o.click(l, press(DO_FORT_CELL, 1, 0), 1, 0.0, 0.0)
+        let page = s.w.page_fort(l, o, ["Mill"], 0.0, 0.0, 100)
+        assert o.cell == .Some(Cell { x: 1, z: 0 }) && page.value("Builders, total") == "$0" && page.widgets.any({ w => w is .Heading { text } && text == "Spot 2" })
+        let _ = o.click(l, press(DO_FORT_PICK, 1, 2), 1, 0.0, 0.0)
+        assert o.picks.len() == 1 && o.picks[0].piece == .VehicleGate && l.total(o.picks, s.w.t.fort_prices).0 == 470 + 1040
+        assert s.w.page_fort(l, o, ["Mill"], 0.0, 0.0, 100).value("Builders, total") == "$1,510"
+        // Old work under it counts against the price.
+        o.credit = 2000
+        assert s.w.page_fort(l, o, ["Mill"], 0.0, 0.0, 9000).value("You get back") == "$490" && s.w.page_fort(l, o, ["Mill"], 0.0, 0.0, 9000).value("Builders, total") == ""
+        o.credit = 510
+        assert s.w.page_fort(l, o, ["Mill"], 0.0, 0.0, 9000).value("Builders, total") == "$1,000"
+        let _ = o.click(l, press(DO_FORT_WALL, 0, 0), 1, 0.0, 0.0)
+        assert o.picks[0].wall == .Twall && l.total(o.picks, s.w.t.fort_prices).0 == 940 + 1040
+        // To leave an empty spot empty takes the pick away.
+        let _ = o.click(l, press(DO_FORT_PICK, 1, 0), 1, 0.0, 0.0)
+        assert o.picks.is_empty()
+        assert o.click(l, press(DO_FORT_LEVEL, 2, 0), 1, 0.0, 0.0) == "" && o.picks.len() > 20 && o.tier == 2 && o.wall == .Hesco
+        let _ = o.click(l, press(DO_FORT_DEPTH, 0, 0), 1, 0.0, 0.0)
+        assert o.depth == 1 && o.picks.is_empty() && o.cell is .None
+    }
+}
+
+test "a command post sells guards, guns and their ammunition at the makers' prices" {
+    provide { std.sys.SystemFs } {
+        let s = scene()
+        s.market.add_personal(ANN, 90000, "Gift", 10)
+        assert s.w.page_fort_people(0, [], 0).widgets.any({ w => w is .Text { text, .. } && text == "Sold here once your command post stands." })
+        assert s.w.fort_buy(ANN, 0, 0, mut s.market, 10).0 == "" && s.w.fort_hire(0, 0, mut s.market, 10).starts_with("Sold here once")
+        let at = Spot { x: 20, y: 64, z: 20 }
+        let post = FortWork { marks: [("command_post", at)], ..stood(.CommandPost, 0, 2, 2) }
+        s.w.book.forts.push(FortOrder { id: 1, owner: ANN, depth: 0, state: .Done, price: 0, items: [post], palette: [] })
+        // Its block has to stand there as well.
+        assert !s.w.has_fort_post(ANN)
+        s.w.book.posts.push(at)
+        let wares = fort_wares(mut s.market, 10)
+        assert wares.len() == 19 && wares.all({ q => q.price > 0 && q.title != q.item }) && wares[6].item == "mg_30cal" && wares[6].price == s.market.unit("bastion_ordnance", "mg_30cal", 10, 1)
+        let before = s.market.balance(ANN)
+        assert s.w.fort_buy(ANN, 6, wares[6].price - 1, mut s.market, 10).1.starts_with("The price changed") && s.w.fort_buy(ANN, 19, 0, mut s.market, 10).1 == "Not sold here."
+        let (item, said) = s.w.fort_buy(ANN, 6, wares[6].price, mut s.market, 10)
+        assert item == "mg_30cal" && said == "Bought: .30 Cal Machine Gun." && before - s.market.balance(ANN) == wares[6].price
+        // Somebody hired from here goes to the site with the barracks, or the one their boss stands on.
+        let far = Place { key: 9, land: [ic_site.Area { x0: 160, z0: 0, x1: 175, z1: 15 }], deeds: [9], ..site(0, 1) }
+        s.w.bosses[0].places = [site(0, 1), far]
+        assert s.w.fort_site(0) == .Some(0)
+        s.w.book.barracks.push(Spot { x: 165, y: 64, z: 5 })
+        assert s.w.fort_site(0) == .Some(1)
+        s.w.bosses[0].here = true
+        s.w.bosses[0].x = 5.5
+        s.w.bosses[0].z = 5.5
+        assert s.w.fort_site(0) == .Some(0) && s.w.fort_hire(0, 0, mut s.market, 10).contains("is hired and paid") && s.w.staff_at(s.w.bosses[0].places[0]).len() == 1
+        let page = s.w.page_fort_people(0, wares, 90000)
+        assert page.widgets.any({ w => w is .Button { verb, a, why, ask, .. } && verb == DO_FORT_BUY && a == 18 && why == "" && ask })
+        assert page.widgets.any({ w => w is .Button { verb, label, .. } && verb == DO_FORT_HIRE && label.contains("guard, 1 of ") })
+    }
+}
+
+test "guests are known whatever the capitals, guards go to guns and posts" {
+    provide { std.sys.SystemFs } {
+        let t = ic_fight.Tables.load()
+        let s = scene()
+        assert s.w.guest_add(ANN, "x!") == "That is not a player name." && s.w.guest_add(ANN, "Steve_1").contains("is a guest") && s.w.is_guest(ANN, "steve_1") && !s.w.is_guest(BOB, "steve_1")
+        let _ = s.w.guest_add(ANN, "STEVE_1")
+        assert s.w.guests_of(ANN).len() == 1 && s.w.guest_del(ANN, 0) == "Steve_1 is off the guest list." && s.w.book.guests.is_empty()
+        for id in 1u64..4u64 { s.w.book.guards.push(Guard { id: id, owner: ANN, name: "Bo", tier: 0, post: Spot { x: id.to_i64() * 10, y: 64, z: 0 }, duty: .Here, task: .Post, owed: 0, warned: 0, day: 0, stray: 0, payer: "", paid: 0 }) }
+        let at = Spot { x: 31, y: 64, z: 0 }
+        assert s.w.man_all(ANN) == "Every gun already has a gunner." && s.w.post_all(ANN).starts_with("No guard posts yet")
+        assert s.w.gun_up(t, .Mg50, at, 0.0, ANN, 10) && s.w.fort_warnings(ANN) == ["1 gun without a gunner."]
+        assert s.w.man_all(ANN) == "1 guard sent to the gun." && s.w.fort_warnings(ANN).is_empty()
+        let there: Task = .Crew { gun: .Some(at) }
+        assert s.w.book.guards[2].task == there
+        let tower = FortWork { marks: [("guard", Spot { x: 4, y: 70, z: 4 })], ..stood(.Watchtower, 0, 2, 2) }
+        s.w.book.forts.push(FortOrder { id: 1, owner: ANN, depth: 0, state: .Done, price: 0, items: [tower], palette: [] })
+        assert s.w.post_all(ANN) == "1 guard posted." && s.w.book.guards[0].post == Spot { x: 4, y: 70, z: 4 } && s.w.book.guards[1].post.x == 20
+    }
+}

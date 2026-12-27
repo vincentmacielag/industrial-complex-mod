@@ -1,0 +1,417 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A bought oil plot in the world: a crew clears and levels the land, builders put the ordered refinery up, and units,
+// tanks, lamps and drums stand where the plot's record has them.
+
+const OIL_FIELD_BLOCKS: [str; 4] = ["oil_unit_core", "oil_unit_part", "oil_spot_lamp", "oil_crude_intake"]
+/// Props of units and tanks, by their block.
+const OIL_PROPS: u8 = 142
+const OIL_COLUMNS: u64 = 48
+/// Blocks a tick: a building takes twenty seconds.
+const OIL_CELLS: u64 = 100
+/// How many chunks ahead of the levelling crew are held.
+const OIL_AHEAD: i64 = 8
+/// Units are looked after for players this near to the pad, and seen from this far.
+const OIL_SEEN: i64 = 200
+const OIL_FAR: f64 = 160.0
+/// The building is at most this high.
+const OIL_HIGH: i64 = 31
+const OIL_WAIT: u64 = 200
+const SEA_BED: i64 = 62
+
+/// One crew works for all plots, on one at a time.
+pub struct OilCrew {
+    /// The plot's number in the list, while they work.
+    plot: Option<u64>
+    /// Within the present chunk; then the chunks of the pad looked through.
+    column: u64
+    seen: i64
+    floors: Vec<u32>
+    cells: Vec<Placing>
+    wait: u64
+    told: bool
+}
+
+pub fn OilCrew.new() -> OilCrew { OilCrew { plot: .None, column: 0, seen: 0, floors: [], cells: [], wait: 0, told: false } }
+
+fn oil_area(r: [i64; 4]) -> ic_site.Area { ic_site.Area { x0: r[0], z0: r[1], x1: r[2], z1: r[3] } }
+
+fn oil_near(c: Crowd, r: [i64; 4], far: i64) -> bool {
+    for k in 0..c.count { if c.dims[k] == 0 && reaches(r, far, c.xs[k], c.zs[k]) { return true } }
+    false
+}
+
+/// Has the crew something to do there?
+fn oil_open(w: ic_work.Work, i: u64) -> bool { !w.plot_flat(i) || w.oil.plots[i].ordered && !w.oil.plots[i].ready() }
+
+/// Chunks the crew needs loaded, see `hold_sites`.
+fn oil_chunks(g: Game) -> Vec<ic_work.Chunk> {
+    let out: Vec<ic_work.Chunk> = []
+    let .Some(i) = g.oil_crew.plot else { return out }
+    if i >= g.work.oil.plots.len() || !oil_open(g.work, i) { return out }
+    let row = g.work.plot_row(i)
+    let (land, from) = (ic_work.plot_ground(g.work.t, row), g.work.oil.plots[i].flat)
+    if g.work.plot_flat(i) {
+        let pad = ic_work.plot_rect(g.work.t, row, "pad")
+        for n in 0..ic_work.chunk_count(pad) { out.push(ic_work.chunk_in(pad, n)) }
+    } else {
+        for n in from..std.num.min(from + OIL_AHEAD, ic_work.chunk_count(land)) { out.push(ic_work.chunk_in(land, n)) }
+    }
+    out
+}
+
+fn oil_crew_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.time % 20 == 7 {
+        for i in 0..g.work.oil.plots.len() {
+            if g.work.oil.plots[i].heard || !g.work.plot_flat(i) || g.trade.boss(g.work.oil.plots[i].owner) == 0 { continue }
+            g.work.oil.plots[i].heard = true
+            g.work.land_says(i, "Your land is cleared.")
+        }
+    }
+    if g.oil_crew.plot is .None {
+        if g.work.time % 20 != 7 { return }
+        for i in 0..g.work.oil.plots.len() {
+            if g.oil_crew.plot is .None && oil_open(g.work, i) && oil_near(c, ic_work.plot_rect(g.work.t, g.work.plot_row(i), "box"), BUILDERS_REACH) { g.oil_crew.plot = .Some(i) }
+        }
+    }
+    let i = g.oil_crew.plot ?? return
+    let row = g.work.plot_row(i)
+    let box = ic_work.plot_rect(g.work.t, row, "box")
+    if !oil_open(g.work, i) || g.work.time % 20 == 7 && !oil_near(c, box, BUILDERS_REACH) {
+        g.oil_crew = OilCrew.new()
+        return
+    }
+    if g.oil_crew.wait > g.clock { return }
+    if g.oil_crew.floors.is_empty() {
+        if g.work.time % 20 != 8 { return }
+        let .Some((floor, top)) = oil_ground(mut g, box) else { return }
+        if g.work.oil.plots[i].floor == ic_work.NO_FLOOR { g.work.oil.plots[i].floor = floor }
+        g.oil_crew.floors = [state_number("minecraft:stone"), state_number("minecraft:dirt"), top, top]
+    }
+    if g.work.plot_flat(i) { oil_raise(mut g, i, row) } else { oil_level(mut g, i, row, box) }
+}
+
+/// The middle height of the loaded land and what covers most of it; `.None` when less than a third is loaded.
+fn oil_ground(mut g: Game, r: [i64; 4]) -> Option<(i64, u32)> needs { marrow.WorldRead } {
+    let (heights, tops): (Vec<i64>, Map<u32, u64>) = ([], Map.new())
+    let asked: u64 = 0
+    let z = r[1] + 5
+    while z <= r[3] {
+        let x = r[0] + 5
+        while x <= r[2] {
+            asked += 1
+            if ic_host.is_loaded(0, x.to_i32(), z.to_i32()) {
+                let y = (marrow.WorldRead.heightmap_y(0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x.to_i32(), z.to_i32()) ?? 64).to_i64()
+                let state: u32 = 0
+                for _i in 0..40 {
+                    state = ic_host.get_block(0, x.to_i32(), y.to_i32(), z.to_i32())
+                    let soil = g.grid.sheds.soil(state)
+                    if !soil.cover && !soil.wet { break }
+                    y -= 1
+                }
+                heights.push(y)
+                let soil = g.grid.sheds.soil(state)
+                if soil.wild && !soil.cover && !soil.wet { tops.insert(state, (tops.lookup(state) ?? 0) + 1) }
+            }
+            x += 12
+        }
+        z += 12
+    }
+    if heights.is_empty() || heights.len() * 3 < asked { return .None }
+    heights.sort_by({ a, b => a.cmp(b) })
+    let (top, most) = (state_number("minecraft:grass_block[snowy=false]"), 0u64)
+    for state in tops.keys_view() {
+        let n = tops.lookup(state) ?? 0
+        if n > most {
+            top = state
+            most = n
+        }
+    }
+    .Some((std.num.max(heights[heights.len() / 2], SEA_BED), top))
+}
+
+/// Some more columns of field and pad. What somebody built stays on its ground.
+fn oil_level(mut g: Game, i: u64, row: u64, box: [i64; 4]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let ground = oil_area(ic_work.plot_ground(g.work.t, row))
+    let at = ic_work.chunk_in(ic_work.plot_ground(g.work.t, row), g.work.oil.plots[i].flat)
+    if !marrow.WorldRead.is_loaded(0, at.x, at.z) { return }
+    let floors: [u32; 4] = [g.oil_crew.floors[0], g.oil_crew.floors[1], g.oil_crew.floors[2], g.oil_crew.floors[3]]
+    let floor = g.work.oil.plots[i].floor + 1
+    let done: u64 = 0
+    while done < OIL_COLUMNS && g.oil_crew.column < 256 {
+        let (x, z) = (at.x.to_i64() * 16 + (g.oil_crew.column % 16).to_i64(), at.z.to_i64() * 16 + (g.oil_crew.column / 16).to_i64())
+        g.oil_crew.column += 1
+        if !ground.has(x, z) { continue }
+        done += 1
+        let away = ic_energy.outside(oil_area(box), x, z)
+        if away > 0 && g.realty.land.deeds.any({ d => d.area.has(x, z) }) { continue }
+        g.grid.sheds.level_column(floors, x, z, floor, away, true)
+    }
+    if g.oil_crew.column < 256 { return }
+    g.oil_crew.column = 0
+    g.work.oil.plots[i].flat += 1
+}
+
+/// First looks whether the pad is free, then puts the building up.
+fn oil_raise(mut g: Game, i: u64, row: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pad = ic_work.plot_rect(g.work.t, row, "pad")
+    let floor = g.work.oil.plots[i].floor
+    if g.oil_crew.cells.is_empty() {
+        if g.oil_crew.seen < ic_work.chunk_count(pad) {
+            let at = ic_work.chunk_in(pad, g.oil_crew.seen)
+            if !marrow.WorldRead.is_loaded(0, at.x, at.z) { return }
+            g.oil_crew.seen += 1
+            // What already stands of the building is no obstacle.
+            if g.work.oil.plots[i].built > 0 { return }
+            let no = oil_blocked(mut g, at, floor)
+            if no == "" { return }
+            if !g.oil_crew.told { g.work.plot_says(i, "The builders can't start: $no. Move it first.") }
+            g.oil_crew.told = true
+            g.oil_crew.seen = 0
+            g.oil_crew.wait = g.clock + OIL_WAIT
+            return
+        }
+        let .Some(k) = oil_plan(mut g, row, g.work.oil.plots[i].look) else {
+            g.work.plot_says(i, "The plans of the building are lost: only its machines are put up.")
+            g.work.built_up(i, ic_work.COLUMNS)
+            return
+        }
+        let build = Placing.new(g.oil_land.plans[k].plan, 0, pad[0].to_i32(), floor.to_i32(), pad[1].to_i32())
+        build.done = build.total() * g.work.oil.plots[i].built.to_u64() / ic_work.COLUMNS.to_u64()
+        g.oil_crew.cells.push(move build)
+        return
+    }
+    if g.oil_crew.cells[0].step(OIL_CELLS) { g.work.built_up(i, ic_work.COLUMNS) } else {
+        let (done, all) = (g.oil_crew.cells[0].done, g.oil_crew.cells[0].total())
+        g.work.built_up(i, std.num.min(ic_work.COLUMNS - 1, done.to_i64() * ic_work.COLUMNS / all.to_i64()))
+    }
+}
+
+/// What of somebody's stands in this chunk of the pad, "" for nothing.
+fn oil_blocked(mut g: Game, at: ic_work.Chunk, floor: i64) -> str needs { marrow.WorldRead } {
+    let (x0, z0) = (at.x.to_i64() * 16, at.z.to_i64() * 16)
+    if !g.grid.sheds.read(ic_site.Area { x0: x0, z0: z0, x1: x0 + 15, z1: z0 + 15 }, floor + 1, OIL_HIGH) { return "" }
+    for n in 0..g.grid.sheds.cells.len() {
+        let state = g.grid.sheds.cells[n]
+        if state == 0 { continue }
+        let soil = g.grid.sheds.soil(state)
+        if soil.wild && !soil.holds { continue }
+        let name = bare_state(ic_host.state_name(state)).replace("minecraft:", "").replace("indcomplex:", "").replace("_", " ")
+        return "$name stands on the pad at ${x0 + (n % 16).to_i64()} ${floor + 1 + (n / 256).to_i64()} ${z0 + (n / 16 % 16).to_i64()}"
+    }
+    ""
+}
+
+// ---- what stands on the pad ----
+
+fn oil_seen(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in oil_buildings(g) {
+        let row = ic_work.oil_row(g.work.t, s.id)
+        if s.ready() && oil_near(c, ic_work.plot_rect(g.work.t, row, "pad"), OIL_SEEN) { oil_show(mut g, s, row) }
+    }
+}
+
+fn one_of(states: [u32], state: u32) -> bool {
+    for s in states { if s == state { return true } }
+    false
+}
+
+/// Makes the pad follow the record: bodies of units and tanks, their models, the lamps and the drums. Nobody's block is replaced.
+fn oil_show(mut g: Game, s: ic_work.Plot, row: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let floor = s.floor
+    let (core, part) = (state_number("indcomplex:oil_unit_core"), state_number("indcomplex:oil_unit_part"))
+    let lamps: [u32; 4] = [0; 4]
+    for k in 0..4u64 { lamps[k] = state_number("indcomplex:oil_spot_lamp[lamp=$k]") }
+    // A site nobody runs stands with dark lamps.
+    let dark = g.trade.boss(s.owner) == 0 && !s.at_work(ic_work.MANAGER)
+    for n in 0..g.work.t.oil_spots.len() {
+        let spot = ic_work.oil_spot(g.work.t, n)
+        let at = spot.anchor(g.work.t, row, floor)
+        let there = s.stands(n, spot.gear)
+        let light = if dark { 0 } else { s.light(n) }
+        let id = ic_scene.block_prop_id(OIL_PROPS, 0, at.x, at.y, at.z)
+        if there is .Some(product) {
+            let tank = spot.gear == ic_work.TANK
+            g.scene.put(id, ic_scene.Prop { model: ic_scene.model_key(ic_work.UNIT_MODELS[spot.gear]), look: if tank { ic_work.PRODUCT_COLORS[product] } else { 0 },
+                flags: if light == 1 { 3 } else if light > 0 { 2 } else { 0 }, x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5,
+                yaw: ((ic_work.plot_turn(g.work.t, row) + 2) & 3).to_f64() / 4.0, phase: if tank { s.fullness(product) } else { 0.0 }, far: OIL_FAR })
+        } else { g.scene.remove(id) }
+        if !area_loaded(oil_area(spot.ground(g.work.t, row)).grow(1)) { continue }
+        if spot.gear != ic_work.TANK {
+            let post = spot.lamp(g.work.t, row, floor)
+            let now = ic_host.get_block(0, post.x.to_i32(), post.y.to_i32(), post.z.to_i32())
+            if now != lamps[light.to_u64()] && one_of(lamps[0..4], now) { ic_host.set_block(0, post.x.to_i32(), post.y.to_i32(), post.z.to_i32(), lamps[light.to_u64()]) }
+        }
+        let stands = ic_host.get_block(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32()) == core
+        if stands != there.is_some() { oil_body(g.work.t, row, spot, floor, if stands { 0 } else { core }, if stands { 0 } else { part }, core, part) }
+    }
+    let drums = s.drums()
+    let kinds: [u32; 5] = [0; 5]
+    for k in 0..5u64 { kinds[k] = state_number("indcomplex:oil_depot_drum[product=$k]") }
+    for n in 0..ic_work.DRUM_PLACES {
+        let at = ic_work.drum_place(g.work.t, row, n, floor)
+        let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+        if !ic_host.is_loaded(0, x, z) { continue }
+        let (now, want) = (ic_host.get_block(0, x, y, z), if n < drums.len() { kinds[drums[n].to_u64()] } else { 0 })
+        if now != want && (now == 0 || one_of(kinds[0..5], now)) { ic_host.set_block(0, x, y, z, want) }
+    }
+}
+
+/// The same at once, for somebody who changed something there.
+fn oil_show_now(mut g: Game, row: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for s in oil_buildings(g) { if ic_work.oil_row(g.work.t, s.id) == row { oil_show(mut g, s, row) } }
+}
+
+/// Sets one block of a unit where the place is free, or takes one away.
+fn oil_cell(at: ic_work.Pos, state: u32, core: u32, part: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let now = ic_host.get_block(0, x, y, z)
+    if if state == 0 { now == core || now == part } else { ic_host.is_free(0, x, y, z) } { ic_host.set_block(0, x, y, z, state) }
+}
+
+/// Puts the cells of a unit down, or takes them away when the new states are 0.
+fn oil_body(t: ic_work.Tables, row: u64, spot: ic_work.OilSpot, floor: i64, at_front: u32, rest: u32, core: u32, part: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let front = spot.anchor(t, row, floor)
+    oil_cell(front, at_front, core, part)
+    for (u, h, v) in ic_work.unit_cells(spot.gear) {
+        let p = ic_work.pad_cell(t, row, spot.u + u, spot.v + v, floor + 1 + h)
+        if p != front { oil_cell(p, rest, core, part) }
+    }
+}
+
+// Words on the pad go to players the way boards do: `turn` counts from here for the side of a tank, and for a sign.
+const OIL_BOARD: u8 = 16
+const SPOT_SIGN: u8 = 20
+/// Pixels of the font to a block, and the widest line, on a tank and on a sign.
+const TANK_PIXEL: f64 = 0.0625
+const TANK_WIDE: f64 = 56.0
+const SIGN_PIXEL: f64 = 0.0104
+
+/// What stands written on the pads near a player: what a tank holds and how full it is, and which unit a spot is for.
+fn oil_boards(g: Game, dim: i32, x: i64, z: i64, mut out: Vec<BoardView>) {
+    if dim != 0 { return }
+    for s in oil_buildings(g) {
+        if !s.ready() { continue }
+        let row = ic_work.oil_row(g.work.t, s.id)
+        if !reaches(ic_work.plot_rect(g.work.t, row, "pad"), 0, x, z) { continue }
+        let turn = ic_work.plot_turn(g.work.t, row)
+        for n in 0..g.work.t.oil_spots.len() {
+            let spot = ic_work.oil_spot(g.work.t, n)
+            if spot.gear == ic_work.TANK {
+                let .Some(p) = s.stands(n, spot.gear) else { continue }
+                let at = spot.anchor(g.work.t, row, s.floor)
+                out.push(BoardView { x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32(), turn: OIL_BOARD + turn, name: ic_work.PRODUCTS[p].name.upper(),
+                    rows: [BoardRow { time: "", to: "${std.f64.round(s.fullness(p) * 100.0).to_i64()}% full", status: "", tone: 0 }] })
+            } else {
+                let at = ic_work.pad_cell(g.work.t, row, spot.u + spot.w / 2, spot.v + spot.d, s.floor + 1)
+                let v = BoardView { x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32(), turn: SPOT_SIGN + turn, name: "", rows: [] }
+                for line in ["Spot for", ic_work.GEAR[spot.gear].title.clone(), "Unit ${ic_work.spot_number(g.work.t, n)}"] { v.rows.push(BoardRow { time: "", to: line.clone(), status: "", tone: 0 }) }
+                out.push(move v)
+            }
+        }
+    }
+}
+
+/// A line whose top middle is `right` and `ahead` of the middle of the board's block.
+fn board_line(b: BoardView, turn: u8, mut words: ic_host.FloatWords, text: str, right: f64, up: f64, ahead: f64, size: f64, color: u32) {
+    let ox = match turn { 1 => -1.0f64, 3 => 1.0f64, _ => 0.0f64 }
+    let oz = match turn { 0 => 1.0f64, 2 => -1.0f64, _ => 0.0f64 }
+    let left = right - font_width(text) / 2.0 * size
+    words.lay_flat(text, b.x.to_f64() + 0.5 + ox * ahead + oz * left, b.y.to_f64() + up, b.z.to_f64() + 0.5 + oz * ahead - ox * left, turn.to_f64() * 90.0, size, color)
+}
+
+fn oil_board_draw(b: BoardView, mut words: ic_host.FloatWords) {
+    if b.turn >= SPOT_SIGN {
+        for i in 0..b.rows.len() { board_line(b, b.turn - SPOT_SIGN, mut words, b.rows[i].to, 0.0, 1.0 - i.to_f64() * 10.0 * SIGN_PIXEL, 0.055, SIGN_PIXEL, 0x201008FF) }
+        return
+    }
+    // The plate is in the middle of the tank, 14.3 blocks ahead of its back.
+    let turn = b.turn - OIL_BOARD
+    let size = TANK_PIXEL * std.f64.min(1.0, TANK_WIDE / std.f64.max(1.0, font_width(b.name)))
+    board_line(b, turn, mut words, b.name, 7.0, 8.4375 + 4.0 * size, -0.195, size, 0xFFFFFFFF)
+    for r in b.rows { board_line(b, turn, mut words, r.to, 7.0, 7.8125 + 4.0 * 0.8 * TANK_PIXEL, -0.195, 0.8 * TANK_PIXEL, 0xD0E8FFFF) }
+}
+
+const OIL_KEYS: u64 = 1 << 32
+/// How long somebody of the crew takes for a stop of their round, with the way there.
+const OIL_STOP: u64 = 400
+
+/// The hired people of refineries somebody is near to, on their rounds. They leave when nobody of the owner's side is there.
+fn oil_people(g: Game, c: Crowd, mut wanted: Vec<ic_people.Part>) {
+    for i in 0..g.work.oil.plots.len() {
+        let row = g.work.plot_row(i)
+        let s = g.work.oil.plots[i]
+        if !s.ready() || s.floor == ic_work.NO_FLOOR || !oil_near(c, ic_work.plot_rect(g.work.t, row, "pad"), CREW_BLOCKS) { continue }
+        if g.trade.boss(s.owner) == 0 { continue }
+        for post in 0..ic_work.POSTS.len() {
+            if !s.crew[post].hired { continue }
+            let round = s.round(g.work.t, post)
+            let stop = if s.at_work(post) { (g.clock / OIL_STOP + post) % round.len() } else { 0 }
+            let gate = ic_work.pad_cell(g.work.t, row, 105 - post.to_i64(), 205, s.floor + 1)
+            let to = ic_work.pad_cell(g.work.t, row, round[stop].0, round[stop].1, s.floor + 1)
+            let carries = ic_work.POST_CARRIES[post]
+            let rng = ic_core.Rng.new(row.to_i64() * 100 + post.to_i64())
+            wanted.push(ic_people.Part { key: OIL_KEYS + row * 8 + post, name: "${ic_people.full_name(g.folk.people.t, "", mut rng)}, ${ic_work.POSTS[post].title}", look: "civilian", safe: true,
+                from: ic_people.block(0, gate.x.to_i32(), gate.y.to_i32(), gate.z.to_i32()),
+                order: ic_people.Order { role: ic_people.STEADY, place: ic_people.block(0, to.x.to_i32(), to.y.to_i32(), to.z.to_i32()), goal: if !s.at_work(post) { .Stand } else if carries && stop != 0 { .Carry } else { .Work }, speed: ic_people.walk_speed(0.24, 0.6) } })
+        }
+    }
+}
+
+/// What somebody of a refinery's crew says to whoever clicks them.
+fn oil_says(mut g: Game, m: u64, key: u64) -> Option<str> {
+    let (area, who, name) = (g.folk.cast.members[m].area, g.folk.cast.members[m].key, g.folk.cast.members[m].name.clone())
+    if area != Area.Energy.number() || who < OIL_KEYS { return .None }
+    let (row, post) = ((who - OIL_KEYS) / 8, (who - OIL_KEYS) % 8)
+    let i = g.work.plot_of(row)?
+    if !viewer(g.trade, g.work, row, key).member { return .Some("$name works for someone else.") }
+    oil_way_look(mut g, i)
+    .Some("$name: ${ic_work.crew_status(g.work, i, post)}")
+}
+
+/// Somebody used a unit, tank, lamp or the intake.
+fn oil_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(ev.player_id)
+    let (x, z) = (ev.x.to_i64(), ev.z.to_i64())
+    let row = ic_work.plot_row_at(g.work.t, x, z) ?? return .None
+    if ev.dim != 0 || key == 0 { return .None }
+    fill_purses(mut g, row, key)
+    let who = viewer(g.trade, g.work, row, key)
+    let slot = ic_host.selected_slot(ev.player_id)
+    if ev.block_hash == content.id_hash("indcomplex", "oil_crude_intake") {
+        let held = stack_of(g, ic_host.player_stack_get(ev.player_id, slot))
+        let (said, in_it) = g.work.pour(row, who, if held.is_empty() { "" } else { g.work.t.items.ids[held.id.to_u64()].clone() })
+        if in_it { let _ = take_stack(ev.player_id, slot.to_u64(), 1) }
+        let _ = ic_host.tell(ev.player_id, said)
+        return .None
+    }
+    let n = ic_work.spot_at(g.work.t, row, x, z) ?? return .None
+    let (said, back) = g.work.use_spot(row, who, n, ev.flags & ic_host.FLAG_SNEAK != 0)
+    if back is .Some(gear) { g.trade.give(ev.player_id, ic_market.Gift { item: ic_work.UNIT_ITEMS[gear].clone(), count: 1, piece: ic_market.Piece {} }) }
+    if said == "" { return .Some(View { tab: 2, ..plot_view(row) }) }
+    let _ = ic_host.tell(ev.player_id, said)
+    oil_show_now(mut g, row)
+    .None
+}
+
+/// A unit in the hand, used on the floor of its spot; true when a unit was in the hand.
+fn unit_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slot = ic_host.selected_slot(ev.player_id)
+    let held = stack_of(g, ic_host.player_stack_get(ev.player_id, slot))
+    if held.is_empty() { return false }
+    let .Some(gear) = ic_work.UNIT_ITEMS.find_index({ u => g.work.t.items.ids[held.id.to_u64()] == u }) else { return false }
+    let key = g.trade.account(ev.player_id)
+    let (x, z) = (ev.x.to_i64(), ev.z.to_i64())
+    let row: Option<u64> = if ev.dim == 0 { ic_work.plot_row_at(g.work.t, x, z) } else { .None }
+    let said = "This goes on a marked spot of an oil plot."
+    if row is .Some(r) && key != 0 {
+        said = g.work.put_unit(r, viewer(g.trade, g.work, r, key), gear, x, z, oil_spot_clear(g, r, x, z))
+        if said == "" {
+            let _ = take_stack(ev.player_id, slot.to_u64(), 1)
+            said = "The ${ic_work.GEAR[gear].title} stands on its spot."
+            oil_show_now(mut g, r)
+        }
+    }
+    let _ = ic_host.tell(ev.player_id, said)
+    true
+}

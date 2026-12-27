@@ -1,0 +1,141 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// CNC programs as files on the player's own PC, and the two samples. Their side of the game reads and writes the files and
+// adds what it found to the click; the server only ever gets names and texts, and treats them as anything a player typed.
+
+/// Under `config/indcomplex` for the player's own `.nc` files, and under `exports/indcomplex` for what is saved here, as `.txt`.
+const PROGRAMS: str = "cnc_programs"
+const FILES_TITLE: str = "Load program file"
+const MAX_FILES: u64 = 200
+const SAMPLE_PAWN: i64 = -1
+const SAMPLE_NAMEPLATE: i64 = -2
+
+/// `Action.b` of a file that could not be sent.
+const FILE_TOO_LONG: i64 = 1
+const FILE_MISSING: i64 = 2
+
+/// Whether this click may bring more text than a field holds.
+fn brings_files(v: View, code_verb: u32, verb: u32) -> bool {
+    (verb == ic_work.DO_FILES && code_verb == ic_work.DO_CODE) || (verb == ic_work.DO_FILE && v.area == .Lab && v.kind == FILES)
+}
+
+// ---- the player's side ----
+
+/// A file name made of what the player called the program.
+fn file_name(called: str) -> str {
+    let raw: [u8] = called.trim()
+    let out: Vec<u8> = []
+    for b in raw {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if plain { out.push(b) } else if b == ' ' { out.push('_') }
+    }
+    if out.len() == 0 { "program" } else { std.text.from_utf8_lossy(out) }
+}
+
+/// The programs on this PC, the player's own first. This and `program_text` are the only places that know the folders.
+fn program_files() -> Vec<str> needs { marrow.Files } {
+    let out: Vec<str> = []
+    for saved in [false, true] {
+        for f in ic_host.player_files(PROGRAMS, saved) { if is_saved(f) == saved && (saved || std.text.lower(f).ends_with(".nc")) && out.len() < MAX_FILES { out.push(f.clone()) } }
+    }
+    out
+}
+
+fn program_text(file: str) -> ic_host.FileText needs { marrow.Files } { ic_host.read_player_file("$PROGRAMS/$file", is_saved(file), ic_work.MAX_PROGRAM) }
+
+/// The ending tells which of the two folders a program is in.
+fn is_saved(file: str) -> bool { std.text.lower(file).ends_with(".txt") }
+
+/// What a file's program is called: its name without the ending.
+fn program_name(file: str) -> str {
+    let raw: [u8] = file
+    let cut: u64 = if is_saved(file) { 4 } else if std.text.lower(file).ends_with(".nc") { 3 } else { 0 }
+    std.text.from_utf8_lossy(raw[0..raw.len() - cut].to_vec())
+}
+
+/// Adds what only this PC knows to a click on a program page; any other click stays as it is.
+fn Client.with_files(mut c: Client, act: ic_ui.Action) -> ic_ui.Action needs { marrow.Files } {
+    let out = act.clone()
+    let editor = c.screen.page.code_verb() == ic_work.DO_CODE
+    if editor && act.verb == ic_work.DO_FILES {
+        c.files = program_files()
+        out.text = std.text.join(c.files, "\n")
+    } else if editor && act.verb == ic_work.DO_FILE_OUT {
+        let name = file_name(act.text.split("\n")[0])
+        out.a = if ic_host.save_player_file("$PROGRAMS/${name}.txt", c.screen.code.text) { 1 } else { 0 }
+        out.text = name
+    } else if act.verb == ic_work.DO_FILE && c.screen.page.title == FILES_TITLE && act.a >= 0 {
+        out.b = FILE_MISSING
+        if act.a.to_u64() < c.files.len() {
+            match program_text(c.files[act.a.to_u64()]) {
+                .Text { text } => {
+                    out.b = 0
+                    out.text = text.clone()
+                },
+                .TooLong => { out.b = FILE_TOO_LONG },
+                .Missing => {},
+            }
+        }
+    }
+    out
+}
+
+// ---- the server's side ----
+
+/// The buttons for files, the same on a machine and on a card; `.None` for any other click.
+fn files_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> Option<str> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb == ic_work.DO_FILE_OUT {
+        return .Some(if act.a == 1 { "Saved exports/indcomplex/$PROGRAMS/${act.text}.txt" } else { "Save failed" })
+    }
+    if act.verb != ic_work.DO_FILES { return .None }
+    let at = g.labs.of(player)
+    g.labs.benchers[at].files = []
+    for f in act.text.split("\n") {
+        if f.len() > 0 && g.labs.benchers[at].files.len() < MAX_FILES { g.labs.benchers[at].files.push(f.clone()) }
+    }
+    g.go(player, View { area: .Lab, kind: FILES, tab: 0, ..v })
+    .Some("")
+}
+
+fn page_files(files: Vec<str>) -> ic_ui.Page {
+    let p = ic_ui.Page.new(FILES_TITLE)
+    p.text("Your files: config/indcomplex/$PROGRAMS", .Muted)
+    for i in 0..files.len() { p.button(ic_work.DO_FILE, i.to_i64(), 0, files[i]) }
+    if files.len() == 0 { p.text("No .nc files yet - drop some into the folder above.", .Muted) }
+    p.text("Those that end with .txt are what you saved, from exports/indcomplex/$PROGRAMS", .Muted)
+    p.heading("Samples")
+    p.button(ic_work.DO_FILE, SAMPLE_PAWN, 0, "sample_pawn.nc")
+    p.button(ic_work.DO_FILE, SAMPLE_NAMEPLATE, 0, "sample_nameplate.nc")
+    p
+}
+
+/// Puts the file that was clicked into the editor the player came from, and goes back there.
+fn act_files(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if act.verb != ic_work.DO_FILE { return "" }
+    let at = g.labs.of(player)
+    let name = "sample_pawn"
+    let text = ""
+    if act.a == SAMPLE_PAWN { text = ic_work.wizard_chess_pawn() } else if act.a == SAMPLE_NAMEPLATE {
+        name = "sample_nameplate"
+        text = ic_work.wizard_nameplate(g.work.t, "INDC")
+    } else {
+        if act.a < 0 || act.a.to_u64() >= g.labs.benchers[at].files.len() { return "" }
+        let file = g.labs.benchers[at].files[act.a.to_u64()].clone()
+        if act.b == FILE_TOO_LONG { return "Program too long (64 KB max)" }
+        if act.b != 0 { return "Could not read: ${file}" }
+        name = program_name(file)
+        text = act.text.clone()
+    }
+    let said = ""
+    if v.anchored {
+        let .Some(c) = work_cell(g, v) else { return "" }
+        if c.role != .Cnc { return "" }
+        said = g.work.write_program(c.idx, name, text)
+    } else {
+        let .Some(editor) = g.labs.benchers[at].card.take() else { return "" }
+        said = editor.write(name, text)
+        g.labs.benchers[at].card = .Some(editor)
+    }
+    g.step_back(player, v)
+    said
+}

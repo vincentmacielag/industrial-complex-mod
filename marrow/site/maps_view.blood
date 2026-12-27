@@ -1,0 +1,184 @@
+namespace ic_site
+// How a map is looked at: which blocks are in its window, and how far in. Pixels count from the window's top left.
+
+const map_span: f64 = 32768.0
+/// About 400 blocks across at the closest; the map of a page goes in to 300.
+const zoom_most: f64 = 81.92
+const page_least: f64 = 300.0
+/// More tiles than this are never wanted at once; a bigger window takes coarser ones.
+const tiles_most: i64 = 90
+
+@derive(Copy)
+pub struct MapView {
+    pub w: f64, pub h: f64
+    /// The blocks in the middle.
+    pub x: f64, pub z: f64
+    /// 1 shows the whole map. `want` is where it glides to.
+    pub zoom: f64, want: f64, most: f64
+    /// A place that stays under its pixel while the zoom glides: x, z, and the pixel from the middle.
+    held: Option<(f64, f64, f64, f64)>
+}
+
+pub fn MapView.new(x: f64, z: f64) -> MapView { MapView { w: 100.0, h: 100.0, x: x, z: z, zoom: 1.0, want: 1.0, most: zoom_most, held: .None } }
+
+/// A window that is `wide` blocks across.
+pub fn MapView.window(x: f64, z: f64, wide: f64, w: f64, h: f64) -> MapView {
+    let v = MapView { w: w, h: h, ..MapView.new(x, z) }
+    v.most = w / page_least / v.scale()
+    v.zoom = w / wide / v.scale()
+    v.want = v.zoom
+    v.clamp()
+    v
+}
+
+/// Pixels to a block.
+pub fn MapView.scale(v: MapView) -> f64 { std.f64.min(v.w, v.h) / map_span * v.zoom }
+
+pub fn MapView.resize(mut v: MapView, w: f64, h: f64) {
+    if v.w == w && v.h == h { return }
+    v.w = w
+    v.h = h
+    v.clamp()
+}
+
+fn hold(at: f64, half: f64) -> f64 { if half * 2.0 >= map_span { 0.0 } else { std.num.clamp(at, half - map_span / 2.0, map_span / 2.0 - half) } }
+
+fn MapView.clamp(mut v: MapView) {
+    v.zoom = std.num.clamp(v.zoom, 1.0, v.most)
+    v.want = std.num.clamp(v.want, 1.0, v.most)
+    v.x = hold(v.x, v.w / v.scale() / 2.0)
+    v.z = hold(v.z, v.h / v.scale() / 2.0)
+}
+
+/// Zooms towards a pixel of the window.
+pub fn MapView.zoom_at(mut v: MapView, times: f64, px: f64, py: f64) {
+    let (x, z) = v.block(px, py)
+    v.held = .Some((x, z, px - v.w / 2.0, py - v.h / 2.0))
+    v.want = std.num.clamp(v.want * times, 1.0, v.most)
+}
+
+/// The zoom glides no more.
+fn MapView.rests(v: MapView) -> bool { v.zoom == v.want && v.held is .None }
+
+pub fn MapView.zoom_all(mut v: MapView) {
+    v.held = .Some((0.0, 0.0, 0.0, 0.0))
+    v.want = 1.0
+}
+
+pub fn MapView.center(mut v: MapView, x: f64, z: f64, least: f64) {
+    v.x = x
+    v.z = z
+    v.held = .None
+    if v.zoom < least {
+        v.zoom = least
+        v.want = least
+    }
+    v.clamp()
+}
+
+pub fn MapView.drag(mut v: MapView, dx: f64, dy: f64) {
+    v.held = .None
+    v.x -= dx / v.scale()
+    v.z -= dy / v.scale()
+    v.clamp()
+}
+
+/// Lets the zoom glide on for `ms` milliseconds.
+pub fn MapView.step(mut v: MapView, ms: f64) {
+    if v.zoom == v.want && v.held is .None { return }
+    if std.f64.abs(v.want - v.zoom) > v.zoom * 0.001 {
+        v.zoom *= std.f64.exp(std.f64.ln(v.want / v.zoom) * (1.0 - std.f64.exp(-std.num.clamp(ms, 0.0, 100.0) / 60.0)))
+    } else { v.zoom = v.want }
+    if v.held is .Some((x, z, px, py)) {
+        v.x = x - px / v.scale()
+        v.z = z - py / v.scale()
+        if v.zoom == v.want { v.held = .None }
+    }
+    v.clamp()
+}
+
+/// The pixel a block lies at.
+pub fn MapView.spot(v: MapView, x: f64, z: f64) -> (f64, f64) { (v.w / 2.0 + (x - v.x) * v.scale(), v.h / 2.0 + (z - v.z) * v.scale()) }
+
+/// The same, but never nearer to the edge than `rim`, also for a place outside.
+pub fn MapView.edge(v: MapView, x: f64, z: f64, rim: f64) -> (f64, f64) {
+    let (px, py) = v.spot(x, z)
+    (std.f64.max(rim, std.f64.min(px, v.w - rim)), std.f64.max(rim, std.f64.min(py, v.h - rim)))
+}
+
+pub fn MapView.block(v: MapView, px: f64, py: f64) -> (f64, f64) { (v.x + (px - v.w / 2.0) / v.scale(), v.z + (py - v.h / 2.0) / v.scale()) }
+
+/// Close enough for every symbol and name: 1,000 blocks are 45 pixels or more.
+pub fn MapView.near(v: MapView) -> bool { v.scale() * 1000.0 >= 45.0 }
+
+/// The tiles in the window, from the first to before the last, on the finest level worth drawing.
+pub fn MapView.tiles(v: MapView) -> (Tile, Tile) {
+    let level = std.num.clamp(std.f64.floor(-std.f64.ln(v.scale()) / 0.6931471805599453).to_i64(), 0, LAND_TOP)
+    loop {
+        let (x0, z0) = v.tile_at(0.0, 0.0, level)
+        let (x1, z1) = v.tile_at(v.w, v.h, level)
+        if (x1 - x0 + 1) * (z1 - z0 + 1) <= tiles_most || level == LAND_TOP { return (Tile { level: level, x: x0, z: z0 }, Tile { level: level, x: x1 + 1, z: z1 + 1 }) }
+        level += 1
+    }
+}
+
+fn MapView.tile_at(v: MapView, px: f64, py: f64, level: i64) -> (i64, i64) {
+    let (x, z) = v.block(px, py)
+    let last = (nat_edge * 2 >> level) / LAND_TILE - 1
+    let size = (LAND_TILE << level).to_f64()
+    (std.num.clamp(std.f64.floor((x + map_span / 2.0) / size).to_i64(), 0, last), std.num.clamp(std.f64.floor((z + map_span / 2.0) / size).to_i64(), 0, last))
+}
+
+/// The window's pixels a tile covers: left, top and side.
+pub fn MapView.tile_box(v: MapView, t: Tile) -> (f64, f64, f64) {
+    let size = (LAND_TILE << t.level).to_f64()
+    let (x, y) = v.spot(t.x.to_f64() * size - map_span / 2.0, t.z.to_f64() * size - map_span / 2.0)
+    (x, y, size * v.scale())
+}
+
+test "a map zooms to the place under the mouse and never leaves the world" {
+    let v = MapView.new(5000.0, -3000.0)
+    v.resize(300.0, 220.0)
+    // The whole map fits, so there is nowhere to go.
+    assert v.x == 0.0 && v.z == 0.0 && std.f64.abs(v.scale() - 220.0 / 32768.0) < 1.0e-12
+    let (bx, bz) = v.block(200.0, 60.0)
+    v.zoom_at(1.4 * 1.4 * 1.4 * 1.4 * 1.4 * 1.4, 200.0, 60.0)
+    for _ in 0..200 { v.step(16.0) }
+    assert std.f64.abs(v.zoom - 7.529536) < 1.0e-6
+    let (px, py) = v.spot(bx, bz)
+    assert std.f64.abs(px - 200.0) < 0.001 && std.f64.abs(py - 60.0) < 0.001
+    v.drag(-1.0e9, 1.0e9)
+    let (x1, z0) = v.block(300.0, 0.0)
+    assert std.f64.abs(x1 - 16384.0) < 0.01 && std.f64.abs(z0 + 16384.0) < 0.01
+    v.zoom_at(1.0e6, 0.0, 0.0)
+    for _ in 0..300 { v.step(16.0) }
+    assert v.zoom == 81.92
+    v.zoom_all()
+    for _ in 0..300 { v.step(16.0) }
+    assert v.zoom == 1.0 && v.x == 0.0
+    v.center(624.0, -252.0, 6.0)
+    assert v.zoom == 6.0 && v.x == 624.0 && v.near() == (v.scale() * 1000.0 >= 45.0)
+}
+
+test "the tiles of a window cover it, however big it is" {
+    let windows: [(f64, f64, f64); 4] = [(300.0, 220.0, 1.0), (300.0, 220.0, 81.92), (2560.0, 1440.0, 20.0), (92.0, 92.0, 7.0)]
+    for (w, h, zoom) in windows {
+        let v = MapView { w: w, h: h, ..MapView.new(1000.0, 2000.0) }
+        v.zoom = zoom
+        v.clamp()
+        let (from, to) = v.tiles()
+        assert (to.x - from.x) * (to.z - from.z) <= 90 && to.x > from.x && to.z > from.z
+        let (left, top, _side) = v.tile_box(from)
+        let (right, bottom, _last) = v.tile_box(to)
+        let edge = v.spot(-16384.0, -16384.0)
+        let end = v.spot(16384.0, 16384.0)
+        assert left <= std.f64.max(0.0, edge.0) + 0.001 && top <= std.f64.max(0.0, edge.1) + 0.001
+        assert right >= std.f64.min(w, end.0) - 0.001 && bottom >= std.f64.min(h, end.1) - 0.001
+    }
+    let v = MapView.window(0.0, 0.0, 1152.0, 276.0, 170.0)
+    let (x0, _z0) = v.block(0.0, 0.0)
+    assert std.f64.abs(x0 + 576.0) < 0.001
+    // Half a pixel to the left of the edge, and far beyond the corner.
+    assert v.edge(-578.0, 0.0, 4.0) == (4.0, 85.0) && v.edge(9000.0, 9000.0, 4.0) == (272.0, 166.0) && v.edge(0.0, 0.0, 4.0) == v.spot(0.0, 0.0)
+}
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only

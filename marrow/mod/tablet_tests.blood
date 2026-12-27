@@ -1,0 +1,328 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Opens an app of the tablet's home screen by the name under its icon.
+fn tb_app(mut g: Game, player: u32, label: str) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    assert g.use_item(tt_use(player, "tablet")) && gt_seen(g, player).title == "Tablet"
+    let a: i64 = -1
+    for w in gt_seen(g, player).widgets { if w is .Tiles { tiles, .. } { for t in tiles { if t.label == label { a = t.a } } } }
+    assert a >= 0
+    let _ = tt_click(mut g, player, DO_APP, a, 0, "")
+}
+
+fn tb_badge(g: Game, player: u32, label: str) -> u32 {
+    for w in gt_seen(g, player).widgets { if w is .Tiles { tiles, .. } { for t in tiles { if t.label == label { return t.badge } } } }
+    999
+}
+
+fn tb_block(player: u32, id: str, x: i32) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: player, dim: 0, block_hash: content.id_hash("indcomplex", id), x: x, y: 65, z: 1, ..ic_host.event() }
+}
+
+// The game itself hands the recipes out; this is what it reads.
+test "a new player's recipe book opens with the tablet and the market terminal" {
+    provide { std.sys.SystemFs } {
+        let root = if std.sys.Fs.exists("ic/mod/data")? { "ic/mod/data/indcomplex" } else { "../../../ic/mod/data/indcomplex" }
+        let starter = std.sys.Fs.read_text("$root/advancement/recipes/starter.json")?
+        assert starter.contains("\"trigger\":\"minecraft:tick\"")
+        for id in ["tablet", "market_terminal"] {
+            assert starter.contains("\"indcomplex:$id\"")
+            assert std.sys.Fs.read_text("$root/recipe/$id.json")?.contains("\"result\":{\"id\":\"indcomplex:$id\"")
+        }
+    }
+}
+
+test "the tablet opens every app, and the way back leads home" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        assert g.use_item(tt_use(1, "tablet")) && !gt_seen(g, 1).back
+        let n = all_apps(g, 1).len()
+        assert n >= 7 && tb_badge(g, 1, "Guide") == 1
+        for i in 0..n {
+            let _ = tt_click(mut g, 1, DO_APP, i.to_i64(), 0, "")
+            let p = gt_seen(g, 1)
+            assert p.title != "Tablet" && p.title != "nothing" && p.back
+            let _ = tt_click(mut g, 1, ic_ui.VERB_BACK, 0, 0, "")
+            assert gt_seen(g, 1).title == "Tablet" && !gt_seen(g, 1).back
+        }
+        assert tb_badge(g, 1, "Guide") == 0
+        let _ = tt_click(mut g, 1, DO_APP, 9999, 0, "")
+        assert gt_seen(g, 1).title == "Tablet"
+        // From the guide one page deeper and back through both.
+        tb_app(mut g, 1, "Guide")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 1, 0, "")
+        let _ = tt_click(mut g, 1, ic_guide.DO_FIND, 0, 0, "manual lathe")
+        assert gt_seen(g, 1).title == "Guide: Manual Lathe"
+        let i = g.session(1)
+        assert g.apply_action(1, g.sessions[i].rev, ic_ui.Action { screen: g.sessions[i].screen, verb: ic_ui.VERB_CLOSE })
+        assert g.sessions[i].view is .None
+    }
+}
+
+test "a machine that finds no room pays no step and has no owner" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        let stone: u32 = 9
+        marrow.sim_register_block_state(sim, stone, "minecraft:stone", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        let at = tb_block(1, "manual_lathe", 3)
+        for x in -2..3i32 { for z in -2..3i32 { for y in 0..3i32 { ic_host.set_block(at.dim, at.x + x, at.y + y, at.z + z, stone) } } }
+        g.place(at)
+        assert marrow.sim_event_cancelled(sim) && g.work.machines.len() == 0 && g.trade.owned.len() == 0
+        assert tt_money(g, 1) == 1000 && !gt_chat_has(sim, "[Guide] Done")
+        // The next one stands, and is paid as ever.
+        g.place(tb_block(1, "manual_lathe", 30))
+        assert g.work.machines.len() == 1 && tt_money(g, 1) == 1100
+    }
+}
+
+test "steps pay once: placing, carrying and selling are noticed, and a save remembers" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        assert tt_money(g, 1) == 1000
+        g.place(tb_block(1, "manual_lathe", 3))
+        assert tt_money(g, 1) == 1100 && gt_chat_has(sim, "[Guide] Done: Buy and place a manual lathe")
+        g.place(tb_block(1, "manual_mill", 30))
+        assert tt_money(g, 1) == 1100
+        g.trade.give(1, ic_market.Gift { item: "shaft", count: 1, piece: ic_market.Piece {} })
+        for _i in 0..101 { g.tick() }
+        assert tt_money(g, 1) == 1200 && tt_money(g, 2) == 1000
+        g.trade.market.deposit(g.trade.accounts.lookup(1) ?? 0, 5, "Sold 1x Stone", 0, "")
+        for _i in 0..101 { g.tick() }
+        assert tt_money(g, 1) == 1255
+        tb_app(mut g, 1, "Guide")
+        for w in gt_seen(g, 1).widgets { if w is .Bar { value, .. } { assert value == 3 } }
+        let back = Game.new()
+        assert (try area_load(mut back, .Tablet, area_save(g, .Tablet))) is .Ok(_)
+        assert area_save(back, .Tablet) == area_save(g, .Tablet) && back.tablet.state.readers[0].done.len() == 3
+    }
+}
+
+test "the step about property is paid once, also to a partner, and to nobody without land" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..121 { g.tick() }
+        let had = [tt_money(g, 1), tt_money(g, 2)]
+        g.realty.land.deeds.push(ic_site.Deed { id: 900, what: .Lot { key: "x" }, area: ic_site.Area { x0: 900, z0: 900, x1: 910, z1: 910 }, owner: ic_site.Person { key: 77, name: "Ada" },
+            company: "", paid: 0, sign: "", partners: [ic_site.Person { key: g.trade.account(1), name: "P" }], heirs: [], heirs_of: "" })
+        for _i in 0..202 { g.tick() }
+        assert tt_money(g, 1) == had[0] + 200 && tt_money(g, 2) == had[1] && gt_chat_has(sim, "[Guide] Done: Buy a property")
+    }
+}
+
+test "news: a badge until it is read, the story that was clicked, and who reads it" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        let now = g.trade.market.now
+        let first = g.trade.market.news_post(ic_market.NewsDraft { kind: "town", headline: "First story", detail: "It rained." }, now)
+        let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "town", headline: "Second story" }, now)
+        assert g.use_item(tt_use(1, "tablet")) && tb_badge(g, 1, "News") >= 2
+        tb_app(mut g, 1, "News")
+        let _ = tt_click(mut g, 1, DO_STORY, first.to_i64(), 0, "")
+        let found = false
+        for w in gt_seen(g, 1).widgets { if w is .Text { text, .. } && text == "It rained." { found = true } }
+        assert found
+        let _ = tt_click(mut g, 1, ic_ui.VERB_BACK, 0, 0, "")
+        assert tb_badge(g, 1, "News") == 0
+        assert g.use_item(tt_use(2, "tablet")) && tb_badge(g, 2, "News") >= 2
+        // One kind at a time, what is new, and the way to where it was.
+        let news = View { id: 0, ..tablet_app(NEWS) }
+        assert g.open(1, news) && ot_lines(g, 1, DO_STORY).all({ l => l.cells[1] == "" })
+        g.trade.market.news.stories = []
+        let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "town", headline: "Rain" }, now)
+        let crash = g.trade.market.news_post(ic_market.NewsDraft { kind: "traffic", headline: "Crash", flags: 2, x: 100, y: 64, z: 0 }, now)
+        assert g.open(1, news)
+        let page = gt_seen(g, 1)
+        assert page.tabs.len() == 3 && ot_lines(g, 1, DO_STORY).map({ l => "${l.cells[0]} ${l.cells[1]}" }) == ["Crash NEW", "Rain NEW"]
+        assert page.value("Where").starts_with("100, 64, 0  (")
+        let only = page.tabs.find_index({ t => t == g.trade.market.news_kind_label("town") }) ?? 0
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, only.to_i64(), 0, "")
+        assert ot_lines(g, 1, DO_STORY).len() == 1 && gt_seen(g, 1).value("Where") == ""
+        assert tt_click(mut g, 1, DO_POINT, crash.to_i64(), 1, "").starts_with("Waypoint set") && tt_click(mut g, 1, DO_POINT, crash.to_i64(), 0, "") == "Waypoint cleared."
+        assert tt_click(mut g, 1, DO_POINT, 9999, 1, "") == ""
+    }
+}
+
+test "tablet: who is wanted and where, the guide searched from the home screen, and the way to the spawn" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_player_name(sim, 1, "Ada")
+    marrow.sim_set_player_name(sim, 2, "Bob")
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        assert g.use_item(tt_use(1, "tablet")) && tb_badge(g, 1, "Wanted") == 0
+        tb_app(mut g, 1, "Wanted")
+        assert gt_seen(g, 1).value("Your status") == "Clean record"
+        let _ = g.lands.realm.raise_stars(g.trade.account(2), 1, 0)
+        assert g.use_item(tt_use(1, "tablet")) && tb_badge(g, 1, "Wanted") == 1
+        tb_app(mut g, 1, "Wanted")
+        let seen = ot_lines(g, 1, 0)
+        assert seen.len() == 1 && seen[0].cells[0] == "Bob" && seen[0].cells[1] == ic_realm.star_text(1) && (seen[0].cells[2] == "open country" || seen[0].cells[2].ends_with(" territory"))
+        assert g.use_item(tt_use(2, "tablet"))
+        tb_app(mut g, 2, "Wanted")
+        assert gt_seen(g, 2).value("Your status") == ic_realm.star_text(1) && ot_lines(g, 2, 0)[0].cells[0] == "Bob  (you)"
+        assert g.use_item(tt_use(1, "tablet"))
+        let _ = tt_click(mut g, 1, ic_ui.VERB_SEARCH, 0, 0, "manual lathe")
+        assert gt_seen(g, 1).title == "Guide: Manual Lathe"
+        for player in [1u32, 2] { marrow.sim_set_player_vitals(sim, player, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, ..marrow.player_vitals_empty() })) }
+        assert g.use_item(tt_use(1, "tablet")) && tt_click(mut g, 1, DO_TRAVEL, 0, 0, "") == "" && gt_chat_has(sim, "Travelling in 5 s. Stand still...")
+        assert g.use_item(tt_use(2, "tablet")) && tt_click(mut g, 2, DO_TRAVEL, 0, 0, "") != ""
+    }
+}
+
+test "commands: the guide and reports for all, money only for operators, the rest is the game's" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        assert g.command(1, "time set day", 4) is .None && g.command(1, "", 4) is .None && g.command(1, "guides", 4) is .None
+        assert g.command(1, "guide", 0) == .Some("") && gt_seen(g, 1).title == "Guide"
+        assert g.command(1, "guide steel ingot", 0) == .Some("") && gt_seen(g, 1).title == "Guide: Steel Ingot"
+        assert g.command(0, "guide", 4) is .None
+        // Without the rights it is not even ours.
+        assert g.command(1, "indc money give @s 500", 1) is .None && tt_money(g, 1) == 1000
+        // Settings count at once, from a player with the rights and from the console.
+        assert g.command(1, "indc set space.enabled off", 1) is .None && g.cosmos.catalog.rules.open
+        assert g.command(1, "indc set space.enabled off", 2) == .Some("space.enabled is now off.") && !g.cosmos.catalog.rules.open
+        assert g.command(0, "indc set space.enabled default", 4) == .Some("space.enabled is now on.") && g.cosmos.catalog.rules.open
+        assert g.command(0, "indc set", 4) is .Some(areas) && areas.starts_with("Settings for: ") && areas.contains("space")
+        assert g.command(0, "indc set space", 4) is .Some(lines) && lines.contains("\nspace.hourCap = 3000000 (default 3000000, 1000 to 10000000)")
+        assert g.command(0, "indc set space.hourCap 5", 4) == .Some("space.hourCap takes 1000 to 10000000.")
+        assert g.command(1, "indc money give @s 500", 2) is .Some(said) && said.starts_with("Gave $$500") && tt_money(g, 1) == 1500
+        marrow.sim_set_player_name(sim, 1, "Ada")
+        marrow.sim_set_player_name(sim, 2, "Bob")
+        assert g.command(0, "indc money set Ada 70", 4) is .Some(_) && tt_money(g, 2) == 1000
+        assert tt_money(g, 1) == 70
+        for bad in ["indc", "indc money", "indc money give", "indc money give @s", "indc money give @s -5", "indc money give @s x", "indc money take @s 5",
+            "indc money give Nobody 5", "indc rep @s", "indc level", "indc level @s", "indc level @s 1", "indc level @s 6", "indc level @s x", "indc level Nobody 2", "indc open", "indc open Nothing", "indc money give @s 99999999999999999999"] {
+            assert g.command(1, bad, 4) is .Some(why) && why != "" && tt_money(g, 1) == 70
+        }
+        // Counted as delivered; the machine the level also asks for stays to be bought.
+        let key = g.trade.account(1)
+        assert g.command(1, "indc level @s 2", 1) is .None && g.trade.market.fact(key, "money") == 0
+        assert g.command(1, "indc level Ada 2", 2) is .Some(said) && said.contains("Level 2 still needs: A machine of tier 2") && g.trade.market.level(key) == 1
+        assert g.trade.market.fact(key, "money") == 20000 && tt_money(g, 1) == 70 && tt_money(g, 2) == 1000
+        assert g.command(1, "indc open shop floor", 2) == .Some("") && gt_seen(g, 1).title == "Shop floor"
+        assert g.command(1, "bug", 0) is .Some(usage) && usage.contains("/bug the lathe")
+        g.place(tb_block(1, "manual_lathe", 3))
+        marrow.sim_register_block_state(sim, 1, "minecraft:stone", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        ic_host.set_block(0, 0, 65, 4, 1)
+        assert g.command(1, "bug the lathe stopped", 0) == .Some("Saved as report 1. Thanks!")
+        let r = g.tablet.state.reports[0]
+        assert r.text == "the lathe stopped" && r.facts.filter { f => f.starts_with("near: Manual Lathe") }.len() == 1 && r.facts.any({ f => f == "looks at: minecraft:stone at 0 65 4" })
+        // Their own game tells what it had shown them, without what others wrote; a line that repeats counts up.
+        for said in ["No power.", "Sold 3 bolts.", "No power.", "Ready."] { assert marrow.sim_push_client_message(sim, marrow.MSG_KIND_SYSTEM, 0, 0, said) != 0 }
+        assert marrow.sim_push_client_message(sim, marrow.MSG_KIND_CHAT, 1, 2, "<Bob> hello") != 0
+        assert last_said().ends_with("Sold 3 bolts.\nNo power.  (x2)\nReady.\n") && !last_said().contains("hello")
+        // A player who types "list" reports it; an operator reads all of them.
+        assert g.command(2, "bug list", 0) is .Some(own) && own.starts_with("Saved as report 2")
+        assert g.command(1, "bug list", 2) == .Some("") && gt_seen(g, 1).title == "Reports"
+    }
+}
+
+test "a shop computer shows the machines around it, to its owner or whoever has rights on the land" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        g.place(tb_block(1, "manual_lathe", 6))
+        let _ = gt_lathe(mut g, 200, 1)
+        let at = tb_block(1, "shop_computer", 2)
+        g.place(at)
+        assert g.use_block(at) && gt_seen(g, 1).title == "Shop computer" && gt_seen(g, 1).value("Working").contains(" of 1")
+        assert !g.use_block(ic_host.Event { player_id: 2, ..at })
+        // On land it serves whoever has rights there, and nobody else, not even who put it down.
+        let two = ic_site.Person { key: g.trade.account(2), name: "Bob" }
+        g.realty.land.deeds.push(ic_site.Deed { id: 900, what: .Lot { key: "x" }, area: ic_site.Area { x0: -9, z0: -9, x1: 9, z1: 9 }, owner: ic_site.Person { key: 77, name: "Ada" },
+            company: "", paid: 0, sign: "", partners: [two], heirs: [], heirs_of: "" })
+        assert g.use_block(ic_host.Event { player_id: 2, ..at }) && gt_seen(g, 2).title == "Shop computer" && tablet_use(mut g, at) is .None
+        g.realty.land.deeds = []
+        assert g.use_block(at)
+        let back = Game.new()
+        assert (try area_load(mut back, .Tablet, area_save(g, .Tablet))) is .Ok(_) && back.tablet.computers.len() == 1
+        assert !g.break_block(at) && g.tablet.computers.len() == 0
+        for _i in 0..4 { g.tick() }
+        assert g.sessions[g.session(1)].view is .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn tb_look_for_steps(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..STEP_TICKS {
+        g.clock = i
+        tablet_tick(mut g, players)
+    }
+}
+
+test "looking whether steps are done allocates nothing" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        tablet_tick(mut g, [1, 2])
+        for _i in 0..101 { g.tick() }
+        tb_look_for_steps(mut g, [1, 2])
+        assert g.tablet.state.readers.len() == 2
+    }
+}
+
+test "a block that a command places is nobody's: no message, no owner, no paid step" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..20 { g.tick() }
+        let at = tb_block(0, "shop_counter", 2)
+        g.place(at)
+        g.place(tb_block(0, "shop_computer", 5))
+        g.place(tb_block(0, "manual_lathe", 9))
+        assert g.trade.counters.len() == 0 && g.tablet.computers.len() == 0 && g.work.machines.len() == 0
+        assert !gt_chat_has(sim, "Shop counter placed") && !gt_chat_has(sim, "[Guide] Done")
+        assert tt_money(g, 1) == 1000 && tt_money(g, 2) == 1000
+        // Whoever uses it first runs it, without being told that they placed it.
+        assert g.use_block(ic_host.Event { player_id: 1, ..at })
+        assert g.trade.counters.len() == 1 && !gt_chat_has(sim, "Shop counter placed")
+        g.place(tb_block(1, "shop_counter", 3))
+        assert g.trade.counters.len() == 2 && gt_chat_has(sim, "Shop counter placed")
+    }
+}
+
+test "the settings file is written once, read again on demand, and never overwritten when it cannot be read" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        assert g.read_settings() == ""
+        assert ic_host.config_text("settings.json") is .Ok(.Some(first)) && first == ic_core.Settings.new().write()
+        // The owner's own change since then is kept when a command writes the file.
+        assert ic_host.write_config("settings.json", "{ \"space\": { \"hourCap\": 5000, \"mine\": 1 } }") == ""
+        assert g.command(1, "indc set space.offersPerDay 5", 2) == .Some("space.offersPerDay is now 5.")
+        assert g.cosmos.catalog.rules.hour_cap == 5000 && g.cosmos.catalog.rules.jobs_per_day == 5
+        assert ic_host.config_text("settings.json") is .Ok(.Some(second)) && second.contains("\"mine\": 1") && second.contains("\"hourCap\": { \"value\": 5000")
+        assert ic_host.write_config("settings.json", "{ \"space\": { \"enabled\": false } }") == ""
+        assert g.command(0, "indc set reload", 4) == .Some("The settings are read again.") && !g.cosmos.catalog.rules.open && g.cosmos.catalog.rules.jobs_per_day == 3
+        // Marrow refuses to write broken JSON, so an owner's slip of the pen comes from outside.
+        let slip: [u8] = "{ \"space\": "
+        assert marrow.sim_put_file(sim, "settings.json", slip, 1)
+        assert g.command(0, "indc set reload", 4) is .Some(said) && said.contains("cannot be read") && !g.cosmos.catalog.rules.open
+        assert g.command(1, "indc set space.enabled on", 2) is .Some(half) && half.contains("not saved") && g.cosmos.catalog.rules.open
+        assert ic_host.config_text("settings.json") is .Ok(.Some(third)) && third == "{ \"space\": "
+    }
+}

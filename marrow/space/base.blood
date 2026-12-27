@@ -1,0 +1,619 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// A row of `modules.tsv`: where a Moon base may have this module, as offsets from its site.
+pub struct ModuleKind {
+    pub id: str
+    pub name: str
+    pub spots: Vec<(i64, i64)>
+    pub half: i64
+    pub height: i64
+    pub air: bool
+}
+
+@derive(Copy, bind.Pack)
+pub struct Module {
+    /// Row of `modules.tsv`.
+    pub kind: u64
+    pub number: u64
+    /// Builder ticks done, of `MODULE_TICKS`.
+    pub ticks: i64 = 0
+    /// Ticks a jammed robot still stands still.
+    pub stall: i64 = 0
+    /// Steps of it that stand in the world.
+    pub placed: i64 = 0
+}
+
+@derive(bind.Pack)
+pub struct CargoFlight {
+    pub left: i64
+    pub items: Vec<Cargo>
+    /// A government pod is aboard.
+    pub pod: bool
+    pub by: u64
+}
+
+/// A company's base on the Moon and its cargo line.
+@derive(bind.Pack)
+pub struct Base {
+    pub owner: str
+    /// Which of the five sites it has, taken with its first cargo flight.
+    pub slot: Option<u64> = .None
+    /// Ground height, known once a member has been there.
+    pub ground: Option<i64> = .None
+    pub robots: i64 = 0
+    pub crew: i64 = 0
+    /// Ticks of building the crew is still paid for.
+    pub paid: i64 = 0
+    pub hirer: u64 = 0
+    /// Kits there, by row of `modules.tsv`.
+    pub kits: Vec<i64>
+    pub modules: Vec<Module> = []
+    pub manifest: Vec<Cargo> = []
+    pub transit: Option<CargoFlight> = .None
+    pub store: Vec<Cargo> = []
+    /// A cargo flight has landed in the records and waits for somebody to see its ship come down.
+    pub due: bool = false
+    /// The first ship stays; a later one lands beside it, waits and leaves.
+    pub ships: Vec<CargoShip> = []
+}
+
+@derive(Copy, bind.Pack)
+pub struct CargoShip {
+    pub at: Pos
+    pub land: i64
+    pub leave: Option<i64> = .None
+}
+
+const SLOTS: [(i64, i64); 5] = [(0, 0), (300, 0), (-300, 0), (0, 300), (0, -300)]
+const SITE_NORTH: i64 = -18
+pub const STEPS: i64 = 10
+const STEP_TICKS: i64 = 600
+pub const MODULE_TICKS: i64 = 6000
+const JAM_TICKS: i64 = 6000
+const RECOVER_TICKS: i64 = 600
+const FLIGHT_TICKS: i64 = 9600
+const SHIP_FALL: i64 = 300
+const SHIP_WAIT: i64 = 600
+const SHIP_WEST: i64 = -30
+const SHIP_BESIDE: i64 = 14
+const MANIFEST_SLOTS: u64 = 12
+const MAX_HELPERS: i64 = 2
+const CHARTER_FEE: i64 = 25_000
+const OWN_SHIP_FEE: i64 = 8_960
+pub const CREW_WAGE: i64 = 1_500
+const CREW_REWARD: i64 = 50_000
+const CARGO_REWARD: i64 = 25_000
+/// Builders work in pieces of this many ticks.
+pub const BASE_STEP: i64 = 100
+
+pub fn Space.base(mut space: Space, catalog: Catalog, owner: str) -> u64 {
+    for i in 0..space.bases.len() { if space.bases[i].owner == owner { return i } }
+    space.bases.push(Base { owner: owner.clone(), kits: Vec.filled(catalog.modules.len(), 0) })
+    space.bases.len() - 1
+}
+
+pub fn Base.site(base: Base) -> Pos {
+    let slot = SLOTS[base.slot ?? 0]
+    Pos { x: LANDING.x + slot.0, y: base.ground ?? GROUND, z: LANDING.z + slot.1 + SITE_NORTH }
+}
+
+/// The floor's middle of a module.
+pub fn Base.origin(base: Base, kind: ModuleKind, number: u64) -> Pos {
+    let site = base.site()
+    Pos { x: site.x + kind.spots[number].0, y: site.y, z: site.z + kind.spots[number].1 }
+}
+
+pub fn Module.done(module: Module) -> bool { module.ticks >= MODULE_TICKS }
+
+pub fn Base.count(base: Base, kind: u64) -> u64 {
+    let count: u64 = 0
+    for module in base.modules { if module.kind == kind { count += 1 } }
+    count
+}
+
+pub fn Base.has(base: Base, catalog: Catalog, id: str, number: u64) -> bool {
+    for module in base.modules {
+        if module.number == number && module.done() && catalog.modules[module.kind].id == id { return true }
+    }
+    false
+}
+
+/// A finished solar array: without one there is no air.
+pub fn Base.powered(base: Base, catalog: Catalog) -> bool { base.has(catalog, "power", 0) || base.has(catalog, "power", 1) }
+
+/// The base whose site is within 128 blocks.
+pub fn Space.base_near(space: Space, pos: Pos) -> Option<u64> {
+    for i in 0..space.bases.len() {
+        if space.bases[i].slot is .None { continue }
+        let site = space.bases[i].site()
+        if (site.x - pos.x).abs() <= 128 && (site.z - pos.z).abs() <= 128 { return .Some(i) }
+    }
+    .None
+}
+
+// ---- building
+
+pub fn Base.build(mut base: Base, catalog: Catalog, kind: u64) -> str {
+    let number = base.count(kind)
+    let name = catalog.modules[kind].name.clone()
+    if number >= catalog.modules[kind].spots.len() { return catalog.say("module_full", [name]) }
+    if base.kits[kind] < 1 { return catalog.say("module_kit", [name]) }
+    base.kits[kind] -= 1
+    base.modules.push(Module { kind, number })
+    catalog.say("module_queued", [name])
+}
+
+/// Only the last of its kind, and only before any work was done on it.
+pub fn Base.cancel(mut base: Base, catalog: Catalog, index: u64) -> str {
+    if index >= base.modules.len() || index != base.modules.len() - 1 && base.modules[index].kind == base.modules[base.modules.len() - 1].kind {
+        return catalog.say("cancel_last", [])
+    }
+    if base.modules[index].ticks > 0 { return catalog.say("cancel_late", []) }
+    let kind = base.modules[index].kind
+    let number = base.modules[index].number
+    base.kits[kind] += 1
+    base.modules.retain { module => module.kind != kind || module.number != number }
+    catalog.say("cancelled", [])
+}
+
+/// One step of work: every builder does its own module, and each module's robot can jam once, half way.
+pub fn Base.work(mut base: Base, catalog: Catalog, builders: i64) {
+    let left = builders
+    let seed = ic_core.java_hash(base.owner)
+    for module in mut base.modules {
+        if left <= 0 { return }
+        if module.done() { continue }
+        left -= 1
+        if module.stall > 0 {
+            module.stall -= BASE_STEP
+            continue
+        }
+        module.ticks += BASE_STEP
+        if module.ticks != MODULE_TICKS / 2 { continue }
+        let rng = ic_core.Rng.new(seed ^ (ic_core.java_hash(catalog.modules[module.kind].id) * 31 + module.number.to_i64()))
+        if rng.next_int(100) < 15 { module.stall = JAM_TICKS }
+    }
+}
+
+pub fn Base.recover(mut base: Base, catalog: Catalog, index: u64) -> str {
+    if index >= base.modules.len() || base.modules[index].stall <= RECOVER_TICKS { return catalog.say("recover_none", []) }
+    base.modules[index].stall = RECOVER_TICKS
+    catalog.say("recovering", [])
+}
+
+pub fn Base.hire(mut base: Base, catalog: Catalog, player: u64) -> str {
+    if base.crew >= MAX_HELPERS { return catalog.say("crew_full", []) }
+    base.crew += 1
+    base.hirer = player
+    catalog.say("crew_hired", [ic_core.money(CREW_WAGE)])
+}
+
+pub fn Base.let_go(mut base: Base, catalog: Catalog) -> str {
+    if base.crew <= 0 { return catalog.say("crew_none", []) }
+    base.crew -= 1
+    catalog.say("crew_gone", [])
+}
+
+// ---- cargo
+
+pub fn Base.load(mut base: Base, move cargo: Cargo) -> bool {
+    if base.manifest.len() >= MANIFEST_SLOTS { return false }
+    base.manifest.push(move cargo)
+    true
+}
+
+/// An own Argosy that stands ready makes a cargo flight cost its propellant only.
+pub fn Space.cargo_fee(space: Space, owner: str) -> i64 {
+    for rocket in space.rockets {
+        if rocket.kind is .Argosy && rocket.state is .Ready && rocket.owner == owner { return OWN_SHIP_FEE }
+    }
+    CHARTER_FEE
+}
+
+/// Sends the manifest, and the government's pod when that is the owner's job. `fast` halves the time.
+pub fn Space.launch_cargo(mut space: Space, catalog: Catalog, at: u64, player: u64, fast: bool, mut deal: Deal) -> str {
+    let owner = space.bases[at].owner.clone()
+    let pod = false
+    if space.jobs.accepted(owner) is .Some(job) {
+        pod = space.jobs.boards[job.0].offers[job.1].kind == "moon_cargo" && space.jobs.boards[job.0].offers[job.1].state is .Accepted
+    }
+    if space.bases[at].manifest.is_empty() && !pod { return catalog.say("cargo_empty", []) }
+    if space.bases[at].transit.is_some() { return catalog.say("cargo_busy", []) }
+    let slot = space.bases[at].slot ?? space.free_slot()
+    if slot >= SLOTS.len() { return catalog.say("sites_taken", []) }
+    let fee = space.cargo_fee(owner)
+    if !charge(mut deal, fee, catalog.say("cargo_reason", [])) { return catalog.say("cargo_dear", [ic_core.money(fee)]) }
+    if pod { let _ = space.board_cargo(owner) }
+    let left = if fast { FLIGHT_TICKS / 2 } else { FLIGHT_TICKS }
+    let items: Vec<Cargo> = []
+    for cargo in space.bases[at].manifest { items.push(cargo.clone()) }
+    space.bases[at].manifest.clear()
+    space.bases[at].slot = .Some(slot)
+    space.bases[at].transit = .Some(CargoFlight { left, items: move items, pod, by: player })
+    catalog.say("cargo_away", ["${left / 1200}"])
+}
+
+priv fn Space.free_slot(space: Space) -> u64 {
+    for slot in 0..SLOTS.len() {
+        let taken = false
+        for base in space.bases { if base.slot == .Some(slot) { taken = true } }
+        if !taken { return slot }
+    }
+    SLOTS.len()
+}
+
+/// Kits and robots go to work, everything else into the base store.
+priv fn Base.unload(mut base: Base, catalog: Catalog, items: Vec<Cargo>) {
+    for cargo in items {
+        let left = cargo.count
+        for kind in 0..catalog.modules.len() {
+            if cargo.item != "${catalog.modules[kind].id}_kit" { continue }
+            base.kits[kind] += left
+            left = 0
+        }
+        if cargo.item == "lunar_builder_robot" {
+            let joined = std.num.min(left, MAX_HELPERS - base.robots)
+            base.robots += joined
+            left -= joined
+        }
+        if left > 0 { base.store.push(Cargo { item: cargo.item.clone(), count: left, data: cargo.data.clone() }) }
+    }
+}
+
+/// `BASE_STEP` ticks of a base while a member is online. `pay` charges the player who hired the crew.
+pub fn Space.run_base(mut space: Space, catalog: Catalog, at: u64, pay: (u64, i64) -> bool) {
+    if space.bases[at].slot is .None { return }
+    space.fly_cargo(catalog, at)
+    let pending = false
+    for module in space.bases[at].modules { if !module.done() { pending = true } }
+    if !pending { return }
+    let builders = space.bases[at].robots
+    let crew = space.bases[at].crew
+    // a shift is paid in advance, and only when there is work
+    if crew > 0 && space.bases[at].paid <= 0 && pay(space.bases[at].hirer, CREW_WAGE * crew) { space.bases[at].paid = DAY_TICKS }
+    if crew > 0 && space.bases[at].paid > 0 {
+        space.bases[at].paid -= BASE_STEP
+        builders += crew
+    }
+    space.bases[at].work(catalog, builders)
+}
+
+priv fn Space.fly_cargo(mut space: Space, catalog: Catalog, at: u64) {
+    let .Some(flight) = space.bases[at].transit else { return }
+    let left = flight.left - BASE_STEP
+    let pod = flight.pod
+    let by = flight.by
+    if left > 0 {
+        space.bases[at].transit = .Some(CargoFlight { left, items: flight.items.clone(), pod, by })
+        return
+    }
+    let items = flight.items.clone()
+    space.bases[at].transit = .None
+    space.bases[at].unload(catalog, items)
+    let owner = space.bases[at].owner.clone()
+    space.bases[at].due = true
+    if pod { let _ = space.finish_job(catalog, owner, "moon_cargo") }
+    space.first_by(catalog, owner, by, "moon_cargo", CARGO_REWARD)
+    space.notices.push(.Landed(owner.clone()))
+    space.notices.push(.Tell(owner, catalog.say("cargo_landed", [])))
+}
+
+/// Where a ship that is due comes down, the height left to find; `.None` when none is due or both places are taken.
+pub fn Base.dock_spot(mut base: Base, now: i64) -> Option<Pos> {
+    base.ships.retain { ship => if ship.leave is .Some(leave) { now < leave } else { true } }
+    if !base.due || base.ships.len() > 1 { return .None }
+    let site = base.site()
+    .Some(Pos { x: site.x + SHIP_WEST, y: site.y, z: site.z + (if base.ships.is_empty() { 0 } else { SHIP_BESIDE }) })
+}
+
+pub fn Base.dock(mut base: Base, now: i64, at: Pos) {
+    base.due = false
+    let leave: Option<i64> = if base.ships.is_empty() { .None } else { .Some(now + 2 * SHIP_FALL + SHIP_WAIT) }
+    base.ships.push(CargoShip { at, land: now + SHIP_FALL, leave })
+}
+
+/// Blocks above its landing place, and whether its engines burn.
+pub fn CargoShip.up(ship: CargoShip, now: i64) -> (f64, bool) {
+    let fall = std.num.max(0, ship.land - now).to_f64() / SHIP_FALL.to_f64()
+    let gone = if ship.leave is .Some(leave) { std.num.max(0, now - (leave - SHIP_FALL)) } else { 0 }
+    let rise = gone.to_f64() / SHIP_FALL.to_f64()
+    (90.0 * (fall * fall + rise * rise), fall + rise > 0.0)
+}
+
+// ---- what stands on the Moon
+
+pub struct ModulePiece {
+    pub pos: Pos
+    pub block: str
+}
+
+/// The blocks of a module around its floor's middle, from the floor up: builders put them there in this order.
+pub fn ModuleKind.pieces(kind: ModuleKind, origin: Pos) -> Vec<ModulePiece> {
+    let out: Vec<ModulePiece> = []
+    let h = kind.half
+    for y in 0..=kind.height {
+        for x in -h..=h {
+            for z in -h..=h {
+                let block = match kind.id {
+                    "power" => power_block(x, y, z),
+                    "pad" => pad_block(x, y, z),
+                    "garage" => garage_block(x, y, z),
+                    _ => room_block(kind, x, y, z),
+                }
+                if block != "" { out.push(ModulePiece { pos: Pos { x: origin.x + x, y: origin.y + y, z: origin.z + z }, block }) }
+            }
+        }
+    }
+    out
+}
+
+priv fn power_block(x: i64, y: i64, z: i64) -> str {
+    if y == 0 { return "moon_pad" }
+    if y == 1 { return if x % 3 == 0 && z % 3 == 0 { "moon_hull" } else { "" } }
+    // three rows of panels, two blocks deep, on their posts
+    if z >= -4 && z <= 3 && (z + 4) % 3 != 2 { "moon_solar" } else { "" }
+}
+
+priv fn pad_block(x: i64, y: i64, z: i64) -> str {
+    if y == 1 { return if x.abs() == 6 && z.abs() == 6 { "moon_lamp" } else { "" } }
+    let r = x * x + z * z
+    let ring = r >= 16 && r <= 24
+    if ring || x == 0 && z.abs() <= 2 || z == 0 && x.abs() <= 2 { "moon_hull" } else { "moon_pad" }
+}
+
+priv fn garage_block(x: i64, y: i64, z: i64) -> str {
+    if y == 0 { return "moon_pad" }
+    if y == 4 { return if x % 3 == 0 && z % 3 == 0 { "moon_lamp" } else { "moon_hull" } }
+    if x.abs() == 4 && (z == 0 || z.abs() == 4) { return "moon_hull" }
+    if y != 1 { return "" }
+    if x == -3 && z == -3 { return "moon_console" }
+    if x.abs() == 3 && z == -3 { return "moon_fitting[kind=locker]" }
+    if x.abs() == 3 && z == -2 { "moon_fitting[kind=table]" } else { "" }
+}
+
+/// Habitat and greenhouse: a sealed room with windows, lamps in the roof and a doorway to the south.
+priv fn room_block(kind: ModuleKind, x: i64, y: i64, z: i64) -> str {
+    let h = kind.half
+    let green = kind.id == "greenhouse"
+    let side = x.abs() == h
+    let end = z.abs() == h
+    if y == 0 {
+        if !green || side || x == 0 || z < -3 || z > 2 { return "moon_hull" }
+        return if x.abs() == 2 { "water" } else { "farmland[moisture=7]" }
+    }
+    if y == kind.height {
+        if x.abs() == 2 && z.abs() == 2 { return "moon_lamp" }
+        return if green && x.abs() <= 2 && z.abs() <= 2 { "moon_hull_window" } else { "moon_hull" }
+    }
+    if side || end {
+        if z == h && x == 0 && y <= 2 { return "moon_airlock" }
+        let along = if side { z } else { x }
+        let window = (y == 2 || green && y > 1) && !(side && end) && along.abs() <= 2 && !(z == h && x.abs() <= 1)
+        return if window { "moon_hull_window" } else { "moon_hull" }
+    }
+    if y == 1 { furniture(green, x, z) } else { "" }
+}
+
+/// Along the walls; the way from the airlock to the console stays clear.
+priv fn furniture(green: bool, x: i64, z: i64) -> str {
+    if x == 0 && z == -3 { return "moon_console" }
+    if green {
+        if x.abs() == 3 && z == 3 { return "moon_fitting[kind=locker]" }
+        return if x == -2 && z == -3 { "moon_fitting[kind=table]" } else { "" }
+    }
+    if x == -3 && (z == -2 || z == 0 || z == 1) { return "moon_fitting[kind=bunk]" }
+    if x == 3 && (z == -2 || z == -1) || x == -3 && z == -3 { return "moon_fitting[kind=locker]" }
+    if x == 2 && z == 1 { "moon_fitting[kind=table]" } else { "" }
+}
+
+/// How many pieces of a module stand after so many of its ten steps.
+pub fn steps_built(module: Module) -> i64 { if module.done() { STEPS } else { module.ticks / STEP_TICKS } }
+
+/// The two tubes of a base: the doorways they join, west then east, once both modules are finished.
+pub fn Base.tubes(base: Base, catalog: Catalog) -> Vec<(Pos, Pos)> {
+    let out: Vec<(Pos, Pos)> = []
+    if base.ground is .None { return out }
+    let hab = catalog.modules[0]
+    let from = base.origin(hab, 0)
+    if base.has(catalog, "hab", 0) && base.has(catalog, "hab", 1) {
+        out.push((Pos { x: from.x + 4, ..from }, Pos { x: base.origin(hab, 1).x - 4, ..from }))
+    }
+    if base.has(catalog, "greenhouse", 0) && base.has(catalog, "hab", 0) {
+        for kind in catalog.modules {
+            if kind.id != "greenhouse" { continue }
+            out.push((Pos { x: base.origin(kind, 0).x + 4, ..from }, Pos { x: from.x - 4, ..from }))
+        }
+    }
+    out
+}
+
+/// A piece of a tube, `along` blocks from the west doorway; "" is the way through.
+pub fn tube_block(along: i64, side: i64, up: i64) -> str {
+    if side == 0 && (up == 1 || up == 2) { return "" }
+    if side != 0 && up == 2 { return "moon_hull_window" }
+    if side == 0 && up == 3 && along == 2 { "moon_lamp" } else { "moon_hull" }
+}
+
+// ---- air
+
+pub const AIR_MAX: i64 = 12_000
+pub const AIR_BARE: i64 = 300
+const NO_SUIT: i64 = 300
+
+/// Ticks of air in the suit, and ticks left without one.
+@derive(Copy, Eq)
+pub struct Air {
+    pub left: i64 = AIR_MAX
+    pub bare: i64 = AIR_BARE
+}
+
+/// Where a second's breath comes from: a powered room or rover, which fills the suit, the suit, a suit on a second that
+/// research saves, or nothing at all.
+@derive(Copy, Eq)
+pub enum Breath { Room, Suit, Saved, Bare }
+
+/// One second on the Moon. Gives the line to show; the player must be rescued once `Air.out` says so.
+pub fn Air.step(mut air: Air, catalog: Catalog, breath: Breath) -> str {
+    if breath is .Bare {
+        air.bare -= 20
+        return if air.bare == NO_SUIT - 20 { catalog.say("no_suit", ["${NO_SUIT / 20}"]) } else { "" }
+    }
+    air.bare = NO_SUIT
+    if breath is .Room { air.left = std.num.min(AIR_MAX, air.left + AIR_MAX / 10) }
+    if !(breath is .Suit) { return "" }
+    air.left -= 20
+    if air.left == 2400 || air.left == 600 { catalog.say("air_left", ["${air.left / 20}"]) } else { "" }
+}
+
+pub fn Air.out(air: Air) -> bool { air.left <= 0 || air.bare <= 0 }
+
+/// Inside a finished, pressurised module of a powered base, or in one of its tubes.
+pub fn Space.breathable(space: Space, catalog: Catalog, pos: Pos) -> bool {
+    for base in space.bases {
+        if base.ground is .None || !within(base.site(), pos, 0, 64) || !base.powered(catalog) { continue }
+        for module in base.modules {
+            let kind = catalog.modules[module.kind]
+            if !kind.air || !module.done() { continue }
+            let at = base.origin(kind, module.number)
+            let inner = kind.half - 1
+            let up = pos.y - at.y
+            if (pos.x - at.x).abs() <= inner && (pos.z - at.z).abs() <= inner && up >= 1 && up < kind.height { return true }
+        }
+        for tube in base.tubes(catalog) {
+            let up = pos.y - tube.0.y
+            if pos.z == tube.0.z && pos.x >= tube.0.x && pos.x <= tube.1.x && up >= 1 && up <= 2 { return true }
+        }
+    }
+    false
+}
+
+/// In a finished garage of a base with power, where a rover's battery fills.
+pub fn Space.in_garage(space: Space, catalog: Catalog, pos: Pos) -> bool {
+    for base in space.bases {
+        if base.ground is .None || !base.powered(catalog) { continue }
+        for module in base.modules {
+            let kind = catalog.modules[module.kind]
+            if kind.id != "garage" || !module.done() { continue }
+            let at = base.origin(kind, module.number)
+            if (pos.x - at.x).abs() <= kind.half && (pos.z - at.z).abs() <= kind.half && pos.y >= at.y && pos.y <= at.y + kind.height { return true }
+        }
+    }
+    false
+}
+
+/// Where a player who blacked out wakes up: in the first habitat of a powered base of theirs, else at home.
+pub fn Space.shelter(space: Space, catalog: Catalog, member: (str) -> bool) -> Option<Pos> {
+    for base in space.bases {
+        if base.ground is .None || !base.powered(catalog) || !member(base.owner) { continue }
+        for module in base.modules {
+            if catalog.modules[module.kind].id != "hab" || !module.done() { continue }
+            return .Some(above(base.origin(catalog.modules[module.kind], module.number), 1))
+        }
+    }
+    .None
+}
+
+// ---- ice and samples
+
+const ICE_PER_OXYGEN: i64 = 4
+const PLANT_TICKS: i64 = 600
+const ICE_MOST: i64 = 256
+const LAB_TICKS: i64 = 6000
+
+/// An oxygen plant: ice waiting, oxygen made, and since when the running load cooks.
+@derive(Copy, bind.Pack)
+pub struct Plant {
+    pub place: World
+    pub pos: Pos
+    pub ice: i64 = 0
+    pub oxygen: i64 = 0
+    pub since: i64 = 0
+}
+
+/// Turns ice into oxygen for the time that has passed; without power the clock waits.
+pub fn Plant.cook(mut plant: Plant, now: i64, power: bool) {
+    if !power || plant.ice < ICE_PER_OXYGEN || plant.since == 0 {
+        plant.since = now
+        return
+    }
+    let made = std.num.min(plant.ice / ICE_PER_OXYGEN, (now - plant.since) / PLANT_TICKS)
+    if made <= 0 { return }
+    plant.ice -= made * ICE_PER_OXYGEN
+    plant.oxygen += made
+    plant.since += made * PLANT_TICKS
+}
+
+/// A click on a plant: cooks, takes the held ice and hands out the oxygen.
+pub fn Plant.use(mut plant: Plant, catalog: Catalog, now: i64, power: bool, mut deal: Deal) -> str {
+    plant.cook(now, power)
+    plant.ice += deal.take("lunar_ice", ICE_MOST - plant.ice)
+    let oxygen = plant.oxygen
+    plant.oxygen = 0
+    if oxygen > 0 { deal.back.push(Part { item: "liquid_oxygen", count: oxygen, grade: .None, bought: false }) }
+    let took = if oxygen > 0 { catalog.say("plant_took", ["$oxygen"]) } else { "" }
+    let waits = if power { "" } else { catalog.say("plant_power", []) }
+    catalog.say("plant", [took, "${plant.ice}", "$ICE_PER_OXYGEN", "${PLANT_TICKS / 20}", waits])
+}
+
+pub fn Space.use_plant(mut space: Space, catalog: Catalog, place: World, pos: Pos, power: bool, mut deal: Deal) -> str {
+    let known = false
+    for plant in space.plants { if plant.pos == pos && plant.place == place { known = true } }
+    if !known { space.plants.push(Plant { place, pos }) }
+    for plant in mut space.plants {
+        if plant.pos == pos && plant.place == place { return plant.use(catalog, deal.now, power, mut deal) }
+    }
+    ""
+}
+
+/// Forgets what stood there, and gives what was in it.
+pub fn Space.remove_site(mut space: Space, place: World, pos: Pos, now: i64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for plant in space.plants {
+        if plant.pos != pos || plant.place != place { continue }
+        out.push(Part { item: "lunar_ice", count: plant.ice, grade: .None, bought: false })
+        out.push(Part { item: "liquid_oxygen", count: plant.oxygen, grade: .None, bought: false })
+    }
+    for lab in space.labs {
+        if lab.pos != pos || lab.place != place { continue }
+        out.push(Part { item: if now >= lab.done_at { "sample_report" } else { "lunar_sample" }, count: 1, grade: .None, bought: false })
+    }
+    space.plants.retain { plant => plant.pos != pos || plant.place != place }
+    space.labs.retain { lab => lab.pos != pos || lab.place != place }
+    space.marks.retain { mark => mark.pos != pos || mark.place != place }
+    out
+}
+
+/// A lab with a sample in it.
+@derive(Copy, bind.Pack)
+pub struct Analysis {
+    pub place: World
+    pub pos: Pos
+    pub player: u64
+    pub done_at: i64
+}
+
+/// A click on a lab: one analysis at a time for each player.
+pub fn Space.use_lab(mut space: Space, catalog: Catalog, place: World, pos: Pos, player: u64, mut deal: Deal) -> str {
+    for lab in space.labs {
+        if lab.pos != pos || lab.place != place { continue }
+        if lab.done_at > deal.now { return catalog.say("lab_running", ["${(lab.done_at - deal.now + 1199) / 1200}"]) }
+        space.labs.retain { other => other.pos != pos || other.place != place }
+        deal.back.push(Part { item: "sample_report", count: 1, grade: .None, bought: false })
+        return catalog.say("lab_report", [])
+    }
+    if have(deal.stock, "lunar_sample") == 0 { return catalog.say("lab_empty", []) }
+    for lab in space.labs {
+        if lab.player == player && lab.done_at > deal.now { return catalog.say("lab_busy", []) }
+    }
+    let _ = deal.take("lunar_sample", 1)
+    space.labs.push(Analysis { place, pos, player, done_at: deal.now + LAB_TICKS })
+    catalog.say("lab_started", ["${LAB_TICKS / 1200}"])
+}
+
+/// One sample from each chunk of Moon ground, once.
+pub fn Space.take_sample(mut space: Space, pos: Pos) -> bool {
+    let chunk = Pos { x: pos.x >> 4, y: 0, z: pos.z >> 4 }
+    if space.sampled.contains(chunk) { return false }
+    space.sampled.push(chunk)
+    true
+}

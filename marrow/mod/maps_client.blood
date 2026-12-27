@@ -1,0 +1,487 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The maps a player sees: the world map (J, and an app of the tablet), the pieces of land on other pages, and the mini map.
+// All of them draw from one picture; see ic_site's maps_land for how the land gets into it.
+
+pub const CH_MAP: str = "indcomplex:map"
+const MAP_KEY: str = "indcomplex:world_map"
+const PICTURE_W: i64 = 2048
+const PICTURE_H: i64 = 1024
+/// How much land is painted in a tick, in lines of the finest tile.
+const PAINT_TICK: i64 = 384
+const SAID_SECONDS: f64 = 8.0
+/// The page beside the map is made anew this often, for the distances on it.
+const SIDE_TICKS: u64 = 10
+const GOLD: u32 = 0xFBBF24FF
+
+pub struct MapsView {
+    land: ic_site.LandMap
+    /// This world is made from the nation map, as the server says.
+    nations: bool
+    /// The places of that map that stand here otherwise, and how often that changed.
+    pub copies: Vec<ic_site.Twin>
+    pub copied: u64
+    loaded: bool
+    names: Vec<str>
+    picture: u32
+    broken: bool
+    due: i64
+    pub book: ic_site.MapBook
+    view: ic_site.MapView
+    side: ic_ui.Screen
+    side_for: (u64, u64)
+    /// The names on the map, and the view and marks they were placed for.
+    placed: Vec<ic_site.Placed>
+    placed_for: (u64, (f64, f64), (f64, f64))
+    /// Where the mouse was when it last moved the map, and how far it has come.
+    grip: Option<(f64, f64, f64)>
+    /// The map of the page that is open, when it can be moved by hand.
+    roam: ic_site.Roaming
+    open: bool
+    /// The layers the server was last asked for, and what else it is to hear.
+    asked: u32
+    ask: Option<ic_site.MapAsk>
+    /// The player has a GPS satellite, and what is nearest to them.
+    sat: Option<Option<ic_site.Goal>>
+    said: str
+    said_until: f64
+    parts: ic_ui.Parts
+    last: f64
+    ticks: u64
+    pub mini: MiniMap
+    pub clock: ClockView
+}
+
+pub fn MapsView.new() -> MapsView {
+    MapsView { land: ic_site.LandMap.new(ic_site.NatMap.none()), nations: false, copies: [], copied: 0, loaded: false, names: [], picture: 0, broken: false, due: 0, book: ic_site.MapBook.new(),
+        view: ic_site.MapView.new(0.0, 0.0), side: ic_ui.Screen.new(), side_for: (0, 0), placed: [], placed_for: (0, (0.0, 0.0), (0.0, 0.0)), grip: .None, roam: ic_site.Roaming.new((0, 0), ic_site.MapView.new(0.0, 0.0)), open: false, asked: 0, ask: .None,
+        sat: .None, said: "", said_until: 0.0, parts: ic_ui.Parts.new(), last: 0.0, ticks: 0, mini: MiniMap.new(), clock: ClockView.new() }
+}
+
+/// One packet of the server's.
+pub fn MapsView.hear(mut m: MapsView, packet: [u8], now: f64) {
+    let .Some(raw) = m.parts.take(packet) else { return }
+    match ic_site.unpack_tell(raw) {
+        .Some(.Marks { layer, marks }) => {
+            let all = marks.clone()
+            if layer == .Places { m.land.map.places(mut all) }
+            m.book.hear(layer, all)
+        },
+        .Some(.Said { text }) => if !m.open { m.mini.say(text, now) } else {
+            m.said = text.clone()
+            m.said_until = now + SAID_SECONDS
+        },
+        .Some(.Near { nations, pins }) => {
+            m.nations = nations
+            m.mini.pins = pins.clone()
+        },
+        .Some(.Hello) => {
+            m.book.forget()
+            m.loaded = false
+            m.copies = []
+            m.copied += 1
+            m.sat = .None
+        },
+        .Some(.Copies { twins }) => {
+            m.copies = twins.clone()
+            m.copied += 1
+        },
+        .Some(.Head { to }) => m.book.head_for(to.clone()),
+        .Some(.Ways { ways }) => { m.book.ways = ways.clone() },
+        .Some(.Sat { near }) => { m.sat = .Some(near.clone()) },
+        .None => {},
+    }
+}
+
+/// Everything about the maps that is not drawing; gives what the server is to be told.
+pub fn MapsView.tick(mut m: MapsView, busy: bool, now: f64) -> Option<ic_site.MapAsk> needs { marrow.Core, marrow.Assets, marrow.Save, marrow.Input, marrow.Ui, marrow.WorldRead } {
+    m.ticks += 1
+    if m.ticks == 1 {
+        m.book.choose(ic_host.setting("map_layers", ""))
+        m.mini.on = ic_host.setting("minimap", "true") == "true"
+        m.mini.zoom = std.num.min(std.num.parse_u64(ic_host.setting("minimap_zoom", "0")) ?? 0, 2)
+    }
+    if m.nations && !m.loaded {
+        m.loaded = true
+        if read_asset_file(MAP_FILE) is .Some(data) { m.land = ic_site.LandMap.new(ic_site.NatMap.load(move data)) }
+        let table = ic_core.Table.parse(realm_table("realm/nations.tsv"))
+        m.names.clear()
+        for id in m.land.map.nations { m.names.push(match table.row(id) { .Some(r) => table.text(r, table.col("name")).to_owned(), .None => id.clone() }) }
+        m.book.hear(.Towns, m.land.map.towns(m.names))
+    }
+    let said = m.clock.tick(m.ticks == 1, busy)
+    if said != "" { m.mini.say(said, now) }
+    let typing = marrow.Ui.menu_screen_info() is .Some(s) && marrow.menu_screen_text_focused(s)
+    if ic_host.key_pressed(ITEM_KEY) && !typing { if ic_host.item_under_mouse("indcomplex") is .Some(item) { return .Some(.Item { item: item }) } }
+    m.due = if m.nations { PAINT_TICK } else { 1 }
+    m.mini.tick(m.land.map, m.nations, busy, now)
+    if m.mini.on_earth {
+        if ic_host.my_place() is .Some((x, _y, z, _yaw)) { if m.book.arrive(x, z) is .Some(name) { m.mini.say("You have arrived: $name", now) } }
+    }
+    if m.open && m.book.on != m.asked {
+        let fresh = m.asked == 0
+        m.asked = m.book.on
+        ic_host.set_setting("map_layers", m.book.choice())
+        return .Some(.Look { fresh: fresh, layers: m.book.on })
+    }
+    if !m.open { m.asked = 0 }
+    if m.ask is .Some(_) { return std.mem.replace(mut m.ask, .None) }
+    if !busy && ic_host.key_pressed(MAP_KEY) { .Some(.Open) } else { .None }
+}
+
+/// Puts a bit of land into the picture, if a tick has gone by.
+pub fn MapsView.paint(mut m: MapsView) needs { marrow.Core, marrow.Gpu } {
+    if m.due <= 0 || m.broken { return }
+    let work = m.due
+    m.due = 0
+    if m.picture == 0 {
+        m.picture = ic_host.picture_new(PICTURE_W.to_u32(), PICTURE_H.to_u32())
+        m.broken = m.picture == 0 || !m.put_tile(ic_site.LAND_SLOTS, ic_site.symbol_sheet())
+        if m.broken { ic_host.warn("the maps cannot be drawn: the game has no room for their picture") }
+        return
+    }
+    if m.mini.fresh {
+        m.mini.fresh = false
+        let (x, y) = tile_corner(ic_site.LAND_SLOTS + 1)
+        let _ = ic_host.picture_write(m.picture, x.to_u32(), y.to_u32(), MINI_SIDE.to_u32(), MINI_SIDE.to_u32(), m.mini.pixels)
+    }
+    if !m.nations { return }
+    while m.land.paint(mut work) is .Some(slot) { let _ = m.put_tile(slot, m.land.pixels) }
+}
+
+fn tile_corner(slot: u64) -> (i64, i64) {
+    let at = slot.to_i64()
+    let across = ic_site.LAND_ACROSS.to_i64()
+    (at % across * ic_site.LAND_TILE, at / across * ic_site.LAND_TILE)
+}
+
+fn MapsView.put_tile(m: MapsView, slot: u64, pixels: Vec<u8>) -> bool needs { marrow.Gpu } {
+    let (x, y) = tile_corner(slot)
+    ic_host.picture_write(m.picture, x.to_u32(), y.to_u32(), ic_site.LAND_TILE.to_u32(), ic_site.LAND_TILE.to_u32(), pixels)
+}
+
+// ---- drawing ----
+
+/// The lines at the top of the screen that say where to go.
+pub fn MapsView.draw_ways(m: MapsView) needs { marrow.Ui, marrow.WorldRead } {
+    if !m.mini.on_earth || m.picture == 0 || ic_host.display_off() { return }
+    let .Some((x, _y, z, yaw)) = ic_host.my_place() else { return }
+    let top: f32 = 4.0
+    if m.book.goal is .Some(g) { m.draw_way_line(g, x, z, yaw, mut top) }
+    if m.book.arrows { for g in m.book.ways { m.draw_way_line(g, x, z, yaw, mut top) } }
+}
+
+/// What a GPS satellite shows its owner, under the mini map.
+pub fn MapsView.draw_sat(m: MapsView) needs { marrow.Ui, marrow.WorldRead } {
+    let .Some(near) = m.sat else { return }
+    let .Some((x, y, z, yaw)) = ic_host.my_place() else { return }
+    if ic_host.display_off() { return }
+    let lines = ic_site.sat_lines(if m.mini.on_earth { near } else { .None }, (x, y, z), yaw.to_f64())
+    let wide: f32 = 150.0
+    for l in lines { wide = std.f32.max(wide, ic_host.measure(l) + 8.0) }
+    let top: f32 = if m.mini.shown { MINI_WINDOW.to_f32() + 21.0 } else { 3.0 }
+    ic_host.fill(ic_host.box(3.0, top, wide, 17.0 + lines.len().to_f32() * 11.0), 0x00000099)
+    ic_host.fill(ic_host.box(3.0, top, 2.0, 17.0 + lines.len().to_f32() * 11.0), 0x38C06AFF)
+    ic_host.glyph("", "SAT-GPS", 8.0, top + 3.0, 0x38C06AFF)
+    for i in 0..lines.len() { ic_host.glyph("", lines[i], 8.0, top + 14.0 + i.to_f32() * 11.0, if i == 0 { WHITE } else if i == 1 { 0xCCCCCCFF } else { 0xFFD060FF }) }
+}
+
+fn MapsView.draw_way_line(m: MapsView, g: ic_site.Goal, x: f64, z: f64, yaw: f32, mut top: f32) needs { marrow.Ui } {
+    let (text, turn) = g.line(x, z, yaw.to_f64())
+    let room: f32 = if turn is .Some(_) { 14.0 } else { 0.0 }
+    let wide = ic_host.measure(text) + 12.0 + room
+    let left = std.f32.floor((ic_host.viewport().0 - wide) / 2.0)
+    ic_host.fill(ic_host.box(left, top, wide, 14.0), 0x141922C0)
+    // Up is north for the arrow, which is where a yaw of 180 looks.
+    if turn is .Some(t) { m.draw_arrow((t + 180.0).to_f32(), g.ink << 8 | 255, left.to_f64() + 10.0, top.to_f64() + 7.0) }
+    ic_host.glyph("", text, left + 6.0 + room, top + 3.0, g.ink << 8 | 255)
+    top += 16.0
+}
+
+/// Draws a piece of a tile, in pixels of the picture. Half a pixel stays off at the edges, where the next tile would shine in.
+fn MapsView.piece(m: MapsView, slot: u64, x: f64, y: f64, w: f64, h: f64, to: ic_host.Box, tint: u32) needs { marrow.Ui } {
+    let (left, top) = tile_corner(slot)
+    let (u, v) = (left.to_f64() + x, top.to_f64() + y)
+    let (pw, ph) = (PICTURE_W.to_f64(), PICTURE_H.to_f64())
+    ic_host.picture_draw(m.picture, to, (((u + 0.5) / pw).to_f32(), ((v + 0.5) / ph).to_f32(), ((u + w - 0.5) / pw).to_f32(), ((v + h - 0.5) / ph).to_f32()), tint)
+}
+
+/// The land of a view whose window has its corner at x, y. The caller has set the clip.
+fn MapsView.draw_land(mut m: MapsView, v: ic_site.MapView, x: f64, y: f64) needs { marrow.Ui } {
+    if m.picture == 0 || !m.nations { return }
+    let side = ic_site.LAND_TILE.to_f64()
+    let (from, to) = v.tiles()
+    for z in from.z..to.z {
+        for tx in from.x..to.x {
+            let t = ic_site.Tile { level: from.level, x: tx, z: z }
+            let (left, top, long) = v.tile_box(t)
+            let box = ic_host.box((x + left).to_f32(), (y + top).to_f32(), long.to_f32(), long.to_f32())
+            if m.land.find(t) is .Some(slot) {
+                m.piece(slot, 0.0, 0.0, side, side, box, WHITE)
+                continue
+            }
+            // Until it is painted, the same land from a coarser tile.
+            for up in 1..ic_site.LAND_TOP - t.level + 1 {
+                let .Some(slot) = m.land.have(ic_site.Tile { level: t.level + up, x: tx >> up, z: z >> up }) else { continue }
+                let part = side / (1i64 << up).to_f64()
+                let last = (1i64 << up) - 1
+                m.piece(slot, (tx & last).to_f64() * part, (z & last).to_f64() * part, part, part, box, WHITE)
+                break
+            }
+        }
+    }
+}
+
+fn MapsView.draw_icon(m: MapsView, icon: ic_ui.Icon, ink: u32, x: f64, y: f64) needs { marrow.Ui } {
+    let (left, top, w, h) = ic_site.icon_spot(icon)
+    let to = ic_host.box((std.f64.floor(x + 0.5) - 4.0).to_f32(), (std.f64.floor(y + 0.5) - 4.0).to_f32(), 9.0, 9.0)
+    m.piece(ic_site.LAND_SLOTS, left.to_f64(), top.to_f64(), w.to_f64(), h.to_f64(), to, ink << 8 | 255)
+}
+
+/// The arrow for a player who looks along `yaw`.
+fn MapsView.draw_arrow(m: MapsView, yaw: f32, ink: u32, x: f64, y: f64) needs { marrow.Ui } {
+    let (left, top, w, h) = ic_site.arrow_spot(yaw.to_f64())
+    m.piece(ic_site.LAND_SLOTS, left.to_f64(), top.to_f64(), w.to_f64(), h.to_f64(), ic_host.box(x.to_f32() - 5.5, y.to_f32() - 5.5, 11.0, 11.0), ink)
+}
+
+/// The names of what is on the map, placed anew only when the map moved or changed. `x`, `y` is the window's corner.
+fn MapsView.draw_names(mut m: MapsView, v: ic_site.MapView, x: f64, y: f64, towns_only: bool) needs { marrow.Ui } {
+    let now = (m.book.count, (v.x, v.z), (v.scale(), v.w))
+    if m.placed_for != now {
+        m.placed_for = now
+        let names = m.book.names(v, towns_only)
+        for n in mut names {
+            let lines = ic_site.name_lines(n.lines[0], ic_host.measure(n.lines[0]).to_f64())
+            let wide: f64 = 0.0
+            for line in lines { wide = std.f64.max(wide, ic_host.measure(line).to_f64()) }
+            n.wide = wide
+            n.lines = lines
+        }
+        m.placed = ic_site.place_names(names, v.w, v.h)
+    }
+    for p in m.placed {
+        for i in 0..p.lines.len() { ic_host.glyph("", p.lines[i], (x + p.x).to_f32(), (y + p.y).to_f32() + i.to_f32() * 9.0, if p.rank == 0 { GOLD } else { WHITE }) }
+    }
+}
+
+/// A straight line as short level pieces, only where it crosses the window `b`.
+fn draw_way(b: ic_host.Box, x0: f64, y0: f64, x1: f64, y1: f64, thick: f32, color: u32) needs { marrow.Ui } {
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let long = std.f64.max(std.f64.abs(dx), std.f64.abs(dy))
+    if long < 0.5 { return }
+    // The part of the line between the window's edges, as shares of its length.
+    let (from, to): (f64, f64) = (0.0, 1.0)
+    let sides: [(f64, f64, f64, f32); 2] = [(x0, dx, b.x.to_f64(), b.w), (y0, dy, b.y.to_f64(), b.h)]
+    for (at, step, low, size) in sides {
+        let high = low + size.to_f64()
+        if std.f64.abs(step) < 1.0e-9 {
+            if at < low || at > high { return }
+            continue
+        }
+        let (a, c) = ((low - at) / step, (high - at) / step)
+        from = std.f64.max(from, std.f64.min(a, c))
+        to = std.f64.min(to, std.f64.max(a, c))
+    }
+    if from >= to { return }
+    let level = std.f64.abs(dx) >= std.f64.abs(dy)
+    let half = std.f32.floor(thick / 2.0)
+    let n = std.f64.floor((to - from) * long).to_i64()
+    let start: i64 = 0
+    for i in 0..n + 1 {
+        let across = if level { y0 + dy * (from + i.to_f64() / long) } else { x0 + dx * (from + i.to_f64() / long) }
+        let next = if level { y0 + dy * (from + (i + 1).to_f64() / long) } else { x0 + dx * (from + (i + 1).to_f64() / long) }
+        if i < n && std.f64.floor(across + 0.5) == std.f64.floor(next + 0.5) { continue }
+        let here = std.f64.floor(across + 0.5).to_f32() - half
+        let run = (i - start + 1).to_f32()
+        // A line that runs left or up grows the other way.
+        if level {
+            let left = x0 + dx * from + (if dx > 0.0 { start.to_f64() } else { -(i + 1).to_f64() })
+            ic_host.fill(ic_host.box(std.f64.floor(left + 0.5).to_f32(), here, run, thick), color)
+        } else {
+            let top = y0 + dy * from + (if dy > 0.0 { start.to_f64() } else { -(i + 1).to_f64() })
+            ic_host.fill(ic_host.box(here, std.f64.floor(top + 0.5).to_f32(), thick, run), color)
+        }
+        start = i + 1
+    }
+}
+
+/// Ground, ways and symbols of every mark, in a window with its corner at x, y.
+fn MapsView.draw_marks(m: MapsView, v: ic_site.MapView, b: ic_host.Box) needs { marrow.Ui } {
+    let (x, y) = (b.x.to_f64(), b.y.to_f64())
+    let chosen = m.book.chosen() ?? (u64.MAX, 0)
+    for (l, i) in m.book.seen {
+        let k = m.book.marks[l][i]
+        let (_icon, ink) = ic_site.look_of(l, k)
+        let (px, py) = v.spot(k.x.to_f64(), k.z.to_f64())
+        let (w, h) = (k.w.to_f64() * v.scale(), k.d.to_f64() * v.scale())
+        if w >= 6.0 && px + w / 2.0 > 0.0 && px - w / 2.0 < v.w && py + h / 2.0 > 0.0 && py - h / 2.0 < v.h {
+            ic_host.slab(ic_host.box((x + px - w / 2.0).to_f32(), (y + py - h / 2.0).to_f32(), w.to_f32(), std.f64.max(h, 2.0).to_f32()), ink << 8 | 0x50, ink << 8 | 255)
+        }
+        let picked = chosen == (l, i)
+        if k.route.len() > 1 && (picked || ic_site.LAYERS[l].layer == .Vehicles) {
+            // A dark rim under the picked way.
+            for pass in (if picked { 0u64 } else { 1 })..2 {
+                let (thick, color): (f32, u32) = if pass == 0 { (4.0, 0x000000C0) } else if picked { (2.0, ink << 8 | 255) } else { (1.0, ink << 8 | 0xC0) }
+                for n in 1..k.route.len() {
+                    let (ax, ay) = v.spot(k.route[n - 1].0.to_f64(), k.route[n - 1].1.to_f64())
+                    let (bx, by) = v.spot(k.route[n].0.to_f64(), k.route[n].1.to_f64())
+                    draw_way(b, x + ax, y + ay, x + bx, y + by, thick, color)
+                }
+            }
+            let end = k.route[k.route.len() - 1]
+            let (ex, ey) = v.spot(end.0.to_f64(), end.1.to_f64())
+            ic_host.fill(ic_host.box((x + ex).to_f32() - 2.0, (y + ey).to_f32() - 2.0, 4.0, 4.0), ink << 8 | 255)
+        }
+    }
+    let near = v.near()
+    for (l, i) in m.book.seen {
+        let k = m.book.marks[l][i]
+        let (px, py) = v.spot(k.x.to_f64(), k.z.to_f64())
+        if px >= -8.0 && py >= -8.0 && px <= v.w + 8.0 && py <= v.h + 8.0 {
+            let (icon, ink) = ic_site.look_of(l, k)
+            let picked = chosen == (l, i)
+            let small = !near && !picked && (icon == .Town && ic_site.LAYERS[l].layer == .Towns || icon == .AirportClosed || ic_site.LAYERS[l].layer == .Places)
+            let (cx, cy) = (std.f64.floor(x + px + 0.5).to_f32(), std.f64.floor(y + py + 0.5).to_f32())
+            // Small places are dots until the map is close.
+            if small { ic_host.slab(ic_host.box(cx - 2.0, cy - 2.0, 4.0, 4.0), ink << 8 | 255, 0x000000FF) } else { m.draw_icon(icon, ink, x + px, y + py) }
+            if picked { ic_host.outline(ic_host.box(cx - 7.0, cy - 7.0, 15.0, 15.0), GOLD) }
+        }
+    }
+}
+
+/// Draws the maps that stand on the page of `s`, after the page itself, and gives what the player did there.
+pub fn MapsView.draw(mut m: MapsView, s: ic_ui.Screen, now: f64) -> Option<ic_ui.Action> needs { marrow.Ui, marrow.Input, marrow.WorldRead } {
+    let world = s.page.is_world() && s.windows() > 0
+    if world && !m.open {
+        let .Some((x, _y, z, _yaw)) = ic_host.my_place() else { return .None }
+        m.view = ic_site.MapView.new(x, z)
+        m.book.pick(.None)
+        m.book.query = ""
+        m.side = ic_ui.Screen.new()
+        m.side_for = (0, 0)
+        m.said = ""
+    }
+    m.open = world
+    if s.windows() > 0 { m.land.begin() }
+    let ms = (now - m.last) * 1000.0
+    m.last = now
+    if world { return m.draw_world(s, s.window(0).box, now, ms) }
+    let out: Option<ic_ui.Action> = .None
+    for i in 0..s.windows() {
+        let did = m.draw_piece(s, s.window(i), ms)
+        if did is .Some(_) { out = did }
+    }
+    out
+}
+
+/// What the server is to do about the picked place, once its button was clicked.
+fn MapsView.press(mut m: MapsView) -> Option<ic_site.MapAsk> {
+    let .Some((l, i)) = m.book.chosen() else { return .None }
+    .Some(.Press { layer: ic_site.LAYERS[l].layer, id: m.book.marks[l][i].id.clone() })
+}
+
+fn MapsView.draw_world(mut m: MapsView, s: ic_ui.Screen, all: ic_host.Box, now: f64, ms: f64) -> Option<ic_ui.Action> needs { marrow.Ui, marrow.Input, marrow.WorldRead } {
+    let side_w = std.f32.floor(std.num.clamp(all.w * 0.3f32, 108.0f32, 180.0f32))
+    let b = ic_host.box(all.x + 3.0, all.y + 1.0, std.f32.max(all.w - side_w - 8.0, 60.0), std.f32.max(all.h - 4.0, 60.0))
+    let (x, y) = (b.x.to_f64(), b.y.to_f64())
+    let (mx, _my, mz, yaw) = ic_host.my_place() ?? (0.0, 0.0, 0.0, 0.0f32)
+    m.view.resize(b.w.to_f64(), b.h.to_f64())
+    m.hands(b)
+    m.view.step(ms)
+
+    let v = m.view
+    ic_host.slab(ic_host.box(b.x - 1.0, b.y - 1.0, b.w + 2.0, b.h + 2.0), 0x1E293BFF, 0x000000FF)
+    ic_host.clip(b)
+    m.draw_land(v, x, y)
+    m.draw_marks(v, b)
+    m.draw_names(v, x, y, false)
+    let (px, py) = v.spot(mx, mz)
+    if m.mini.on_earth { m.draw_arrow(yaw, 0x4ADE80FF, x + px, y + py) }
+    let zoom = "Zoom x${std.text.fmt_f64_fixed(v.zoom, 1)}"
+    ic_host.glyph("map.zoom", zoom, b.x + b.w - ic_host.measure(zoom) - 4.0, b.y + 4.0, WHITE)
+    if now < m.said_until {
+        ic_host.fill(ic_host.box(b.x, b.y + b.h - 17.0, b.w, 17.0), 0x101418E0)
+        ic_host.glyph("map.said", m.said, b.x + 5.0, b.y + b.h - 13.0, GOLD)
+    }
+    ic_host.unclip()
+
+    let query = m.side.draft()
+    if query != m.book.query && m.side.open {
+        m.book.query = query
+        if m.book.query.trim() != "" { m.book.pick(.None) }
+        m.side_for = (0, 0)
+    }
+    let state = (m.book.count + 1, m.ticks / SIDE_TICKS)
+    if m.side_for != state {
+        m.side_for = state
+        m.side.apply(ic_ui.Frame { screen: 1, rev: 0, page: .Some(m.book.page(m.land.map, m.names, (mx, mz))) })
+    }
+    if m.side.draw_in("map.side", ic_host.box(b.x + b.w + 4.0, all.y, side_w, all.h - 2.0), now) is .Some(a) && m.book.act(mut m.view, a, (mx, mz)) { m.ask = m.press() }
+    if !m.side.is_typing() && ic_host.key_pressed(MAP_KEY) { .Some(ic_ui.Action { screen: s.screen, verb: ic_ui.VERB_CLOSE }) } else { .None }
+}
+
+/// What the mouse does over a map that lies at `at` and takes the mouse in `b`.
+fn map_mouse(id: str, at: (f64, f64), b: ic_host.Box) -> ic_site.MapMouse needs { marrow.Ui, marrow.Input } {
+    let mouse = ic_host.mouse()
+    let hit = ic_host.option(id, "Map", ic_host.OPT_ENABLED, b)
+    ic_site.MapMouse { x: mouse.x.to_f64() - at.0, y: mouse.y.to_f64() - at.1, wheel: if hit.hovered { mouse.wheel.to_f64() } else { 0.0 }, held: hit.held, clicked: hit.clicked }
+}
+
+fn MapsView.hands(mut m: MapsView, b: ic_host.Box) needs { marrow.Ui, marrow.Input } {
+    let mouse = map_mouse("map.world", (b.x.to_f64(), b.y.to_f64()), b)
+    if m.view.hand(mut m.grip, mouse) { m.book.click(m.view, mouse.x, mouse.y) }
+}
+
+/// What a page shows in a world without the nation map.
+const NO_MAP: str = "No world map here: plain grid"
+const PLAIN_LAND: u32 = 0x1E3A5FFF
+const PLAIN_INK: u32 = 0x94A3B8FF
+
+/// A piece of land on a page: tinted ground, town names and markers.
+fn MapsView.draw_piece(mut m: MapsView, s: ic_ui.Screen, w: ic_ui.Window, ms: f64) -> Option<ic_ui.Action> needs { marrow.Ui, marrow.Input } {
+    let .Land { verb, x: cx, z: cz, wide, patches, markers } = s.page.widgets[w.widget] else { return .None }
+    let top = std.f32.max(w.box.y, s.body.y)
+    let end = std.f32.min(w.box.y + w.box.h, s.body.y + s.body.h)
+    if end <= top { return .None }
+    let v = ic_site.MapView.window(cx.to_f64(), cz.to_f64(), wide.to_f64(), w.box.w.to_f64(), w.box.h.to_f64())
+    let (x, y) = (w.box.x.to_f64(), w.box.y.to_f64())
+    let out: Option<ic_ui.Action> = .None
+    let seen = ic_host.box(w.box.x, top, w.box.w, end - top)
+    // The chosen square is the last patch.
+    let shift = (0i64, 0i64)
+    if s.page.roam is .Some((tell, turn)) {
+        // Without one nothing can be dragged but the land.
+        let chosen = if patches.is_empty() { ic_ui.Patch { x0: 0, z0: 0, x1: -1, z1: -1, ink: 0 } } else { patches[patches.len() - 1] }
+        if m.roam.turn != (s.screen, turn) { m.roam = ic_site.Roaming.new((s.screen, turn), v) }
+        m.roam.view.resize(v.w, v.h)
+        if m.roam.hand(chosen, map_mouse("land.roam", (x, y), seen), ms) is .Some((a, b, text)) { out = .Some(ic_ui.Action { screen: s.screen, verb: tell, a: a, b: b, text: text }) }
+        v = m.roam.view
+        shift = m.roam.shift(chosen)
+    }
+    ic_host.clip(seen)
+    if m.nations { m.draw_land(v, x, y) } else {
+        ic_host.slab(w.box, PLAIN_LAND, PLAIN_LAND)
+        ic_host.glyph("", NO_MAP, w.box.x + (w.box.w - ic_host.measure(NO_MAP)) / 2.0, w.box.y + 6.0, PLAIN_INK)
+    }
+    for i in 0..patches.len() {
+        let p = patches[i]
+        if i + 1 == patches.len() { p = ic_ui.Patch { x0: p.x0 + shift.0, z0: p.z0 + shift.1, x1: p.x1 + shift.0, z1: p.z1 + shift.1, ink: p.ink } }
+        let (x0, y0) = v.spot(p.x0.to_f64(), p.z0.to_f64())
+        let (x1, y1) = v.spot((p.x1 + 1).to_f64(), (p.z1 + 1).to_f64())
+        if x1 < 0.0 || y1 < 0.0 || x0 > v.w || y0 > v.h { continue }
+        ic_host.slab(ic_host.box((x + x0).to_f32(), (y + y0).to_f32(), std.f64.max(x1 - x0, 2.0).to_f32(), std.f64.max(y1 - y0, 2.0).to_f32()), p.ink, p.ink | 255)
+    }
+    m.draw_names(v, x, y, true)
+    for i in 0..markers.len() {
+        let k = markers[i]
+        // What lies outside waits at the edge, on the side it is on.
+        let (px, py) = v.edge(k.x.to_f64(), k.y.to_f64(), 4.0)
+        let (mx, my) = (std.f64.floor(x + px + 0.5).to_f32(), std.f64.floor(y + py + 0.5).to_f32())
+        let hit = ic_host.option("m.${verb}.$i", k.label, if verb != 0 && k.a >= 0 { ic_host.OPT_ENABLED } else { 0 }, ic_host.box(mx - 4.0, my - 4.0, 9.0, 9.0))
+        ic_host.slab(ic_host.box(mx - 2.0, my - 2.0, 5.0, 5.0), ic_ui.tone_color(k.tone), if hit.hovered { WHITE } else { 0x0B0D12FF })
+        if hit.hovered { ic_ui.tip_text("tip.mark", k.label) }
+        if hit.clicked { out = .Some(ic_ui.Action { screen: s.screen, verb: verb, a: k.a }) }
+    }
+    ic_host.unclip()
+    out
+}

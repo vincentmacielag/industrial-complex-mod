@@ -1,0 +1,375 @@
+namespace ic_build
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Equipment for a building: which machine goes where, what it costs with installation, and the page it is bought on.
+// data/building/spots.tsv names the places; those without one are given room by the plan of the building.
+
+pub struct Berth {
+    /// The building it belongs to, with "__" and a look when only that one has it, or "__look" for all but the standard one.
+    pub file: str
+    pub id: str, pub item: str
+    /// In the building's own frame with its front to the south, y 0 the ground; -1 where room has to be found.
+    pub u: i64, pub y: i64, pub v: i64
+    pub w: i64, pub d: i64, pub h: i64
+    pub front: i64
+    pub needed: bool
+    /// The package it is part of, "" for all of them.
+    pub set: str
+    /// What else fills it.
+    pub any: Vec<str>
+}
+
+pub fn read_spots(text: str) -> Vec<Berth> {
+    let t = ic_core.Table.parse(text)
+    let out: Vec<Berth> = []
+    for r in 0..t.len() {
+        out.push(Berth { file: t.text(r, 0).to_owned(), id: t.text(r, 1).to_owned(), item: t.text(r, 2).to_owned(), u: t.int(r, 3), y: t.int(r, 4), v: t.int(r, 5),
+            w: t.int(r, 6), d: t.int(r, 7), h: t.int(r, 8), front: t.int(r, 9), needed: t.int(r, 10) == 1, set: t.text(r, 11).to_owned(), any: words(t.text(r, 12).to_owned()) })
+    }
+    out
+}
+
+pub fn Berth.has_place(s: Berth) -> bool { s.u >= 0 }
+pub fn Berth.is_generator(s: Berth) -> bool { s.item.starts_with("gen_") }
+pub fn Berth.takes(s: Berth, item: str) -> bool { s.item == item || s.any.contains(item) }
+
+/// Installation is a tenth of the list price, rounded up.
+pub fn install_fee(price: i64) -> i64 { (price + 9) / 10 }
+/// The list price in what was paid with installation.
+pub fn without_fee(paid: i64) -> i64 { paid * 10 / 11 }
+
+const look_ids: [str; 10] = ["mill", "tiltup", "timber", "highbay", "campus", "shed", "tidewater", "cape", "mesa", "vintage"]
+
+/// The spots of every building, those that had to be given room only worked out once.
+pub struct Berths { all: Vec<Berth>, known: Map<str, Vec<Berth>> }
+
+pub fn Berths.new(text: str) -> Berths { Berths { all: read_spots(text), known: Map.new() } }
+
+fn Berths.file(s: Berths, name: str) -> Vec<Berth> { s.all.filter({ t => t.file == name }) }
+
+/// The spots of a building, empty when it takes no equipment. One without `has_place` found no room.
+pub fn Berths.of(mut s: Berths, b: Book, piece: str, tier: i64, look: i64) -> Vec<Berth> {
+    let key = plan_key("piece", piece, tier, look)
+    if s.known.lookup(key) is .Some(list) { return list.clone() }
+    let list: Vec<Berth> = []
+    if look >= first_look && b.piece(piece) is .Some(p) && b.pieces[p].looks.contains(look) {
+        list = s.file("${piece}__${look_ids[(look - first_look).to_u64() % look_ids.len()]}")
+        if list.is_empty() { list = s.file("${piece}__look") }
+    }
+    if list.is_empty() { list = s.file(piece) }
+    if !list.all({ t => t.has_place() }) { b.find_rooms(piece, tier, look, mut list) }
+    s.known.insert(key, list.clone())
+    list
+}
+
+/// What of a plan matters to a machine, in the building's own frame.
+struct Hall { plan: Plan, du: i64, dv: i64, solid: Vec<bool>, door: Vec<bool>, u0: i64, v0: i64, u1: i64, v1: i64 }
+
+fn Hall.kind(h: Hall, u: i64, y: i64, v: i64) -> Option<u64> {
+    let n = h.plan.at(Place { x: u + h.du, y: y, z: v + h.dv })
+    if n == NOTHING || !h.solid[n.to_u64()] { .None } else { .Some(n.to_u64()) }
+}
+
+fn Hall.top(h: Hall, u: i64, v: i64) -> i64 {
+    let y = h.plan.high().y
+    while y > 0 {
+        if h.kind(u, y, v) is .Some(_) { return y }
+        y -= 1
+    }
+    0
+}
+
+/// Under a roof, a floor under all of it, a block of room all round, no door within two, two blocks from the other spots.
+fn Hall.has_room(h: Hall, t: Berth, u: i64, v: i64, others: Vec<Berth>) -> bool {
+    if others.any({ s => s.has_place() && u - 2 <= s.u + s.w - 1 && u + t.w + 1 >= s.u && v - 2 <= s.v + s.d - 1 && v + t.d + 1 >= s.v }) { return false }
+    for x in u - 2..u + t.w + 2 { for z in v - 2..v + t.d + 2 {
+        let near = x >= u - 1 && x <= u + t.w && z >= v - 1 && z <= v + t.d
+        if h.kind(x, 1, z) is .Some(n) && (near || h.door[n]) { return false }
+    } }
+    for x in u..u + t.w { for z in v..v + t.d {
+        if h.kind(x, t.y - 1, z) is .None { return false }
+        for y in t.y..t.y + t.h { if h.kind(x, y, z) is .Some(_) { return false } }
+    } }
+    h.top(u, v) > t.h
+}
+
+/// Where the building's own frame starts in its plan.
+fn Book.frame(b: Book, piece: str, tier: i64, look: i64) -> Option<(i64, i64)> {
+    let r = b.notes.row(plan_key("piece", piece, tier, look))?
+    .Some((b.notes.int(r, 8), b.notes.int(r, 9)))
+}
+
+fn Book.find_rooms(b: Book, piece: str, tier: i64, look: i64, mut spots: Vec<Berth>) {
+    let .Some((u0, v0)) = b.frame(piece, tier, look) else { return }
+    let .Some(p) = b.building(piece, tier, look, 0, 0, 0, .Some(0), { _, _ => 0 }) else { return }
+    let solid = p.palette.map { s => !is_air(s) && ic_site.state_ns_block(s) != "minecraft:light" }
+    let door = p.palette.map { s => ic_site.state_ns_block(s).contains("door") }
+    let h = Hall { du: p.low.x - u0, dv: p.low.z - v0, plan: p, solid: solid, door: door, u0: std.i64.MAX, v0: std.i64.MAX, u1: std.i64.MIN, v1: std.i64.MIN }
+    for i in 0..h.plan.cells.len() {
+        if h.plan.cells[i] == NOTHING || !h.solid[h.plan.cells[i].to_u64()] { continue }
+        let at = h.plan.place(i)
+        h.u0 = std.num.min(h.u0, at.x - h.du)
+        h.u1 = std.num.max(h.u1, at.x - h.du)
+        h.v0 = std.num.min(h.v0, at.z - h.dv)
+        h.v1 = std.num.max(h.v1, at.z - h.dv)
+    }
+    for i in 0..spots.len() {
+        let t = spots[i].clone()
+        if !t.has_place() && h.room(t, spots) is .Some((u, v)) {
+            spots[i].u = u
+            spots[i].v = v
+        }
+    }
+}
+
+fn Hall.room(h: Hall, t: Berth, others: Vec<Berth>) -> Option<(i64, i64)> {
+    for v in h.v0 + 2..h.v1 - t.d { for u in h.u0 + 2..h.u1 - t.w { if h.has_room(t, u, v, others) { return .Some((u, v)) } } }
+    .None
+}
+
+/// A spot in the world: its box and the side it looks to, 0 to 3 for south, west, north, east.
+@derive(Copy, Eq)
+pub struct Placed { pub low: Place, pub high: Place, pub front: i64 }
+
+pub fn Book.placed(b: Book, j: Job, t: Berth) -> Option<Placed> {
+    if !t.has_place() { return .None }
+    let (u0, v0) = b.frame(j.what, j.tier, j.look)?
+    let (w, d, _) = b.size(j.what, j.tier, j.look)?
+    let turn = (j.rot & 3).to_u8()
+    let (wide, deep) = if turn & 1 == 1 { (d, w) } else { (w, d) }
+    let (ax, az) = ic_site.rot_xy(t.u - u0, t.v - v0, w, d, turn)
+    let (bx, bz) = ic_site.rot_xy(t.u + t.w - 1 - u0, t.v + t.d - 1 - v0, w, d, turn)
+    let (x0, z0) = (j.x - wide / 2, j.z - deep / 2)
+    .Some(Placed { low: Place { x: x0 + std.num.min(ax, bx), y: j.floor + t.y, z: z0 + std.num.min(az, bz) },
+        high: Place { x: x0 + std.num.max(ax, bx), y: j.floor + t.y + t.h - 1, z: z0 + std.num.max(az, bz) }, front: (t.front + j.rot) & 3 })
+}
+
+// ---- what is on offer ----
+
+/// A machine that is paid for and not standing yet. Its building is a job, or before that one a slot of an order.
+@derive(bind.Pack)
+pub struct Fitting {
+    pub id: u64
+    pub job: u64
+    pub order: u64, pub slot: u64
+    pub piece: str, pub spot: str, pub item: str
+    /// What it waits for, "" when nothing is in its way.
+    pub why: str
+    /// The list price and the installation.
+    pub paid: i64
+    pub owner: u64, pub company: str
+}
+
+/// A building that takes equipment: one that stands or goes up, or one that an order still has to begin.
+pub struct Target {
+    pub job: u64
+    pub order: u64, pub slot: u64
+    pub piece: str, pub tier: i64, pub look: i64
+    pub built: bool
+    pub label: str
+    pub x: i64, pub z: i64
+}
+
+/// Its number on a page.
+pub fn Target.key(t: Target) -> i64 { if t.job != 0 { job_key(t.job) } else { slot_key(t.order, t.slot) } }
+pub fn slot_key(order: u64, slot: u64) -> i64 { (order * 1000 + slot + 1).to_i64() }
+pub fn job_key(job: u64) -> i64 { (job * 1000).to_i64() }
+
+pub fn Fitting.is_for(f: Fitting, t: Target) -> bool { if t.job != 0 { f.job == t.job } else { f.job == 0 && f.order == t.order && f.slot == t.slot } }
+
+/// What is on a spot. `Blocked`: something else stands there, `by` what and where.
+pub enum Fit { Empty, Filled, NoPlace, Blocked { by: str }, Ordered { id: u64, note: str } }
+
+pub struct Offer { pub spot: Berth, pub name: str, pub price: i64, pub fit: Fit }
+
+pub fn Offer.total(o: Offer) -> i64 { o.price + install_fee(o.price) }
+pub fn Offer.is_open(o: Offer) -> bool { o.fit is .Empty }
+
+fn Offer.is_in(o: Offer, set: str, generators: bool) -> bool { o.spot.needed && (o.spot.set == "" || o.spot.set == set) && (generators || !o.spot.is_generator()) }
+
+pub fn set_name(set: str) -> str {
+    match set {
+        "machining" => "Machine shop",
+        "auto" => "Car line",
+        "arms" => "Arms works",
+        "engines" => "Engine works",
+        "airframe" => "Airframe line",
+        "" => "Equipment",
+        _ => set.clone(),
+    }
+}
+
+/// The packages a building can be had with, "" when there is only the one.
+pub fn sets(offers: Vec<Offer>) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in offers { if o.spot.needed && o.spot.set != "" && !out.contains(o.spot.set) { out.push(o.spot.set.clone()) } }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+/// What of a package can still be bought.
+pub fn pack(offers: Vec<Offer>, set: str, generators: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..offers.len() { if offers[i].is_open() && offers[i].is_in(set, generators) { out.push(i) } }
+    out
+}
+
+/// List price and installation of these.
+pub fn cost(offers: Vec<Offer>, picks: Vec<u64>) -> (i64, i64) {
+    let (list, fee) = (0i64, 0i64)
+    for i in picks {
+        list += offers[i].price
+        fee += install_fee(offers[i].price)
+    }
+    (list, fee)
+}
+
+// ---- the page ----
+
+pub const PICK_TARGET: u32 = 56
+pub const GENERATORS: u32 = 57
+pub const PICK_SPOT: u32 = 58
+pub const BUY_PACK: u32 = 59
+pub const BUY_SPOT: u32 = 60
+pub const REFUND: u32 = 61
+pub const EQUIP: u32 = 62
+
+/// A Buy button carries the price the player saw: its `b` is that times this, plus the number of the package or spot.
+pub const SHOWN: i64 = 1000
+
+fn cost_text(list: i64, fee: i64) -> str { "${ic_core.money(list)} for the items + ${ic_core.money(fee)} installation = ${ic_core.money(list + fee)}." }
+
+/// `at` is the target that is shown, `offers` are its spots and `power` is how its site stands.
+pub fn Draft.equip_page(d: Draft, targets: Vec<Target>, at: u64, offers: Vec<Offer>, power: str) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Equipment: bought and installed for you")
+    if targets.is_empty() {
+        p.text("No building of yours has places for equipment yet.", .Muted)
+        return p
+    }
+    p.widgets.push(.Split { shares: [32, 68] })
+    let lines: Vec<ic_ui.Line> = []
+    for i in 0..targets.len() { lines.push(ic_ui.Line { a: targets[i].key(), cells: [targets[i].label.clone()], chosen: i == at }) }
+    p.widgets.push(.List { verb: PICK_TARGET, heads: ["Building"], widths: [100], lines: lines, show: 12 })
+    p.widgets.push(.Next)
+    let key = targets[at].key()
+    p.heading(targets[at].label)
+    p.text(if power == "" { "Without own generators the site runs on the town grid." } else { "Power: $power" }, .Muted)
+    p.button(GENERATORS, 0, 0, "${if d.no_generators { "[ ]" } else { "[x]" }} Own generators")
+    let all = sets(offers)
+    for n in 0..all.len() {
+        let picks = pack(offers, all[n], !d.no_generators)
+        let (list, fee) = cost(offers, picks)
+        let shut: u64 = 0
+        for o in offers { if o.is_in(all[n], !d.no_generators) && (o.fit is .NoPlace || o.fit is .Blocked { .. }) { shut += 1 } }
+        if picks.is_empty() && shut == 0 {
+            p.row("${set_name(all[n])} package", "Complete", .Good)
+            continue
+        }
+        p.row("${set_name(all[n])} package", "${picks.len()} items", .Plain)
+        if shut > 0 { p.text("${picks.len()} fit, $shut have no free spot and are not charged.", .Muted) }
+        if picks.is_empty() { continue }
+        p.text(cost_text(list, fee), .Muted)
+        p.button_ask(BUY_PACK, key, (list + fee) * SHOWN + n.to_i64(), "Buy all: ${ic_core.money(list + fee)}", "")
+    }
+    let rows: Vec<ic_ui.Line> = []
+    let chosen = std.num.min(d.spot, std.num.max(offers.len(), 1) - 1)
+    for i in 0..offers.len() {
+        let o = offers[i]
+        let more = if !o.spot.needed { " (optional)" } else if o.spot.set != "" { " (${set_name(o.spot.set)})" } else { "" }
+        let (right, tone) = match o.fit {
+            .Empty => (ic_core.money(o.total()), ic_ui.Tone.Plain),
+            .Filled => ("Installed", ic_ui.Tone.Good),
+            .NoPlace => ("no free place", ic_ui.Tone.Muted),
+            .Blocked { .. } => ("not free", ic_ui.Tone.Muted),
+            .Ordered { .. } => ("Paid", ic_ui.Tone.Accent),
+        }
+        rows.push(ic_ui.Line { a: i.to_i64(), cells: ["${o.name}$more", right], tone: tone, chosen: i == chosen })
+    }
+    if offers.is_empty() { p.text("Nothing for this building is on sale here.", .Muted) } else {
+        p.widgets.push(.List { verb: PICK_SPOT, heads: ["Berth", "Price"], widths: [72, 28], lines: rows, show: 6 })
+        let o = offers[chosen]
+        match o.fit {
+            .Empty => {
+                p.text("One, set up by a crew. ${cost_text(o.price, install_fee(o.price))}", .Muted)
+                p.button_ask(BUY_SPOT, key, o.total() * SHOWN + chosen.to_i64(), "Buy the ${o.name}", "")
+            },
+            .Filled => p.text("Installed.", .Good),
+            .NoPlace => p.text("No free place in this building.", .Bad),
+            .Blocked { by } => p.text("Not free: $by stands there. Take it away first.", .Bad),
+            .Ordered { id, note } => {
+                p.text(note, .Accent)
+                p.button(REFUND, id.to_i64(), 0, "Refund the ${o.name}")
+            },
+        }
+    }
+    p.widgets.push(.End)
+    p
+}
+
+// ---- at a place of "My Businesses" ----
+
+/// What this building still takes: a spot of the page above to go to, where something can be bought, the title and the words.
+pub fn sale_rows(offers: Vec<Offer>, payer: str) -> Vec<(Option<u64>, str, str)> {
+    let out: Vec<(Option<u64>, str, str)> = []
+    for set in sets(offers) {
+        let picks = pack(offers, set, true)
+        if picks.is_empty() { continue }
+        let (list, fee) = cost(offers, picks)
+        out.push((.Some(picks[0]), "All of it: ${set_name(set)}, ${picks.len()} machines",
+            "${ic_core.money(list)} plus ${ic_core.money(fee)} fitting = ${ic_core.money(list + fee)} installed. Paid from $payer."))
+    }
+    for i in 0..offers.len() {
+        let name = offers[i].name
+        if offers[0..i].any({ o => o.name == name }) { continue }
+        let same = offers.filter({ o => o.name == name })
+        let free = same.filter({ o => o.is_open() }).len()
+        let coming = same.filter({ o => o.fit is .Ordered { .. } }).len()
+        let have = "${same.filter({ o => o.fit is .Filled }).len()} in place${if coming > 0 { ", $coming on the way" } else { "" }}"
+        if free == 0 {
+            out.push((.None, "$name: no free spot", have))
+            continue
+        }
+        let at = index_by(offers, { o => o.name == name && o.is_open() })
+        out.push((at, "$name: $free free ${if free == 1 { "spot" } else { "spots" }}", "${ic_core.money(offers[at ?? i].total())} installed each. $have. Paid from $payer."))
+    }
+    out.push((.Some(0), "Full equipment screen", "Every spot on its own."))
+    out
+}
+
+/// What is paid for this building and does not stand yet; the page above gives the money back.
+pub fn waiting_rows(offers: Vec<Offer>, lines: Vec<Fitting>) -> Vec<(Option<u64>, str, str)> {
+    let out: Vec<(Option<u64>, str, str)> = []
+    for i in 0..offers.len() {
+        let .Ordered { id, .. } = offers[i].fit else { continue }
+        let .Some(n) = index_by(lines, { l => l.id == id }) else { continue }
+        out.push((.Some(i), "${offers[i].name} on its way", "Paid ${ic_core.money(lines[n].paid)}. ${if lines[n].why == "" { "The crew installs it when the building is ready." } else { lines[n].why }}"))
+    }
+    out
+}
+
+// ---- with a building from the price list ----
+
+/// The choice `n` counts round: the building alone, then each package with its generators and without.
+pub fn package_choice(offers: Vec<Offer>, n: u64) -> Option<(str, bool)> {
+    let all = sets(offers)
+    if pack(offers, all[0], true).is_empty() { return .None }
+    let k = n % (all.len() * 2 + 1)
+    if k == 0 { .None } else { .Some((all[(k - 1) / 2].clone(), k % 2 == 1)) }
+}
+
+/// The row on the price list that adds a package, nothing for a building that takes none.
+pub fn show_package(mut p: ic_ui.Page, offers: Vec<Offer>, n: u64) {
+    if pack(offers, sets(offers)[0], true).is_empty() { return }
+    match package_choice(offers, n) {
+        .None => {
+            p.row("Equipment", "Building only", .Plain)
+            p.button(EQUIP, 0, 0, "Add its equipment, installed")
+        },
+        .Some((set, generators)) => {
+            let picks = pack(offers, set, generators)
+            let (list, fee) = cost(offers, picks)
+            p.row("+ ${set_name(set)}", ic_core.money(list + fee), .Good)
+            p.text("${std.text.join(picks.map { i => "${offers[i].name} ${ic_core.money(offers[i].price)}" }, ", ")}.${if generators { "" } else { " No generators." }} ${cost_text(list, fee)}", .Muted)
+            p.button(EQUIP, 0, 0, "Other equipment")
+        },
+    }
+}

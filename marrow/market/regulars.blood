@@ -1,0 +1,322 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Regular customers: trust with the companies of the order board (the electronics customers keep theirs in clients.blood),
+// what they order again, and standing deals. Trust is a fact of a player, "trust_ISSUER"; the best of a company counts.
+
+priv const REGULARS: [str; 9] = ["meridian_motors", "northgate_arms", "atlas_aerospace", "helix_propulsion", "fdpa", "port_authority",
+    "orbital_launch_services", "ironvale_defense", "bluewater_shipping"]
+
+priv fn is_regular(company: str) -> bool {
+    for r in REGULARS { if r == company { return true } }
+    false
+}
+priv const REGULAR_NEED: [i64; 5] = [0, 20, 60, 140, 280]
+priv const REGULAR_OFFERS: u64 = 3
+priv const REGULAR_DEALS: u64 = 3
+priv const HOUR: i64 = 72000
+/// How much of what a new order would pay a repeated one pays: there is no bidding and no risk.
+priv const REPEAT: f64 = 0.86
+
+/// Something a player delivered to an issuer that may be ordered again; the last three of each issuer are kept.
+@derive(bind.Pack)
+pub struct Repeat { pub u: u64, pub issuer: str, pub item: str, pub qty: i64, pub tier: i64 }
+
+/// `rounds` over 1 is a standing deal: so many deliveries, each of grade B or better.
+@derive(bind.Pack)
+pub struct RegularOffer { pub id: u64, pub seller: str, pub issuer: str, pub item: str, pub qty: i64, pub tier: i64, pub rounds: i64, pub price: i64 }
+
+@derive(bind.Pack)
+pub struct Deal { pub contract: u64, pub who: u64, pub round: i64, pub offer: RegularOffer }
+
+/// Ticks a shop was online, and when its next offer comes.
+@derive(bind.Pack)
+pub struct ShopClock { pub seller: str, pub clock: i64, pub next: i64 }
+
+@derive(bind.Pack)
+pub struct RegularState {
+    pub repeats: Vec<Repeat> = [], pub offers: Vec<RegularOffer> = [], pub deals: Vec<Deal> = [], pub clocks: Vec<ShopClock> = [], pub last_offer: u64 = 0,
+}
+
+/// The player and everybody in their selected company.
+priv fn crew(market: Market, player: u64) -> Vec<u64> {
+    let who: Vec<u64> = [player]
+    if market.selected(player) is .Some(at) { for m in market.biz.list[at].members { if m.u != player { who.push(m.u) } } }
+    who
+}
+
+priv fn any_here(market: Market, who: Vec<u64>) -> bool {
+    for u in who { if market.here.contains(u) { return true } }
+    false
+}
+
+priv fn regular_level(trust: i64) -> u64 {
+    let level: u64 = 0
+    while level + 1 < 5 && trust >= REGULAR_NEED[level + 1] { level += 1 }
+    level
+}
+
+priv fn regular_trust(market: Market, player: u64, issuer: str) -> i64 { market.fact_best(player, "trust_$issuer") }
+
+/// Everybody of the shop ends up with the same trust.
+priv fn regular_change(mut market: Market, player: u64, issuer: str, by: i64) {
+    let trust = std.num.clamp(regular_trust(market, player, issuer) + by, 0, 1000)
+    let key = "trust_$issuer"
+    for u in crew(market, player) {
+        let more = trust - market.fact(u, key)
+        if more != 0 { market.fact_add(u, key, more) }
+    }
+}
+
+/// May a customer ask for it again? No shop sells it, and it is no ship, launch, weapon or good with order places of its own.
+priv fn repeatable(mut market: Market, item: str, day: i64) -> bool {
+    let .Some(at) = market.good(item) else { return false }
+    let g = market.p.goods[at]
+    g.base > 0 && !item.starts_with("minecraft:") && g.section != "defense" && g.group == "" && !g.ship && !g.special && !g.satellite && market.cheapest(item, day) == 0
+}
+
+/// What a new bid order of this size would pay today, at the middle roll.
+priv fn fresh_budget(mut market: Market, item: str, qty: i64, tier: i64, day: i64) -> i64 {
+    let row = PoolRow { pool: 0, item: item.clone(), lo: qty, hi: qty, issuer: "", tier: tier, min_grade: -1 }
+    bid_price(mut market, row, qty, if tier == 0 { 1.35 } else { 1.625 }, tier == 0, day)
+}
+
+/// Money on top of the agreed price: the trust bonus, and the bonus of a finished standing deal.
+priv fn regular_extra(mut market: Market, c: Contract, now: i64) -> i64 {
+    if c.winner == 0 || c.kind == 1 || c.mark != "" || c.client { return 0 }
+    let more: i64 = 0
+    let bonus = TRUST_BONUS[regular_level(regular_trust(market, c.winner, c.issuer))]
+    // Bought in a shop and sold on: no bonus, or it could pay.
+    if bonus > 0 && market.cheapest(c.item, now / 24000) == 0 { more += jround((std.num.min(c.win_bid, c.budget) * bonus).to_f64() / 100.0) }
+    for d in market.regular.deals {
+        if d.contract != c.id || d.offer.rounds <= 1 || d.round < d.offer.rounds { continue }
+        more += jround((d.offer.price * d.offer.rounds).to_f64() * (if d.offer.rounds >= 8 { 0.10 } else { 0.06 }))
+    }
+    more
+}
+
+/// An order was delivered and paid; `c.winner` is who did it.
+priv fn order_done(mut market: Market, c: Contract, now: i64) {
+    if c.winner == 0 { return }
+    order_taught(mut market, c.winner, c.item, c.tier)
+    rivals_delivered(mut market, c.winner, c)
+    if c.mark != "" { market.fact_share(c.winner, "certified", 1) }
+    for i in 0..market.regular.deals.len() {
+        let d = market.regular.deals[i].clone()
+        if d.contract == c.id && d.offer.rounds > 1 && d.round >= d.offer.rounds { market.fact_share(c.winner, "deal", 1) }
+    }
+    if c.client || !is_regular(c.issuer) { return }
+    let gain: i64 = 10
+    if c.kind == 1 {
+        // Small jobs bring at most 12 trust an hour. The fact holds the hour and what it brought: hour * 100 + trust.
+        let had = market.fact(c.winner, "quick_trust")
+        let used = if had / 100 == now / HOUR { had % 100 } else { 0 }
+        gain = std.num.min(3, 12 - used)
+        market.fact_add(c.winner, "quick_trust", now / HOUR * 100 + used + gain - had)
+    }
+    let was = regular_level(regular_trust(market, c.winner, c.issuer))
+    regular_change(mut market, c.winner, c.issuer, gain)
+    let is = regular_level(regular_trust(market, c.winner, c.issuer))
+    let who = crew(market, c.winner)
+    if c.kind == 0 && repeatable(mut market, c.item, now / 24000) { for u in who { remember(mut market.regular, u, c) } }
+    if is >= 2 && market.fact_best(c.winner, "regular") == 0 { market.fact_share(c.winner, "regular", 1) }
+    if is > was { for u in who { market.tell_bar(u, "${client_name(market, c.issuer)}: you are now ${TRUST_NAMES[is]} (+${TRUST_BONUS[is]}% on their orders).") } }
+}
+
+priv fn remember(mut r: RegularState, u: u64, c: Contract) {
+    let kept: Vec<Repeat> = [Repeat { u: u, issuer: c.issuer.clone(), item: c.item.clone(), qty: c.qty, tier: c.tier }]
+    let same: i64 = 1
+    for x in r.repeats {
+        if x.u == u && x.issuer == c.issuer {
+            if x.item == c.item || same == 3 { continue }
+            same += 1
+        }
+        kept.push(x.clone())
+    }
+    r.repeats = kept
+}
+
+/// An order ran out of time. No trust is lost while nobody of the shop was there to deliver.
+priv fn order_failed(mut market: Market, c: Contract) {
+    if c.client || c.winner == 0 || !is_regular(c.issuer) || !any_here(market, crew(market, c.winner)) { return }
+    regular_change(mut market, c.winner, c.issuer, -TRUST_MISSED)
+}
+
+priv fn clock_of(mut r: RegularState, seller: str) -> u64 {
+    for i in 0..r.clocks.len() { if r.clocks[i].seller == seller { return i } }
+    r.clocks.push(ShopClock { seller: seller.clone(), clock: 0, next: 0 })
+    r.clocks.len() - 1
+}
+
+priv fn offers_of(r: RegularState, seller: str) -> u64 {
+    let n: u64 = 0
+    for o in r.offers { if o.seller == seller { n += 1 } }
+    n
+}
+
+/// Every 40 ticks: shops that are online get offers, and the deals of those that are not stand still.
+priv fn regular_pass(mut market: Market, now: i64) {
+    if market.regular.repeats.len() == 0 && market.regular.deals.len() == 0 { return }
+    let seen: Vec<str> = []
+    for i in 0..market.here.len() {
+        let player = market.here[i]
+        let seller = seller_of(market, player)
+        if seen.contains(seller) { continue }
+        let at = clock_of(mut market.regular, seller)
+        market.regular.clocks[at].clock += 40
+        let due = market.regular.clocks[at].clock >= market.regular.clocks[at].next && offers_of(market.regular, seller) < REGULAR_OFFERS
+        if due && regular_offer(mut market, player, seller, now) { market.regular.clocks[at].next = market.regular.clocks[at].clock + HOUR }
+        seen.push(seller)
+    }
+    for i in 0..market.regular.deals.len() {
+        let d = market.regular.deals[i].clone()
+        let at = market.contract_at(d.contract)
+        if at >= 0 && market.board.contracts[at.to_u64()].state == 1 && !any_here(market, crew(market, d.who)) { market.board.contracts[at.to_u64()].deliver_by += 40 }
+    }
+}
+
+/// One offer from a company that counts this shop as a Regular or better.
+priv fn regular_offer(mut market: Market, player: u64, seller: str, now: i64) -> bool {
+    let rng = ic_core.Rng.new(market.seed * 41 + now + market.regular.last_offer.to_i64())
+    let pick: Vec<RegularOffer> = []
+    let who = crew(market, player)
+    for issuer in REGULARS {
+        let level = regular_level(regular_trust(market, player, issuer))
+        if level < 2 { continue }
+        for i in 0..market.regular.repeats.len() {
+            let x = market.regular.repeats[i].clone()
+            if x.issuer != issuer || !who.contains(x.u) { continue }
+            let known = false
+            for o in market.regular.offers { if o.seller == seller && o.item == x.item { known = true } }
+            if known || !repeatable(mut market, x.item, now / 24000) { continue }
+            // Every piece of a standing deal has to be B or better, so it needs a graded good.
+            let graded = if market.good(x.item) is .Some(at) { market.p.goods[at].graded } else { false }
+            let rounds: i64 = if graded && level >= 3 && rng.next_int(2) == 1 { if level >= 4 { 8 } else { 4 } } else { 1 }
+            pick.push(RegularOffer { id: 0, seller: seller.clone(), issuer: issuer.clone(), item: x.item.clone(), qty: x.qty, tier: x.tier, rounds: rounds, price: 0 })
+        }
+    }
+    if pick.len() == 0 { return false }
+    let o = pick[rng.next_int(pick.len())].clone()
+    market.regular.last_offer += 1
+    o.id = market.regular.last_offer
+    o.price = std.num.max(5, jround(REPEAT * fresh_budget(mut market, o.item, o.qty, o.tier, now / 24000).to_f64()))
+    market.regular.offers.push(o)
+    true
+}
+
+/// May this player say yes for the shop? An employee may not.
+priv fn may_commit(market: Market, player: u64) -> bool {
+    if market.payer(player) is .Some(at) { market.biz.list[at].role(player) >= PARTNER } else { true }
+}
+
+/// Takes the offer, or throws it away.
+pub fn Market.regular_answer(mut market: Market, player: u64, id: u64, accept: bool, now: i64) -> str {
+    let seller = seller_of(market, player)
+    if !may_commit(market, player) { return "Only a partner or the owner can do that for the company." }
+    let found: Option<RegularOffer> = .None
+    for o in market.regular.offers { if o.id == id && o.seller == seller { found = .Some(o.clone()) } }
+    let .Some(o) = found else { return "That offer is gone." }
+    let running: u64 = 0
+    for d in market.regular.deals { if d.offer.seller == seller { running += 1 } }
+    if accept && running >= REGULAR_DEALS { return "You already run $REGULAR_DEALS customer orders. Finish one first." }
+    market.regular.offers = market.regular.offers.filter { x => x.id != id }
+    let at = clock_of(mut market.regular, seller)
+    market.regular.clocks[at].next = market.regular.clocks[at].clock + HOUR
+    if !accept { return "Offer declined." }
+    "Order accepted: contract #${deal_award(mut market, o, player, 1, now)}."
+}
+
+/// An ordinary won order, so handing in, shipping and robots work with it as with any other.
+priv fn deal_award(mut market: Market, o: RegularOffer, who: u64, round: i64, now: i64) -> u64 {
+    let id = market.board.next_id
+    market.board.next_id += 1
+    market.regular.deals.push(Deal { contract: id, who: who, round: round, offer: o.clone() })
+    market.open_order(Contract {
+        id: id, item: o.item.clone(), qty: o.qty, tier: o.tier, issuer: o.issuer.clone(), budget: o.price, win_bid: o.price,
+        min_grade: if o.rounds > 1 { 1 } else { -1 }, state: 1, winner: who, winner_name: market.payer_label(who), close_at: now, deliver_by: now + HOUR,
+    })
+    id
+}
+
+priv fn Market.payer_label(market: Market, player: u64) -> str { if market.payer(player) is .Some(at) { market.biz.list[at].name.clone() } else { market.player_name(player) } }
+
+/// Free before the first delivery, after that it costs trust.
+pub fn Market.regular_cancel(mut market: Market, player: u64, contract: u64, now: i64) -> str {
+    let found: Option<Deal> = .None
+    for d in market.regular.deals { if d.contract == contract { found = .Some(d.clone()) } }
+    let .Some(d) = found else { return "That order is gone." }
+    let at = market.contract_at(contract)
+    if at < 0 || market.board.contracts[at.to_u64()].state != 1 { return "That order is gone." }
+    if d.offer.seller != seller_of(market, player) || !may_commit(market, player) { return "That order is not yours to cancel." }
+    if market.on_the_way(contract) { return "Its goods are already on the way." }
+    if d.round > 1 { regular_change(mut market, d.who, d.offer.issuer, -TRUST_MISSED) }
+    market.set_state(at.to_u64(), 5)
+    market.board.contracts[at.to_u64()].ended_at = now
+    market.regular.deals = market.regular.deals.filter { x => x.contract != contract }
+    "Order cancelled."
+}
+
+/// Follows the deals after an order changed: the next delivery of a standing deal starts when one is done.
+priv fn regular_settle(mut market: Market, now: i64) {
+    if market.regular.deals.len() == 0 { return }
+    let ended: Vec<Deal> = []
+    for d in market.regular.deals {
+        let at = market.contract_at(d.contract)
+        if at < 0 || market.board.contracts[at.to_u64()].state != 1 { ended.push(d.clone()) }
+    }
+    for d in ended {
+        market.regular.deals = market.regular.deals.filter { x => x.contract != d.contract }
+        let at = market.contract_at(d.contract)
+        if at < 0 || market.board.contracts[at.to_u64()].state != 3 || d.round >= d.offer.rounds { continue }
+        let id = deal_award(mut market, d.offer, d.who, d.round + 1, now)
+        market.tell(d.who, "[Market] Standing deal with ${client_name(market, d.offer.issuer)}: delivery ${d.round + 1} of ${d.offer.rounds} is contract #$id (${d.offer.qty}x ${market.item_name(d.offer.item)}, ${ic_core.money(d.offer.price)}).")
+    }
+}
+
+// ---- on screen ----
+
+pub const DO_PROGRESS_VIEW: u32 = 85
+pub const DO_REGULAR: u32 = 86
+pub const DO_REGULAR_CANCEL: u32 = 87
+
+priv fn page_regulars(market: Market, look: Look, now: i64, mut p: ic_ui.Page) {
+    let player = look.player
+    let seller = seller_of(market, player)
+    let refused = if may_commit(market, player) { "" } else { "Only a partner or the owner can do that" }
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.heading("Regular customers")
+    let lines: Vec<ic_ui.Line> = []
+    for issuer in REGULARS {
+        let trust = regular_trust(market, player, issuer)
+        let level = regular_level(trust)
+        lines.push(ic_ui.Line { a: 0, cells: [client_name(market, issuer), TRUST_NAMES[level].clone(), if level < 4 { "$trust / ${REGULAR_NEED[level + 1]}" } else { "$trust" }],
+            tone: if level >= 2 { .Good } else { .Plain } })
+    }
+    p.widgets.push(.List { verb: 0, heads: ["Customer", "Trust", ""], widths: [6, 3, 3], lines: lines, show: 9 })
+    p.text("Every order delivered brings trust, a late one costs it. Known +2% pay, Regular +4% and orders offered to you, Preferred +6% and standing deals, Partner +8%. The electronics customers are under Orders, Customers.", .Muted)
+    p.widgets.push(.Next)
+    p.heading("Offered to you")
+    let any = false
+    for o in market.regular.offers {
+        if o.seller != seller { continue }
+        any = true
+        p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(o.item), count: 1 }, text: "${o.qty}x ${market.item_name(o.item)}", note: client_name(market, o.issuer) })
+        p.text(if o.rounds == 1 { "${ic_core.money(o.price)}, deliver within 1 hour online" }
+            else { "${o.rounds} deliveries of ${ic_core.money(o.price)} each, grade B or better, +${if o.rounds >= 8 { "10" } else { "6" }}% at the end" }, .Good)
+        p.button_if(DO_REGULAR, o.id.to_i64(), 1, "Accept", refused)
+        p.button_if(DO_REGULAR, o.id.to_i64(), 0, "Decline", refused)
+    }
+    if !any { p.text("Nothing now. A company that counts you as a Regular asks again for what you delivered, about once an hour.", .Muted) }
+    p.heading("Running")
+    any = false
+    for d in market.regular.deals {
+        let at = market.contract_at(d.contract)
+        if d.offer.seller != seller || at < 0 { continue }
+        any = true
+        let c = market.board.contracts[at.to_u64()]
+        p.widgets.push(.Item { stack: ic_ui.Stack { item: icon(c.item), count: 1 }, text: "${c.qty}x ${market.item_name(c.item)}",
+            note: "#${c.id}, ${long_time(c.deliver_by - now)} left${if d.offer.rounds > 1 { ", delivery ${d.round} of ${d.offer.rounds}" } else { "" }}" })
+        if refused == "" { p.button_ask(DO_REGULAR_CANCEL, c.id.to_i64(), 0, if d.round == 1 { "Cancel, at no cost" } else { "Cancel, costs trust" }, "") }
+    }
+    if any { p.text("Hand them in on the Orders page.", .Muted) } else { p.text("None.", .Muted) }
+    p.widgets.push(.End)
+}

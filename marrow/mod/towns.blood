@@ -1,0 +1,372 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The nations of an ordinary world. Once the game has said where the world's spawn is, a few columns of land are looked at in every tick
+// until ic_realm's planner knows where everything goes. The spawn town stands at once: the first player already appears in it.
+
+/// As long as a tick looks at land, in nanoseconds. One height costs the game about as much, so mostly it is one.
+const PLAN_NS: u64 = 4_000_000
+/// Rows of a capital and of a port, from the side of the harbour, that belong to its water.
+const CAPITAL_BASIN: i64 = 34
+const PORT_BASIN: i64 = 19
+/// One section of a chunk in a call: its head and a number for each block; 4 more for each kind of block.
+const SECTION_BYTES: u64 = 8216
+
+pub struct Towns {
+    planner: Option<ic_realm.Planner>
+    /// The height of every column looked at, the first free block over the ground, or over the sea's; and the first over the sea.
+    heights: Map<(i64, i64), i64>
+    sea: i64
+    /// The names of all biomes by their hash, once one was needed.
+    names: Map<u64, str>
+    /// The world's spawn still has to be moved into the town.
+    moves_spawn: bool
+    /// Steel mill and scrapyard have been looked for.
+    has_yards: bool
+    /// The tick in which somebody last looked at land.
+    turn: u64
+    /// How many places the lists of this world hold, none until it is known to be an ordinary one, and the lists of the map.
+    listed: Option<u64>
+    map: Option<MapLists>
+    pub wild: Wild
+    ports: WildPorts
+}
+
+pub fn Towns.new() -> Towns {
+    let strewn = ic_site.read_strewn(ic_core.Table.parse(site_table("world/wild_places.tsv")))
+    Towns { planner: .None, heights: Map.new(), sea: 0, names: Map.new(), moves_spawn: false, has_yards: false, turn: 0, listed: .None, map: .None, wild: Wild.new(strewn), ports: WildPorts.new(strewn) }
+}
+
+fn biomes_by_hash() -> Map<u64, str> needs { marrow.Data } {
+    let out: Map<u64, str> = Map.new()
+    for name in ic_host.biome_names() { out.insert(std.hash.xxh64(name, 0), name.replace("minecraft:", "")) }
+    out
+}
+
+/// Whoever plans places, roads or railways asks for its turn first: a look at land that is not made yet takes milliseconds, so only one
+/// of them works in a tick.
+pub fn Game.land_turn(mut g: Game) -> bool {
+    if g.towns.turn == g.clock { return false }
+    g.towns.turn = g.clock
+    true
+}
+
+/// How high the land is at these columns; none while some are not known. Looks at one after the other until this time.
+fn Towns.look(mut t: Towns, columns: [(i64, i64)], until: u64) -> Option<Vec<i64>> needs { marrow.Core, marrow.WorldRead } {
+    let out: Vec<i64> = []
+    for c in columns {
+        if t.heights.lookup(c) is .None {
+            let one = [marrow.gen_column_sample_empty()]
+            if ic_host.now_ns() >= until || marrow.WorldRead.sample_gen_columns(0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, marrow.GEN_SAMPLE_FLAG_SKIP_BIOME, [c.0.to_i32(), c.1.to_i32()], mut one) != 1 { return .None }
+            t.heights.insert(c, one[0].height.to_i64())
+            t.sea = one[0].sea_level.to_i64()
+        }
+        out.push(t.heights.lookup(c) ?? 0)
+    }
+    .Some(out)
+}
+
+/// The biomes at these columns, "" for one nobody knows.
+fn Towns.biomes(mut t: Towns, columns: [(i64, i64)]) -> Vec<str> needs { marrow.Data, marrow.WorldRead } {
+    if t.names.is_empty() { t.names = biomes_by_hash() }
+    let asked: Vec<i32> = []
+    for c in columns {
+        asked.push(c.0.to_i32())
+        asked.push(c.1.to_i32())
+    }
+    let out = Vec.filled<marrow.GenColumnSample>(columns.len(), marrow.gen_column_sample_empty())
+    let _ = marrow.WorldRead.sample_gen_columns(0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, marrow.GEN_SAMPLE_FLAG_SKIP_HEIGHT, asked, mut out)
+    out.map { s => t.names.lookup(s.biome_hash) ?? "" }
+}
+
+/// Goes on with the plan of an ordinary world until it stands: first what belongs to the spawn town, then the nations.
+fn nations_tick(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.towns.moves_spawn {
+        g.towns.moves_spawn = false
+        let (x, y, z) = spawn_point(g.built.twins[0])
+        let _ = marrow.WorldWrite.set_world_spawn(0, x, y, z, 0.0, 0.0)
+    }
+    if !g.realty.asked || g.realty.open { return }
+    if !g.lands.realm.planning.known && marrow.WorldRead.world_spawn() is .Some(s) && s.dim == 0 { g.spawn_known(s.x, s.z, ic_host.world_seed()) }
+    if g.towns.listed != .Some(g.built.twins.len()) { list_places(mut g) }
+    if !g.built.spared.is_empty() { for (x, z) in std.mem.take(mut g.built.spared) { g.realty.land.spare(x, z) } }
+    if !g.lands.realm.planning.known { return }
+    if g.lands.realm.planning.done || g.towns.has_yards && !g.settings.on(ic_core.FACTIONS_BUILD_NATIONS) {
+        strewn_tick(mut g)
+        wild_ports_tick(mut g)
+        return
+    }
+    if !g.land_turn() { return }
+    let until = ic_host.now_ns() + PLAN_NS
+    if !g.towns.has_yards {
+        g.towns.has_yards = g.set_yards(until)
+        return
+    }
+    let taken: Vec<ic_realm.Land> = []
+    for t in g.built.twins { for b in t.boxes { taken.push(ic_realm.Land { x0: b.x0, z0: b.z0, x1: b.x1, z1: b.z1 }) } }
+    let p = match std.mem.replace(mut g.towns.planner, .None) {
+        .Some(begun) => begun,
+        .None => ic_realm.Planner.new(g.lands.t, (g.lands.realm.planning.x, g.lands.realm.planning.z), g.lands.realm.planning.seed, g.settings.whole(ic_core.FACTIONS_CAPITAL_DISTANCE), taken, g.settings.on(ic_core.HEISTS_BUILD_SITES)),
+    }
+    loop {
+        let columns = p.asks()
+        match p.wants() {
+            .Biomes => p.hear_biomes(g.towns.biomes(columns)),
+            .Heights => {
+                let .Some(heights) = g.towns.look(columns, until) else {
+                    g.towns.planner = .Some(p)
+                    return
+                }
+                p.hear(heights, g.towns.sea)
+            },
+            .Nothing => { break },
+        }
+    }
+    ic_host.log("the nations have ${p.places.len()} places, after ${g.towns.heights.len()} looks at the land")
+    if !p.lacks.is_empty() { ic_host.log("no room in this world for: ${std.text.join(p.lacks, ", ")}") }
+    g.towns.heights.clear()
+    g.lands.realm.settle(p.places, p.roads)
+    let first = g.built.twins.len()
+    for s in p.places { if copy_of(g.lands.t.nation_places, s, g.settings.on(ic_core.HEISTS_BUILD_SITES)) is .Some(t) { g.built.twins.push(t) } }
+    g.built.call_up(first)
+}
+
+/// The place of the nation map this settlement of the plan is a copy of, where it stands here, with the banks and casino beside it or without.
+fn copy_of(places: ic_core.Table, s: ic_realm.Settlement, sites: bool) -> Option<ic_site.Twin> {
+    let r = places.row(s.like)?
+    let all = ic_realm.lands_of(places.text(r, 8)).map { a => ic_site.Area { x0: a.x0, z0: a.z0, x1: a.x1, z1: a.z1 } }
+    let land = all[0]
+    let t = ic_site.Twin.new(s.like, if sites { all.clone() } else { [land].to_vec() }, places.int(r, 4) - 1, (places.int(r, 3), places.int(r, 5)), (s.x, s.z), s.y, s.turn)
+    // some reach into the place itself
+    if !sites { for a in all[1..all.len()] { t.without.push(t.over(a)) } }
+    if places.text(r, 6) != "" && !ic_realm.is_lot(s.kind) {
+        let deep = if s.kind == "capital" { CAPITAL_BASIN } else { PORT_BASIN }
+        t.basin = .Some(t.over(match places.int(r, 6) {
+            0 => ic_site.Area { z0: land.z1 - deep + 1, ..land },
+            1 => ic_site.Area { x1: land.x0 + deep - 1, ..land },
+            2 => ic_site.Area { z1: land.z0 + deep - 1, ..land },
+            _ => ic_site.Area { x0: land.x1 - deep + 1, ..land },
+        }))
+    }
+    .Some(t)
+}
+
+// ---- the spawn town
+
+/// A place of the map that can stand elsewhere: its ground on the map, how high that is, and its middle.
+struct Pattern { name: str, boxes: Vec<ic_site.Area>, ground: i64, middle: (i64, i64) }
+
+/// The town, the casino, the road between them with its houses and the police station, the avenue to the station, the park and the north district.
+const TOWN_BOXES: [(i64, i64, i64, i64); 8] = [(-58, -54, 58, 52), (-267, -48, -155, 48), (-155, -27, -57, 66), (-9, 51, 9, 77), (-100, 78, 100, 109),
+    (-24, 109, 19, 129), (59, -74, 381, 72), (-150, -210, 56, -52)]
+const TOWN_SEED: i64 = 24301
+const SPAWN_TOWN: str = "Spawn Town"
+
+fn pattern(name: str, boxes: [(i64, i64, i64, i64)], ground: i64, middle: (i64, i64)) -> Pattern {
+    Pattern { name: name.clone(), boxes: boxes.to_vec().map { b => ic_site.Area { x0: b.0, z0: b.1, x1: b.2, z1: b.3 } }, ground: ground, middle: middle }
+}
+
+fn Pattern.at(p: Pattern, to: (i64, i64), y: i64, turn: i64) -> ic_site.Twin { ic_site.Twin.new(p.name, p.boxes, p.ground, p.middle, to, y, turn) }
+
+/// Where everybody appears: on the plaza, looking at the town.
+fn spawn_point(town: ic_site.Twin) -> (i32, i32, i32) {
+    let (x, y, z) = town.here(0, 72, -18)
+    (x.to_i32(), y.to_i32(), z.to_i32())
+}
+
+/// A pattern set down at a spot, on the middle height of nine columns under its first box; none while they are not known.
+fn Pattern.twin(p: Pattern, to: (i64, i64), mut t: Towns, until: u64) -> Option<ic_site.Twin> needs { marrow.Core, marrow.WorldRead } {
+    let b = p.at(to, p.ground, 0).boxes[0]
+    let columns: Vec<(i64, i64)> = []
+    for i in 0i64..3 { for k in 0i64..3 { columns.push((b.x0 + (b.x1 - b.x0) * i / 2, b.z0 + (b.z1 - b.z0) * k / 2)) } }
+    let .Some(heights) = t.look(columns, until) else { return .None }
+    heights.sort()
+    .Some(p.at(to, std.num.max(heights[4], t.sea + 1) - 1, 0))
+}
+
+/// Finds a dry spot that nothing else takes, going round the town from `angle` on. False while the land is not known; then it begins
+/// again, and what was looked at before costs nothing.
+fn Game.set_near(mut g: Game, p: Pattern, town: (i64, i64), angle: f64, far: i64, until: u64) -> bool needs { marrow.Core, marrow.WorldRead } {
+    if g.built.twins.any({ t => t.name == p.name }) { return true }
+    let (turn, away) = (angle, far)
+    for tries in 0..32 {
+        let to = (town.0 + (ic_core.cos(turn) * away.to_f64()).to_i64(), town.1 + (ic_core.sin(turn) * away.to_f64()).to_i64())
+        let .Some(height) = g.towns.look([to], until) else { return false }
+        if height[0] <= g.towns.sea {
+            turn += 0.5
+            continue
+        }
+        let .Some(t) = p.twin(to, mut g.towns, until) else { return false }
+        // So far apart that no chunk has something of two.
+        if !g.built.twins.any({ o => o.boxes.any({ a => t.boxes.any({ b => a.grow(16).meets(b) }) }) }) {
+            g.built.twins.push(t)
+            g.built.call_up(g.built.twins.len() - 1)
+            return true
+        }
+        turn += 0.6
+        if tries % 8 == 7 { away += 60 }
+    }
+    true
+}
+
+/// A steel mill and a scrapyard near the spawn town; false while they need more land to look at.
+fn Game.set_yards(mut g: Game, until: u64) -> bool needs { marrow.Core, marrow.WorldRead } {
+    if g.built.twins.is_empty() { return true }
+    let (x, _y, z) = g.built.twins[0].here(0, 0, 0)
+    let rng = ic_core.Rng.new(g.lands.realm.planning.seed ^ TOWN_SEED)
+    let angle = rng.next_f64() * 6.283185307179586
+    let (mill, second, yard) = (190 + rng.next_int(50).to_i64(), angle + 2.2 + rng.next_f64(), 170 + rng.next_int(60).to_i64())
+    g.set_near(pattern("Steel Mill", [(-10834, 4004, -10750, 4108)], 67, (-10793, 4055)), (x, z), angle, mill, until)
+        && g.set_near(pattern("Scrapyard", [(1390, 613, 1474, 683)], 69, (1431, 647)), (x, z), second, yard, until)
+}
+
+/// The town is there from now on; its blocks come with the chunks.
+fn Game.found_town(mut g: Game, spawn: (i64, i64)) needs { marrow.Core, marrow.WorldRead } {
+    let .Some(town) = pattern(SPAWN_TOWN, TOWN_BOXES, 71, (0, 0)).twin(spawn, mut g.towns, std.u64.MAX) else { return }
+    let (x, _y, z) = town.here(0, 0, 0)
+    g.lands.realm.planning.x = x
+    g.lands.realm.planning.z = z
+    // The chunk everybody appears in comes first.
+    let at = spawn_point(town)
+    g.built.todo = [(at.0 >> 4, at.2 >> 4)]
+    g.built.twins = [town]
+    g.built.call_up(0)
+    g.towns.moves_spawn = true
+}
+
+/// Whether the world is made from the nation map: beyond it all is sea of one depth. So is a flat world, but with its sea at the bottom.
+fn Towns.on_map(mut t: Towns) -> bool needs { marrow.Core, marrow.WorldRead } {
+    let .Some(heights) = t.look([(40000, 0), (41000, 500), (39000, -900)], std.u64.MAX) else { return true }
+    t.sea > 0 && heights.all({ h => h == heights[0] })
+}
+
+/// The plan of an ordinary world begins at its spawn, once.
+fn Game.spawn_known(mut g: Game, x: i32, z: i32, seed: u64) needs { marrow.Core, marrow.WorldRead } {
+    if g.lands.realm.planning.known || g.towns.on_map() { return }
+    g.lands.realm.planning.known = true
+    g.lands.realm.planning.x = x.to_i64()
+    g.lands.realm.planning.z = z.to_i64()
+    // the generator of random numbers takes no more of it
+    g.lands.realm.planning.seed = (seed & 281474976710655).to_i64()
+    if g.settings.on(ic_core.WORLD_BUILD_SPAWN_TOWN) { g.found_town((x.to_i64(), z.to_i64())) }
+}
+
+/// The game looks for a place where somebody without a bed appears, near the world's spawn: from now on that is in the town.
+pub fn Game.spawn_asked(mut g: Game, ev: marrow.WorldSpawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.kind != marrow.WORLD_SPAWN_FIND || ev.dim != 0 || g.realty.open { return }
+    g.spawn_known(ev.x, ev.z, ev.seed)
+    if g.built.twins.is_empty() || g.built.twins[0].name != SPAWN_TOWN { return }
+    let (x, y, z) = spawn_point(g.built.twins[0])
+    if g.towns.moves_spawn || (ev.x, ev.z) == (x, z) { let _ = marrow.WorldWrite.set_world_spawn(0, x, y, z, 0.0, 0.0) }
+}
+
+// ---- the chunks of a place
+
+/// Goes on with a chunk of a twin; false when some of it has to wait for the next call.
+fn MapBuild.settle(mut m: MapBuild, i: u64, cx: i32, cz: i32, made: bool) -> bool needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    let built = m.what(cx, cz)
+    if built is .Some(b) {
+        let kinds: Vec<u32> = []
+        for s in b.states { if kinds.is_empty() || kinds[kinds.len() - 1] != m.ids[s.to_u64()] { kinds.push(m.ids[s.to_u64()]) } }
+        m.meet(kinds)
+    }
+    let near = m.twins.filter { t => t.touches(cx, cz) }
+    let sea = (ic_host.sea_level(0) - WORLD_FLOOR).to_u64()
+    let half = m.begun.remove(chunk_key(cx, cz)) ?? Begun { bits: Vec.filled<u8>(64, 0), fresh: made }
+    let soil = ic_site.wild_soil(ic_host.biome_name(0, cx * 16 + 8, m.twins[i].ground.to_i32(), cz * 16 + 8))
+    let shore = if soil.0 == "minecraft:red_sand" { soil } else { ("minecraft:sand", "minecraft:sandstone") }
+    let plot = ic_site.Plot { now: [], done: half.bits[0..32].to_vec(), kept: half.bits[32..64].to_vec(), fresh: half.fresh, sea: sea,
+        wild: (state_number(soil.0), state_number(soil.1)), shore: (state_number(shore.0), state_number(shore.1)), water: state_number("minecraft:water"), stone: m.ground }
+    // Most land lies in a third of the layers.
+    for (first, tall) in [ic_site.layers(near, built, sea), (0u64, ic_site.CHUNK_TALL)] {
+        plot.first = first
+        plot.now = Vec.filled<u32>(tall << 8, 0)
+        if marrow.WorldRead.get_blocks(0, cx * 16, first.to_i32() + WORLD_FLOOR, cz * 16, 16, tall.to_u32(), 16, mut plot.now).to_u64() != plot.now.len() {
+            m.begun.insert(chunk_key(cx, cz), half)
+            return false
+        }
+        // A section without any block may be unknown.
+        for c in 0..plot.now.len() { if plot.now[c] == marrow.BLOCK_UNLOADED { plot.now[c] = 0 } }
+        m.meet(plot.now)
+        if plot.holds({ s => m.matter(s) }) { break }
+    }
+    let task = ic_site.changes(near, cx, cz, plot, built, m.ids, m.late, { s => m.matter(s) })
+    if !made || !write_sections(cx, cz, task.cells, task.hung) {
+        let left = write_columns(cx, cz, task.cells, mut plot.done, if made { MADE_ROOM } else { TICK_ROOM })
+        if left == 0 || !write_cells(cx, cz, task.hung, left) {
+            for b in task.kept { plot.done.push(b) }
+            m.begun.insert(chunk_key(cx, cz), Begun { bits: plot.done, fresh: half.fresh })
+            return false
+        }
+    }
+    if built is .Some(b) { m.note_signs(cx, cz, b) }
+    for c in 0u64..256 { if task.keeps(c) {
+        let (x, z) = (cx.to_i64() * 16 + (c & 15).to_i64(), cz.to_i64() * 16 + (c >> 4).to_i64())
+        if m.twins[i].has(x, z) { m.spared.push((x, z)) }
+    } }
+    m.finish(cx, cz)
+    true
+}
+
+fn chunk_key(cx: i32, cz: i32) -> u64 { (cx + 8388608).to_u64() << 32 | (cz + 8388608).to_u64() }
+
+/// Writes a chunk the game has just made at one go; false, and nothing done, when more layers change than fit into one call.
+fn write_sections(cx: i32, cz: i32, cells: [(u64, u32)], hung: [(u64, u32)]) -> bool needs { marrow.WorldWrite } {
+    let sections: Vec<(u64, Vec<u32>, Vec<u16>)> = []
+    let room = MADE_ROOM
+    // most cells are in the section of the one before and have its state
+    let (at, kind): (u64, u64) = (0, 0)
+    for all in [cells, hung] {
+        for (cell, state) in all {
+            let level = cell >> 12
+            let moves = sections.is_empty() || sections[at].0 != level
+            if moves {
+                at = match sections.find_index({ s => s.0 == level }) {
+                    .Some(known) => known,
+                    .None => {
+                        if room < SECTION_BYTES { return false }
+                        room -= SECTION_BYTES
+                        sections.push((level, [], Vec.filled<u16>(4096, marrow.CHUNK_SECTION_UNCHANGED)))
+                        sections.len() - 1
+                    },
+                }
+            }
+            if moves || sections[at].1[kind] != state {
+                kind = match sections[at].1.find_index({ s => s == state }) {
+                    .Some(known) => known,
+                    .None => {
+                        if room < 4 { return false }
+                        room -= 4
+                        sections[at].1.push(state)
+                        sections[at].1.len() - 1
+                    },
+                }
+            }
+            sections[at].2[cell & 4095] = kind.to_u16()
+        }
+    }
+    for s in sections { if !marrow.WorldWrite.write_chunk_sections(0, cx, cz, s.0.to_i32() + (WORLD_FLOOR >> 4), marrow.SEC_FLAG_SYNC_POI, s.1, s.2) { return false } }
+    true
+}
+
+/// Writes column after column, each whole, and notes which are done. Gives the room that is left, 0 when some have to wait.
+fn write_columns(cx: i32, cz: i32, cells: [(u64, u32)], mut done: Vec<u8>, room: u64) -> u64 needs { marrow.WorldWrite } {
+    let columns: Vec<Vec<(i32, u32)>> = []
+    for _c in 0..256 { columns.push([]) }
+    for (cell, state) in cells { columns[cell & 255].push(((cell >> 8).to_i32() + WORLD_FLOOR, state)) }
+    let left = room
+    for c in 0..256 {
+        let runs: Vec<(i32, i32, u32)> = []
+        for (y, state) in columns[c] {
+            let last = runs.len()
+            if last > 0 && runs[last - 1].1 == y - 1 && runs[last - 1].2 == state { runs[last - 1].1 = y } else { runs.push((y, y, state)) }
+        }
+        let cost: u64 = 0
+        for r in runs { cost += 24 + 16 * (r.1 - r.0 + 1).to_u64() }
+        if cost >= left { return 0 }
+        left -= cost
+        let (x, z) = (cx * 16 + (c & 15).to_i32(), cz * 16 + (c >> 4).to_i32())
+        for r in runs { marrow.WorldWrite.fill_box(0, x, r.0, z, x, r.1, z, r.2) }
+        done[c >> 3] |= 1u8 << (c & 7).to_u8()
+    }
+    left
+}

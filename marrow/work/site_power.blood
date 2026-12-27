@@ -1,0 +1,161 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A generator in a generator spot of a building feeds the whole site: the ground it stands on and all of the same owner's that
+// touches it. When it carries everything there, the site needs no town power; else the town bills the missing share.
+
+/// Kilowatts of each kind of generator, in the order of generators.tsv.
+const GEN_KW: [i64; 8] = [0, 10, 8, 12, 60, 150, 600, 2000]
+const MINUTE: i64 = 1200
+
+pub struct OwnGrid {
+    /// Places in the list of claims.
+    pub lands: Vec<u64>
+    pub supply: i64 = 0, pub demand: i64 = 0
+    pub stopped: i64 = 0
+    /// Ticks until the first generator is out of fuel, -1 when none burns any.
+    pub lasts: i64 = -1
+}
+
+pub fn OwnGrid.covers(o: OwnGrid) -> bool { o.supply > 0 && o.supply >= o.demand }
+
+/// What the town still charges of a day's fee: the missing share, rounded up.
+pub fn missing_share(fee: i64, supply: i64, demand: i64) -> i64 {
+    if supply <= 0 { return fee }
+    if supply >= demand { return 0 }
+    std.num.min(fee, (fee * (demand - supply) + demand - 1) / demand)
+}
+
+/// By the blocks a machine fills.
+fn MachineDef.draws(def: MachineDef) -> i64 {
+    let v = def.w.to_i64() * def.d.to_i64() * def.h.to_i64()
+    if v <= 12 { 5 } else if v <= 36 { 10 } else if v < 100 { 20 } else { 40 }
+}
+
+/// `strong`: its owner knows how to get half as much again out of a fusion reactor.
+pub fn gen_kw(def: u8, strong: bool) -> i64 {
+    let kw = GEN_KW[def.to_u64()]
+    if strong && def == GEN_FUSION { kw * 3 / 2 } else { kw }
+}
+
+pub const GEN_REACTOR: u8 = 6
+const GEN_FUSION: u8 = 7
+
+fn Work.joined(w: Work, first: u64) -> Vec<u64> {
+    let out: Vec<u64> = [first]
+    let i: u64 = 0
+    while i < out.len() {
+        let a = w.claims[out[i]]
+        for k in 0..w.claims.len() {
+            let b = w.claims[k]
+            if b.owner == a.owner && a.x0 <= b.x1 + 1 && b.x0 <= a.x1 + 1 && a.z0 <= b.z1 + 1 && b.z0 <= a.z1 + 1 && !out.contains(k) { out.push(k) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Is this on one of these pieces of land? Machines are asked about by the thousand, so nobody else's land is looked at.
+fn Work.on_lands(w: Work, lands: Vec<u64>, x: i64, z: i64) -> bool {
+    lands.any({ i => i < w.claims.len() && x >= w.claims[i].x0 && x <= w.claims[i].x1 && z >= w.claims[i].z0 && z <= w.claims[i].z1 })
+}
+
+fn Work.grid_of(w: Work, x: i64, z: i64) -> Option<u64> { w.grids.find_index({ o => w.on_lands(o.lands, x, z) }) }
+
+/// The site here, if generators of its own stand on it.
+pub fn Work.own_grid(w: Work, dim: i32, pos: Pos) -> Option<u64> { if dim == 0 { w.grid_of(pos.x, pos.z) } else { .None } }
+
+pub fn Work.is_self_powered(w: Work, dim: i32, pos: Pos) -> bool { w.own_grid(dim, pos) is .Some(o) && w.grids[o].covers() }
+
+/// Tells `f` where on the surface something draws power, and how much.
+fn Work.each_draw(w: Work, f: (i64, i64, i64) -> ()) {
+    for role in [Role.Machine, .Smelter, .Pump, .Refinery] { for i in 0..w.count_of(role) {
+        let p = w.place_of(Cell { role: role, idx: i })
+        if p.dim == 0 { f(p.pos.x, p.pos.z, w.t.machines[p.kind.to_u64()].draws()) }
+    } }
+    for (x, z, kw) in w.other_draw { f(x, z, kw) }
+}
+
+/// Works out every site with generators anew: after the land was told, and when something about the power changed.
+pub fn Work.know_grids(mut w: Work) {
+    let old = std.mem.replace(mut w.grids, [])
+    for i in 0..w.gens.len() {
+        let g = w.gens[i]
+        if g.kw < 0 || g.dim != 0 { continue }
+        let c = claim_at(w, g.pos.x, g.pos.z)
+        if c < 0 || w.claims[c.to_u64()].owner == "" { continue }
+        let o = w.grid_of(g.pos.x, g.pos.z) ?? w.grids.len()
+        if o == w.grids.len() {
+            let lands = w.joined(c.to_u64())
+            w.grids.push(OwnGrid { lands: lands })
+        }
+        if !g.running {
+            w.grids[o].stopped += 1
+            continue
+        }
+        w.grids[o].supply += g.kw
+        if !w.t.gens[g.def.to_u64()].free {
+            let left = burns(w.t, g)
+            if w.grids[o].lasts < 0 || left < w.grids[o].lasts { w.grids[o].lasts = left }
+        }
+    }
+    if !w.grids.is_empty() {
+        let need = Vec.filled<i64>(w.grids.len(), 0)
+        w.each_draw { x, z, kw => if w.grid_of(x, z) is .Some(o) { need[o] += kw } }
+        for o in 0..need.len() { w.grids[o].demand = need[o] }
+    }
+    if old.len() != w.grids.len() { w.power_dirty = true }
+    else { for i in 0..old.len() { if old[i].covers() != w.grids[i].covers() || old[i].lands != w.grids[i].lands { w.power_dirty = true } } }
+}
+
+/// Ticks it can still run on what it holds.
+fn burns(t: Tables, g: Generator) -> i64 { if t.gens[g.def.to_u64()].water { std.num.min(g.fuel, g.water) } else { g.fuel } }
+
+/// A site's generator runs on when nobody is near: one that burns fuel uses it up, sun and wind are taken for granted.
+fn tick_far_generator(mut w: Work, i: u64) {
+    let was = w.gens[i].running
+    let def = w.t.gens[w.gens[i].def.to_u64()]
+    if def.free { w.gens[i].running = w.gens[i].enabled }
+    else if was {
+        if !w.gens[i].saves || w.time % 5 != 0 { w.gens[i].fuel = std.num.max(w.gens[i].fuel - 1, 0) }
+        if def.water { w.gens[i].water = std.num.max(w.gens[i].water - 1, 0) }
+        w.gens[i].running = burns(w.t, w.gens[i]) > 0
+    }
+    if w.gens[i].running != was {
+        w.power_dirty = true
+        w.power_ver += 1
+    }
+}
+
+/// What the town charges this land a day.
+pub fn Work.grid_fee(w: Work, claim: u64) -> i64 {
+    let fee = claim_fee(w.claims[claim])
+    match w.grids.find_index({ o => o.lands.contains(claim) }) { .Some(o) => missing_share(fee, w.grids[o].supply, w.grids[o].demand), .None => fee }
+}
+
+/// How the site here stands, with generators of its own or without, "" when there is nothing to say.
+pub fn Work.site_line(w: Work, x: i64, z: i64) -> str {
+    if w.grid_of(x, z) is .Some(o) { return w.grid_line(w.grids[o]) }
+    let c = claim_at(w, x, z)
+    if c < 0 || w.claims[c.to_u64()].owner == "" { return "" }
+    let site = OwnGrid { lands: w.joined(c.to_u64()) }
+    let need: i64 = 0
+    w.each_draw { dx, dz, kw => if w.on_lands(site.lands, dx, dz) { need += kw } }
+    site.demand = need
+    w.grid_line(site)
+}
+
+/// How a site with its own generators stands, "" when there is nothing to say.
+pub fn Work.grid_line(w: Work, o: OwnGrid) -> str {
+    if o.supply <= 0 && o.demand <= 0 { return "" }
+    let bill: i64 = 0
+    let unordered = false
+    for c in o.lands {
+        let due = w.grid_fee(c)
+        bill += due
+        if due > 0 && !w.accts.any({ a => a.key == w.claims[c].key && a.subscribed }) { unordered = true }
+    }
+    let out = "Needs ${o.demand} kW, own generators ${o.supply} kW, grid bill ${ic_core.money(bill)} a day${if unordered { " (town power not ordered)" } else { "" }}."
+    if o.lasts >= 0 { out.push(" Fuel lasts about ${std.num.max(o.lasts / MINUTE, 1)} min.") }
+    if o.stopped > 0 { out.push(if o.stopped == 1 { " 1 generator is stopped." } else { " ${o.stopped} generators are stopped." }) }
+    out
+}

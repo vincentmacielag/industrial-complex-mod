@@ -1,0 +1,527 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Black Ledger in the game: its people and what they say, the van between its pads, its lockers and its bookshelf.
+// Rules are in ic_realm's `ledger` and in ic_people's `Network`, which knows its places. What it puts into the world
+// for a job is in `ledger_jobs`.
+
+pub const REALM_LEDGER: u32 = 30
+pub const REALM_PAD: u32 = 31
+pub const REALM_LOCKER: u32 = 32
+
+const LEDGER_ROLES: [str; 9] = ["clerk", "fixer", "fence", "launderer", "dealer", "smuggler", "enforcer", "lookout", "thug"]
+/// The screens of a View of kind REALM_LEDGER.
+const AT_CLERK: i64 = 0
+const AT_FIXER: i64 = 1
+const AT_DEALER: i64 = 2
+const AT_SMUGGLER: i64 = 3
+const AT_FENCE: i64 = 4
+/// How far a pad may be from the place it belongs to, and a locker from its pad.
+const VAN_NEAR: i64 = 6
+const LOCKER_NEAR: i64 = 60
+const VAN_TICKS: i64 = 38
+const VAN_RESTS: i64 = 100
+/// How much longer the van waits for the ground it goes to, and how far from its pad a player still counts as in it.
+const VAN_LATEST: i64 = 200
+const VAN_ROOM: f64 = 6.0
+const SHELF_TICKS: i64 = 60
+/// How far from its pad the yard of a hideout is looked at, and how many of its iron bars (about ninety) say it still stands.
+const YARD_REACH: i64 = 16
+const YARD_BARS: i64 = 20
+/// From this opinion on the van goes to hideouts too.
+const TRUSTED_REP: i64 = 30
+
+/// Somebody in the van. `at` is when it may arrive at the earliest; the ground it goes to is asked for when it leaves.
+@derive(Copy)
+struct Ride { player: u32, from: i64, to: i64, at: i64 }
+
+/// What goes on between players and the Ledger right now. Not saved.
+pub struct Contacts {
+    rides: Vec<Ride>
+    on_pad: Vec<u32>
+    rests: Map<u32, i64>
+    /// Shelves of dealers to show, which takes the tick: a button cannot open a counter.
+    shelves: Vec<(u32, str)>
+    /// The places of the map are in the network.
+    placed: bool
+    /// Which way the buildings of places met so far are turned.
+    turns: Map<i64, i64>
+    /// What the map calls its people at our posts, by their number in the cast.
+    names: Map<u64, str>
+    thugs: Vec<Thug>
+    /// Staff who died, by their number in the cast, and when others may come.
+    fallen: Vec<(u64, i64)>
+}
+
+pub fn Contacts.new() -> Contacts { Contacts { rides: [], on_pad: [], rests: Map.new(), shelves: [], placed: false, turns: Map.new(), names: Map.new(), thugs: [], fallen: [] } }
+
+fn ledger_place(at: ic_realm.Spot3) -> ic_people.Place { ic_people.place(at.x, at.y, at.z) }
+
+fn ledger_loc(g: Game, id: i64) -> Option<ic_people.LedgerLoc> {
+    let i = g.folk.people.network.loc_index(id)
+    if i < 0 { .None } else { .Some(g.folk.people.network.locs[i.to_u64()].clone()) }
+}
+
+/// The place of the Ledger nearest to this spot.
+fn ledger_here(g: Game, at: ic_realm.Spot3) -> Option<ic_people.LedgerLoc> {
+    let i = g.folk.people.network.nearest_index(ledger_place(at))
+    if i < 0 { .None } else { .Some(g.folk.people.network.locs[i.to_u64()].clone()) }
+}
+
+fn ledger_far(at: ic_realm.Spot3, pad: ic_people.Place) -> i64 {
+    let (dx, dy, dz) = (pad.x - at.x, pad.y - at.y, pad.z - at.z)
+    std.f64.sqrt((dx * dx + dy * dy + dz * dz).to_f64()).to_i64()
+}
+
+fn ledger_minutes(until: i64, now: i64) -> i64 { std.num.max(until - now, 0) / 1200 }
+
+// ---- its people ----
+
+/// A click on somebody of the Ledger; `.None` when it is nobody of theirs, else the screen to open, if any.
+fn ledger_click(mut g: Game, player: u32, id: u32) -> Option<Option<View>> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.folk.cast.find(id) is .Some(m) {
+        if g.folk.cast.members[m].area != HIDEOUT_CAST { return .None }
+        let key = g.folk.cast.members[m].key
+        if key < STAFF_KEYS || key >= PIECE_KEYS { return .None }
+        let loc = ledger_loc(g, ((key - STAFF_KEYS) / POSTS_A_SITE.to_u64()).to_i64())?
+        let man = ledger_staff(g, loc).npcs[key % POSTS_A_SITE.to_u64()].clone()
+        let name = first_name(g.folk.cast.members[m].name)
+        return .Some(ledger_meet(mut g, player, man.role, name, ic_realm.Spot3 { x: man.x, y: man.y, z: man.z }))
+    }
+    if id < ic_people.MAP_IDS || id >= ic_people.CAST_IDS { return .None }
+    let row = (id - ic_people.MAP_IDS).to_u64()
+    let man = g.folk.people.t.towns.rows[row].clone()
+    if !man.resident || !LEDGER_ROLES.any({ r => r == man.role }) { return .None }
+    .Some(ledger_meet(mut g, player, man.role, man.name, table_spot(man.at.x, man.at.y, man.at.z)))
+}
+
+/// What one of them does when a player speaks to him.
+fn ledger_meet(mut g: Game, player: u32, role: str, name: str, at: ic_realm.Spot3) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return .None }
+    let rep = g.lands.realm.ledger_rep(key)
+    let member = rep >= ic_realm.MEMBER_REP
+    let page = View { area: .Realm, kind: REALM_LEDGER, id: AT_CLERK, dim: 0, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() }
+    if role == "clerk" { return .Some(page) }
+    if role == "fixer" { return .Some(View { id: AT_FIXER, ..page }) }
+    if role == "launderer" { return .Some(View { kind: REALM_LAUNDERER, ..page }) }
+    if role == "fence" {
+        let in_front = ledger_here(g, at) is .Some(l) && l.kind == "front"
+        if ic_realm.ledger_fence_talks(rep, in_front) { return .Some(View { id: AT_FENCE, ..page }) }
+    }
+    if role == "dealer" && rep >= ic_realm.MADE_REP { return .Some(View { id: AT_DEALER, ..page }) }
+    if role == "dealer" && member {
+        g.builders.contacts.shelves.push((player, "ledger_arms"))
+        return .None
+    }
+    if role == "smuggler" && member { return .Some(View { id: AT_SMUGGLER, ..page }) }
+    let say = match role {
+        "fence" => "Who let you back here? Out.",
+        "dealer" => "Not your counter.",
+        "smuggler" => "I don't know you.",
+        "lookout" => if member { "Eyes open. Nothing coming. You're good." } else { "Keep walking." },
+        _ => if member { "You're with us. Go on in." } else { "Keep walking." },
+    }
+    let _ = ic_host.tell(player, "$name: \"$say\"")
+    .None
+}
+
+fn holds_package(g: Game, player: u32) -> Option<u64> needs { marrow.WorldRead } {
+    for s in g.trade.held(player) { if s.item == "sealed_package" { return .Some(s.slot) } }
+    .None
+}
+
+// ---- screens ----
+
+fn ledger_page(g: Game, player: u32, key: u64, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == REALM_PAD { return pad_page(g, key, v) }
+    if v.kind == REALM_LOCKER {
+        let p = ic_ui.Page.new("Ledger locker")
+        let stacks: Vec<ic_ui.Stack> = []
+        for slot in 0..ic_realm.LOCKER_SLOTS { stacks.push(look_of(g, locker_get(g, player, v, slot))) }
+        p.grid("", 0, 9, move stacks)
+        p.widgets.push(.Inventory)
+        return .Some(p)
+    }
+    let rep = g.lands.realm.ledger_rep(key)
+    let at = table_spot(v.x, v.y, v.z)
+    let p = ic_ui.Page.new(if v.id == AT_FIXER { "Fixer" } else if v.id == AT_DEALER { "Back-room dealer" } else if v.id == AT_SMUGGLER { "Smuggler" } else { "Behind the counter" })
+    if v.id == AT_FENCE { return .Some(fence_page(g, player)) }
+    if v.id == AT_CLERK && rep < ic_realm.MEMBER_REP {
+        p.text("Help you? We buy, we sell, we don't ask. If you're looking for something less ordinary, it takes an introduction. Five hundred, and a name I can vouch for.", .Plain)
+        p.button(ic_realm.DO_INTRO, 0, 0, "Pay ${ic_core.money(ic_realm.INTRO_FEE)} for an introduction")
+        return .Some(p)
+    }
+    if v.id == AT_DEALER {
+        p.text("For you, the good shelf too.", .Plain)
+        p.button(ic_realm.DO_SHELF, 0, 0, "Browse the back-room arms")
+        p.button(ic_realm.DO_SHELF, 1, 0, "Show me the elite shelf")
+        return .Some(p)
+    }
+    if v.id == AT_SMUGGLER {
+        p.text("I know a place or two off the roads. Three hundred and I'll mark one for you.", .Plain)
+        p.button_if(ic_realm.DO_TIP_PLACE, 0, 0, "Buy a location (${ic_core.money(ic_realm.TIP_FEE)})", if unknown_places(g, key).is_empty() { "You know them all" } else { "" })
+        ledger_places(g, key, at, mut p)
+        return .Some(p)
+    }
+    p.row("Rank", "${ic_people.ledger_rank(rep)}, $rep of 100", if rep >= ic_realm.MADE_REP { .Good } else { .Plain })
+    if rep < ic_realm.MEMBER_REP {
+        p.text("The clerk out front makes introductions.", .Muted)
+        return .Some(p)
+    }
+    ledger_work(g, player, key, rep, at, mut p)
+    if v.id == AT_CLERK { p.text("The bookshelf at the back opens for you. The pad behind it goes where you pay.", .Muted) }
+    ledger_places(g, key, at, mut p)
+    .Some(p)
+}
+
+fn fence_page(g: Game, player: u32) -> ic_ui.Page needs { marrow.WorldRead } {
+    let p = ic_ui.Page.new("Fence")
+    p.text(ic_realm.LEDGER_FENCE_WORDS, .Plain)
+    let h = hands_of(g, player)
+    let (_takes, pay, n) = ic_realm.ledger_fence_offer(g.lands.t, h)
+    p.button_if(ic_realm.DO_SELL_LOOT, 0, 0, "Sell all my stolen loot: ${ic_core.money(pay)}", if n == 0 { "Nothing I'd buy on you" } else { "" })
+    if h.held.any({ s => s.item == "cash_bundle" || s.item == "hot_cash" }) { p.text("Your marked cash goes to the launderer. I don't touch it.", .Muted) }
+    p
+}
+
+/// Deliveries, jobs, tips and the clean slate.
+fn ledger_work(g: Game, player: u32, key: u64, rep: i64, at: ic_realm.Spot3, mut p: ic_ui.Page) needs { marrow.WorldRead } {
+    let now = g.lands.realm.now
+    let here: i64 = match ledger_here(g, at) { .Some(l) => l.id, .None => 0 }
+    let run = g.folk.people.network.job(key)
+    p.heading("Packages")
+    if run.present && ledger_loc(g, run.dest) is .Some(to) {
+        if to.id == here { p.button(ic_realm.DO_PACKAGE, 0, 0, "Deliver the package") }
+        else { p.text("A sealed package goes to ${to.name}, at ${to.pad.x} ${to.pad.z}. ${ledger_minutes(run.deadline, now)} min left.", .Accent) }
+    } else { p.button_if(ic_realm.DO_RUN, 0, 0, "Take a smuggling run", if here == 0 { "There is nowhere to run to" } else { "" }) }
+    p.heading("Jobs")
+    if g.lands.realm.work_of(key) is .Some(w) {
+        if w.kind == "smuggle" { p.text("Take the sealed crate to the capital of ${g.trade.market.nation_name(w.nation)}, at ${w.x} ${w.z}. ${ledger_minutes(w.until, now)} min left.", .Accent) }
+        else {
+            let have = ic_realm.carried_loot(g.lands.t, g.trade.held(player))
+            p.row("Stolen goods on you", "${ic_core.money(have)} of ${ic_core.money(w.need)}", if have >= w.need { .Good } else { .Plain })
+            if w.x != 0 || w.z != 0 { p.row("Where", "${w.x} ${w.z}", .Plain) }
+            p.row("Time left", "${ledger_minutes(w.until, now)} min", .Plain)
+            p.button_if(ic_realm.DO_HAND_IN, 0, 0, "Hand in the haul", if have < w.need { "Not enough yet" } else { "" })
+        }
+        p.button_ask(ic_realm.DO_DROP_WORK, 0, 0, "Drop my crime job", "")
+    } else { for i in 0..ic_realm.LEDGER_WORK.len() { p.button(ic_realm.DO_WORK, i.to_i64(), 0, ic_realm.LEDGER_WORK[i].1) } }
+    p.heading("Favours")
+    p.button(ic_realm.DO_TIP_OFF, 0, 0, "Tip-off: where is the syndicate working? (${ic_core.money(ic_realm.TIP_FEE)})")
+    if g.lands.realm.stars(key) > 0 { p.button(ic_realm.DO_SLATE, 0, 0, "Clean slate: wipe my wanted status (${ic_core.money(ic_realm.slate_price(rep))})") }
+}
+
+fn unknown_places(g: Game, key: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for l in g.folk.people.network.locs { if !g.folk.people.network.knows(key, l.id) { out.push(l.id) } }
+    out
+}
+
+/// The places of the Ledger this player knows.
+fn ledger_places(g: Game, key: u64, at: ic_realm.Spot3, mut p: ic_ui.Page) {
+    let lines: Vec<ic_ui.Line> = []
+    for l in g.folk.people.network.locs {
+        if g.folk.people.network.knows(key, l.id) { lines.push(ic_ui.Line { a: l.id, cells: [l.name.clone(), "${l.pad.x} ${l.pad.z}", "${ledger_far(at, l.pad)} m"] }) }
+    }
+    if lines.is_empty() { return }
+    p.heading("Places you know")
+    p.widgets.push(.List { verb: 0, heads: ["Place", "Where", "Away"], widths: [6, 4, 2], lines: lines, show: 6 })
+}
+
+fn ledger_act(mut g: Game, player: u32, key: u64, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let day = market_day(g)
+    let rep = g.lands.realm.ledger_rep(key)
+    let at = table_spot(v.x, v.y, v.z)
+    if v.kind == REALM_PAD { return if act.verb == ic_realm.DO_RIDE { ledger_ride(mut g, player, key, v.id, act.a) } else { "" } }
+    if v.kind != REALM_LEDGER { return "" }
+    if v.id == AT_CLERK && act.verb == ic_realm.DO_INTRO {
+        if rep >= ic_realm.MEMBER_REP { return "" }
+        if !g.trade.market.charge(key, ic_realm.INTRO_FEE, "Ledger introduction", day) { return "Come back with the money." }
+        g.lands.realm.set_ledger_rep(key, ic_realm.MEMBER_REP)
+        if ledger_here(g, at) is .Some(l) { g.folk.people.network.learn(key, l.id) }
+        return "Welcome to the Ledger. Touch the bookshelf at the back: it opens for you now."
+    }
+    if v.id == AT_FENCE {
+        if act.verb != ic_realm.DO_SELL_LOOT { return "" }
+        let d = ic_realm.ledger_fence_sell(g.lands.t, mut g.trade.market, key, hands_of(g, player), day)
+        return crime_deal(mut g, player, key, d)
+    }
+    if rep < ic_realm.MEMBER_REP { return "" }
+    if v.id == AT_DEALER {
+        if act.verb == ic_realm.DO_SHELF && rep >= ic_realm.MADE_REP { g.builders.contacts.shelves.push((player, if act.a == 1 { "ledger_elite" } else { "ledger_arms" })) }
+        return ""
+    }
+    if v.id == AT_SMUGGLER { return if act.verb == ic_realm.DO_TIP_PLACE { buy_place(mut g, player, key, day) } else { "" } }
+    if act.verb == ic_realm.DO_RUN { return take_package(mut g, player, key, rep, at) }
+    if act.verb == ic_realm.DO_PACKAGE { return bring_package(mut g, player, key, at, day) }
+    if act.verb == ic_realm.DO_WORK { return ledger_job(mut g, player, key, act.a, at) }
+    if act.verb == ic_realm.DO_HAND_IN { return ledger_haul(mut g, player, key, day) }
+    if act.verb == ic_realm.DO_DROP_WORK {
+        g.lands.realm.drop_work(key)
+        return "Fine. Walk away. Don't expect a second favour."
+    }
+    if act.verb == ic_realm.DO_SLATE && g.lands.realm.stars(key) > 0 {
+        if !g.trade.market.charge(key, ic_realm.slate_price(rep), "Ledger clean slate", day) { return "Not enough, friend." }
+        g.lands.realm.clear_stars(key)
+        return "Done. Your name's off every list that matters. For now."
+    }
+    if act.verb == ic_realm.DO_TIP_OFF {
+        if !g.trade.market.charge(key, ic_realm.TIP_FEE, "Ledger tip-off", day) { return "Information costs ${ic_core.money(ic_realm.TIP_FEE)}." }
+        let .Some(i) = g.lands.realm.unknown_syndicate(key, at) else { return "Quiet for now." }
+        return g.lands.realm.learn_syndicate(key, i)
+    }
+    ""
+}
+
+fn buy_place(mut g: Game, player: u32, key: u64, day: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let left = unknown_places(g, key)
+    if left.is_empty() { return "You know them all." }
+    if !g.trade.market.charge(key, ic_realm.TIP_FEE, "Smuggler tip", day) { return "Not enough." }
+    let id = left[g.lands.rng.next_int(left.len())]
+    g.folk.people.network.learn(key, id)
+    let .Some(l) = ledger_loc(g, id) else { return "" }
+    hand_back(player, ic_host.item_with_words(item_bits("tip_note")[0], [(TIP_X, l.pad.x.to_i32()), (TIP_Z, l.pad.z.to_i32())]))
+    "${l.name}, at ${l.pad.x} ${l.pad.z}, is yours now. Use its pad when you get there."
+}
+
+fn hand_package(player: u32, title: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    hand_back(player, ic_host.StackInfo { bits: item_bits("sealed_package")[0], count: 1, meta: ic_host.titled(title, []) })
+}
+
+fn take_package(mut g: Game, player: u32, key: u64, rep: i64, at: ic_realm.Spot3) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(here) = ledger_here(g, at) else { return "" }
+    if g.folk.people.network.job(key).present { return "" }
+    let o = ic_people.ledger_run_offer(mut g.folk.people.network, key, rep, here.id, g.lands.realm.now)
+    if o.package && ledger_loc(g, o.dest_id) is .Some(to) { hand_package(player, "§6Sealed package for ${to.name}") }
+    o.result_text.clone()
+}
+
+fn bring_package(mut g: Game, player: u32, key: u64, at: ic_realm.Spot3, day: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(here) = ledger_here(g, at) else { return "" }
+    let slot = holds_package(g, player)
+    // ic_realm keeps what the Ledger thinks of a player; the delivery works on the network's copy of it.
+    let _ = g.folk.people.network.set_rep(key, g.lands.realm.ledger_rep(key))
+    let o = ic_people.ledger_deliver(mut g.folk.people.network, mut g.trade.market, key, here.id, g.lands.realm.now, slot is .Some(_), day)
+    g.lands.realm.set_ledger_rep(key, o.rep_after)
+    if slot is .Some(s) && o.package_after == 0 { let _ = take_stack(player, s, 1) }
+    o.result_text.clone()
+}
+
+// ---- pads ----
+
+fn pad_page(g: Game, key: u64, v: View) -> Option<ic_ui.Page> {
+    let .Some(here) = ledger_loc(g, v.id) else { return .None }
+    let rep = g.lands.realm.ledger_rep(key)
+    let p = ic_ui.Page.new("Van driver")
+    p.text("The van idles in the bay. Where to? The ride is ${ic_core.money(200)} plus a bit for distance. Cheaper the better they know you.", .Plain)
+    let from = ic_realm.Spot3 { x: here.pad.x, y: here.pad.y, z: here.pad.z }
+    let lines: Vec<ic_ui.Line> = []
+    for to in g.folk.people.network.locs {
+        if !van_goes(g, key, here, to) { continue }
+        lines.push(ic_ui.Line { a: to.id, cells: [to.name.clone(), "${ledger_far(from, to.pad)} m", ic_core.money(ic_people.ledger_fee(here.pad, to.pad, rep))] })
+    }
+    if lines.is_empty() { p.text("Nowhere I can take you yet. Visit another front, or buy a tip from a smuggler.", .Muted) }
+    else { p.widgets.push(.List { verb: ic_realm.DO_RIDE, heads: ["Place", "Away", "Fare"], widths: [6, 2, 2], lines: lines, show: 8 }) }
+    .Some(p)
+}
+
+fn van_goes(g: Game, key: u64, from: ic_people.LedgerLoc, to: ic_people.LedgerLoc) -> bool {
+    to.id != from.id && g.folk.people.network.knows(key, to.id) && (to.kind != "hideout" || g.lands.realm.ledger_rep(key) >= TRUSTED_REP)
+}
+
+fn ledger_ride(mut g: Game, player: u32, key: u64, from: i64, to: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(a) = ledger_loc(g, from) else { return "" }
+    let .Some(b) = ledger_loc(g, to) else { return "" }
+    if !van_goes(g, key, a, b) || g.builders.contacts.rides.any({ r => r.player == player }) { return "" }
+    let fare = ic_people.ledger_fee(a.pad, b.pad, g.lands.realm.ledger_rep(key))
+    if g.trade.market.balance(key) < fare { return "You can't cover the ${ic_core.money(fare)} fare." }
+    // Paid on arrival: only then is it known that there is a pad to arrive at.
+    ic_host.keep_chunk(0, (b.pad.x >> 4).to_i32(), (b.pad.z >> 4).to_i32())
+    g.builders.contacts.rides.push(Ride { player: player, from: from, to: to, at: g.lands.realm.now + VAN_TICKS })
+    g.close(g.session(player))
+    let _ = ic_host.send_player(player, ic_host.channel_hash(CH_LAW), law_pack(.Fade { ticks: 80, text: "riding in the back of the van..." }))
+    ""
+}
+
+/// Where somebody gets out at a pad: on it, or right beside it. `.None` when there is no pad or no room.
+fn van_spot(pad: ic_people.Place) -> Option<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let (x, y, z) = (pad.x.to_i32(), pad.y.to_i32(), pad.z.to_i32())
+    if !ic_host.is_loaded(0, x, z) || !ic_host.state_name(ic_host.get_block(0, x, y, z)).starts_with("indcomplex:transfer_pad") { return .None }
+    for (dx, dz) in [(0i32, 0i32), (1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] { if stands_free(0, x + dx, y + 1, z + dz) { return .Some((x + dx, y + 1, z + dz)) } }
+    .None
+}
+
+fn van_leaves(mut g: Game, r: Ride) { g.builders.contacts.rides.retain { other => other.player != r.player } }
+
+fn vans_arrive(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    for r in g.builders.contacts.rides.clone() {
+        if r.at > now { continue }
+        let (.Some(a), .Some(b), .Some((dim, x, y, z, _yaw))) = (ledger_loc(g, r.from), ledger_loc(g, r.to), ic_host.server_player_pose(r.player)) else {
+            van_leaves(mut g, r)
+            continue
+        }
+        let (dx, dy, dz) = (x - a.pad.x.to_f64() - 0.5, y - a.pad.y.to_f64() - 1.0, z - a.pad.z.to_f64() - 0.5)
+        if dim != 0 || dx * dx + dy * dy + dz * dz > VAN_ROOM * VAN_ROOM {
+            let _ = ic_host.hint(r.player, "You got out. The van leaves without you.")
+            van_leaves(mut g, r)
+            continue
+        }
+        let .Some((tx, ty, tz)) = van_spot(b.pad) else {
+            if now < r.at + VAN_LATEST { continue }
+            let _ = ic_host.tell(r.player, "Van driver: \"No way through to ${b.name} right now. Keep your money.\"")
+            van_leaves(mut g, r)
+            continue
+        }
+        let key = g.trade.account(r.player)
+        let fare = ic_people.ledger_fee(a.pad, b.pad, g.lands.realm.ledger_rep(key))
+        if key == 0 || g.trade.market.balance(key) < fare || !ic_host.teleport(r.player, 0, tx.to_f64() + 0.5, ty.to_f64(), tz.to_f64() + 0.5) {
+            let _ = ic_host.hint(r.player, "The van leaves without you.")
+            van_leaves(mut g, r)
+            continue
+        }
+        let _ = g.trade.market.charge(key, fare, "Ledger transfer", market_day(g))
+        g.folk.people.network.learn(key, r.to)
+        if !g.builders.contacts.on_pad.contains(r.player) { g.builders.contacts.on_pad.push(r.player) }
+        g.builders.contacts.rests.insert(r.player, now + VAN_RESTS)
+        let _ = ic_host.hint(r.player, "Arrived: ${b.name}")
+        van_leaves(mut g, r)
+    }
+}
+
+/// Whoever steps on a pad of the Ledger is asked where to.
+fn pads_look(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.folk.people.network.locs.is_empty() { return }
+    g.builders.contacts.on_pad = g.builders.contacts.on_pad.filter { p => players.any({ q => q == p }) }
+    for player in players {
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+        let at = ic_realm.Spot3 { x: std.f64.floor(x).to_i64(), y: std.f64.floor(y).to_i64() - 1, z: std.f64.floor(z).to_i64() }
+        if dim != 0 || !ic_host.state_name(ic_host.get_block(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32())).starts_with("indcomplex:transfer_pad") {
+            g.builders.contacts.on_pad = g.builders.contacts.on_pad.filter { p => p != player }
+            continue
+        }
+        if g.builders.contacts.on_pad.contains(player) { continue }
+        g.builders.contacts.on_pad.push(player)
+        if (g.builders.contacts.rests.lookup(player) ?? 0) > g.lands.realm.now { continue }
+        let id = g.folk.people.network.at(ledger_place(at), VAN_NEAR)
+        let key = g.trade.account(player)
+        if id < 0 || key == 0 { continue }
+        if g.lands.realm.ledger_rep(key) < ic_realm.MEMBER_REP {
+            let _ = ic_host.hint(player, "The pad hums. You have no business here.")
+            continue
+        }
+        g.folk.people.network.learn(key, id)
+        let _ = g.open(player, View { area: .Realm, kind: REALM_PAD, id: id, dim: 0, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() })
+    }
+}
+
+// ---- lockers ----
+
+fn locker_use(mut g: Game, ev: ic_host.Event, key: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.lands.realm.ledger_rep(key) < ic_realm.MEMBER_REP {
+        let _ = ic_host.hint(ev.player_id, "Locked. Members only.")
+        return .None
+    }
+    let here = std.num.max(g.folk.people.network.at(ledger_place(table_spot(ev.x, ev.y, ev.z)), LOCKER_NEAR), 0)
+    let last = g.folk.people.network.last_locker(key)
+    if last != 0 && last != here {
+        if !g.trade.market.charge(key, ic_realm.LOCKER_FEE, "Ledger locker transfer", market_day(g)) {
+            let _ = ic_host.hint(ev.player_id, "Moving your stash here costs ${ic_core.money(ic_realm.LOCKER_FEE)}. You can't cover it.")
+            return .None
+        }
+        let _ = ic_host.hint(ev.player_id, "Stash moved to this location: ${ic_core.money(ic_realm.LOCKER_FEE)}.")
+    }
+    g.folk.people.network.set_last_locker(key, here)
+    .Some(View { area: .Realm, kind: REALM_LOCKER, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+}
+
+fn locker_slots(v: View) -> u64 { if v.kind == REALM_LOCKER { ic_realm.LOCKER_SLOTS } else { 0 } }
+
+fn locker_get(g: Game, player: u32, v: View, slot: u64) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    if v.kind != REALM_LOCKER { return ic_host.StackInfo {} }
+    let .Some(key) = g.trade.accounts.lookup(player) else { return ic_host.StackInfo {} }
+    let .Some(s) = g.lands.realm.locker_get(key, slot) else { return ic_host.StackInfo {} }
+    unpack_stack(ic_space.Cargo { item: s.item, count: s.count, data: s.data })
+}
+
+fn locker_set(mut g: Game, player: u32, v: View, slot: u64, h: ic_host.StackInfo) needs { marrow.WorldRead } {
+    if v.kind != REALM_LOCKER { return }
+    let .Some(key) = g.trade.accounts.lookup(player) else { return }
+    let c = pack_stack(g, h) ?? return
+    g.lands.realm.locker_set(key, ic_realm.LockerStack { slot: slot.to_i64(), item: c.item.clone(), count: h.count.to_i64(), data: c.data.clone() })
+}
+
+// ---- the bookshelf ----
+
+/// The bookshelf in the back of a front: a door for members, a bookshelf for everybody else.
+fn ledger_shelf_use(mut g: Game, ev: ic_host.Event, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.lands.realm.ledger_rep(key) < ic_realm.MEMBER_REP && ic_host.plays_along(ev.player_id) {
+        let _ = ic_host.hint(ev.player_id, "Just a bookshelf.")
+        return
+    }
+    let opened = false
+    for y in ev.y - 1..ev.y + 2 {
+        if !turn_shelf(ev.dim, ev.x, y, ev.z, true) { continue }
+        opened = true
+        if ev.dim != 0 { continue }
+        // One that has only just shut is still looked at once more: from now on its new time counts.
+        let at = table_spot(ev.x, y, ev.z)
+        g.lands.realm.hideouts.ledger.ajar = g.lands.realm.hideouts.ledger.ajar.filter { a => a.at != at }
+        g.lands.realm.hideouts.ledger.ajar.push(ic_realm.Ajar { at: at, due: g.lands.realm.now + SHELF_TICKS })
+    }
+    if opened { ic_host.noise("minecraft:block.piston.extend", ev.dim, ev.x.to_f64() + 0.5, ev.y.to_f64() + 0.5, ev.z.to_f64() + 0.5, 0.7, 1.4) }
+}
+
+/// Opens or shuts one block of it; false when there is none, or it is so already.
+fn turn_shelf(dim: i32, x: i32, y: i32, z: i32, open: bool) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let name = ic_host.state_name(ic_host.get_block(dim, x, y, z))
+    if !name.starts_with("indcomplex:ledger_door") || name.contains("open=$open") { return false }
+    ic_host.set_named_block(dim, x, y, z, name.replace("open=${!open}", "open=$open"))
+}
+
+// ---- time ----
+
+/// Takes hideouts off the list whose building is gone, so that nobody is sent or driven to an empty place. The pad alone
+/// is not enough to judge by: the fence around the yard has to be gone too.
+fn hideouts_gone(mut g: Game) needs { marrow.Assets, marrow.WorldRead } {
+    for l in g.folk.people.network.locs.clone() {
+        if l.kind != "hideout" || g.builders.contacts.rides.any({ r => r.from == l.id || r.to == l.id }) { continue }
+        if !area_loaded(ic_site.Area { x0: l.pad.x - YARD_REACH, z0: l.pad.z - YARD_REACH, x1: l.pad.x + YARD_REACH, z1: l.pad.z + YARD_REACH }) { continue }
+        if ic_host.state_name(ic_host.get_block(0, l.pad.x.to_i32(), l.pad.y.to_i32(), l.pad.z.to_i32())).starts_with("indcomplex:transfer_pad") || yard_fenced(l.pad) { continue }
+        // It may not stand yet: the map's places are written some time after their ground is loaded.
+        let (cx, cz) = ((l.pad.x >> 4).to_i32(), (l.pad.z >> 4).to_i32())
+        if !g.built.is_done(cx, cz) && g.built.what(cx, cz) is .Some(_) { continue }
+        // The map's list would tell of it again after the next start.
+        g.folk.people.network.gone.push(ic_people.pad_key(l.pad))
+        let _ = g.folk.people.network.remove_loc(l.id)
+        let _ = g.builders.contacts.turns.remove(l.id)
+    }
+}
+
+fn yard_fenced(pad: ic_people.Place) -> bool needs { marrow.WorldRead } {
+    let bars: i64 = 0
+    for y in pad.y - 2..pad.y + 7 { for x in pad.x - YARD_REACH..pad.x + YARD_REACH + 1 { for z in pad.z - YARD_REACH..pad.z + YARD_REACH + 1 {
+        let state = ic_host.get_block(0, x.to_i32(), y.to_i32(), z.to_i32())
+        if state == 0 || !ic_host.state_name(state).starts_with("minecraft:iron_bars") { continue }
+        bars += 1
+        if bars >= YARD_BARS { return true }
+    } } }
+    false
+}
+
+/// Every tick, for the players in the game.
+fn ledger_tick(mut g: Game, players: [u32]) needs { marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.lands.realm.now
+    if now % 200 == 3 { hideouts_gone(mut g) }
+    if !g.builders.contacts.placed && g.realty.asked { ledger_map(mut g) }
+    vans_arrive(mut g)
+    for (player, company) in std.mem.take(mut g.builders.contacts.shelves) { if !clerk_counter(mut g, player, company) { let _ = ic_host.tell(player, "The shelf is empty today.") } }
+    if !g.lands.realm.hideouts.ledger.ajar.is_empty() {
+        let open = std.mem.take(mut g.lands.realm.hideouts.ledger.ajar)
+        g.lands.realm.hideouts.ledger.ajar = shut_due(open, g.lands.realm.now, 20, (0.3, 0.3, 0.3)) { at => turn_shelf(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), false) }
+    }
+    if now % 10 == 3 { pads_look(mut g, players) }
+    if now % THUG_LOOK == 6 { thugs_look(mut g, players) }
+    if now % 200 == 77 { sweep_pieces(mut g) }
+    if now % 40 == 21 { for player in players { gates_look(mut g, player) } }
+}

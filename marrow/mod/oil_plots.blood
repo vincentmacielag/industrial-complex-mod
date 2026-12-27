@@ -1,0 +1,252 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Oil plots in the world: the screen of one, the survey kit, the pumpjacks that were paid for.
+
+const APP_PLOT: u32 = 1
+/// The Refinery app: the player's plots, or the plot itself when it is only one.
+const APP_OIL: u32 = 9
+const OIL_PICK: u32 = 60
+const OIL_DESK: str = "oil_desk"
+const BUILDERS_REACH: i64 = 64
+const SITE_REACH: i64 = 24
+// How far the middle of a pumpjack is moved to find clear ground.
+const SHIFTS: [(i64, i64); 9] = [(0, 0), (3, 0), (-3, 0), (0, 3), (0, -3), (6, 0), (-6, 0), (0, 6), (0, -6)]
+
+fn viewer(t: Trade, w: ic_work.Work, row: u64, key: u64) -> ic_work.Viewer {
+    let rank = if w.plot_of(row) is .Some(i) { t.rank(w.oil.plots[i].owner, key) } else { -1 }
+    ic_work.Viewer { pays: t.pays_with(key), member: rank >= 0, manages: rank >= ic_market.PARTNER }
+}
+
+/// The accounts a plot's screen shows, as far as this player may use them.
+fn fill_purses(mut g: Game, row: u64, key: u64) {
+    let pays = g.trade.pays_with(key)
+    let has = g.trade.purse(pays, key)
+    g.work.limits.insert(pays.clone(), g.trade.limit(pays, key))
+    g.work.balances.insert(pays, has)
+    if g.work.plot_of(row) is .Some(i) {
+        let owner = g.work.oil.plots[i].owner.clone()
+        let there = g.trade.purse(owner, key)
+        g.work.limits.insert(owner.clone(), g.trade.limit(owner, key))
+        g.work.balances.insert(owner, there)
+    }
+}
+
+fn plot_view(row: u64) -> View { View { area: .Work, kind: APP_PLOT, id: row.to_i64(), anchored: false } }
+
+/// `/oilplots` lists them all; `/oilplots buy ID` presses Buy on one, as on the map.
+fn oil_command(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.realty.open { return "Oil plots are switched off on this server." }
+    if words.len() == 3 && words[1] == "buy" {
+        let i = g.maps.looker(player)
+        let said = press_mark(mut g, i, .OilPlots, words[2])
+        // Only the id of a plot that is there gets into the link.
+        if said.starts_with("Press Buy again") { oil_line(player, "", words[2]) }
+        return said
+    }
+    if words.len() > 1 { return "/oilplots, or /oilplots buy PLOT" }
+    for row in 0..g.work.t.oil_plots.len() {
+        let (all, field, pad) = (area_of(ic_work.plot_rect(g.work.t, row, "box")), area_of(ic_work.plot_rect(g.work.t, row, "field")), area_of(ic_work.plot_rect(g.work.t, row, "pad")))
+        let (x, z) = all.middle()
+        let id = if g.work.plot_of(row) is .None { g.work.t.oil_plots.text(row, 0).to_owned() } else { "" }
+        oil_line(player, "${ic_site.nation_name(g.work.t.oil_plots.text(row, 1))} at $x, $z: field ${field.width()} x ${field.depth()}, refinery ground ${pad.width()} x ${pad.depth()} ", id)
+    }
+    "Oil plots, ${ic_core.money(ic_work.PLOT_PRICE)} each. Sure oil all over the field. Also on the map, layer Oil plots."
+}
+
+/// Shows words with a Buy link for the plot `id`, or that it is sold when that is "".
+fn oil_line(player: u32, words: str, id: str) needs { marrow.WorldWrite } {
+    let end = if id == "" { "{\"text\":\"sold\",\"color\":\"gray\"}" } else { "{\"text\":\"[Buy]\",\"color\":\"green\",\"click_event\":{\"action\":\"run_command\",\"command\":\"/oilplots buy $id\"}}" }
+    let _ = ic_host.tell_json(player, "\"$words\",$end")
+}
+
+/// The plots this player's side holds.
+fn own_plots(g: Game, key: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..g.work.oil.plots.len() { if g.trade.rank(g.work.oil.plots[i].owner, key) >= 0 { out.push(g.work.plot_row(i)) } }
+    out
+}
+
+fn oil_app(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mine = own_plots(g, g.trade.account(player))
+    if mine.len() == 1 { return plot_page(mut g, player, View { id: mine[0].to_i64(), ..v }) }
+    let p = ic_ui.Page.new("Refinery")
+    if mine.is_empty() { p.text("You have no oil plot yet. Use an Oil Survey Kit on one of these to buy it:", .Plain) }
+    for row in 0..g.work.t.oil_plots.len() {
+        if if mine.is_empty() { g.work.plot_of(row).is_some() } else { !mine.contains(row) } { continue }
+        let pad = ic_work.plot_rect(g.work.t, row, "pad")
+        let name = ic_work.nice_nation(g.work.t.oil_plots.text(row, 1))
+        p.row(name, "${(pad[0] + pad[2]) / 2}, ${(pad[1] + pad[3]) / 2}", .Plain)
+        if !mine.is_empty() { p.button_if(OIL_PICK, row.to_i64(), 0, "Open $name", "") }
+    }
+    .Some(p)
+}
+
+fn oil_app_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let mine = own_plots(g, g.trade.account(player))
+    if act.verb == OIL_PICK && act.a >= 0 && mine.contains(act.a.to_u64()) {
+        g.go(player, plot_view(act.a.to_u64()))
+        return ""
+    }
+    if mine.len() == 1 { plot_act(mut g, player, View { id: mine[0].to_i64(), ..v }, act) } else { "" }
+}
+
+fn plot_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let row = v.id.to_u64()
+    if key == 0 { return .None }
+    fill_purses(mut g, row, key)
+    if g.work.plot_of(row) is .Some(i) { oil_way_look(mut g, i) }
+    .Some(g.work.plot_page(row, viewer(g.trade, g.work, row, key), v.tab))
+}
+
+fn reaches(r: [i64; 4], far: i64, x: i64, z: i64) -> bool { x >= r[0] - far && z >= r[1] - far && x <= r[2] + far && z <= r[3] + far }
+
+fn plot_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let row = v.id.to_u64()
+    if key == 0 { return "" }
+    fill_purses(mut g, row, key)
+    if act.verb == ic_work.DO_BUY_PLOT { return oil_buy(mut g, player, key, row) }
+    let who = viewer(g.trade, g.work, row, key)
+    if act.verb == ic_work.DO_GUARDS {
+        let .Some(at) = g.work.plot_of(row) else { return "" }
+        let .Some(d) = g.realty.land.deeds.find_index({ d => oil_of(g.work, d) == .Some(at) }) else { return "" }
+        let to = guards_view(mut g, player, g.realty.land.deeds[d].id.to_i64())
+        g.go(player, to)
+        return ""
+    }
+    if g.work.plot_of(row) is .Some(i) { oil_way_look(mut g, i) }
+    if act.verb != ic_work.DO_TAKE {
+        let said = g.work.plot_act(row, who, act)
+        work_books(mut g, key)
+        return said
+    }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    let (bx, by, bz) = (std.f64.floor(x).to_i64(), std.f64.floor(y).to_i64(), std.f64.floor(z).to_i64())
+    if dim != 0 || !reaches(ic_work.plot_rect(g.work.t, row, "pad"), SITE_REACH, bx, bz) { return "Go to the refinery to take barrels." }
+    let got = g.work.take_barrels(row, who, act.a)
+    if got.is_empty() { return "There is none of it in the depot." }
+    let name = g.work.t.items.ids[got.id.to_u64()].clone()
+    g.trade.give(player, ic_market.Gift { item: name, count: got.count.to_i64(), piece: ic_market.Piece {} })
+    "Took ${got.count} barrels."
+}
+
+/// How good the biome at x, z is for oil. A place that is not loaded counts as the biome at `near`.
+fn biome_worth(t: ic_work.Tables, x: i64, z: i64, near: (i64, i64)) -> f64 needs { marrow.Data, marrow.WorldRead } {
+    for (bx, bz) in [(x, z), near] {
+        let name = ic_host.biome_name(0, bx.to_i32(), 64, bz.to_i32())
+        if name.len() > 0 { return ic_work.biome_factor(t, name) }
+    }
+    1.0
+}
+
+/// The task tablet shows robots and orders. The survey kit tells where the oil is, and on an oil plot it opens the plot's screen.
+fn work_item(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if is_task_tablet(g, ev.item_hash) { return tablet_in_air(mut g, ev) }
+    if bag_open(mut g, ev) { return true }
+    if ev.item_hash != g.work.t.items.hashes[g.work.t.item("oil_survey_kit").to_u64()] { return false }
+    let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(ev.player_id) else { return false }
+    let (bx, bz) = (std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64())
+    let said = g.work.survey(bx, bz, { t, ox, oz => biome_worth(t, ox, oz, (bx, bz)) })
+    let _ = ic_host.tell(ev.player_id, said)
+    if dim == 0 && ic_work.plot_row_at(g.work.t, bx, bz) is .Some(row) { let _ = g.open(ev.player_id, plot_view(row)) }
+    true
+}
+
+fn is_free(dim: i32, x: i64, y: i64, z: i64) -> bool needs { marrow.WorldRead } { ic_host.is_free(dim, x.to_i32(), y.to_i32(), z.to_i32()) }
+
+// The height a machine would stand at in this column, the first free block over the ground.
+fn ground(x: i64, z: i64) -> i64 needs { marrow.WorldRead } {
+    let y: i64 = 200
+    while y > -60 && is_free(0, x, y - 1, z) { y -= 1 }
+    y
+}
+
+/// Puts one paid pumpjack near the middle x, z; false when nothing there is clear.
+fn stand_pump(mut g: Game, field: [i64; 4], x: i64, z: i64) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let kind = g.work.t.machine("oil_pumpjack")
+    let def_cells = ic_work.cells(g.work.t.machines[kind.to_u64()], ic_work.Pos.new(0, 0, 0), 2)
+    let (x0, x1, z0, z1) = (0i64, 0i64, 0i64, 0i64)
+    for c in def_cells {
+        x0 = std.num.min(x0, c.x)
+        x1 = std.num.max(x1, c.x)
+        z0 = std.num.min(z0, c.z)
+        z1 = std.num.max(z1, c.z)
+    }
+    for (dx, dz) in SHIFTS {
+        let (px, pz) = (x + dx - (x0 + x1) / 2, z + dz - (z0 + z1) / 2)
+        let at = ic_work.Pos.new(px, ground(px, pz), pz)
+        let firm = true
+        for c in def_cells {
+            let inside = ic_work.within(field, px + c.x, pz + c.z)
+            if !inside || c.y == 0 && !ic_host.is_firm(0, (px + c.x).to_i32(), (at.y - 1).to_i32(), (pz + c.z).to_i32()) { firm = false }
+        }
+        if firm && is_free(0, at.x, at.y, at.z) && place_machine(mut g, kind, at, 2, 0) { return true }
+    }
+    false
+}
+
+/// Sets up one paid pumpjack; the next one follows a second later.
+fn stand_next(mut g: Game, i: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.gear_due(i, ic_work.PUMP) == 0 { return }
+    let field = ic_work.plot_rect(g.work.t, g.work.plot_row(i), "field")
+    for (x, z) in g.work.pump_choices(i) {
+        // A place that is not loaded is looked at when somebody comes near.
+        if !chunk_ringed(x >> 4, z >> 4) { return }
+        if stand_pump(mut g, field, x, z) { return g.work.pump_done(i, true) }
+    }
+    g.work.pump_done(i, false)
+}
+
+fn plots_time(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.time % 40 == 11 && !(g.work.oil.plots.is_empty() && g.work.oil.left.is_empty()) { oil_seen(mut g, c) }
+    if g.work.oil.plots.is_empty() { return }
+    plots_go(mut g.work, g.trade)
+    if !g.work.oil_trucks.is_empty() { oil_trucks_go(mut g) }
+    oil_crew_tick(mut g, c)
+    if g.work.time % 20 != 0 { return }
+    for i in 0..g.work.oil.plots.len() { if g.work.oil.plots[i].ready() { stand_next(mut g, i) } }
+}
+
+// ---- the owner's own trucks ----
+
+/// Where trucks load at a refinery, as a place of the shipping company.
+fn oil_gate(mut g: Game, i: u64) -> u32 {
+    let at = ic_work.pad_cell(g.work.t, g.work.plot_row(i), 103, 205, 64)
+    g.waters.company.gate(at.x, at.y, at.z)
+}
+
+/// What a plot's screen says of the owner's trucks.
+fn oil_way_look(mut g: Game, i: u64) {
+    if !g.waters.company.has_places() { return }
+    let (owner, from) = (g.work.oil.plots[i].owner.clone(), oil_gate(mut g, i))
+    let (lacks, store) = (g.waters.company.fetch_lacks(owner, from), g.waters.company.fetch_store(owner, from))
+    let k = g.work.oil_way(i)
+    g.work.oil_ways[k].lacks = lacks
+    g.work.oil_ways[k].store = store
+}
+
+/// Asks the owner's shipping company for a truck wherever enough barrels wait. It goes for the account's own money.
+fn oil_trucks_go(mut g: Game) {
+    for (i, away) in std.mem.take(mut g.work.oil_trucks) {
+        if !g.waters.company.has_places() { return }
+        let (owner, from) = (g.work.oil.plots[i].owner.clone(), oil_gate(mut g, i))
+        let who = g.trade.market.account_owner(owner)
+        let bits = ic_work.PRODUCTS.to_vec().map({ p => item_bits(p.item)[0] })
+        let most: u32 = if g.trade.by_bits.lookup(bits[0]) is .Some(n) { std.num.max(1, g.trade.piles[n]) } else { 64 }
+        let load = g.work.oil.plots[i].truck_load(ic_sea.OWN_STACKS, most.to_i64())
+        let goods = load.map({ l => ic_sea.Goods { item: bits[l.0], count: l.1.to_u32(), most: most } })
+        // The refinery tells of its trips itself when its owner comes back.
+        let firm = g.trade.company(owner)
+        let hist = if away && firm is .None { g.trade.market.acct.hist.clone() } else { [] }
+        let log = if away && firm is .Some(b) { g.trade.market.biz.list[b].log.clone() } else { [] }
+        let got = g.waters.company.fetch(mut g.trade.market, owner, who, from, goods, away)
+        if away { if firm is .Some(b) { g.trade.market.biz.list[b].log = log } else { g.trade.market.acct.hist = hist } }
+        g.work.truck_went(i, load[0..got.stacks], got.cost, away, got.says)
+    }
+}
+
+fn plots_go(mut w: ic_work.Work, t: Trade) {
+    let hour = t.market.now / 72000
+    ic_work.plots_tick(mut w, { who => t.boss(who) != 0 }, { who => t.market.away_rate(who, hour) })
+}

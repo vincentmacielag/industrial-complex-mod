@@ -1,0 +1,745 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const LOT_ROWS: str = "key\tname\tnation\tkind\tx0\tz0\tx1\tz1\ty\tprice\tbare\ttier\tw\td\tsx\tsy\tsz\ncheap\t\tostrand\tshop\t10\t-5\t20\t5\t64\t700\t0\t-1\t0\t0\t12\t65\t6"
+const KEPT_ROWS: str = "code\tsay\tx0\tz0\tx1\tz1\tx\tz\nhomepark\t\t30\t-5\t40\t5\t0\t0"
+
+fn st_game() -> Game needs { std.sys.Fs } {
+    let g = Game.new()
+    g.realty.land = ic_site.Land.new(ic_site.SiteTables.load_text(site_table), LOT_ROWS, KEPT_ROWS)
+    g.realty.map = ic_site.NatMap.load(std.sys.Fs.read("ic/mod/assets/indcomplex/data/site/natmap.bin") ?? [])
+    g.realty.open = true
+    g.realty.asked = true
+    g
+}
+
+fn st_event(player: u32, x: i32, block: str) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: player, dim: 0, x: x, y: 65, z: 0, block_hash: content.id_hash("indcomplex", block), ..ic_host.event() }
+}
+
+test "nobody builds on a lot before it is theirs, and only its owner after" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        for _i in 0..45 { g.tick() }
+        // On the lot, in the park, and on nobody's land.
+        assert g.break_block(st_event(1, 15, "concrete")) && gt_chat_has(sim, "This lot is for sale.")
+        assert g.place(st_event(1, 35, "concrete")) && !g.place(st_event(1, 25, "concrete")) && !g.break_block(st_event(1, 25, "concrete"))
+        assert !g.place(ic_host.Event { dim: 1, ..st_event(1, 15, "concrete") })
+        // The board of the lot opens its page for everyone.
+        gt_move(1, 0, 11.5)
+        assert g.use_block(ic_host.Event { x: 12, z: 6, ..st_event(1, 12, "for_sale_sign") })
+        let (lot, price) = tt_button(gt_seen(g, 1), ic_site.LAND_BUY)
+        assert price == 700 && tt_click(mut g, 1, ic_site.LAND_BUY, lot, price, "").starts_with("Purchased the Small Shop")
+        assert tt_money(g, 1) == 300
+        assert !g.break_block(st_event(1, 15, "concrete")) && g.break_block(st_event(2, 15, "concrete")) && g.use_block(st_event(2, 15, "concrete"))
+        // It is still so after a save, and a partner may come in.
+        let data = site_save(g)
+        let again = st_game()
+        for _i in 0..45 { again.tick() }
+        assert (try site_load(mut again, move data)) is .Ok(_)
+        assert !again.break_block(st_event(1, 15, "concrete")) && again.break_block(st_event(2, 15, "concrete"))
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+        let (id, _on) = tt_button(gt_seen(g, 1), ic_site.LAND_LEAVE)
+        // The chunks the look asks for are here.
+        marrow.sim_set_chunks_loaded(sim, 0, 0, -1, 1, 0, true)
+        let _ = tt_click(mut g, 1, ic_site.LAND_LEAVE, id, 1, "")
+        for _i in 0..SALE_LOOK_TICKS + 1 { g.tick() }
+        // The guide pays for the first property, once.
+        assert gt_chat_has(sim, "[Guide] Done: Buy a property") && tt_money(g, 1) == 500
+        let (_same, back) = tt_button(gt_seen(g, 1), ic_site.LAND_SELL)
+        let _ = g.trade.market.ensure_account(g.trade.accounts.lookup(2) ?? 0, "Bob", 0)
+        assert tt_click(mut g, 1, ic_site.LAND_PARTNER, id, 0, "bob\n") == "Bob can now build and use machines here."
+        assert !g.break_block(st_event(2, 15, "concrete"))
+        assert tt_click(mut g, 1, ic_site.LAND_SELL, id, back, "").starts_with("Sold back.") && tt_money(g, 1) == 500 + back && back == 595
+        assert gt_chat_has(sim, "[Property] Sold back.")
+    }
+}
+
+test "a land deed claims the chunk its owner stands in" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        for _i in 0..45 { g.tick() }
+        assert g.use_block(st_event(1, 1, "realty_desk"))
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 3, 0, "")
+        let _ = tt_click(mut g, 1, ic_site.LAND_CLAIM, 0, 0, "")
+        assert tt_count(g, 1, "land_deed") == 1 && tt_money(g, 1) == 750
+        // Too near the town: the deed stays in the hand.
+        gt_move(1, 0, 4.5)
+        let deed = tt_slot(g, 1, "land_deed")
+        assert ic_host.set_player_stack_meta(1, 0, item_bits(LAND_DEED)[0], 1, 0) && ic_host.set_player_stack_meta(1, deed.to_u16(), 0, 0, 0)
+        assert g.use_item(tt_use(1, "land_deed")) && gt_chat_has(sim, "Too close to town") && tt_count(g, 1, "land_deed") == 1
+        gt_move(1, 0, 11000.5)
+        assert g.use_item(tt_use(1, "land_deed")) && tt_count(g, 1, "land_deed") == 0 && tt_money(g, 1) == 450
+        assert !g.place(st_event(1, 11001, "concrete")) && g.place(st_event(2, 11001, "concrete"))
+    }
+}
+
+test "a nation sells no lot to whom it dislikes, and refusals stand above the hotbar" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        for _i in 0..45 { g.tick() }
+        let key = g.trade.account(1)
+        let _ = g.lands.realm.set_standing(key, "ostrand", -5)
+        gt_move(1, 0, 11.5)
+        assert g.use_block(ic_host.Event { x: 12, z: 6, ..st_event(1, 12, "for_sale_sign") })
+        assert tt_click(mut g, 1, ic_site.LAND_BUY, 0, 700, "").starts_with("Needs standing 0 with Ostrand (you: -5)") && tt_money(g, 1) == 1000
+        let _ = g.lands.realm.set_standing(key, "ostrand", 0)
+        assert tt_click(mut g, 1, ic_site.LAND_BUY, 0, 700, "").starts_with("Purchased the Small Shop") && tt_money(g, 1) == 300
+        // An operator has to be in creative to build on other people's land.
+        assert g.break_block(st_event(2, 15, "concrete"))
+        let said = marrow.sim_player_messages(sim).filter { m => m.player_id == 2 && m.text.contains("'s property.") }
+        assert said.len() == 1 && said[0].kind == marrow.MSG_KIND_ACTIONBAR
+    }
+}
+
+fn st_tick(mut g: Game) needs { marrow.Data, marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    g.build_map()
+    g.tick()
+}
+
+/// One turned site: its mount and its pad, in blocks that stand for them.
+fn st_launch(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, turn: u64, cx: i32) -> (i32, i32) needs { marrow.WorldWrite } {
+    let (x, z, dx, dz) = LAUNCH_TURNS[turn]
+    let pad = (cx * 16 + x + dx, z + dz)
+    marrow.sim_set_chunk_loaded(sim, 0, cx, 0, true)
+    marrow.sim_set_chunk_loaded(sim, 0, pad.0 >> 4, pad.1 >> 4, true)
+    marrow.WorldWrite.set_block(0, cx * 16 + x, 70, z, 9001)
+    marrow.WorldWrite.set_block(0, pad.0, 70, pad.1, 9002)
+    pad
+}
+
+fn st_launch_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = gt_sim()
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    marrow.sim_register_block_state(sim, 9001, "indcomplex:launch_mount[company=true,facing=south]", true, 0, 1.0, whole)
+    marrow.sim_register_block_state(sim, 9002, "indcomplex:landing_pad[company=true,facing=south]", true, 0, 1.0, whole)
+    marrow.sim_register_block_state(sim, 9003, NATIONS_FLOOR, true, 0, 1.0, whole)
+    sim
+}
+
+test "a company's launch site is handed on once, also when its chunks load again" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        // All four turns, each in a chunk of its own.
+        for turn in 0..4 { let _ = st_launch(sim, turn, 100 + turn.to_i32() * 10) }
+        for _i in 0..5 { st_tick(mut g) }
+        // They wait until a player is within 300 blocks.
+        assert g.realty.launches.known.is_empty() && g.realty.launches.waiting.len() == 4
+        gt_move(1, 0, 1840.5)
+        for _i in 0..2 { st_tick(mut g) }
+        assert g.realty.launches.known.len() == 4
+        for s in g.realty.launches.known { assert s.company == LAUNCH_COMPANY && s.mount.y == 70 && s.pad.y == 70 }
+        assert g.realty.launches.known.any { s => s.mount == Spot { x: 1608, y: 70, z: 0 } && s.pad == Spot { x: 1570, y: 70, z: 23 } }
+        // Away and back.
+        marrow.sim_set_chunk_loaded(sim, 0, 100, 0, false)
+        st_tick(mut g)
+        marrow.sim_set_chunk_loaded(sim, 0, 100, 0, true)
+        for _i in 0..3 { st_tick(mut g) }
+        assert g.realty.launches.known.len() == 4 && g.realty.launches.waiting.is_empty()
+        // The world is left and opened again.
+        let data = site_save(g)
+        let again = st_game()
+        assert (try site_load(mut again, move data)) is .Ok(_)
+        for _i in 0..5 { st_tick(mut again) }
+        assert again.built.seq > 0 && again.realty.launches.known == g.realty.launches.known
+    }
+}
+
+test "a launch site waits for its pad, and a mount without one is nobody's" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        gt_move(1, 0, 1700.5)
+        let pad = st_launch(sim, 0, 100)
+        marrow.sim_set_chunk_loaded(sim, 0, pad.0 >> 4, pad.1 >> 4, false)
+        for _i in 0..3 { st_tick(mut g) }
+        assert g.realty.launches.known.is_empty() && g.realty.launches.waiting.len() == 1
+        marrow.sim_set_chunk_loaded(sim, 0, pad.0 >> 4, pad.1 >> 4, true)
+        for _i in 0..2 { st_tick(mut g) }
+        assert g.realty.launches.known.len() == 1
+        // A player's mount in such a column.
+        gt_move(1, 0, 3200.5)
+        let lone = st_launch(sim, 0, 200)
+        marrow.WorldWrite.set_block(0, lone.0, 70, lone.1, 1)
+        for _i in 0..3 { st_tick(mut g) }
+        assert g.realty.launches.known.len() == 1 && g.realty.launches.waiting.is_empty()
+    }
+}
+
+/// The chunk at 0 0 with all around it.
+fn st_load_amid(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 1, 1, true)
+}
+
+/// A game whose map is one post of three bricks and a torch in chunk 0 0, at 5 -44 0.
+fn st_map_game(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game needs { std.sys.Fs, marrow.WorldWrite } {
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    for (id, name) in [(9004u32, "minecraft:bricks"), (9005u32, "minecraft:torch"), (9006u32, "minecraft:stone"), (9007u32, "minecraft:oak_leaves[persistent=false]")] {
+        marrow.sim_register_block_state(sim, id, name, true, 0, 1.0, whole)
+    }
+    marrow.WorldWrite.set_block(0, 0, WORLD_FLOOR, 0, 9003)
+    marrow.WorldWrite.set_block(0, 5, -48, 0, 9006)
+    marrow.WorldWrite.set_block(0, 6, -36, 0, 9007)
+    marrow.WorldWrite.set_block(0, 14, -36, 0, 9007)
+    let g = st_game()
+    g.built.names = ["minecraft:torch", "minecraft:bricks"]
+    g.built.squares = [ic_site.test_square(0, ic_site.test_body(), [0, 1])]
+    g
+}
+
+fn st_post() -> Vec<u32> needs { marrow.WorldRead } {
+    let out: Vec<u32> = []
+    for y in [-47i32, -45, -44, -42, -41] { out.push(marrow.WorldRead.get_block(0, 5, y, 0)) }
+    out
+}
+
+test "a chunk that loads is known in the same tick, however much changes around it" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let m = MapBuild.new()
+        let _ = m.loaded()
+        for _i in 0..600 { let _ = marrow.sim_push_chunk_event(sim, 0, 9, 9, marrow.CHUNK_EVENT_BLOCKS, 0, 1, 1) }
+        marrow.sim_set_chunk_loaded(sim, 0, 30, 30, true)
+        assert m.loaded() == [(30i32, 30i32)] && m.loaded().is_empty()
+        // More than Marrow remembers: all that are loaded are looked at, and only once.
+        marrow.sim_set_chunk_loaded(sim, 0, 31, 30, true)
+        for _i in 0..16_500 { let _ = marrow.sim_push_chunk_event(sim, 0, 9, 9, marrow.CHUNK_EVENT_BLOCKS, 0, 1, 1) }
+        let all = m.loaded()
+        assert all.contains((31, 30)) && all.count({ c => c == (30i32, 30i32) }) == 1 && m.loaded().is_empty()
+    }
+}
+
+test "a new chunk gets what stands there on the map, once" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_map_game(sim)
+        st_load_amid(sim)
+        g.chunk_made(1, 0, 0)
+        assert st_post() == [0u32, 0, 0, 0, 0]
+        g.chunk_made(0, 0, 0)
+        // Ground under it, no leaves beside it, and those farther off stay.
+        assert st_post() == [9006u32, 9006, 9004, 9004, 9005]
+        assert marrow.WorldRead.get_block(0, 6, -36, 0) == 0 && marrow.WorldRead.get_block(0, 14, -36, 0) == 9007
+        // The sign of the map says what it said in the original: yellow, glowing, "A" and "BCD".
+        let said = Vec.filled<u8>(512, 0)
+        let long = marrow.WorldRead.block_entity_nbt(0, 5, -41, 0, 0, mut said)
+        assert long > 0
+        let text = std.text.from_utf8_lossy(said[0..long.to_u64()])
+        assert text.contains("front_text") && text.contains("BCD") && g.built.texts.is_empty()
+        // One over the pumps always says what fuel costs, and is left alone while that stays the same.
+        g.built.prices = [PriceSign { x: 5, y: -41, z: 0, shows: "" }]
+        for price in ["0.63", "0.71"] {
+            g.built.show_price(price)
+            let n = marrow.WorldRead.block_entity_nbt(0, 5, -41, 0, 0, mut said)
+            let now = std.text.from_utf8_lossy(said[0..n.to_u64()])
+            assert now.contains(price) && now.contains("cr / L") && !now.contains("BCD") && g.built.prices[0].shows == price
+        }
+        // What a player changes stays changed when the chunk and the world load again.
+        marrow.WorldWrite.set_block(0, 5, -44, 0, 0)
+        let again = st_map_game(sim)
+        assert (try site_load(mut again, site_save(g))) is .Ok(_)
+        for _i in 0..3 { st_tick(mut again) }
+        assert again.built.is_done(0, 0) && !again.built.todo.contains((0, 0)) && st_post()[2] == 0
+        // A chunk the game made while the mod was busy is caught up with, once those around it are there.
+        marrow.sim_set_chunk_loaded(sim, 0, 1, 1, false)
+        let late = st_map_game(sim)
+        for _i in 0..3 { st_tick(mut late) }
+        // it waits, and nobody asks for it again before something changes
+        assert !late.built.is_done(0, 0) && late.built.todo.is_empty() && late.built.is_due(0, 0)
+        marrow.sim_set_chunk_loaded(sim, 0, 1, 1, true)
+        for _i in 0..9 { st_tick(mut late) }
+        assert late.built.is_done(0, 0) && st_post() == [9006u32, 9006, 9004, 9004, 9005]
+    }
+}
+
+test "land is for sale only in the world of the nation map" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        for nations in [false, true] {
+            if nations { for x in [0i32, 1i32] { marrow.WorldWrite.set_block(0, x, WORLD_FLOOR, 0, 9003) } }
+            let g = st_game()
+            g.realty.open = false
+            g.realty.asked = false
+            g.tick()
+            assert g.realty.asked && g.realty.open == nations && g.break_block(st_event(1, 15, "concrete")) == nations
+        }
+    }
+}
+
+test "in a world without the map a parcel is sold, protected, and kept off other people's things and the border" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        let g = st_game()
+        g.realty.open = false
+        g.realty.asked = false
+        for _i in 0..45 { g.tick() }
+        g.realty.map.spawn = (3000, 0, 0)
+        let key = g.trade.account(1)
+        let who = who_is(g, 1, key)
+        let a = ic_site.Size.S.at(0, 0)
+        know_square(mut g, who, .S, a)
+        let q = g.realty.land.quote(mut g.realty.map, who, .S, 0, 0)
+        assert q.no.is_empty() && q.nation == "" && !q.coast && q.price > 0
+        // Somebody's machine on it, and then a border drawn through it.
+        let pump = g.work.put(ic_work.Place { kind: g.work.t.machine("oil_pumpjack"), pos: ic_work.Pos.new(3, 64, 4), face: 2, dim: 0 })
+        know_square(mut g, who, .S, a)
+        assert g.realty.land.quote(mut g.realty.map, who, .S, 0, 0).no == ["Somebody's containers, machines or signs stand on this land at 3, 4."]
+        let _ = g.work.take_down(pump)
+        marrow.sim_set_world_border(sim, 0, marrow.WorldBorderInfo { size: 60.0, min_x: -30.0, min_z: -30.0, max_x: 30.0, max_z: 30.0, ..marrow.world_border_default() })
+        know_square(mut g, who, .S, a)
+        assert g.realty.land.quote(mut g.realty.map, who, .S, 0, 0).no[0].starts_with("This square goes past the edge of the world")
+        marrow.sim_set_world_border(sim, 0, marrow.world_border_default())
+        know_square(mut g, who, .S, a)
+        assert g.realty.land.buy_parcel(mut g.realty.map, who, .S, 0, 0, q.price, { _n, _w => true }).0
+        assert !g.break_block(st_event(1, 15, "concrete")) && g.break_block(st_event(2, 15, "concrete"))
+    }
+}
+
+test "no parcel on what stands in the nations world, and room on all ten huge lands" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        g.realty.land = ic_site.Land.new(ic_site.SiteTables.load_text(site_table), site_table("property/lots.tsv"), site_table("property/kept.tsv"))
+        g.realty.places = ic_site.Places.parse(std.sys.Fs.read_text("ic/mod/assets/indcomplex/data/site/places.tsv") ?? "")
+        know_ground(mut g)
+        let who = who_is(g, 1, g.trade.account(1))
+        let (found, full) = g.realty.land.find_huge(mut g.realty.map, who, .L, 0, 0)
+        assert found.len() == 10 && full.is_empty()
+        let codes: Vec<str> = []
+        let unsaid: Vec<str> = []
+        for k in g.realty.land.now.kept {
+            if codes.contains(k.code) { continue }
+            codes.push(k.code.clone())
+            let no = g.realty.land.parcel_refused(mut g.realty.map, who, .S, ic_site.Size.S.at(k.at.0, k.at.1), false)
+            if !no.any({ line => line == "${k.say} at ${k.at.0}, ${k.at.1}." }) { unsaid.push("${k.code}: ${k.say} at ${k.at.0}, ${k.at.1}, but the desk says ${std.text.join(no, " | ")}") }
+        }
+        std.test.assert_eq("rows the desk does not tell", std.text.join(unsaid, "\n"), "")
+        assert codes.contains("planned") && codes.contains("military") && codes.contains("oil")
+        // Every kind of land the map knows, and what the desk says of a small parcel in its middle: how many places, and how many of them
+        // it refuses for that reason.
+        let said: Vec<str> = []
+        for (kind, why) in [("area", PLANNED), ("company", PLANNED), ("mine", PLANNED), ("quarry", PLANNED), ("dock", PLANNED), ("airport", ic_site.ASIDE),
+            ("oil_field", "An oil or fuel site stands"), ("gas_station", "An oil or fuel site stands"),
+            ("capital", "Too close to"), ("town", "Too close to"), ("colony", "Too close to"), ("hamlet", PLANNED), ("outpost", PLANNED)] {
+            let (all, shut): (u64, u64) = (0, 0)
+            for p in g.realty.places.all {
+                if p.kind != kind { continue }
+                let no = g.realty.land.parcel_refused(mut g.realty.map, who, .S, ic_site.Size.S.at(p.x, p.z), false)
+                // The grounds beside the works of the nations are there to be bought: neither planned nor set aside.
+                if p.name.ends_with(" estate ground") {
+                    assert !no.any({ line => line.starts_with(PLANNED) || line.starts_with(ic_site.ASIDE) || line.contains("lot") })
+                    continue
+                }
+                all += 1
+                if no.any({ line => line.starts_with(why) }) { shut += 1 }
+            }
+            said.push("$kind $shut of $all")
+        }
+        std.test.assert_eq("refused", std.text.join(said, ", "), "area 23 of 23, company 30 of 30, mine 10 of 10, quarry 10 of 10, dock 54 of 54, airport 46 of 46, oil_field 78 of 78, gas_station 205 of 205, capital 10 of 10, town 39 of 39, colony 26 of 26, hamlet 140 of 140, outpost 80 of 80")
+        // A lot of the map is bought as itself, never as a parcel.
+        for i in 0..g.realty.land.lots.len() {
+            if i % 50 != 0 { continue }
+            let at = g.realty.land.lots[i].area
+            let no = g.realty.land.parcel_refused(mut g.realty.map, who, .S, ic_site.Size.S.at(at.x0, at.z0), false)
+            assert no.any({ line => line.starts_with("A lot that is for sale lies in the way") })
+        }
+    }
+}
+
+test "a captured building is placed bit by bit, and waits for ground that is not loaded" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let _ = st_map_game(sim)
+        // Two wide, with its ground one below: a torch listed first, a brick, and at the top a block nobody has.
+        let shape = ic_site.Packed { w: 20, h: 3, d: 1, ground_y: 1, pal: ["minecraft:torch", "minecraft:bricks[a=b]", "other:thing"],
+            pos: [0, 20, 39, 40], idx: [0, 1, 1, 2], block_entity: [], spawns: [] }
+        let p = Placing.new(shape, 0, 0, 60, 0)
+        assert p.total() == 3 && !p.step(9)
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        assert !p.step(1) && p.done == 1 && marrow.WorldRead.get_block(0, 0, 60, 0) == 9004 && marrow.WorldRead.get_block(0, 0, 59, 0) == 0
+        assert !p.step(9) && p.done == 1
+        marrow.sim_set_chunk_loaded(sim, 0, 1, 0, true)
+        assert p.step(9) && marrow.WorldRead.get_block(0, 19, 60, 0) == 9004 && marrow.WorldRead.get_block(0, 0, 59, 0) == 9005
+        let c = Captured { pack: .Some(ic_site.Pack.parse(std.sys.Fs.read("ic/site/pack.bin") ?? [])) }
+        assert c.get("property_shop") is .Some(_) && c.get("no such thing") is .None
+    }
+}
+
+fn st_ground(x0: i64, x1: i64) -> ic_site.Area { ic_site.Area { x0: x0, z0: -20, x1: x1, z1: 20 } }
+
+test "a whole piece of ground is refused for any part that is not yours" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_game()
+        for _i in 0..45 { g.tick() }
+        assert g.ground_refused(1, 0, st_ground(0, 9)) == "" && g.ground_refused(1, 0, st_ground(21, 29)) == "" && g.ground_refused(1, 1, st_ground(0, 50)) == ""
+        assert g.ground_refused(1, 0, st_ground(0, 10)).starts_with("This lot is for sale.") && g.ground_refused(1, 0, st_ground(21, 30)).starts_with("The Industrial Park")
+        gt_move(1, 0, 11.5)
+        assert g.use_block(ic_host.Event { x: 12, z: 6, ..st_event(1, 12, "for_sale_sign") })
+        let (lot, price) = tt_button(gt_seen(g, 1), ic_site.LAND_BUY)
+        assert tt_click(mut g, 1, ic_site.LAND_BUY, lot, price, "").starts_with("Purchased")
+        assert g.ground_refused(1, 0, st_ground(0, 29)) == "" && g.ground_refused(2, 0, st_ground(0, 29)).ends_with("property.")
+        // The paper told of it. A lot of the home park goes by its own name, at what was paid.
+        g.realty.land.lots[0].name = "Garage #1"
+        g.realty.land.lots[0].nation = ""
+        g.realty.land.deeds[0].paid = 750
+        story_sale(mut g, 1, 0)
+        let told = [s.headline.clone() for s in g.trade.market.news.stories if s.headline.contains(" buys ")]
+        assert told.len() == 2 && told[0].contains(" buys a small shop in Ostrand") && told[1].ends_with(" buys Garage #1 for $$750")
+    }
+}
+
+test "the nearest police station is known only where the map's towns stand" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_map_game(sim)
+        let .Some(home) = g.police_station(10, 10) else { assert false; return }
+        assert home.name == "Spawn Town Police Station" && home.cells.len() == 4 && home.bays.len() == 6
+        g.realty.open = false
+        assert g.police_station(10, 10) is .None
+        assert st_game().police_station(10, 10) is .None
+    }
+}
+
+test "fences, panes and street lamps of the map keep their shape under this game's names" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        let known = ["chain_fence[east=false,north=false]", "chain_fence[east=true,north=false]",
+            "lit_window_pane[east=false,lit=false]", "lit_window_pane[east=true,lit=false]",
+            "street_light[facing=north,part_base=base]", "street_light[facing=north,part_base=pole]", "street_light[facing=east,part_base=head]"]
+        for i in 0..known.len() { marrow.sim_register_block_state(sim, 9100 + i.to_u32(), "indcomplex:${known[i]}", i == 0 || i == 2 || i == 4, 0, 1.0, whole) }
+        let g = st_map_game(sim)
+        // the map keeps the original's words: tools/check_states.py would take them for a mistake
+        let lamp = "street_light"
+        g.built.names = ["indcomplex:chain_fence[east=true,north=false,waterlogged=false]", "indcomplex:lit_window_pane[east=true,lit=false,waterlogged=false]",
+            "indcomplex:${lamp}[facing=north,lit=true,off=false,part=pole]", "indcomplex:${lamp}[facing=east,lit=true,off=false,part=head]", "minecraft:bricks", "other:thing"]
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        g.chunk_made(0, 0, 0)
+        assert g.built.ids == [9101u32, 9103, 9105, 9106, 9004, ic_site.NOTHING]
+        assert state_number("indcomplex:chain_fence[east=true,north=false]") == 9101
+    }
+}
+
+/// The commands a nations world with a border this wide gives when it starts.
+fn st_border(size: f64, floor: str) -> Vec<str> needs { std.sys.Fs } {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_world_border(sim, 0, marrow.WorldBorderInfo { size: size, ..marrow.world_border_default() })
+    provide { marrow.SimHost(sim) } {
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        marrow.WorldWrite.set_block(0, 0, WORLD_FLOOR, 0, marrow.WorldRead.block_state_id(floor) ?? 0)
+        let g = Game.new()
+        for _i in 0..45 { g.tick() }
+        std.mem.take(mut g.cosmos.commands)
+    }
+}
+
+test "the nation map gets its border once, and a smaller one stays" {
+    provide { std.sys.SystemFs } {
+        let fresh = st_border(59999968.0, NATIONS_FLOOR)
+        assert fresh.len() == 2 && fresh[0].ends_with("worldborder center 0 0") && fresh[1].ends_with("worldborder set 32000")
+        assert st_border(32000.0, NATIONS_FLOOR).is_empty() && st_border(5000.0, NATIONS_FLOOR).is_empty()
+        assert st_border(59999968.0, "minecraft:bedrock").is_empty()
+    }
+}
+
+test "a street light of the map stays where nobody could put one" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, 9004, "indcomplex:street_light", true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = Game.new()
+        // Its own pole stands over it already.
+        for y in [65i32, 66] { marrow.WorldWrite.set_block(0, 4, y, 0, 9004) }
+        let light = st_event(0, 4, "street_light")
+        assert !g.place(light) && marrow.WorldRead.get_block(0, 4, 65, 0) == 9004 && !gt_chat_has(sim, "Needs a clear")
+        // A player who tries that keeps it and is told, and what stood there stays.
+        assert !marrow.sim_event_cancelled(sim) && !g.place(ic_host.Event { player_id: 1, ..light }) && marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(0, 4, 65, 0) == 9004 && gt_chat_has(sim, "Needs a clear")
+    }
+}
+
+fn st_hour(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, tod: i64) { marrow.sim_set_world_info(sim, 0, marrow.WorldInfo { game_time: tod, day_time: tod, ..marrow.world_info_empty() }) }
+
+test "windows of the map light up in the evening, and one that was taken out stays out" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        marrow.sim_register_block_state(sim, 9101, "indcomplex:street_lamp[facing=north,lit=false,part_base=head]", true, 0, 1.0, whole)
+        marrow.sim_register_block_state(sim, 9102, "indcomplex:street_lamp[facing=north,lit=true,part_base=head]", true, 0, 1.0, whole)
+        let g = st_map_game(sim)
+        g.built.names = ["minecraft:torch", "indcomplex:street_lamp[facing=north,lit=false,part=head]"]
+        st_load_amid(sim)
+        st_hour(sim, 6000)
+        for _i in 0..4 { st_tick(mut g) }
+        assert st_post() == [9006u32, 9006, 9101, 9101, 9005] && g.built.lights.count() == 3
+        marrow.WorldWrite.set_block(0, 5, -44, 0, 0)
+        st_hour(sim, 15000)
+        for _i in 0..3 { st_tick(mut g) }
+        assert st_post() == [9006u32, 9006, 0, 9102, 9005] && g.built.lights.count() == 2
+        st_hour(sim, 6000)
+        for _i in 0..3 { st_tick(mut g) }
+        assert st_post() == [9006u32, 9006, 0, 9101, 9005]
+    }
+}
+
+/// The five blocks from 65 up.
+fn st_column(x: i32) -> Vec<u32> needs { marrow.WorldRead } {
+    let out: Vec<u32> = []
+    for y in 65i32..70 { out.push(marrow.WorldRead.get_block(0, x, y, 0)) }
+    out
+}
+
+test "a street lamp and a window that somebody sets down keep the hour, and the lamp comes and goes as a whole" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        let n = 9101u32
+        for part in ["base", "pole", "head"] {
+            for lit in ["false", "true"] {
+                marrow.sim_register_block_state(sim, n, "indcomplex:street_lamp[facing=east,lit=$lit,part_base=$part]", n == 9101, 0, 1.0, whole)
+                n += 1
+            }
+        }
+        marrow.sim_register_block_state(sim, 9107, "indcomplex:lit_window[lit=false]", true, 0, 1.0, whole)
+        marrow.sim_register_block_state(sim, 9108, "indcomplex:lit_window[lit=true]", false, 0, 1.0, whole)
+        for cx in 0i32..4 { for cz in -1i32..2 { marrow.sim_set_chunk_loaded(sim, 0, cx, cz, true) } }
+        let g = st_game()
+        gt_move(1, 0, 0.5)
+        st_hour(sim, 15000)
+        let foot = "indcomplex:street_lamp[facing=east,lit=false,part_base=base]"
+        fx_put(mut g, st_event(1, 25, "street_lamp"), foot)
+        fx_put(mut g, st_event(1, 26, "lit_window"), "indcomplex:lit_window[lit=false]")
+        assert st_column(25) == [9101u32, 9103, 9103, 9103, 9106] && st_column(26)[0] == 9108
+        // Morning, and the world was left and entered again.
+        st_hour(sim, 6000)
+        let again = st_game()
+        assert (try site_load(mut again, site_save(g))) is .Ok(_) && again.realty.lights.all.len() == 2
+        again.tick()
+        assert st_column(25) == [9101u32, 9103, 9103, 9103, 9105] && st_column(26)[0] == 9107
+        // A pole is hit, away from any town (in one only the block that was clicked is the player's, as in the original): the game
+        // takes that one itself.
+        again.combat.towns = []
+        assert !again.break_block(ic_host.Event { y: 67, ..st_event(1, 25, "street_lamp") })
+        assert st_column(25) == [0u32, 0, 9103, 0, 0] && fx_dropped(sim) == 1
+        marrow.WorldWrite.set_block(0, 25, 67, 0, 0)
+        for _i in 0..2 { again.tick() }
+        assert again.realty.lights.all.len() == 1
+        // Two blocks over the foot is too low for any lamp, three leaves it without its head.
+        marrow.WorldWrite.set_block(0, 27, 67, 0, 9001)
+        marrow.WorldWrite.set_block(0, 28, 68, 0, 9001)
+        for x in [27i32, 28] { fx_put(mut again, st_event(1, x, "street_lamp"), foot) }
+        assert st_column(27) == [0u32, 0, 9001, 0, 0] && st_column(28) == [9101u32, 9103, 9103, 9001, 0]
+        assert again.realty.lights.all.len() == 1
+    }
+}
+
+fn st_bare_names() -> Vec<str> { ["indcomplex:slot_machine[facing=west]", "indcomplex:vault_door[facing=north,open=false]"] }
+
+fn st_door(g: Game, y: i32) -> bool { g.scene.get(vault_prop(ic_fight.Spot { dim: 0, x: 5, y: y, z: 0 })) is .Some(_) }
+
+test "a vault door and a slot machine of the map are shown once all ground around stands, again after a restart, and one that was taken out is not" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    rt_vault_states(sim)
+    for (id, name) in [(701u32, "slot_machine[facing=west]"), (702u32, "casino_filler[tall=true]"), (703u32, "casino_filler[tall=false]")] {
+        assert rt_real(name)
+        marrow.sim_register_block_state(sim, id, "indcomplex:$name", true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    }
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        st_hour(sim, 6000)
+        st_load_amid(sim)
+        let g = st_map_game(sim)
+        g.built.names = st_bare_names()
+        g.chunk_made(0, 0, 0)
+        marrow.sim_set_chunk_loaded(sim, 0, 1, 1, false)
+        for _i in 0..9 { st_tick(mut g) }
+        assert g.lands.realm.casino.places.is_empty() && !st_door(g, -44)
+        marrow.sim_set_chunk_loaded(sim, 0, 1, 1, true)
+        for _i in 0..9 { st_tick(mut g) }
+        assert g.lands.realm.casino.places.len() == 1 && g.lands.realm.casino.places[0].face == "west" && g.built.untold.is_empty()
+        for y in [-44i32, -43, -42] { assert st_door(g, y) }
+        marrow.WorldWrite.set_block(0, 5, -44, 0, 0)
+        let again = st_map_game(sim)
+        again.built.names = st_bare_names()
+        assert (try site_load(mut again, site_save(g))) is .Ok(_) && again.lands.realm.load(g.lands.realm.save())
+        for _i in 0..20 { st_tick(mut again) }
+        assert again.lands.realm.casino.places.len() == 1 && st_door(again, -43) && !st_door(again, -44)
+        // It can be played: a click opens its page.
+        assert again.use_block(ic_host.Event { y: -41, ..rt_block(1, "slot_machine", 5, 0) })
+    }
+}
+
+test "a pumpjack of the map turns, also after a restart, and is gone with its block" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, 704, "indcomplex:oil_pumpjack[company=false,facing=south]", true, 0, 1.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        st_hour(sim, 6000)
+        st_load_amid(sim)
+        let g = st_map_game(sim)
+        g.built.names[0] = "indcomplex:oil_pumpjack[company=false,facing=south]"
+        g.chunk_made(0, 0, 0)
+        for _i in 0..9 { st_tick(mut g) }
+        assert g.map_machines.len() == 1 && g.map_machines[0].at.face == 2 && !g.map_machines[0].company
+        for stands in [true, false] {
+            if !stands { marrow.WorldWrite.set_block(0, 5, -41, 0, 0) }
+            let again = st_map_game(sim)
+            again.built.names[0] = "indcomplex:oil_pumpjack[company=false,facing=south]"
+            assert (try site_load(mut again, site_save(g))) is .Ok(_)
+            for _i in 0..20 { st_tick(mut again) }
+            assert again.map_machines.len() == (if stands { 1u64 } else { 0u64 })
+        }
+        // Whatever took the block, the model goes too, here and in a building that is torn down.
+        let prop = work_prop_id(g.map_machines[0].at)
+        assert g.scene.get(prop) is .Some(_)
+        for _i in 0..3 { st_tick(mut g) }
+        assert g.map_machines.is_empty() && g.scene.get(prop) is .None
+    }
+}
+
+test "the vault door of a captured bank is shown once the bank stands, in any world" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    rt_vault_states(sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 3, 6, true)
+        let g = st_game()
+        g.captured.pack = .Some(ic_site.Pack.parse(std.sys.Fs.read("ic/site/pack.bin") ?? []))
+        let .Some(bank) = g.captured.get("bank_west") else { assert false; return }
+        let p = Placing.new(bank, 0, 4, 65, 4)
+        assert p.bare.len() == 1 && p.step(p.total())
+        g.built.raised(p)
+        for _i in 0..3 { st_tick(mut g) }
+        let b = p.bare[0].clone()
+        assert g.built.untold.is_empty() && g.scene.get(vault_prop(ic_fight.Spot { dim: 0, x: b.x, y: b.y, z: b.z })) is .Some(_)
+    }
+}
+
+test "the banks and casinos of the map are known once, only the spawn town's casino has a name for the papers, and they mend like a town" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("ic/mod/assets/indcomplex/data/site/heist_sites.tsv") ?? ""
+        let g = st_game()
+        g.realty.heist_sites = ic_core.Table.parse(text)
+        for _i in 0..2 { heist_sites(mut g) }
+        let (casinos, banks): (u64, u64) = (0, 0)
+        for s in g.lands.realm.heist.sites { if s.kind == "casino" { casinos += 1 } else if s.kind == "bank" { banks += 1 } }
+        assert g.lands.realm.heist.sites.len() == 69 && casinos == 2 && banks == 14
+        for s in g.lands.realm.heist.sites { assert s.x < s.max_x && s.y < s.max_y && s.z < s.max_z && s.name != "" && s.nation != "" }
+        let town = g.realty.map.spawn
+        assert casino_near(g, 250, 2350) == "" && casino_near(g, town.0 - 205, town.1).starts_with("Golden Spindle Casino at ")
+        // Inside the Brinehold bank, on its floor.
+        let zones = town_zones(g)
+        assert ic_realm.zone_floor(zones, 6780, 70, 710) is .Some(_)
+    }
+}
+
+/// A little airport round the map's post, its file with the post turned into torches and a brick on top.
+fn st_air_game(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game needs { std.sys.Fs, marrow.WorldWrite } {
+    let g = st_map_game(sim)
+    g.realty.open = true
+    g.realty.asked = true
+    g.realty.works.sites = [ic_site.Field { id: "ostrand_intl", name: "Test Field", town: "", nation: "ostrand", kind: "intl", y: -44, area: ic_site.Area { x0: 4, z0: 0, x1: 11, z1: 7 }, link: [] }]
+    g.built.air_squares = [("ostrand_intl", ic_site.test_square(0, ic_site.test_body(), [1, 0]))]
+    for x in -1i32..1 { for z in -1i32..1 { if x != 0 || z != 0 { g.built.air_squares.push(("ostrand_intl", ic_site.MapSquare.new(x, z, []))) } } }
+    g
+}
+
+fn st_air(mut g: Game, line: str) -> str needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } { air_command(mut g, 0, "indc air $line".split(" ").filter({ w => w.len() > 0 })) }
+
+fn st_air_run(mut g: Game, until: ic_site.FieldStage) -> bool needs { marrow.Data, marrow.Core, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    for _i in 0..4000 {
+        g.build_map()
+        g.work_airfields()
+        if g.realty.fields.stage("ostrand_intl") == .Some(until) { return true }
+    }
+    false
+}
+
+test "an airport is held by what a player built or claimed, not by the map, and then built on once" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        marrow.sim_set_chunks_loaded(sim, 0, -5, -5, 5, 5, true)
+        let g = st_air_game(sim)
+        assert st_air(mut g, "open nowhere").starts_with("no airport 'nowhere'")
+        assert st_air(mut g, "build ostrand_intl").contains("is not open and checked")
+        // Somebody's brick beside the map's own.
+        marrow.WorldWrite.set_block(0, 9, -44, 3, 9004)
+        assert st_air(mut g, "open ostrand_intl").starts_with("ostrand_intl opened")
+        assert st_air_run(mut g, .Held) && st_air(mut g, "list").contains("HELD (minecraft:bricks at 9 -44 3)")
+        assert !g.airport_open("ostrand_intl") && !g.airport_building("ostrand_intl") && st_post() == [9006u32, 9006, 9004, 9004, 9005]
+        // Somebody's land.
+        marrow.WorldWrite.set_block(0, 9, -44, 3, 0)
+        g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: 16, z0: 0, x1: 31, z1: 15 }, owner: ic_site.Person { key: 7, name: "Ann" }, company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        let _ = st_air(mut g, "open ostrand_intl")
+        assert st_air_run(mut g, .Held) && g.realty.fields.state_text("ostrand_intl").contains("an owned claim of Ann")
+        g.realty.land.deeds = []
+        // Free: it is built, also when the world is left in between.
+        let _ = st_air(mut g, "open ostrand_intl")
+        assert g.realty.land.lot_named("ostrand_intl_aero1") is .None
+        assert st_air_run(mut g, .Building) && g.airport_building("ostrand_intl") && !g.airport_open("ostrand_intl")
+        // Its lots are for sale from the check on, and not while it is closed.
+        let .Some(aero) = g.realty.land.lot_named("ostrand_intl_aero1") else { assert false; return }
+        let ann = ic_site.Who { key: 7, name: "Ann" }
+        assert !g.realty.land.lot_blocked(ann, aero).contains("not open") && g.realty.land.lots[aero].kind == "aerospace" && g.realty.land.lot_named("kaldera_intl_aero1") is .None
+        let _ = st_air(mut g, "close ostrand_intl")
+        assert g.realty.land.lot_blocked(ann, aero) == "This airport is not open yet. The lot is not for sale for now."
+        let _ = st_air(mut g, "open ostrand_intl")
+        assert st_air_run(mut g, .Building)
+        let again = st_air_game(sim)
+        assert (try site_load(mut again, site_save(g))) is .Ok(_)
+        assert again.realty.land.lot_named("ostrand_intl_aero1") is .Some(_) && again.airport_building("ostrand_intl") && st_air_run(mut again, .Stands)
+        assert again.airport_open("ostrand_intl") && !again.airport_building("ostrand_intl")
+        assert st_post() == [9006u32, 9006, 9005, 9005, 9004]
+        // From now on that is what the map has there, and a check would not mind it.
+        let .Some(now) = again.built.what(0, 0) else { assert false; return }
+        assert now.state_at((-44i32 - WORLD_FLOOR).to_u64() << 8 | 5) == .Some(0)
+        let last = st_air_game(sim)
+        assert (try site_load(mut last, site_save(again))) is .Ok(_)
+        assert last.airport_open("ostrand_intl") && last.built.air.len() == 1 && last.built.air[0].whole
+    }
+}
+
+fn st_air_signs(g: Game) -> u64 {
+    let out = SignSet.new()
+    air_signs(g, -1018, -1014, mut out)
+    out.letters.len()
+}
+
+test "what is written on an airport hangs there once its building stands" {
+    provide { std.sys.SystemFs } {
+        let g = st_game()
+        assert g.realty.works.letters.len() == 165 && g.realty.works.letters.all({ l => l.1.text.len() > 1 && l.1.turn < 4 && g.realty.works.lots.len() == 42 })
+        assert st_air_signs(g) == 0
+        // Assembly bay 3 of Ostburg International, in chunk -64 -64.
+        let _ = g.realty.fields.open("ostrand_intl", false)
+        g.realty.fields.checked("ostrand_intl", "")
+        g.air_stands("ostrand_intl", -64, -64, false)
+        let one = st_air_signs(g)
+        g.air_stands("ostrand_intl", 0, 0, true)
+        assert one >= 1 && st_air_signs(g) > one
+    }
+}

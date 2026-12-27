@@ -1,0 +1,105 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// The spot of this square of the ports' grid.
+fn wpt_spot(g: Game, i: i64, k: i64) -> (i64, i64) {
+    let wide = g.towns.ports.kind.wide()
+    let t = g.towns.ports.kind.tries(0, (0, 0), i * wide + wide / 2, k * wide + wide / 2, wide / 2)[0]
+    (t.0, t.1)
+}
+
+/// Lets the sea begin 12 blocks east of a spot, with plains behind it.
+fn wpt_coast(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, at: (i64, i64)) {
+    let biomes = ic_sea.seaward(at.0, at.1).map { c => if c.0 >= at.0 + 12 { "ocean" } else { "plains" } }
+    let known: Map<(i64, i64), i64> = Map.new()
+    for c in ic_sea.seaward(at.0, at.1) { wpt_column(sim, at, c, mut known) }
+    wpt_column(sim, at, (at.0 + 10, at.1), mut known)
+    loop {
+        match try ic_sea.port_shore(known, 63, at.0, at.1, biomes) {
+            .Ok(_) => { return },
+            .Err(.Column { x, z }) => wpt_column(sim, at, (x, z), mut known),
+        }
+    }
+}
+
+fn wpt_column(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, at: (i64, i64), c: (i64, i64), mut known: Map<(i64, i64), i64>) {
+    let wet = c.0 >= at.0 + 12
+    let high: i32 = if wet { 40 } else { 64 }
+    let biome: u64 = if wet { 8 } else { 7 }
+    known.insert(c, high.to_i64())
+    marrow.sim_set_gen_column(sim, 0, marrow.HEIGHTMAP_OCEAN_FLOOR_WG, c.0.to_i32(), c.1.to_i32(), marrow.GenColumnSample { height: high, sea_level: 63, biome_hash: biome })
+}
+
+fn wpt_world(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Game {
+    let (g, _post) = wt_wild(sim)
+    g.towns.names.insert(8, "ocean")
+    g
+}
+
+fn wpt_run(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    for _i in 0..1500 {
+        g.clock += 1
+        nations_tick(mut g)
+    }
+}
+
+test "a harbor master of an ordinary world knows the ports 600 blocks away, which stand there with their people, and asks only once" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let g = wpt_world(sim)
+        // 600 blocks from this spot lies the next square in each direction
+        let i: i64 = 10
+        while wpt_spot(g, i, 10).0 % 576 < 24 || wpt_spot(g, i, 10).1 % 576 < 24 { i += 1 }
+        for (a, b) in [(i, 10i64), (i + 1, 10), (i - 1, 10), (i, 11)] { wpt_coast(sim, wpt_spot(g, a, b)) }
+        let (x, z) = wpt_spot(g, i, 10)
+        let own: Option<ic_sea.Layout> = port_at_spot(mut g, x, z, std.u64.MAX) ?? .None
+        assert own is .Some(l) && l.sea == .East && l.origin.z >= z - 8 && l.origin.z <= z + 8 && l.origin.x <= x + 10 && l.origin.x > x - 7
+        let .Some(home) = own else { return }
+        let port = g.waters.sea.register(home, false)
+        assert g.waters.sea.offers(port).is_empty()
+        port_asks(mut g, port)
+        port_asks(mut g, port)
+        assert g.towns.ports.hunts.len() == 1
+        wpt_run(mut g)
+        // north of it is none, there it only finds itself
+        assert g.waters.sea.ports.len() == 4 && g.waters.sea.ports[port].searched && g.towns.ports.hunts.is_empty()
+        assert g.waters.sea.offers(port).len() == 5 && g.built.twins.filter({ t => t.name == "port" }).len() == 4
+        let folk = g.folk.people.t.towns.rows.clone()
+        for p in g.waters.sea.ports {
+            let .Some(l) = p.layout else { continue }
+            let desk = l.at(ic_sea.DESK)
+            assert g.built.twins.any({ t => t.has(desk.x, desk.z) })
+            assert folk.any { m => m.role == "harbormaster" && (m.home.x.to_i64() - desk.x).abs() + (m.home.z.to_i64() - desk.z).abs() == 1 && m.home.y.to_i64() == desk.y }
+        }
+        // it does not ask again, not after a restart either, and what stands is not put there twice
+        let again = wpt_world(sim)
+        assert (try site_load(mut again, site_save(g))) is .Ok(_)
+        let (sea, _company) = ic_sea.load_all(ic_sea.save_all(g.waters.sea, g.waters.company), g.waters.company)?
+        assert sea.ports.len() == 4 && sea.ports[port].searched && !sea.ports[port + 1].searched
+        assert port_at_spot(mut again, x, z, std.u64.MAX) == .Some(own) && again.built.twins == g.built.twins
+        port_asks(mut g, port)
+        assert g.towns.ports.hunts.is_empty()
+    }
+}
+
+test "a port comes to stand where somebody walks the coast, but never on land of a player" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        for owned in [false, true] {
+            let g = wpt_world(sim)
+            let (x, z) = wpt_spot(g, 10, 10)
+            wpt_coast(sim, (x, z))
+            g.folk.watchers = [ic_people.Watcher { dim: 0, x: x.to_f64(), y: 64.0, z: z.to_f64() }]
+            if owned { g.realty.land.deeds.push(ic_site.Deed { area: ic_site.Area { x0: x, z0: z, x1: x + 15, z1: z + 15 }, ..st_deed(1, 5, 0, 0) }) }
+            for _i in 0..1500 {
+                g.clock += 1
+                wild_ports_tick(mut g)
+            }
+            assert g.towns.ports.tries.is_empty() && g.towns.ports.decided.lookup((x, z)) is .Some(known) && known.is_some() != owned
+            assert g.built.twins.len() == (if owned { 0 } else { 1 })
+            // nobody has heard of it before somebody was there or asked
+            assert g.waters.sea.ports.is_empty()
+        }
+    }
+}

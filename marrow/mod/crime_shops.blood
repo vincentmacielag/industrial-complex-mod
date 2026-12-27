@@ -1,0 +1,270 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Shops as a thief sees them: display cases to buy from or to smash, the counter that buys jewelry, the table in the back
+// room, tills to break open, doors that are iron at night, and the people who work at casino tables. Prices and stock are
+// ic_realm's (goods.blood); what a robbery sets off is the shared `rob`.
+
+pub const REALM_DEALER: u32 = 11
+const SHOP_BLOCKS: [str; 4] = ["jewel_case", "cash_register", "buyer_counter", "dealer_table"]
+/// A till or a door belongs to the store whose clerk stands this near.
+const STORE_NEAR: i64 = 12
+const SHOP_TICKS: i64 = 100
+const CASINO_FIRM: str = "golden_spindle"
+const STAFF_NEAR: f64 = 64.0
+/// The biggest chip in a pocket is worth 100.
+const POCKET_CHIPS: [i64; 4] = [100, 25, 5, 1]
+
+fn shop_blocks(mut out: Vec<u64>) { for b in SHOP_BLOCKS { out.push(content.id_hash("indcomplex", b)) } }
+
+fn cash_sound(ev: ic_host.Event) needs { marrow.WorldWrite } { ic_host.noise("indcomplex:cash_register", ev.dim, ev.x.to_f64() + 0.5, ev.y.to_f64() + 0.5, ev.z.to_f64() + 0.5, 1.0, 1.0) }
+
+/// A click on a block of a shop: `.None` for any other, else the page to open if there is one.
+fn shop_use(mut g: Game, ev: ic_host.Event, key: u64) -> Option<Option<View>> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.block_hash == content.id_hash("indcomplex", "dealer_table") {
+        if ev.flags & ic_host.FLAG_SNEAK != 0 && ev.item_hash == content.id_hash("minecraft", "paper") && g.lands.realm.stars(key) == 0 {
+            return .Some(.Some(View { area: .War, kind: ic_war.PAGE_ARMS, tab: ic_war.TAB_RUNS, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }))
+        }
+        return .Some(.Some(View { area: .Realm, kind: REALM_DEALER, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }))
+    }
+    if ev.block_hash == content.id_hash("indcomplex", "jewel_case") { case_use(mut g, ev, key) }
+    else if ev.block_hash == content.id_hash("indcomplex", "buyer_counter") { counter_sell(mut g, ev, key) }
+    else if ev.block_hash == content.id_hash("indcomplex", "cash_register") { register_use(mut g, ev) }
+    else { return .None }
+    .Some(.None)
+}
+
+/// The first click asks the price, the second buys.
+fn case_use(mut g: Game, ev: ic_host.Event, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let at = spot_of(ev)
+    let now = g.lands.realm.now
+    if ic_host.get_state(at.dim, at.x, at.y, at.z, "broken") == .Some("true") {
+        ic_host.say_bar(ev.player_id, "Smashed. It will be restocked soon.")
+        return
+    }
+    let .Some(good) = ic_realm.case_good(g.lands.t, ic_host.get_state(at.dim, at.x, at.y, at.z, "kind_gem") ?? "") else { return }
+    if g.lands.realm.stars(key) > 0 {
+        ic_host.say_bar(ev.player_id, "The clerk won't sell to someone the police are looking for.")
+        return
+    }
+    let asked = g.desk.offers.any({ o => o.0 == ev.player_id && o.1 == at && o.2 > now })
+    g.desk.offers.retain({ o => o.0 != ev.player_id })
+    if !asked {
+        g.desk.offers.push((ev.player_id, at, now + ic_realm.OFFER_TICKS))
+        ic_host.say_bar(ev.player_id, "${good.label}: ${ic_core.money(good.price)}  (right-click again to buy)")
+        return
+    }
+    if !g.trade.market.charge(key, good.price, good.label, market_day(g)) {
+        ic_host.say_bar(ev.player_id, "Not enough money: ${good.label} costs ${ic_core.money(good.price)}.")
+        return
+    }
+    g.trade.give(ev.player_id, ic_market.Gift { item: good.item, count: 1, piece: ic_market.Piece {} })
+    cash_sound(ev)
+    ic_host.say_bar(ev.player_id, "Bought: ${good.label} for ${ic_core.money(good.price)}")
+}
+
+/// Breaking a whole display case smashes it instead. Builders in creative take it away while sneaking.
+fn case_broken(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.hook == 0 || ev.block_hash != content.id_hash("indcomplex", "jewel_case") || ev.flags & ic_host.FLAG_GONE != 0 { return false }
+    if ev.flags & ic_host.FLAG_CREATIVE != 0 && ev.flags & ic_host.FLAG_SNEAKING != 0 { return false }
+    let at = spot_of(ev)
+    let name = mark_name(at)
+    let .Some(m) = ic_realm.mark_of(name) else { return false }
+    if name.contains(m.robbed) { return false }
+    ic_host.cancel()
+    ic_host.noise("minecraft:block.glass.break", at.dim, ev.x.to_f64() + 0.5, ev.y.to_f64() + 0.5, ev.z.to_f64() + 0.5, 1.4, 1.0)
+    rob(mut g, ev.player_id, at, name, m)
+    g.lands.realm.refill_at(table_spot(at.x, at.y, at.z), g.lands.realm.now + ic_realm.CASE_MINUTES * 1200)
+    true
+}
+
+fn counter_sell(mut g: Game, ev: ic_host.Event, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let held = g.trade.held_at(ev.player_id, ic_host.selected_slot(ev.player_id).to_u64()) ?? ic_market.Held { slot: 0, item: "", count: 0, piece: ic_market.Piece {}, plain: true }
+    match ic_realm.buyer_deal(g.lands.t, held, g.lands.realm.stars(key) > 0) {
+        .Says { line } => ic_host.say_bar(ev.player_id, line),
+        .Pays { sum } => {
+            if !take_stack(ev.player_id, held.slot, held.count) { return }
+            g.trade.market.deposit(key, sum, "Buyer's counter", market_day(g), "")
+            cash_sound(ev)
+            ic_host.say_bar(ev.player_id, "Sold ${held.count} for ${ic_core.money(sum)} (50% of value)")
+        },
+    }
+}
+
+/// The till of a bakery, grocery or gun shop of the towns. Those on market stalls are empty, and a player's own is their own.
+fn register_use(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let here = table_spot(ev.x, ev.y, ev.z)
+    if ev.dim != 0 || ic_realm.zone_floor(g.combat.towns, here.x, here.y, here.z) is .None || on_own_lot(g, here.x, here.z) || g.lands.realm.rules.mending.is_placed(here) { return }
+    let stores = stores_near(g, here)
+    if stores.is_empty() { return }
+    let at = spot_of(ev)
+    let name = mark_name(at)
+    let .Some(m) = ic_realm.mark_of(name) else { return }
+    if !cut_tool(g, ev.player_id, m.way) {
+        ic_host.say_bar(ev.player_id, "The register is locked (use bolt cutters or a lockpick).")
+        return
+    }
+    let now = g.lands.realm.now
+    if g.lands.realm.still_empty(here, now) {
+        ic_host.say_bar(ev.player_id, "The register is empty.")
+        return
+    }
+    let deed = m.clone()
+    deed.news = stores[0].what.clone()
+    wanted_for(mut g, ev.player_id, 1, 1, m.deed())
+    rob(mut g, ev.player_id, at, name, deed)
+    g.lands.realm.refill_at(here, now + ic_realm.REGISTER_MINUTES * 1200)
+}
+
+fn dealer_deal(mut g: Game, player: u32, key: u64, i: i64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(gift) = g.lands.realm.dealer_buy(g.lands.t, mut g.trade.market, key, i, market_day(g)) else { return "" }
+    let name = g.trade.market.item_name(gift.item)
+    g.trade.give(player, gift)
+    "Deal done: $name. \"Never saw you.\""
+}
+
+// ---- stores that shut for the night ----
+
+/// A bakery, a grocery or a gun shop, by the clerk who stands in it with their face to the door.
+struct Store { what: str, clerk: ic_realm.Spot3, out: (i64, i64) }
+
+fn stores_of(g: Game) -> Vec<Store> {
+    let out: Vec<Store> = []
+    for man in g.folk.people.t.towns.rows {
+        let what = match man.company { "stores_bakery" => "a bakery", "stores_grocery" => "a grocery", "stores_guns" => "a gun shop", _ => "" }
+        // merchants of these firms keep stalls in the market, which have no door
+        if what == "" || man.role != "clerk" { continue }
+        let turn = ((std.f64.floor(man.yaw.to_f64() / 90.0 + 0.5).to_i64() % 4) + 4) % 4
+        out.push(Store { what: what, clerk: table_spot(man.at.x, man.at.y, man.at.z), out: match turn { 0 => (0, 1), 1 => (-1, 0), 2 => (0, -1), _ => (1, 0) } })
+    }
+    out
+}
+
+fn stores_near(g: Game, at: ic_realm.Spot3) -> Vec<Store> {
+    let out: Vec<Store> = []
+    for s in g.desk.stores { if (s.clerk.x - at.x).abs() <= STORE_NEAR && (s.clerk.z - at.z).abs() <= STORE_NEAR && (s.clerk.y - at.y).abs() <= 4 { out.push(s.clone()) } }
+    out
+}
+
+/// The lower half of a store's door: eight blocks in front of the clerk, at most two to the side.
+fn store_door(s: Store) -> Option<ic_realm.Spot3> needs { marrow.WorldRead } {
+    for side in [0i64, 1i64, -1i64, 2i64, -2i64] {
+        let at = ic_realm.Spot3 { x: s.clerk.x + s.out.0 * 8 + s.out.1 * side, y: s.clerk.y, z: s.clerk.z + s.out.1 * 8 + s.out.0 * side }
+        let name = door_name(at)
+        if name.contains("_door[") && name.contains("half=lower") && !name.contains("iron_door") { return .Some(at) }
+    }
+    .None
+}
+
+fn doors_at_night(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.lands.realm.now % SHOP_TICKS != 61 { return }
+    if g.desk.stores.is_empty() && g.has_towns() { g.desk.stores = stores_of(g) }
+    if ic_people.is_open(g.folk.people.t, "shop", g.folk.town.day_time, false) {
+        for d in g.lands.realm.rules.locked.clone() {
+            if !ic_host.is_loaded(0, d.at.x.to_i32(), d.at.z.to_i32()) { continue }
+            // one that was blown out of the wall stays out
+            if door_name(d.at).contains("iron_door[") { set_door(d.at, d.lower, d.upper) }
+            g.lands.realm.rules.locked.retain({ l => l.at != d.at })
+        }
+        return
+    }
+    for s in g.desk.stores {
+        if !ic_host.is_loaded(0, s.clerk.x.to_i32(), s.clerk.z.to_i32()) { continue }
+        let .Some(at) = store_door(s) else { continue }
+        let lower = door_name(at)
+        let upper = door_name(ic_realm.Spot3 { x: at.x, y: at.y + 1, z: at.z })
+        g.lands.realm.rules.locked.retain({ l => l.at != at })
+        let iron = "minecraft:iron_door${lower[lower.find("[") ?? lower.len()..lower.len()]}".replace("open=true", "open=false").replace("powered=true", "powered=false")
+        set_door(at, iron, iron.replace("half=lower", "half=upper"))
+        g.lands.realm.rules.locked.push(ic_realm.LockedDoor { at: at, lower: lower, upper: upper })
+    }
+}
+
+fn set_door(at: ic_realm.Spot3, lower: str, upper: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(low) = ic_host.state_id(lower) else { return }
+    let .Some(high) = ic_host.state_id(upper) else { return }
+    ic_host.put_state(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), low)
+    ic_host.put_state(0, at.x.to_i32(), at.y.to_i32() + 1, at.z.to_i32(), high)
+}
+
+// ---- who works at the casino ----
+
+/// Chips worth `amount` on the ground, the biggest first.
+fn spill_chips(at: ic_people.Block, amount: i64) needs { marrow.WorldWrite } {
+    let left = amount
+    for v in POCKET_CHIPS {
+        if left >= v { ic_host.drop_item(at.dim, at.x, at.y, at.z, item_bits(chip_item(v))[0], (left / v).to_u32()) }
+        left %= v
+    }
+}
+
+/// What somebody of the cast does in a casino, "" for everybody else.
+fn casino_role(g: Game, m: u64) -> str {
+    let key = g.folk.cast.members[m].key
+    if g.folk.cast.members[m].area == Area.People.number() {
+        if g.folk.people.t.towns.rows[key].company == CASINO_FIRM { return g.folk.people.t.towns.rows[key].role.clone() }
+    } else if g.folk.cast.members[m].area == CRIME_CAST && key < CROOK_KEYS {
+        return g.folk.cast.members[m].look.clone()
+    }
+    ""
+}
+
+/// Somebody of the cast died: those of a casino leave chips behind, and whoever did it is wanted.
+fn staff_robbed(mut g: Game, m: u64, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let role = casino_role(g, m)
+    if role == "" { return }
+    let .Some(b) = g.folk.crowd.find(g.folk.cast.members[m].id) else { return }
+    let at = ic_people.body_block(g.folk.crowd.bodies[b])
+    spill_chips(at, ic_realm.staff_chips(g.lands.t, role, mut g.lands.rng))
+    let who = g.trade.account(player)
+    if who == 0 { return }
+    wanted_for(mut g, player, 2, 0, "you killed a casino worker")
+}
+
+/// Every table near a player has a dealer behind it and every cage a cashier, unless the town has somebody there already.
+fn dealers_tick(mut g: Game, players: [u32]) needs { marrow.WorldRead } {
+    let now = g.lands.realm.now
+    if now % SHOP_TICKS != 41 { return }
+    for f in g.folk.cast.fallen { if f.area == CRIME_CAST && f.key < CROOK_KEYS { g.desk.dealers_out.push((f.key, now + ic_realm.rules_dealer_ticks(g.lands.t))) } }
+    g.folk.cast.fallen.retain({ f => f.area != CRIME_CAST })
+    g.desk.dealers_out.retain({ d => d.1 > now })
+    let parts: Vec<ic_people.Part> = []
+    for p in g.lands.realm.casino.places {
+        let .Some((role, at)) = ic_realm.game_staff(g.lands.t, p) else { continue }
+        if g.desk.dealers_out.any({ d => d.0 == p.id }) || !players.any({ who => stands_near(who, p.dim, at) }) { continue }
+        let block = ic_people.block(p.dim, at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+        if town_staffs(g, role, block) { continue }
+        let step = facing_step(p.face)
+        // or a step further back, whichever has room for a person
+        for back in 0..3i32 {
+            let spot = ic_people.block(p.dim, block.x - step[0] * back, block.y, block.z - step[1] * back)
+            if !stands_free(spot.dim, spot.x, spot.y, spot.z) { continue }
+            parts.push(ic_people.Part { key: p.id, name: g.folk.any_name(p.id), line: g.folk.line_of(role, CASINO_FIRM), look: role, from: spot, safe: false,
+                order: ic_people.Order { role: ic_people.STEADY, place: spot, goal: .Stand, speed: ic_people.walk_speed(0.24, 1.0) } })
+            break
+        }
+    }
+
+    g.desk.dealers = parts
+    show_ours(mut g)
+    for m in g.folk.cast.members {
+        if m.area != CRIME_CAST { continue }
+        for p in g.lands.realm.casino.places { if p.id == m.key && g.folk.crowd.find(m.id) is .Some(b) { g.folk.crowd.bodies[b].yaw = step_angle(facing_step(p.face)).to_f32() } }
+    }
+}
+
+fn stands_near(player: u32, dim: i32, at: ic_realm.Spot3) -> bool needs { marrow.WorldRead } {
+    let .Some((d, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    d == dim && (x - at.x.to_f64()).abs() < STAFF_NEAR && (z - at.z.to_f64()).abs() < STAFF_NEAR
+}
+
+/// Whether the town has somebody for that post, alive or to be replaced.
+fn town_staffs(g: Game, role: str, at: ic_people.Block) -> bool {
+    if at.dim != 0 || !g.has_towns() { return false }
+    for dx in [-5i32, 5i32] { for dz in [-5i32, 5i32] {
+        for row in g.folk.people.t.towns.square(ic_people.square_of(at.x + dx, at.z + dz)) {
+            let man = g.folk.people.t.towns.rows[row.to_u64()]
+            if man.role == role && (man.at.x - at.x).abs() <= 5 && (man.at.z - at.z).abs() <= 5 && (man.at.y - at.y).abs() <= 3 { return true }
+        }
+    } }
+    false
+}

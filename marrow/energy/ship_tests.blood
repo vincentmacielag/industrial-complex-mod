@@ -1,0 +1,90 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The cases of the original's own MineMgmtCheck that are about carriers and loads for the mill.
+
+const RUBBLE: str = "minecraft:cobblestone"
+const YARD: Spot = Spot { x: 15, y: 64, z: 2 }
+
+fn free_slots(n: u64) -> Vec<Goods> { Vec.filled<Goods>(n, some("", 0)) }
+
+test "a carrier asks 15 and one a stack for each kilometre" {
+    assert carrier_fee([some(RUBBLE, 704)], 8000) == 103 && carrier_fee([some(RUBBLE, 704)], 0) == 16 && carrier_fee([], 500) == 15
+    for at in [YARD, Spot { x: -11984, y: -60, z: -10793 }, Spot { x: 0, y: 319, z: 0 }] { assert spot_from(at.a(), at.b()) == at }
+}
+
+test "goods fill equal stacks first, and a full container has no room" {
+    assert has_room(free_slots(2), [some(RUBBLE, 128)]) && !has_room(free_slots(2), [some(RUBBLE, 129)]) && !has_room(free_slots(1), [some(RUBBLE, 1), some(FE, 1)])
+    let slots = free_slots(1)
+    slots.push(some(FE, 60))
+    slots.push(some("?", 64))
+    assert has_room(slots, [some(FE, 68)]) && !has_room(slots, [some(FE, 69)])
+}
+
+test "each item can go its own way" {
+    let r = Route {}
+    assert r.mode_of(FE) == .Keep && !r.has_own(FE)
+    r.mode = .Sell
+    // Stay, sell, mill, and back to what the plot says; nothing is carried before a container is chosen.
+    for want in [Mode.Keep, Mode.Sell, Mode.Mill] {
+        r.turn(FE, true)
+        assert r.has_own(FE) && r.mode_of(FE) == want && r.mode_of(RUBBLE) == .Sell
+    }
+    r.turn(FE, true)
+    assert !r.has_own(FE) && r.mode_of(FE) == .Sell
+    r.spot = .Some(YARD)
+    for _i in 0..3 { r.turn(RUBBLE, false) }
+    assert r.mode_of(RUBBLE) == .Deliver
+    r.owed = [some(RUBBLE, 5), some(FE, 5)]
+    r.forget_others()
+    assert r.owed == [some(RUBBLE, 5)]
+    assert clipped([some(FE, 9), some(RUBBLE, 3)], [some(FE, 4)]) == [some(FE, 4)] && without([some(FE, 9), some(RUBBLE, 3)], [some(FE, 4), some(RUBBLE, 3)]) == [some(FE, 5)]
+}
+
+test "loads wait for the carrier or the mill, and stone stays" {
+    provide { std.sys.SystemFs } {
+        let (m, t) = (mines(), staff())
+        rich(mut m, 1_000_000)
+        let _ = m.buy_access(ANN, 0)
+        assert m.rent(0, ANN, 7, 0) == ""
+        let _ = m.plots[0].crew.hire(t, true)
+        m.plots[0].route.mode = .Deliver
+        m.plots[0].route.spot = .Some(YARD)
+        let now = work(mut m, t, 0, 1)
+        assert m.plots[0].route.due && m.plots[0].route.owed == m.plots[0].last && m.sales.is_empty()
+        m.plots[0].route.mode = .Mill
+        m.plots[0].route.forget_others()
+        assert m.plots[0].route.owed.is_empty() && !m.plots[0].route.due
+        now = work(mut m, t, now, 1)
+        assert m.plots[0].route.due && !m.plots[0].route.to_mill.is_empty() && m.plots[0].route.to_mill.all({ g => is_melt(g.item) })
+        assert m.loose(0) == m.ore(0) && m.ore(0).any({ g => g.item == RUBBLE })
+        let back = again(m)?
+        assert back.plots[0].route == m.plots[0].route
+        let page = m.page_ship(0, [Place { at: YARD, name: "Lot: Chest" }], 100, [])
+        assert page.widgets.any({ q => q is .Button { verb: SHIP_TO, a: x, .. } && x == YARD.a() })
+        // A delivery that has to wait is told of once, and again after one that went through.
+        m.notes = []
+        for (note, told) in [("The chosen container is full: the goods wait in the warehouse.", 1u64), ("The delivery fee of $$20 was not paid: the goods wait in the warehouse.", 1), ("Delivered 5 items for $$16.", 1), ("The chosen container is full: the goods wait in the warehouse.", 2)] {
+            m.plots[0].route.note = note.clone()
+            m.tell_waiting(0)
+            assert m.notes.len() == told && m.notes[0].text.starts_with("[Mine] Ostburg Iron Mine The chosen container is full")
+        }
+    }
+}
+
+test "a load bigger than the chest: what fits goes, the rest waits" {
+    provide { std.sys.SystemFs } {
+        let m = mill()
+        let slots = free_slots(27)
+        let part = m.fit(ANN, [some(FE, 4096)], "", HOME, slots, YARD)
+        let q = m.quote(ANN, part, "", HOME, (YARD.x, YARD.z), false)
+        assert count_all(q.out) > 1000 && count_all(q.out) <= 27 * 64 && part[0].count < 4096 && m.has_room(slots, YARD, q.out)
+        // What is on its way there already takes its room.
+        let _ = m.book(ANN, 7, q, 0, .Some(YARD), "Chest")
+        assert !m.has_room(slots, YARD, [some("minecraft:iron_ingot", 128)]) && m.has_room(slots, HERE, [some("minecraft:iron_ingot", 128)])
+        assert m.due(7, q.ticks) is .None && m.redirect(1, ["p:8", "b:acme"], 8, .None, "") == "That is not your order."
+        // Whoever may send for the account gets it when they point it to themselves.
+        assert m.redirect(1, ["p:8", ANN.clone()], 8, .None, "") == "Order 1 now goes to you." && m.due(7, q.ticks) is .None && m.due(8, q.ticks) is .Some(_)
+    }
+}
+
+const HERE: Spot = Spot { x: 0, y: 64, z: 0 }

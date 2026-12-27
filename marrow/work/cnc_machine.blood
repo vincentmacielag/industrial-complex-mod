@@ -1,0 +1,441 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Desktop CNC machine state, program checks, run loop and output handling.
+pub const CNC_IDLE: u8 = 0
+
+pub const CNC_RUNNING: u8 = 1
+
+pub const CNC_DONE: u8 = 2
+
+const MATERIALS: [str; 7] = [
+    "steel", "aluminum", "titanium", "nickel", "inconel", "copper", "iron",
+]
+
+const MATERIAL_NAMES: [str; 7] = [
+    "Steel", "Aluminum", "Titanium", "Nickel", "Inconel", "Copper", "Iron",
+]
+
+const MATERIAL_COLORS: [i64; 7] = [
+    11844808, 14870768, 11117764, 14341300, 9208434, 14717016, 13027014,
+]
+
+const PROGRAM_CARD: str = "program_card"
+pub const MAX_PROGRAM: u64 = 65536
+
+/// What a program card holds. The card's stack only carries its number in Work.programs, in place of wear.
+@derive(Eq, bind.Pack)
+pub struct Program {
+    pub kind: u8,
+    pub name: str,
+    pub text: str
+}
+
+/// What a machined part looks like, numbered in Work.parts the same way.
+@derive(Eq, bind.Pack)
+pub struct PartData {
+    pub kind: u8,
+    pub material: str,
+    pub name: str,
+    pub result: Vec<u8>
+}
+
+/// What can be measured on it, in mm; nothing when it is damaged.
+pub fn PartData.sizes(p: PartData) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    if p.kind == CNC_LATHE {
+        let .Ok(piece) = decode_lathe(p.result) else { return out }
+        let (most, least, bore): (f64, f64, f64) = (0.0, 1.0e9, 0.0)
+        for i in 0..96 {
+            if !piece.has_material(i) { continue }
+            most = std.num.max(most, piece.outer[i])
+            least = std.num.min(least, piece.outer[i])
+            bore = std.num.max(bore, piece.inner[i])
+        }
+        out.push(("Largest diameter", 2.0 * most))
+        out.push(("Smallest diameter", if least > 1.0e8 { 0.0 } else { 2.0 * least }))
+        if bore > 0.0 { out.push(("Bore", 2.0 * bore)) }
+        out.push(("Length", if piece.parted() { piece.cutoff_at } else { piece.l }))
+        return out
+    }
+    let .Ok(plate) = decode_mill(p.result) else { return out }
+    let deep: f64 = 0.0
+    for top in plate.top { deep = std.num.max(deep, plate.sz - top) }
+    out.push(("Stock X", plate.sx))
+    out.push(("Stock Y", plate.sy))
+    out.push(("Stock Z", plate.sz))
+    out.push(("Deepest cut", deep))
+    out
+}
+
+/// What a stack is called: a program card and a cut part by what they hold.
+pub fn Work.stack_name(w: Work, st: Stack) -> str {
+    let n = st.wear.to_u64()
+    if st.id == w.t.item("machined_part") && n > 0 && n <= w.parts.len() { return "${w.parts[n - 1].name} (${material_name(w.parts[n - 1].material)})" }
+    if st.id == w.t.item(PROGRAM_CARD) && w.program_on(st) is .Some(p) && p.name.trim().len() > 0 { return "Program: ${p.name}" }
+    w.t.items.names[st.id.to_u64()].clone()
+}
+
+/// What a written program card or a cut part says of itself: its name and the lines below it. Empty for everything else.
+pub fn Work.about(w: Work, st: Stack) -> Vec<str> {
+    let out: Vec<str> = []
+    if st.id == w.t.item(PROGRAM_CARD) {
+        let .Some(p) = w.program_on(st) else { return out }
+        let lines = p.text.split("\n")
+        let n = lines.len()
+        while n > 1 && lines[n - 1].trim().len() == 0 { n -= 1 }
+        out.push(w.stack_name(st))
+        out.push("${if p.kind == CNC_LATHE { "Lathe" } else { "Mill" }} program, $n lines")
+        out.push("Right-click to edit. Put it in a desktop CNC machine to run it.")
+        return out
+    }
+    let n = st.wear.to_u64()
+    if st.id != w.t.item("machined_part") || n == 0 || n > w.parts.len() { return out }
+    out.push(w.stack_name(st))
+    let size = w.parts[n - 1].outside()
+    if size.len() > 0 { out.push(size) }
+    out.push("Right-click a block to put it on a display stand.")
+    out
+}
+
+/// How large a part is on the outside, "" when nothing can be read of it.
+fn PartData.outside(p: PartData) -> str {
+    if p.kind == CNC_LATHE {
+        let .Ok(piece) = decode_lathe(p.result) else { return "" }
+        return "Turned: ${fmt_fixed(if piece.parted() { piece.cutoff_at } else { piece.l }, 1)} mm long, up to Ø${fmt_fixed(piece.d, 1)} mm"
+    }
+    let .Ok(plate) = decode_mill(p.result) else { return "" }
+    "Milled: ${std.f64.round(plate.sx).to_i64()} x ${std.f64.round(plate.sy).to_i64()} x ${std.f64.round(plate.sz).to_i64()} mm"
+}
+
+// The number of `x` in the list, counted from 1, after adding it when it is new; 0 when the numbers ran out.
+fn keep<T: Eq>(mut list: Vec<T>, move x: T) -> u16 {
+    for i in 0..list.len() {
+        if list[i] == x {
+            return (i + 1).to_u16()
+        }
+    }
+    if list.len() >= u16.MAX.to_u64() {
+        return 0
+    }
+    list.push(x)
+    list.len().to_u16()
+}
+
+/// The program on a card, unless it is blank.
+pub fn Work.program_on(w: Work, card: Stack) -> Option<Program> {
+    let n = card.wear.to_u64()
+    if card.is_empty() || n == 0 || n > w.programs.len() || w.programs[n - 1].text.trim().len() == 0 {
+        .None
+    } else {
+        .Some(w.programs[n - 1].clone())
+    }
+}
+
+@derive(bind.Pack)
+pub struct DesktopCnc {
+    pub at: Place,
+    pub kind: u8,
+    pub slots: Vec<Stack>,
+    pub state: u8,
+    pub program: str,
+    pub prog_name: str,
+    pub material: str,
+    pub message: str,
+    pub start_tick: i64,
+    pub rate: f64,
+    pub total: f64,
+    pub served: f64,
+    pub result: Vec<u8>,
+    pub progress_pm: u32,
+    pub line: u32,
+    pub pending: Stack,
+    pub working: Stack,
+    pub drops: Vec<Stack>,
+    /// What is being written on its screen, once it has a name, and what the check said of it.
+    pub draft: Program,
+    pub checked: str,
+    /// Changes when something else than writing put a program on the screen.
+    pub stamp: u32,
+    pub template: u32,
+}
+
+pub fn DesktopCnc.new(at: Place, kind: u8) -> DesktopCnc {
+    DesktopCnc {
+        at: at,
+        kind: kind,
+        slots: empty_stacks(4),
+        state: CNC_IDLE,
+        program: "",
+        prog_name: "",
+        material: "steel",
+        message: "",
+        start_tick: 0,
+        rate: 0.0,
+        total: 0.0,
+        served: 0.0,
+        result: [],
+        progress_pm: 0,
+        line: 0,
+        pending: Stack.empty(),
+        working: Stack.empty(),
+        drops: [],
+        draft: Program { kind: kind, name: "", text: "" },
+        checked: "",
+        stamp: 0,
+        template: 0,
+    }
+}
+
+fn material_index(material: str) -> i64 {
+    for i in 0..7 {
+        if MATERIALS[i] == material {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+// Only metal ingots and blocks map to a material; copper and iron are the game's own.
+pub fn material_of(tables: Tables, stack: Stack) -> str {
+    if stack.is_empty() {
+        return ""
+    }
+    let id = tables.items.ids[stack.id.to_u64()].replace("minecraft:", "")
+    let base = if id.ends_with("_ingot") {
+        id[0..id.len() - 6].clone()
+    } else if id.ends_with("_block") {
+        id[0..id.len() - 6].clone()
+    } else {
+        return ""
+    }
+    if material_index(base) >= 0 {
+        base
+    } else {
+        ""
+    }
+}
+
+pub fn material_name(material: str) -> str {
+    let i = material_index(material)
+    if i >= 0 {
+        return MATERIAL_NAMES[i.to_u64()].clone()
+    }
+    if material.len() == 0 {
+        "Metal"
+    } else {
+        material.clone()
+    }
+}
+
+pub fn material_color(material: str) -> i64 {
+    let i = material_index(material)
+    if i >= 0 {
+        MATERIAL_COLORS[i.to_u64()]
+    } else {
+        13160150
+    }
+}
+
+// Start checks: not running, program present, <=64 KB, kind, stock, parse errors, moves.
+pub fn DesktopCnc.start(mut cnc: DesktopCnc, tables: Tables, mut live: Option<Sim>, text: str, name: str,
+    now: i64) -> Option<str> {
+    if cnc.state == CNC_RUNNING {
+        return Option.Some("Already running. Press Stop first.")
+    }
+    if text.trim().len() == 0 {
+        return Option.Some("No program loaded. Put a program card or book in, or use the editor.")
+    }
+    // 64 KB cap matches the original; run duration is clamped to 240..2000 seconds.
+    if text.len() > MAX_PROGRAM {
+        return Option.Some("Program is too long (64 KB max).")
+    }
+    let declared = guess_kind(text)
+    if declared >= 0 && declared.to_u8() != cnc.kind {
+        let declared_kind = if declared == CNC_LATHE.to_i8() {
+            "lathe"
+        } else {
+            "mill"
+        }
+        let machine_kind = if cnc.kind == CNC_LATHE {
+            "lathe"
+        } else {
+            "mill"
+        }
+        return Option.Some(
+            "This program is for a ${declared_kind} (see its STOCK line), but this is a ${machine_kind}."
+        )
+    }
+    let mat = material_of(tables, cnc.slots[0])
+    if mat.len() == 0 {
+        return Option.Some("Put stock in the Stock slot (a metal ingot or block).")
+    }
+    let sim = Sim.new(tables, cnc.kind, text)
+    if sim.errors.len() > 0 {
+        return Option.Some(sim.errors[0].clone())
+    }
+    if sim.total < 0.5 {
+        return Option.Some("The program has no moves.")
+    }
+    let cur = cnc.slots[0]
+    cnc.slots[0] = if cur.count <= 1 {
+        Stack.empty()
+    } else {
+        cur.with_count(cur.count - 1)
+    }
+    cnc.working = cur.with_count(1)
+    cnc.material = mat
+    cnc.program = text.clone()
+    cnc.prog_name = if name.trim().len() > 0 {
+        name.clone()
+    } else {
+        "Machined part"
+    }
+    cnc.total = sim.total
+    let dur: f64 = std.num.clamp(sim.total / 2.2, 240.0, 2000.0)
+    cnc.rate = sim.total / dur
+    let warning_count = sim.warnings.len()
+    cnc.message = if warning_count == 0 {
+        ""
+    } else {
+        "${warning_count} warning(s) - see the editor."
+    }
+    cnc.start_tick = now
+    cnc.state = CNC_RUNNING
+    cnc.served = 0.0
+    cnc.progress_pm = 0
+    cnc.line = 0
+    cnc.result.clear()
+    live = Option.Some(sim)
+    Option.None
+}
+
+fn DesktopCnc.give_back(mut cnc: DesktopCnc) {
+    if cnc.working.is_empty() {
+        return
+    }
+    let stock_stack = cnc.slots[0]
+    if stock_stack.is_empty() {
+        cnc.slots[0] = cnc.working
+    } else if stock_stack.id == cnc.working.id {
+        cnc.slots[0] = stock_stack.with_count(stock_stack.count + cnc.working.count)
+    } else {
+        cnc.drops.push(cnc.working)
+    }
+    cnc.working = Stack.empty()
+}
+
+// Stop aborts a running program and returns working stock to slot 0 or drops.
+pub fn DesktopCnc.stop(mut cnc: DesktopCnc, mut live: Option<Sim>) {
+    if cnc.state != CNC_RUNNING {
+        return
+    }
+    if live.take() is .Some(sim) {
+        cnc.result = encode_result(sim, cnc.kind)
+    }
+    cnc.state = CNC_IDLE
+    cnc.message = "Stopped."
+    cnc.give_back()
+}
+
+// Finish returns machined_part to slot 3 or notes stock cut away; pending holds overflow.
+fn DesktopCnc.finish(mut cnc: DesktopCnc, tables: Tables, sim: Sim, mut parts: Vec<PartData>) {
+    cnc.working = Stack.empty()
+    cnc.result = encode_result(sim, cnc.kind)
+    cnc.progress_pm = 1000
+    cnc.state = CNC_DONE
+    if sim.result_empty() {
+        cnc.message = "Nothing left: the program cut away all the stock."
+        return
+    }
+    let data = PartData { kind: cnc.kind, material: cnc.material.clone(), name: cnc.prog_name.clone(), result: cnc.result.clone() }
+    let part = Stack { wear: keep(mut parts, move data), ..Stack.of(tables.item("machined_part"), 1) }
+    if cnc.slots[3].is_empty() {
+        cnc.slots[3] = part
+    } else {
+        cnc.pending = part
+    }
+    let warning_count = sim.warnings.len()
+    cnc.message = if warning_count > 0 {
+        "Done. ${warning_count} warning(s)."
+    } else {
+        "Done."
+    }
+}
+
+// Run advances by rate per tick and updates progress while the simulator runs.
+pub fn tick_cnc(tables: Tables, mut cnc: DesktopCnc, mut live: Option<Sim>, mut parts: Vec<PartData>) {
+    if !cnc.pending.is_empty() && cnc.slots[3].is_empty() {
+        cnc.slots[3] = cnc.pending
+        cnc.pending = Stack.empty()
+    }
+    if cnc.state != CNC_RUNNING {
+        return
+    }
+    if live is .None {
+        let reloaded_sim = Sim.new(tables, cnc.kind, cnc.program)
+        if reloaded_sim.errors.len() > 0 {
+            cnc.state = CNC_IDLE
+            cnc.message = "Program error after reload."
+            cnc.give_back()
+            return
+        }
+        reloaded_sim.step(cnc.served)
+        live = Option.Some(reloaded_sim)
+    }
+    if live.take() is .Some(sim) {
+        sim.step(cnc.rate)
+        cnc.served += cnc.rate
+        let progress = sim.progress()
+        cnc.progress_pm = std.f64.round((if progress > 1.0 {
+            1.0
+        } else {
+            progress
+        }) * 1000.0).to_u32()
+        cnc.line = sim.current_line()
+        if sim.done() {
+            cnc.finish(tables, sim, mut parts)
+        } else {
+            live = Option.Some(sim)
+        }
+    }
+}
+
+fn tick_cnc_at(mut w: Work, i: u64) {
+    let ran = w.cncs[i].state == CNC_RUNNING
+    tick_cnc(w.t, mut w.cncs[i], mut w.sims[i], mut w.parts)
+    w.preview_step(i)
+    if ran && w.cncs[i].state == CNC_DONE {
+        w.noise(w.cncs[i].at.dim, w.cncs[i].at.pos, .Done, 1.0, 1.0)
+        if !w.cncs[i].message.starts_with("Nothing") { w.printed.push(w.cncs[i].at) }
+    }
+    if w.cncs[i].drops.len() > 0 {
+        let at = w.cncs[i].at
+        for stack in std.mem.take(mut w.cncs[i].drops) {
+            w.dropped.push(Dropped { dim: at.dim, pos: at.pos, stack: stack })
+        }
+    }
+}
+
+pub fn DesktopCnc.take_contents(mut cnc: DesktopCnc) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    for i in 0..4 {
+        if !cnc.slots[i].is_empty() {
+            out.push(cnc.slots[i])
+            cnc.slots[i] = Stack.empty()
+        }
+    }
+    if !cnc.pending.is_empty() {
+        out.push(cnc.pending)
+        cnc.pending = Stack.empty()
+    }
+    if !cnc.working.is_empty() {
+        out.push(cnc.working)
+        cnc.working = Stack.empty()
+        cnc.state = CNC_IDLE
+    }
+    for d in cnc.drops {
+        out.push(d)
+    }
+    cnc.drops.clear()
+    out
+}

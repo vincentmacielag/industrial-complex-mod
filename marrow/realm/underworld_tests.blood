@@ -1,0 +1,440 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Crime groups against rows the original mod wrote (`tools/dump/RealmCrimeOracle.java`).
+
+const GANGS: [str; 6] = ["black_ledger", "sol_negro", "castellan", "iron_street", "tidewater", "dust_reckoning"]
+const FULL: u64 = 41
+
+priv fn num(t: ic_core.Table, row: u64, name: str) -> i64 { parse_i64(at(t, row, name)) }
+
+/// A pack written as item:count:mark, one stack in every third slot, or in every slot when there is one for each.
+priv fn hands(tables: Tables, text: str) -> Hands {
+    let h = Hands { held: [], hand: 0 }
+    if text == "" { return h }
+    let cells = text.split("|")
+    let step: u64 = if cells.len() == FULL { 1 } else { 3 }
+    for i in 0..cells.len() {
+        let part = cells[i].split(":")
+        let mark = if part[2] == "stolen" { STOLEN } else if gang_exists(tables, part[2]) { gang_mark(tables, part[2]) } else { parse_i64(part[2]) }
+        h.held.push(ic_market.Held { slot: i * step, item: part[0].clone(), count: parse_i64(part[1]), piece: ic_market.Piece { paid: mark }, plain: true })
+    }
+    h
+}
+
+priv fn show(tables: Tables, item: str, count: i64, mark: i64) -> str {
+    let word = if mark == 0 { "" } else if hot_row(tables, item) is .Some(_) { gang_marked(tables, mark) }
+        else if tables.jewelry.row(item) is .Some(_) { "stolen" } else { "$mark" }
+    "$item:$count:$word"
+}
+
+/// The pack after `d` took from it.
+priv fn left_over(tables: Tables, h: Hands, d: Deal) -> str {
+    let out: Vec<str> = []
+    for s in h.held {
+        let taken = false
+        for t in d.takes { if t.0 == s.slot { assert t.1 == s.count; taken = true } }
+        if !taken { out.push(show(tables, s.item, s.count, s.piece.paid)) }
+    }
+    std.text.join(out, "|")
+}
+
+priv fn gifts_text(tables: Tables, gifts: Vec<ic_market.Gift>) -> str {
+    let out: Vec<str> = []
+    for g in gifts { out.push(show(tables, g.item, g.count, g.piece.paid)) }
+    std.text.join(out, "|")
+}
+
+/// Lines in a fixed order: the original goes through sets whose order means nothing.
+priv fn in_order(lines: Vec<str>) -> str {
+    let all = lines.clone()
+    all.sort()
+    std.text.join(all, "|")
+}
+
+priv fn cells(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text != "" { for p in text.split("|") { out.push(p.clone()) } }
+    out
+}
+
+/// Everything the groups know about the three players, as the oracle writes it.
+priv fn players_text(realm: Realm) -> str {
+    let out: Vec<str> = []
+    for p in 1..4u64 {
+        let text = ""
+        for g in GANGS { text.push("${realm.crime_stored_standing(p, g)},${realm.crime_heat(p, g)},") }
+        for s in realm.crime.sites { if realm.knows_stash(p, s.id) { text.push("${s.id}") } }
+        text.push(",")
+        if realm.job_of(p) is .Some(j) {
+            let job = realm.crime.jobs[j]
+            text.push("${job.faction}/${job.target}/${job.deadline}/${job.pay}")
+        }
+        out.push(text)
+    }
+    std.text.join(out, "|")
+}
+
+priv fn sites_text(realm: Realm) -> str {
+    let out: Vec<str> = []
+    for s in realm.crime.sites {
+        let text = ""
+        for c in s.crates { text.push(if c.looted { "1" } else { "0" }) }
+        text.push(":${s.next_restock}")
+        out.push(text)
+    }
+    std.text.join(out, "|")
+}
+
+/// The sum of what was paid, written as amount@reason.
+priv fn paid_sum(text: str) -> i64 {
+    let sum: i64 = 0
+    for p in cells(text) { sum += parse_i64(p.split("@")[0]) }
+    sum
+}
+
+priv fn oracle_sites() -> Vec<UwSite> needs { std.sys.Fs } {
+    let t = oracle_table("realm_uw_sites.tsv")
+    let out: Vec<UwSite> = []
+    for row in 0..t.len() {
+        let s = UwSite { id: num(t, row, "id"), faction: at(t, row, "faction").to_owned(), tier: num(t, row, "tier"), kind: at(t, row, "kind").to_owned(),
+            name: at(t, row, "name").to_owned(), x: num(t, row, "x"), y: num(t, row, "y"), z: num(t, row, "z"), radius: num(t, row, "radius"), guards: 0,
+            city: at(t, row, "city") == "true", goods_pot: num(t, row, "goods_pot"), cash_pot: num(t, row, "cash_pot"), next_restock: 0, crates: [] }
+        for c in cells(at(t, row, "crates").to_owned()) {
+            let p = c.split(",")
+            s.crates.push(UwCrate { at: spot(parse_i64(p[0]), parse_i64(p[1]), parse_i64(p[2])), cash: p[3] == "true", looted: false })
+        }
+        out.push(s)
+    }
+    out
+}
+
+test "stolen goods, what each group wants and what lies in a crate match the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let goods = oracle_table("realm_uw_goods.tsv")
+        assert goods.len() == 10 && tables.hot_goods.len() == 10
+        for row in 0..10u64 { for c in 0..4u64 { assert goods.text(row, c) == tables.hot_goods.text(row, c) } }
+        let wants = oracle_table("realm_uw_wants.tsv")
+        assert wants.len() == 60 && tables.gang_wants.len() == 60
+        for row in 0..60u64 {
+            assert wants.text(row, 0) == tables.gang_wants.text(row, 0) && wants.text(row, 1) == tables.gang_wants.text(row, 1)
+            assert gang_want(tables, wants.text(row, 0).to_owned(), wants.text(row, 1).to_owned()) == parse_f64(at(wants, row, "want"))
+        }
+        let units = oracle_table("realm_fence_units.tsv")
+        assert units.len() > 1000
+        for row in 0..units.len() {
+            let mult = fence_unit_mult(tables, at(units, row, "faction").to_owned(), num(units, row, "standing"), at(units, row, "good").to_owned(), at(units, row, "from").to_owned())
+            assert mult == parse_f64(at(units, row, "unit_mult"))
+        }
+        let rolls = oracle_table("realm_uw_rolls.tsv")
+        assert rolls.len() == 900
+        for row in 0..rolls.len() {
+            let rng = ic_core.Rng.new(num(rolls, row, "seed"))
+            let gang = at(rolls, row, "faction").to_owned()
+            let loot = if at(rolls, row, "lab") == "true" { lab_loot(tables, gang, num(rolls, row, "value"), mut rng) }
+                else { hot_roll(tables, gang, num(rolls, row, "value"), mut rng) }
+            assert at(rolls, row, "loot") == gifts_text(tables, loot)
+        }
+    }
+}
+
+test "fences, jobs, robberies, guards and the runner follow the original through 6,500 moves of three players" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let t = oracle_table("realm_uw_ops.tsv")
+        assert t.len() == 4000
+        let realm = new_realm()
+        realm.crime.sites = oracle_sites()
+        let market = new_market()
+        for p in 1..4u64 { fund_account(mut market, p, 0) }
+        for row in 0..t.len() {
+            let op = at(t, row, "op").to_owned()
+            let who = num(t, row, "who").to_u64()
+            let now = num(t, row, "time")
+            let a = num(t, row, "a")
+            let b = num(t, row, "b")
+            let here = spot(num(t, row, "x"), num(t, row, "y"), num(t, row, "z"))
+            let rng = ic_core.Rng.new(num(t, row, "seed"))
+            let h = hands(tables, at(t, row, "pack").to_owned())
+            let before = market.personal_balance(who)
+            let d = Deal.new()
+            match op {
+                "sell" => d = realm.fence_sell(tables, mut market, who, h, here, 0),
+                "talk" => {
+                    let talk = realm.fence_talk(tables, who, here, now, mut rng)
+                    d = talk.deal
+                    if talk.offer is .Some(j) {
+                        d.said.push("Job on offer: rob a ${gang_name(tables, j.target)} stash for ${ic_core.money(j.pay)} (40 min). Sneak + right-click to take it.")
+                    }
+                },
+                "take" => {
+                    let talk = realm.fence_talk(tables, who, here, now, mut rng)
+                    d = talk.deal
+                    if talk.offer is .Some(j) { d.said.push(realm.take_job(tables, j, now)) }
+                },
+                "crack" => {
+                    let stories = market.news.stories.len()
+                    let site = realm.crime.sites[a.to_u64()]
+                    let crate = spot(site.x + b, 125, site.z + 2)
+                    d = realm.crime_crack(tables, mut market, who, crate, now, 0, mut rng)
+                    let news = at(t, row, "news")
+                    assert (market.news.stories.len() > stories) == (news != "")
+                    if news != "" { assert market.news.stories[market.news.stories.len() - 1].headline == news }
+                },
+                "walk" => d = realm.stash_walk(tables, who, here, now),
+                "decay" => realm.crime_heat_decay(2),
+                "restock" => { let _ = realm.stash_restock(here.x.to_f64() + 0.5, 126.0, here.z.to_f64() + 0.5, now) },
+                "standing" => if realm.crime_add_standing(tables, who, GANGS[a.to_u64()], b, "a test") is .Some(line) { d.said.push(line) },
+                "heat" => realm.crime_add_heat(who, GANGS[a.to_u64()], b),
+                "ledger" => realm.set_ledger_rep(who, b),
+                _ => d.said = realm.crime_rumours(tables, who, here, mut rng),
+            }
+            // the original writes "a The Dust Reckoning site" and "a Iron Street Crew site"
+            let words = at(t, row, "said").to_owned().replace("found a The ", "found a ").replace("found a Iron ", "found an Iron ")
+            assert "$row ${in_order(cells(words))}" == "$row ${in_order(cells(std.text.join(d.said, "|")))}"
+            assert market.personal_balance(who) - before == paid_sum(at(t, row, "paid").to_owned())
+            assert at(t, row, "pack_after") == left_over(tables, h, d)
+            assert at(t, row, "players") == players_text(realm)
+            assert at(t, row, "sites") == sites_text(realm)
+            assert realm.ledger_rep(who) == num(t, row, "rep")
+        }
+        realm = reloaded(realm)
+        follow_runner(tables, mut realm, mut market)
+    }
+}
+
+priv fn follow_runner(tables: Tables, mut realm: Realm, mut market: ic_market.Market) needs { std.sys.Fs } {
+    let t = oracle_table("realm_courier.tsv")
+    assert t.len() == 2500
+    // The oracle asked the launderer about a fourth player in between; the three kept their names.
+    for row in 0..t.len() {
+        let op = at(t, row, "op").to_owned()
+        let who = num(t, row, "who").to_u64()
+        let a = num(t, row, "a")
+        let b = num(t, row, "b")
+        let h = hands(tables, at(t, row, "pack").to_owned())
+        let before = market.personal_balance(who)
+        let d = Deal.new()
+        match op {
+            "send" => {
+                let loads = realm.runner_loads(tables, who, h, num(t, row, "x").to_f64(), num(t, row, "z").to_f64())
+                let list: Vec<str> = []
+                let slots: Vec<u64> = []
+                let sale: i64 = 0
+                for i in 0..loads.len() {
+                    let l = loads[i]
+                    list.push("${l.parcel.sale}:${l.buyer}:${l.parcel.site}:${l.parcel.gang}:${l.seconds}")
+                    if (a >> i.to_i64()) & 1 == 1 { slots.push(l.slot); sale += l.parcel.sale }
+                }
+                assert at(t, row, "list") == std.text.join(list, "|")
+                d = realm.runner_send(who, [], loads, slots, sale - runner_cut(sale, RUNNER_CUT) + b)
+            },
+            "wait" => d = realm.runner_step(tables, mut market, who, [], a, if h.held.len() == FULL { 0 } else { 30 }, 0),
+            "standing" => if realm.crime_add_standing(tables, who, GANGS[a.to_u64()], b, "a test") is .Some(line) { d.said.push(line) },
+            "heat" => realm.crime_add_heat(who, GANGS[a.to_u64()], b),
+            "ledger" => realm.set_ledger_rep(who, a),
+            _ => if a < 0 { realm.crime.known = realm.crime.known.filter { k => k.player != who || k.site_id != -a } }
+                else if !realm.knows_stash(who, a) { realm.crime.known.push(GangKnown { player: who, site_id: a }) },
+        }
+        assert "$row ${in_order(cells(at(t, row, "said").to_owned()))}" == "$row ${in_order(cells(std.text.join(d.said, "|")))}"
+        assert market.personal_balance(who) - before == paid_sum(at(t, row, "paid").to_owned())
+        if d.gifts.len() == 0 { assert at(t, row, "pack_after") == left_over(tables, h, d) }
+        else { for g in d.gifts { assert at(t, row, "pack_after").contains(show(tables, g.item, g.count, g.piece.paid)) } }
+        let trips: Vec<str> = []
+        for trip in realm.crime.trips { trips.push("${trip.player}:${trip.left}:${trip.back}:${trip.items.len()}") }
+        assert at(t, row, "trips") == std.text.join(trips, "|")
+        assert at(t, row, "players") == players_text(realm)
+    }
+}
+
+test "the launderer cleans marked cash at the rate the player's name is worth" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let t = oracle_table("realm_launder.tsv")
+        assert t.len() == 400
+        let realm = new_realm()
+        let market = new_market()
+        fund_account(mut market, 9, 0)
+        for row in 0..t.len() {
+            let rep = num(t, row, "rep")
+            realm.set_ledger_rep(9, rep)
+            assert at(t, row, "text") == launder_words(rep)
+            let h = hands(tables, at(t, row, "pack").to_owned())
+            let before = market.personal_balance(9)
+            let d = realm.launder(tables, mut market, 9, h, 0)
+            assert at(t, row, "answer") == std.text.join(d.said, "|")
+            assert market.personal_balance(9) - before == paid_sum(at(t, row, "paid").to_owned())
+            assert at(t, row, "pack_after") == left_over(tables, h, d)
+        }
+    }
+}
+
+test "a fence of the Ledger pays what the original's pays and leaves marked cash to the launderer" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let market = new_market()
+        fund_account(mut market, 9, 0)
+        let t = oracle_table("people_fence.tsv")
+        assert t.len() > 70
+        for row in 0..t.len() {
+            let talks = ledger_fence_talks(num(t, row, "rep"), at(t, row, "at_front") == "true")
+            let words = if talks { LEDGER_FENCE_WORDS } else { "Who let you back here? Out." }
+            assert at(t, row, "page_text") == words
+            if !talks { continue }
+            let pack: Vec<str> = []
+            for (item, column) in [("gold_bar", "gold"), ("bearer_bond", "bearer"), ("cash_bundle", "bundles")] {
+                let count = num(t, row, column)
+                if count > 0 { pack.push("$item:$count:0") }
+            }
+            let before = market.personal_balance(9)
+            let d = ledger_fence_sell(tables, mut market, 9, hands(tables, std.text.join(pack, "|")), 0)
+            assert at(t, row, "result_text") == d.said[0]
+            assert market.personal_balance(9) - before == num(t, row, "deposit_amount")
+        }
+        // What was lifted from a crew brings half, their cash nothing: 0.7 * 8,000 + 0.5 * 2 * 14,000.
+        let h = hands(tables, "gold_bar:1:0|hot_art:2:castellan|hot_cash:3:castellan|cash_bundle:1:441|jewel_ring:4:0")
+        let before = market.personal_balance(9)
+        let d = ledger_fence_sell(tables, mut market, 9, h, 0)
+        assert market.personal_balance(9) - before == 19600 && d.takes.len() == 2 && d.takes[0] == (0u64, 1i64) && d.takes[1] == (3u64, 2i64)
+        let washed = oracle_table("people_launder.tsv")
+        assert washed.len() > 30
+        let realm = new_realm()
+        for row in 0..washed.len() {
+            let pack: Vec<str> = []
+            let value = num(washed, row, "value")
+            for _i in 0..num(washed, row, "bundles") { pack.push("cash_bundle:1:$value") }
+            realm.set_ledger_rep(9, num(washed, row, "rep"))
+            assert at(washed, row, "page_text") == launder_words(realm.ledger_rep(9))
+            let had = market.personal_balance(9)
+            let deal = realm.launder(tables, mut market, 9, hands(tables, std.text.join(pack, "|")), 0)
+            assert at(washed, row, "result_text") == std.text.join(deal.said, "|")
+            assert market.personal_balance(9) - had == num(washed, row, "deposit_amount") && num(washed, row, "bundles_after") == (pack.len() - deal.takes.len()).to_i64()
+        }
+    }
+}
+
+test "a fence desk pays 70 percent for loot and leaves clean goods alone" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let market = new_market()
+        fund_account(mut market, 1, 0)
+        let h = hands(tables, "cash_bundle:1:441|gold_bar:2:|jewel_ring:3:stolen|jewel_ring:4:|hot_art:1:")
+        let d = loot_redeem(tables, mut market, 1, h, 0)
+        // (441 + 16,000 + 5,400) * 0.7 = 15,288.7
+        assert market.personal_balance(1) == 15289 && d.takes.len() == 3
+        assert d.said[0] == "Fence paid $$15,289 for 6 items (70% of $$21,841)"
+        assert loot_redeem(tables, mut market, 1, hands(tables, "jewel_ring:4:"), 0).takes.len() == 0
+    }
+}
+
+test "a trusted friend hears of rivals' places, a made man of everyone's" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let other = ""
+        for g in GANGS { if g != "castellan" && !gang_rival_of(tables, "castellan", g) { other = g.clone() } }
+        assert other != ""
+        let realm = new_realm()
+        let sites = oracle_sites()
+        sites.truncate(2)
+        sites[0].faction = "castellan"
+        sites[1].faction = other.clone()
+        realm.crime.sites = sites
+        let here = spot(realm.crime.sites[0].x, realm.crime.sites[0].y, realm.crime.sites[0].z)
+        let theirs = realm.crime.sites[1].id
+        let rng = ic_core.Rng.new(1)
+        let _ = realm.crime_add_standing(tables, 1, "castellan", 69, "")
+        assert !std.text.join(realm.fence_talk(tables, 1, here, 20000, mut rng).deal.said, "|").contains("Between us")
+        assert !realm.knows_stash(1, theirs)
+        let _ = realm.crime_add_standing(tables, 1, "castellan", 1, "")
+        assert std.text.join(realm.fence_talk(tables, 1, here, 20000, mut rng).deal.said, "|").contains("Between us: ${gang_name(tables, other)} has a place")
+        assert realm.knows_stash(1, theirs)
+    }
+}
+
+test "the fence gives exactly the job on his screen" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let rivals = gang_rivals(tables, "castellan")
+        assert rivals.len() > 1
+        let targets: Map<str, i64> = Map.new()
+        // One generator for all rounds: neighbouring seeds begin with nearly the same number.
+        let rng = ic_core.Rng.new(7)
+        for _round in 0..30 {
+            let realm = new_realm()
+            let sites = oracle_sites()
+            sites.truncate(3)
+            sites[0].faction = "castellan"
+            for i in 1..3u64 {
+                sites[i].faction = rivals[i - 1].clone()
+                sites[i].crates = [UwCrate { at: spot(0, 0, 0), cash: false, looted: false }]
+            }
+            realm.crime.sites = sites
+            let here = spot(realm.crime.sites[0].x, realm.crime.sites[0].y, realm.crime.sites[0].z)
+            let _ = realm.crime_add_standing(tables, 1, "castellan", 20, "")
+            let market = new_market()
+            let look = UnderLook.new(1)
+            let h = Hands { held: [], hand: 0 }
+            let _ = realm.meet_fence(tables, mut look, here, 1000, mut rng)
+            let .Some(shown) = look.offer.clone() else { assert false; continue }
+            let text = ""
+            for w in realm.page_fence(tables, look, h, here).widgets { if w is .Text { text: line, .. } && line.starts_with("Rob a ") { text = line.clone() } }
+            assert text == "Rob a ${gang_name(tables, shown.target)} stash within 40 minutes for ${ic_core.money(shown.pay)}."
+            let act = ic_ui.Action { screen: 1, verb: DO_JOB }
+            let _ = realm.underworld_act(tables, mut market, mut look, .Fence, act, h, here, 1600, 0)
+            let job = realm.crime.jobs[0]
+            assert realm.crime.jobs.len() == 1 && look.offer is .None
+            assert job.target == shown.target && job.pay == shown.pay && job.deadline == 1600 + JOB_TICKS
+            targets.insert(job.target.clone(), 1)
+        }
+        // Both rivals came up, so the test would notice a second roll.
+        assert targets.len() == 2
+    }
+}
+
+/// Where the couriers of these tests stand and what they carry: two gold bars and three bonds, a fence desk's 70 percent.
+priv fn send_all(tables: Tables, mut realm: Realm, hired: Vec<Courier>) -> Deal {
+    let loads = realm.runner_loads(tables, 1, hands(tables, "gold_bar:2:|bearer_bond:3:"), 0.0, 0.0)
+    let slots: Vec<u64> = []
+    let sale: i64 = 0
+    for l in loads { slots.push(l.slot); sale += l.parcel.sale }
+    assert sale == 42700
+    realm.runner_send(1, hired, loads, slots, sale - runner_cut(sale, realm.sender(1, hired).cut))
+}
+
+test "the player's own couriers go before a runner and keep 20 percent; one let go on the way brings the goods back" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let market = new_market()
+        fund_account(mut market, 1, 0)
+        let realm = new_realm()
+        let hired: Vec<Courier> = [Courier { hire: 4, name: "Ada" }, Courier { hire: 9, name: "Bruno" }]
+        assert realm.sender(1, []).text == "No courier hired. A one-time runner takes 30%. A hired courier (Staff page) takes 20%."
+        assert realm.sender(1, hired).text == "Your courier Ada takes 20%."
+        assert send_all(tables, mut realm, hired).said[0] == "Ada left with your goods. About 4 min."
+        assert send_all(tables, mut realm, hired).said[0] == "Bruno left with your goods. About 4 min."
+        assert realm.sender(1, hired).text == "Your courier is busy. A one-time runner takes 30%."
+        assert send_all(tables, mut realm, hired).said[0] == "A runner left with your goods. About 4 min."
+        let no = send_all(tables, mut realm, hired)
+        assert no.said[0] == "Your courier and a runner are out. Wait for one." && no.takes.len() == 0 && realm.crime.trips.len() == 3
+        // One who is out with guns does not go, and the next one does.
+        assert realm.sender(2, [Courier { hire: 5, name: "Ada", free: false }, Courier { hire: 6, name: "Bruno" }]).hire == 6
+        assert realm.sender(2, [Courier { hire: 5, name: "Ada", free: false }]).text == "Your courier is busy. A one-time runner takes 30%."
+        // Somebody else's courier is not touched by any of this.
+        assert realm.sender(2, []).free
+        realm = reloaded(realm)
+        // Bruno is let go: no sale, both stacks come back, once there is room for them.
+        let left: Vec<Courier> = [Courier { hire: 4, name: "Ada" }]
+        let d = realm.runner_step(tables, mut market, 1, left, 20, 1, 0)
+        assert d.gifts.len() == 1 && d.said[0].contains("Make room in your inventory") && realm.crime.trips.len() == 3
+        d = realm.runner_step(tables, mut market, 1, left, 20, 30, 0)
+        assert d.gifts.len() == 1 && d.said[0].contains("Your goods are back") && realm.crime.trips.len() == 2
+        assert market.personal_balance(1) == 0
+        // Ada arrives while the player is away: it is known what she will bring, once, and paid when they are back.
+        assert realm.runner_away(0, 4700) == 0 && realm.runner_away(0, 4700) == 34160 && realm.runner_away(0, 4700) == 0
+        assert market.personal_balance(1) == 0
+        d = realm.runner_step(tables, mut market, 1, left, 20, 30, 0)
+        assert market.personal_balance(1) == 34160 && d.said.len() == 1 && d.said[0] == "[Courier] Ada sold 5 items for $$42,700 and kept 20%. You got $$34,160."
+        d = realm.runner_step(tables, mut market, 1, left, 4800, 30, 0)
+        assert market.personal_balance(1) == 34160 + 29890 && realm.crime.trips.len() == 0
+    }
+}

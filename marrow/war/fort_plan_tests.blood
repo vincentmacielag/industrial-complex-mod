@@ -1,0 +1,131 @@
+namespace ic_war
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Forts planned block by block by the original (tools/dump/FortPlanOracle.java), with the templates it planned them from.
+
+const HEX: str = "0123456789abcdef"
+
+@overflow(wrap)
+priv fn blocks_hash(b: FortBuilt, palette: Vec<str>) -> str {
+    let order: Vec<(i64, i64, i64, u16)> = []
+    for i in 0..b.spots.len() { order.push((b.spots[i].y, b.spots[i].z, b.spots[i].x, b.states[i])) }
+    order.sort_by { p, q => if p.0 != q.0 { p.0.cmp(q.0) } else if p.1 != q.1 { p.1.cmp(q.1) } else { p.2.cmp(q.2) } }
+    let h: u64 = 14695981039346656037
+    for o in order {
+        let line = "${o.2} ${o.0} ${o.1} ${palette[o.3.to_u64()]}\n"
+        let bytes: [u8] = line
+        for c in bytes { h = (h ^ c.to_u64()) * 1099511628211 }
+    }
+    let out = ""
+    for i in 0..16u64 {
+        let n = (h >> (60 - i * 4)) & 15
+        if n > 0 || out != "" { out.push(HEX[n..n + 1]) }
+    }
+    out
+}
+
+priv fn named(all: [str; 13], name: str) -> u64 {
+    for i in 0..all.len() { if all[i] == name { return i } }
+    0
+}
+
+priv fn text_of(all: Vec<Spot>) -> str {
+    let order = all.clone()
+    order.sort_by { p, q => if p.y != q.y { p.y.cmp(q.y) } else if p.z != q.z { p.z.cmp(q.z) } else { p.x.cmp(q.x) } }
+    let out = ""
+    for s in order { out.push("${if out == "" { "" } else { ";" }}${s.x},${s.y},${s.z}") }
+    out
+}
+
+test "oracle: which blocks fill their place, join on or bend is what the game says" {
+    provide { std.sys.SystemFs } {
+        let t = ic_core.Table.parse(data("oracle/fort_kinds.tsv"))
+        for r in 0..t.len() {
+            let is = match joint(t.text(r, 0).to_owned()) { .Bars => "b", .Wall => "w", .Stairs => "s", .Chain => "c", .Full => "f", .Air | .Other => "o" }
+            assert "${t.text(r, 0)} $is" == "${t.text(r, 0)} ${t.text(r, 1)}"
+        }
+    }
+}
+
+test "oracle: whole forts on slopes, of every wall and piece, are the original's block by block" {
+    provide { std.sys.SystemFs } {
+        let b = FortBook.read(ic_core.Table.parse(data("oracle/fort_templates.tsv")))
+        assert b.whole()
+        let t = ic_core.Table.parse(data("oracle/fort_plans.tsv"))
+        let names = ["NONE", "WALL", "VEHICLE_GATE", "CHECKPOINT", "CORNER_TOWER", "WATCHTOWER", "GUN", "FLOODLIGHT", "CAMERA", "BUNKER", "COMMAND_POST", "AMMO_DUMP", "BARRACKS"]
+        let r: u64 = 0
+        while r < t.len() {
+            let fort = t.int(r, 0)
+            let first = r
+            let yard = chunks(t.text(r, 1).to_owned())
+            let ground = Survey { x0: yard.x0 * CELL - 16, z0: yard.z0 * CELL - 16, w: yard.w * CELL + 32, d: yard.d * CELL + 32, columns: [], names: [] }
+            for z in ground.z0..ground.z0 + ground.d { for x in ground.x0..ground.x0 + ground.w {
+                ground.columns.push(Column { bed: 64 + ((x * t.int(r, 3) + z * t.int(r, 4)) >> t.int(r, 5)), water: 0, bar: .Free })
+            } }
+            let rings: Vec<Vec<RingSpec>> = []
+            let inside: Vec<YardSpec> = []
+            for ring in yard.rings(t.int(r, 2)) {
+                let out: Vec<RingSpec> = []
+                for s in ring {
+                    let p = PIECES[named(names, t.text(r, 9).to_owned())]
+                    let w: FortWall = match t.text(r, 10).to_owned() { "fence" => .Fence, "twall" => .Twall, _ => .Hesco }
+                    assert s.number == t.int(r, 6)
+                    out.push(RingSpec { at: s, piece: p, wall: w, tier: t.int(r, 11), floor: t.int(r, 12) })
+                    r += 1
+                }
+                rings.push(out)
+            }
+            while r < t.len() && t.int(r, 0) == fort {
+                inside.push(YardSpec { cell: Cell { x: t.int(r, 7), z: t.int(r, 8) }, piece: PIECES[named(names, t.text(r, 9).to_owned())], tier: t.int(r, 11), floor: t.int(r, 12), face: t.int(r, 13) })
+                r += 1
+            }
+            let plan = b.plan(rings, inside, ground)
+            assert plan.built.len() == r - first
+            for i in 0..plan.built.len() {
+                let q = first + i
+                let marks = ""
+                for (name, s) in plan.built[i].marks { marks.push("${if marks == "" { "" } else { ";" }}$name,${s.x},${s.y},${s.z}") }
+                let who = "$fort $i ${t.text(q, 9)} ${t.text(q, 10)} ${t.text(q, 11)}"
+                assert "$who ${plan.built[i].spots.len()}" == "$who ${t.text(q, 14)}"
+                assert "$who ${text_of(plan.built[i].gate)}" == "$who ${t.text(q, 15)}"
+                assert "$who $marks" == "$who ${t.text(q, 16)}"
+                assert "$who ${blocks_hash(plan.built[i], plan.palette)}" == "$who ${t.text(q, 17)}"
+            }
+        }
+    }
+}
+test "oracle: ground, walls of building stone and trees are told apart as the original does" {
+    provide { std.sys.SystemFs } {
+        let t = ic_core.Table.parse(data("oracle/fort_ground.tsv"))
+        let kinds: [Earth; 9] = [.Open, .Water, .Soil, .Stone, .Rock, .Log, .Leaf, .Fort, .Other]
+        for r in 0..t.len() {
+            let box: Vec<Earth> = []
+            let text: [u8] = t.text(r, 0).to_owned()
+            for c in text { box.push(kinds[(c - '0').to_u64()]) }
+            let ground = ""
+            let trees = ""
+            for i in 0..box.len() {
+                let (x, z, y) = ((i % 7).to_i64(), (i / 7 % 7).to_i64(), (i / 49).to_i64())
+                ground.push(if is_ground(x, y, z, { a, b, c => earth_in(box, a, b, c) }) { "1" } else { "0" })
+                trees.push(if box[i] == .Log && is_tree(x, y, z, { a, b, c => earth_in(box, a, b, c) }) { "1" } else { "0" })
+            }
+            assert "$r $ground" == "$r ${t.text(r, 1)}"
+            assert "$r $trees" == "$r ${t.text(r, 2)}"
+        }
+    }
+}
+
+priv fn earth_in(box: Vec<Earth>, x: i64, y: i64, z: i64) -> Earth {
+    if x < 0 || y < 0 || z < 0 || x > 6 || y > 8 || z > 6 { return .Open }
+    box[((y * 7 + z) * 7 + x).to_u64()]
+}
+
+test "a column is measured down to the ground, with the water on it and what stands in the way" {
+    // Grass at 63 under two blocks of water, or with a plank at 70, or a wall of ours up to 67.
+    let pond = measure(0, 0, 65, .Free, { _x, y, _z => if y < 64 { Earth.Soil } else if y < 66 { Earth.Water } else { Earth.Open } })
+    assert pond == Column { bed: 63, water: 2, bar: .Free }
+    let plank = measure(0, 0, 70, .Free, { _x, y, _z => if y < 64 { Earth.Soil } else if y == 70 { Earth.Other } else { Earth.Open } })
+    assert plank == Column { bed: 63, water: 0, bar: .Placed(70) }
+    let ours = measure(0, 0, 67, .Free, { _x, y, _z => if y < 64 { Earth.Soil } else if y < 68 { Earth.Fort } else { Earth.Open } })
+    assert ours == Column { bed: 63, water: 0, bar: .Free }
+    assert measure(0, 0, 63, .Armed, { _x, y, _z => if y < 64 { Earth.Soil } else { Earth.Open } }).bar == .Armed
+}

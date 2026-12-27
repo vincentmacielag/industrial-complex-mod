@@ -1,0 +1,154 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Private ports: their sea ways next to the original's, which tools/dump/PortOracle.java wrote, and one built on Marrow's
+// pretend server.
+
+/// Starts on the map that are compared; each searches the whole sea.
+const PORTS_STARTS: i64 = 8
+
+test "a private port finds the original's way to every country port" {
+    provide { std.sys.SystemFs } {
+        let map = ic_site.NatMap.load(std.sys.Fs.read("ic/mod/assets/indcomplex/data/site/natmap.bin") ?? [])
+        let atlas = ic_sea.Atlas.load(std.sys.Fs.read("ic/mod/assets/indcomplex/data/sea/atlas.bin") ?? [])
+        let t = ic_core.Table.parse(std.sys.Fs.read_text("ic/data/oracle/sea_own_ways.tsv") ?? "")
+        assert t.len() > 100
+        let r: u64 = 0
+        while r < t.len() && t.int(r, 0) < PORTS_STARTS {
+            let start = t.int(r, 0)
+            let route = ic_sea.SeaRoute.new({ x, z => map.height(x, z) }, atlas, t.int(r, 1), t.int(r, 2))
+            let ticks: i64 = 0
+            while !route.done {
+                route.step({ x, z => map.height(x, z) }, atlas)
+                ticks += 1
+            }
+            assert ticks < 1200 && route.problem == t.text(r, 3)
+            if t.text(r, 4) == "" {
+                assert route.ways.is_empty()
+                r += 1
+                continue
+            }
+            let found: u64 = 0
+            while r < t.len() && t.int(r, 0) == start {
+                let port = atlas.find(t.text(r, 4)) ?? 0
+                let at = route.ways.find_index({ w => w.0 == port }) ?? 9999
+                assert at < route.ways.len()
+                let way = route.ways[at].1.clone()
+                let hash: i64 = 0
+                for p in way { hash = port_low(31 * port_low(31 * hash + p.0) + p.1) }
+                assert "$start ${t.text(r, 4)} ${way.len()} $hash" == "$start ${t.text(r, 4)} ${t.int(r, 5)} ${t.int(r, 7)}"
+                found += 1
+                r += 1
+            }
+            assert found == route.ways.len()
+        }
+    }
+}
+
+/// As an int of the original wraps.
+fn port_low(x: i64) -> i64 { ((x + 0x8000_0000) & 0xFFFF_FFFF) - 0x8000_0000 }
+
+const PORTS_OFFICE: u32 = 9401
+/// A place in the sea of the nations map, the first start of the original's ways.
+const PORTS_AT: (i64, i64, i64) = (161, 65, -8024)
+
+/// An office with deep water to its west and a strip for trucks to its east.
+fn port_coast(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) needs { marrow.WorldWrite } {
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    let (x, y, z) = PORTS_AT
+    marrow.sim_set_chunks_loaded(sim, 0, ((x >> 4) - 4).to_i32(), ((z >> 4) - 4).to_i32(), ((x >> 4) + 4).to_i32(), ((z >> 4) + 4).to_i32(), true)
+    marrow.sim_register_block_state(sim, PORTS_OFFICE, "indcomplex:port_office[facing=north]", true, 0, 1.0, whole)
+    marrow.sim_register_block_state(sim, MT_STONE, "minecraft:stone", true, 0, 1.5, whole)
+    marrow.sim_register_block_state(sim, MT_WATER, "minecraft:water", true, marrow.BLOCK_FLUID_WATER, 100.0, [])
+    for i in 1..6i64 { for j in 0..4i64 { for deep in 0..4i64 { marrow.WorldWrite.set_block(0, (x - 4 * i).to_i32(), (62 - deep).to_i32(), (z + 4 * j).to_i32(), MT_WATER) } } }
+    for i in 0..9i64 { for w in -1..2i64 { marrow.WorldWrite.set_block(0, (x + i).to_i32(), (y - 1).to_i32(), (z + w).to_i32(), MT_STONE) } }
+    marrow.WorldWrite.set_block(0, x.to_i32(), y.to_i32(), z.to_i32(), PORTS_OFFICE)
+    yt_stand(1, x + 1, z)
+    yt_stand(2, x + 1, z + 1)
+    // An empty hand asks; the first slot holds the tablet that comes with an account.
+    for id in [1u64, 2] { marrow.sim_set_player_selected_slot(sim, id, 8) }
+}
+
+fn port_says(g: Game, player: u32, needle: str) -> bool {
+    for w in gt_seen(g, player).widgets { if w is .Text { text, .. } && text.contains(needle) { return true } }
+    false
+}
+
+fn port_use(mut g: Game, player: u32) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } { assert g.use_block(yt_event(player, PORT_OFFICE, PORTS_AT)) }
+
+test "a port is surveyed, paid for once, holds goods, and closes with its office or its land" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = dt_game()
+        port_coast(sim)
+        wt_time(sim, 1000)
+        wt_ticks(mut g, 60)
+        let (key, other) = (g.trade.account(1), g.trade.account(2))
+        let (x, y, z) = PORTS_AT
+        // Nobody's land: nothing to pay, and no search.
+        port_use(mut g, 1)
+        assert port_says(g, 1, "1. Your land: NO. Buy this coast land") && port_says(g, 1, "2. Deep water within 48 blocks: yes.") && port_says(g, 1, "3. Truck access: yes.")
+        assert g.waters.route is .None && g.command(1, "cargoport open", 0) == .Some("[Port] Survey the spot first: right-click your Port Office.")
+        g.realty.land.deeds.push(ic_site.Deed { id: 900, what: .Chunk, area: ic_site.Area { x0: x - 8, z0: z - 8, x1: x + 8, z1: z + 8 }, owner: ic_site.Person { key: key, name: "Ada" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        // Nobody else gets at the block on somebody's land, but whoever helps out there may ask.
+        let v = View { area: .Sea, kind: OFFICE_VIEW, x: x.to_i32(), y: y.to_i32(), z: z.to_i32() }
+        g.survey(other, desk_pos(v))
+        let .Some(page) = port_office_page(g, other, v) else { assert false; return }
+        assert page.widgets.any { w => w is .Text { text, .. } && text.contains("and you must be its owner or partner.") }
+        assert g.waters.route is .None
+
+        // A wall across the strip, and it is no use to a truck.
+        marrow.WorldWrite.set_block(0, x.to_i32() + 5, y.to_i32() + 2, z.to_i32(), MT_STONE)
+        port_use(mut g, 1)
+        assert port_says(g, 1, "3. Truck access: NO.") && g.waters.route is .None
+        marrow.WorldWrite.set_block(0, x.to_i32() + 5, y.to_i32() + 2, z.to_i32(), 0)
+        port_use(mut g, 1)
+        assert port_says(g, 1, "4. Sea route: working it out")
+        while g.waters.route is .Some(_) { search_route(mut g) }
+        assert gt_chat_has(sim, "[Port] 4. Sea route: yes, to all 31 country ports. Nearest: ")
+        wt_ticks(mut g, 45)
+        assert port_says(g, 1, "4. Sea route: yes, to all 31 country ports.") && port_says(g, 1, "or type /cargoport open within 10 minutes")
+
+        // Without the money nothing opens and nothing is taken.
+        let (price, _b) = tt_button(gt_seen(g, 1), ic_sea.DO_OPEN_PORT)
+        assert price == 247500 && tt_click(mut g, 1, ic_sea.DO_OPEN_PORT, price, 0, "").starts_with("You need $$247,500") && tt_money(g, 1) == 1000
+        g.trade.market.add_personal(key, 247500, "test", 0)
+        let _ = tt_click(mut g, 1, ic_sea.DO_OPEN_PORT, price, 0, "")
+        assert gt_chat_has(sim, "[Port] Your port is open for $$247,500.") && tt_money(g, 1) == 1000 && g.waters.company.ports.len() == 1
+        let place = g.waters.company.ports[0].place
+        assert g.waters.company.owns(ic_sea.player_account(key), place) && !g.waters.company.atlas.serves(ic_sea.player_account(other), place)
+
+        // The hand with goods stores them, the empty one asks.
+        let slot = ic_host.selected_slot(1)
+        assert ic_host.set_player_stack_meta(1, slot, item_bits("steel_ingot")[0], 10, 0)
+        let _ = g.use_block(yt_event(1, PORT_OFFICE, PORTS_AT))
+        assert gt_chat_has(sim, "[Port] Stored 10.") && ic_host.player_stack_get(1, slot).count == 0
+        let _ = g.use_block(yt_event(1, PORT_OFFICE, PORTS_AT))
+        assert gt_chat_has(sim, "1 of 216 stacks stored.")
+
+        // Saved and loaded it is the same port. The next day a line calls, once.
+        let data = area_save(g, .Sea)
+        assert (try area_load(mut g, .Sea, data.clone())) is .Ok(_) && area_save(g, .Sea) == data
+        g.trade.market.now += DAY
+        ports_tick(mut g)
+        ports_tick(mut g)
+        assert tt_money(g, 1) == 11000
+
+        // Without its office it is closed; what lies there stays, and the next port costs no second licence.
+        let _ = g.break_block(yt_event(1, PORT_OFFICE, PORTS_AT))
+        company_tick(mut g)
+        assert gt_chat_has(sim, "is closed: the Port Office was removed.") && !g.waters.company.port_open(0)
+        port_use(mut g, 1)
+        while g.waters.route is .Some(_) { search_route(mut g) }
+        assert g.command(1, "cargoport open", 0) is .Some(said) && said.contains("the licence was already paid") && tt_money(g, 1) == 11000
+        assert g.waters.company.ports.len() == 1 && g.waters.company.used(ic_sea.player_account(key), g.waters.company.ports[0].place) == 1
+
+        g.realty.land.deeds = []
+        ports_tick(mut g)
+        company_tick(mut g)
+        assert gt_chat_has(sim, "is closed: the land is no longer yours.") && !g.waters.company.port_open(0)
+        assert g.command(1, "cargoport", 0) == .Some("") && gt_chat_has(sim, "): closed, 1 of 54 stacks stored.")
+        assert g.command(1, "cargo", 0) == .Some("") && gt_seen(g, 1).title == "Shipping company"
+    }
+}

@@ -1,0 +1,207 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Manager and the shipping company through the game's own tick: who carries on while the owner is away, and the trips
+// he books. Player 1 is in the game all the time; the owner, number 77, never is.
+
+const CS_OWNER: u64 = 77
+const CS_FIRM: str = "b:acme"
+/// What loading takes with everybody there.
+const CS_LOAD: i64 = 1200
+
+/// The game with a company of somebody who is away, and one box truck with a driver at the port of Valemont.
+fn cs_game() -> Game needs { std.sys.Fs, marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let g = dt_game()
+    wt_ticks(mut g, 60)
+    let _ = g.trade.market.ensure_account(CS_OWNER, "Ann", market_day(g))
+    g.trade.market.biz.list.push(ic_market.Biz { id: "acme", name: "Acme", color: 0, balance: 100000, members: [ic_market.Member { u: CS_OWNER, name: "Ann", role: ic_market.OWNER }] })
+    cs_truck(mut g, CS_FIRM, CS_OWNER)
+    g
+}
+
+/// A truck, no driver yet.
+fn cs_truck(mut g: Game, account: str, who: u64) {
+    let p = g.waters.company.atlas.places[(g.waters.company.atlas.find("port:valemont") ?? 0).to_u64()]
+    g.waters.company.launched(g.trade.market, account, 0, p.x, p.z)
+    let last = g.waters.company.vehicles.len() - 1
+    g.waters.company.vehicles[last].set_by = who
+}
+
+/// Hires the Manager; `auto` is the Automatic switch.
+fn cs_manager(mut g: Game, account: str, auto: bool) -> u64 {
+    let i = g.work.crew_of(account)
+    g.work.office.crews[i].auto = auto
+    g.work.office.crews[i].staff.push(ic_work.Hire { id: 900, role: ic_work.RUNS_IT, name: "Max", last_day: market_day(g) })
+    g.work.balances.insert(account.clone(), g.trade.purse(account, 0))
+    i
+}
+
+/// What a box truck's repair costs after a trip, made at once: 2% wear for the way with the load, and 2% for the way to it
+/// when there is one.
+fn cs_repair(t: ic_sea.Trip) -> i64 { (if t.ticks[0] > 0 { 4 } else { 2 }) * ic_sea.RIDES[0].repair }
+
+/// Ends the trip by letting each of its steps end at once.
+fn cs_arrive(mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _k in 0..12 {
+        for t in mut g.waters.company.trips { t.end = std.num.min(t.end, g.trade.market.now) }
+        wt_ticks(mut g, 20)
+    }
+}
+
+/// One truck set to keep hauling, and who is there: `slow` is how many times longer its trip takes, 0 for no trip at all.
+fn cs_case(manager: bool, employee: bool, past: bool, slow: i64) needs { std.sys.Fs, marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let g = cs_game()
+    let key = g.trade.account(1)
+    let firm = g.trade.market.biz_find("acme") ?? 0
+    if employee { g.trade.market.biz.list[firm].members.push(ic_market.Member { u: key, name: "Bob", role: 0 }) }
+    if manager { let _ = cs_manager(mut g, CS_FIRM, false) }
+    if past { g.trade.market.away_count(CS_FIRM, ic_market.AWAY_LIMIT, g.trade.market.now / 72000) }
+    assert g.waters.company.hire(g.trade.market, CS_FIRM, CS_OWNER, "driver").ok
+    let truck = g.waters.company.vehicles[0].id
+    assert g.waters.company.set_hauls(g.trade.market, CS_FIRM, CS_OWNER, truck, true).ok
+    wt_ticks(mut g, 60)
+    let case = "manager $manager, employee $employee, past $past"
+    if slow == 0 {
+        assert g.waters.company.trips.len() == 0 && g.waters.company.vehicles[0].waits == "Waiting: a new trip starts when you or a company member is online."
+        assert g.trade.market.biz.list[firm].balance == 100000
+        return
+    }
+    assert g.waters.company.trips.len() == 1
+    assert "$case: ${g.waters.company.trips[0].ticks[1]}" == "$case: ${CS_LOAD * slow}"
+    let t = g.waters.company.trips[0].clone()
+    assert g.trade.market.biz.list[firm].balance == 100000 - t.cost
+    // It pays, past the limit too.
+    let _ = g.waters.company.set_hauls(g.trade.market, CS_FIRM, CS_OWNER, truck, false)
+    cs_arrive(mut g)
+    assert "$case: ${g.waters.company.trips.len()} ${g.trade.market.biz.list[firm].balance}" == "$case: 0 ${100000 - t.cost + t.pay - cs_repair(t)}"
+    assert cs_repair(t) > 0 && g.waters.company.vehicles[0].condition == 100
+    // No time ran on it, employee or not, and the owner hears of it.
+    assert g.waters.company.waited == [(CS_OWNER, 1)]
+    // While a Manager runs it the history stays quiet, and the staff's record has the sum for the next login.
+    assert g.trade.market.biz.list[firm].log.is_empty() == manager
+    if manager {
+        let c = g.work.office.crews[g.work.crew_of(CS_FIRM)].clone()
+        assert c.net == t.pay - t.cost - cs_repair(t) && c.earned == std.num.max(0, t.pay - t.cost) && c.wages > 0
+    }
+}
+
+test "a truck that keeps hauling goes on at the away speed with a Manager, and stands still without one" {
+    // Nobody, an employee, a Manager, a Manager beside an employee, a Manager past the day's limit.
+    for (manager, employee, past, slow) in [(false, false, false, 0i64), (false, true, false, 1), (true, false, false, 2), (true, true, false, 2), (true, false, true, 5)] {
+        let sim = gt_sim()
+        defer marrow.sim_close(move sim)
+        provide { std.sys.SystemFs, marrow.SimHost(sim) } { cs_case(manager, employee, past, slow) }
+    }
+}
+
+test "what robots made and the Manager handed in while the owner is away counts once" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = cs_game()
+        let i = cs_manager(mut g, CS_FIRM, false)
+        g.trade.market.board.contracts = [ic_market.Contract { id: 9001, kind: 0, state: 1, item: "shaft", qty: 3, min_grade: -1, budget: 900, win_bid: 800, winner: CS_OWNER, deliver_by: g.trade.market.now + 90000 }]
+        g.trade.market.ship.list = [ic_market.Shipment { id: 90, stage: ic_market.ARRIVED, contract: 9001, owner: CS_OWNER, title: "Shafts", payee: CS_FIRM }]
+        g.work.orders = [ic_work.ShopOrder { id: 1, owner: CS_OWNER, contract: 9001, item: g.work.t.item("shaft"), qty: 3, state: ic_work.O_SHIPPING, account: CS_FIRM }]
+        let (net, earned) = (g.work.office.crews[i].net, g.work.office.crews[i].earned)
+        minded_shipments(mut g)
+        contract_orders(mut g)
+        assert g.trade.market.ship.list.is_empty() && g.work.orders[0].state == ic_work.O_DONE
+        let limit: i64 = 0
+        for e in g.trade.market.away.earned { if e.key == "u:${CS_OWNER}" { limit += e.net } }
+        std.test.assert_eq("toward the limit, at login", "$limit ${g.work.office.crews[i].net - net} ${g.work.office.crews[i].earned - earned}", "800 800 800")
+    }
+}
+
+test "the Manager hires the driver, books the best trip within the staff's limit, and gets his part once it has paid" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = dt_game()
+        wt_ticks(mut g, 60)
+        let key = g.trade.account(1)
+        let me = ic_sea.player_account(key)
+        cs_truck(mut g, me, key)
+        g.trade.market.add_personal(key, 50000, "test", 0)
+        let had = tt_money(g, 1)
+        // Without a Manager nothing goes by itself.
+        let i = g.work.crew_of(me)
+        g.work.office.crews[i].staff.push(ic_work.Hire { id: 901, role: ic_work.TECHNICIAN, name: "Tom", last_day: market_day(g) })
+        wt_ticks(mut g, 420)
+        assert g.waters.company.crew.is_empty() && g.waters.company.trips.is_empty()
+        // With one the driver is hired, and with nothing to spend no trip is booked.
+        let _ = cs_manager(mut g, me, true)
+        g.work.office.crews[i].limit = 0
+        wt_ticks(mut g, 420)
+        assert g.waters.company.crew.len() == 1 && g.waters.company.crew[0].role == "driver" && g.waters.company.trips.is_empty()
+        let .Some(best) = g.waters.company.best_load(g.trade.market, 0, i64.MAX) else { assert false; return }
+        // A load cheaper than the limit may still do: only what costs more than that is out of the question.
+        assert g.waters.company.best_load(g.trade.market, 0, 0) is .None
+        g.work.office.crews[i].limit = best.plan.cost()
+        wt_ticks(mut g, 220)
+        assert g.waters.company.trips.len() == 1 && tt_money(g, 1) == had - best.plan.cost()
+        let t = g.waters.company.trips[0].clone()
+        assert t.load == .Some(best.load) && t.share == (best.plan.pay - best.plan.cost()) / 10 && t.share > 0
+        assert g.work.office.crews[i].spent == best.plan.cost()
+        let note = "Spent ${ic_core.money(best.plan.cost())}: trip costs, ${g.waters.company.load_cargo(best.load)}"
+        assert g.work.office.crews[i].log.contains(note)
+        // The part comes out of the trip that was paid, and once. A trip that is under way when the game stops keeps it.
+        let (_sea, again) = ic_sea.load_all(ic_sea.save_all(ic_sea.Sea.new(), g.waters.company), g.waters.company)?
+        assert again.trips[0].share == t.share
+        g.work.office.crews[i].auto = false
+        cs_arrive(mut g)
+        assert g.waters.company.trips.is_empty()
+        std.test.assert_eq("the money", "${tt_money(g, 1)}", "${had - t.cost + t.pay - t.share - cs_repair(t)}")
+        assert g.work.office.crews[i].log.contains("Manager's part of a trip: ${ic_core.money(t.share)}")
+        wt_ticks(mut g, 220)
+        assert tt_money(g, 1) == had - t.cost + t.pay - t.share - cs_repair(t)
+    }
+}
+
+test "a trip that turns back pays the Manager nothing, and one with a worn out or lent truck is not booked" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = dt_game()
+        wt_ticks(mut g, 60)
+        let key = g.trade.account(1)
+        let me = ic_sea.player_account(key)
+        cs_truck(mut g, me, key)
+        g.trade.market.add_personal(key, 50000, "test", 0)
+        assert g.waters.company.hire(g.trade.market, me, key, "driver").ok
+        let i = g.work.crew_of(me)
+        g.waters.company.vehicles[0].condition = 0
+        assert !cargo_work(mut g, i, me, key, false)
+        g.waters.company.vehicles[0].condition = 100
+        g.waters.company.lent = [g.waters.company.vehicles[0].id]
+        assert !cargo_work(mut g, i, me, key, false)
+        g.waters.company.lent = []
+        g.waters.company.vehicles[0].route = [0, 1]
+        assert !cargo_work(mut g, i, me, key, false)
+        g.waters.company.vehicles[0].route = []
+        assert cargo_work(mut g, i, me, key, false) && g.waters.company.trips[0].share > 0
+        let had = tt_money(g, 1)
+        assert g.waters.company.turn_back(mut g.trade.market, me, key, g.waters.company.trips[0].id).ok
+        cs_arrive(mut g)
+        assert g.waters.company.trips.is_empty() && tt_money(g, 1) >= had && !g.work.office.crews[i].log.any({ l => l.contains("Manager's part") })
+    }
+}
+
+test "away the Manager counts the double wage inside the staff's limit" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = cs_game()
+        let firm = g.trade.market.biz_find("acme") ?? 0
+        let i = cs_manager(mut g, CS_FIRM, true)
+        assert g.waters.company.hire(g.trade.market, CS_FIRM, CS_OWNER, "driver").ok
+        let .Some(best) = g.waters.company.best_load(g.trade.market, 0, i64.MAX) else { assert false; return }
+        let sum = best.plan.cost() + ic_sea.trip_wage(0, best.plan.ticks)
+        g.work.office.crews[i].limit = sum - 1
+        wt_ticks(mut g, 420)
+        assert g.waters.company.trips.is_empty()
+        g.work.office.crews[i].limit = sum
+        wt_ticks(mut g, 220)
+        assert g.waters.company.trips.len() == 1 && g.waters.company.trips[0].cost == sum && g.work.office.crews[i].spent == sum
+        assert g.trade.market.biz.list[firm].balance == 100000 - sum && g.waters.company.trips[0].ticks[1] == 2 * CS_LOAD
+    }
+}

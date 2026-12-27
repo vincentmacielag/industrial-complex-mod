@@ -1,0 +1,368 @@
+namespace ic_energy
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The power plants of the map: whether each runs, what it orders, what it pays for parts, and its repair after a hit.
+
+pub const DAY: i64 = 24000
+
+/// How long a plant that was hit needs to get going again by itself.
+pub const REPAIR_TICKS: i64 = 12000
+
+/// Players this near to a plant hear about it.
+pub const NEWS_BLOCKS: i64 = 400
+
+/// Its trade desk serves whoever is this near to the plant.
+pub const DESK_BLOCKS: i64 = 200
+
+/// Orders come in three sizes, each with its own surcharge, bonus, days, number open at once and good will.
+pub struct Scale { pub name: str, pub surcharge: f64, pub bonus: f64, pub flat: i64, pub days: i64, pub most: u64, pub standing: i64 }
+
+pub const SCALES: [Scale; 3] = [
+    Scale { name: "Spare part", surcharge: 1.25, bonus: 0.0, flat: 1200, days: 2, most: 3, standing: 1 },
+    Scale { name: "Overhaul", surcharge: 1.35, bonus: 0.10, flat: 9000, days: 4, most: 2, standing: 3 },
+    Scale { name: "New unit", surcharge: 1.5, bonus: 0.15, flat: 40000, days: 8, most: 1, standing: 8 },
+]
+
+@derive(Eq, bind.Pack)
+pub struct Wanted { pub item: str, pub count: i64, pub done: i64, pub each: i64 }
+
+/// Who brought how many parts of an order.
+@derive(Eq, bind.Pack)
+pub struct Helper { pub who: u64, pub count: i64 }
+
+@derive(Eq, bind.Pack)
+pub struct Order {
+    pub id: u64
+    /// The plant, a number of `Tables.sites`.
+    pub plant: u64
+    pub scale: u64
+    /// 1 for spares and 2 for big parts of the later lot, 0 for the first.
+    pub extra: u64
+    pub created: i64
+    pub expires: i64
+    pub lines: Vec<Wanted>
+    /// Who brought how many: they share the bonus.
+    pub helpers: Vec<Helper>
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum State {
+    Running
+    /// Hit at a place, without the vital part of this number until then.
+    Down { need: u64, until: i64, x: i64, y: i64, z: i64 }
+}
+
+/// What the world changed about a plant.
+@derive(Eq, bind.Pack)
+pub struct Plant {
+    pub state: State
+    /// The item shown in each of its slots, "" for none.
+    pub shown: Vec<str>
+    /// The last day an order of each scale, then of each extra kind, was thought of.
+    pub thought: Vec<i64>
+}
+
+/// How many of an item a plant took lately, which halves every day and a half.
+@derive(Eq, bind.Pack)
+pub struct Glut { pub plant: u64, pub item: str, pub units: f64, pub at: i64 }
+
+/// Money and good will for one player, for the host to hand out.
+pub struct Payment { pub to: u64, pub amount: i64, pub why: str, pub tell: str }
+
+pub struct Sale { pub taken: i64, pub money: i64, pub said: str, pub standing: i64, pub bonuses: Vec<Payment> }
+
+fn round(v: f64) -> i64 { std.f64.floor(v + 0.5).to_i64() }
+
+fn Order.total(o: Order) -> i64 {
+    let sum: i64 = 0
+    for l in o.lines { sum += l.count * l.each }
+    sum
+}
+
+pub fn Order.bonus(o: Order) -> i64 { SCALES[o.scale].flat + round(o.total().to_f64() * SCALES[o.scale].bonus) }
+
+pub fn Order.pays(o: Order) -> i64 { o.total() + o.bonus() }
+
+pub fn Order.is_full(o: Order) -> bool { !o.lines.any({ l => l.done < l.count }) }
+
+pub fn Site.title(s: Site, t: Tables) -> str { "${t.kinds[s.kind].title}, ${ic_site.nation_name(s.nation)}" }
+
+// ---- prices ----
+
+fn Kind.pays(k: Kind) -> f64 { 1.0 + 0.25 * (k.factor - 1.0) }
+
+/// Parts of another size than the plant was built for are worth less to it.
+fn fit(size: u64, scale: u64) -> f64 { match std.num.max(size, scale) - std.num.min(size, scale) { 0 => 1.0, 1 => 0.9, _ => 0.75 } }
+
+/// How far one more sold brings the price down.
+fn sag(worth: i64) -> f64 { std.num.clamp(0.06 * ic_core.sqrt(1000.0 / std.num.max(worth, 100).to_f64()), 0.01, 0.12) }
+
+fn Energy.units(e: Energy, plant: u64, item: str, now: i64) -> f64 {
+    for g in e.gluts {
+        if g.plant == plant && g.item == item { return g.units * ic_core.pow(0.5, std.num.max(now - g.at, 0).to_f64() / DAY.to_f64() / 1.5) }
+    }
+    0.0
+}
+
+fn Energy.took(mut e: Energy, plant: u64, item: str, now: i64) {
+    let units = e.units(plant, item, now) + 1.0
+    for i in 0..e.gluts.len() {
+        if e.gluts[i].plant == plant && e.gluts[i].item == item {
+            e.gluts[i].units = units
+            e.gluts[i].at = now
+            return
+        }
+    }
+    e.gluts.push(Glut { plant: plant, item: item.clone(), units: units, at: now })
+}
+
+/// 1.0 while the plant has bought none lately, never under a half.
+pub fn Energy.demand(e: Energy, plant: u64, family: u64, size: u64, now: i64) -> f64 {
+    std.num.max(0.5, 1.0 - e.units(plant, e.t.item(family, size), now) * sag(e.t.families[family].price[size]))
+}
+
+/// What the plant pays now for one more. `quality` is 1.0 for grade B.
+pub fn Energy.price(e: Energy, plant: u64, family: u64, size: u64, quality: f64, now: i64) -> i64 {
+    let site = e.t.sites[plant]
+    let urgent = if e.is_urgent(plant, family) { 1.5 } else { 1.0 }
+    let v = e.t.families[family].price[size].to_f64() * e.t.kinds[site.kind].pays() * fit(size, site.scale) * quality * e.demand(plant, family, size, now) * urgent
+    std.num.max(1, round(v))
+}
+
+/// The vital part a plant that is down waits for.
+pub fn Energy.need(e: Energy, plant: u64) -> Option<str> {
+    if e.plants[plant].state is .Down { need, .. } { .Some(e.t.kinds[e.t.sites[plant].kind].vital[need].clone()) } else { .None }
+}
+
+pub fn Energy.is_urgent(e: Energy, plant: u64, family: u64) -> bool {
+    let .Some(need) = e.need(plant) else { return false }
+    let id = e.t.families[family].id
+    id.contains(need) || need.contains(id)
+}
+
+// ---- orders ----
+
+fn shuffle(mut rng: ic_core.Rng, mut items: Vec<u64>) {
+    let i = items.len()
+    while i > 1 {
+        let j = rng.next_int(i)
+        let a = items[i - 1]
+        items[i - 1] = items[j]
+        items[j] = a
+        i -= 1
+    }
+}
+
+fn Energy.want(e: Energy, mut o: Order, family: u64, size: u64, count: u64) {
+    let item = e.t.item(family, size)
+    if o.lines.any({ l => l.item == item }) { return }
+    let each = round(e.t.families[family].price[size].to_f64() * e.t.kinds[e.t.sites[o.plant].kind].pays() * SCALES[o.scale].surcharge)
+    o.lines.push(Wanted { item: item, count: count.to_i64(), done: 0, each: std.num.max(1, each) })
+}
+
+/// Makes up an order as the original does with the same dice. `extra` 0 is one of the first lot of parts.
+fn Energy.invent(mut e: Energy, plant: u64, scale: u64, extra: u64, now: i64, mut rng: ic_core.Rng) {
+    let site = e.t.sites[plant]
+    let days = if extra == 0 { SCALES[scale].days } else { 2 * extra.to_i64() }
+    let o = Order { id: e.next_order, plant: plant, scale: scale, extra: extra, created: now, expires: now + days * DAY, lines: [], helpers: [] }
+    let parts: Vec<u64> = []
+    let sets: Vec<u64> = []
+    for f in e.t.kinds[site.kind].families {
+        let fam = e.t.families[f]
+        if fam.later != (extra > 0) { continue }
+        if fam.group == .Sets { sets.push(f) } else if extra == 0 || (fam.group == .Spares) == (extra == 1) { parts.push(f) }
+    }
+    if parts.is_empty() { return }
+    let own = site.scale
+    if extra == 0 && scale == 0 {
+        let f = parts[rng.next_int(parts.len())]
+        let less = rng.next_int(2)
+        e.want(mut o, f, if own > less { own - less } else { 0 }, 1 + rng.next_int(2))
+    } else {
+        shuffle(mut rng, mut parts)
+        if extra == 0 && scale == 2 { for s in sets { e.want(mut o, s, own, 1) } }
+        if extra == 2 && !sets.is_empty() && rng.next_bool() { e.want(mut o, sets[rng.next_int(sets.len())], own, 1) }
+        let least: u64 = if extra == 2 { 2 } else if extra == 0 && scale == 2 { 4 } else { 3 }
+        // The original throws for how many there are before each of them.
+        let i: u64 = 0
+        while i < std.num.min(parts.len(), least + rng.next_int(2)) {
+            let count = if extra == 1 { 2 + rng.next_int(3) } else if extra == 0 && scale == 2 { 2 } else { 1 + rng.next_int(2) }
+            e.want(mut o, parts[i], own, count)
+            i += 1
+        }
+    }
+    if o.lines.is_empty() { return }
+    e.next_order += 1
+    e.orders.push(o)
+}
+
+/// The dice for an order of a day.
+fn order_dice(key: str, scale: u64, extra: u64, day: i64) -> ic_core.Rng {
+    ic_core.Rng.new(ic_core.java_hash(key) * 31 + if extra == 0 { day * 7 + scale.to_i64() } else { day * 11 + extra.to_i64() })
+}
+
+/// Drops orders whose time is up and thinks of new ones, once a day for each plant and kind of order. Call every 200 ticks.
+pub fn Energy.order_step(mut e: Energy, now: i64) {
+    e.orders.retain({ o => o.expires >= now })
+    e.gluts.retain({ g => now - g.at < 20 * DAY })
+    let day = now / DAY
+    for p in 0..e.plants.len() {
+        let hash = ic_core.java_hash(e.t.sites[p].key)
+        let turn = day + if hash < 0 { -hash } else { hash }
+        for slot in 0..5 {
+            if e.plants[p].thought[slot] >= day { continue }
+            let every: i64 = if slot == 0 { 1 } else if slot == 1 || slot == 3 { 2 } else { 4 }
+            if turn % every != 0 { continue }
+            e.plants[p].thought[slot] = day
+            let extra: u64 = if slot < 3 { 0 } else { slot - 2 }
+            let scale: u64 = if extra == 0 { slot } else { extra - 1 }
+            let open: u64 = 0
+            for o in e.orders { if o.plant == p && o.extra == extra && (extra > 0 || o.scale == scale) { open += 1 } }
+            if open >= if extra == 0 { SCALES[scale].most } else { 1 } { continue }
+            let dice = order_dice(e.t.sites[p].key, scale, extra, day)
+            e.invent(p, scale, extra, now, mut dice)
+        }
+    }
+}
+
+// ---- the trade desk ----
+
+/// Sells a stack at a plant: open orders first, and what is left at the price of the moment. `quality` is what the
+/// grade makes of the price, `certified` means inspected as A or B.
+pub fn Energy.sell(mut e: Energy, plant: u64, who: u64, item: str, count: i64, quality: f64, certified: bool, now: i64) -> Sale {
+    let sale = Sale { taken: 0, money: 0, said: "", standing: 0, bonuses: [] }
+    let kind = e.t.sites[plant].kind
+    let .Some((family, size)) = e.t.part(item) else {
+        sale.said = "No power plant buys that."
+        return sale
+    }
+    if e.t.kinds[kind].certified && !certified {
+        sale.said = "${e.t.kinds[kind].title} only takes parts with an inspection grade A or B. Use a Quality Lab."
+        return sale
+    }
+    let left = count
+    for i in 0..e.orders.len() {
+        if e.orders[i].plant != plant { continue }
+        let brought: i64 = 0
+        for l in mut e.orders[i].lines {
+            if l.item != item { continue }
+            let take = std.num.min(left, l.count - l.done)
+            l.done += take
+            left -= take
+            brought += take
+            sale.money += take * l.each
+        }
+        if brought == 0 { continue }
+        let known = false
+        for h in mut e.orders[i].helpers {
+            if h.who == who {
+                h.count += brought
+                known = true
+            }
+        }
+        if !known { e.orders[i].helpers.push(Helper { who: who, count: brought }) }
+        let o = e.orders[i]
+        if !o.is_full() { continue }
+        sale.standing += SCALES[o.scale].standing
+        let all: i64 = 0
+        for l in o.lines { all += l.count }
+        for h in o.helpers {
+            let share = o.bonus() * h.count / all
+            if share > 0 { sale.bonuses.push(Payment { to: h.who, amount: share, why: "Contract bonus", tell: "Contract done at a power plant: bonus ${ic_core.money(share)}" }) }
+        }
+    }
+    e.orders.retain({ o => !o.is_full() })
+    let ordered = count - left
+    let urgent = e.is_urgent(plant, family)
+    let spot: i64 = 0
+    if e.t.kinds[kind].families.contains(family) {
+        for _i in 0..left {
+            spot += e.price(plant, family, size, quality, now)
+            e.took(plant, item, now)
+        }
+        if left > 0 { sale.standing += std.num.max(1, spot / 3000) }
+        sale.taken = count
+    } else { sale.taken = ordered }
+    if sale.taken == 0 {
+        sale.said = "${e.t.sites[plant].title(e.t)} does not buy that part."
+        return sale
+    }
+    sale.money += spot
+    sale.standing = std.num.min(sale.standing, 10)
+    let more = if ordered > 0 { ", $ordered on contracts" } else { "" }
+    if urgent && spot > 0 { more.push(", urgent order") }
+    sale.said = "Paid ${ic_core.money(sale.money)} for ${sale.taken} x ${e.t.part_name(item)}$more"
+    e.deliver(plant, family, size)
+    sale
+}
+
+/// The part is shown in the hall, and a plant that waited for it runs again.
+fn Energy.deliver(mut e: Energy, plant: u64, family: u64, size: u64) {
+    // The first free slot, or the first of all in a full hall.
+    let slot: u64 = 0
+    for i in 0..e.plants[plant].shown.len() {
+        if e.plants[plant].shown[i].is_empty() {
+            slot = i
+            break
+        }
+    }
+    if slot < e.plants[plant].shown.len() {
+        e.plants[plant].shown[slot] = e.t.item(family, size)
+        e.laid.push((plant, slot))
+    }
+    if e.need(plant) is .Some(need) && e.t.mends(family, need) {
+        e.plants[plant].state = .Running
+        e.say(plant, "${e.t.sites[plant].name} is running again (part delivered).")
+    }
+}
+
+// ---- hits and repair ----
+
+fn Energy.say(mut e: Energy, plant: u64, line: str) { e.news.push((plant, "[Power] $line")) }
+
+/// Something blew up here: a plant it hit shuts down.
+pub fn Energy.blast(mut e: Energy, at: ic_work.Pos, now: i64) {
+    for p in 0..e.plants.len() {
+        let site = e.t.sites[p]
+        if e.plants[p].state != .Running || std.num.max(at.x - site.middle.x, site.middle.x - at.x) > site.half || std.num.max(at.z - site.middle.z, site.middle.z - at.z) > site.half { continue }
+        let need = (now / 7).to_u64() % e.t.kinds[site.kind].vital.len()
+        let part = e.t.kinds[site.kind].vital[need].replace("_", " ")
+        let line = "${site.name} is hit and shut down safely. It needs: $part."
+        e.plants[p].state = .Down { need: need, until: now + REPAIR_TICKS, x: at.x, y: at.y, z: at.z }
+        e.say(p, line)
+    }
+}
+
+pub fn Energy.repair_step(mut e: Energy, now: i64) {
+    for p in 0..e.plants.len() {
+        if e.plants[p].state is .Down { until, .. } && now >= until {
+            e.plants[p].state = .Running
+            e.say(p, "${e.t.sites[p].name} is running again after repairs.")
+        }
+    }
+}
+
+/// A nation has power while one of its plants runs, and one without plants always.
+pub fn Energy.nation_has_power(e: Energy, nation: str) -> bool {
+    let any = false
+    for p in 0..e.plants.len() {
+        if e.t.sites[p].nation != nation { continue }
+        if e.plants[p].state == .Running { return true }
+        any = true
+    }
+    !any
+}
+
+/// The nearest plant within `reach`, by its middle.
+pub fn Energy.plant_near(e: Energy, x: i64, z: i64, reach: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far = reach * reach
+    for p in 0..e.t.sites.len() {
+        let m = e.t.sites[p].middle
+        let d = (m.x - x) * (m.x - x) + (m.z - z) * (m.z - z)
+        if d <= far {
+            far = d
+            best = .Some(p)
+        }
+    }
+    best
+}

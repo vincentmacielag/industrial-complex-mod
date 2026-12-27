@@ -1,0 +1,240 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+test "progress: levels need money and machines and never drop, the company shares them, a trophy comes once" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        for player in 1u64..=2u64 {
+            market.ensure_account(player, "P$player", 0)
+            market.here.push(player)
+        }
+        market.progress(1)
+        assert market.level(1) == 1 && market.fact(1, "goals") == 0
+        let gifts: Vec<Gift> = []
+        assert market.claim_trophy(1, 2, mut gifts) == "You have not done that goal yet." && market.claim_trophy(1, 99, mut gifts) == ""
+        market.fact_share(1, "orders", 1)
+        market.fact_share(1, "money", 25000)
+        market.progress(1)
+        // Money alone is not enough: level 2 wants a CNC machine.
+        assert market.level(1) == 1 && market.fact(1, "goals") == 4
+        assert market.bars.len() == 1 && market.bars[0].player == 1 && market.bars[0].text.starts_with("Goal done: ${GOALS[2].0}. ")
+        market.estates.push(Estate { u: 1, machines: 1, tier2: 1 })
+        market.progress(1)
+        assert market.level(1) == 2 && market.fact(1, "goals") == 4 + 2048
+        assert market.bars.len() == 2 && market.bars[1].at == market.bars[0].at + BAR_TICKS
+        market.estates.clear()
+        market.progress(1)
+        assert market.level(1) == 2
+        assert market.claim_trophy(1, 2, mut gifts).starts_with("Trophy claimed") && gifts.len() == 1 && gifts[0].item == "trophy_bronze" && gifts[0].piece.named == "${GOALS[2].0} - P1"
+        assert market.claim_trophy(1, 2, mut gifts) == "You already claimed that trophy." && gifts.len() == 1
+        // Two people of one company count their machines together, and both have the level.
+        market.pay(1, 5000, "test", 0)
+        assert found(mut market, 1, "P1", "One Works", 0) == ""
+        assert market.invite(1, 2, "P2") == "" && market.accept_invite(2, "P2", market.biz.list[0].id.clone(), 0) == ""
+        market.fact_share(1, "money", 200000)
+        market.estates.push(Estate { u: 1, machines: 5, tier2: 1, lot: 2 })
+        market.estates.push(Estate { u: 2, machines: 2 })
+        market.progress(1)
+        assert market.level(1) == 2
+        market.estates[1].machines = 3
+        market.progress(1)
+        assert market.level(1) == 3 && market.fact(2, "level") == 3
+        let look = Look { player: 1 }
+        let .Some(page) = market.page(mut look, APP_MARKET, 0, TAB_PROGRESS, [], 0) else {
+            assert false
+            return
+        }
+        assert page.tab == TAB_PROGRESS && page.value("Delivered on orders") == "$225,000"
+    }
+}
+
+test "licences on screen: only where you stand or belong, at the price shown, and a gun job asks for one" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "Alice", 0)
+        market.pay(1, 100000, "test", 0)
+        let look = Look { player: 1 }
+        let gifts: Vec<Gift> = []
+        assert market.page(mut look, APP_MARKET, 0, TAB_LICENCES, [], 0) is .Some(_)
+        let mesa: i64 = -1
+        for i in 0..market.t.nations.len() { if market.t.nations.text(i, 0) == "red_mesa" { mesa = i.to_i64() } }
+        let buy = ic_ui.Action { screen: 0, verb: DO_LICENCE, a: mesa, b: 0 }
+        assert market.act(mut look, APP_MARKET, 0, TAB_LICENCES, buy, [], 0, mut gifts) { _s, _n => false }.starts_with("Apply for")
+        assert market.job_refusal(1, "rifled_barrel", "red_mesa").contains("Firearms Manufacturing License") && market.job_refusal(1, "rifled_barrel", "") == ""
+        assert market.job_refusal(1, "shaft", "red_mesa") == ""
+        look.pass.here = "red_mesa"
+        look.pass.wanted = true
+        assert market.act(mut look, APP_MARKET, 0, TAB_LICENCES, buy, [], 0, mut gifts) { _s, _n => false }.contains("wanted")
+        look.pass.wanted = false
+        assert market.act(mut look, APP_MARKET, 0, TAB_LICENCES, buy, [], 0, mut gifts) { _s, _n => false }.starts_with("Issued")
+        assert market.personal_balance(1) == 101000 - 12000 && market.job_refusal(1, "rifled_barrel", "red_mesa") == ""
+        assert market.job_refusal(1, "pistol_ammo", "red_mesa").contains("Ammunition License")
+    }
+}
+
+test "ports of the map take contract goods, not things bought" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.know_stop(Stop { kind: "port", name: "A", x: 0, z: 0 })
+        market.know_stop(Stop { kind: "port", name: "B", x: 5000, z: 0 })
+        assert harbour_way(market, Spot {}, 5000, 0, true) == (5000, "") && harbour_way(market, Spot {}, 5000, 0, false).1 != ""
+        market.know_stop(Stop { kind: "harbour", name: "C", x: 100, z: 0 })
+        market.know_stop(Stop { kind: "harbour", name: "D", x: 5200, z: 0 })
+        assert harbour_way(market, Spot {}, 5000, 0, false) == (5100, "") && harbour_way(market, Spot {}, 5000, 0, true) == (5000, "")
+    }
+}
+
+test "an export dock takes goods straight in: its owner's order, one begun there first, never too many" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        for player in 1u64..=2u64 { market.ensure_account(player, "P$player", 0) }
+        market.here.push(1)
+        let due: [i64; 3] = [9000, 8000, 7000]
+        for i in 0u64..3 {
+            market.open_order(Contract { id: 70 + i, kind: 3, state: 1, item: "shaft", issuer: "bluewater_shipping", qty: 10, min_grade: 1, budget: 900, win_bid: 800, winner: if i == 2 { 2 } else { 1 }, deliver_by: due[i] })
+        }
+        let good = Held { slot: 0, item: "shaft", count: 6, piece: Piece { grade: 1, inspected: true }, plain: true }
+        let poor = Held { slot: 0, item: "shaft", count: 6, piece: Piece { grade: 2, inspected: true }, plain: true }
+        let dock = DockAt { dim: 0, x: 5 }
+        // A dock nobody put down knows no owner until an order is begun there.
+        assert market.dock_feed(0, 1, dock, good, 0) == 0 && market.dock_feed(1, 0, dock, poor, 0) == 0 && market.dock_feed(3, 0, dock, good, 0) == 0
+        assert market.dock_feed(1, 0, dock, good, 0) == 6
+        // The one due sooner was begun; the rest of it fits, and no more.
+        let first = market.contract_at(71).to_u64()
+        assert market.board.contracts[first].delivered == 6 && market.dock_feed(0, 9, dock, good, 0) == 4
+        assert market.board.contracts[first].state == 6 && market.bars.any({ b => b.player == 1 && b.text == "Export #71 fully loaded! Paid when the next cargo ship leaves (fallback in 20 min)." })
+        // Then the other order of the same owner, never that of a stranger.
+        assert market.dock_feed(1, 0, dock, good, 0) == 6 && market.board.contracts[market.contract_at(70).to_u64()].delivered == 6
+        assert market.board.contracts[market.contract_at(72).to_u64()].delivered == 0
+        // Two owners at a dock nobody put down: whoever used it last.
+        assert market.dock_feed(2, 0, dock, Held { count: 1, ..good.clone() }, 0) == 1
+        assert market.dock_feed(0, 2, dock, Held { count: 1, ..good.clone() }, 0) == 1 && market.board.contracts[market.contract_at(72).to_u64()].delivered == 2
+        let before = market.personal_balance(1)
+        market.contract_ship_departed(dock, 10)
+        assert market.personal_balance(1) == before + 800
+    }
+}
+
+test "skills grow from new parts and orders, make machines faster, and a master gets one trophy" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        for u in 1u64..=3 { market.ensure_account(u, "P$u", 0) }
+        market.pay(1, 5000, "test", 0)
+        assert "${skill_level_for(99)} ${skill_level_for(100)} ${skill_level_for(399)} ${skill_level_for(10000)} ${skill_level_for(99999)}" == "0 1 1 10 10"
+        assert "${cycle_xp(100, 1)} ${cycle_xp(200, 2)} ${cycle_xp(800, 3)} ${cycle_xp(60000, 4)}" == "10 15 40 150"
+        assert found(mut market, 1, "P1", "One Works", 0) == ""
+        assert market.invite(1, 2, "P2") == ""
+        assert market.accept_invite(2, "P2", market.biz.list[0].id.clone(), 0) == ""
+        // The first of its kind: the owner 3 times its worth, the company half of that, and programming on a CNC.
+        market.cycle_made(1, 3, "nozzle", "TURNING", 800, 3, false)
+        assert "${market.skill_xp(1, 0)} ${market.skill_xp(2, 0)} ${market.skill_xp(3, 0)} ${market.skill_xp(1, 5)}" == "120 60 0 16"
+        // The next 19 teach whoever runs the machine, but nobody while a worker does; after that nothing.
+        market.cycle_made(1, 3, "nozzle", "TURNING", 800, 3, true)
+        assert market.skill_xp(3, 0) == 0
+        market.here.push(3)
+        for _i in 0..30 { market.cycle_made(1, 3, "nozzle", "TURNING", 800, 3, false) }
+        assert market.bars.map({ b => b.text.clone() }) == ["${SKILLS[0]} skill level 1. See Progress > Skills."]
+        assert "${market.skill_xp(1, 0)} ${market.skill_xp(3, 0)}" == "120 144"
+        // An easy order teaches only up to level 4.
+        for _i in 0..100 { order_taught(mut market, 3, "shaft", 0) }
+        assert market.skill_level(3, 0) == 4
+        order_taught(mut market, 3, "shaft", 1)
+        assert market.skill_xp(3, 0) == 1685
+        for _i in 0..70 { market.printed(3) }
+        assert market.skill_xp(3, 5) == 1200
+        assert market.fact(3, "prints") == 70
+        // Speed: 4% and 1.5% on a CNC, with a worker on top, and never more than half again.
+        assert market.machine_perk(1, 3, "TURNING", 1, 1.0) == 1.04
+        assert market.machine_perk(1, 3, "MILLING", 1, 1.0) == 1.0
+        let both = market.machine_perk(1, 3, "TURNING", 2, 1.09) * 1.09
+        assert both > 1.1449 && both < 1.1451
+        market.fact_add(1, "node_m1", 1)
+        market.fact_add(1, "node_m3", 1)
+        learn_skill(mut market, 3, 0, 100000, 10)
+        assert market.machine_perk(1, 3, "TURNING", 2, 1.6) * 1.6 <= 1.5000001
+        // The trophy, not for somebody else, and again only for who carries it no more.
+        let gifts: Vec<Gift> = []
+        assert career_trophy(market, 1, 0, [], mut gifts) == "Not earned yet."
+        assert career_trophy(market, 3, 0, [], mut gifts) == "Trophy added to your inventory. Place it anywhere."
+        assert career_trophy(market, 3, 0, [Held { slot: 0, item: gifts[0].item.clone(), count: 1, piece: gifts[0].piece.clone(), plain: false }], mut gifts) == "You already carry that trophy."
+        assert gifts.len() == 1 && gifts[0].piece.named == "Master of Turning - P3"
+        let back = reopened(saved(market))
+        assert "${back.skill_xp(1, 0)} ${back.skill_level(3, 0)} ${back.careers.len()}" == "120 10 3"
+    }
+}
+
+test "rival shops keep score, are bought out with own money, and pay while their owner plays" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "P1", 0)
+        market.here.push(1)
+        // Whoever sits behind a bid, the amounts stay, nobody sits twice, and the strong ones come more often.
+        let strong: i64 = 0
+        let weak: i64 = 0
+        for id in 1u64..=400 {
+            let c = Contract { id: id, item: "shaft", budget: 10000, qty: 10 }
+            let bids = rival_bids(market, c)
+            assert bids.len() >= 2
+            for i in 0..bids.len() {
+                for k in 0..i { assert bids[i].0 != bids[k].0 }
+                assert bids[i].1 >= 7200 && bids[i].1 <= 10000
+                if rival_of(market, bids[i].0) is .Some(r) { if strong_in(r, section_of(market, "shaft")) { strong += 1 } else { weak += 1 } }
+            }
+        }
+        // One shop of the five works in shafts; three times the odds are more than a fair fifth.
+        assert strong * 4 > weak
+        // Players beat them and are beaten.
+        let sealed: Vec<(u64, i64)> = [(market.co_index("kessler_sons").to_u64(), 100), (market.co_index("coldspire_rival").to_u64(), 90)]
+        for _i in 0..7 { rivals_score(mut market, sealed, 1, 0) }
+        for _i in 0..12 { rivals_score(mut market, sealed, 0, sealed[0].0) }
+        assert "${market.rivals.shops[3].lost} ${market.rivals.shops[3].beat} ${market.rival_size(3)} ${market.rival_price(3)}" == "7 12 3 450000"
+        assert market.rival_refusal(1).starts_with("Needs company level 3")
+        market.fact_add(1, "level", 3)
+        assert market.rival_refusal(1) == "Win 8 bids first (7 so far)."
+        rivals_score(mut market, sealed, 1, 0)
+        assert market.rival_refusal(1) == ""
+        assert market.rival_buy(1, 3, 450000, 0).contains("of your own money")
+        market.pay(1, 500000, "test", 0)
+        let had = net_money(market)
+        assert market.rival_buy(1, 3, 449999, 0) == "Kessler & Sons costs ${ic_core.money(450000)} now."
+        let gifts: Vec<Gift> = []
+        assert career_trophy(market, 1, TROPHY_RIVAL, [], mut gifts) == "Not earned yet."
+        assert net_money(market) == had
+        assert market.rival_buy(1, 3, 450000, 0) == "You bought Kessler & Sons for ${ic_core.money(450000)}. Bracken Hill Machine opens in its place."
+        assert net_money(market) == had - 450000
+        assert "${market.rival_size(3)} ${market.rival_price(3)}" == "1 150000"
+        assert career_trophy(market, 1, TROPHY_RIVAL, [], mut gifts) == "Trophy added to your inventory. Place it anywhere."
+        // Half a percent per day of play, and nothing while the owner is away.
+        for i in 0i64..599 { rivals_pay(mut market, i * 40) }
+        assert net_money(market) == had - 450000
+        market.here.clear()
+        rivals_pay(mut market, 24000)
+        assert net_money(market) == had - 450000
+        market.here.push(1)
+        rivals_pay(mut market, 24000)
+        assert net_money(market) == had - 450000 + 2250
+        assert "${income_capped(mut market, 2, 70000, 0)} ${income_capped(mut market, 2, 70000, 0)} ${income_capped(mut market, 2, 1, 71999)} ${income_capped(mut market, 2, 1, 72000)}" == "70000 10000 0 1"
+        // Its old customers trust the owner a bit more, in its line of work only.
+        let c = Contract { id: 9, item: "shaft", issuer: "meridian_motors", winner: 1 }
+        let trust = regular_trust(market, 1, "meridian_motors")
+        rivals_delivered(mut market, 1, c)
+        let more = if strong_in(3, section_of(market, "shaft")) { 2 } else { 0 }
+        assert regular_trust(market, 1, "meridian_motors") == trust + more
+    }
+}
+
+test "an operator counts deliveries for a level, whose other needs still have to be met" {
+    provide { std.sys.SystemFs } {
+        let market = new_market()
+        market.ensure_account(1, "Ada", 0)
+        assert market.deliver_up_to(1, 3).contains("Level 2 still needs: A machine of tier 2") && market.level(1) == 1
+        assert market.fact(1, "money") == 200000 && market.personal_balance(1) == 1000
+        market.estates.push(Estate { u: 1, machines: 8, tier2: 1 })
+        assert market.deliver_up_to(1, 3).contains("Level 3 still needs: A workshop lot") && market.level(1) == 2
+        assert market.fact(1, "money") == 200000
+        market.estates[0].lot = 2
+        let said = market.deliver_up_to(1, 3)
+        assert said.contains("company level 3") && !said.contains("still needs") && market.level(1) == 3
+        assert market.deliver_up_to(1, 2).contains("never drops") && market.level(1) == 3
+        for bad in [-1i64, 0, 1, 6] { assert market.deliver_up_to(1, bad).contains("from 2 to 5") }
+    }
+}

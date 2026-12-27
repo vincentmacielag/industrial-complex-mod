@@ -1,0 +1,1415 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn rt_block(player: u32, block: str, x: i32, z: i32) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: player, block_hash: content.id_hash("indcomplex", block), x: x, y: 65, z: z, ..ic_host.event() }
+}
+
+fn rt_told(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, player: u32, needle: str) -> bool {
+    for m in marrow.sim_player_messages(sim) { if m.player_id == player && m.text.contains(needle) { return true } }
+    false
+}
+
+/// How player 2 gets on with a drill at a cell door, with the last thing they were told about it.
+fn rt_drill(g: Game, sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> str needs { marrow.WorldRead } {
+    let last = ""
+    for m in marrow.sim_player_messages(sim) { if m.player_id == 2 && m.text.contains("Drilling") { last = m.text.clone() } }
+    let near = g.lands.drills.len() > 0 && door_away(2, g.lands.drills[0].1) <= 25.0
+    let held = hand_with(g, 2, "thermal_drill").is_some()
+    "drills ${g.lands.drills.len()}, in hand $held, near $near, last $last, health ${ic_host.vitals(1).health > 0.0} ${ic_host.vitals(2).health > 0.0}, slot ${ic_host.selected_slot(2)}"
+}
+
+/// Every clang of a cell door so far: how loud and how high.
+fn rt_clangs(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<(f32, f32)> { rt_sounds(sim, "indcomplex:law_cell_door") }
+
+/// Every time one player alone was sent a sound so far: who, how loud and how high.
+fn rt_alone(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str) -> Vec<(u32, f32, f32)> {
+    let hash = content.canonical_parse_hash(name)
+    [(s.player_id, s.volume, s.pitch) for s in marrow.sim_player_sounds(sim) if s.sound_hash == hash]
+}
+
+/// Every time a sound was played so far: how loud and how high.
+fn rt_sounds(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str) -> Vec<(f32, f32)> {
+    let hash = content.canonical_parse_hash(name)
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<(f32, f32)>>(sim, |mut st: marrow.SimState| -> Vec<(f32, f32)> {
+        let out: Vec<(f32, f32)> = []
+        for s in st.sounds { if s.sound_hash == hash { out.push((s.volume, s.pitch)) } }
+        out
+    })
+}
+
+/// Player 2 goes there, and so does the body that doors look for.
+fn rt_walk(x: f64, y: f64, z: f64) needs { marrow.WorldWrite } {
+    let _ = ic_host.teleport(2, 0, x, y, z)
+    assert marrow.WorldWrite.entity_set_pose(marrow.player_entity(2), x, y, z, 0.0, 0.0)
+}
+
+fn rt_note(g: Game, player: u32) -> bool { gt_seen(g, player).title.starts_with("Golden Spindle") }
+
+test "chips are bought at the cage, played at the tables and turned into money again" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let cage = rt_block(1, "cashier_window", 0, 3)
+        g.place(cage)
+        assert g.lands.realm.casino.places.len() == 1 && g.use_block(cage) && rt_note(g, 1)
+        assert tt_click(mut g, 1, ic_realm.DO_BUY, 0, 0, "387") == "Bought $387 in chips."
+        // A window is "wind" enough for the guide's step about power, here as in the original: $150.
+        assert tt_money(g, 1) == 763 && chips_held(g, 1) == 387
+        assert tt_count(g, 1, "casino_chip_100") == 3 && tt_count(g, 1, "casino_chip_25") == 3 && tt_count(g, 1, "casino_chip_5") == 2 && tt_count(g, 1, "casino_chip_1") == 2
+        // A slot machine: the stake goes at once, change comes back, the payout waits for the reels.
+        let slot = rt_block(1, "slot_machine", 2, 3)
+        g.place(slot)
+        let bet = ic_host.Event { flags: ic_host.FLAG_SNEAK, ..slot }
+        // Sneaking changes the bet, from 5 over 25 to 100, and any other click pulls.
+        assert g.use_block(bet) && g.use_block(bet) && chips_held(g, 1) == 387 && g.use_block(rt_block(1, "casino_filler", 2, 3))
+        assert chips_held(g, 1) == 287
+        let t = g.lands.realm.casino.tables[0].clone()
+        for _i in 0..90 { g.tick() }
+        assert chips_held(g, 1) == 287 + t.pay_amt && !g.lands.realm.casino.tables[0].has_pay
+        // Paying a small stake out of big chips gives change.
+        assert g.use_block(bet)
+        let before = chips_held(g, 1)
+        for _i in 0..4 {
+            assert g.use_block(slot)
+            let owed = g.lands.realm.casino.tables[0].pay_amt
+            assert chips_held(g, 1) == before - 1
+            for _k in 0..90 { g.tick() }
+            before += owed - 1
+            assert chips_held(g, 1) == before
+        }
+        assert g.use_block(cage)
+        let bank = tt_money(g, 1)
+        let _ = tt_click(mut g, 1, ic_realm.DO_CASH, -1, 0, "")
+        assert chips_held(g, 1) == 0 && tt_money(g, 1) == bank + before
+    }
+}
+
+test "a roulette table takes eight blocks, seats one player, and goes as a whole" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let wheel = rt_block(1, "roulette_table", 0, 3)
+        // Player 1 looks along the table's place: whichever way it lies, a stone in it forbids it.
+        for x in -4..5i32 { for z in -1..8i32 { ic_host.set_block(0, x, 65, z, 1) } }
+        assert !g.place(wheel) && g.lands.realm.casino.places.len() == 0 && marrow.sim_event_cancelled(sim) && gt_chat_has(sim, "not enough room")
+        for x in -4..5i32 { for z in -1..8i32 { ic_host.set_block(0, x, 65, z, 0) } }
+        assert !g.place(wheel) && g.lands.realm.casino.places.len() == 1
+        let filled: u64 = 0
+        for x in -4..5i32 { for z in -1..8i32 { if ic_host.get_block(0, x, 65, z) != 0 { filled += 1 } } }
+        // The simulated game does not put the controller down itself.
+        assert filled == 7
+        assert g.use_block(wheel) && rt_note(g, 1)
+        assert g.use_block(rt_block(2, "roulette_table", 0, 3)) && g.sessions[g.session(2)].view is .None
+        let i = g.session(1)
+        g.close(i)
+        for _i in 0..25 { g.tick() }
+        assert g.use_block(rt_block(2, "roulette_table", 0, 3)) && rt_note(g, 2)
+        // Any of its blocks takes the whole table away, and the screens on it.
+        let cells = ic_realm.game_cells(g.lands.t, g.lands.realm.casino.places[0])
+        let part = cells[5]
+        assert g.break_block(ic_host.Event { x: part.x.to_i32(), z: part.z.to_i32(), ..rt_block(1, "casino_filler", 0, 0) })
+        filled = 0
+        for x in -4..5i32 { for z in -1..8i32 { if ic_host.get_block(0, x, 65, z) != 0 { filled += 1 } } }
+        assert filled == 0 && g.lands.realm.casino.places.len() == 0
+        assert g.sessions[g.session(2)].view is .None
+    }
+}
+
+test "a payout waits for a player who left, through a save, and a cut save is refused" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let slot = rt_block(1, "slot_machine", 2, 3)
+        g.place(slot)
+        give_chips(g, 1, 50)
+        assert g.use_block(slot)
+        g.lands.realm.casino.tables[0].pay_amt = 40
+        let data = area_save(g, .Realm)
+        let back = Game.new()
+        assert (try area_load(mut back, .Realm, data.clone())) is .Ok(_)
+        assert area_save(back, .Realm) == data && back.lands.realm.casino.places.len() == 1
+        assert (try area_load(mut back, .Realm, data[0..data.len() - 3].to_vec())) is .Err(_)
+        for _i in 0..20 { back.tick() }
+        assert back.lands.realm.casino.tables[0].has_pay && chips_held(back, 1) == 45
+        for _i in 0..90 { back.tick() }
+        assert !back.lands.realm.casino.tables[0].has_pay && chips_held(back, 1) == 85
+    }
+}
+
+test "reaching over the counter robs the till, and a wanted player cannot cash out" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let cage = rt_block(1, "cashier_window", 0, 3)
+        g.place(cage)
+        g.lands.realm.casino.places[0].face = "south"
+        assert g.use_block(cage) && g.sessions[g.session(1)].view is .None
+        let got: i64 = 0
+        for d in rt_drops(sim) { for v in CHIPS { if d.stack.key.bits >> 32 << 32 == item_bits(chip_item(v))[1] || d.stack.key.bits == item_bits(chip_item(v))[0] { got += v * d.stack.amount } } }
+        assert got >= 150 && got <= 450 && chips_held(g, 1) == 0 && kt_bar(sim, "Till robbed") && gt_chat_has(sim, "WANTED")
+        assert kt_played(sim, "minecraft:block.chain.break") == 1
+        // It is an alarm, for the guards around too.
+        assert g.combat.fixtures.security.alerts.len() == 1 && g.combat.fixtures.security.waves.is_empty()
+        let lies = rt_drops(sim).len()
+        assert g.use_block(cage) && rt_drops(sim).len() == lies && g.sessions[g.session(1)].view is .None
+        g.lands.realm.casino.places[0].face = "north"
+        give_chips(g, 1, 200)
+        assert g.use_block(cage) && tt_click(mut g, 1, ic_realm.DO_CASH, -1, 0, "").starts_with("Security")
+        let board = rt_block(2, "wanted_board", 1, 1)
+        for _i in 0..25 { g.tick() }
+        assert g.use_block(board)
+        let named = false
+        for w in gt_seen(g, 2).widgets { if w is .List { lines, .. } && lines.len() == 1 && lines[0].cells[2] == "$4,000" { named = true } }
+        assert named
+        // Two stars take 21 and then 18 seconds to fade.
+        for _i in 0..800 { g.tick() }
+        assert g.lands.realm.stars(g.trade.account(1)) == 0 && kt_bar(sim, "Heat is dropping... ★") && kt_bar(sim, "You've lost them.")
+    }
+}
+
+test "the nations map shows capitals and the towns a player was near, and leads there" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim), std.sys.SystemFs } {
+        for _i in 0..25 { g.tick() }
+        g.realty.map = ic_site.NatMap.load(std.sys.Fs.read("ic/mod/${MAP_FILE}") ?? [])
+        g.realty.open = true
+        tb_app(mut g, 1, "Nations")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 3, 0, "")
+        let key = g.trade.account(1)
+        let all = g.realty.map.towns([])
+        let town = all[all.find_index({ m => m.icon == .Some(.Town) && std.i64.abs(m.x) > 2000 }) ?? 0].clone()
+        assert nation_towns(g, key).len() >= 10 && !nation_towns(g, key).any({ m => m.id == town.id })
+        // Nothing is picked, so there is no way to anywhere.
+        assert tt_click(mut g, 1, ic_realm.DO_GOAL, 0, 0, "") != "Waypoint set: arrow at the top of your screen."
+        towns_near(mut g, key, town.x + 300, town.z)
+        assert !nation_towns(g, key).any({ m => m.id == town.id })
+        towns_near(mut g, key, town.x + 299, town.z - 299)
+        assert nation_towns(g, key).any({ m => m.id == town.id }) && !nation_towns(g, key + 1).any({ m => m.id == town.id })
+        // Zoomed in, a click beside its mark picks it, and one on open land lets go.
+        let l = g.lands.look(key)
+        let _ = tt_click(mut g, 1, ic_realm.DO_ROAM, town.x, town.z, "640")
+        let _ = tt_click(mut g, 1, ic_realm.DO_ROAM, town.x + 19, town.z, "")
+        assert g.lands.looks[l].place == town.id
+        assert tt_click(mut g, 1, ic_realm.DO_GOAL, 0, 0, "") == "Waypoint set: arrow at the top of your screen."
+        let _ = tt_click(mut g, 1, ic_realm.DO_ROAM, town.x + 21, town.z, "")
+        assert g.lands.looks[l].place == ""
+        let turn = g.lands.looks[l].turn
+        let _ = tt_click(mut g, 1, ic_realm.DO_ZOOM, 1, 0, "")
+        assert g.lands.looks[l].wide == 400 && g.lands.looks[l].turn == turn + 1 && g.lands.looks[l].map_x == town.x
+        let _ = tt_click(mut g, 1, ic_realm.DO_ATLAS, 0, 0, "")
+        assert g.sessions[g.session(1)].view is .Some(v) && v.area == .Maps
+    }
+}
+
+test "the tablet has the nations, and a quartermaster takes real stacks" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        tb_app(mut g, 1, "Nations")
+        assert gt_seen(g, 1).title == "Nations"
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 1, 0, "")
+        assert tt_click(mut g, 1, ic_realm.DO_REQUEST, 0, 0, "").contains("thanks you for the gift") && tt_money(g, 1) == 600
+        // A nation that thinks better of you is a step of the guide.
+        for _i in 0..100 { g.tick() }
+        assert gt_chat_has(sim, "[Guide] Done: Meet a nation") && tt_money(g, 1) == 800
+        assert nation_desk(mut g, 1, "red_mesa", 0, 0, 64, 1) && gt_seen(g, 1).title == "Red Mesa Syndicate: quartermaster"
+        assert tt_click(mut g, 1, ic_realm.DO_SMUGGLE, 0, 0, "").starts_with("Deliver the crate to") && tt_count(g, 1, "contraband_crate") == 1
+        let k = g.lands.realm.crates[0].clone()
+        let .Some((slot, _)) = g.lands.realm.crate_held(hands_of(g, 1)) else {
+            assert false
+            return
+        }
+        assert ic_host.stack_about(ic_host.player_stack_get(1, slot.to_u16()).meta) == ["Deliver to: ${ic_realm.nation_name(g.lands.t, k.dest)}", "Any officer at their outposts or capital", "Pays $$${k.reward} on delivery"]
+        // Its number is on the stack itself, so whoever holds it can hand it over.
+        assert nation_desk(mut g, 1, k.dest, 0, 0, 64, 1)
+        assert tt_click(mut g, 1, ic_realm.DO_CRATE, 0, 0, "") == "Delivered. Paid $$${k.reward}."
+        assert tt_count(g, 1, "contraband_crate") == 0 && tt_money(g, 1) == 800 + k.reward
+        assert !nation_desk(mut g, 1, "nowhere", 0, 0, 64, 1)
+        // His market is that nation's own counter, and the first trade of the day is thanked for.
+        assert nation_desk(mut g, 1, "red_mesa", 0, 0, 64, 1)
+        let was = g.lands.realm.standing(g.lands.t, g.trade.account(1), "red_mesa")
+        let _ = tt_click(mut g, 1, ic_realm.DO_MARKET, 0, 0, "")
+        let desk = g.trade.stalls[g.trade.stall(1)].look.desk.clone()
+        assert desk.person && desk.company == "red_mesa" && g.lands.realm.standing(g.lands.t, g.trade.account(1), "red_mesa") == was + 1
+        assert nation_desk(mut g, 1, "red_mesa", 0, 0, 64, 1)
+        let _ = tt_click(mut g, 1, ic_realm.DO_LAND, 0, 0, "")
+        assert g.sessions[g.session(1)].view is .Some(v) && v.area == .Site
+        // How far the capital is goes by where the player stands.
+        let home = g.lands.realm.sites[g.lands.realm.capital_index("ostrand").to_u64()].clone()
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: home.x.to_f64() + 30.0, y: 70.0, z: home.z.to_f64() - 40.0 }, 0.0, 0.0)
+        tb_app(mut g, 1, "Nations")
+        assert gt_seen(g, 1).value("Capital").ends_with(", 50 blocks away")
+        assert tt_click(mut g, 1, ic_realm.DO_WAY, 0, 0, "").starts_with("Look for the arrow")
+        assert tt_click(mut g, 1, ic_realm.DO_STOP, 0, 0, "") == "Waypoint cleared."
+        // Fleets and fronts need supply.
+        assert !war_short(g, 0.2)
+        g.lands.realm.war_a = "ostrand"
+        g.lands.realm.war_b = "valemont"
+        g.streets.fronts.supply.set_supply("valemont", 0.1)
+        assert war_short(g, 0.2) && !war_short(g, 0.001)
+    }
+}
+
+test "a supply agreement and a crate wait while their player is away, and the login tells it once" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..45 { g.tick() }
+        let key = g.trade.account(1)
+        assert nation_desk(mut g, 1, "red_mesa", 0, 0, 64, 1)
+        assert tt_click(mut g, 1, ic_realm.DO_SMUGGLE, 0, 0, "").starts_with("Deliver the crate to")
+        g.lands.realm.agreements = [ic_realm.Agreement { player: key, nation: "ostrand", item: "indcomplex:shaft", per: 8, days: 5, start: 3, done: 0, cur: 0, miss: 0, cred: false }]
+        let until = g.lands.realm.crates[0].deadline
+        // The second day: on the first there is no day before.
+        g.trade.market.now += 24000
+        // Here: time runs.
+        g.lands.day_seen = market_day(g) - 1
+        promises_wait(mut g)
+        assert g.lands.realm.agreements[0].start == 3 && g.lands.realm.crates[0].deadline == until && promises_waited(mut g, key) == 0
+        // Away over midnight.
+        let here = g.trade.accounts.clone()
+        g.trade.accounts = Map.new()
+        g.lands.day_seen = market_day(g) - 1
+        for _i in 0..3 { promises_wait(mut g) }
+        assert g.lands.realm.agreements[0].start == 4 && g.lands.realm.crates[0].deadline == until + 60
+        g.trade.accounts = here
+        g.trade.greeted = []
+        for _i in 0..40 { g.tick() }
+        assert gt_chat_has(sim, "1 job waited while you were away") && promises_waited(mut g, key) == 0
+    }
+}
+
+test "a nation notices who walks in with a gun in hand" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        g.lands.realm.sites = [ic_realm.Site { nation: "ostrand", capital: true, x: 0, y: 64, z: 0, name: "Here" }]
+        for _i in 0..110 { g.tick() }
+        assert !gt_chat_has(sim, "bans carrying guns")
+        // The tablet lies in the first slot, which is the hand.
+        assert take_stack(1, 0, 1)
+        g.trade.give(1, ic_market.Gift { item: "service_pistol", count: 1, piece: ic_market.Piece {} })
+        for _i in 0..110 { g.tick() }
+        assert gt_chat_has(sim, "Ostrand Union bans carrying guns in the open. Put it away.") && !gt_chat_has(sim, "Last warning")
+        for _i in 0..700 { g.tick() }
+        assert gt_chat_has(sim, "Last warning: holster that weapon")
+    }
+}
+
+test "a stash is cut open, its goods go to a rival's fence and to a runner, and its guards come" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let at = ic_realm.Spot3 { x: 60, y: 65, z: 0 }
+        let crate = ic_realm.Spot3 { x: 0, y: 65, z: 3 }
+        let rng = ic_core.Rng.new(5)
+        let id = g.lands.realm.add_stash(g.lands.t, "castellan", 1, true, at, 9, 3, [(crate, false)], mut rng)
+        let pot = g.lands.realm.crime.sites[0].goods_pot
+        assert pot >= 36000 && pot < 50000
+        let box = rt_block(1, "stash_crate", 0, 3)
+        assert g.use_block(box) && g.sessions[g.session(1)].view is .None && gt_chat_has(sim, "Bolt cutters or a thermal drill") && !gt_chat_has(sim, "cracked")
+        assert take_stack(1, 0, 1)
+        g.trade.give(1, ic_market.Gift { item: "bolt_cutters", count: 1, piece: ic_market.Piece {} })
+        assert g.use_block(box) && g.sessions[g.session(1)].view is .None && gt_chat_has(sim, "Stash cracked: ") && gt_chat_has(sim, "Castellan Family standing -10")
+        assert g.lands.orders.len() == 1 && g.lands.orders[0] == ic_realm.GangOrder { site: id, player: me }
+        g.tick()
+        assert g.lands.orders.len() == 0
+        // The stacks remember whom they were taken from.
+        let hot = g.trade.held(1).filter { h => h.item.starts_with("hot_") }
+        assert hot.len() > 0
+        for h in hot { assert ic_realm.gang_marked(g.lands.t, h.piece.paid) == "castellan" }
+        assert g.use_block(box) && g.sessions[g.session(1)].view is .None && gt_chat_has(sim, "Already emptied")
+        // The runner takes all of it for what the page says.
+        g.trade.give(1, ic_market.Gift { item: "tablet", count: 1, piece: ic_market.Piece {} })
+        tb_app(mut g, 1, "Crime")
+        assert gt_seen(g, 1).title == "Underworld"
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+        let _ = tt_click(mut g, 1, ic_realm.DO_TICK_ALL, 0, 0, "")
+        let (get, _b) = tt_button(gt_seen(g, 1), ic_realm.DO_RUNNER)
+        assert get > 5000 && tt_click(mut g, 1, ic_realm.DO_RUNNER, get + 1, 0, "").starts_with("Your goods or the prices changed")
+        assert tt_click(mut g, 1, ic_realm.DO_RUNNER, get, 0, "").starts_with("A runner left with your goods")
+        assert g.trade.held(1).filter { h => h.item.starts_with("hot_") }.len() == 0
+        let before = tt_money(g, 1)
+        for _i in 0..4900 { g.tick() }
+        assert tt_money(g, 1) == before + get && g.lands.realm.crime.trips.len() == 0 && gt_chat_has(sim, "[Courier] A runner sold")
+        // A desk near no site is a pawn broker; it pays 40 percent and does not do the launderer's work.
+        g.trade.give(1, ic_market.Gift { item: "hot_art", count: 2, piece: ic_market.Piece {} })
+        g.trade.give(1, ic_market.Gift { item: "cash_bundle", count: 1, piece: ic_market.Piece {} })
+        assert g.use_block(rt_block(1, "fence_desk", 3, 3)) && gt_seen(g, 1).title == "Pawn back room"
+        before = tt_money(g, 1)
+        let _ = tt_click(mut g, 1, ic_realm.DO_LAUNDER, 0, 0, "")
+        assert tt_money(g, 1) == before
+        assert tt_click(mut g, 1, ic_realm.DO_FENCE_SELL, 0, 0, "").starts_with("The broker paid") && tt_money(g, 1) == before + 11200
+        assert tt_click(mut g, 1, ic_realm.DO_FENCE_LOOT, 0, 0, "").starts_with("Fence paid $700") && tt_money(g, 1) == before + 11900
+        // The launderer does not know a stranger.
+        assert lb_talk(mut g, "launderer", table_spot(0, 64, 1)) && gt_seen(g, 1).title == "Launderer"
+        g.trade.give(1, ic_market.Gift { item: "cash_bundle", count: 1, piece: ic_market.Piece { paid: 500 } })
+        let _ = tt_click(mut g, 1, ic_realm.DO_LAUNDER, 0, 0, "")
+        assert tt_count(g, 1, "cash_bundle") == 1
+        g.lands.realm.set_ledger_rep(me, 30)
+        assert tt_click(mut g, 1, ic_realm.DO_LAUNDER, 0, 0, "").contains("$500 dirty, $360 clean") && tt_count(g, 1, "cash_bundle") == 0
+        // Someone they hate only has to come near.
+        let _ = g.lands.realm.crime_add_standing(g.lands.t, me, "castellan", -90, "a test")
+        gt_move(1, 0, 60.5)
+        let seen = false
+        for _i in 0..25 {
+            g.tick()
+            if g.lands.orders.len() > 0 { seen = true }
+        }
+        assert seen && gt_chat_has(sim, "Castellan Family know your face")
+        let data = area_save(g, .Realm)
+        let back = Game.new()
+        assert (try area_load(mut back, .Realm, data.clone())) is .Ok(_)
+        assert area_save(back, .Realm) == data && back.lands.realm.crime.sites.len() == 1
+    }
+}
+
+test "a courier hired on the Staff page sells for 20 percent, travels on with a manager, and is paid out at the return" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        g.trade.market.add_personal(me, 5000, "test", 0)
+        g.trade.give(1, ic_market.Gift { item: "tablet", count: 1, piece: ic_market.Piece {} })
+        g.trade.give(1, ic_market.Gift { item: "gold_bar", count: 1, piece: ic_market.Piece {} })
+        assert g.use_item(tt_use(1, "task_tablet")) && gt_do(mut g, 1, ic_work.DO_STAFF, 0, 0)
+        let before = tt_money(g, 1)
+        assert gt_do(mut g, 1, 72, ic_work.COURIER.to_i64(), 0) && gt_do(mut g, 1, 72, 0, 0) && tt_money(g, 1) == before - 950
+        let name = g.work.staff_of("p:${me}", ic_work.COURIER)[0].1.clone()
+        let hire = g.work.staff_of("p:${me}", ic_work.COURIER)[0].0
+        // While they are out with guns only a runner can go.
+        assert g.work.courier_go(hire, ic_work.RUN_GUNS) && couriers(g, me).len() == 1 && !couriers(g, me)[0].free
+        g.work.courier_home(hire, ic_work.RUN_GUNS)
+        tb_app(mut g, 1, "Crime")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+        let _ = tt_click(mut g, 1, ic_realm.DO_TICK_ALL, 0, 0, "")
+        let (get, _b) = tt_button(gt_seen(g, 1), ic_realm.DO_RUNNER)
+        assert get == 4480 && tt_click(mut g, 1, ic_realm.DO_RUNNER, get, 0, "").starts_with("${name} left with your goods")
+        assert g.work.courier_run(hire) == .Some(ic_work.RUN_FENCE) && !g.work.courier_go(hire, ic_work.RUN_GUNS)
+        assert tt_count(g, 1, "gold_bar") == 0
+        // The player is gone. Without a shift nobody moves, with one the courier arrives, and nothing is paid yet.
+        let had = g.trade.market.personal_balance(me)
+        g.trade.accounts = Map.new()
+        let i = g.work.crew_at("p:${me}") ?? 99
+        g.work.office.crews[i].rate = 0.0
+        couriers_away(mut g)
+        assert g.lands.realm.crime.trips[0].left == 4800
+        g.work.office.crews[i].rate = 1.0
+        for _i in 0..300 { couriers_away(mut g) }
+        assert g.lands.realm.crime.trips.len() == 1 && g.lands.realm.crime.trips[0].left == 0 && g.trade.market.personal_balance(me) == had
+        assert g.trade.market.away.earned.any({ e => e.key == "a:p:${me}" && e.net == 4480 })
+        for _i in 0..45 { g.tick() }
+        assert g.lands.realm.crime.trips.len() == 0 && gt_chat_has(sim, "[Courier] ${name} sold 1 item for $$5,600 and kept 20%") && g.work.courier_run(hire) == .Some(ic_work.RUN_FREE)
+    }
+}
+
+test "stolen goods are sold out of chests on the player's own land, and out of no others" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let bar = ic_host.StackInfo { bits: item_bits("gold_bar")[0], count: 2 }
+        for x in [3i32, 6, 12] {
+            pt_chest(sim, x)
+            assert ic_host.storage_put(0, x, 64, 0, bar, false) == 2
+        }
+        assert ic_host.storage_put(0, 3, 64, 0, ic_host.StackInfo { bits: item_bits("steel_ingot")[0], count: 5 }, false) == 5
+        g.realty.open = true
+        g.realty.land.deeds.push(ic_site.Deed { id: 1, what: .Chunk, area: ic_site.Area { x0: 0, z0: -16, x1: 8, z1: 15 }, owner: ic_site.Person { key: me, name: "P" },
+            company: "", paid: 0, sign: "", partners: [], heirs: [], heirs_of: "" })
+        let chest = ic_host.Event { dim: 0, x: 3, y: 64, z: 0, player_id: 1, block_hash: content.id_hash("minecraft", "chest"), ..ic_host.event() }
+        // One they were seen placing, one that stood there before, one on land that is not theirs.
+        land_chest(mut g, chest)
+        land_chest(mut g, ic_host.Event { x: 12, ..chest })
+        assert g.lands.realm.crime.placed.len() == 1 && is_storage(content.id_hash("minecraft", "red_shulker_box")) && !is_storage(content.id_hash("minecraft", "ender_chest"))
+        g.trade.give(1, ic_market.Gift { item: "tablet", count: 1, piece: ic_market.Piece {} })
+        tb_app(mut g, 1, "Crime")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 2, 0, "")
+        let _ = tt_click(mut g, 1, ic_realm.DO_TICK_ALL, 0, 0, "")
+        let (get, _b) = tt_button(gt_seen(g, 1), ic_realm.DO_RUNNER)
+        // Four bars at $8,000, 70 percent, less the runner's 30.
+        std.test.assert_eq("all four", get, 15680i64)
+        // With a partner on the land only the chest the player placed counts.
+        g.realty.land.deeds[0].partners.push(ic_site.Person { key: 77, name: "Q" })
+        for _i in 0..201 { g.tick() }
+        assert tt_click(mut g, 1, ic_realm.DO_RUNNER, get, 0, "").starts_with("Your goods or the prices changed")
+        assert pt_count_of(g, 3, "gold_bar") == 2
+        assert tt_click(mut g, 1, ic_realm.DO_RUNNER, 7840, 0, "").starts_with("A runner left with your goods")
+        assert pt_count_of(g, 3, "gold_bar") == 0 && pt_count_of(g, 3, "steel_ingot") == 5
+        assert pt_count_of(g, 6, "gold_bar") == 2 && pt_count_of(g, 12, "gold_bar") == 2
+    }
+}
+
+fn pt_count_of(g: Game, x: i32, item: str) -> u32 needs { marrow.WorldRead } {
+    let n: u32 = 0
+    for s in 0..27u16 {
+        let h = ic_host.storage_get(0, x, 64, 0, s)
+        if h.count > 0 && g.trade.name_of(h.bits) == item { n += h.count }
+    }
+    n
+}
+
+test "another area changes a standing, within its limits, and the player is told once" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let day = market_day(g)
+        let _ = g.lands.realm.set_standing(me, "ostrand", 95)
+        nation_standing(mut g, me, "ostrand", 8, "Launched their satellite")
+        assert g.lands.realm.standing(g.lands.t, me, "ostrand") == 100
+        assert g.lands.realm.reason_at(me, "ostrand", 0) == "+8  Launched their satellite  (day ${day})"
+        assert !gt_chat_has(sim, "Ostrand Union standing")
+        g.tick()
+        assert gt_chat_has(sim, "Ostrand Union standing +8 -> 100  (Launched their satellite)")
+        assert g.lands.realm.notes.list.len() == 0
+        // At the limit, for nothing, for nobody or for no nation, nothing changes and nothing is said.
+        nation_standing(mut g, me, "ostrand", 3, "More")
+        nation_standing(mut g, me, "ostrand", 0, "Nothing")
+        nation_standing(mut g, me, "atlantis", 5, "Myth")
+        nation_standing(mut g, 0, "ostrand", 5, "Nobody")
+        assert g.lands.realm.notes.list.len() == 0 && g.lands.realm.reason_count(me, "ostrand") == 1
+        assert !g.lands.realm.stored_standing(me, "atlantis") && !g.lands.realm.stored_standing(0, "ostrand")
+        // Someone who is away is judged as well.
+        nation_standing(mut g, 777, "ostrand", -500, "Broke their ship")
+        assert g.lands.realm.standing(g.lands.t, 777, "ostrand") == -100
+        g.tick()
+        assert g.lands.realm.notes.list.len() == 0 && !gt_chat_has(sim, "Broke their ship")
+    }
+}
+
+test "police come for three stars, arrest instead of killing, and the prisoner serves the sentence" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        assert police_orders(mut g, 1, PoliceUnits {}).len() == 0 && !gt_chat_has(sim, "Police are on their way")
+        police_attacked(mut g, 1, .Officer, false)
+        assert g.lands.realm.stars(me) == 2 && kt_bar(sim, "§c§lWANTED ★★")
+        let _ = g.lands.realm.raise_stars(me, 3, 0)
+        assert police_orders(mut g, 1, PoliceUnits {}).len() == 0 && gt_chat_has(sim, "Units: 3-star response")
+        for i in 0..300 { if i % 60 == 0 { police_saw(mut g, 1) }; g.tick() }
+        let sent = police_orders(mut g, 1, PoliceUnits {})
+        assert sent.len() == 1 && sent[0] == ic_realm.PoliceOrder.Car { van: false }
+        // One car is all that three stars get.
+        for i in 0..240 { if i % 60 == 0 { police_saw(mut g, 1) }; g.tick() }
+        assert police_orders(mut g, 1, PoliceUnits { cars: 1, all: 3 }).len() == 0
+        for item in ["cash_bundle", "bolt_cutters", "lockpick", "hot_art"] {
+            g.trade.give(1, ic_market.Gift { item: item.clone(), count: 1, piece: ic_market.Piece {} })
+        }
+        assert police_hit(mut g, 1, 1.0, false) == .Hurts && g.lands.realm.jail_of(me).is_none()
+        let (_d, x, y, z, _yaw) = ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)
+        assert police_hit(mut g, 1, 100.0, true) == .Arrested
+        assert tt_count(g, 1, "cash_bundle") == 0 && tt_count(g, 1, "bolt_cutters") == 0
+        assert tt_count(g, 1, "lockpick") == 1 && tt_count(g, 1, "hot_art") == 1
+        assert gt_chat_has(sim, "BUSTED! 2 stolen items confiscated. Sentence 180 s. Pay bail at the cell intercom ($6000)")
+        assert g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].headline.contains("busted by police (3 stars), held at Field Holding Cell")
+        let (_d2, cx, _cy, cz, _yaw2) = ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)
+        assert cx == std.f64.floor(x) + 0.5 && cz == std.f64.floor(z) + 1.5
+        assert !arrest_player(mut g, 1) && police_hit(mut g, 1, 100.0, true) == .Spared && g.lands.realm.stars(me) == 0
+        assert police_orders(mut g, 1, PoliceUnits { cars: 1, all: 3 }) == [ic_realm.PoliceOrder.AllLeave]
+        for _i in 0..3560 { g.tick() }
+        assert g.lands.realm.jail_of(me).is_some()
+        for _i in 0..80 { g.tick() }
+        assert g.lands.realm.jail_of(me).is_none() && gt_chat_has(sim, "Sentence served") && g.lands.realm.police.stations.len() == 0
+        let (_d3, _fx, _fy, fz, _yaw3) = ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0f32)
+        assert fz == std.f64.floor(z) + 7.5
+        // Whoever leaves the cell another way is wanted again.
+        assert arrest_player(mut g, 1)
+        for _i in 0..100 { g.tick() }
+        gt_move(1, 0, x + 40.0)
+        for _i in 0..25 { g.tick() }
+        assert g.lands.realm.jail_of(me).is_none() && g.lands.realm.stars(me) == 3 && gt_chat_has(sim, "BREAKOUT via a way out")
+        assert y > 0.0
+    }
+}
+
+test "police spare creative players and spectators, who still get stars but no poster" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        for mode in [marrow.GAME_MODE_CREATIVE, marrow.GAME_MODE_SPECTATOR] {
+            g.lands.realm.clear_stars(me)
+            marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, game_mode: mode, ..marrow.player_vitals_empty() }))
+            police_attacked(mut g, 1, .Officer, true)
+            assert g.lands.realm.stars(me) == 4
+            assert police_hit(mut g, 1, 3.0, false) == .Spared && police_hit(mut g, 1, 100.0, false) == .Spared
+            assert !arrest_player(mut g, 1) && g.lands.realm.jail_of(me).is_none()
+            assert police_orders(mut g, 1, PoliceUnits {}).len() == 0 && !gt_chat_has(sim, "Police are on their way")
+            if mode == marrow.GAME_MODE_CREATIVE {
+                for _i in 0..25 { g.tick() }
+                assert g.lands.realm.police.crimes.len() == 0
+            }
+        }
+        // The same player in survival is fair game, and so is a prisoner who kills an officer.
+        marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, game_mode: marrow.GAME_MODE_SURVIVAL, ..marrow.player_vitals_empty() }))
+        assert police_hit(mut g, 1, 3.0, false) == .Hurts && police_hit(mut g, 1, 17.5, false) == .Arrested
+        police_attacked(mut g, 1, .Officer, false)
+        assert g.lands.realm.stars(me) == 0
+        police_attacked(mut g, 1, .Officer, true)
+        assert g.lands.realm.stars(me) == 4
+    }
+}
+
+fn rt_drops(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<marrow.DroppedItem> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<marrow.DroppedItem>>(sim, |mut st: marrow.SimState| -> Vec<marrow.DroppedItem> { st.dropped_items.clone() })
+}
+
+test "a machine, a table or a vault door without room is refused, and nobody gets a second one" {
+    for (id, why) in [("cnc_mill", ""), ("roulette_table", "There is not enough room for this table here."), ("vault_door", "There is not enough room for the vault door here.")] {
+        let sim = gt_sim()
+        defer marrow.sim_close(move sim)
+        let g = Game.new()
+        provide { marrow.SimHost(sim) } {
+            let stone: u32 = 9
+            marrow.sim_register_block_state(sim, stone, "minecraft:stone", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+            for x in -4..5i32 { for z in -4..5i32 { for y in 65..69i32 { if x != 0 || z != 0 || y != 65 { ic_host.set_block(0, x, y, z, stone) } } } }
+            // The block itself stands already when the game tells of it: that alone is no reason to refuse it.
+            ic_host.set_block(0, 40, 65, 40, stone)
+            assert !g.place(rt_block(1, id, 40, 40)) && !marrow.sim_event_cancelled(sim)
+            ic_host.set_block(0, 0, 65, 0, stone)
+            assert !g.place(rt_block(1, id, 0, 0))
+            assert marrow.sim_event_cancelled(sim)
+            assert rt_drops(sim).len() == 0
+            assert why == "" || rt_told(sim, 1, why)
+        }
+    }
+}
+
+test "every block belongs to one area only" {
+    let g = Game.new()
+    let twice = ""
+    let owner: Map<u64, str> = Map.new()
+    for a in AREAS { for b in area_blocks(g, a) {
+        if owner.lookup(b) is .Some(first) && first != a.name() { twice = "$twice $first and ${a.name()}: $b" }
+        owner.insert(b, a.name())
+    } }
+    assert twice == ""
+    assert g.block_area.lookup(content.id_hash("indcomplex", "cell_door")) == .Some(Area.Realm)
+}
+
+test "a prisoner cannot dig, pays bail at the intercom, or is let out by a friend's pick, drill or bribe" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let friend = g.trade.account(2)
+        let wall = rt_block(1, "cell_door", 40, 40)
+        assert !cell_refused(mut g, wall) && arrest_player(mut g, 1)
+        assert g.break_block(wall) && g.place(wall) && !cell_refused(mut g, rt_block(2, "cell_door", 40, 40))
+        // Bail is $2,000 for each of at least two stars.
+        let _ = g.trade.market.deposit(me, 5000, "a test", 0, "")
+        assert g.use_block(rt_block(1, "cell_intercom", 0, 3)) && gt_seen(g, 1).title == "Cell Intercom"
+        let before = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_realm.DO_BAIL, 1, 0, "") == "Bail paid."
+        assert tt_money(g, 1) == before - 4000 && g.lands.realm.jail_of(me).is_none() && gt_chat_has(sim, "Bail posted")
+        // A drill needs six seconds next to the door, in the hand.
+        assert arrest_player(mut g, 1)
+        let cell = g.lands.realm.police.stations[0].cells[0]
+        let door = rt_block(2, "cell_door", cell.door.x.to_i32(), cell.door.z.to_i32())
+        door.y = cell.door.y.to_i32()
+        // Free again: the clang at the player, once.
+        assert rt_clangs(sim) == [(0.8f32, 1.2f32)]
+        // The simulator does not say of players that they live, the game does.
+        marrow.sim_set_entity_flags(sim, marrow.player_entity(2), marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_PLAYER)
+        // Doors only shut where land is loaded.
+        marrow.sim_set_chunks_loaded(sim, 0, -1, -1, 1, 4, true)
+        rt_walk(cell.door.x.to_f64() + 0.5, cell.door.y.to_f64(), cell.door.z.to_f64() + 1.0)
+        assert g.use_block(door) && rt_told(sim, 2, "Locked. A lockpick")
+        for h in g.trade.held(2) { let _ = take_stack(2, h.slot, h.count) }
+        g.trade.give(2, ic_market.Gift { item: "thermal_drill", count: 1, piece: ic_market.Piece {} })
+        assert g.use_block(door)
+        assert rt_drill(g, sim) == "drills 1, in hand true, near true, last Drilling the lock... hold the drill near the door., health true true, slot 0"
+        for _i in 0..110 { g.tick() }
+        assert g.lands.realm.jail_of(me).is_some() && kt_played(sim, "minecraft:item.firecharge.use") == 5
+        // It cuts every five ticks, and sparks and burns each time.
+        let (sparks, flames) = (rt_puffs(sim, "minecraft:electric_spark"), rt_puffs(sim, "minecraft:flame"))
+        std.test.assert_eq("bursts of sparks, and those of six", (sparks.len(), sparks.filter({ n => n == 6 }).len()), (22u64, 22u64))
+        std.test.assert_eq("bursts of flames, and those of two", (flames.len(), flames.filter({ n => n == 2 }).len()), (22u64, 22u64))
+        assert rt_drill(g, sim) == "drills 1, in hand true, near true, last Drilling... 83%, health true true, slot 0"
+        for _i in 0..20 { g.tick() }
+        assert g.lands.realm.jail_of(me).is_none() && gt_chat_has(sim, "BREAKOUT via a thermal drill")
+        assert g.lands.realm.stars(me) == 3 && g.lands.realm.stars(friend) == 2 && g.lands.realm.police.ajar.len() == 1
+        // The door falls shut once nobody stands in it.
+        for _i in 0..420 { g.tick() }
+        assert g.lands.realm.police.ajar.len() == 1
+        let (hx, hy, hz) = (cell.door.x.to_f64() + 0.5, cell.door.y.to_f64(), cell.door.z.to_f64() + 0.5)
+        rt_walk(hx + 1.1, hy, hz + 1.1)
+        for _i in 0..60 { g.tick() }
+        assert g.lands.realm.police.ajar.len() == 1
+        rt_walk(hx, hy, hz + 1.3)
+        for _i in 0..60 { g.tick() }
+        assert g.lands.realm.police.ajar.len() == 0
+        // A pick: every push answers the picture on the screen.
+        g.lands.realm.clear_stars(me)
+        assert arrest_player(mut g, 1)
+        let at = g.lands.realm.cell_of(me) ?? ic_realm.Spot3 { x: 0, y: 0, z: 0 }
+        assert at.y > 0
+        for h in g.trade.held(2) { let _ = take_stack(2, h.slot, h.count) }
+        g.trade.give(2, ic_market.Gift { item: "lockpick", count: 1, piece: ic_market.Piece {} })
+        assert g.use_block(door) && gt_seen(g, 2).title == "Picking the lock"
+        for _i in 0..4000 {
+            if g.lands.picks.len() == 0 { break }
+            let p = g.lands.picks[0].1.clone()
+            if (p.place(g.lands.realm.now) - p.notch).abs() < 0.06 { let _ = tt_click(mut g, 2, ic_realm.DO_PUSH, g.lands.realm.now, 0, "") }
+            g.tick()
+        }
+        assert g.lands.realm.jail_of(me).is_none() && gt_chat_has(sim, "BREAKOUT via a lockpick")
+        assert rt_sounds(sim, "indcomplex:law_pick_open") == [(1.0f32, 1.0f32)]
+        // The desk takes fines for up to two stars, and bribes.
+        g.lands.realm.clear_stars(me)
+        g.lands.realm.clear_stars(friend)
+        assert arrest_player(mut g, 1)
+        let _ = g.lands.realm.raise_stars(friend, 1, 0)
+        let _ = g.trade.market.deposit(friend, 10000, "a test", 0, "")
+        assert g.open(2, View { area: .Realm, kind: REALM_FRONT_DESK, x: cell.door.x.to_i32(), y: cell.door.y.to_i32(), z: cell.door.z.to_i32() }) && gt_seen(g, 2).title == "Front Desk"
+        let had = tt_money(g, 2)
+        assert tt_click(mut g, 2, ic_realm.DO_FINE, 0, 0, "") == "Fine paid. Your record is clean."
+        assert tt_money(g, 2) == had - 1500 && g.lands.realm.stars(friend) == 0
+        assert tt_click(mut g, 2, ic_realm.DO_BRIBE, 1, 0, "") == "The officer looks the other way."
+        assert tt_money(g, 2) == had - 6000 && g.lands.realm.jail_of(me).is_none() && g.lands.realm.stars(friend) == 2
+        // The bribed officer really unlocks the cell, and the door shuts again after 20 seconds.
+        assert g.lands.realm.police.ajar.len() == 1 && g.lands.realm.police.ajar[0].at == cell.door
+        for _i in 0..440 { g.tick() }
+        assert g.lands.realm.police.ajar.len() == 0
+        // An explosion opens doors within eight blocks and no others.
+        g.lands.realm.clear_stars(me)
+        g.lands.realm.clear_stars(friend)
+        assert arrest_player(mut g, 1)
+        let (dx, dy, dz) = (cell.door.x.to_f64() + 0.5, cell.door.y.to_f64() + 0.5, cell.door.z.to_f64() + 0.5)
+        cells_blown(mut g, 2, 0, dx, dy, dz + 8.1)
+        cells_blown(mut g, 2, 1, dx, dy, dz)
+        assert g.lands.realm.jail_of(me).is_some()
+        cells_blown(mut g, 2, 0, dx, dy, dz + 7.9)
+        assert g.lands.realm.jail_of(me).is_none() && gt_chat_has(sim, "BREAKOUT via explosives") && g.lands.realm.stars(friend) == 2
+        for _i in 0..440 { g.tick() }
+        g.lands.realm.clear_stars(me)
+        assert arrest_player(mut g, 1)
+        cells_blown(mut g, 0, 0, dx, dy, dz)
+        assert g.lands.realm.jail_of(me).is_none() && g.lands.realm.stars(0) == 0
+        // A friend posts bail at the intercom: the friend pays, the prisoner goes free.
+        g.lands.realm.clear_stars(me)
+        g.lands.realm.clear_stars(friend)
+        assert arrest_player(mut g, 1)
+        let _ = g.trade.market.deposit(friend, 5000, "a test", 0, "")
+        let (mine, theirs) = (tt_money(g, 1), tt_money(g, 2))
+        // The cell was put up again where the prisoner stood, and the friend is at its door.
+        let intercom = rt_block(2, "cell_intercom", cell.intercom.x.to_i32(), cell.intercom.z.to_i32())
+        intercom.y = cell.intercom.y.to_i32()
+        assert g.use_block(intercom) && gt_seen(g, 2).title == "Cell Intercom"
+        assert tt_click(mut g, 2, ic_realm.DO_BAIL, 1, 0, "") == "Bail paid."
+        assert tt_money(g, 2) == theirs - 4000 && tt_money(g, 1) == mine && g.lands.realm.jail_of(me).is_none()
+    }
+}
+
+test "an open cell door is saved, waits until its land is loaded, and then shuts with a clang" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let shut: [u32; 2] = [760, 761]
+    let open: [u32; 2] = [762, 763]
+    for (k, half) in [(0u64, "lower"), (1u64, "upper")] {
+        ft_state(sim, shut[k], "indcomplex:cell_door[facing=north,half=$half,open=false]")
+        ft_state(sim, open[k], "indcomplex:cell_door[facing=north,half=$half,open=true]")
+    }
+    provide { marrow.SimHost(sim) } {
+        let g = Game.new()
+        let low = ic_realm.Spot3 { x: 40, y: 65, z: 40 }
+        for k in 0..2u64 { ic_host.set_block(0, 40, 65 + k.to_i32(), 40, shut[k]) }
+        open_cell(mut g, [1], low, 0, "a test")
+        for k in 0..2u64 { assert ic_host.get_block(0, 40, 65 + k.to_i32(), 40) == open[k] }
+        assert rt_clangs(sim) == [(1.0f32, 1.0f32)] && g.lands.realm.stands_ajar(low)
+        for _i in 0..100 { g.tick() }
+        let again = Game.new()
+        assert (try realm_load(mut again, g.lands.realm.save())) is .Ok(_)
+        assert again.lands.realm.stands_ajar(low)
+        // The time is over, but nobody has loaded that land.
+        for _i in 0..320 { again.tick() }
+        assert again.lands.realm.stands_ajar(low) && ic_host.get_block(0, 40, 65, 40) == open[0]
+        marrow.sim_set_chunk_loaded(sim, 0, 2, 2, true)
+        again.tick()
+        for k in 0..2u64 { assert ic_host.get_block(0, 40, 65 + k.to_i32(), 40) == shut[k] }
+        for _i in 0..4 { again.tick() }
+        assert !again.lands.realm.stands_ajar(low) && rt_clangs(sim) == [(1.0f32, 1.0f32), (1.0f32, 0.8f32)]
+        // Saved with 300 ticks left, it does not shut before they are over.
+        open_cell(mut again, [1], low, 0, "a test")
+        for _i in 0..100 { again.tick() }
+        let third = Game.new()
+        assert (try realm_load(mut third, again.lands.realm.save())) is .Ok(_)
+        for _i in 0..290 { third.tick() }
+        assert ic_host.get_block(0, 40, 65, 40) == open[0]
+        for _i in 0..12 { third.tick() }
+        assert ic_host.get_block(0, 40, 65, 40) == shut[0] && !third.lands.realm.stands_ajar(low)
+    }
+}
+
+test "whoever dies loses stars, vault loot and stolen jewels, and keeps the rest" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        for h in g.trade.held(1) { let _ = take_stack(1, h.slot, h.count) }
+        let jewel = g.lands.t.jewelry.text(0, 0).to_owned()
+        g.trade.give(1, ic_market.Gift { item: "cash_bundle", count: 3, piece: ic_market.Piece { paid: 700 } })
+        g.trade.give(1, ic_market.Gift { item: jewel.clone(), count: 1, piece: ic_market.Piece { paid: ic_realm.STOLEN } })
+        g.trade.give(1, ic_market.Gift { item: jewel.clone(), count: 1, piece: ic_market.Piece { paid: 900 } })
+        g.trade.give(1, ic_market.Gift { item: "thermal_drill", count: 1, piece: ic_market.Piece {} })
+        assert g.trade.held(1).len() == 4
+        let _ = g.lands.realm.raise_stars(me, 4, 0)
+        let _ = g.lands.realm.raise_stars(g.trade.account(2), 3, 0)
+        g.lands.drills.push((me, ic_realm.Spot3 { x: 0, y: 64, z: 0 }, 20))
+        let ev = marrow.sim_player_death(sim, 1, 0, ai.ENTITY_NULL, ai.ENTITY_NULL, true, false, false)
+        player_died(mut g, ev.player_id)
+        let left = g.trade.held(1)
+        assert left.len() == 2 && left[0].item == jewel && left[0].piece.paid == 900 && left[1].item == "thermal_drill"
+        assert g.lands.realm.stars(me) == 0 && g.lands.drills.len() == 0
+        assert g.lands.realm.stars(g.trade.account(2)) == 3
+        // Neither death nor an arrest leaves loot in the off hand.
+        for dies in [true, false] {
+            marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, game_mode: marrow.GAME_MODE_SURVIVAL, ..marrow.player_vitals_empty() }))
+            for h in g.trade.held(1) { let _ = take_stack(1, h.slot, h.count) }
+            g.trade.give(1, ic_market.Gift { item: "gold_bar", count: 2, piece: ic_market.Piece {} })
+            let bar = ic_host.player_stack_get(1, g.trade.held(1)[0].slot.to_u16())
+            assert ic_host.set_player_stack_meta(1, OFF_HAND, bar.bits, bar.count, bar.meta)
+            assert g.trade.held(1).len() == 1 && g.trade.on_body(1).len() == 2
+            if dies { player_died(mut g, 1) } else { assert arrest_player(mut g, 1) }
+            assert g.trade.on_body(1).len() == 0
+        }
+    }
+}
+
+test "with the map's stations an arrest ends in a cell of the nearest one, and a saved prisoner stays there" {
+    let sim = st_launch_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = st_map_game(sim)
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        let .Some(home) = g.police_station(10, 10) else { assert false; return }
+        assert g.lands.realm.police.stations.len() == 11
+        assert ic_host.teleport(1, 0, home.front.x.to_f64() + 40.0, home.front.y.to_f64(), home.front.z.to_f64()) && arrest_player(mut g, 1)
+        assert g.lands.realm.police.stations.len() == 11
+        assert g.lands.realm.cell_of(me) == .Some(law_spot(home.cells[0].spawn)) && g.lands.realm.door_of(me) == .Some(law_spot(home.cells[0].door))
+        let .Some((_dim, x, _y, z, _yaw)) = ic_host.server_player_pose(1) else { assert false; return }
+        assert std.f64.floor(x).to_i64() == home.cells[0].spawn.x && std.f64.floor(z).to_i64() == home.cells[0].spawn.z
+        // Another player goes to another cell, and one far away to the station there.
+        assert ic_host.teleport(2, 0, home.front.x.to_f64(), home.front.y.to_f64(), home.front.z.to_f64()) && arrest_player(mut g, 2)
+        assert g.lands.realm.cell_of(g.trade.account(2)) == .Some(law_spot(home.cells[1].spawn))
+        // After a restart the stations are handed over again: none twice, and the prisoner still belongs to the same cell.
+        let kept = g.lands.realm.save()
+        let again = st_map_game(sim)
+        assert again.lands.realm.load(kept)
+        for _i in 0..25 { again.tick() }
+        assert again.lands.realm.police.stations.len() == 11 && again.lands.realm.cell_of(me) == .Some(law_spot(home.cells[0].spawn))
+    }
+}
+
+test "an alarm gives stars once, wakes sirens and sends guards only to a heist outside the spawn town" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = g.trade.account(1)
+        let bank = ic_fight.Spot { dim: 0, x: 2000, y: 65, z: 0 }
+        g.combat.fixtures.security.sirens.push(ic_fight.Siren { at: ic_fight.Spot { x: 2070, ..bank }, until: 0, active: false })
+        // Only the guards near: no siren, nobody on the way.
+        raise_alarm(mut g, bank, 1, 60, false, 2)
+        assert g.lands.realm.stars(me) == 2 && !g.combat.fixtures.security.sirens[0].active && g.combat.fixtures.security.waves.len() == 0
+        raise_alarm(mut g, bank, 1, 60, true, 3)
+        assert g.lands.realm.stars(me) == 3 && g.combat.fixtures.security.sirens[0].active && g.combat.fixtures.security.waves.len() == 1
+        assert g.combat.fixtures.security.alert_until(me) > g.clock.to_i64()
+        // In the spawn town nobody else comes, and nobody known is nobody wanted.
+        raise_alarm(mut g, ic_fight.Spot { x: 400, ..bank }, 1, 60, true, 1)
+        raise_alarm(mut g, ic_fight.Spot { x: 4000, ..bank }, 0, 60, true, 5)
+        assert g.lands.realm.stars(me) == 3 && g.lands.realm.stars(0) == 0 && g.combat.fixtures.security.waves.len() == 1
+        // A crime group settles it among themselves.
+        g.lands.realm.clear_stars(me)
+        let rng = ic_core.Rng.new(5)
+        let _ = g.lands.realm.add_stash(g.lands.t, "castellan", 1, true, ic_realm.Spot3 { x: 3000, y: 65, z: 0 }, 9, 3, [], mut rng)
+        raise_alarm(mut g, ic_fight.Spot { x: 3017, ..bank }, 1, 60, true, 3)
+        assert g.lands.realm.stars(me) == 0 && g.combat.fixtures.security.waves.len() == 1
+        raise_alarm(mut g, ic_fight.Spot { x: 3018, ..bank }, 1, 60, true, 3)
+        assert g.lands.realm.stars(me) == 3 && g.combat.fixtures.security.waves.len() == 2
+    }
+}
+const ROB_STATES: [str; 9] = ["secured_crate[facing=north,kind_cargo=cash,open=false]", "secured_crate[facing=north,kind_cargo=cash,open=true]",
+    "vault_shelf[facing=north,kind=gold,stocked=true]", "vault_shelf[facing=north,kind=gold,stocked=false]",
+    "plaque_rack[facing=north,stocked=true]", "plaque_rack[facing=north,stocked=false]", "bank_till[facing=north]",
+    "secured_crate[facing=north,kind_cargo=cargo,open=false]", "secured_crate[facing=north,kind_cargo=cargo,open=true]"]
+
+/// Whether the game itself has these properties for a block: some are called otherwise in the original.
+fn rt_real(state: str) -> bool {
+    let cut = state.find("[") ?? state.len()
+    let props = ic_core.Table.parse(block_props_tsv())
+    let blocks = ic_core.Table.parse(blocks_tsv())
+    let id = state[0..cut].clone()
+    let .Some(row) = blocks.row(id) else { return false }
+    let known = blocks.text(row, blocks.col("properties")).to_owned()
+    for part in state[cut + 1..state.len() - 1].clone().split(",") {
+        let key = part[0..part.find("=") ?? 0].clone()
+        let named = false
+        for r in 0..props.len() { if props.text(r, 0) == id && props.text(r, 1) == key { named = true } }
+        // Those the game knows by itself are in no table of ours.
+        if !named && !((key == "facing" || key == "open") && known.contains("$key=")) { return false }
+    }
+    true
+}
+
+test "a cell door is found from both halves, and a cell in the open gets its door" {
+    let halves: [str; 2] = ["cell_door[facing=north,half=lower,open=false]", "cell_door[facing=north,half=upper,open=false]"]
+    for s in halves { assert rt_real(s) }
+    let crate = "secured_crate"
+    assert rt_real("${crate}[facing=north,kind_cargo=cargo,open=false]") && !rt_real("${crate}[facing=north,kind=cargo,open=false]")
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    for i in 0..2u64 { marrow.sim_register_block_state(sim, 520 + i.to_u32(), "indcomplex:${halves[i]}", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+    marrow.sim_set_chunks_loaded(sim, 0, -2, -2, 2, 2, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let low = ic_realm.Spot3 { x: 5, y: 65, z: 5 }
+        for i in 0..2u64 { assert ic_host.set_named_block(0, 5, 65 + i.to_i32(), 5, "indcomplex:${halves[i]}") }
+        assert lower_half(low) == low && lower_half(ic_realm.Spot3 { x: 5, y: 66, z: 5 }) == low
+        build_field_cell(mut g, ic_realm.Spot3 { x: 12, y: 65, z: 12 })
+        let doors: i64 = 0
+        for x in 8i64..17 { for y in 50i64..80 { for z in 8i64..18 { if door_name(ic_realm.Spot3 { x: x, y: y, z: z }).contains("cell_door") { doors += 1 } } } }
+        assert doors == 2
+    }
+}
+
+fn rob_says(at: ic_fight.Spot, part: str) -> bool needs { marrow.WorldRead } { mark_name(at).contains(part) }
+
+/// Player 1 holds the button on the crate for so many ticks; the game sends a click every four.
+fn rt_hold(mut g: Game, ticks: i64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for i in 0..ticks {
+        if i % 4 == 0 { assert g.use_block(rt_block(1, "secured_crate", 2, 3)) }
+        g.tick()
+    }
+}
+
+fn rt_puffs(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, name: str) -> Vec<u32> {
+    [p.count for p in marrow.sim_spawned_particles(sim) if p.particle_hash == ic_host.hash_of(name)]
+}
+
+test "crates are cut, shelves and racks grabbed, tills emptied from behind, and all fill up again, but not by a restart" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    for s in ROB_STATES { assert rt_real(s) }
+    for i in 0..ROB_STATES.len() { marrow.sim_register_block_state(sim, 500 + i.to_u32(), "indcomplex:${ROB_STATES[i]}", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    marrow.sim_set_player_selected_slot(sim, 1, 0)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = g.trade.account(1)
+        let crate = ic_fight.Spot { dim: 0, x: 2, y: 65, z: 3 }
+        let shelf = ic_fight.Spot { x: 3, ..crate }
+        let rack = ic_fight.Spot { x: 4, ..crate }
+        let till = ic_fight.Spot { x: 0, ..crate }
+        for (at, n) in [(crate, 0u64), (shelf, 2), (rack, 4), (till, 6)] { assert ic_host.set_named_block(0, at.x, at.y, at.z, "indcomplex:${ROB_STATES[n]}") }
+        // Without the tool nothing happens.
+        assert g.use_block(rt_block(1, "secured_crate", 2, 3)) && g.lands.cuts.len() == 0
+        g.trade.give(1, ic_market.Gift { item: "bolt_cutters", count: 1, piece: ic_market.Piece {} })
+        // Not the first place: that one has the tablet everybody starts with.
+        let tool = tt_slot(g, 1, "bolt_cutters").to_u32()
+        marrow.sim_set_player_selected_slot(sim, 1, tool)
+        // The simulator has to be told that this wears out.
+        marrow.sim_set_player_item_details(sim, 1, tool.to_u16(), marrow.sim_item_details_new(1, 0, 24, 0, 0, "", "", [], [], "", "", []))
+        // Letting go stops the cut, and the clicks of a held button do not start it over.
+        rt_hold(mut g, 1)
+        let end = g.lands.cuts[0].end
+        rt_hold(mut g, 49)
+        assert g.lands.cuts.len() == 1 && g.lands.cuts[0].end == end
+        for _i in 0..9 { g.tick() }
+        assert g.lands.cuts.len() == 1
+        g.tick()
+        assert g.lands.cuts.len() == 0 && rob_says(crate, "open=false") && g.lands.realm.stars(me) == 0
+        assert rt_puffs(sim, "minecraft:crit") == [3u32; 8].to_vec()
+        // Neither does one who puts the tool away or leaves the game.
+        assert g.use_block(rt_block(1, "secured_crate", 2, 3)) && g.lands.cuts.len() == 1
+        marrow.sim_set_player_selected_slot(sim, 1, 5)
+        g.tick()
+        assert g.lands.cuts.len() == 0
+        marrow.sim_set_player_selected_slot(sim, 1, tool)
+        assert g.use_block(rt_block(1, "secured_crate", 2, 3)) && g.lands.cuts.len() == 1
+        realm_leave(mut g, 1)
+        assert g.lands.cuts.len() == 0
+        rt_hold(mut g, 99)
+        assert rob_says(crate, "open=false") && g.lands.cuts.len() == 1 && rt_puffs(sim, "minecraft:crit").all({ n => n == 3 })
+        g.tick()
+        assert rt_puffs(sim, "minecraft:crit").filter({ n => n == 14 }).len() == 1
+        // Two stars for the alarm and one more for the deed; the loot lies on the ground.
+        assert rob_says(crate, "open=true") && g.lands.cuts.len() == 0 && g.lands.realm.stars(me) == 3 && tt_count(g, 1, "cash_bundle") == 0
+        let story = g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].clone()
+        assert story.headline.starts_with("Cash crate stolen at ") && story.headline.ends_with(" taken") && story.amount >= 16000 && story.big
+        assert g.use_block(rt_block(1, "secured_crate", 2, 3)) && g.lands.cuts.len() == 0 && kt_bar(sim, "Already cut open.")
+        // Only the finished cut wore the tool.
+        assert ic_host.damage_of(1, tool.to_u16()) == 1
+        g.lands.realm.clear_stars(me)
+        assert g.use_block(rt_block(1, "vault_shelf", 3, 3)) && rob_says(shelf, "stocked=false") && g.lands.realm.stars(me) == 3
+        let bars = tt_count(g, 1, "gold_bar")
+        assert bars >= 4 && bars <= 8 && g.use_block(rt_block(1, "vault_shelf", 3, 3)) && tt_count(g, 1, "gold_bar") == bars
+        for h in g.trade.held(1) { if h.item == "gold_bar" { assert h.piece.paid == 8000 } }
+        assert g.use_block(rt_block(1, "plaque_rack", 4, 3)) && rob_says(rack, "stocked=false")
+        let plaques = tt_count(g, 1, "casino_plaque")
+        assert plaques >= 3 && plaques <= 5
+        // The till looks north, at whoever stands at z 0.5; the teller's side is beyond it.
+        g.lands.realm.clear_stars(me)
+        assert g.use_block(rt_block(1, "bank_till", 0, 3)) && g.lands.realm.heist.restock.len() == 3 && g.lands.realm.stars(me) == 0
+        let _ = ic_host.teleport(1, 0, 0.5, 65.0, 5.5)
+        let had = tt_count(g, 1, "cash_bundle")
+        assert g.use_block(rt_block(1, "bank_till", 0, 3)) && g.lands.realm.heist.restock.len() == 4 && g.lands.realm.stars(me) == 2
+        let got = tt_count(g, 1, "cash_bundle") - had
+        assert got >= 2 && got <= 3 && g.use_block(rt_block(1, "bank_till", 0, 3)) && tt_count(g, 1, "cash_bundle") == had + got
+        // The game is saved and started again: the till is as empty as before.
+        let again = Game.new()
+        realm_load(mut again, g.lands.realm.save())?
+        assert again.use_block(rt_block(1, "bank_till", 0, 3)) && tt_count(g, 1, "cash_bundle") == had + got
+        again.lands.realm.now += 36000
+        assert again.use_block(rt_block(1, "bank_till", 0, 3)) && tt_count(g, 1, "cash_bundle") > had + got
+        let more = tt_count(g, 1, "cash_bundle")
+        // Half an hour later: nothing while somebody is near, everything once both are gone. A till needs no such care.
+        g.lands.realm.now += 36000
+        for _i in 0..100 { g.tick() }
+        assert rob_says(crate, "open=true") && rob_says(shelf, "stocked=false") && g.lands.realm.heist.restock.len() == 3
+        gt_move(1, 0, 40.5)
+        gt_move(2, 0, 40.5)
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, false)
+        for _i in 0..100 { g.tick() }
+        assert g.lands.realm.heist.restock.len() == 3
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        for _i in 0..100 { g.tick() }
+        assert rob_says(crate, "open=false") && rob_says(shelf, "stocked=true") && rob_says(rack, "stocked=true") && g.lands.realm.heist.restock.len() == 0
+        let _ = ic_host.teleport(1, 0, 0.5, 65.0, 5.5)
+        assert g.use_block(rt_block(1, "bank_till", 0, 3)) && tt_count(g, 1, "cash_bundle") > more
+    }
+}
+
+test "whoever gets stars reads what for, and nothing when they do not go up" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = g.trade.account(1)
+        let bank = ic_fight.Spot { dim: 0, x: 2000, y: 65, z: 0 }
+        raise_alarm(mut g, bank, 1, 60, false, 2, "you robbed the bank")
+        assert rt_told(sim, 1, "§cWanted: you robbed the bank.") && kt_bar(sim, "WANTED") && !rt_told(sim, 2, "Wanted")
+        police_attacked(mut g, 1, .Officer, false)
+        assert !rt_told(sim, 1, "you hit a police officer")
+        police_attacked(mut g, 1, .Officer, true)
+        assert rt_told(sim, 1, "§cWanted: you killed a police officer.")
+    }
+}
+
+test "cash cut out of a crate in a house of the syndicate is no crime and no news, right beside it is both" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    for i in 0..2u64 { marrow.sim_register_block_state(sim, 500 + i.to_u32(), "indcomplex:${ROB_STATES[i]}", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0]) }
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = g.trade.account(1)
+        // The door is at z 8: the house reaches from there to the north, seven blocks to each side.
+        g.lands.realm.add_syndicate(ic_realm.Spot3 { x: 2, y: 65, z: 8 }, "ostrand")
+        let .Some(m) = ic_realm.mark_of(ROB_STATES[0]) else { assert false; return }
+        let news = g.trade.market.news.stories.len()
+        let inside = ic_fight.Spot { dim: 0, x: 9, y: 65, z: 3 }
+        assert ic_host.set_named_block(0, 9, 65, 3, "indcomplex:${ROB_STATES[0]}")
+        rob(mut g, 1, inside, mark_name(inside), m)
+        assert rob_says(inside, "open=true") && rt_drops(sim).len() > 0 && kt_bar(sim, "That is no crime.")
+        assert g.lands.realm.stars(me) == 0 && g.trade.market.news.stories.len() == news
+        let beside = ic_fight.Spot { x: 10, ..inside }
+        assert ic_host.set_named_block(0, 10, 65, 3, "indcomplex:${ROB_STATES[0]}")
+        rob(mut g, 1, beside, mark_name(beside), m)
+        assert g.lands.realm.stars(me) == 3 && g.trade.market.news.stories.len() == news + 1 && rt_told(sim, 1, "you cut open a locked crate")
+    }
+}
+
+test "the alarm of a running drill is whose drill it is, and only somebody else's when they are far away" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    rt_vault_states(sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let (me, friend) = (g.trade.account(1), g.trade.account(2))
+        let _ = ic_host.teleport(1, 0, 0.5, 65.0, 0.5)
+        gt_move(2, 0, 5.5)
+        assert ic_host.set_named_block(0, 5, 65, 5, "indcomplex:vault_door[facing=north,open=false]") && !g.place(rt_block(1, "vault_door", 5, 5))
+        g.trade.give(1, ic_market.Gift { item: "thermal_drill", count: 1, piece: ic_market.Piece {} })
+        marrow.sim_set_player_selected_slot(sim, 1, tt_slot(g, 1, "thermal_drill").to_u32())
+        assert g.use_block(rt_block(1, "vault_frame", 4, 5)) && g.lands.realm.heist.vaults[0].drilling
+        g.lands.realm.clear_stars(me)
+        // The alarm sounds again every half a minute.
+        g.lands.realm.now = 597
+        for _i in 0..5 { g.tick() }
+        assert g.lands.realm.stars(me) == 3 && g.lands.realm.stars(friend) == 0 && rt_told(sim, 1, "§cWanted: you are drilling a vault.")
+        g.lands.realm.clear_stars(me)
+        gt_move(1, 0, 40.5)
+        g.lands.realm.now = 1197
+        for _i in 0..5 { g.tick() }
+        assert g.lands.realm.stars(me) == 0 && g.lands.realm.stars(friend) == 3 && !rt_told(sim, 2, "you are drilling a vault")
+    }
+}
+
+/// How many blocks of a frame stand around a door at 5, 65, 5 with this in their state.
+fn rt_frame(part: str) -> i64 needs { marrow.WorldRead } {
+    let n = 0
+    for x in 4i32..7 { for y in 65i32..68 { for z in 4i32..7 {
+        let name = mark_name(ic_fight.Spot { dim: 0, x: x, y: y, z: z })
+        if name.starts_with("vault_frame") && name.contains(part) { n += 1 }
+    } } }
+    n
+}
+
+fn rt_vault_states(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let id: u32 = 540
+    for k in 0..8u64 {
+        let open = if k < 4 { "false" } else { "true" }
+        let face = TOWARDS[k % 4].clone()
+        let names: Vec<str> = ["vault_door[facing=$face,open=$open]"]
+        for col in 0..3i64 { for row in 0..3i64 { names.push("vault_frame[col=$col,facing=$face,open=$open,row=$row]") } }
+        for n in names {
+            assert rt_real(n)
+            marrow.sim_register_block_state(sim, id, "indcomplex:$n", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+            id += 1
+        }
+    }
+}
+
+fn rt_door(g: Game, at: ic_fight.Spot) -> ic_scene.Prop { g.scene.get(vault_prop(at)) ?? ic_scene.Prop {} }
+
+test "a vault is drilled open or blown open, swings, shuts when nobody is near, and goes as a whole" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    rt_vault_states(sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = g.trade.account(1)
+        let at = ic_fight.Spot { dim: 0, x: 5, y: 65, z: 5 }
+        let click = rt_block(1, "vault_frame", 4, 5)
+        let _ = ic_host.teleport(1, 0, 0.5, 65.0, 0.5)
+        assert ic_host.set_named_block(0, 5, 65, 5, "indcomplex:vault_door[facing=north,open=false]") && !g.place(rt_block(1, "vault_door", 5, 5))
+        assert rt_frame("open=false") == 8
+        // Outside is where it looks: north, at z 0.5.
+        assert g.use_block(click) && g.lands.realm.heist.vaults.len() == 1 && !g.lands.realm.heist.vaults[0].drilling
+        // Its model stands on the door and looks north too, shut and without a drill.
+        let door = rt_door(g, at)
+        assert door.model == ic_scene.model_key("vault_door") && door.x == 5.5 && door.y == 65.0 && door.z == 5.5 && door.yaw == 0.5 && door.flags == 0 && door.aim_yaw == 0.0
+        g.trade.give(1, ic_market.Gift { item: "thermal_drill", count: 1, piece: ic_market.Piece {} })
+        marrow.sim_set_player_selected_slot(sim, 1, tt_slot(g, 1, "thermal_drill").to_u32())
+        assert g.use_block(click) && g.lands.realm.heist.vaults[0].drilling && g.lands.realm.stars(me) == 3 && tt_count(g, 1, "thermal_drill") == 0
+        assert g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].headline.contains(" is drilling the vault")
+        for _i in 0..100 { g.tick() }
+        // Sparks fly from where the bit meets the door, for as long as it drills.
+        assert rt_puffs(sim, "minecraft:lava") == [6u32; 25].to_vec() && rt_puffs(sim, "minecraft:flame").len() == 25
+        assert g.lands.realm.heist.vaults[0].progress == 100 && vault_look(g, at).drill && rt_frame("open=false") == 8 && rt_door(g, at).flags & VAULT_DRILL != 0 && rt_door(g, at).look == 0
+        // The drill is heard every six ticks, and no longer once it is off.
+        let cuts = rt_sounds(sim, "indcomplex:cut_chatter")
+        assert (cuts.len() == 16 || cuts.len() == 17) && cuts[0] == (1.4f32, 0.9f32)
+        // Sneaking takes it off again, and the cut stays.
+        assert g.use_block(ic_host.Event { flags: ic_host.FLAG_SNEAK, ..click }) && tt_count(g, 1, "thermal_drill") == 1
+        for _i in 0..20 { g.tick() }
+        assert g.lands.realm.heist.vaults[0].progress == 100 && !vault_look(g, at).drill && rt_door(g, at).flags == 0
+        assert rt_sounds(sim, "indcomplex:cut_chatter").len() == cuts.len()
+        assert g.use_block(click) && g.lands.realm.heist.vaults[0].drilling
+        g.lands.realm.heist.vaults[0].progress = ic_fight.DRILL_TICKS.to_i64() - 25
+        for _i in 0..24 { g.tick() }
+        assert rt_door(g, at).look == 4
+        assert rt_frame("open=true") == 0
+        g.tick()
+        assert rt_frame("open=true") == 8 && mark_name(at).contains("open=true") && vault_look(g, at).open == 0.0
+        for _i in 0..35 { g.tick() }
+        assert vault_look(g, at).open == 0.5 && rt_door(g, at).aim_yaw > 0.0 && rt_door(g, at).aim_yaw < 0.29 && rt_door(g, at).flags == 0
+        for _i in 0..40 { g.tick() }
+        assert vault_look(g, at).open == 1.0 && g.lands.swings.len() == 0 && (rt_door(g, at).aim_yaw * 360.0 - 105.0).abs() < 0.01
+        // Half an hour later it shuts, but on nobody.
+        g.lands.realm.now += 36000
+        for _i in 0..3 { g.tick() }
+        assert rt_frame("open=true") == 8
+        gt_move(1, 0, 40.5)
+        gt_move(2, 0, 40.5)
+        for _i in 0..3 { g.tick() }
+        assert rt_frame("open=false") == 8 && mark_name(at).contains("open=false") && !g.lands.realm.heist.vaults[0].open && g.lands.realm.heist.vaults[0].progress == 0
+        for _i in 0..71 { g.tick() }
+        assert rt_door(g, at).aim_yaw == 0.0
+        // From inside the release opens it without a sound to the police.
+        g.lands.realm.clear_stars(me)
+        let _ = ic_host.teleport(1, 0, 5.5, 65.0, 7.5)
+        assert g.use_block(click) && rt_frame("open=true") == 8 && g.lands.realm.stars(me) == 0
+        gt_move(1, 0, 40.5)
+        g.lands.realm.now += 36000
+        for _i in 0..3 { g.tick() }
+        // Two charges, on the frame or the door.
+        assert rt_frame("open=false") == 8 && !vault_blown(mut g, 0, ic_fight.Spot { x: 6, y: 67, ..at }) && rt_frame("open=false") == 8
+        assert vault_blown(mut g, 1, at) && rt_frame("open=true") == 8 && !vault_blown(mut g, 1, at)
+        // One block goes, all go.
+        assert g.break_block(rt_block(1, "vault_frame", 4, 5)) && rt_frame("") == 0 && mark_name(at) == "" && g.lands.realm.heist.vaults.len() == 0 && g.scene.get(vault_prop(at)) is .None
+        // A door that came with a building is drawn once its builder told of it, and no longer when it is gone.
+        assert ic_host.set_named_block(0, 5, 65, 5, "indcomplex:vault_door[facing=north,open=false]")
+        vault_stands(mut g, at)
+        for _i in 0..20 { g.tick() }
+        assert rt_door(g, at).yaw == 0.5
+        ic_host.set_block(0, 5, 65, 5, 0)
+        for _i in 0..20 { g.tick() }
+        assert g.scene.get(vault_prop(at)) is .None && g.lands.realm.heist.vaults.len() == 0
+        // Where something is in the way there is no door.
+        assert ic_host.set_named_block(0, 6, 66, 5, "indcomplex:vault_door[facing=north,open=false]")
+        let _ = ic_host.teleport(1, 0, 0.5, 65.0, 0.5)
+        assert ic_host.set_named_block(0, 5, 65, 5, "indcomplex:vault_door[facing=north,open=false]") && !g.place(rt_block(1, "vault_door", 5, 5))
+        assert marrow.sim_event_cancelled(sim) && rt_frame("") == 0 && g.lands.realm.heist.vaults.len() == 0 && gt_chat_has(sim, "not enough room for the vault door")
+    }
+}
+
+test "a vault door gets its frame whichever way the player looks" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    rt_vault_states(sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = g.trade.account(1)
+        let at = ic_fight.Spot { dim: 0, x: 5, y: 65, z: 5 }
+        for k in 0..4u64 {
+            // Looking south, west, north and east in turn, the door looks back.
+            assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 0.5, y: 65.0, z: 0.5 }, (k * 90).to_f32(), 0.0)
+            let face = TOWARDS[k].clone()
+            // The simulator would tell the side of a block that stands. The game reads air here, so the block comes after the question.
+            assert !g.place(rt_block(1, "vault_door", 5, 5))
+            assert ic_host.set_named_block(0, 5, 65, 5, "indcomplex:vault_door[facing=$face,open=false]")
+            for _i in 0..20 { g.tick() }
+            assert rt_frame("facing=$face") == 8 && rt_frame("") == 8
+            // North and south doors are three wide along x, the others along z.
+            let side = if k % 2 == 0 { ic_fight.Spot { x: 6, ..at } } else { ic_fight.Spot { z: 6, ..at } }
+            assert mark_name(side).starts_with("vault_frame") && vault_place(side) is .Some(p) && p.at == at
+            assert (rt_door(g, at).yaw - ((k + 2) % 4).to_f64() / 4.0).abs() < 0.001
+            assert g.break_block(rt_block(1, "vault_door", 5, 5)) && rt_frame("") == 0 && mark_name(at) == ""
+        }
+        // The event's number of the state is wrong for blocks of ours, here a door to the east: the player counts, who looks east.
+        assert !g.place(ic_host.Event { block_state_id: 550, ..rt_block(1, "vault_door", 5, 5) }) && rt_frame("facing=west") == 8 && rt_frame("") == 8
+    }
+}
+
+fn rt_box(name: str, x: i32) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: 1, block_hash: content.id_hash("minecraft", name), x: x, y: 64, z: 3, ..ic_host.event() }
+}
+
+/// How many places from one on are taken, of the 27 in a chest.
+fn rt_inside(x: i32, from: u16) -> i64 needs { marrow.WorldRead } {
+    let n: i64 = 0
+    for s in from..from + 27 { if ic_host.chest_get(0, x, 64, 3, s).count > 0 { n += 1 } }
+    n
+}
+
+test "jewels in loot are stolen goods, cash keeps its sum" {
+    assert loot_piece(ic_fight.LootStack { item: "jewel_watch", count: 1, worth: 0 }).paid == ic_realm.STOLEN
+    assert loot_piece(ic_fight.LootStack { item: "cash_bundle", count: 1, worth: 700 }).paid == 700
+}
+
+test "a chest at a camp fills when opened, again after twelve minutes, never one a player placed or one elsewhere" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    for x in [2i32, 4, 40] { marrow.sim_set_container(sim, 0, x, 64, 3, 27, 0, "") }
+    // A double chest at 6 and 7 that counts from 6.
+    for x in 6i32..8 {
+        marrow.sim_set_container(sim, 0, x, 64, 3, 54, 0, "")
+        marrow.sim_set_container_canon(sim, 0, x, 64, 3, 6, 64, 3)
+    }
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = g.trade.account(1)
+        g.realty.map.sites.push(ic_site.NatSite { id: "camp", kind: "insurgent_camp", nation: "", variant: "", name: "Camp", x: 0, z: 0, y: 64, size: 20, rot: 0, w: 20, d: 20,
+            landmass: 0, harbour: .None })
+        // The chest itself opens as always.
+        assert !g.use_block(rt_box("chest", 2)) && rt_inside(2, 0) >= 7
+        // Looted: as empty as a new one.
+        marrow.sim_set_container(sim, 0, 2, 64, 3, 27, 0, "")
+        assert rt_inside(2, 0) == 0 && !g.use_block(rt_box("chest", 2)) && rt_inside(2, 0) == 0
+        g.lands.realm.now += 14400
+        assert !g.use_block(rt_box("chest", 2)) && rt_inside(2, 0) >= 7
+        let _ = g.place(rt_box("barrel", 4))
+        assert !g.use_block(rt_box("barrel", 4)) && rt_inside(4, 0) == 0
+        assert !g.use_block(rt_box("chest", 40)) && rt_inside(40, 0) == 0 && g.lands.realm.heist.boxes.len() == 2
+        // Each half of a double chest is filled by itself, in its own places.
+        assert !g.use_block(rt_box("chest", 7)) && rt_inside(7, 27) >= 7 && rt_inside(7, 0) == 0
+        assert !g.use_block(rt_box("chest", 6)) && rt_inside(6, 0) >= 7 && rt_inside(6, 27) == 0 && g.lands.realm.heist.boxes.len() == 4
+        // An outpost has them too, up to ten blocks around it.
+        g.regions.camps = [ic_realm.ArmyCamp { nation: "ostrand", base: false, at: (61, 64, 0), ground: (61, 64, 0), air: (61, 70, 0), tier: 1, wide: 22, deep: 20 }]
+        g.realty.open = true
+        assert loot_place(g, 0, 39, 3) == "" && !g.use_block(rt_box("chest", 40)) && rt_inside(40, 0) >= 2
+    }
+}
+
+test "the paper names the nation whose vault is drilled and whose till is robbed" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    rt_vault_states(sim)
+    let g = Game.new()
+    let raw: Vec<u8> = []
+    provide { std.sys.SystemFs } { raw = std.sys.Fs.read("ic/mod/assets/indcomplex/data/site/natmap.bin") ?? [] }
+    assert raw.len() > 4
+    g.realty.map = ic_site.NatMap.load(raw)
+    g.realty.open = true
+    let at = ic_fight.Spot { dim: 0, x: 0, y: 65, z: 0 }
+    for s in g.realty.map.sites { if s.kind == "capital" && s.nation == "red_mesa" { at = ic_fight.Spot { dim: 0, x: s.x.to_i32(), y: 65, z: s.z.to_i32() } } }
+    marrow.sim_set_chunks_loaded(sim, 0, (at.x >> 4) - 1, (at.z >> 4) - 1, (at.x >> 4) + 1, (at.z >> 4) + 1, true)
+    provide { marrow.SimHost(sim) } {
+        let _ = g.trade.account(1)
+        let _ = ic_host.teleport(1, 0, at.x.to_f64() + 0.5, 65.0, at.z.to_f64() - 3.5)
+        assert ic_host.set_named_block(0, at.x, at.y, at.z, "indcomplex:vault_door[facing=north,open=false]")
+        g.trade.give(1, ic_market.Gift { item: "thermal_drill", count: 1, piece: ic_market.Piece {} })
+        marrow.sim_set_player_selected_slot(sim, 1, tt_slot(g, 1, "thermal_drill").to_u32())
+        assert g.use_block(rt_block(1, "vault_door", at.x, at.z))
+        let drilled = g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].clone()
+        assert drilled.headline.contains(" is drilling the vault") && drilled.nation == "red_mesa"
+        let till = ic_fight.Spot { x: at.x + 3, ..at }
+        let .Some(m) = ic_realm.mark_of("bank_till[facing=north]") else { assert false; return }
+        rob(mut g, 1, till, "bank_till[facing=north]", m)
+        let robbed = g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].clone()
+        assert robbed.headline != drilled.headline && robbed.nation == "red_mesa"
+    }
+}
+
+test "a table and a vault door that came with a building work and are drawn without a click, also after a restart" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    rt_vault_states(sim)
+    let states: [str; 3] = ["roulette_table[facing=west]", "casino_filler[tall=false]", "roulette_table[facing=north]"]
+    for i in 0..states.len() {
+        assert rt_real(states[i])
+        marrow.sim_register_block_state(sim, 700 + i.to_u32(), "indcomplex:${states[i]}", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+    }
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = g.trade.account(1)
+        let at = ic_realm.Spot3 { x: 0, y: 65, z: 3 }
+        let cells = ic_realm.game_cells(g.lands.t, ic_realm.GamePlace { id: 0, kind: "roulette", dim: 0, x: 0, y: 65, z: 3, face: "west" })
+        assert cells.len() == 8
+        for c in cells { assert ic_host.set_named_block(0, c.x.to_i32(), c.y.to_i32(), c.z.to_i32(), if c == at { "indcomplex:roulette_table[facing=west]" } else { "indcomplex:casino_filler[tall=false]" }) }
+        assert realm_stands(mut g, 0, 0, 65, 3, "indcomplex:roulette_table[facing=west]") && g.lands.realm.casino.places.len() == 1 && g.lands.realm.casino.places[0].face == "west"
+        // Told again it is the same table, and any part of it opens it.
+        assert realm_stands(mut g, 0, 0, 65, 3, "indcomplex:roulette_table[facing=west]") && g.lands.realm.casino.places.len() == 1
+        let part = cells[5]
+        assert g.use_block(ic_host.Event { x: part.x.to_i32(), z: part.z.to_i32(), ..rt_block(1, "casino_filler", 0, 0) }) && rt_note(g, 1)
+        let door = ic_fight.Spot { dim: 0, x: 20, y: 65, z: 5 }
+        assert ic_host.set_named_block(0, 20, 65, 5, "indcomplex:vault_door[facing=north,open=false]")
+        assert realm_stands(mut g, 0, 20, 65, 5, "indcomplex:vault_door[facing=north,open=false]") && rt_door(g, door).yaw == 0.5
+        assert realm_stands(mut g, 0, 21, 65, 5, "indcomplex:vault_frame[col=2,facing=north,row=0]") && !realm_stands(mut g, 0, 9, 65, 9, "minecraft:stone")
+        // Started again: both are known without anybody telling.
+        let again = Game.new()
+        realm_load(mut again, g.lands.realm.save())?
+        for _i in 0..20 { again.tick() }
+        assert again.lands.realm.casino.places.len() == 1 && rt_door(again, door).yaw == 0.5
+        // No room: a stone where a part belongs. No table then, and the stone stays.
+        ic_host.set_block(0, cells[3].x.to_i32(), 65, cells[3].z.to_i32() + 20, 1)
+        assert !realm_stands(mut g, 0, 0, 65, 23, "indcomplex:roulette_table[facing=west]") && ic_host.get_block(0, cells[3].x.to_i32(), 65, cells[3].z.to_i32() + 20) == 1
+    }
+}
+
+/// Sends what the player was told of the casino to their side of the game.
+fn rt_look(g: Game, mut v: CasinoView, now: f64) {
+    for news in [ic_realm.CasinoNews.Start, ic_realm.CasinoNews.Jackpot { amount: g.lands.realm.casino.jackpot }] { assert v.take(ic_ui.part(ic_ui.pack(news), 0), now) }
+    for i in 0..g.lands.realm.casino.places.len() {
+        let raw = ic_ui.pack(ic_realm.CasinoNews.Shown { id: g.lands.realm.casino.places[i].id, seen: g.lands.realm.see_game(i) })
+        for k in 0..ic_ui.part_count(raw.len()) { assert v.take(ic_ui.part(raw, k), now) }
+    }
+}
+
+test "a slot machine and a jackpot display are told to who is near, drawn, and forgotten when they go" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    ft_state(sim, 770, "indcomplex:jackpot_display[facing=north]")
+    ft_state(sim, 771, "indcomplex:casino_filler[tall=true]")
+    provide { marrow.SimHost(sim) } {
+        let g = Game.new()
+        let slot = rt_block(1, "slot_machine", 3, 4)
+        assert !g.place(slot) && !g.place(rt_block(1, "jackpot_display", 6, 4))
+        assert ic_host.get_block(0, 3, 66, 4) == 771
+        ic_host.set_block(0, 6, 65, 4, 770)
+        assert g.lands.realm.casino.signs.len() == 1 && g.lands.realm.casino.signs[0].jackpot
+        for _i in 0..6 { g.tick() }
+        assert g.lands.onlookers.len() == 2 && g.lands.onlookers[0].told.len() == 2 && g.lands.onlookers[0].jackpot == 500
+        let told = g.lands.onlookers[0].told.clone()
+        for _i in 0..10 { g.tick() }
+        assert g.lands.onlookers[0].told == told
+        // A pull is news, and what the player sees ends at what the table says.
+        g.trade.give(1, ic_market.Gift { item: "casino_chip_5", count: 4, piece: ic_market.Piece {} })
+        assert g.use_block(slot)
+        for _i in 0..6 { g.tick() }
+        assert g.lands.onlookers[0].told != told
+        let v = CasinoView.new()
+        rt_look(g, mut v, 10.0)
+        assert v.list.len() == 1 && v.jackpot == g.lands.realm.casino.jackpot
+        let stage = ic_scene.Stage.new()
+        v.props(mut stage, 0, (3.5, 66.0, 2.5), 20.0)
+        // The machine, three reels and the lever.
+        assert stage.len() == 5
+        for i in 0..3u64 {
+            let p = stage.at(1 + i, 20.0)
+            assert p.model == ic_scene.model_key("casino_reel") && std.f64.abs(p.pitch - v.list[0].seen.v[i].to_f64() / -6.0) < 0.001
+        }
+        // From afar only the machine itself, and nothing in another world.
+        stage.clear_own()
+        v.props(mut stage, 0, (63.5, 66.0, 2.5), 20.0)
+        assert stage.len() == 1
+        stage.clear_own()
+        v.props(mut stage, 1, (3.5, 66.0, 2.5), 20.0)
+        assert stage.len() == 0
+        // Signs are saved; one taken away by a command goes by itself where land is loaded.
+        let again = Game.new()
+        assert (try realm_load(mut again, g.lands.realm.save())) is .Ok(_)
+        assert again.lands.realm.casino.signs == g.lands.realm.casino.signs
+        ic_host.set_block(0, 6, 65, 4, 0)
+        for _i in 0..6 { g.tick() }
+        assert g.lands.realm.casino.signs.len() == 1
+        let _ = g.break_block(slot)
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        for _i in 0..12 { g.tick() }
+        assert g.lands.realm.casino.signs.len() == 0 && g.lands.realm.casino.places.len() == 0 && g.lands.onlookers[0].told.len() == 0
+    }
+}
+
+test "what a game's pixels are in the world, whichever way it looks" {
+    // Local x runs along the cells of a game and z towards the player, as ic_realm.game_kind_cell has it.
+    let faces: [str; 4] = ["south", "west", "north", "east"]
+    for f in faces {
+        let s = ic_realm.see_sign(ic_realm.CasinoSign { jackpot: false, dim: 0, x: 10, y: 64, z: 20, face: ic_realm.face_number(f) })
+        let p = pixels_of(s)
+        let (cx, cy, cz) = ic_realm.game_kind_cell("roulette", f, 3, 0, 1, 10, 64, 20)
+        let (x, y, z) = p.at(56.0, 0.0, 24.0)
+        assert std.f64.abs(x - cx.to_f64() - 0.5) < 0.001 && std.f64.abs(y - cy.to_f64()) < 0.001 && std.f64.abs(z - cz.to_f64() - 0.5) < 0.001
+    }
+}

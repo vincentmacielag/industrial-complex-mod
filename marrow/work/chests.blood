@@ -1,0 +1,143 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Chests, barrels and other blocks with an inventory that are not ours. The host opens the ones that something wants this
+// tick; while machines, belts and arms move things they stand among our own stores; then the host carries out what changed.
+
+pub struct Chest {
+    pub dim: i32,
+    /// The block the game keeps it under; both halves of a double chest have the same.
+    pub at: Pos,
+    /// Where it was asked for.
+    pub cells: Vec<Pos>,
+    pub name: str,
+    /// Its slots as they are now, without those that hold something we do not know.
+    pub items: Vec<Stack>,
+    /// The same when it was opened.
+    pub was: Vec<Stack>
+}
+
+/// What came in (more than 0) or went out since it was opened, of each kind of stack.
+pub fn Chest.changes(c: Chest) -> Vec<(Stack, i64)> {
+    let out: Vec<(Stack, i64)> = []
+    tally(mut out, c.items, 1)
+    tally(mut out, c.was, -1)
+    out
+}
+
+fn tally(mut out: Vec<(Stack, i64)>, stacks: Vec<Stack>, sign: i64) {
+    for s in stacks {
+        if s.is_empty() { continue }
+        let k: u64 = 0
+        while k < out.len() && !out[k].0.same(s) { k += 1 }
+        if k == out.len() { out.push((s.with_count(1), 0)) }
+        out[k] = (out[k].0, out[k].1 + sign * s.count.to_i64())
+    }
+}
+
+/// Places where machines with a feeder, belts and arms want to take or put something in the coming tick and nothing of ours
+/// stands. The phases are those of `feed_machine`, `tick_belt_at` and `tick_arm_at`; machines open them as `opens` says,
+/// or in their next turn after `placed_at`.
+pub fn Work.chests_due(mut w: Work, near: (i32, Pos) -> bool) -> Vec<(i32, Pos)> {
+    let out: Vec<(i32, Pos)> = []
+    w.know_rounds()
+    let asked = std.mem.replace(mut w.asked, Set.new())
+    asked.clear()
+    let turn = w.time % 20
+    for i in 0..w.rounds.len() {
+        let r = w.rounds[i]
+        if turn != r.feeds_at || !w.opens(i) || !near(r.dim, r.pos) || !feeds_itself(w.t, w.machines[i]) { continue }
+        w.know_beside(i)
+        // until `feed_machine` finds one
+        w.with_chest[i] = false
+        for p in w.free_beside[i] { if asked.insert(cell_key(r.dim, p)) { out.push((r.dim, p)) } }
+    }
+    for b in w.belts {
+        let t = w.time + block_hash(b.at.pos)
+        let gives = t % 4 == 0 && b.items.len() > 0 && b.items[0].at >= 0.9
+        if !gives && t % 6 != 0 || !near(b.at.dim, b.at.pos) { continue }
+        if gives { w.want_chest(mut asked, mut out, b.at.dim, beyond(b.at.pos, b.at.face, if b.slope == SLOPE_UP { 1 } else { 0 })) }
+        if t % 6 == 0 { w.want_chest(mut asked, mut out, b.at.dim, beyond(b.at.pos, face_opposite(b.at.face), 0)) }
+    }
+    for a in w.arms {
+        let moves = if a.t < 0 { a.wait <= 1 } else { a.t + 1 == ARM_GRAB || a.t + 1 == ARM_PLACE }
+        if !moves || !near(a.at.dim, a.at.pos) { continue }
+        for end in [a.src, a.tgt] { if end is .Some(p) { w.want_chest(mut asked, mut out, a.at.dim, p) } }
+    }
+    w.asked = move asked
+    out
+}
+
+/// Each slot of a chest is a question to the game. So a machine looks every four seconds, and in between only where it had a
+/// chest last time and has parts to hand over or misses a good enough insert or stock.
+fn Work.opens(w: Work, i: u64) -> bool {
+    if (w.time / 20) % 4 == w.rounds[i].asks_at { return true }
+    if !w.with_chest[i] { return false }
+    for s in 10..16 { if !w.machines[i].slots[s].is_empty() { return true } }
+    let job = w.machines[i].job_of(w.t)
+    if job == u32.MAX || w.machines[i].moved(w.t) { return false }
+    let sets = w.sets_kept(i)
+    !w.machines[i].cuts(w.t) || w.t.jobs[job.to_u64()].inputs.any({ n => count_input(w.t, w.machines[i], n) < n.count * sets })
+}
+
+/// A player put a block there: a machine beside it looks whether it is a chest.
+pub fn Work.placed_at(mut w: Work, dim: i32, at: Pos) {
+    for d in TOUCHING {
+        if w.cell_at(dim, at.offset(d.x, d.y, d.z)) is .Some(c) && c.role == .Machine && c.idx < w.with_chest.len() { w.with_chest[c.idx] = true }
+    }
+}
+
+fn Work.know_beside(mut w: Work, i: u64) {
+    if !w.free_beside[i].is_empty() { return }
+    let r = w.rounds[i]
+    w.free_beside[i] = neighbors(w.t.machines[w.machines[i].kind.to_u64()], r.pos, w.machines[i].face).filter { p =>
+        match w.cell_at(r.dim, p) { .Some(c) => w.chest_of(c) is .Some(_), .None => true }
+    }
+}
+
+fn Work.want_chest(w: Work, mut asked: Set<CellKey>, mut out: Vec<(i32, Pos)>, dim: i32, p: Pos) {
+    if w.cell_at(dim, p) is .None && asked.insert(cell_key(dim, p)) { out.push((dim, p)) }
+}
+
+/// Stands the opened chests among our stores. Nothing may be put down or taken away before `take_back`.
+pub fn Work.lend(mut w: Work) {
+    for n in 0..w.chests.len() {
+        let c = Cell { role: .Store, idx: w.containers.len() }
+        let dim = w.chests[n].dim
+        let items = w.chests[n].items.clone()
+        let bin = Bin.new(Place { kind: 0, pos: w.chests[n].cells[0], face: 0, dim: dim }, 0)
+        bin.items = items
+        w.containers.push(bin)
+        for p in w.chests[n].cells.clone() { w.cells.insert(cell_key(dim, p), c) }
+    }
+    w.lent = w.chests.len()
+}
+
+pub fn Work.take_back(mut w: Work) {
+    while w.lent > 0 {
+        w.lent -= 1
+        let n = w.lent
+        let last = w.containers.len() - 1
+        w.chests[n].items = w.containers[last].items.clone()
+        let _ = w.containers.try_remove(last)
+        for p in w.chests[n].cells.clone() { let _ = w.cells.remove(cell_key(w.chests[n].dim, p)) }
+    }
+}
+
+/// Which of the lent chests this is.
+fn Work.chest_of(w: Work, c: Cell) -> Option<u64> {
+    let own = w.containers.len() - w.lent
+    if c.role == .Store && c.idx >= own { .Some(c.idx - own) } else { .None }
+}
+
+/// The lent chests that stand against machine `i`.
+fn Work.chests_beside(mut w: Work, i: u64) -> Vec<Cell> {
+    if w.lent == 0 { return [] }
+    w.know_beside(i)
+    let out: Vec<Cell> = []
+    for p in w.free_beside[i] {
+        if w.cell_at(w.rounds[i].dim, p) is .Some(c) && w.chest_of(c) is .Some(_) && !out.contains(c) { out.push(c) }
+    }
+    // in the order they were opened in
+    out.sort_by({ a, b => a.idx.cmp(b.idx) })
+    out
+}

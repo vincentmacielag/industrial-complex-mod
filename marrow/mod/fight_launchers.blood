@@ -1,0 +1,217 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The missile truck and what is fired at far or flying targets. The truck itself is a machine of the work area;
+// what it is loaded with and does is kept here.
+
+const VIEW_LAUNCHER: u32 = 2
+const LAUNCH_TARGET: u32 = 17
+const LAUNCH_FIRE: u32 = 18
+const SIGHT_FAR: f64 = 320.0
+const KEY_MARK_X: str = "indcomplex:mark_x"
+const KEY_MARK_Y: str = "indcomplex:mark_y"
+const KEY_MARK_Z: str = "indcomplex:mark_z"
+/// Switches of the truck's model, in the byte for damage: the missile lies on it, and it stands up.
+const TRUCK_LOADED: u32 = 4u32 << 16
+const TRUCK_RAISED: u32 = 8u32 << 16
+
+fn launcher_at(c: Combat, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let at = ic_fight.Spot { dim: dim, x: x, y: y, z: z }
+    for i in 0..c.launchers.len() { if c.launchers[i].at == at { return .Some(i) } }
+    .None
+}
+
+/// A player uses the truck: a designator hands over its target, everything else opens the screen.
+fn launcher_use(mut g: Game, player: u32, whole: ic_work.Place) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let dim = whole.dim
+    let (x, y, z) = (whole.pos.x.to_i32(), whole.pos.y.to_i32(), whole.pos.z.to_i32())
+    let found = launcher_at(g.combat, dim, x, y, z)
+    if found is .None {
+        g.combat.launchers.push(ic_fight.Launcher.new(ic_fight.Spot { dim: dim, x: x, y: y, z: z }, whole.face))
+        found = .Some(g.combat.launchers.len() - 1)
+    }
+    let .Some(i) = found else { return .None }
+    let .Some(a) = ic_host.aim(player) else { return .None }
+    let st = ic_host.player_stack_get(player, a.slot)
+    if st.count > 0 && is_item(st.bits, item_hash("target_designator")) {
+        let mark = ic_host.item_word(st.meta, KEY_MARK_X)
+        let other = ic_host.item_word(st.meta, KEY_MARK_Z)
+        if mark is .Some(tx) && other is .Some(tz) {
+            g.combat.launchers[i].tx = tx
+            g.combat.launchers[i].tz = tz
+            g.combat.launchers[i].aimed = true
+            ic_host.say_bar(player, "Launcher target set: X $tx  Z $tz")
+        } else { ic_host.say_bar(player, "Designator has no target. Right-click a far block first.") }
+        return .None
+    }
+    .Some(View { area: .Fight, kind: VIEW_LAUNCHER, dim: dim, x: x, y: y, z: z })
+}
+
+/// A right click with the designator: what the player looks at is remembered on it.
+fn mark_target(player: u32, a: ic_host.Aim, st: ic_host.StackInfo, look: ic_fight.Vec3) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some((at, face)) = ic_host.block_ray(a.dim, a.eye, at3(look), SIGHT_FAR) else {
+        ic_host.say_bar(player, "No block in range (320 blocks)")
+        return
+    }
+    let x = ic_fight.floor_i64(at[0] - face[0] * 0.01).to_i32()
+    let y = ic_fight.floor_i64(at[1] - face[1] * 0.01).to_i32()
+    let z = ic_fight.floor_i64(at[2] - face[2] * 0.01).to_i32()
+    if !ic_host.set_item_words(player, a.slot, st, [(KEY_MARK_X, x), (KEY_MARK_Y, y), (KEY_MARK_Z, z)]) { return }
+    ic_host.say_bar(player, "Target marked: X $x  Z $z  (Y $y)")
+}
+
+fn launcher_page(c: Combat, v: View) -> Option<ic_ui.Page> {
+    let .Some(i) = launcher_at(c, v.dim, v.x, v.y, v.z) else { return .None }
+    let l = c.launchers[i]
+    let p = ic_ui.Page.new("Missile Launcher")
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.row("Status", match l.phase { ic_fight.LAUNCH_AIMING => "Aiming", ic_fight.LAUNCH_LOCKED => "Locked", ic_fight.LAUNCH_COOLDOWN => "Reloading", _ => if l.loaded { "Ready" } else { "No missile" } },
+        if l.phase == ic_fight.LAUNCH_IDLE && l.loaded { .Good } else { .Warn })
+    p.grid("tactical missile", 0, 1, [ic_ui.Stack { item: if l.loaded { item_hash("tactical_missile") } else { 0 }, count: if l.loaded { 1 } else { 0 } }])
+    p.widgets.push(.Inventory)
+    p.widgets.push(.Next)
+    p.heading("Target")
+    if l.aimed {
+        let d = l.distance()
+        p.row("X / Z", "${l.tx} / ${l.tz}", .Plain)
+        p.row("Distance", "${(d + 0.5).to_i64()} m of 40 - 600", if d >= ic_fight.LAUNCHER_NEAR && d <= ic_fight.LAUNCHER_FAR { .Good } else { .Bad })
+    } else { p.text("No target set.", .Muted) }
+    p.field(LAUNCH_TARGET, 0, "X Z", if l.aimed { "${l.tx} ${l.tz}" } else { "" }, 18)
+    p.button(LAUNCH_TARGET, 0, 0, "Set target")
+    p.button_ask(LAUNCH_FIRE, 0, 0, "FIRE", "")
+    p.text("Or mark a far block with a Target Designator and use it on the truck.", .Muted)
+    p.widgets.push(.End)
+    .Some(p)
+}
+
+/// Two whole numbers with anything between them.
+fn two_numbers(s: str) -> Option<(i32, i32)> {
+    let out: [i64; 2] = [0; 2]
+    let n = 0u64
+    let i = 0u64
+    while i < s.len() && n < 2 {
+        let c = s.byte(i)
+        if c < 48 || c > 57 {
+            i += 1
+            continue
+        }
+        let below = i > 0 && s.byte(i - 1) == 45
+        let v = 0i64
+        while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 {
+            v = std.num.min(v * 10 + (s.byte(i) - 48).to_i64(), 30_000_000i64)
+            i += 1
+        }
+        out[n] = if below { -v } else { v }
+        n += 1
+    }
+    if n == 2 { .Some((out[0].to_i32(), out[1].to_i32())) } else { .None }
+}
+
+fn launcher_act(mut c: Combat, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead } {
+    let .Some(i) = launcher_at(c, v.dim, v.x, v.y, v.z) else { return "" }
+    if act.verb == LAUNCH_TARGET {
+        let .Some((x, z)) = two_numbers(act.text) else { return "Write the target as X Z, for example 120 -340" }
+        c.launchers[i].tx = x
+        c.launchers[i].tz = z
+        c.launchers[i].aimed = true
+        return ""
+    }
+    if act.verb == LAUNCH_FIRE { c.launchers[i].request(player.to_u64()) } else { "" }
+}
+
+/// The ground under the sky there, 64 where nobody has loaded it.
+fn land_height(dim: i32, x: i32, z: i32) -> f64 needs { marrow.WorldRead } {
+    if !ic_host.loaded(dim, x.to_f64(), z.to_f64()) { return 64.0 }
+    match ic_host.block_ray(dim, [x.to_f64() + 0.5, 319.0, z.to_f64() + 0.5], [0.0, -1.0, 0.0], 384.0) { .Some((at, _face)) => at[1], .None => 64.0 }
+}
+
+fn launchers_tick(mut g: Game, who: Crowd, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let i = 0u64
+    while i < g.combat.launchers.len() {
+        let l = g.combat.launchers[i].clone()
+        let at = l.at
+        let place = ic_work.Pos.new(at.x.to_i64(), at.y.to_i64(), at.z.to_i64())
+        // The work area takes the truck apart; what lay on it falls out here.
+        let whole = ic_work.Place { kind: 0, pos: place, face: l.face, dim: at.dim }
+        if g.work.cell_at(at.dim, place) is .None {
+            if l.loaded { ic_host.drop_item(at.dim, at.x, at.y, at.z, item_hash("tactical_missile"), 1) }
+            g.scene.remove(work_prop_id(whole))
+            let _ = g.combat.launchers.swap_remove(i) ?? return
+            continue
+        }
+        i += 1
+        if !spot_loaded(at) { continue }
+        if l.step() is .Some(from) {
+            g.combat.launch_tactical(at.dim, l.shooter.to_u32(), from, ic_fight.vec3(l.tx.to_f64() + 0.5, land_height(at.dim, l.tx, l.tz), l.tz.to_f64() + 0.5))
+            ic_host.sound(ic_host.hash_of("indcomplex:missile_launch"), at.dim, at3(from), 14.0, 0.8, .Ambient)
+            tell_near(who, players, at.dim, [from.x, from.y - 5.6, from.z], 0, .Blast { id: 0, power: 1.0, x: from.x, y: from.y - 5.6, z: from.z })
+        }
+        // The machine's own prop, drawn as the truck that moves.
+        g.scene.put(work_prop_id(whole), ic_scene.Prop { model: ic_scene.model_key("missile_truck"),
+            flags: (if l.loaded { TRUCK_LOADED } else { 0 }) | (if l.elev > 6.0 { TRUCK_RAISED } else { 0 }) | (if l.flash > 0 { ic_mesh.MF_REVERSE } else { 0 }),
+            dim: at.dim, x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5, yaw: l.face.to_f64() / 4.0,
+            aim_yaw: (l.yaw.to_f64() - l.face.to_f64() * 90.0) / 360.0, aim_pitch: l.elev.to_f64() / 360.0, far: 160.0 })
+        g.combat.launchers[i - 1] = l
+    }
+    // Missiles on their way are props too: their curve is known to the server only.
+    while g.combat.landed.len() > 0 { g.scene.remove(missile_prop(g.combat.landed.pop() ?? return)) }
+    for p in g.combat.rules.projectiles {
+        if p.kind != ic_fight.PROJ_TACTICAL { continue }
+        let flat = ic_core.hypot(p.vx, p.vz)
+        g.scene.put(missile_prop(p.id), ic_scene.Prop { model: ic_scene.model_key("tactical_missile"), flags: ic_mesh.MF_ENGINE, dim: p.dim.to_i32(), x: p.x, y: p.y, z: p.z,
+            yaw: std.f64.atan2(-p.vx, p.vz) / 6.283185307179586, pitch: -std.f64.atan2(p.vy, flat) / 6.283185307179586, far: 330.0 })
+    }
+}
+
+/// The first bit keeps them apart from the drones, which are numbered as well.
+fn missile_prop(id: u64) -> u64 { ic_scene.prop_id(Area.Fight.number(), 1u64 << 55 | id & 0xFFFF_FFFF) }
+
+fn Combat.launch_tactical(mut c: Combat, dim: i32, owner: u32, from: ic_fight.Vec3, to: ic_fight.Vec3) {
+    let p = ic_fight.Projectile.new_projectile(ic_fight.PROJ_TACTICAL, dim.to_u32(), c.rules.next_projectile)
+    c.rules.next_projectile += 1
+    p.tactical_launch(from, to, owner.to_u64(), c.rules.t.rules)
+    p.vy = 1.0
+    c.rules.projectiles.push(p)
+}
+
+// ---- shoulder-fired missiles ----
+
+/// An aircraft in the air that a seeker can lock on to. The area with the vehicles fills the list each tick, and
+/// hears of hits through `Combat.shot_down`. `class` is what sentries take it for, `Other` when they leave it alone.
+@derive(Copy)
+pub struct Aircraft { pub id: u64, pub dim: i32, pub min: [f64; 3], pub max: [f64; 3], pub pilot: u32, pub class: ic_fight.TargetClass = .Other }
+
+/// Every second tick for whoever holds the launcher: the tone rises until the lock is there.
+fn Combat.seek(mut c: Combat, now: u64, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if now % 2 != 0 || (c.aircraft.is_empty() && c.seekers.is_empty()) { return }
+    for player in players {
+        let st = ic_host.player_stack_get(player, ic_host.selected_slot(player))
+        let holds = st.count > 0 && is_item(st.bits, item_hash("manpads"))
+        if !holds && !c.seekers.contains(player) { continue }
+        let .Some(a) = ic_host.aim(player) else { continue }
+        let me = player.to_u64()
+        let ready = a.alive && holds && c.rules.players[c.rules.player_slot(me)].sam_cd_until <= now.to_i64()
+        let targets: Vec<ic_fight.SamTarget> = []
+        let own = 0u64
+        if ready { for f in c.aircraft {
+            if f.pilot == player { own = f.id }
+            if f.dim == a.dim { targets.push(ic_fight.SamTarget { id: f.id, min_x: f.min[0], min_y: f.min[1], min_z: f.min[2], max_x: f.max[0], max_y: f.max[1], max_z: f.max[2], aircraft: true }) }
+        } }
+        let r = c.rules.sam_lock_step(me, v3(a.eye), ic_fight.view_vector(c.rules.t.mth, a.pitch, a.yaw), own, targets, { p, q => clip_blocks(a.dim, p, q) })
+        let shown = c.seekers.contains(player)
+        if r.lock_present {
+            if !shown { c.seekers.push(player) }
+            for f in c.aircraft {
+                if f.id == r.lock_target { tell_news(player, .Seek { ticks: r.lock_ticks.to_u8() + 1, wide: (f.max[0] - f.min[0]).to_f32(), x: (f.min[0] + f.max[0]) / 2.0, y: (f.min[1] + f.max[1]) / 2.0, z: (f.min[2] + f.max[2]) / 2.0 }) }
+            }
+            if now % 6 == 0 { ic_host.sound(ic_host.hash_of("minecraft:block.note_block.pling"), a.dim, a.eye, 0.5, if r.locked { 1.9 } else { 0.7 + r.lock_ticks.to_f32() * 0.02 }) }
+        } else if shown {
+            c.seekers.retain({ s => s != player })
+            tell_news(player, .Seek { ticks: 0, wide: 0.0, x: 0.0, y: 0.0, z: 0.0 })
+        }
+    }
+}
+
+fn aircraft_body(f: Aircraft) -> ic_fight.ProjEntity {
+    ic_fight.ProjEntity { id: f.id, alive: true, pickable: true, vehicle: true, sam_missile: false, min_x: f.min[0], min_y: f.min[1], min_z: f.min[2], max_x: f.max[0], max_y: f.max[1], max_z: f.max[2],
+        x: (f.min[0] + f.max[0]) / 2.0, y: f.min[1], z: (f.min[2] + f.max[2]) / 2.0, bb_height: f.max[1] - f.min[1] }
+}

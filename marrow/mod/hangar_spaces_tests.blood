@@ -1,0 +1,102 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+test "a cargo plane needs a hangar: rented from the desk it can be bought, unpaid it stays on the ground, and an owned lot counts too" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = dt_game()
+        // The airports are open or closed as the map has them.
+        g.realty.places = mpt_places()
+        wt_ticks(mut g, 60)
+        // Six big airports of the first nations, and those of the new areas.
+        let fields = hangar_fields(g)
+        for n in ["ostrand", "valemont", "ironhaven", "kaldera", "sunreach", "tarnfell"] { assert fields.any({ f => f.id == "${n}_intl" }) }
+        assert fields.count({ f => f.id.ends_with("_intl") }) == 6 && fields.count({ f => f.id.ends_with("_air") }) == fields.len() - 6
+        let key = g.trade.account(1)
+        let me = ic_sea.player_account(key)
+        g.trade.market.add_personal(key, 30_000_000, "test", 0)
+        let (prop, jet) = (ic_sea.ride_named("turboprop") ?? 0, ic_sea.ride_named("jet") ?? 0)
+
+        assert g.open(1, View { area: .Sea, kind: COMPANY_VIEW, anchored: false })
+        dt_tab(mut g, "Buy")
+        let had = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_sea.DO_BUY, jet.to_i64(), 0, "") == "No free hangar space for that aircraft (needs 2). Press Hangars on the Buy tab and rent or buy one at a major airport."
+        assert tt_money(g, 1) == had && g.waters.company.vehicles.is_empty()
+        let _ = tt_click(mut g, 1, ic_sea.DO_HANGARS, 0, 0, "")
+        assert gt_seen(g, 1).title == "Hangars"
+        // One west or north of the middle, and open.
+        let .Some(f) = fields.find_index({ f => f.open && (f.x < 0 || f.z < 0) }) else { assert false; return }
+        assert tt_click(mut g, 1, ic_build.HANGAR_RENT, 0, f.to_i64(), "") == "Small hangar rented at ${fields[f].name} for $$14,000 a game day. Today is paid."
+        assert tt_money(g, 1) == had - 14_000 && g.estate.hangars.held(me, fields[f].id) == 2
+
+        assert g.open(1, View { area: .Sea, kind: COMPANY_VIEW, anchored: false })
+        dt_tab(mut g, "Buy")
+        assert tt_click(mut g, 1, ic_sea.DO_BUY, prop.to_i64(), 0, "").ends_with("It stands at ${fields[f].name}.")
+        assert tt_click(mut g, 1, ic_sea.DO_BUY, jet.to_i64(), 0, "").starts_with("No free hangar space")
+        assert g.waters.company.vehicles.len() == 1 && g.waters.company.name(g.waters.company.vehicles[0].place) == fields[f].name
+        assert g.waters.company.hire(g.trade.market, me, key, "pilot").ok && g.waters.company.cannot(0, false) == ""
+
+        // Two days go by and there is no money for them.
+        let rest = tt_money(g, 1)
+        g.trade.market.add_personal(key, -rest, "test", 0)
+        g.trade.market.now += 2 * DAY
+        hangars_tick(mut g)
+        assert g.waters.company.cannot(0, false) == "Hangar rent unpaid ($$28,000): pay it to fly."
+        assert (try estate_load(mut g, estate_save(g))) is .Ok(_)
+        assert g.estate.hangars.all.len() == 1 && g.estate.hangars.all[0].owed == 2 && g.estate.hangars.parked.len() == 1
+        // Rent is only collected when a new day begins, then for all three.
+        g.trade.market.add_personal(key, 100_000, "test", 0)
+        hangars_tick(mut g)
+        assert g.waters.company.cannot(0, false) == "Hangar rent unpaid ($$28,000): pay it to fly." && tt_money(g, 1) == 100_000
+        g.trade.market.now += DAY
+        hangars_tick(mut g)
+        assert g.waters.company.cannot(0, false) == "" && tt_money(g, 1) == 58_000
+
+        // With a plane in it nobody gives it back. An airport lot with a hangar has two spaces of its own.
+        let id = g.estate.hangars.all[0].id
+        let give = ic_ui.Action { screen: 1, verb: ic_build.HANGAR_GIVE, a: id, b: 0, text: "" }
+        assert hangar_act(mut g, 1, give).starts_with("Aircraft stand in it")
+        assert tight_hangars(g, me).any({ t => t.0 == jet })
+        let area = g.realty.land.lots[0].area.clone()
+        g.realty.land.lots[0].key = "${fields[f].id}_hangar1"
+        g.realty.land.lots[0].kind = "hangar"
+        let _ = g.realty.land.sign(who_is(g, 1, key), .Lot { key: "${fields[f].id}_hangar1" }, area, 700)
+        assert tight_hangars(g, me).is_empty()
+    }
+}
+
+test "a plane built on a site goes from its chest into the fleet and its hangar, and stays there without one" {
+    let sim = pt_world()
+    defer marrow.sim_close(move sim)
+    pt_chest(sim, NEAR_CHEST_X)
+    pt_chest(sim, FAR_CHEST_X)
+    provide { std.sys.SystemFs, marrow.SimHost(sim) } {
+        let g = dt_game()
+        for _i in 0..45 { g.tick() }
+        let key = g.trade.account(1)
+        let me = ic_sea.player_account(key)
+        g.trade.market.deposit(key, 5_000_000, "test", 0, "")
+        let _ = g.realty.land.sign(who_is(g, 1, key), .Parcel { size: .S, nation: "" }, ic_site.Area { x0: -32, z0: -32, x1: 63, z1: 63 }, 1000)
+        let _ = g.open(1, estate_view(0))
+        assert tt_click(mut g, 1, ic_build.SITE_PLANE, 0, 0, "").starts_with("No finished cargo aircraft found.")
+        assert pt_put(g, NEAR_CHEST_X, "transport_aircraft", 1) == 1
+        assert tt_click(mut g, 1, ic_build.SITE_PLANE, 0, 0, "").starts_with("No free hangar space for that aircraft (needs 1)")
+        assert pt_count(g, NEAR_CHEST_X, "transport_aircraft") == 1 && g.waters.company.vehicles.is_empty()
+        let field = hangar_fields(g)[0]
+        assert g.estate.hangars.take(me, field, 1, false, 0, { _, _ => "" }).starts_with("Medium hangar bought at")
+        assert tt_click(mut g, 1, ic_build.SITE_PLANE, 0, 0, "").starts_with("Turboprop freighter registered (fit-out $$1,200,000).")
+        assert pt_count(g, NEAR_CHEST_X, "transport_aircraft") == 0 && g.waters.company.vehicles.len() == 1 && g.estate.hangars.parked.len() == 1
+
+        // On a friend's land, with one plane in the building of a company this player is not in, it is the other that goes.
+        g.realty.land.deeds[0].owner = ic_site.Person { key: 77, name: "Ann" }
+        g.realty.land.deeds[0].partners.push(ic_site.Person { key: key, name: "Bob" })
+        g.build.firms.jobs.push(es_hall(6, ic_site.Area { x0: -10, z0: -8, x1: 0, z1: 8 }))
+        g.realty.land.firms.insert("acme", "Acme")
+        g.estate.book.sites[0].tenants.push(ic_build.Tenant { job: 6, company: "acme" })
+        assert pt_put(g, NEAR_CHEST_X, "transport_aircraft", 1) == 1
+        assert tt_click(mut g, 1, ic_build.SITE_PLANE, 0, 0, "").starts_with("No finished cargo aircraft found.")
+        assert pt_put(g, FAR_CHEST_X, "transport_aircraft", 1) == 1
+        assert tt_click(mut g, 1, ic_build.SITE_PLANE, 0, 0, "").starts_with("Turboprop freighter registered")
+        assert pt_count(g, NEAR_CHEST_X, "transport_aircraft") == 1 && pt_count(g, FAR_CHEST_X, "transport_aircraft") == 0 && g.waters.company.vehicles.len() == 2
+    }
+}

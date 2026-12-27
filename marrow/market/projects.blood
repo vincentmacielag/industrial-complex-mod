@@ -1,0 +1,289 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Big projects: a shop builds a power grid, a station's ground segment and a moon base on open land, in four stages. Goods
+// are brought to them; finished, they pay everybody who brought some. The game looks at the ground and puts the blocks down.
+
+pub const DO_BIG_START: u32 = 102
+const DO_BIG_GIVE: u32 = 103
+pub const DO_BIG_CANCEL: u32 = 104
+const DO_BIG_HELPER: u32 = 105
+pub const BIG_NAMES: [str; 3] = ["Power Grid", "Station", "Moon Base"]
+pub const BIG_STATION: u64 = 1
+pub const BIG_MOON: u64 = 2
+pub const BIG_STAGES: i64 = 4
+/// This much ground around a site has to be free of other people's land.
+pub const BIG_APART: i64 = 16
+const BIG_PERMIT: [i64; 3] = [5000, 25000, 50000]
+const BIG_LEVEL: [i64; 3] = [2, 4, 5]
+/// Satellites launched, or cargo landed at the moon base, that the last stage asks for instead of goods.
+const BIG_EVENTS: [i64; 3] = [0, 3, 3]
+priv const STAGE_NAMES: [[str; 4]; 3] = [["Control house", "Transmission towers", "Transformer yard", "Commissioning"],
+    ["Control building", "Tracking dishes", "Propellant farm", "Crew launches"], ["Program center", "Cargo yard", "Habitat hall", "Moon cargo"]]
+priv const STAGE_NEEDS: [[str; 4]; 3] = [
+    ["steel_plate 128,structural_gusset 48,minecraft:gray_concrete 256", "tower_section_m 8,welded_frame 16,aluminum_plate 96",
+        "transformer_m 4,switchgear_m 4,control_cabinet 4,wiring_harness 48", "circuit_board 64,battery_bank 6,cooling_pump_m 4"],
+    ["steel_plate 128,control_cabinet 6,circuit_board 96", "pressure_vessel 8,titanium_plate 64,solar_panel_frame 24,solar_cell 96",
+        "fuel_tank 6,avionics_bay 6,heat_shield_panel 24", ""],
+    ["steel_plate 128,circuit_board 96,control_cabinet 6", "lunar_builder_robot 3,titanium_plate 64,solar_panel_frame 24", "hab_kit 2,power_kit 2,greenhouse_kit 1", ""]]
+
+/// What one player brought, in dollars. Shares of the income go by it.
+@derive(bind.Pack)
+pub struct Brought { pub u: u64, pub worth: i64 }
+
+/// A block in the world.
+@derive(Copy, bind.Pack)
+pub struct Plot { pub x: i64, pub y: i64, pub z: i64 }
+
+/// `x`, `y`, `z` is the low corner of the site and its ground course; the board stands at `board`.
+@derive(bind.Pack)
+pub struct Big {
+    pub id: u64, pub kind: u64, pub owner: u64
+    pub x: i64, pub y: i64, pub z: i64
+    pub board: Plot
+    pub value: i64
+    /// Stages done, and how many of the plans 0 to `stage` the builders have finished.
+    pub stage: i64 = 0
+    pub built: i64 = 0
+    /// Delivered for this stage, in the order of its needs.
+    pub have: Vec<i64> = [0, 0, 0, 0]
+    pub events: i64 = 0
+    pub brought: Vec<Brought> = []
+    pub helpers: Vec<u64> = []
+    /// Ticks somebody who built it has played since it last paid.
+    pub clock: i64 = 0
+}
+
+priv fn stage_needs(kind: u64, stage: i64) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    if stage >= BIG_STAGES || STAGE_NEEDS[kind][stage.to_u64()] == "" { return out }
+    for part in STAGE_NEEDS[kind][stage.to_u64()].split(",") {
+        let two = part.split(" ")
+        out.push((two[0].clone(), std.num.parse_i64(two[1]) ?? 1))
+    }
+    out
+}
+
+/// The permit and all goods. Bought concrete has no price of ours and adds nothing.
+priv fn big_value(market: Market, kind: u64) -> i64 {
+    let sum = BIG_PERMIT[kind]
+    for stage in 0..BIG_STAGES { for need in stage_needs(kind, stage) { if !need.0.starts_with("minecraft:") { sum += market.base(need.0) * need.1 } } }
+    sum
+}
+
+pub fn Big.done(big: Big) -> bool { big.stage >= BIG_STAGES }
+
+/// The site as its low and its high corner.
+pub fn Big.area(big: Big) -> (i64, i64, i64, i64) { (big.x, big.z, big.x + SITE_SIZE[big.kind].0 - 1, big.z + SITE_SIZE[big.kind].1 - 1) }
+
+/// Per 20 minutes of play.
+priv fn big_income(big: Big) -> i64 { jround(big.value.to_f64() * 0.01) }
+
+priv fn big_member(market: Market, big: Big, player: u64) -> bool { big.owner == player || big.helpers.contains(player) || market.together(big.owner, player) }
+
+pub fn Market.big_at(market: Market, id: u64) -> Option<u64> {
+    for i in 0..market.bigs.len() { if market.bigs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The one project of a kind that the player's shop has.
+priv fn big_of(market: Market, player: u64, kind: u64) -> Option<u64> {
+    for i in 0..market.bigs.len() { if market.bigs[i].kind == kind && big_member(market, market.bigs[i], player) { return .Some(i) } }
+    .None
+}
+
+priv fn big_done(market: Market, player: u64, kind: u64) -> bool { match big_of(market, player, kind) { .Some(i) => market.bigs[i].done(), .None => false } }
+
+/// Is this ground, or any of the ground up to x1, z1, part of a site? Nobody digs, builds or buys land there.
+pub fn Market.on_big_site(market: Market, x0: i64, z0: i64, x1: i64, z1: i64) -> bool {
+    for big in market.bigs {
+        let a = big.area()
+        if a.0 <= x1 && a.2 >= x0 && a.1 <= z1 && a.3 >= z0 { return true }
+    }
+    false
+}
+
+/// Why the player's shop may not start this project, or "".
+pub fn Market.big_refusal(market: Market, player: u64, kind: u64) -> str {
+    if kind >= BIG_NAMES.len() { return "No such project." }
+    if big_of(market, player, kind).is_some() { return "Your shop already has one." }
+    for k in 0..BIG_NAMES.len() { if big_of(market, player, k).is_some() && !big_done(market, player, k) { return "Finish your ${BIG_NAMES[k]} first." } }
+    if market.level(player) < BIG_LEVEL[kind] { return "Needs company level ${BIG_LEVEL[kind]} (${LEVEL_NAMES[BIG_LEVEL[kind].to_u64()]})." }
+    if kind == BIG_MOON && !big_done(market, player, BIG_STATION) { return "Finish your Station first." }
+    if market.personal_balance(player) < BIG_PERMIT[kind] { return "The permit costs ${ic_core.money(BIG_PERMIT[kind])} of your own money." }
+    ""
+}
+
+/// The low corner of a site that begins two blocks before somebody at x, z who faces `way`: 0 south, 1 west, 2 north, 3 east.
+pub fn big_corner(kind: u64, x: i64, z: i64, way: u8) -> (i64, i64) {
+    let (w, d) = SITE_SIZE[kind]
+    match way { 1 => (x - 1 - w, z - d / 2), 2 => (x - w / 2, z - 1 - d), 3 => (x + 2, z - d / 2), _ => (x - w / 2, z + 2) }
+}
+
+/// The floor for a site with the ground at these heights, or why it will not do. One column in fifty may stick out.
+pub fn big_floor(move heights: Vec<i64>, water: u64) -> (i64, str) {
+    let n = heights.len()
+    heights.sort_by { a, b => a.cmp(b) }
+    let rough = heights[n - 1 - n / 50] - heights[n / 50]
+    let why = if rough > 6 { "The ground is too uneven ($rough blocks; at most 6)." } else if water * 10 > n { "Too much water (at most a tenth of the site)." } else { "" }
+    (heights[n / 2], why)
+}
+
+/// Pays the permit, always with the player's own money, and marks the site out. The game has looked at the ground.
+pub fn Market.big_start(mut market: Market, player: u64, kind: u64, x: i64, y: i64, z: i64, board: Plot, day: i64) -> str {
+    let no = market.big_refusal(player, kind)
+    if no != "" { return no }
+    market.add_personal(player, -BIG_PERMIT[kind], "Permit: ${BIG_NAMES[kind]}", day)
+    let id: u64 = 1
+    for big in market.bigs { id = std.num.max(id, big.id + 1) }
+    market.bigs.push(Big { id: id, kind: kind, owner: player, x: x, y: y, z: z, board: board, value: big_value(market, kind) })
+    "${BIG_NAMES[kind]} started. The board is where you stood; the site is marked out in front of you."
+}
+
+/// Gives the permit back while nothing was delivered.
+pub fn Market.big_cancel(mut market: Market, player: u64, id: u64, day: i64) -> str {
+    let .Some(i) = market.big_at(id) else { return "That project is gone." }
+    if market.bigs[i].owner != player { return "Only the one who started it can cancel it." }
+    if market.bigs[i].brought.len() > 0 { return "Work has been delivered: it stays." }
+    let kind = market.bigs[i].kind
+    let _ = market.bigs.try_remove(i)
+    // Not income: a loan takes no part of it.
+    market.add_personal(player, BIG_PERMIT[kind], "Permit refund: ${BIG_NAMES[kind]}", day)
+    "Cancelled. ${ic_core.money(BIG_PERMIT[kind])} permit paid back. The marked ground stays."
+}
+
+priv fn big_bring(mut big: Big, player: u64, worth: i64) {
+    for b in mut big.brought {
+        if b.u == player {
+            b.worth += worth
+            return
+        }
+    }
+    big.brought.push(Brought { u: player, worth: worth })
+}
+
+/// Takes what the stage still needs out of the player's hands.
+pub fn Market.big_give(mut market: Market, player: u64, id: u64, held: Vec<Held>, take: (u64, i64) -> bool) -> str {
+    let .Some(i) = market.big_at(id) else { return "That project is gone." }
+    if !big_member(market, market.bigs[i], player) { return "That is not your shop's project." }
+    let needs = stage_needs(market.bigs[i].kind, market.bigs[i].stage)
+    let sum: i64 = 0
+    let worth: i64 = 0
+    for k in 0..needs.len() {
+        for h in held {
+            let n = std.num.min(needs[k].1 - market.bigs[i].have[k], h.count)
+            if h.item != needs[k].0 || !h.plain || n <= 0 || !take(h.slot, n) { continue }
+            market.bigs[i].have[k] += n
+            sum += n
+            worth += n * std.num.max(1, market.base(h.item))
+        }
+    }
+    if sum == 0 { return "You carry nothing this stage still needs." }
+    big_bring(mut market.bigs[i], player, worth)
+    big_advance(mut market, i)
+    "Handed in $sum items."
+}
+
+/// A satellite was launched, or cargo came down at the moon base, for this player's shop.
+pub fn Market.big_event(mut market: Market, player: u64, kind: u64) {
+    let .Some(i) = big_of(market, player, kind) else { return }
+    if market.bigs[i].stage != BIG_STAGES - 1 { return }
+    market.bigs[i].events += 1
+    big_bring(mut market.bigs[i], player, 1)
+    big_advance(mut market, i)
+}
+
+priv fn big_advance(mut market: Market, i: u64) {
+    let kind = market.bigs[i].kind
+    let stage = market.bigs[i].stage
+    if stage >= BIG_STAGES { return }
+    let needs = stage_needs(kind, stage)
+    if needs.len() == 0 && market.bigs[i].events < BIG_EVENTS[kind] { return }
+    for k in 0..needs.len() { if market.bigs[i].have[k] < needs[k].1 { return } }
+    market.bigs[i].stage = stage + 1
+    market.bigs[i].have = [0, 0, 0, 0]
+    let pays = if stage + 1 == BIG_STAGES { " The project is finished and now earns ${ic_core.money(big_income(market.bigs[i]))} per 20 minutes of play, shared." } else { "" }
+    for (u, share) in big_shares(market.bigs[i]) {
+        let rep = jround(5.0 * share)
+        market.add_rep(u, rep)
+        market.tell(u, "${BIG_NAMES[kind]}: ${STAGE_NAMES[kind][stage.to_u64()]} done (${stage + 1} of $BIG_STAGES), +$rep reputation.$pays")
+    }
+}
+
+priv fn big_shares(big: Big) -> Vec<(u64, f64)> {
+    let total: i64 = 0
+    for b in big.brought { total += b.worth }
+    big.brought.map { b => (b.u, b.worth.to_f64() / total.to_f64()) }
+}
+
+/// Every 40 ticks: a finished project's clock runs while somebody who built it is here.
+priv fn bigs_pay(mut market: Market, now: i64) {
+    for i in 0..market.bigs.len() {
+        if !market.bigs[i].done() || !market.bigs[i].brought.any({ b => market.here.contains(b.u) }) { continue }
+        market.bigs[i].clock += 40
+        if market.bigs[i].clock < INCOME_TICKS { continue }
+        market.bigs[i].clock = 0
+        let income = big_income(market.bigs[i]).to_f64()
+        let why = "Project income: ${BIG_NAMES[market.bigs[i].kind]}"
+        for (u, share) in big_shares(market.bigs[i]) {
+            let pay = income_capped(mut market, u, std.f64.floor(income * share).to_i64(), now)
+            if pay > 0 { market.pay(u, pay, why, now / 24000) }
+        }
+    }
+}
+
+/// `who` is the helper's place in the list of accounts.
+priv fn big_helper(mut market: Market, player: u64, id: u64, who: i64) -> str {
+    let .Some(i) = market.big_at(id) else { return "That project is gone." }
+    if market.bigs[i].owner != player { return "Only the one who started it can add helpers." }
+    if who < 0 || who.to_u64() >= market.acct.p_ids.len() { return "" }
+    let u = market.acct.p_ids[who.to_u64()]
+    if !market.here.contains(u) { return "${market.player_name(u)} is not online." }
+    if big_member(market, market.bigs[i], u) { return "${market.player_name(u)} can already deliver to it." }
+    market.bigs[i].helpers.push(u)
+    market.tell(u, "${market.player_name(player)} added you to their ${BIG_NAMES[market.bigs[i].kind]} project.")
+    "${market.player_name(u)} can now deliver to it."
+}
+
+priv fn page_bigs(market: Market, player: u64, held: Vec<Held>, mut p: ic_ui.Page) {
+    p.text("Your shop builds these on open land in four stages. Finished, they earn for everybody who brought goods, while one of them plays.", .Muted)
+    for kind in 0..BIG_NAMES.len() {
+        let name = BIG_NAMES[kind]
+        let .Some(i) = big_of(market, player, kind) else {
+            let (w, d) = SITE_SIZE[kind]
+            p.heading(name)
+            p.text("Needs $w x $d blocks of open, untouched ground, 140 blocks from town. The site begins two blocks before you, the way you look; the board goes where you stand.", .Plain)
+            p.button_ask(DO_BIG_START, kind.to_i64(), 0, "Pay ${ic_core.money(BIG_PERMIT[kind])} for the permit and mark it out here", market.big_refusal(player, kind))
+            continue
+        }
+        let big = market.bigs[i]
+        let board = "Board at ${big.board.x}, ${big.board.y}, ${big.board.z}."
+        if big.done() {
+            p.heading("$name: finished")
+            p.text("Earns ${ic_core.money(big_income(big))} per 20 minutes of play, shared by what each brought. $board", .Good)
+            trophy_button(market, player, TROPHY_PROJECT + kind, mut p)
+            continue
+        }
+        p.heading("$name, stage ${big.stage + 1} of $BIG_STAGES: ${STAGE_NAMES[kind][big.stage.to_u64()]}")
+        p.text("$board Finished, it earns ${ic_core.money(big_income(big))} per 20 minutes of play.", .Muted)
+        let needs = stage_needs(kind, big.stage)
+        if needs.len() == 0 {
+            p.bar(if kind == BIG_STATION { "Satellites launched since this stage began" } else { "Cargo landed at your moon base since this stage began" }, big.events, BIG_EVENTS[kind], .Accent)
+        } else {
+            let any = false
+            for k in 0..needs.len() {
+                let left = needs[k].1 - big.have[k]
+                let mine: i64 = 0
+                for h in held { if h.item == needs[k].0 && h.plain { mine += h.count } }
+                if left > 0 && mine > 0 { any = true }
+                p.bar("${market.item_name(needs[k].0)}: ${big.have[k]} of ${needs[k].1}${if left > 0 { ", you carry $mine" } else { "" }}", big.have[k], needs[k].1, if left > 0 { .Accent } else { .Good })
+            }
+            p.button_if(DO_BIG_GIVE, big.id.to_i64(), 0, "Hand in what you carry", if any { "" } else { "You carry nothing this stage still needs" })
+        }
+        if big.owner != player { continue }
+        for n in 0..market.acct.p_ids.len() {
+            let u = market.acct.p_ids[n]
+            if market.here.contains(u) && !big_member(market, big, u) { p.button(DO_BIG_HELPER, big.id.to_i64(), n.to_i64(), "Add ${market.player_name(u)} as a helper: they deliver too and get their share") }
+        }
+        if big.brought.len() == 0 { p.button_ask(DO_BIG_CANCEL, big.id.to_i64(), 0, "Cancel and get the permit back", "") }
+    }
+}

@@ -1,0 +1,517 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The edge of the war to its proving ground: the engine stand, the missile range and the launch pad. Everything here
+// sleeps until somebody starts it.
+
+const RANGE_CONSOLE: str = "range_console"
+const ENGINE_STAND: str = "engine_test_stand"
+const RANGE_MARKS: [str; 3] = ["range_target", "range_hulk", "range_radar"]
+const PROVING_BLOCKS: [str; 5] = ["range_console", "engine_test_stand", "range_target", "range_hulk", "range_radar"]
+const SHOWN_BLOCKS: [str; 3] = ["radar_dish", "aa_gun", "sam_launcher"]
+/// Everybody this near a launch hears the count.
+const LAUNCH_HEARD: i64 = 320
+const WIN_SOUND: str = "indcomplex:contract_win"
+const LAUNCH_SOUND: str = "indcomplex:rocket_launch"
+const FLAME: str = "minecraft:flame"
+const SMOKE: str = "minecraft:campfire_cosy_smoke"
+
+fn mark_of(block: u64) -> Option<ic_war.Mark> {
+    if is_ours(block, RANGE_MARKS[0]) { .Some(.Board) } else if is_ours(block, RANGE_MARKS[1]) { .Some(.Hulk) } else if is_ours(block, RANGE_MARKS[2]) { .Some(.Radar) } else { .None }
+}
+
+fn shown_kind(block: u64) -> Option<ic_war.ShownKind> {
+    let kinds: [ic_war.ShownKind; 3] = [.Dish, .Gun, .Sam]
+    for i in 0..kinds.len() { if is_ours(block, SHOWN_BLOCKS[i]) { return .Some(kinds[i]) } }
+    .None
+}
+
+/// A point `right`, `up` and `front` blocks from the middle of a block's floor, for a block turned by so many quarters.
+fn point_off(at: ic_war.Spot, quarters: i64, right: f64, up: f64, front: f64) -> (f64, f64, f64) {
+    let (x, z) = match quarters { 0 => (right, front), 1 => (-front, right), 2 => (-right, -front), _ => (front, -right) }
+    (at.x.to_f64() + 0.5 + x, at.y.to_f64() + up, at.z.to_f64() + 0.5 + z)
+}
+
+fn quarters_of(at: ic_war.Spot) -> i64 needs { marrow.WorldRead } {
+    match war_state(at, "facing") ?? "south" { "south" => 0, "west" => 1, "north" => 2, _ => 3 }
+}
+
+/// True when the block was one of these.
+fn proving_place(mut g: Game, ev: ic_host.Event) -> bool {
+    let at = war_spot(ev)
+    if mark_of(ev.block_hash) is .Some(mark) {
+        g.camp.war.book.targets = g.camp.war.book.targets.filter { t => t.at != at }
+        g.camp.war.book.targets.push(ic_war.Target { at: at, mark: mark })
+        return true
+    }
+    if shown_kind(ev.block_hash) is .Some(kind) {
+        g.camp.war.show(at, kind)
+        g.camp.flak_stands(at, kind)
+        return true
+    }
+    if is_ours(ev.block_hash, RANGE_CONSOLE) { let _ = g.camp.war.desk(at) }
+    else if is_ours(ev.block_hash, ENGINE_STAND) { let _ = g.camp.war.stand(at) }
+    else { return false }
+    true
+}
+
+fn proving_break(mut g: Game, ev: ic_host.Event) needs { marrow.WorldWrite } {
+    let at = war_spot(ev)
+    g.camp.flaks.retain({ f => f.at != at })
+    g.scene.remove(proving_prop(at))
+    if g.camp.war.proving_gone(war_spot(ev)) is .Some(e) { drop_held(0, ev.x, ev.y, ev.z, engine_stack(e)) }
+}
+
+/// The range console answers at once; the stand opens its page.
+fn proving_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 { return .None }
+    let at = war_spot(ev)
+    if is_ours(ev.block_hash, RANGE_CONSOLE) {
+        let d = g.camp.war.desk(at)
+        let key = g.trade.account(ev.player_id)
+        let have: i64 = 0
+        for tier in 1..ic_war.TOP_TIER + 1 { if g.combat.rules.perk_has(key, ic_war.missile_pass(tier)) { have = tier } }
+        let told = g.camp.war.range_click(d, key, have, ev.flags & ic_host.FLAG_SNEAK != 0, g.lands.realm.now)
+        if told.loud { let _ = ic_host.tell(ev.player_id, told.text) } else { ic_host.say_bar(ev.player_id, told.text) }
+        return .None
+    }
+    if !is_ours(ev.block_hash, ENGINE_STAND) {
+        // One that a command put down is known, and seen, from its first use.
+        if !g.camp.war.book.targets.any({ t => t.at == at }) { let _ = proving_place(mut g, ev) }
+        return .None
+    }
+    let _ = g.camp.war.stand(at)
+    .Some(View { area: .War, kind: ic_war.PAGE_STAND, dim: 0, x: ev.x, y: ev.y, z: ev.z })
+}
+
+/// The launch pad is a machine of the work area, as the missile truck is; what stands on it is kept here.
+fn pad_use(mut g: Game, player: u32, whole: ic_work.Place) -> Option<View> needs { marrow.WorldWrite } {
+    if whole.dim != 0 { return .None }
+    let at = spot_from(whole.pos)
+    if g.camp.war.launch_at(at) is .None { g.camp.war.book.launches.push(ic_war.Launch { at: at, rocket: false, payload: .None, by: 0, pad: .Standby }) }
+    let .Some(i) = g.camp.war.launch_at(at) else { return .None }
+    match g.camp.war.book.launches[i].pad {
+        .Standby => .Some(View { area: .War, kind: ic_war.PAGE_PAD, dim: 0, x: at.x.to_i32(), y: at.y.to_i32(), z: at.z.to_i32() }),
+        .Count { left } => {
+            ic_host.say_bar(player, "Countdown in progress: T-${left / 20 + 1}")
+            .None
+        },
+        .Resetting { .. } => .None,
+    }
+}
+
+// ---- what lies in them ----
+
+fn engine_stack(e: ic_war.Engine) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    ic_host.StackInfo { bits: item_hash("rocket_engine"), count: 1, meta: ic_host.stack_meta_write(e.grade.to_i8(), e.inspected, 0) }
+}
+
+fn plain_stack(name: str) -> ic_host.StackInfo { if name == "" { ic_host.StackInfo {} } else { ic_host.StackInfo { bits: item_hash(name), count: 1, meta: 0 } } }
+
+fn war_slots(v: View) -> u64 { if v.kind == ic_war.PAGE_STAND { 1 } else if v.kind == ic_war.PAGE_PAD { 2 } else { 0 } }
+
+fn war_get(g: Game, v: View, slot: u64) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    let at = view_spot(v)
+    if v.kind == ic_war.PAGE_STAND {
+        for s in g.camp.war.book.stands { if s.at == at && s.engine is .Some(e) { return engine_stack(e) } }
+        return ic_host.StackInfo {}
+    }
+    let .Some(i) = g.camp.war.launch_at(at) else { return ic_host.StackInfo {} }
+    let l = g.camp.war.book.launches[i].clone()
+    if slot == 0 { return plain_stack(if l.rocket { "orbital_rocket" } else { "" }) }
+    match l.payload { .Some(p) => plain_stack(ic_war.payload_item(p)), .None => ic_host.StackInfo {} }
+}
+
+fn payload_in(h: ic_host.StackInfo) -> Option<ic_war.Satellite> {
+    for name in ["recon_satellite", "comms_satellite", "gps_satellite"] { if h.count > 0 && is_item(h.bits, item_hash(name)) { return ic_war.payload_of(name) } }
+    .None
+}
+
+fn war_set(mut g: Game, v: View, slot: u64, h: ic_host.StackInfo) needs { marrow.WorldRead } {
+    let at = view_spot(v)
+    if v.kind == ic_war.PAGE_STAND {
+        let s = g.camp.war.stand(at)
+        g.camp.war.book.stands[s].engine = if h.count == 0 { .None } else {
+            let (grade, inspected, _wear) = ic_host.stack_meta_read(h.meta) ?? (-1i8, false, 0u16)
+            .Some(ic_war.Engine { grade: grade.to_i64(), inspected: inspected })
+        }
+        return
+    }
+    let .Some(i) = g.camp.war.launch_at(at) else { return }
+    if slot == 0 { g.camp.war.book.launches[i].rocket = h.count > 0 } else { g.camp.war.book.launches[i].payload = payload_in(h) }
+}
+
+fn war_room(v: View, slot: u64, h: ic_host.StackInfo) -> u32 {
+    let fits = if v.kind == ic_war.PAGE_STAND { is_item(h.bits, item_hash("rocket_engine")) }
+        else if slot == 0 { h.meta == 0 && is_item(h.bits, item_hash("orbital_rocket")) }
+        else { h.meta == 0 && payload_in(h) is .Some(_) }
+    if fits { 1 } else { 0 }
+}
+
+fn shown_stack(h: ic_host.StackInfo) -> ic_ui.Stack needs { marrow.WorldRead } {
+    let (grade, inspected, wear) = ic_host.stack_meta_read(h.meta) ?? (-1i8, false, 0u16)
+    ic_ui.Stack { item: h.bits, count: h.count, grade: grade, wear: wear, inspected: inspected }
+}
+
+fn proving_page(g: Game, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == ic_war.PAGE_STAND {
+        for s in g.camp.war.book.stands { if s.at == view_spot(v) { return .Some(s.page([shown_stack(war_get(g, v, 0))])) } }
+        return .None
+    }
+    let .Some(i) = g.camp.war.launch_at(view_spot(v)) else { return .None }
+    .Some(g.camp.war.book.launches[i].page([shown_stack(war_get(g, v, 0)), shown_stack(war_get(g, v, 1))]))
+}
+
+fn proving_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let at = view_spot(v)
+    if v.kind == ic_war.PAGE_STAND {
+        if act.verb != ic_war.DO_BURN { return "" }
+        let s = g.camp.war.stand(at)
+        return g.camp.war.book.stands[s].start(key)
+    }
+    let .Some(i) = g.camp.war.launch_at(at) else { return "" }
+    if act.verb == ic_war.DO_COUNT { return g.camp.war.book.launches[i].start(key) }
+    if act.verb != ic_war.DO_ABORT { return "" }
+    g.camp.war.book.launches[i].abort()
+}
+
+// ---- time ----
+
+fn person_in(g: Game, c: Crowd, key: u64) -> Option<u32> { if key == 0 { .None } else { player_among(g, c.ids[0..c.count], key) } }
+
+fn proving_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    while g.combat.impacts.len() > 0 {
+        let hit = g.combat.impacts.pop() ?? return
+        if hit.0 == 0 { range_hit(mut g, c, hit.1, hit.2) }
+    }
+    for i in 0..g.camp.war.book.stands.len() { if g.camp.war.book.stands[i].fire != .Idle { stand_burns(mut g, c, i) } }
+    if g.camp.war.book.desks.len() > 0 && g.lands.realm.now % 20 == 11 { range_rests(mut g, c) }
+    if g.lands.realm.now % DRAW_STEP == 4 { proving_draw(mut g) }
+    targets_fall(mut g)
+    pads_tick(mut g, c)
+    climbs_tick(mut g, c)
+}
+
+// ---- how it looks ----
+
+const DRAW_STEP: i64 = 10
+const PROVING_FAR: f64 = 128.0
+const SHOWN_FAR: f64 = 200.0
+const ROCKET_FAR: f64 = 400.0
+/// The part of a model that shows it hit or blown up.
+const HIT_PART: u32 = 262144
+const DISH_SPIN: f64 = 1.0 / 3.0
+const REFLECTOR_SPIN: f64 = 80.0 / 360.0
+const CONSOLE_SPIN: f64 = 44.0 / 360.0
+/// The stand's model turns nothing, so its `aim_yaw` tells the client how hard it roars: this much at full thrust, in steps.
+const ROAR_TURNS: f64 = 0.25
+const ROAR_STEPS: f64 = 8.0
+const ROAR_BLOCKS: f64 = 30.0
+const ROAR_DEGREES: f64 = 0.175
+
+fn proving_prop(at: ic_war.Spot) -> u64 { ic_scene.block_prop_id(Area.War.number(), 0, at.x, at.y, at.z) }
+
+/// Everything of ours is in the overworld, so the place of another world is free for rockets in the air.
+fn climb_prop(id: u64) -> u64 { ic_scene.block_prop_id(Area.War.number(), 1, id.to_i64(), 0, 0) }
+
+fn model_at(at: ic_war.Spot, model: str, quarters: i64) -> ic_scene.Prop {
+    ic_scene.Prop { model: ic_scene.model_key(model), x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5, yaw: quarters.to_f64() / 4.0, far: PROVING_FAR }
+}
+
+/// How a block that is only a model looks while nothing happens to it; `.None` for any other block.
+fn at_rest(name: str, at: ic_war.Spot, quarters: i64) -> Option<ic_scene.Prop> {
+    let p = model_at(at, name, quarters)
+    if name == ENGINE_STAND || name == RANGE_MARKS[0] || name == RANGE_MARKS[1] { return .Some(p) }
+    if name == RANGE_MARKS[2] { p.spin = REFLECTOR_SPIN }
+    else if name == RANGE_CONSOLE { p.spin = CONSOLE_SPIN }
+    else {
+        // these look the same way however they were put down
+        p.yaw = 0.0
+        p.far = SHOWN_FAR
+        if name == SHOWN_BLOCKS[0] { p.spin = DISH_SPIN }
+        else if name == SHOWN_BLOCKS[1] {
+            p.aim_pitch = 25.0 / 360.0
+            p.spin = DISH_SPIN
+        } else if name == SHOWN_BLOCKS[2] {
+            p.look = 4
+            p.aim_pitch = 50.0 / 360.0
+        } else { return .None }
+    }
+    .Some(p)
+}
+
+/// Shows one of the blocks that are only models by its state, such as "indcomplex:range_radar[facing=west]", for
+/// buildings that no player put up. It keeps nothing: call it again after a start.
+/// Once somebody uses the block, its own drawer goes on from there. Breaking the block takes the model away. False for any other block.
+pub fn show_block(mut g: Game, dim: i32, x: i32, y: i32, z: i32, state: str) -> bool needs { marrow.WorldRead } {
+    let whole = bare_name(state)
+    let from: u64 = if whole.contains(":") { (whole.find(":") ?? 0) + 1 } else { 0 }
+    let name = whole[from..whole.len()].clone()
+    let at = ic_war.Spot { x: x.to_i64(), y: y.to_i64(), z: z.to_i64() }
+    let .Some(p) = at_rest(name, at, facing_turn(state).to_i64()) else { return false }
+    let known = dim == 0 && (g.camp.war.book.shown.any({ q => q.at == at }) || g.camp.war.book.targets.any({ q => q.at == at })
+            || g.camp.war.book.desks.any({ q => q.at == at }) || g.camp.war.book.stands.any({ q => q.at == at }))
+    if known { return true }
+    p.dim = dim
+    if dim == 0 && (name == SHOWN_BLOCKS[1] || name == SHOWN_BLOCKS[2]) {
+        g.camp.flak_stands(at, if name == SHOWN_BLOCKS[1] { .Gun } else { .Sam })
+        g.camp.flak_turned(at, mut p)
+    }
+    g.scene.put(ic_scene.block_prop_id(Area.War.number(), dim, x.to_i64(), y.to_i64(), z.to_i64()), p)
+    true
+}
+
+fn stand_draw(mut g: Game, i: u64, quarters: i64) {
+    let s = g.camp.war.book.stands[i]
+    let p = model_at(s.at, ENGINE_STAND, quarters)
+    if s.engine is .Some(_) { p.look = 1 }
+    if s.thrust > 5 {
+        p.flags = ic_mesh.MF_ENGINE | ic_mesh.MF_AB
+        p.aim_yaw = std.f64.floor(s.strength() * ROAR_STEPS + 0.5) / ROAR_STEPS * ROAR_TURNS
+    }
+    if s.fire is .Cool { left: _, lost: true } { p.flags = HIT_PART }
+    g.scene.put(proving_prop(s.at), p)
+}
+
+/// The blocks themselves are empty; this puts their models where they stand. What stays the same is not sent again.
+fn proving_draw(mut g: Game) needs { marrow.WorldRead } {
+    for i in 0..g.camp.war.book.stands.len() {
+        let at = g.camp.war.book.stands[i].at
+        if war_loaded(at) { stand_draw(mut g, i, quarters_of(at)) }
+    }
+    for i in 0..g.camp.war.book.desks.len() {
+        let at = g.camp.war.book.desks[i].at
+        if !war_loaded(at) { continue }
+        let .Some(p) = at_rest(RANGE_CONSOLE, at, quarters_of(at)) else { continue }
+        p.flags = match g.camp.war.book.desks[i].trial { .Ready => 0, .Hot { .. } => 1, .Passed => 0, .Failed => 2 }
+        g.scene.put(proving_prop(at), p)
+    }
+    for i in 0..g.camp.war.book.targets.len() {
+        let (at, mark) = (g.camp.war.book.targets[i].at, g.camp.war.book.targets[i].mark)
+        if !war_loaded(at) { continue }
+        let .Some(p) = at_rest(match mark { .Board => RANGE_MARKS[0], .Hulk => RANGE_MARKS[1], .Radar => RANGE_MARKS[2] }, at, quarters_of(at)) else { continue }
+        if g.camp.war.book.desks.any({ d => d.hits.contains(at) }) {
+            p.flags = HIT_PART
+            p.spin = 0.0
+            if g.scene.get(proving_prop(at)) is .Some(old) { p.aim_pitch = old.aim_pitch }
+        }
+        g.scene.put(proving_prop(at), p)
+    }
+    for i in 0..g.camp.war.book.shown.len() {
+        let (at, kind) = (g.camp.war.book.shown[i].at, g.camp.war.book.shown[i].kind)
+        if !war_loaded(at) { continue }
+        let .Some(p) = at_rest(match kind { .Dish => SHOWN_BLOCKS[0], .Gun => SHOWN_BLOCKS[1], .Sam => SHOWN_BLOCKS[2] }, at, 0) else { continue }
+        g.camp.flak_turned(at, mut p)
+        g.scene.put(proving_prop(at), p)
+    }
+}
+
+/// Targets that were hit fall over, tick by tick.
+fn targets_fall(mut g: Game) {
+    for d in 0..g.camp.war.book.desks.len() {
+        for h in 0..g.camp.war.book.desks[d].hits.len() {
+            let at = g.camp.war.book.desks[d].hits[h]
+            let mark = ic_war.Mark.Hulk
+            for t in g.camp.war.book.targets { if t.at == at { mark = t.mark } }
+            let .Some(p) = g.scene.get(proving_prop(at)) else { continue }
+            if p.flags == HIT_PART && p.aim_pitch >= mark.falls() - 0.0005 { continue }
+            p.flags = HIT_PART
+            p.spin = 0.0
+            p.aim_pitch = mark.falling(p.aim_pitch)
+            g.scene.put(proving_prop(at), p)
+        }
+    }
+}
+
+/// The rocket: `y` is where its engines are.
+fn rocket_draw(mut g: Game, id: u64, x: f64, y: f64, z: f64, burns: bool) {
+    g.scene.put(id, ic_scene.Prop { model: ic_scene.model_key("proving_rocket"), look: if burns { 1 } else { 0 }, x: x, y: y, z: z, far: ROCKET_FAR })
+}
+
+/// Client: an engine that burns on a stand nearby shakes the view.
+fn stands_roar(stage: ic_scene.Stage, mut shake: ic_host.Shake, now: f64) needs { marrow.Gpu } {
+    let stand = ic_scene.model_key(ENGINE_STAND)
+    for i in 0..stage.len() {
+        let p = stage.at(i, now)
+        if p.model != stand || p.flags & ic_mesh.MF_AB == 0 { continue }
+        let eye = marrow.Gpu.camera_pose()
+        let far = ic_core.sqrt((p.x - eye.x) * (p.x - eye.x) + (p.y - eye.y) * (p.y - eye.y) + (p.z - eye.z) * (p.z - eye.z))
+        shake.feel(far, ROAR_BLOCKS, ROAR_DEGREES * std.f64.clamp(p.aim_yaw / ROAR_TURNS, 0.0, 1.0))
+    }
+}
+
+// ---- what happens ----
+
+fn range_hit(mut g: Game, c: Crowd, by: u32, at: ic_fight.Vec3) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(by)
+    let (said, passed) = g.camp.war.range_impact(key, at.x, at.y, at.z)
+    for line in said { let _ = ic_host.tell(by, line) }
+    if passed is .Some(d) {
+        g.combat.rules.perk_add(key, ic_war.missile_pass(g.camp.war.book.desks[d].tier))
+        let s = g.camp.war.book.desks[d].at
+        ic_host.noise(WIN_SOUND, 0, s.x.to_f64() + 0.5, s.y.to_f64() + 0.5, s.z.to_f64() + 0.5, 1.0, 1.0)
+    }
+}
+
+/// Targets that were hit smoke until the console forgets the test.
+fn range_rests(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for by in g.camp.war.range_late(g.lands.realm.now) { if person_in(g, c, by) is .Some(player) { let _ = ic_host.tell(player, "TEST FAILED. Time limit reached.") } }
+    for d in mut g.camp.war.book.desks {
+        for s in d.hits { if war_loaded(s) { ic_host.puff(SMOKE, 0, (s.x.to_f64() + 0.5, s.y.to_f64() + 1.2, s.z.to_f64() + 0.5), (0.3, 0.1, 0.3), 0.02, 6) } }
+        if g.lands.realm.now % 600 == 11 && (d.trial == .Passed || d.trial == .Failed) {
+            d.trial = .Ready
+            d.hits = []
+        }
+    }
+}
+
+fn stand_burns(mut g: Game, c: Crowd, i: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (at, by) = (g.camp.war.book.stands[i].at, g.camp.war.book.stands[i].by)
+    if !war_loaded(at) { return }
+    let what = g.camp.war.book.stands[i].tick(mut g.camp.war.rng)
+    let q = quarters_of(at)
+    stand_draw(mut g, i, q)
+    let thrust = g.camp.war.book.stands[i].thrust
+    if thrust > 5 && g.lands.realm.now % 2 == 0 {
+        let strong = (thrust / 20).to_u32()
+        ic_host.puff(FLAME, 0, point_off(at, q, 0.0, 1.7, 3.2), (0.6, 0.15, 0.6), 0.12, 6 + strong * 2)
+        ic_host.puff(SMOKE, 0, point_off(at, q, 0.0, 0.4, 4.2), (0.6, 0.1, 0.6), 0.12, 3 + strong)
+    }
+    let person = person_in(g, c, by)
+    match what {
+        .Nothing => {},
+        .Say { left } => { if person is .Some(p) { ic_host.say_bar(p, "Static fire in T-$left") } },
+        .Lit => {
+            let (x, y, z) = point_off(at, q, 0.0, 1.25, 1.75)
+            ic_host.noise(LAUNCH_SOUND, 0, x, y, z, 8.0, 0.8)
+        },
+        .Passed { peak } => {
+            let first = !g.combat.rules.perk_has(by, ic_war.ENGINE_PASS)
+            g.combat.rules.perk_add(by, ic_war.ENGINE_PASS)
+            let news = if first { " Certification cert_engine granted: orbital contracts unlocked." } else { " (already certified)" }
+            if person is .Some(p) { let _ = ic_host.tell(p, "Static fire complete. Peak thrust $peak kN, nominal.$news") }
+            ic_host.noise(WIN_SOUND, 0, at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5, 1.0, 1.0)
+        },
+        .Burst { at: tick } => {
+            let (x, y, z) = point_off(at, q, 0.0, 1.375, 0.375)
+            tell_near(c, c.ids[0..c.count], 0, [x, y, z], 0, .Blast { id: 0, power: 4.5, x: x, y: y, z: z })
+            ic_host.puff("minecraft:lava", 0, (x, y + 1.0, z), (1.5, 1.0, 1.5), 0.0, 30)
+            if person is .Some(p) { let _ = ic_host.tell(p, "ENGINE FAILURE at T+${tick / 20}.${tick % 20 / 2} s: turbopump rupture. The engine was destroyed. No certification.") }
+            g.combat.blast(g.clock, 0, ic_fight.vec3(x, y, z), 4.5, true, 0, false)
+        },
+    }
+}
+
+/// Where the engines of a rocket on the pad are: the middle of its 15 by 15 blocks. The work area counts faces from north.
+fn pad_base(pad: ic_work.Place) -> (f64, f64, f64) { point_off(spot_from(pad.pos), (pad.face.to_i64() + 2) % 4, 7.0, 3.5, -7.0) }
+
+fn pads_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = 0u64
+    while i < g.camp.war.book.launches.len() {
+        let at = g.camp.war.book.launches[i].at
+        if !war_loaded(at) {
+            i += 1
+            continue
+        }
+        let cell = g.work.cell_at(0, ic_work.Pos.new(at.x, at.y, at.z))
+        let .Some(part) = cell else {
+            // taken apart: what stood on it falls out
+            let l = g.camp.war.book.launches[i].clone()
+            if l.rocket { drop_held(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), plain_stack("orbital_rocket")) }
+            if l.payload is .Some(p) { drop_held(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), plain_stack(ic_war.payload_item(p))) }
+            let _ = g.camp.war.book.launches.swap_remove(i) ?? return
+            g.scene.remove(proving_prop(at))
+            continue
+        }
+        let base = pad_base(g.work.place_of(part))
+        if g.camp.war.book.launches[i].pad != .Standby { pad_counts(mut g, c, i, base) }
+        if !g.camp.war.book.launches[i].rocket { g.scene.remove(proving_prop(at)) } else {
+            let burns = match g.camp.war.book.launches[i].pad { .Count { left } => left <= ic_war.PAD_IGNITE, _ => false }
+            rocket_draw(mut g, proving_prop(at), base.0, base.1, base.2, burns)
+        }
+        i += 1
+    }
+}
+
+/// Tells everybody around the pad.
+fn call_out(c: Crowd, at: (f64, f64, f64), title: str, below: str) needs { marrow.WorldWrite } {
+    let (x, z) = (whole(at.0), whole(at.2))
+    for n in 0..c.count {
+        let (dx, dz) = (c.xs[n] - x, c.zs[n] - z)
+        if c.dims[n] == 0 && dx * dx + dz * dz < LAUNCH_HEARD * LAUNCH_HEARD { ic_host.say_big(c.ids[n], title, below) }
+    }
+}
+
+fn pad_counts(mut g: Game, c: Crowd, i: u64, base: (f64, f64, f64)) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let what = g.camp.war.book.launches[i].tick()
+    let (x, y, z) = base
+    if g.camp.war.book.launches[i].pad is .Count { left } && left <= ic_war.PAD_IGNITE && left % 2 == 0 {
+        ic_host.puff(SMOKE, 0, (x, y - 3.2, z), (3.0, 0.1, 3.0), 0.2, 20)
+        ic_host.puff(FLAME, 0, (x, y - 1.5, z), (0.8, 0.6, 0.8), 0.05, 8)
+    }
+    match what {
+        .Nothing => {},
+        .Call { left } => call_out(c, base, "T-$left", if left * 20 == ic_war.PAD_COUNT { "Launch sequence started" } else if left <= 3 { "Clear the pad!" } else { "Terminal count" }),
+        .Ignite => {
+            call_out(c, base, "T-${ic_war.PAD_IGNITE / 20}", "Clear the pad!")
+            ic_host.noise(LAUNCH_SOUND, 0, x, y, z, 40.0, 0.8, .Ambient)
+        },
+        .Liftoff => {
+            call_out(c, base, "LIFTOFF", "All engines running")
+            let id = g.camp.war.book.next
+            g.camp.war.book.next += 1
+            g.camp.war.book.climbs.push(g.camp.war.book.launches[i].leave(id, x, y, z))
+        },
+    }
+}
+
+fn climbs_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let i = 0u64
+    while i < g.camp.war.book.climbs.len() {
+        let there = g.camp.war.book.climbs[i].tick()
+        let r = g.camp.war.book.climbs[i].clone()
+        if there { g.scene.remove(climb_prop(r.id)) } else { rocket_draw(mut g, climb_prop(r.id), r.x, r.y, r.z, true) }
+        if ic_host.loaded(0, r.x, r.z) {
+            if r.age % 2 == 0 {
+                ic_host.puff(FLAME, 0, (r.x, r.y - 1.0, r.z), (0.9, 1.5, 0.9), 0.05, 16)
+                ic_host.puff("minecraft:campfire_signal_smoke", 0, (r.x, r.y - 4.0, r.z), (1.2, 0.8, 1.2), 0.02, 8)
+            }
+            if r.age % 20 == 0 { ic_host.noise("minecraft:entity.firework_rocket.blast_far", 0, r.x, r.y, r.z, 14.0, 0.5, .Ambient) }
+            if r.scorches() {
+                g.combat.struck = true
+                ic_host.bodies(0, [r.x - 7.8, r.y - 12.0, r.z - 7.8], [r.x + 7.8, r.y + 2.0, r.z + 7.8], mut g.combat.bodies)
+                for b in g.combat.bodies {
+                    if b.dead { continue }
+                    ic_host.set_fire(b.id, 80)
+                    // the hooks for hits and deaths of players cannot reach the game from in here
+                    if b.player != 0 { g.desk.blows.push(Blow { player: b.player, kind: "minecraft:in_fire", amount: 4.0, from: .Nobody }) }
+                    else { ic_host.hurt(b.id, "minecraft:in_fire", 4.0, 0) }
+                }
+            }
+        }
+        if !there {
+            i += 1
+            continue
+        }
+        let _ = g.camp.war.book.climbs.swap_remove(i) ?? return
+        in_orbit(mut g, c, r)
+    }
+}
+
+fn in_orbit(mut g: Game, c: Crowd, r: ic_war.Climb) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let person = person_in(g, c, r.by)
+    let .Some(load) = r.payload else {
+        if person is .Some(p) { let _ = ic_host.tell(p, "The rocket reached orbit with no payload aboard.") }
+        return
+    }
+    let item = ic_war.payload_item(load)
+    if r.by != 0 { g.combat.rules.perk_add(r.by, load.perk()) }
+    // The original pays a contract only to a player who is there to see it.
+    let .Some(p) = person else { return }
+    let _ = ic_host.tell(p, "Orbit reached! ${g.trade.market.item_name(item)} deployed. Perk unlocked: ${load.perk()}.")
+    story_orbit(mut g, r.by, g.trade.market.item_name(item))
+    let (said, pay) = g.trade.market.contract_orbited(r.by, item, g.trade.market.now)
+    g.cosmos.space.ledger.add("p:${r.by}", pay)
+    if said != "" { let _ = ic_host.tell(p, said) }
+    if ic_host.server_player_pose(p) is .Some((dim, x, y, z, _yaw)) { ic_host.noise(WIN_SOUND, dim, x, y, z, 1.0, 1.0, .Players) }
+}

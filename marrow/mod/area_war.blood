@@ -1,0 +1,848 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Wars, attacks on sites and hired guards. The rules and pages are ic_war's; here they meet land, machines, chests,
+// money and the people who walk about. Who fights is only told where to go: walking is `people`'s, shooting `fight`'s.
+
+const COMMAND_POST: str = "command_post"
+const BARRACKS: str = "barracks"
+const HORN: str = "minecraft:event.raid.horn"
+const PLACES_TICKS: i64 = 1200
+/// Guards further than this from every player are not shown.
+const GUARD_BLOCKS: i64 = 96
+/// How long chunks are waited for before somebody's storage counts as empty.
+const SEARCH_TICKS: i64 = 200
+const MAX_SEARCHED: u64 = 9
+const MAX_FINDS: u64 = 400
+/// The highest block of the overworld.
+const WAR_TOP: i32 = 319
+/// Their keys among the shown people: guards even, fighters odd.
+const FIGHTER: u64 = 1
+
+/// Storage somebody is robbing, once its chunks are there.
+struct Search { loss: ic_war.Loss, chunks: Vec<(i32, i32)>, until: i64 }
+
+pub struct Camp {
+    pub war: ic_war.War
+    looks: Vec<ic_war.WarLook>
+    searches: Vec<Search>
+    /// Chunks kept loaded for a raid or a search.
+    /// Machines told that they are damaged.
+    marked: Vec<ic_war.Spot>
+    fallen: Vec<u64>
+    /// Where a guard who takes over a post reports; they walk from there.
+    fresh: Vec<(u64, ic_war.Spot)>
+    shown: bool
+    /// What the Stock pages somebody looks at counted last.
+    stored: Vec<Stored>
+    /// Who came for a raid, who stands on which side, and strangers who were told to leave.
+    fighters: Vec<Fighter>
+    sides: Vec<Sides>
+    intruders: Vec<Intruder>
+    /// What each mounted gun without a player goes for, what they fired, and the vehicles that came with raiders.
+    prey: Vec<(ic_war.Spot, GunPrey)>
+    flights: Vec<Flight>
+    pub foe_rides: Vec<u32>
+    forts: Forts
+    stores: Vec<Stocks>
+    rings: Vec<RingSeen>
+    /// Consoles and panels put down since the last tick: how they stand can be read only once they are there.
+    placed: Vec<ic_host.Event>
+    /// For one shot at a time.
+    struck: Vec<GunStruck>
+    around: Vec<ic_host.Body>
+    /// The pictures on video walls near players.
+    walls: Vec<BoardView>
+    /// Anti-aircraft guns and launchers that are known, who flies near them, and their missiles.
+    flaks: Vec<ic_war.Flak>
+    flown: Vec<Flown>
+    flak_missiles: Vec<ic_war.FlakMissile>
+}
+
+pub fn Camp.new() -> Camp {
+    let war = ic_war.War.new(ic_war.Tables.read(war_table), 11)
+    war.drives = true
+    Camp { war: move war, looks: [], searches: [], marked: [], fallen: [], fresh: [], shown: false, stored: [], fighters: [], sides: [], intruders: [], prey: [], flights: [], foe_rides: [], struck: [], around: [], walls: [], forts: Forts.new(), stores: [], rings: [], placed: [], flaks: [], flown: [], flak_missiles: [] }
+}
+
+fn war_blocks() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in [COMMAND_POST, BARRACKS, AMMO_DUMP, COMMAND_CONSOLE, LOCKDOWN_SWITCH, WALL_PANEL] { out.push(content.id_hash("indcomplex", b)) }
+    for b in PROVING_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    for b in SHOWN_BLOCKS { out.push(content.id_hash("indcomplex", b)) }
+    out
+}
+
+fn war_spot(ev: ic_host.Event) -> ic_war.Spot { ic_war.Spot { x: ev.x.to_i64(), y: ev.y.to_i64(), z: ev.z.to_i64() } }
+
+fn war_place(mut g: Game, ev: ic_host.Event) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 { return }
+    let at = war_spot(ev)
+    if proving_place(mut g, ev) { return }
+    if ev.block_hash == content.id_hash("indcomplex", COMMAND_POST) {
+        if !g.camp.war.book.posts.contains(at) { g.camp.war.book.posts.push(at) }
+        let _ = ic_host.tell(ev.player_id, "Command Post: raiders go for this block. Right-click it for the War Room.")
+    } else if ev.block_hash == content.id_hash("indcomplex", AMMO_DUMP) {
+        if g.camp.war.dump(at) is .None { g.camp.war.book.dumps.push(ic_war.Dump { at: at, owner: g.trade.account(ev.player_id), stock: [] }) }
+    } else if is_ours(ev.block_hash, COMMAND_CONSOLE) || is_ours(ev.block_hash, WALL_PANEL) {
+        // it looks at whoever puts it down; without room for its other half it never stands
+        let side = desk_side(at, ["north", "east", "south", "west"][face_of(ev.player_id).to_u64()])
+        if is_ours(ev.block_hash, COMMAND_CONSOLE) && !desk_fits(mut g, ev.player_id, side) {
+            ic_host.say_bar(ev.player_id, DESK_ROOM)
+            refuse(mut g)
+            return
+        }
+        g.camp.placed.push(ev)
+    } else if is_ours(ev.block_hash, LOCKDOWN_SWITCH) {
+        let _ = g.camp.war.button(at)
+    } else {
+        if !g.camp.war.book.barracks.contains(at) { g.camp.war.book.barracks.push(at) }
+        let _ = ic_host.tell(ev.player_id, "Barracks: this site takes 4 more guards, and replacements come in half the time.")
+    }
+}
+
+/// The tick after, once nothing can take the block back any more.
+fn war_placed(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.camp.placed.is_empty() { return }
+    let all = std.mem.replace(mut g.camp.placed, [])
+    for ev in all {
+        let at = war_spot(ev)
+        // gone again already
+        if war_state(at, "facing") is .None { continue }
+        if is_ours(ev.block_hash, COMMAND_CONSOLE) { war_console_place(mut g, ev) } else { g.camp.war.hang(at, quarters_of(at).to_u8()) }
+    }
+}
+
+/// The block itself is left to the game, which drops it.
+fn war_break(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.dim != 0 { return }
+    let at = war_spot(ev)
+    g.camp.war.book.posts = g.camp.war.book.posts.filter { s => s != at }
+    g.camp.war.book.barracks = g.camp.war.book.barracks.filter { s => s != at }
+    let turn = ic_war.Turn.new(realm_clock(g))
+    g.camp.war.dump_gone(at, mut turn)
+    g.camp.war.book.buttons = g.camp.war.book.buttons.filter { b => b.at != at }
+    g.camp.war.unhang(at)
+    war_console_break(mut g, ev, mut turn)
+    proving_break(mut g, ev)
+    war_settle(mut g, turn)
+}
+
+fn war_view(kind: u32) -> View { View { area: .War, kind: kind, anchored: false } }
+
+fn war_use(mut g: Game, ev: ic_host.Event) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if ev.block_hash == content.id_hash("indcomplex", AMMO_DUMP) {
+        let key = g.trade.account(ev.player_id)
+        if key == 0 { return .None }
+        if war_own_ground(g, ev, key) { g.camp.war.stands(AMMO_DUMP, war_spot(ev), key) }
+        let .Some(d) = g.camp.war.dump(war_spot(ev)) else {
+            ic_host.say_bar(ev.player_id, "This ammo dump is not yours.")
+            return .None
+        }
+        let b = war_boss(mut g, ev.player_id, key)
+        if g.camp.war.dump_open(d, b) { return .Some(View { area: .War, kind: ic_war.PAGE_DUMP, dim: ev.dim, x: ev.x, y: ev.y, z: ev.z }) }
+        ic_host.say_bar(ev.player_id, "This ammo dump is not yours.")
+        return .None
+    }
+    if is_ours(ev.block_hash, COMMAND_CONSOLE) { return war_console_use(mut g, ev) }
+    if is_ours(ev.block_hash, LOCKDOWN_SWITCH) {
+        war_press(mut g, ev)
+        return .None
+    }
+    if PROVING_BLOCKS.any({ b => is_ours(ev.block_hash, b) }) || shown_kind(ev.block_hash) is .Some(_) { return proving_use(mut g, ev) }
+    // One that nobody put down by hand is known from the first click of whoever has the land.
+    let post = is_ours(ev.block_hash, COMMAND_POST)
+    let key = g.trade.account(ev.player_id)
+    if key != 0 && war_own_ground(g, ev, key) { g.camp.war.stands(if post { COMMAND_POST } else { BARRACKS }, war_spot(ev), key) }
+    else if !post {
+        let _ = ic_host.tell(ev.player_id, "[Garrison] A Barracks only works on land you own or share.")
+        return .None
+    }
+    .Some(war_view(if post { ic_war.PAGE_WAR } else { ic_war.PAGE_STAFF }))
+}
+
+fn war_own_ground(g: Game, ev: ic_host.Event, key: u64) -> bool needs { marrow.WorldRead } {
+    if ev.dim != 0 { return false }
+    if !g.realty.asked { return true }
+    match g.realty.land.at(ev.x.to_i64(), ev.z.to_i64()) {
+        .Owned { deed } => g.realty.land.deeds[deed].shared_with(who_is(g, ev.player_id, key)),
+        _ => false,
+    }
+}
+
+fn war_apps(g: Game, key: u64, mut out: Vec<App>) {
+    out.push(App { order: 32, label: "Defense", item: "indcomplex:carbine", color: 0x6B7A2EFF, badge: 0, view: war_view(ic_war.PAGE_ARMS) })
+    out.push(App { order: 33, label: "Security", item: "minecraft:shield", color: 0x3F5D2AFF, badge: 0, view: war_view(ic_war.PAGE_STAFF) })
+    out.push(App { order: 45, label: "War Room", item: "indcomplex:command_post", color: 0xB91C1CFF, badge: g.camp.war.waits(key), view: war_view(ic_war.PAGE_WAR) })
+    out.push(App { order: 46, label: DEFENSES, item: "indcomplex:command_post", color: 0x4B5563FF, badge: 0, view: war_view(ic_war.PAGE_FORT) })
+}
+
+/// A machine that raiders damaged cannot be taken down and set up again for a free repair.
+fn war_keeps(g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if g.camp.marked.len() == 0 || (ev.flags & ic_host.FLAG_CREATIVE) != 0 { return false }
+    let .Some(m) = machine_of(g, ic_people.block(ev.dim, ev.x, ev.y, ev.z)) else { return false }
+    if !g.work.machines[m].damaged { return false }
+    ic_host.cancel()
+    ic_host.say_bar(ev.player_id, "Repair this machine first (War Room), then you can take it down.")
+    true
+}
+
+// ---- the player's side ----
+
+/// The player's boss in the war, made when they come in, with where they are now.
+fn war_boss(mut g: Game, player: u32, key: u64) -> u64 needs { marrow.WorldRead } {
+    let i = g.camp.war.boss(key) ?? g.camp.war.bosses.len()
+    if i == g.camp.war.bosses.len() {
+        g.camp.war.bosses.push(ic_war.Boss.new(who_is(g, player, key)))
+        war_places(mut g, player, key, i)
+        couriers_home(mut g, key)
+    }
+    let free = g.work.staff_of("p:$key", ic_work.COURIER).filter { h => g.work.courier_run(h.0) == .Some(ic_work.RUN_FREE) }
+    g.camp.war.bosses[i].couriers = free
+    g.camp.war.bosses[i].sends = g.work.staff_count("p:$key", ic_work.COURIER) > 0
+    if ic_host.server_player_pose(player) is .Some((dim, x, y, z, _yaw)) {
+        g.camp.war.bosses[i].x = x
+        g.camp.war.bosses[i].y = y
+        g.camp.war.bosses[i].z = z
+        g.camp.war.bosses[i].here = dim == 0 && ic_host.is_alive(player)
+    }
+    let room: i64 = 0
+    for s in 0..HANDS { if ic_host.player_stack_get(player, s.to_u16()).count == 0 { room += 1 } }
+    g.camp.war.bosses[i].room = room
+    g.camp.war.bosses[i].spared = g.lands.realm.rule_is_spared(key, g.lands.realm.now)
+    i
+}
+
+/// The staff and the trips are saved apart: whoever is said to be out with guns but has no trip is free again.
+fn couriers_home(mut g: Game, key: u64) {
+    for h in g.work.staff_of("p:$key", ic_work.COURIER) {
+        if g.work.courier_run(h.0) != .Some(ic_work.RUN_GUNS) { continue }
+        if !g.camp.war.book.arms.dealers.any({ d => d.trips.any({ t => t.hire == h.0 }) }) { g.work.courier_home(h.0, ic_work.RUN_GUNS) }
+    }
+}
+
+/// Counts up what the player owns or shares: land, and the machines on it.
+fn war_places(mut g: Game, player: u32, key: u64, i: u64) needs { marrow.WorldRead } {
+    let who = who_is(g, player, key)
+    let picked: Vec<u64> = []
+    for d in 0..g.realty.land.deeds.len() { if g.realty.land.deeds[d].shared_with(who) { picked.push(d) } }
+    let things: Vec<ic_war.Thing> = []
+    if picked.len() > 0 {
+        let land: Vec<ic_site.Area> = []
+        for d in picked { land.push(g.realty.land.deeds[d].area) }
+        for m in machines_on(mut g, land) {
+            let def = g.work.t.machines[m.1]
+            things.push(ic_war.Thing { at: spot_from(m.0), name: def.display.clone(), worth: def.price })
+        }
+    }
+    g.camp.war.bosses[i].who = who
+    let places = ic_war.places(g.realty.land, mut g.realty.map, picked, things)
+    for n in 0..places.len() {
+        places[n].guns = war_guns(g, places[n])
+        places[n].ring = war_ring(mut g, places[n])
+    }
+    g.camp.war.bosses[i].places = places
+    g.camp.war.bosses[i].guns = war_gun_list(g, key)
+}
+
+fn Camp.look(mut c: Camp, key: u64) -> u64 {
+    for i in 0..c.looks.len() { if c.looks[i].player == key { return i } }
+    c.looks.push(ic_war.WarLook.new(key))
+    c.looks.len() - 1
+}
+
+fn war_enter(mut g: Game, player: u32, v: View) -> View needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key != 0 {
+        let i = war_boss(mut g, player, key)
+        war_places(mut g, player, key, i)
+        if v.kind == ic_war.PAGE_FORT { fort_open(mut g, player, key) }
+    }
+    v
+}
+
+fn war_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let .Some(b) = g.camp.war.boss(key) else { return .None }
+    if war_slots(v) > 0 { return proving_page(g, v) }
+    if v.kind == ic_war.PAGE_FORT { return .Some(fort_page(mut g, player, key, v.tab)) }
+    let l = g.camp.look(key)
+    if v.kind == ic_war.PAGE_ARMS { return .Some(g.camp.war.page_arms(g.camp.looks[l], b, v.tab, g.trade.held(player), war_today(g), g.lands.realm, g.lands.t, mut g.trade.market, g.lands.realm.now)) }
+    if v.kind == ic_war.PAGE_DUMP { return g.camp.war.page_dump(b, view_spot(v), g.trade.market) }
+    if v.kind == ic_war.PAGE_GUN { return g.camp.war.page_gun(g.combat.rules.t, b, view_spot(v), g.trade.market) }
+    if v.kind == ic_war.PAGE_CONSOLE {
+        let .Some(c) = g.camp.war.console_at(view_spot(v)) else { return .None }
+        let grounds = war_grounds(g, player, key, c)
+        if !g.camp.war.book.consoles[c].open_to(grounds, key) { return .None }
+        let status = war_status(g, key, c, grounds)
+        if status.on && v.tab == ic_war.TAB_STOCK { war_tell_stock(mut g, key, c, grounds, mut status) }
+        return .Some(g.camp.war.page_console(c, grounds, status, v.tab))
+    }
+    if v.kind == ic_war.PAGE_STAFF { return .Some(g.camp.war.page_staff(g.camp.looks[l], b, v.tab, g.trade.market.balance(key), g.lands.realm.now)) }
+    .Some(g.camp.war.page_room(mut g.camp.looks[l], b, v.tab, g.lands.realm, g.lands.t, realm_clock(g)))
+}
+
+fn war_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return "" }
+    if war_slots(v) > 0 { return proving_act(mut g, player, v, act) }
+    if v.kind == ic_war.PAGE_GUN { return gun_act(mut g, player, v, act) }
+    if v.kind == ic_war.PAGE_FORT { return fort_act(mut g, player, key, act) }
+    if v.kind == ic_war.PAGE_WAR && act.verb >= ic_war.DO_WALL && act.verb <= ic_war.DO_WALLS_OWN { return walls_act(mut g, player, key, act) }
+    let b = war_boss(mut g, player, key)
+    let turn = ic_war.Turn.new(realm_clock(g))
+    if v.kind == ic_war.PAGE_CONSOLE {
+        let .Some(c) = g.camp.war.console_at(view_spot(v)) else { return "" }
+        let grounds = war_grounds(g, player, key, c)
+        if !g.camp.war.book.consoles[c].open_to(grounds, key) { return "" }
+        let status = war_status(g, key, c, grounds)
+        let said = g.camp.war.click_console(c, grounds, status, act, g.trade.market.player_name(key), mut turn)
+        war_settle(mut g, turn)
+        return said
+    }
+    war_places(mut g, player, key, b)
+    let l = war_route(mut g, key)
+    if act.verb == ic_war.DO_POST { war_spots(mut g, b) }
+    let said = if v.kind == ic_war.PAGE_ARMS { g.camp.war.click_arms(mut g.camp.looks[l], b, act, g.trade.held(player), war_today(g), mut g.lands.realm, g.lands.t, mut g.trade.market, mut turn) }
+        else if v.kind == ic_war.PAGE_DUMP { g.camp.war.click_dump(b, view_spot(v), act, g.trade.held(player), mut turn) }
+        else { g.camp.war.click(mut g.camp.looks[l], b, act, mut g.lands.realm, g.lands.t, mut g.trade.market, mut turn) }
+    war_settle(mut g, turn)
+    war_marks(mut g)
+    said
+}
+
+/// `/indcthreat` and what the buttons in the chat type after it.
+fn war_threat(mut g: Game, player: u32, what: str) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let b = war_boss(mut g, player, key)
+    war_places(mut g, player, key, b)
+    let turn = ic_war.Turn.new(realm_clock(g))
+    g.camp.war.asked(b, what, mut g.lands.realm, g.lands.t, mut g.trade.market, mut turn)
+    war_settle(mut g, turn)
+    war_marks(mut g)
+}
+
+fn view_spot(v: View) -> ic_war.Spot { ic_war.Spot { x: v.x.to_i64(), y: v.y.to_i64(), z: v.z.to_i64() } }
+
+fn war_today(g: Game) -> ic_war.Today {
+    let at = g.realty.map.spawn
+    ic_war.Today { day: market_day(g), seed: g.work.seed, spawn: (at.0, at.2) }
+}
+
+/// The clerk of a defense company was clicked: its orders open, and it buys for as long as the player stays about.
+fn sales_click(mut g: Game, m: u64, player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.folk.cast.members[m].area != Area.People.number() { return false }
+    let company = g.folk.people.t.towns.rows[g.folk.cast.members[m].key].company.clone()
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    company != "" && arms_counter(mut g, player, company, dim, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32())
+}
+
+/// Opens the orders of a defense company for a player who stands before its sales officer at x, z; "" for `company`
+/// opens the jobs of the underground. False when there is no such company. Other areas call this.
+pub fn arms_counter(mut g: Game, player: u32, company: str, dim: i32, x: i32, y: i32, z: i32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(player)
+    if key == 0 || (company != "" && g.camp.war.company(company) is .None) { return false }
+    let l = g.camp.look(key)
+    if company != "" {
+        if ic_people.is_night(realm_clock(g).time, false) {
+            let _ = ic_host.tell(player, "[Defense] ${g.camp.war.t.companies[g.camp.war.company(company) ?? 0].name} is closed until dawn.")
+            return true
+        }
+        g.camp.looks[l].company = company.clone()
+        g.camp.looks[l].visit = .Some((g.lands.realm.now, x.to_i64(), z.to_i64()))
+    }
+    g.open(player, View { area: .War, kind: ic_war.PAGE_ARMS, tab: if company == "" { ic_war.TAB_RUNS } else { 0 }, dim: dim, x: x, y: y, z: z })
+}
+
+/// A click on one of ours: a guard brings up the Security app, with that guard picked for its owner.
+fn war_click(mut g: Game, player: u32, key: u64) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if key % 2 == FIGHTER { return .None }
+    let .Some(i) = g.camp.war.guard(key / 2) else { return .None }
+    let me = g.trade.account(player)
+    if g.camp.war.book.guards[i].owner != me { return .None }
+    let l = g.camp.look(me)
+    g.camp.looks[l].guard = key / 2
+    .Some(war_enter(mut g, player, war_view(ic_war.PAGE_STAFF)))
+}
+
+/// Guards take no harm from their owner or those who share the land with them.
+fn war_spares(g: Game, h: ic_host.Hurt) -> bool needs { marrow.WorldRead } {
+    if h.player == 0 { return false }
+    let .Some(id) = who_at(g.folk, h.dim, h.x, h.y, h.z) else { return false }
+    let .Some(m) = g.folk.cast.find(id) else { return false }
+    let who = g.folk.cast.members[m]
+    if who.area != Area.War.number() || who.key % 2 == FIGHTER { return false }
+    let .Some(i) = g.camp.war.guard(who.key / 2) else { return false }
+    let .Some(b) = g.camp.war.boss(g.trade.accounts.lookup(h.player) ?? 0) else { return false }
+    let guard = g.camp.war.book.guards[i]
+    guard.owner == g.camp.war.bosses[b].who.key || g.camp.war.bosses[b].places.any { p => p.has(guard.post.x, guard.post.z) }
+}
+
+// ---- time ----
+
+fn war_tick(mut g: Game, c: Crowd) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.lands.realm.now
+    war_placed(mut g)
+    proving_tick(mut g, c)
+    flak_tick(mut g, now)
+    mounts_tick(mut g, c)
+    forts_tick(mut g, c)
+    walls_tick(mut g, c)
+    war_blasts(mut g)
+    let turn = ic_war.Turn.new(realm_clock(g))
+    if now % RIDE_TICKS == 3 { war_ride_on(mut g, mut turn) }
+    war_fallen(mut g, mut turn)
+    if now % ic_war.FIGHT_STEP == 0 { g.camp.war.deserted() }
+    for n in 0..c.count {
+        let at = now + n.to_i64()
+        if at % ic_war.FIGHT_STEP != 0 { continue }
+        let player = c.ids[n]
+        let .Some(key) = g.trade.accounts.lookup(player) else { continue }
+        let fights = g.camp.war.raid(key)
+        if at % ic_war.STEP != 0 && fights is .None { continue }
+        let b = war_boss(mut g, player, key)
+        if fights is .Some(r) {
+            war_look_for(mut g, r, c)
+            if !ic_host.is_alive(player) { g.camp.war.died(key, g.lands.t, mut g.trade.market, mut turn) }
+            g.camp.war.fight(b, mut g.lands.realm, g.lands.t, mut g.trade.market, mut turn)
+        }
+        if at % ic_war.STEP != 0 { continue }
+        if at % PLACES_TICKS == 0 { war_places(mut g, player, key, b) }
+        g.camp.war.step(b, mut g.lands.realm, g.lands.t, mut g.trade.market, mut turn)
+        g.camp.war.muster_staff(b, mut g.trade.market, mut turn)
+        if g.camp.war.has_jobs(key) { g.camp.war.run_jobs(b, war_around(mut g, player, b), g.trade.held(player), mut g.lands.realm, g.lands.t, mut g.trade.market, mut turn) }
+        war_rounds(mut g, b, mut turn)
+        war_reports(mut g, b, mut turn)
+        if at % 100 == 0 { g.camp.war.idle(b, g.lands.realm, g.lands.t, mut turn) }
+    }
+    for owner in turn.musters.clone() { war_muster(mut g, owner, mut turn) }
+    war_settle(mut g, turn)
+    if now % 10 == 5 {
+        war_show(mut g, c)
+        garrison_arms(mut g)
+        if g.camp.war.raids.len() > 0 { raid_sides(mut g, c) }
+    }
+    raid_fights(mut g, c)
+    garrison_rides(mut g, c)
+    if now % 20 == 11 { garrison_warns(mut g, c) }
+    if now % 20 == 7 {
+        war_keep(mut g)
+        garrison_mends(mut g)
+    }
+    if now % 40 == 13 { walls_look(mut g, c) }
+    if now % 20 == 15 {
+        war_marks(mut g)
+        war_search(mut g)
+        war_holds(g)
+    }
+}
+
+/// Within 40 blocks each way, as patrols look out for guns.
+fn patrol_sees(dx: f64, dy: f64, dz: f64) -> bool { dx.abs() < 40.0 && dy.abs() < 40.0 && dz.abs() < 40.0 }
+
+/// Who may see somebody carrying guns, and who is with them. Soldiers and the police look out for them, guards do not.
+fn war_around(mut g: Game, player: u32, b: u64) -> ic_war.Around needs { marrow.WorldRead } {
+    let (x, y, z) = (g.camp.war.bosses[b].x, g.camp.war.bosses[b].y, g.camp.war.bosses[b].z)
+    let near = ic_war.Around { nation: if g.camp.war.bosses[b].here { g.realty.map.nation(whole(x), whole(z)) } else { "" }, night: ic_people.is_night(realm_clock(g).time, false) }
+    for o in g.camp.war.bosses { if o.who.key != g.camp.war.bosses[b].who.key && o.here && (o.x - x) * (o.x - x) + (o.y - y) * (o.y - y) + (o.z - z) * (o.z - z) < 576.0 { near.escort += 1 } }
+    for m in g.folk.cast.members {
+        // people a player hired are no patrol
+        if !m.law { continue }
+        let .Some(at) = g.folk.crowd.find(m.id) else { continue }
+        let q = g.folk.crowd.bodies[at]
+        if q.dim == 0 && patrol_sees(q.x - x, q.y - y, q.z - z) { near.patrols += 1 }
+    }
+    for c in g.combat.police.cars { if patrol_sees(c.c.at.x - x, c.c.at.y - y, c.c.at.z - z) { near.patrols += 1 } }
+    for h in g.combat.police.copters { if patrol_sees(h.h.at.x - x, h.h.at.y - y, h.h.at.z - z) { near.patrols += 1 } }
+    for v in g.garage.m.v { if v.dim == 0 && g.garage.m.t.ids[v.profile.to_u64()].contains("police") && patrol_sees(v.x - x, v.y - y, v.z - z) { near.patrols += 1 } }
+    near.ride = war_ride(g, player)
+    near
+}
+
+/// What a player sits in or on: something armoured hides guns better.
+fn war_ride(g: Game, player: u32) -> ic_war.Ride {
+    let .Some(r) = g.garage.riders.find({ r => r.id == player }) else { return .Walks }
+    for v in g.garage.m.v {
+        if !v.extra.passengers.contains(r.key) { continue }
+        let kind = g.garage.m.t.ids[v.profile.to_u64()]
+        return if kind.contains("apc") || kind.contains("tank") || kind.contains("armored") { .Armored } else { .Rides }
+    }
+    .Walks
+}
+
+/// Brings about what the rules decided.
+fn war_settle(mut g: Game, turn: ic_war.Turn) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if turn.says.len() == 0 && turn.gifts.len() == 0 && turn.drops.len() == 0 && turn.losses.len() == 0 && turn.takes.len() == 0 && turn.news.len() == 0 && turn.loads.len() == 0 && turn.doors.len() == 0 && turn.sirens.len() == 0 && turn.lights.len() == 0 && turn.errands.len() == 0 && turn.walls.len() == 0 { return }
+    war_works(mut g, turn)
+    for e in turn.errands { if e.1 { let _ = g.work.courier_go(e.0, ic_work.RUN_GUNS) } else { g.work.courier_home(e.0, ic_work.RUN_GUNS) } }
+    let ids: [u32; 1024] = [0; 1024]
+    let n = ic_host.player_list(mut ids).to_u64()
+    for s in turn.says {
+        let .Some(player) = player_among(g, ids[0..n], s.to) else { continue }
+        match s.voice {
+            .Bar => ic_host.say_bar(player, s.text),
+            .Chat => match s.link {
+                .Some(l) => { let _ = ic_host.tell_json(player, "{\"text\":\"${l.0}\",\"color\":\"aqua\",\"click_event\":{\"action\":\"run_command\",\"command\":\"${l.1}\"}},{\"text\":\"${s.text}\",\"color\":\"gray\"}") },
+                .None => { let _ = ic_host.tell(player, s.text) },
+            },
+            .Horn => {
+                let _ = ic_host.tell(player, s.text)
+                ic_host.say_big(player, s.title, "")
+                ic_host.sound_to(player, HORN, 64.0, 1.0, .Hostile)
+            },
+        }
+    }
+    for q in turn.walls { walls_lost(mut g, player_among(g, ids[0..n], q.0), q.0, q.1) }
+    for t in turn.takes { if player_among(g, ids[0..n], t.0) is .Some(player) { let _ = take_stack(player, t.1, t.2) } }
+    for l in turn.loads { war_feed(mut g, l.0, l.1, l.2) }
+    for line in turn.news { let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "crime", headline: line.clone() }, g.trade.market.now) }
+    for gift in turn.gifts { if player_among(g, ids[0..n], gift.0) is .Some(player) { g.trade.give(player, gift.1) } }
+    for d in turn.drops {
+        let bits = item_bits(d.1.item)
+        drop_held(0, d.0.x.to_i32(), d.0.y.to_i32(), d.0.z.to_i32(), ic_host.StackInfo { bits: bits[0], count: d.1.count.to_u32() })
+    }
+    for l in turn.losses {
+        let mid = chunk_at(l.around)
+        let chunks: Vec<(i32, i32)> = []
+        if l.share {
+            chunks.push(mid)
+            for s in l.near { if chunks.len() < MAX_SEARCHED && !chunks.contains(chunk_at(s)) { chunks.push(chunk_at(s)) } }
+        } else {
+            // around a lost objective they only take from what is loaded anyway
+            for x in -1..2i32 { for z in -1..2i32 { if ic_host.is_loaded(0, (mid.0 + x) * 16, (mid.1 + z) * 16) { chunks.push((mid.0 + x, mid.1 + z)) } } }
+        }
+        g.camp.searches.push(Search { loss: l.clone(), chunks: chunks, until: g.lands.realm.now + SEARCH_TICKS })
+    }
+}
+
+fn chunk_at(s: ic_war.Spot) -> (i32, i32) { ((s.x >> 4).to_i32(), (s.z >> 4).to_i32()) }
+
+/// Where a column can be stood in, outdoors.
+fn war_ground(mut g: Game, x: i64, z: i64) -> Option<ic_war.Spot> needs { marrow.WorldRead } {
+    let .Some(y) = ic_host.ground_y(0, x.to_i32(), z.to_i32()) else { return .None }
+    if !can_stand(mut g, ic_people.block(0, x.to_i32(), y, z.to_i32())) { return .None }
+    .Some(ic_war.Spot { x: x, y: y.to_i64(), z: z })
+}
+
+/// Where guards can stand around a boss who sends them there.
+fn war_spots(mut g: Game, b: u64) needs { marrow.WorldRead } {
+    let (x, y, z) = (whole(g.camp.war.bosses[b].x), whole(g.camp.war.bosses[b].y), whole(g.camp.war.bosses[b].z))
+    let out: Vec<ic_war.Spot> = []
+    for r in 0i64..6 {
+        for dx in -r..(r + 1) {
+            for dz in -r..(r + 1) {
+                if std.num.max(dx.abs(), dz.abs()) != r { continue }
+                for dy in [0i64, -1, 1, -2, 2] {
+                    if !can_stand(mut g, ic_people.block(0, (x + dx).to_i32(), (y + dy).to_i32(), (z + dz).to_i32())) { continue }
+                    out.push(ic_war.Spot { x: x + dx, y: y + dy, z: z + dz })
+                    break
+                }
+            }
+        }
+    }
+    g.camp.war.bosses[b].spots = out
+}
+
+/// Finds a spot for one guard who should be here by now.
+fn war_reports(mut g: Game, b: u64, mut turn: ic_war.Turn) needs { marrow.WorldRead } {
+    let key = g.camp.war.bosses[b].who.key
+    for i in 0..g.camp.war.book.guards.len() {
+        let guard = g.camp.war.book.guards[i].clone()
+        if guard.owner != key || !g.camp.war.reports(i, turn.clock.now) || !ic_host.is_loaded(0, guard.post.x.to_i32(), guard.post.z.to_i32()) { continue }
+        for p in g.camp.war.bosses[b].places.clone() {
+            if !p.has(guard.post.x, guard.post.z) { continue }
+            let open: Vec<ic_war.Spot> = []
+            for c in ic_war.columns(p) { if war_ground(mut g, c.0, c.1) is .Some(s) { open.push(s) } }
+            if g.camp.war.spot(p, open) is .Some(s) && g.camp.war.report(i, s, p.name, mut g.trade.market, mut turn) {
+                g.camp.fresh.retain { v => v.0 != guard.id }
+                g.camp.fresh.push((guard.id, s))
+            }
+            return
+        }
+    }
+}
+
+// ---- fighters ----
+
+/// Where they go for, as soon as it is loaded, where each of them is, and whether anybody is there to see it.
+fn war_look_for(mut g: Game, r: u64, c: Crowd) needs { marrow.WorldRead } {
+    let goal = g.camp.war.raids[r].goal
+    if goal.y == 0 && ic_host.ground_y(0, goal.x.to_i32(), goal.z.to_i32()) is .Some(y) { g.camp.war.raids[r].goal.y = y.to_i64() }
+    for u in 0..g.camp.war.raids[r].units.len() {
+        let unit = g.camp.war.raids[r].units[u].id
+        if war_body(g.folk, unit * 2 + FIGHTER) is .Some(s) { g.camp.war.raids[r].units[u].at = s }
+    }
+    let seen = false
+    for n in 0..c.count { if c.dims[n] == 0 && g.camp.war.raids[r].seen_from(c.xs[n], c.ys[n], c.zs[n]) { seen = true } }
+    g.camp.war.raids[r].seen = seen
+    raid_hides(mut g, r)
+}
+
+fn war_body(f: Folk, key: u64) -> Option<ic_war.Spot> {
+    for m in f.cast.members {
+        if m.area != Area.War.number() || m.key != key { continue }
+        let .Some(at) = f.crowd.find(m.id) else { return .None }
+        // on the way with nobody near: they are nowhere until the clock has them there
+        if f.crowd.bodies[at].act == .Away { return .None }
+        let b = ic_people.body_block(f.crowd.bodies[at])
+        return .Some(ic_war.Spot { x: b.x.to_i64(), y: b.y.to_i64(), z: b.z.to_i64() })
+    }
+    .None
+}
+
+/// Finds a wave the ground it sets out from, and each of them a place near what they go for.
+fn war_muster(mut g: Game, owner: u64, mut turn: ic_war.Turn) needs { marrow.WorldRead } {
+    let .Some(r) = g.camp.war.raid(owner) else { return }
+    let goal = g.camp.war.raids[r].goal
+    let from: Option<ic_war.Spot> = .None
+    for w in g.camp.war.ways_in(r) {
+        if from is .Some(_) || g.realty.land.at(w.0, w.1) is .Owned { .. } { continue }
+        // Out of sight of everybody the ground is not known; they walk there all the same.
+        from = if ic_host.is_loaded(0, w.0.to_i32(), w.1.to_i32()) { war_ground(mut g, w.0, w.1) } else { .Some(ic_war.Spot { x: w.0, y: goal.y, z: w.1 }) }
+    }
+    g.camp.war.muster(owner, from, mut g.lands.realm, g.lands.t, mut turn)
+    war_send(mut g, owner)
+    if g.camp.war.raid(owner) is .Some(now) { war_ride_out(mut g, now) }
+}
+
+/// Puts everybody new of a raid on the ground and tells them where to go.
+fn war_send(mut g: Game, owner: u64) needs { marrow.WorldRead } {
+    let .Some(r) = g.camp.war.raid(owner) else { return }
+    let goal = g.camp.war.raids[r].goal
+    let near: Vec<ic_war.Spot> = []
+    for ring in 1..5i64 {
+        for (dx, dz) in [(1i64, 0i64), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)] {
+            for dy in [0i64, 1, -1] {
+                let s = ic_war.Spot { x: goal.x + dx * ring, y: goal.y + dy, z: goal.z + dz * ring }
+                if can_stand(mut g, ic_people.block(0, s.x.to_i32(), s.y.to_i32(), s.z.to_i32())) {
+                    near.push(s)
+                    break
+                }
+            }
+        }
+    }
+    for u in 0..g.camp.war.raids[r].units.len() {
+        let unit = g.camp.war.raids[r].units[u].clone()
+        if unit.to != unit.from || unit.vehicle != "" { continue }
+        let start = war_ground(mut g, unit.from.x, unit.from.z) ?? unit.from
+        g.camp.war.raids[r].units[u].from = start
+        g.camp.war.raids[r].units[u].at = start
+        g.camp.war.raids[r].units[u].to = if near.len() == 0 { goal } else { near[u % near.len()] }
+    }
+}
+
+/// What the working sentries and mounted guns of a place are worth in its defence.
+fn war_guns(g: Game, p: ic_war.Place) -> i64 {
+    let sum: i64 = 0
+    for o in g.combat.posts.all {
+        if o.s.dim != 0 || !p.has(o.s.x.to_i64(), o.s.z.to_i64()) || !ic_fight.sentry_working(o.s.mode, o.s.rounds(g.combat.rules.t), g.camp.war.knocked(post_spot(o.s))) { continue }
+        sum += g.combat.rules.t.sentry_kinds[o.s.kind.to_u64()].defense.to_i64()
+    }
+    sum + g.camp.war.gun_worth(g.combat.rules.t, p)
+}
+
+/// Takes note of guards and fighters who died.
+fn war_fallen(mut g: Game, mut turn: ic_war.Turn) {
+    let mine = Area.War.number()
+    if !g.folk.cast.fallen.any({ f => f.area == mine }) { return }
+    for f in g.folk.cast.fallen {
+        if f.area != mine { continue }
+        let at = ic_war.Spot { x: f.at.x.to_i64(), y: f.at.y.to_i64(), z: f.at.z.to_i64() }
+        if f.key % 2 == FIGHTER { g.camp.war.fell(f.key / 2, at, g.lands.t, mut turn) } else { g.camp.war.guard_fell(f.key / 2, at, mut turn) }
+    }
+    g.folk.cast.fallen = g.folk.cast.fallen.filter { f => f.area != mine }
+}
+
+fn war_part(key: u64, name: str, look: str, held: str, from: ic_war.Spot, to: ic_war.Spot) -> ic_people.Part {
+    ic_people.Part { key: key, name: name.clone(), look: look.clone(), held: held.clone(), from: ic_people.block(0, from.x.to_i32(), from.y.to_i32(), from.z.to_i32()), safe: false,
+        order: ic_people.Order { role: ic_people.STEADY, place: ic_people.block(0, to.x.to_i32(), to.y.to_i32(), to.z.to_i32()), goal: .Guard, speed: ic_people.walk_speed(0.3, 1.0) } }
+}
+
+/// The names of a crime group's gunmen are red.
+const GUNMAN_COLOR: u32 = 0xFF5555FF
+
+/// Shows the guards near a player and everybody who fights.
+fn war_show(mut g: Game, c: Crowd) needs { marrow.WorldRead } {
+    if g.camp.war.book.guards.len() == 0 && g.camp.war.raids.len() == 0 && g.camp.war.book.damage.is_empty() && !g.camp.shown { return }
+    let parts: Vec<ic_people.Part> = []
+    for i in 0..g.camp.war.book.guards.len() {
+        let guard = g.camp.war.book.guards[i].clone()
+        if guard.duty is .Here { } else { continue }
+        let to = guard.post
+        if guard.task == .Follow && g.camp.war.boss(guard.owner) is .Some(b) && g.camp.war.bosses[b].here {
+            // two steps beside their boss, each a little further along
+            let side = (i % 3).to_i64() - 1
+            to = war_ground(mut g, whole(g.camp.war.bosses[b].x) + 2, whole(g.camp.war.bosses[b].z) + side) ?? to
+            let gap = war_body(g.folk, guard.id * 2) ?? to
+            if (gap.x - to.x).abs() <= 3 && (gap.z - to.z).abs() <= 3 { to = gap }
+        }
+        // whoever is called in stands beside the barracks, not in it
+        if guard.task is .Crew { .. } { to = g.camp.war.goes(i) }
+        else if guard.tier == ic_war.RUNNER || guard.task == .Patrol || g.camp.war.book.barracks.contains(to) { to = war_beside(mut g, g.camp.war.goes(i)) }
+        if !near_somebody(c, to) { continue }
+        let from = to
+        for v in g.camp.fresh { if v.0 == guard.id { from = v.1 } }
+        let (held, worn) = g.camp.war.dressed(i)
+        parts.push(war_part(guard.id * 2, "${g.camp.war.t.tiers[guard.tier.to_u64()].title}${if guard.tier == ic_war.RUNNER { "" } else { " guard" }} ${guard.name}", "guard", held, from, to))
+        let last = parts.len() - 1
+        parts[last].worn = worn
+        parts[last].armor = g.camp.war.armor_of(i, g.combat.rules.t)
+        parts[last].health = g.camp.war.t.tiers[guard.tier.to_u64()].hp.to_f64()
+        parts[last].guard = guard.tier != ic_war.RUNNER
+    }
+    for r in g.camp.war.raids {
+        for u in r.units {
+            if u.down || u.vehicle != "" { continue }
+            let gang = ic_realm.gang_exists(g.lands.t, u.side)
+            let home = if gang { ic_realm.gang_homes(g.lands.t, u.side)[0].clone() } else { u.side.clone() }
+            let key = u.id * 2 + FIGHTER
+            parts.push(war_part(key, u.name, clothed(g.folk, key, if ic_realm.nation_exists(g.lands.t, home) { home } else { "red_mesa" }, if gang { "gang_${u.side}" } else { "trooper" }), "carbine", u.from, u.to))
+            let last = parts.len() - 1
+            parts[last].color = if gang { GUNMAN_COLOR } else { g.folk.ink(u.side) }
+            parts[last].law = true
+            parts[last].health = FIGHTER_HEALTH
+            parts[last].armor = FIGHTER_ARMOR
+            // hired guards and sentries shoot these on sight
+            parts[last].raider = !u.ally
+        }
+    }
+    walls_crew(mut g, c, mut parts)
+    g.camp.shown = parts.len() > 0
+    g.camp.fresh.retain { v => !parts.any { p => p.key == v.0 * 2 } }
+    g.folk.show(.War, parts)
+}
+
+fn near_somebody(c: Crowd, s: ic_war.Spot) -> bool {
+    for i in 0..c.count { if c.dims[i] == 0 && (c.xs[i] - s.x).abs() < GUARD_BLOCKS && (c.zs[i] - s.z).abs() < GUARD_BLOCKS { return true } }
+    false
+}
+
+// ---- losses ----
+
+/// Keeps machines out of order while they are damaged, and forgets those that are gone.
+fn war_marks(mut g: Game) {
+    if g.camp.war.book.harm.len() == 0 && g.camp.marked.len() == 0 { return }
+    let marked: Vec<ic_war.Spot> = []
+    for h in g.camp.war.book.harm { if war_machine(g, h.at) is .Some(_) { marked.push(h.at) } }
+    g.camp.war.book.harm = g.camp.war.book.harm.filter { h => marked.contains(h.at) }
+    for s in g.camp.marked.clone() { if !marked.contains(s) && war_machine(g, s) is .Some(m) { g.work.machines[m].damaged = false } }
+    for s in marked { if war_machine(g, s) is .Some(m) { g.work.machines[m].damaged = true } }
+    g.camp.marked = marked
+}
+
+fn war_machine(g: Game, s: ic_war.Spot) -> Option<u64> { machine_of(g, ic_people.block(0, s.x.to_i32(), s.y.to_i32(), s.z.to_i32())) }
+
+/// Robs the storages whose chunks are loaded by now.
+fn war_search(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.camp.searches.len() == 0 { return }
+    let wait: Vec<Search> = []
+    let ready: Vec<Search> = []
+    for s in std.mem.replace(mut g.camp.searches, []) {
+        let there = s.chunks.all { c => ic_host.is_loaded(0, c.0 * 16, c.1 * 16) }
+        if there || g.lands.realm.now >= s.until { ready.push(s.clone()) } else { wait.push(s.clone()) }
+    }
+    g.camp.searches = wait
+    let turn = ic_war.Turn.new(realm_clock(g))
+    for s in ready {
+        let (finds, chests, items) = war_finds(mut g, s)
+        let picks = g.camp.war.loot(s.loss, finds, items, mut turn)
+        for p in picks {
+            let f = finds[p.0]
+            let at = chests[f.chest]
+            let h = ic_host.storage_get(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), f.slot.to_u16())
+            let _ = ic_host.storage_take(0, at.x.to_i32(), at.y.to_i32(), at.z.to_i32(), some_of(h, p.1.to_u32()))
+        }
+    }
+    war_settle(mut g, turn)
+}
+
+/// What lies in the chests of the searched chunks that stand on the land, in the order the raiders come to them, and how many
+/// things there are in all. A loot chest nobody has opened stays shut.
+fn war_finds(mut g: Game, s: Search) -> (Vec<ic_war.Find>, Vec<ic_war.Spot>, i64) needs { marrow.WorldRead } {
+    let all: Vec<ic_war.Spot> = []
+    for c in s.chunks {
+        let (x, z) = (c.0 * 16, c.1 * 16)
+        for b in ic_host.containers_in(0, x, WORLD_FLOOR, z, x + 15, WAR_TOP, z + 15) {
+            if !s.loss.land.any({ a => a.has(b.x.to_i64(), b.z.to_i64()) }) || ic_host.is_unopened(0, b.x, b.y, b.z) { continue }
+            // both halves of a double chest lead to the same storage
+            let .Some(w) = ic_host.storage_whole(0, b.x, b.y, b.z) else { continue }
+            let at = ic_war.Spot { x: w.0.to_i64(), y: w.1.to_i64(), z: w.2.to_i64() }
+            if !all.contains(at) { all.push(at) }
+        }
+    }
+    let chests: Vec<ic_war.Spot> = []
+    for i in g.camp.war.mixed(all.len()) { chests.push(all[i]) }
+    let finds: Vec<ic_war.Find> = []
+    let items: i64 = 0
+    for i in 0..chests.len() { items += war_open(g, chests[i], i, mut finds) }
+    (finds, chests, items)
+}
+
+/// Adds what is in one chest and answers how many things that are.
+fn war_open(g: Game, at: ic_war.Spot, chest: u64, mut finds: Vec<ic_war.Find>) -> i64 needs { marrow.WorldRead } {
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    let items: i64 = 0
+    for s in 0..STORAGE_SLOTS {
+        let h = ic_host.storage_get(0, x, y, z, s)
+        items += h.count.to_i64()
+        // they never carry more than three stacks, so the first few hundred are plenty to choose from
+        if finds.len() >= MAX_FINDS { continue }
+        let .Some(n) = g.trade.by_bits.lookup(h.bits) else { continue }
+        let (marks, plain) = ic_host.marks_read(h.meta)
+        if h.count == 0 || !plain { continue }
+        let piece = g.trade.piece_of(marks)
+        let base = g.trade.market.base(g.trade.names[n])
+        finds.push(ic_war.Find { chest: chest, slot: s.to_u64(), item: g.trade.names[n].clone(), count: h.count.to_i64(), piece: piece.clone(),
+            each: if piece.paid > 0 { std.num.min(base, piece.paid) } else { base } })
+    }
+    items
+}
+
+/// Asks for the chunks a raid or a search needs.
+fn war_holds(g: Game) needs { marrow.WorldWrite } {
+    for r in g.camp.war.raids { if !r.waits() { let (cx, cz) = chunk_at(r.goal); ic_host.keep_chunk(0, cx, cz) } }
+    for s in g.camp.searches { for (cx, cz) in s.chunks { ic_host.keep_chunk(0, cx, cz) } }
+}
+
+// ---- comings, goings and saves ----
+
+fn war_leave(mut g: Game, player: u32) {
+    let .Some(key) = g.trade.accounts.lookup(player) else { return }
+    g.camp.war.left(key)
+    g.camp.looks = g.camp.looks.filter { l => l.player != key }
+    g.camp.forts.desks.retain({ d => d.look.player != key })
+}
+
+fn war_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    if !g.camp.war.load(data) { fail .Short }
+    g.camp.marked = []
+    for h in g.camp.war.book.harm { g.camp.marked.push(h.at) }
+    g.camp.flaks = []
+    for i in 0..g.camp.war.book.shown.len() {
+        let post = (g.camp.war.book.shown[i].at, g.camp.war.book.shown[i].kind)
+        g.camp.flak_stands(post.0, post.1)
+    }
+}
+
+/// "/indc war SOURCE": an attack on the player's nearest site in a minute, however small, for operators to try things out.
+fn war_try(mut g: Game, player: u32, source: str) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = if player == 0 { 0 } else { g.trade.account(player) }
+    if key == 0 { return "Only a player can be attacked." }
+    if !ic_war.sources(g.lands.t).contains(source) { return "Unknown source: $source" }
+    if g.camp.war.raid(key) is .Some(_) { return "A raid is already running." }
+    let b = war_boss(mut g, player, key)
+    war_places(mut g, player, key, b)
+    let best: Option<ic_war.Place> = .None
+    let near: f64 = 1.0e18
+    for p in g.camp.war.bosses[b].places {
+        let away = p.away(g.camp.war.bosses[b].x, g.camp.war.bosses[b].z)
+        if p.owner == key && away < near {
+            near = away
+            best = .Some(p.clone())
+        }
+    }
+    let .Some(p) = best else { return "You have no land of your own." }
+    let turn = ic_war.Turn.new(realm_clock(g))
+    g.camp.war.warn(b, source, p, 60, true, mut g.lands.realm, g.lands.t, mut turn)
+    war_settle(mut g, turn)
+    "An attack by $source is on its way."
+}

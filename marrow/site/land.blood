@@ -1,0 +1,1454 @@
+namespace ic_site
+// Ground that can be owned: building lots, park plots, parcels of free land and single chunks. Lots and planned
+// ground are tables taken from the original's own nations world; the save holds only who owns what.
+
+pub const MAX_CHUNKS: u64 = 48
+pub const MAX_PARCELS: u64 = 6
+pub const MAX_HUGE: u64 = 16
+pub const MAX_PARTNERS: u64 = 8
+pub const DEED_PRICE: i64 = 250
+/// Streets, fence, lamps and power already laid to an industrial park's plot.
+pub const GROUND_WORKS: i64 = 155000
+pub const PARK_PLOT: str = "park_plot"
+pub const LAND_VERSION: u16 = 1
+const back_share: f64 = 0.85
+const land_edge: i64 = 12032
+const near_spawn: i64 = 200
+const near_town: i64 = 64
+const near_owner: i64 = 16
+const near_road: i64 = 8
+const near_building: i64 = 4
+const sea_level: f64 = 63.0
+const week_ticks: i64 = 168000
+// Squares looked at for one press of "Find free land".
+const search_tries: u64 = 1500
+
+@derive(Copy, Eq, std.Json, bind.Pack)
+pub struct Area { pub x0: i64, pub z0: i64, pub x1: i64, pub z1: i64 }
+
+pub fn Area.has(a: Area, x: i64, z: i64) -> bool { x >= a.x0 && x <= a.x1 && z >= a.z0 && z <= a.z1 }
+pub fn Area.meets(a: Area, b: Area) -> bool { a.x0 <= b.x1 && a.x1 >= b.x0 && a.z0 <= b.z1 && a.z1 >= b.z0 }
+pub fn Area.inside(a: Area, b: Area) -> bool { a.x0 >= b.x0 && a.x1 <= b.x1 && a.z0 >= b.z0 && a.z1 <= b.z1 }
+pub fn Area.grow(a: Area, by: i64) -> Area { Area { x0: a.x0 - by, z0: a.z0 - by, x1: a.x1 + by, z1: a.z1 + by } }
+pub fn Area.width(a: Area) -> i64 { a.x1 - a.x0 + 1 }
+pub fn Area.depth(a: Area) -> i64 { a.z1 - a.z0 + 1 }
+pub fn Area.size(a: Area) -> i64 { a.width() * a.depth() }
+/// The middle, rounded towards zero as the original does.
+pub fn Area.middle(a: Area) -> (i64, i64) { ((a.x0 + a.x1) / 2, (a.z0 + a.z1) / 2) }
+pub fn Area.text(a: Area) -> str { "${a.width()}x${a.depth()}" }
+
+/// How far a point is from the area, 0 inside it.
+pub fn Area.gap(a: Area, x: i64, z: i64) -> f64 {
+    let dx = std.num.max(0, std.num.max(a.x0 - x, x - a.x1)).to_f64()
+    let dz = std.num.max(0, std.num.max(a.z0 - z, z - a.z1)).to_f64()
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+fn Area.side_of(a: Area, x: f64, z: f64) -> u8 {
+    let side: u8 = 0
+    if x < a.x0.to_f64() { side |= 1 } else if x > (a.x1 + 1).to_f64() { side |= 4 }
+    if z < a.z0.to_f64() { side |= 2 } else if z > (a.z1 + 1).to_f64() { side |= 8 }
+    side
+}
+
+/// Whether the straight line between two points touches the area.
+pub fn Area.crossed(a: Area, from: (i64, i64), to: (i64, i64)) -> bool {
+    let x = from.0.to_f64()
+    let z = from.1.to_f64()
+    let tx = to.0.to_f64()
+    let tz = to.1.to_f64()
+    let there = a.side_of(tx, tz)
+    if there == 0 { return true }
+    loop {
+        let here = a.side_of(x, z)
+        if here == 0 { return true }
+        if (here & there) != 0 { return false }
+        if (here & 5) != 0 {
+            let edge = if (here & 4) != 0 { (a.x1 + 1).to_f64() } else { a.x0.to_f64() }
+            z += (edge - x) * (tz - z) / (tx - x)
+            x = edge
+        } else {
+            let edge = if (here & 8) != 0 { (a.z1 + 1).to_f64() } else { a.z0.to_f64() }
+            x += (edge - z) * (tx - x) / (tz - z)
+            z = edge
+        }
+    }
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Size { S, M, L, XL, XXL }
+pub const SIZES: [Size; 5] = [.S, .M, .L, .XL, .XXL]
+pub fn Size.side(s: Size) -> i64 { match s { .S => 96, .M => 192, .L => 304, .XL => 448, .XXL => 608 } }
+fn Size.factor(s: Size) -> f64 { match s { .S => 1.0, .M => 0.85, .L => 0.7, .XL => 0.6, .XXL => 0.5 } }
+/// The square of this size around a point, on whole chunks.
+pub fn Size.at(s: Size, x: i64, z: i64) -> Area {
+    let side = s.side()
+    let x0 = ((x - side / 2 + 8) >> 4) << 4
+    let z0 = ((z - side / 2 + 8) >> 4) << 4
+    Area { x0: x0, z0: z0, x1: x0 + side - 1, z1: z0 + side - 1 }
+}
+
+/// Something on the market from the start. `tier` is 0 to 4 for the lots of the home park, whose prices drift, else -1.
+pub struct Lot {
+    pub key: str, pub name: str, pub nation: str, pub kind: str, pub area: Area, pub y: i64
+    pub price: i64, pub bare: bool, pub tier: i64
+    /// The building where it is smaller than its lot, else 0.
+    pub w: i64, pub d: i64
+    pub board: (i64, i64, i64)
+}
+
+/// Ground kept free for something of the map: `say` is what a buyer is told, with the place it means.
+/// With the code "site" only a parcel is refused there, with any other a deed too.
+pub struct Kept { pub code: str, pub say: str, pub area: Area, pub at: (i64, i64) }
+
+/// What stands in the world by now, told by the caller and not saved.
+pub struct Standing {
+    /// Those of one code follow each other; the margin each wants is in its area.
+    pub kept: Vec<Kept> = []
+    /// Points of the laid railways.
+    pub rails: Vec<(i64, i64)> = []
+    /// Buildings of players, with their owner.
+    pub built: Vec<(u64, Area)> = []
+    /// The edge of a world without the nation map.
+    pub border: Option<Area> = .None
+    /// The square last looked through for things of others, and where the first of them is.
+    pub things: Option<(Area, (i64, i64))> = .None
+}
+
+// Oil is the plot a nation sells with its field and the ground of the refinery.
+@derive(Eq, bind.Pack)
+pub enum What { Lot { key: str }, Chunk, Parcel { size: Size, nation: str }, Oil { nation: str } }
+
+@derive(Eq, bind.Pack)
+pub struct Person { pub key: u64, pub name: str }
+
+@derive(bind.Pack)
+pub struct Deed {
+    pub id: u64, pub what: What, pub area: Area
+    pub owner: Person
+    /// The company that holds it, or "".
+    pub company: str
+    pub paid: i64
+    /// What the owner wrote on the business sign.
+    pub sign: str
+    pub partners: Vec<Person>
+    /// Who was in the company that held this when it closed: they share a later sale.
+    pub heirs: Vec<Person>, pub heirs_of: str
+}
+
+/// The player who asks. `company` pays when it is not empty; `mates` are in a company with them.
+pub struct Who {
+    pub key: u64, pub name: str, pub company: str = "", pub admin: bool = false
+    pub companies: Vec<str> = [], pub boss_of: Vec<str> = [], pub mates: Vec<u64> = []
+    pub standing: Map<str, i64> = Map.new()
+}
+
+/// The company land goes to that this player hands over: the one they pay for now, or else their first; "" without any.
+pub fn Who.pays_as(w: Who) -> str { if w.company != "" { w.company.clone() } else if w.companies.len() > 0 { w.companies[0].clone() } else { "" } }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Spared { pub x: i64, pub z: i64 }
+
+pub struct Land {
+    pub kinds: SiteTables
+    pub lots: Vec<Lot>
+    kept: Vec<Kept>, roads: Vec<((i64, i64), (i64, i64))>
+    /// The access roads of the airports, opened or not.
+    links: Vec<((i64, i64), (i64, i64))>
+    /// The home park, and the ten huge lands with their blocks.
+    pub park: Option<Area>, pub lands: Vec<(str, Area)>, pub blocks: Vec<(str, Area)>
+    lot_of: Map<str, u64>
+    pub deeds: Vec<Deed>, pub next: u64
+    pub trend: Vec<f64>, pub week: i64
+    /// Names of the companies there are, refreshed by the caller; not saved.
+    pub firms: Map<str, str>
+    /// Parcels that belong to another one's site and do not count as parcels held; kept by the caller, not saved.
+    pub joined: Vec<u64>
+    /// The nations' oil plots, sold or not; set by the caller, not saved.
+    pub oil: Vec<Area>
+    /// Columns of a lot or the home park of an ordinary world where somebody had built before the town came. Nobody is kept off them.
+    pub spared: Vec<Spared>
+    /// Lots of airports that were closed again: nobody can buy them. Set by the caller, not saved.
+    pub shut: Vec<str>
+    pub now: Standing
+}
+
+@derive(Copy, Eq)
+pub enum Ground { Free, Park, Sale { lot: u64 }, Owned { deed: u64 } }
+
+/// `lots` and `kept` are data/property/lots.tsv and kept.tsv, read in the original's world.
+/// A lot: its own `key`; `name`, "" for the label of its `kind` in claim_kinds.tsv; `nation`, "" for the home park; the ground x0 z0 to
+/// x1 z1, both ends in it and the yard too; `y` the height of the ground block; `price` in dollars, in the home park the base price of its
+/// tier; `bare` 1 for land without a building; `tier` the row of tiers.tsv for the home park, else -1; `w` `d` the building where it is
+/// smaller than the ground, else 0; sx sy sz the block of its board, which in the home park stands on the side of the road.
+/// Kept ground: `code` is homepark (the whole park, once), land, block, road, aside_line (an airport's access road), or anything else for
+/// ground nobody may buy. Roads pass over "planned", "planned_first"
+/// (told before the sites of the map, all other ground behind them) and "aside", but not over those with _solid behind.
+pub fn Land.new(move kinds: SiteTables, lots: str, kept: str) -> Land {
+    let land = Land { kinds: kinds, lots: [], kept: [], roads: [], links: [], park: .None, lands: [], blocks: [], lot_of: Map.new(),
+        deeds: [], next: 1, trend: [1.0, 1.0, 1.0, 1.0, 1.0], week: 0, firms: Map.new(), joined: [], oil: [], spared: [], shut: [], now: Standing {} }
+    land.add_lots(lots)
+    let k = ic_core.Table.parse(kept)
+    for r in 0..k.len() {
+        let code = k.text(r, 0).to_owned()
+        let area = Area { x0: k.int(r, 2), z0: k.int(r, 3), x1: k.int(r, 4), z1: k.int(r, 5) }
+        let say = k.text(r, 1).to_owned()
+        if code == "road" { land.roads.push(((area.x0, area.z0), (area.x1, area.z1))) }
+        else if code == "aside_line" { land.links.push(((area.x0, area.z0), (area.x1, area.z1))) }
+        else if code == "homepark" { land.park = .Some(area) }
+        else if code == "land" { land.lands.push((say, area)) }
+        else if code == "block" { land.blocks.push((say, area)) }
+        else { land.kept.push(Kept { code: code, say: say, area: area, at: (k.int(r, 6), k.int(r, 7)) }) }
+    }
+    land
+}
+
+/// What the map has for sale, as long as no place of an ordinary world has it.
+pub struct MapLots { pub lots: Vec<Lot>, pub park: Option<Area> }
+
+/// Another world than the map's: none of its lots and kept ground are here.
+pub fn Land.leave_map(mut land: Land) -> MapLots {
+    let left = MapLots { lots: std.mem.take(mut land.lots), park: land.park }
+    land.lot_of = Map.new()
+    land.kept = []
+    land.roads = []
+    land.links = []
+    land.park = .None
+    land.lands = []
+    land.blocks = []
+    land.oil = []
+    left
+}
+
+/// The lots and the park of the map that belong to a copied place, moved with it, for `nation`. A key says where the lot is, so one known already stays.
+pub fn Land.settle(mut land: Land, map: MapLots, t: Twin, nation: str) {
+    let odd = t.turn & 1 == 1
+    for l in map.lots {
+        let a = t.over(l.area)
+        if !t.has(a.x0, a.z0) || !t.has(a.x1, a.z1) { continue }
+        land.put_on_sale(Lot { key: "${l.key}_at_${a.x0}_${a.z0}", nation: if l.nation == "" { "" } else { nation.clone() }, area: a, y: l.y + t.up,
+            w: if odd { l.d } else { l.w }, d: if odd { l.w } else { l.d }, board: t.here(l.board.0, l.board.1, l.board.2), ..l.clone() })
+    }
+    if map.park is .Some(p) && t.has(t.over(p).x0, t.over(p).z0) && t.has(t.over(p).x1, t.over(p).z1) { land.park = .Some(t.over(p)) }
+}
+
+/// Somebody had built in this column before the town came: it stays theirs to use, and a lot it lies on is not sold.
+pub fn Land.spare(mut land: Land, x: i64, z: i64) { if land.at(x, z) is .Sale { .. } || land.at(x, z) is .Park { land.spared.push(Spared { x: x, z: z }) } }
+
+/// Lots laid out like property/lots.tsv; one that is known already is left as it is.
+pub fn Land.add_lots(mut land: Land, lots: str) {
+    let t = ic_core.Table.parse(lots)
+    for r in 0..t.len() { land.put_on_sale(read_lot(t, r)) }
+}
+
+fn read_lot(t: ic_core.Table, r: u64) -> Lot {
+    Lot { key: t.text(r, 0).to_owned(), name: t.text(r, 1).to_owned(), nation: t.text(r, 2).to_owned(), kind: t.text(r, 3).to_owned(),
+            area: Area { x0: t.int(r, 4), z0: t.int(r, 5), x1: t.int(r, 6), z1: t.int(r, 7) }, y: t.int(r, 8), price: t.int(r, 9),
+            bare: t.int(r, 10) == 1, tier: t.int(r, 11), w: t.int(r, 12), d: t.int(r, 13), board: (t.int(r, 14), t.int(r, 15), t.int(r, 16)) }
+}
+
+/// The lots of data/property/air_lots.tsv, each with the folder of its airport.
+pub fn read_air_lots(text: str) -> Vec<(str, Lot)> {
+    let t = ic_core.Table.parse(text)
+    let out: Vec<(str, Lot)> = []
+    for r in 0..t.len() { out.push((t.text(r, 17).to_owned(), read_lot(t, r))) }
+    out
+}
+
+/// A lot another area knows of, unless the map's own list has it.
+pub fn Land.put_on_sale(mut land: Land, lot: Lot) {
+    if land.lot_of.lookup(lot.key) is .Some(_) { return }
+    land.lot_of.insert(lot.key.clone(), land.lots.len())
+    land.lots.push(lot.clone())
+}
+
+// ---- who may do what ----
+
+pub fn Deed.shared_with(d: Deed, who: Who) -> bool {
+    if d.owner.key == who.key { return true }
+    for p in d.partners { if p.key == who.key { return true } }
+    if d.company != "" { return who.companies.contains(d.company) }
+    // Land bought by a person is also open to those in a company with them; a building is not.
+    !(d.what is .Lot { .. }) && who.mates.contains(d.owner.key)
+}
+
+/// Whether it is one of the few parcels a buyer may hold.
+fn Deed.is_parcel(d: Deed) -> bool { d.what is .Parcel { .. } || d.what is .Oil { .. } }
+
+pub fn Land.lot_named(land: Land, key: str) -> Option<u64> { land.lot_of.lookup(key) }
+
+pub fn Land.deed_of(land: Land, lot: u64) -> Option<u64> {
+    // A park plot is held like a parcel, so that builders work on it.
+    let plot = land.lots[lot].kind == PARK_PLOT
+    for i in 0..land.deeds.len() {
+        if land.deeds[i].what is .Lot { key } && key == land.lots[lot].key || plot && land.deeds[i].area == land.lots[lot].area { return .Some(i) }
+    }
+    .None
+}
+pub fn Land.deed(land: Land, id: u64) -> Option<u64> {
+    for i in 0..land.deeds.len() { if land.deeds[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Land.lot(land: Land, d: Deed) -> Option<u64> { if d.what is .Lot { key } { land.lot_of.lookup(key) } else { .None } }
+
+pub fn Land.at(land: Land, x: i64, z: i64) -> Ground {
+    for i in 0..land.deeds.len() { if land.deeds[i].area.has(x, z) { return .Owned { deed: i } } }
+    if land.spared.any({ p => p.x == x && p.z == z }) { return .Free }
+    for i in 0..land.lots.len() { if land.lots[i].area.has(x, z) { return .Sale { lot: i } } }
+    if land.park is .Some(p) && p.has(x, z) { .Park } else { .Free }
+}
+
+/// Why `who` may not build, break or open anything here, "" when they may.
+pub fn Land.refuses(land: Land, who: Who, x: i64, z: i64) -> str {
+    let ground = land.at(x, z)
+    if who.admin { return "" }
+    match ground {
+        .Free => "",
+        .Park => "The Industrial Park is private property.",
+        .Sale { .. } => "This lot is for sale. Visit the Cornerstone Realty office.",
+        .Owned { deed } => if land.deeds[deed].shared_with(who) { "" } else { "This is ${land.owner_label(land.deeds[deed])}'s property." },
+    }
+}
+
+/// The same for a whole piece of ground: the first reason found anywhere on it.
+pub fn Land.refuses_area(land: Land, who: Who, a: Area) -> str {
+    for d in land.deeds { if d.area.meets(a) {
+        let why = land.refuses(who, std.num.max(a.x0, d.area.x0), std.num.max(a.z0, d.area.z0))
+        if why != "" { return why }
+    } }
+    for i in 0..land.lots.len() { if land.lots[i].area.meets(a) && land.deed_of(i) is .None {
+        let why = land.refuses(who, std.num.max(a.x0, land.lots[i].area.x0), std.num.max(a.z0, land.lots[i].area.z0))
+        if why != "" { return why }
+    } }
+    if land.park is .Some(p) && p.meets(a) { return land.refuses(who, std.num.max(a.x0, p.x0), std.num.max(a.z0, p.z0)) }
+    ""
+}
+
+pub fn Land.owner_label(land: Land, d: Deed) -> str {
+    if land.firms.lookup(d.company) is .Some(name) { return name }
+    d.owner.name.clone()
+}
+
+// ---- names and prices ----
+
+/// "red_mesa" as "Red Mesa".
+pub fn nation_name(id: str) -> str {
+    let out = ""
+    for word in id.split("_") {
+        if word.len() == 0 { continue }
+        if out.len() > 0 { out.push(" ") }
+        let letters = std.bytes.of_str(word)
+        if letters[0] >= 'a' && letters[0] <= 'z' { letters[0] -= 32 }
+        out.push(std.text.from_utf8(letters) ?? word)
+    }
+    out
+}
+
+pub fn Lot.title(lot: Lot, kinds: SiteTables) -> str {
+    if lot.name.len() > 0 { return lot.name.clone() }
+    let label = kinds.kind_label(lot.kind)
+    if lot.bare || lot.kind.ends_with("_claim") { "$label land" } else { label }
+}
+pub fn Lot.size_text(lot: Lot) -> str {
+    if lot.bare || lot.kind.ends_with("_claim") { return "${lot.area.text()} land" }
+    if lot.w > 0 { return "${lot.w}x${lot.d} building, ${lot.area.text()} lot" }
+    "${lot.area.text()} building"
+}
+
+pub fn Land.title(land: Land, d: Deed) -> str {
+    match d.what {
+        .Lot { .. } => match land.lot(d) {
+            .Some(i) => {
+                let name = land.lots[i].title(land.kinds)
+                if land.lots[i].nation == "" { name } else { "$name, ${nation_name(land.lots[i].nation)}" }
+            },
+            .None => "Lot",
+        },
+        .Chunk => "Land claim ${d.area.x0 >> 4}, ${d.area.z0 >> 4}",
+        .Parcel { size, .. } => "${size.side()} x ${size.side()} parcel at ${d.area.middle().0}, ${d.area.middle().1}",
+        .Oil { nation } => "Oil plot, ${nation_name(nation)}",
+    }
+}
+
+fn tier_price(base: i64, trend: f64) -> i64 { std.num.max(50, jround(base.to_f64() * trend / 50.0) * 50) }
+
+/// What a lot costs today. A plot of an industrial park costs what a parcel there would, and its ground works.
+pub fn Land.price(land: Land, map: NatMap, who: Who, lot: u64) -> i64 {
+    let l = land.lots[lot]
+    if l.tier >= 0 { return tier_price(l.price, land.trend[l.tier.to_u64()]) }
+    if l.kind == PARK_PLOT { return parcel_price(land.kinds, map, l.area, .M, 144, l.nation, false, who.standing.lookup(l.nation) ?? 0) + GROUND_WORKS }
+    l.price
+}
+
+/// A chunk costs most next to the town at the middle of the map.
+pub fn chunk_price(far: f64) -> i64 { std.num.clamp(jround((2400.0 - far * 1.5) / 50.0) * 50, 300, 2400) }
+
+fn far_from(map: NatMap, x: i64, z: i64) -> f64 {
+    let dx = (x - map.spawn.0).to_f64()
+    let dz = (z - map.spawn.1).to_f64()
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+fn parcel_price(kinds: SiteTables, map: NatMap, a: Area, size: Size, chunks: i64, nation: str, coast: bool, standing: i64) -> i64 {
+    let (x, z) = a.middle()
+    let v = chunks.to_f64() * chunk_price(far_from(map, x, z)).to_f64() * size.factor() * kinds.nation_price(nation)
+        * (if coast { 1.25 } else { 1.0 }) * (1.0 - 0.0015 * std.num.clamp(standing, 0, 100).to_f64())
+    std.num.max(500, jround(v / 500.0) * 500)
+}
+
+pub fn Land.sell_price(land: Land, d: Deed) -> i64 {
+    let paid = d.paid
+    if land.lot(d) is .Some(i) && land.lots[i].tier >= 0 {
+        paid = tier_price(land.lots[i].price, land.trend[land.lots[i].tier.to_u64()])
+    }
+    jround(paid.to_f64() * back_share)
+}
+
+/// Prices in the home park move a little every week and pull back to normal.
+pub fn Land.drift(mut land: Land, now: i64, mut rng: ic_core.Rng) {
+    let week = now / week_ticks
+    for _ in land.week..std.num.min(week, land.week + 8) {
+        for m in mut land.trend {
+            let v = m * (1.0 + (rng.next_f64() * 2.0 - 1.0) * 0.1)
+            m = std.num.clamp(v + (1.0 - v) * 0.08, 0.6, 1.5)
+        }
+    }
+    land.week = std.num.max(week, land.week)
+}
+
+// ---- buying ----
+
+/// Writes a deed for ground that was paid for, and gives its number.
+pub fn Land.sign(mut land: Land, who: Who, what: What, a: Area, paid: i64) -> u64 {
+    let id = land.next
+    land.next += 1
+    land.deeds.push(Deed { id: id, what: what.clone(), area: a, owner: Person { key: who.key, name: who.name.clone() }, company: who.company.clone(),
+        paid: paid, sign: "", partners: [], heirs: [], heirs_of: "" })
+    id
+}
+
+fn standing_short(who: Who, nation: str) -> str {
+    let st = who.standing.lookup(nation) ?? 0
+    if st < 0 { "Needs standing 0 with ${nation_name(nation)} (you: $st)" } else { "" }
+}
+
+/// Why this lot cannot be bought by `who`, money aside; "" when it can.
+pub fn Land.lot_blocked(land: Land, who: Who, lot: u64) -> str {
+    if land.deed_of(lot) is .Some(_) { return "That lot has already been sold." }
+    if land.shut.contains(land.lots[lot].key) { return "This airport is not open yet. The lot is not for sale for now." }
+    let area = land.lots[lot].area
+    if land.spared.any({ p => area.has(p.x, p.z) }) { return "Somebody had built on this lot before the town came. It is not for sale." }
+    // Mines ask for no good will.
+    if land.lots[lot].kind.ends_with("_claim") { return "" }
+    let why = standing_short(who, land.lots[lot].nation)
+    if why == "" { "" } else { "$why\nRaise it: tablet > Nations > Send a gift ($$400)" }
+}
+
+/// `pay` takes the money and says whether it could.
+pub fn Land.buy_lot(mut land: Land, map: NatMap, who: Who, lot: u64, pay: (i64, str) -> bool) -> str {
+    if lot >= land.lots.len() { return "That lot is not available." }
+    if land.lots[lot].kind == PARK_PLOT { return land.buy_plots(map, who, [lot], land.price(map, who, lot), pay) }
+    let why = land.lot_blocked(who, lot)
+    if why != "" { return why }
+    let price = land.price(map, who, lot)
+    let l = land.lots[lot]
+    let title = l.title(land.kinds)
+    let bare = l.bare || l.kind.ends_with("_claim")
+    let size = l.size_text()
+    let place = nation_name(l.nation)
+    let park = l.tier >= 0
+    let area = l.area
+    let key = l.key.clone()
+    if !pay(price, if park { "Property: $title" } else { "Property: $title, $place" }) { return "Not enough money (${ic_core.money(price)})." }
+    let _ = land.sign(who, .Lot { key: key }, area, price)
+    if park { return "Purchased $title for ${ic_core.money(price)}. The builders are on it." }
+    "Purchased the $title, ${if bare { area.text() } else { size }}, in $place for ${ic_core.money(price)}${if bare { ". Land only: build it yourself." } else { "." }}"
+}
+
+/// The industrial parks, each with all its plots.
+pub fn Land.parks(land: Land) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = []
+    for i in 0..land.lots.len() {
+        if land.lots[i].kind != PARK_PLOT { continue }
+        let name = "${land.lots[i].name.split(" plot ")[0]} Industrial Park"
+        if out.len() == 0 || out[out.len() - 1].0 != name { out.push((name, [])) }
+        out[out.len() - 1].1.push(i)
+    }
+    out
+}
+
+/// Buys those of these plots of one park that are free, for one payment. `shown` is the sum the player saw.
+pub fn Land.buy_plots(mut land: Land, map: NatMap, who: Who, plots: Vec<u64>, shown: i64, pay: (i64, str) -> bool) -> str {
+    let free = plots.filter { i => land.deed_of(i) is .None }
+    if free.is_empty() { return if plots.len() == 1 { "This plot is already sold." } else { "Every plot of this park is sold." } }
+    let nation = land.lots[free[0]].nation.clone()
+    if (who.standing.lookup(nation) ?? 0) < 0 { return "${nation_name(nation)} will not sell to you: your standing needs 0 or better." }
+    let sum: i64 = 0
+    for i in free { sum += land.price(map, who, i) }
+    if shown != sum { return "The price is now ${ic_core.money(sum)}. Press Buy again." }
+    if !pay(sum, "Industrial park plot") { return "This costs ${ic_core.money(sum)} and it could not be paid." }
+    for i in free { let _ = land.sign(who, .Parcel { size: .M, nation: nation.clone() }, land.lots[i].area, land.price(map, who, i)) }
+    let name = land.lots[free[0]].name.split(" plot ")[0].clone()
+    "You bought ${if free.len() == 1 { "a plot" } else { "${free.len()} plots" }} in the $name Industrial Park for ${ic_core.money(sum)}. To build there, open Sites on your tablet."
+}
+
+/// Gives a lot nobody has to a tenant. Who takes the rent ends it again.
+pub fn Land.lease(mut land: Land, who: Who, lot: u64) {
+    if land.deed_of(lot) is .Some(_) { return }
+    let key = land.lots[lot].key.clone()
+    let area = land.lots[lot].area
+    let _ = land.sign(who, .Lot { key: key }, area, 0)
+}
+
+pub fn Land.end_lease(mut land: Land, lot: u64) { if land.deed_of(lot) is .Some(d) { let _ = land.deeds.try_remove(d) } }
+
+/// Why the chunk cannot be claimed, "" when it can.
+pub fn Land.chunk_refused(land: Land, map: NatMap, who: Who, cx: i64, cz: i64) -> str {
+    let a = Area { x0: cx * 16, z0: cz * 16, x1: cx * 16 + 15, z1: cz * 16 + 15 }
+    if far_from(map, a.x0 + 8, a.z0 + 8) < 140.0 { return "Too close to town: the Industrial Exchange owns the land around it." }
+    if land.park is .Some(p) && p.grow(16).meets(a) { return "That land belongs to the Industrial Park. Buy a lot there." }
+    let held: u64 = 0
+    for d in land.deeds {
+        if d.what is .Lot { .. } { continue }
+        if d.area.has(a.x0, a.z0) { return if d.owner.key == who.key { "You already own this chunk." } else { "Someone already owns this chunk (${land.owner_label(d)})." } }
+        if d.what == .Chunk && d.owner.key == who.key { held += 1 }
+    }
+    let no: Vec<str> = []
+    land.taken(a, who, true, mut no)
+    if no.is_empty() { land.standing(a, true, mut no) }
+    if no.len() > 0 { return no[0].clone() }
+    if held >= MAX_CHUNKS { "You already hold $MAX_CHUNKS land claims." } else { "" }
+}
+
+pub fn Land.chunk_cost(map: NatMap, cx: i64, cz: i64) -> i64 { chunk_price(far_from(map, cx * 16 + 8, cz * 16 + 8)) }
+
+/// The land deed used at the chunk a player stands in; false leaves the deed in their hand.
+pub fn Land.claim_chunk(mut land: Land, map: NatMap, who: Who, cx: i64, cz: i64, pay: (i64, str) -> bool) -> (bool, str) {
+    let why = land.chunk_refused(map, who, cx, cz)
+    if why != "" { return (false, why) }
+    let price = Land.chunk_cost(map, cx, cz)
+    if !pay(price, "Land claim") { return (false, "Land price here: ${ic_core.money(price)}. You can't afford it.") }
+    let _ = land.sign(who, .Chunk, Area { x0: cx * 16, z0: cz * 16, x1: cx * 16 + 15, z1: cz * 16 + 15 }, price)
+    (true, "Claimed chunk $cx, $cz for ${ic_core.money(price)}. Only you and your partners can build here.")
+}
+
+/// A land grant: the 3 x 3 chunks round one, those that are not the player's yet, all or none.
+pub fn Land.claim_grant(mut land: Land, map: NatMap, who: Who, cx: i64, cz: i64, pay: (i64, str) -> bool) -> (bool, str) {
+    let want: Vec<(i64, i64)> = []
+    let price: i64 = 0
+    for x in cx - 1..cx + 2 { for z in cz - 1..cz + 2 {
+        if land.deeds.any({ d => !(d.what is .Lot { .. }) && d.area.has(x * 16, z * 16) && d.shared_with(who) }) { continue }
+        let why = land.chunk_refused(map, who, x, z)
+        if why != "" { return (false, "Chunk $x, $z: $why") }
+        want.push((x, z))
+        price += Land.chunk_cost(map, x, z)
+    } }
+    if want.is_empty() { return (false, "All of this land is already yours.") }
+    if land.deeds.filter({ d => d.what == .Chunk && d.owner.key == who.key }).len() + want.len() > MAX_CHUNKS { return (false, "That would be more than your $MAX_CHUNKS land claims.") }
+    if !pay(price, "Land grant") { return (false, "The land here costs ${ic_core.money(price)}. You can't afford it.") }
+    for (x, z) in want { let _ = land.sign(who, .Chunk, Area { x0: x * 16, z0: z * 16, x1: x * 16 + 15, z1: z * 16 + 15 }, Land.chunk_cost(map, x, z)) }
+    (true, "Claimed ${want.len()} chunks for ${ic_core.money(price)}.")
+}
+
+// ---- parcels of free land ----
+
+pub struct Quote { pub area: Area, pub size: Size, pub nation: str, pub coast: bool, pub price: i64, pub no: Vec<str>, pub held: u64, pub most: u64 }
+
+fn spot(say: str, x: i64, z: i64) -> str { "$say at $x, $z." }
+
+/// Ground an airport or another building of the map has, and the room beside an airport's access road.
+pub const ASIDE: str = "A site is already set aside for a building"
+const LINK_HALF: i64 = 13
+
+fn Land.on_link(land: Land, a: Area) -> bool {
+    let wide = a.grow(LINK_HALF)
+    land.links.any { l => wide.crossed(l.0, l.1) }
+}
+
+/// Kept ground in the way, one line for each sort of place. `only` picks one code; "" is all but "site", which only a parcel minds.
+fn kept_off(list: Vec<Kept>, a: Area, only: str, first: bool, mut no: Vec<str>) {
+    for k in list {
+        if (if only == "" { k.code == "site" } else { k.code != only }) || !k.area.meets(a) || no.any({ why => why.starts_with(k.say) }) { continue }
+        // Of ground set aside the original tells the buyer's own place.
+        let at = if k.code.starts_with("aside") { a.middle() } else { k.at }
+        no.push(spot(k.say, at.0, at.1))
+        if first { return }
+    }
+}
+
+/// Every claim and planned place in the way. With `first` it stops at one.
+fn Land.taken(land: Land, a: Area, who: Who, first: bool, mut no: Vec<str>) {
+    for i in 0..land.lots.len() {
+        let l = land.lots[i]
+        if !l.area.meets(a) { continue }
+        no.push(spot(if land.deed_of(i) is .None { "A lot that is for sale lies in the way" } else { "Land that is already owned lies in the way" }, l.area.x0, l.area.z0))
+        if first { return }
+    }
+    for d in land.deeds {
+        if d.what is .Lot { .. } || d.owner.key == who.key || !d.area.meets(a) { continue }
+        no.push(spot("Land that is already owned lies in the way", d.area.x0, d.area.z0))
+        if first { return }
+    }
+    // The plot itself may be bought, and its owner is not kept off it.
+    for o in land.oil {
+        if o == a || !o.meets(a) || land.deeds.any({ d => d.area == o }) { continue }
+        no.push(spot("An oil plot for sale (/oilplots) lies in the way", o.x0, o.z0))
+        if first { return }
+    }
+    // The buyer is told the first place in the original's order: the areas and causeways, the sites of the map, then all the rest.
+    kept_off(land.kept, a, "planned_first", first, mut no)
+    if first && no.len() > 0 { return }
+    kept_off(land.now.kept, a, "planned", first, mut no)
+    if first && no.len() > 0 { return }
+    kept_off(land.kept, a, "", first, mut no)
+    if first && no.len() > 0 || no.any({ why => why.starts_with(ASIDE) }) || !land.on_link(a) { return }
+    let (x, z) = a.middle()
+    no.push(spot(ASIDE, x, z))
+}
+
+/// What stands by now. It keeps parcels and claims away, not the sale of an oil plot, which minds only the sites of the map (`taken`).
+fn Land.standing(land: Land, a: Area, first: bool, mut no: Vec<str>) {
+    kept_off(land.now.kept, a, "", first, mut no)
+    if first && no.len() > 0 { return }
+    let wide = a.grow(near_road + 2)
+    for p in land.now.rails {
+        if !wide.has(p.0, p.1) { continue }
+        no.push(spot("A railway line runs", p.0, p.1))
+        return
+    }
+}
+
+const towns: [str; 7] = ["town", "capital", "city", "colony", "village", "insurgent_city", "insurgent_village"]
+fn is_town(kind: str) -> bool {
+    for t in towns { if t == kind { return true } }
+    false
+}
+
+/// Share of the area that lies under the sea.
+fn water_share(mut map: NatMap, a: Area) -> f64 {
+    let wet: f64 = 0.0
+    let all: f64 = 0.0
+    loop (x = a.x0 + 4) {
+        if x > a.x1 { break }
+        loop (z = a.z0 + 4) {
+            if z > a.z1 { break }
+            all += 1.0
+            if map.height(x.to_f64(), z.to_f64()) < sea_level - 0.5 { wet += 1.0 }
+            continue(z + 8)
+        }
+        continue(x + 8)
+    }
+    if all == 0.0 { 0.0 } else { wet / all }
+}
+
+/// Why this square cannot be a parcel of `who`, money and number of parcels aside.
+pub fn Land.parcel_refused(land: Land, mut map: NatMap, who: Who, size: Size, a: Area, first: bool) -> Vec<str> {
+    let no: Vec<str> = []
+    let (cx, cz) = a.middle()
+    if land.now.border is .Some(b) && !a.inside(b) {
+        no.push(spot("This square goes past the edge of the world", cx, cz))
+        if first { return no }
+    }
+    let beyond = map.is_there() && (a.x0 < -land_edge || a.z0 < -land_edge || a.x1 >= land_edge || a.z1 >= land_edge)
+    if beyond && !land.lands.any({ l => a.inside(l.1) }) {
+        no.push(spot("The land ends at the edge of the map, $land_edge blocks out; this square goes past it", cx, cz))
+        if first { return no }
+    }
+    if a.gap(map.spawn.0, map.spawn.1) < near_spawn.to_f64() {
+        no.push(spot("Too close to the Industrial Exchange town", map.spawn.0, map.spawn.1))
+        if first { return no }
+    }
+    if land.park is .Some(p) && p.grow(16).meets(a) {
+        no.push(spot("That land belongs to the Industrial Park", p.x0, p.z0))
+        if first { return no }
+    }
+    for d in land.deeds {
+        if d.shared_with(who) || d.area.meets(a) || !d.area.meets(a.grow(near_owner)) { continue }
+        no.push(spot("Another owner's land is closer than $near_owner blocks", d.area.x0, d.area.z0))
+        if first { return no }
+        break
+    }
+    for d in land.deeds {
+        if d.owner.key != who.key || !d.is_parcel() || !d.area.meets(a) { continue }
+        no.push(spot("Your own parcel already covers part of this", d.area.x0, d.area.z0))
+        if first { return no }
+        break
+    }
+    for b in land.now.built {
+        if b.0 == who.key || !b.1.meets(a.grow(near_building)) { continue }
+        no.push(spot("Another player's building stands", b.1.x0, b.1.z0))
+        if first { return no }
+        break
+    }
+    kept_off(land.kept, a, "site", first, mut no)
+    if first && no.len() > 0 { return no }
+    kept_off(land.now.kept, a, "site", first, mut no)
+    if first && no.len() > 0 { return no }
+    for s in map.sites {
+        let half = s.size / 2 + near_town
+        if !is_town(s.kind) || !a.meets(Area { x0: s.x - half, z0: s.z - half, x1: s.x + half, z1: s.z + half }) { continue }
+        no.push(spot("Too close to ${s.name}", s.x, s.z))
+        if first { return no }
+        break
+    }
+    let wide = a.grow(near_road)
+    for (rail, say) in [(false, "A road runs through this"), (true, "A railway line runs through this")] {
+        if map.crossing(wide, rail) is .Some(p) {
+            no.push(spot(say, std.num.clamp(p.0, wide.x0, wide.x1), std.num.clamp(p.1, wide.z0, wide.z1)))
+            if first { return no }
+        }
+    }
+    for r in land.roads {
+        if !wide.crossed(r.0, r.1) { continue }
+        no.push(spot("A road runs through this", std.num.clamp(r.1.0, wide.x0, wide.x1), std.num.clamp(r.1.1, wide.z0, wide.z1)))
+        if first { return no }
+        break
+    }
+    land.taken(a, who, first, mut no)
+    if first && no.len() > 0 { return no }
+    land.standing(a, first, mut no)
+    if first && no.len() > 0 { return no }
+    if !map.is_there() { return no }
+    let wet = water_share(mut map, a)
+    let most = if size == .S { 0.25 } else { 0.6 }
+    if wet > most {
+        no.push(spot("Too much water: ${jround(wet * 100.0)}% of it, and at most ${jround(most * 100.0)}% is allowed for this size", cx, cz))
+    }
+    no
+}
+
+fn Land.is_plot(land: Land, a: Area) -> bool { land.lots.any { l => l.kind == PARK_PLOT && l.area == a } }
+
+/// Why the oil plot on this ground cannot be sold to `who`, money aside; "" when it can.
+pub fn Land.oil_refused(land: Land, who: Who, nation: str, a: Area) -> str {
+    for d in land.deeds { if d.owner.key == who.key && d.is_parcel() && d.area.meets(a) { return "Your own parcel at ${d.area.x0}, ${d.area.z0} lies on this plot; sell it first." } }
+    let no: Vec<str> = []
+    land.taken(a, who, true, mut no)
+    if no.len() > 0 { return no[0].clone() }
+    if (who.standing.lookup(nation) ?? 0) < 0 { return "${nation_name(nation)} will not sell to you: your standing there must be 0 or better." }
+    let held = land.parcels_held(who, false)
+    if held >= MAX_PARCELS { "You already hold $held parcels, the most there can be; sell one first." } else { "" }
+}
+
+fn Land.huge(land: Land, a: Area) -> bool { land.blocks.any { b => a.inside(b.1) } }
+
+/// Parcels held by whoever would pay: the company, or the player in person. Those on the huge lands count apart.
+fn Land.parcels_held(land: Land, who: Who, huge: bool) -> u64 {
+    land.deeds.filter { d =>
+        d.is_parcel() && !land.joined.contains(d.id) && !land.is_plot(d.area) && land.huge(d.area) == huge && (if who.company == "" { d.owner.key == who.key && d.company == "" } else { d.company == who.company })
+    }.len()
+}
+
+pub fn Land.quote(land: Land, mut map: NatMap, who: Who, size: Size, x: i64, z: i64) -> Quote {
+    let q = land.quote_piece(mut map, who, size, size.at(x, z))
+    if q.held < q.most { return q }
+    let no = ["${if who.company == "" { "You already hold" } else { "The company already holds" }} ${q.held} parcels${if q.most == MAX_HUGE { " on the huge lands" } else { "" }}, the most there can be; sell one first."].to_vec()
+    for why in q.no { no.push(why.clone()) }
+    q.no = no
+    q
+}
+
+/// The same for any rectangle at the rate of this size, however many parcels are held.
+pub fn Land.quote_piece(land: Land, mut map: NatMap, who: Who, size: Size, a: Area) -> Quote {
+    let (cx, cz) = a.middle()
+    let nation = map.nation(cx, cz)
+    let coast = map.is_there() && water_share(mut map, a.grow(16)) > 0.0
+    let standing = who.standing.lookup(nation) ?? 0
+    let chunks: i64 = 0
+    for i in (a.x0 >> 4)..(a.x1 >> 4) + 1 {
+        for j in (a.z0 >> 4)..(a.z1 >> 4) + 1 {
+            if !land.deeds.any({ d => !(d.what is .Lot { .. }) && d.owner.key == who.key && d.area.has(i * 16, j * 16) }) { chunks += 1 }
+        }
+    }
+    let huge = land.huge(a)
+    let q = Quote { area: a, size: size, nation: nation.clone(), coast: coast, no: [], held: land.parcels_held(who, huge), most: if huge { MAX_HUGE } else { MAX_PARCELS },
+        price: parcel_price(land.kinds, map, a, size, chunks, nation, coast, standing) }
+    if standing < 0 { q.no.push("${nation_name(nation)} will not sell to you at $cx, $cz: your standing is $standing and it needs 0 or better.") }
+    let free = true
+    for why in land.parcel_refused(mut map, who, size, a, false) {
+        q.no.push(why.clone())
+        free = false
+    }
+    if free && land.now.things is .Some((there, at)) && there == a { q.no.push(spot("Somebody's containers, machines or signs stand on this land", at.0, at.1)) }
+    q
+}
+
+/// `shown` is the price the player saw. Everything is worked out again before any money moves.
+pub fn Land.buy_parcel(mut land: Land, mut map: NatMap, who: Who, size: Size, x: i64, z: i64, shown: i64, pay: (i64, str) -> bool) -> (bool, str) {
+    let q = land.quote(mut map, who, size, x, z)
+    if q.no.len() > 0 { return (false, q.no[0].clone()) }
+    let cost = ic_core.money(q.price)
+    if shown != q.price { return (false, "The price here is now $cost. Press Buy again.") }
+    if !pay(q.price, "Land parcel") { return (false, "This parcel costs $cost and it could not be paid.") }
+    let _ = land.sign(who, .Parcel { size: size, nation: q.nation.clone() }, q.area, q.price)
+    let (cx, cz) = q.area.middle()
+    (true, "You bought a ${size.side()} x ${size.side()} parcel at $cx, $cz for $cost. Its edges are marked while you are there. To build on it, open Sites on your tablet.")
+}
+
+/// The nearest free squares of this size around a point, at most five that do not overlap.
+pub fn Land.find_free(land: Land, mut map: NatMap, who: Who, size: Size, x: i64, z: i64) -> Vec<Area> {
+    let found: Vec<Area> = []
+    let tries: u64 = 0
+    for r in 0i64..65 {
+        let ring: Vec<(i64, i64)> = []
+        for i in -r..r + 1 { for j in -r..r + 1 { if std.num.max(std.i64.abs(i), std.i64.abs(j)) == r { ring.push((i, j)) } } }
+        ring.sort_by { a, b => (a.0 * a.0 + a.1 * a.1).cmp(b.0 * b.0 + b.1 * b.1) }
+        for p in ring {
+            if found.len() >= 5 || tries >= search_tries { return found }
+            tries += 1
+            let a = size.at(x + p.0 * 64, z + p.1 * 64)
+            if !found.any({ f => f.meets(a) }) && land.parcel_refused(mut map, who, size, a, true).len() == 0 { found.push(a) }
+        }
+    }
+    found
+}
+
+/// All ground that is sold, for sale or that no road may cross, but for one deed's.
+pub fn Land.ground_of_others(land: Land, but: u64) -> Vec<Area> {
+    let own = land.deed(but)
+    let out: Vec<Area> = []
+    for l in land.lots { if own is .None || own is .Some(i) && land.deeds[i].area != l.area { out.push(l.area) } }
+    for d in land.deeds { if d.id != but { out.push(d.area) } }
+    for k in land.kept { if k.code != "planned" && k.code != "planned_first" && k.code != "aside" { out.push(k.area) } }
+    if land.park is .Some(p) { out.push(p) }
+    out
+}
+
+/// The dock lots a player owns or shares.
+pub fn Land.docks_of(land: Land, who: Who) -> Vec<Area> {
+    let out: Vec<Area> = []
+    for d in land.deeds { if land.lot(d) is .Some(l) && land.lots[l].kind == "drydock" && d.shared_with(who) { out.push(land.lots[l].area) } }
+    out
+}
+
+/// Up to five free squares beside these docks: nearest to the edge first, then sliding along it both ways.
+pub fn Land.find_by_docks(land: Land, mut map: NatMap, who: Who, size: Size, docks: Vec<Area>) -> Vec<Area> {
+    let found: Vec<Area> = []
+    let tries: u64 = 0
+    for c in docks {
+        let (mx, mz) = c.middle()
+        for step in 1i64..11 {
+            let far = step * 16 + size.side() / 2
+            for slide in [0i64, 32, -32, 64, -64, 96, -96, 128, -128] {
+                for (x, z) in [(c.x1 + far, mz + slide), (c.x0 - far, mz + slide), (mx + slide, c.z1 + far), (mx + slide, c.z0 - far)] {
+                    if found.len() >= 5 || tries >= search_tries { return found }
+                    tries += 1
+                    let a = size.at(x, z)
+                    if !found.any({ f => f.meets(a) }) && land.parcel_refused(mut map, who, size, a, true).len() == 0 { found.push(a) }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// One free square of this size on each of the huge lands, nearest first, and the names of the lands without one.
+pub fn Land.find_huge(land: Land, mut map: NatMap, who: Who, size: Size, x: i64, z: i64) -> (Vec<Area>, Vec<str>) {
+    let found: Vec<Area> = []
+    let full: Vec<str> = []
+    let side = size.side()
+    for l in land.lands {
+        let free: Option<Area> = .None
+        for b in land.blocks {
+            if b.0 != l.0 || free is .Some(_) { continue }
+            for j in 0..b.1.depth() / side {
+                for i in 0..b.1.width() / side {
+                    if free is .Some(_) { continue }
+                    let a = size.at(b.1.x0 + i * side + side / 2, b.1.z0 + j * side + side / 2)
+                    if land.parcel_refused(mut map, who, size, a, true).len() == 0 { free = .Some(a) }
+                }
+            }
+        }
+        match free { .Some(a) => found.push(a), .None => full.push(l.0.clone()) }
+    }
+    found.sort_by { a, b =>
+        let p = a.middle()
+        let q = b.middle()
+        ((p.0 - x) * (p.0 - x) + (p.1 - z) * (p.1 - z)).cmp((q.0 - x) * (q.0 - x) + (q.1 - z) * (q.1 - z))
+    }
+    (found, full)
+}
+
+// ---- owning ----
+
+pub fn Land.rename(mut land: Land, who: Who, deed: u64, name: str) -> str {
+    if deed >= land.deeds.len() || land.deeds[deed].owner.key != who.key { return "Only the owner can rename." }
+    land.deeds[deed].sign = name[0..name.floor_char_boundary(std.num.min(28, name.len()))].clone()
+    "Business sign updated."
+}
+
+/// `target` is the player the typed name belongs to, if there is one.
+pub fn Land.add_partner(mut land: Land, who: Who, deed: u64, typed: str, target: Option<Person>) -> str {
+    if deed >= land.deeds.len() || land.deeds[deed].owner.key != who.key { return "Only the owner can manage partners." }
+    if typed.trim().len() == 0 { return "Type a player name first." }
+    let .Some(p) = target else { return "Never heard of a player called ${typed.trim()}." }
+    if p.key == who.key { return "You are the owner already." }
+    if land.deeds[deed].partners.len() >= MAX_PARTNERS { return "Maximum $MAX_PARTNERS partners." }
+    if !land.deeds[deed].partners.any({ q => q.key == p.key }) { land.deeds[deed].partners.push(p.clone()) }
+    "${p.name} can now build and use machines here."
+}
+
+pub fn Land.drop_partner(mut land: Land, who: Who, deed: u64, partner: u64) -> str {
+    if deed >= land.deeds.len() || land.deeds[deed].owner.key != who.key { return "Only the owner can manage partners." }
+    let name = ""
+    for p in land.deeds[deed].partners { if p.key == partner { name = p.name.clone() } }
+    if name == "" { return "They are not a partner." }
+    land.deeds[deed].partners = land.deeds[deed].partners.filter { p => p.key != partner }
+    "$name removed."
+}
+
+/// Into the player's company (`company`, "" for none), or back to them when `company` holds it already.
+pub fn Land.hand_over(mut land: Land, who: Who, deed: u64, to_company: bool, company: str) -> str {
+    if deed >= land.deeds.len() { return "That property is not there any more." }
+    let label = land.owner_label(land.deeds[deed])
+    let held = land.deeds[deed].company.clone()
+    if to_company {
+        if land.deeds[deed].owner.key != who.key { return "You don't own that." }
+        if held != "" { return "It already belongs to $label." }
+        if company == "" { return "You are not in a company." }
+        // Only an owner could take it back, so only an owner gives it.
+        if !who.boss_of.contains(company) { return "You can only move things into a company you own." }
+        land.deeds[deed].company = company.clone()
+        return "Moved to the company."
+    }
+    if held == "" { return "That property does not belong to a company." }
+    if !who.boss_of.contains(held) { return "Only a boss of $label can move it back to a person." }
+    land.deeds[deed].company = ""
+    land.deeds[deed].owner = Person { key: who.key, name: who.name.clone() }
+    land.deeds[deed].partners = land.deeds[deed].partners.filter { p => p.key != who.key }
+    "Moved back to you."
+}
+
+/// Who gets money for something sold: a player's own account, or a company's.
+pub struct Payment { pub to: u64, pub company: str, pub amount: i64, pub why: str, pub tell: str }
+
+/// Gives the ground back and says where the money goes; the caller pays it out.
+pub fn Land.sell(mut land: Land, who: Who, deed: u64, mut out: Vec<Payment>) -> str {
+    if deed >= land.deeds.len() || land.deeds[deed].owner.key != who.key { return "You don't own that." }
+    let back = land.sell_price(land.deeds[deed])
+    let what = land.title(land.deeds[deed])
+    let label = land.owner_label(land.deeds[deed])
+    let d = land.deeds.remove(deed) ?? return "You don't own that."
+    if d.heirs.len() > 0 {
+        let n = d.heirs.len().to_i64()
+        let share = back / n
+        let mine = back - share * n
+        for h in d.heirs {
+            if h.key == who.key { mine += share }
+            else if share > 0 {
+                out.push(Payment { to: h.key, company: "", amount: share, why: "Property sale: ${d.heirs_of}",
+                    tell: "${who.name} sold $what of the closed company ${d.heirs_of}. Your share: ${ic_core.money(share)}." })
+            }
+        }
+        if mine > 0 { out.push(Payment { to: who.key, company: "", amount: mine, why: "Property sale: ${d.heirs_of}", tell: "" }) }
+        return "Sold back. ${ic_core.money(back)} split between $n of ${d.heirs_of}: you got ${ic_core.money(mine)}."
+    }
+    let firm = land.firms.contains(d.company)
+    out.push(Payment { to: who.key, company: if firm { d.company.clone() } else { "" }, amount: back, why: "Property sale", tell: "" })
+    if firm { "Sold back. ${ic_core.money(back)} to $label." } else { "Sold back. ${ic_core.money(back)} to your own account." }
+}
+
+/// The company's land is its buyer's own from now on; `members`, who were in the company, share a later sale.
+pub fn Land.company_closed(mut land: Land, id: str, name: str, members: Vec<Person>) {
+    for d in mut land.deeds {
+        if d.company != id { continue }
+        d.company = ""
+        if d.heirs.len() > 0 { continue }
+        d.heirs = members.clone()
+        d.heirs_of = name.clone()
+    }
+}
+
+/// The four lines of a lot's board.
+pub fn Land.board(land: Land, lot: u64, price: i64) -> [str; 4] {
+    let l = land.lots[lot]
+    let title = l.title(land.kinds)
+    if land.deed_of(lot) is .Some(i) { return ["SOLD", land.owner_label(land.deeds[i]), title, l.nation.clone()] }
+    let cost = ic_core.money(price)
+    if l.bare { ["LAND FOR SALE", title, l.size_text(), cost] } else { [title, l.nation.clone(), l.size_text(), cost] }
+}
+
+// ---- save ----
+
+/// What `Land.save` writes, in its order.
+@derive(bind.Pack)
+pub struct LandSave { deeds: Vec<Deed>, next: u64, trend: Vec<f64>, week: i64, spared: Vec<Spared> }
+
+pub fn Land.save(land: Land, mut out: Vec<u8>) {
+    bind.Pack.pack(land.deeds, mut out.items)
+    bind.Pack.pack(land.next, mut out.items)
+    bind.Pack.pack(land.trend, mut out.items)
+    bind.Pack.pack(land.week, mut out.items)
+    bind.Pack.pack(land.spared, mut out.items)
+}
+
+pub fn Land.restore(mut land: Land, move saved: LandSave) {
+    land.deeds = move saved.deeds
+    land.next = saved.next
+    land.trend = move saved.trend
+    land.week = saved.week
+    land.spared = move saved.spared
+}
+
+// ---- tests ----
+
+const test_lots: str = "key\tname\tnation\tkind\tx0\tz0\tx1\tz1\ty\tprice\tbare\ttier\tw\td\tsx\tsy\tsz\npark1\tGarage #1\t\tgarage\t100\t100\t117\t117\t70\t2500\t0\t0\t0\t0\t101\t71\t118\nos_shop\t\tostrand\tshop\t3000\t3000\t3011\t3011\t70\t7100\t0\t-1\t0\t0\t3005\t71\t3012\nva_land\t\tvalemont\tworkshop\t3100\t3000\t3143\t3043\t70\t36300\t1\t-1\t0\t0\t3105\t71\t3044"
+const test_kept: str = "code\tsay\tx0\tz0\tx1\tz1\tx\tz\nhomepark\t\t59\t59\t381\t171\t0\t0\nplanned\tSomething of the world map is going to be built\t5000\t5000\t5100\t5100\t5000\t5000"
+
+fn test_land() -> Land needs { std.sys.Fs } { Land.new(SiteTables.load(), test_lots, test_kept) }
+fn test_saved(land: Land) -> Vec<u8> {
+    let out: Vec<u8> = []
+    land.save(mut out)
+    out
+}
+/// Whether the save could be read.
+fn test_restore(mut land: Land, raw: Vec<u8>) -> bool {
+    let bytes: [u8] = raw
+    try {
+        let r = bind.reader(bytes)?
+        let saved: LandSave = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        land.restore(move saved)
+        true
+    } catch { _ => false }
+}
+fn test_who(key: u64, name: str) -> Who { Who { key: key, name: name.clone() } }
+
+test "a copied place brings its lots and its park, turned and by its nation, and nobody is kept off what stood there before" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let (own, far) = (land.lots[0].clone(), land.lots[1].clone())
+        let map = land.leave_map()
+        assert land.lots.is_empty() && land.park is .None && land.at(100, 100) == .Free
+        // the park and the first lot in it, the other lot stays on the map
+        let box = map.park ?? own.area
+        let t = Twin.new("Copy", [box], 70, (0, 0), (3000, 5000), 90, 1)
+        assert !box.meets(far.area)
+        land.settle(map, t, "verdant")
+        land.settle(map, t, "verdant")
+        assert land.lots.len() == 1 && land.park == .Some(t.over(box)) && land.lots[0].area == t.over(own.area) && land.lots[0].y == own.y + 20 && land.lots[0].nation == ""
+        let (x, _y, z) = t.here(own.board.0, own.board.1, own.board.2)
+        assert (land.lots[0].board.0, land.lots[0].board.2) == (x, z) && land.lots[0].area.gap(x, z) == 1.0
+        let ann = test_who(1, "Ann")
+        let mid = land.lots[0].area.middle()
+        assert land.lot_blocked(ann, 0) == "" && land.refuses(ann, mid.0, mid.1) != ""
+        land.spare(mid.0, mid.1)
+        land.spare(-9000, 0)
+        assert land.spared == [Spared { x: mid.0, z: mid.1 }] && land.refuses(ann, mid.0, mid.1) == "" && land.refuses(ann, mid.0 + 1, mid.1) != "" && land.lot_blocked(ann, 0) != ""
+        let back = test_land()
+        assert test_restore(mut back, test_saved(land)) && back.spared == land.spared
+    }
+}
+
+test "the plots of an industrial park are sold one by one or all for one payment, and builders may work on them" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let old = land.lots.len()
+        land.add_lots(std.sys.Fs.read_text("ic/data/property/park_plots.tsv") ?? "")
+        let map = NatMap.none()
+        let (ann, bob) = (test_who(1, "Ann"), test_who(2, "Bob"))
+        let parks = land.parks()
+        assert parks.len() == 10 && parks.all({ p => p.1.len() == 6 }) && parks[0].0 == "Valemont Works Industrial Park" && parks[0].1[0] == old
+        let one = land.price(map, ann, old)
+        assert land.buy_lot(map, ann, old, { n, _w => n == one }).starts_with("You bought a plot in the Valemont Works Industrial Park")
+        assert land.deeds[0].what == .Parcel { size: .M, nation: "valemont" } && land.deed_of(old) == .Some(0) && land.parcels_held(ann, false) == 0
+        assert land.buy_lot(map, bob, old, { _n, _w => true }) == "This plot is already sold."
+        // The other five: nothing for a wrong sum, an empty purse or bad standing, then one payment.
+        let rest: i64 = 0
+        for i in parks[0].1 { if i != old { rest += land.price(map, bob, i) } }
+        let paid: Vec<i64> = []
+        assert land.buy_plots(map, bob, parks[0].1, rest + one, { _n, _w => true }).starts_with("The price is now")
+        assert land.buy_plots(map, bob, parks[0].1, rest, { _n, _w => false }).ends_with("it could not be paid.")
+        let foe = test_who(3, "Cal")
+        foe.standing.insert("valemont", -1)
+        assert land.buy_plots(map, foe, parks[0].1, rest, { _n, _w => true }).ends_with("your standing needs 0 or better.") && land.deeds.len() == 1
+        assert land.buy_plots(map, bob, parks[0].1, rest, { n, _w =>
+            paid.push(n)
+            true
+        }).starts_with("You bought 5 plots") && paid == [rest] && land.deeds.len() == 6
+        assert land.buy_plots(map, ann, parks[0].1, 0, { _n, _w => true }) == "Every plot of this park is sold."
+        let look = LandLook.at(0, 0)
+        look.park = .Some(0)
+        let p = land.page(mut map, mut look, ann, TAB_GROUND, (0, 0), 0)
+        assert p.widgets.any({ w => w is .Button { label, why, .. } && label == "All sold" && why != "" })
+        assert p.widgets.any({ w => w is .Row { value, .. } && value == "Yours" }) && p.widgets.any({ w => w is .Row { value, .. } && value.starts_with("Sold: Bob") })
+    }
+}
+
+fn small_refused(land: Land, mut map: NatMap, who: Who, a: Area) -> Vec<str> { land.parcel_refused(mut map, who, .S, a, false) }
+
+test "what stands by now keeps parcels away, and most of it deeds too" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let map = NatMap.none()
+        let (ann, bob) = (test_who(1, "Ann"), test_who(2, "Bob"))
+        let a = Size.S.at(-1500, -1500)
+        assert small_refused(land, mut map, ann, a).is_empty() && land.chunk_refused(map, ann, a.x0 >> 4, a.z0 >> 4) == ""
+        let spot = Area { x0: a.x0, z0: a.z0, x1: a.x0 + 3, z1: a.z0 + 3 }
+        land.now.kept = [Kept { code: "camp", say: "An armed camp stands", area: spot, at: (a.x0, a.z0) }]
+        assert small_refused(land, mut map, ann, a) == ["An armed camp stands at ${a.x0}, ${a.z0}."] && land.chunk_refused(map, ann, a.x0 >> 4, a.z0 >> 4).starts_with("An armed camp")
+        land.now.kept[0].code = "site"
+        assert small_refused(land, mut map, ann, a).len() == 1 && land.chunk_refused(map, ann, a.x0 >> 4, a.z0 >> 4) == ""
+        land.now.kept = []
+        // Ten blocks from a railway, four from somebody else's building.
+        for (gap, no) in [(10i64, 1u64), (11, 0)] {
+            land.now.rails = [(a.x1 + gap, a.z0)]
+            assert small_refused(land, mut map, ann, a).len() == no
+        }
+        land.now.rails = []
+        for (gap, no) in [(4i64, 1u64), (5, 0)] {
+            land.now.built = [(2, Area { x0: a.x1 + gap, z0: a.z0, x1: a.x1 + 40, z1: a.z1 })]
+            assert small_refused(land, mut map, ann, a).len() == no && small_refused(land, mut map, bob, a).is_empty()
+        }
+        land.now.built = []
+        land.now.border = .Some(a)
+        assert small_refused(land, mut map, ann, a).is_empty()
+        land.now.border = .Some(a.grow(-1))
+        assert small_refused(land, mut map, ann, a)[0].starts_with("This square goes past the edge of the world")
+        land.now.border = .None
+        land.now.things = .Some((a, (-1490, -1491)))
+        assert land.quote(mut map, ann, .S, -1500, -1500).no == ["Somebody's containers, machines or signs stand on this land at -1490, -1491."]
+        assert land.quote(mut map, ann, .S, -1500, -1400).no.is_empty()
+    }
+}
+
+test "the lots for sale are those of the original's world" {
+    provide { std.sys.SystemFs } {
+        let lots = std.sys.Fs.read_text("ic/data/property/lots.tsv") ?? ""
+        let land = Land.new(SiteTables.load(), lots, std.sys.Fs.read_text("ic/data/property/kept.tsv") ?? "")
+        let .Some(park) = land.park else { assert false; return }
+        assert park == Area { x0: 59, z0: -74, x1: 381, z1: 72 }
+        let tiers: [u64; 5] = [0; 5]
+        for l in land.lots {
+            assert l.price > 0 && l.area.x0 < l.area.x1 && l.area.z0 < l.area.z1 && land.kinds.kind_label(l.kind) != ""
+            if l.tier < 0 { assert l.nation != "" || l.kind != "shop"; continue }
+            tiers[l.tier.to_u64()] += 1
+            // All of the home park, its board on the side of the road and one above the ground.
+            assert park.has(l.area.x0, l.area.z0) && park.has(l.area.x1, l.area.z1) && l.y == 71 && l.board.1 == 72
+            assert l.board.0 == l.area.x0 + 4 && l.board.2 == (if l.area.z1 < -40 { l.area.z1 - 1 } else { l.area.z0 + 1 })
+            assert !l.bare && l.w < l.area.x1 - l.area.x0 + 1 && l.d < l.area.z1 - l.area.z0 + 1
+        }
+        assert tiers == [6, 5, 4, 3, 2]
+        // Round the small towns there are houses and bare ground to build on.
+        let homes = land.lots.filter { l => l.key.starts_with("lot_") }
+        assert homes.len() == 223 && homes.all({ l => l.kind == "house" && l.nation != "" }) && homes.filter({ l => l.bare }).len() == 105
+        assert land.at(100, -50) is .Sale { lot } && land.lots[lot].key == "park1"
+    }
+}
+
+test "the map has a sale board on every house lot of the small towns, and board and building on the 45 finished lots of the capitals" {
+    provide { std.sys.SystemFs } {
+        let folder = "ic/mod/$MAP_FOLDER"
+        let names = (std.sys.Fs.read_text("${folder}states.txt") ?? "").split("\n")
+        let land = Land.new(SiteTables.load(), std.sys.Fs.read_text("ic/data/property/lots.tsv") ?? "", "")
+        // A building has a size. The original's book does not call the empty workshop lot of Ironhaven land either.
+        let finished = land.lots.filter({ l => l.key.contains("_capital_1_ind_p") && l.w > 0 })
+        assert finished.len() == 45 && finished.all({ l => !l.bare }) && finished.filter({ l => l.kind == "factory" }).len() == 9 && finished.filter({ l => l.kind == "warehouse" }).len() == 17
+        let worth: i64 = 0
+        for l in finished { worth += l.price }
+        assert worth == 3336400
+        // The key, the column, the heights to look at and what has to be there: the board, or any block of the building.
+        let wanted: Vec<(str, i64, i64, i64, i64, str)> = []
+        for l in land.lots {
+            let built = l.key.contains("_capital_1_ind_p") && l.w > 0
+            if !built && !l.key.starts_with("lot_") { continue }
+            wanted.push((l.key.clone(), l.board.0, l.board.2, l.board.1, l.board.1, "indcomplex:for_sale_sign"))
+            let (x, z) = l.area.middle()
+            if built { wanted.push((l.key.clone(), x, z, l.y + 4, l.y + 39, "")) }
+        }
+        let squares: Vec<MapSquare> = []
+        let missing: Vec<str> = []
+        for (key, x, z, low, high, what) in wanted {
+            let (cx, cz) = ((x >> 4).to_i32(), (z >> 4).to_i32())
+            let k: u64 = 0
+            while k < squares.len() && (squares[k].x != cx >> 7 || squares[k].z != cz >> 7) { k += 1 }
+            if k == squares.len() { squares.push(MapSquare.new(cx >> 7, cz >> 7, std.sys.Fs.read("ic/mod/${map_square_file(cx >> 7, cz >> 7)}") ?? [])) }
+            let there = false
+            if squares[k].built(cx, cz) is .Some(b) {
+                for y in low..high + 1 {
+                    let cell = ((y + 64) << 8 | (z & 15) << 4 | x & 15).to_u64()
+                    if b.state_at(cell) is .Some(s) && names[s.to_u64()] != "minecraft:air" && names[s.to_u64()].starts_with(what) { there = true }
+                }
+            }
+            if !there { missing.push(key.clone()) }
+        }
+        assert squares.len() > 1 && missing.is_empty()
+    }
+}
+
+test "the harbour of Puerto Esmeral stands in the map: its desk, export dock, truck gate and sign" {
+    provide { std.sys.SystemFs } {
+        let folder = "ic/mod/$MAP_FOLDER"
+        let names = (std.sys.Fs.read_text("${folder}states.txt") ?? "").split("\n")
+        let square = MapSquare.new(-3, -1, std.sys.Fs.read("ic/mod/${map_square_file(-3, -1)}") ?? [])
+        let wanted: Vec<((i64, i64, i64), str)> = [((-5463, 64, -1590), "indcomplex:harbor_master"), ((-5443, 64, -1574), "indcomplex:export_dock"), ((-5495, 69, -1580), "minecraft:oak_wall_sign")]
+        for ((x, y, z), what) in wanted {
+            let .Some(b) = square.built((x >> 4).to_i32(), (z >> 4).to_i32()) else { assert false; return }
+            let .Some(s) = b.state_at(((y + 64) << 8 | (z & 15) << 4 | x & 15).to_u64()) else { assert false; return }
+            assert names[s.to_u64()].starts_with(what)
+        }
+    }
+}
+
+test "all ten huge lands sell the sites of their 76 blocks but where a road comes in, sixteen parcels to a buyer, and never the port" {
+    provide { std.sys.SystemFs } {
+        let land = Land.new(SiteTables.load(), std.sys.Fs.read_text("ic/data/property/lots.tsv") ?? "", std.sys.Fs.read_text("ic/data/property/kept.tsv") ?? "")
+        let map = NatMap.load(std.sys.Fs.read("ic/mod/assets/indcomplex/data/site/natmap.bin") ?? [])
+        let ann = test_who(1, "Ann")
+        assert land.lands.len() == 10 && land.blocks.len() == 76
+        // What a road refuses of each size: it ends at the edge of a site, so mostly the squares that fill one whole.
+        let roads: [u64; 5] = [0; 5]
+        // Two whole sites reach the ground of the airport beside them.
+        let beside: u64 = 0
+        let all: i64 = 0
+        for l in land.lands {
+            let sites: i64 = 0
+            for b in land.blocks {
+                if b.0 != l.0 { continue }
+                assert b.1.inside(l.1) && b.1.width() % 608 == 0 && b.1.depth() % 608 == 0
+                for i in 0..b.1.width() / 608 {
+                    for j in 0..b.1.depth() / 608 {
+                        sites += 1
+                        for n in 0u64..5 {
+                            let size = SIZES[n]
+                            let no = land.parcel_refused(mut map, ann, size, size.at(b.1.x0 + i * 608 + 304, b.1.z0 + j * 608 + 304), false)
+                            for why in no { if why.starts_with(ASIDE) { beside += 1 } else { assert why.starts_with("A road runs through this") } }
+                            if no.any({ why => why.starts_with("A road") }) { roads[n] += 1 }
+                        }
+                    }
+                }
+            }
+            assert sites >= 13
+            all += sites
+        }
+        assert all == 151 && roads == [0, 1, 1, 2, 112] && beside == 2
+        // Past the old edge of the map, where only a huge land may be bought.
+        let first = land.blocks[0].1
+        assert first.z0 > land_edge && land.parcel_refused(mut map, ann, .S, Size.S.at(first.x0, 15600), true)[0].starts_with("The land ends at the edge of the map")
+        assert land.parcel_refused(mut map, ann, .S, Size.S.at(1584, 13032), false).any { why => why.starts_with("Something of the world map is going to be built") }
+        for n in 0u64..16 {
+            let (free, full) = land.find_huge(mut map, ann, .L, 1600, 13300)
+            assert free.len() == 10 && full.len() == 0 && land.blocks.any({ b => b.0 == "Ostrand Frontier" && free[0].inside(b.1) })
+            let (x, z) = (free[0].x0 + Size.L.side() / 2, free[0].z0 + Size.L.side() / 2)
+            let q = land.quote(mut map, ann, .L, x, z)
+            assert q.area == free[0] && q.held == n && q.most == MAX_HUGE && q.no.len() == 0
+            assert land.buy_parcel(mut map, ann, .L, x, z, q.price, { _n, _w => true }).0
+        }
+        let (free, _full) = land.find_huge(mut map, ann, .L, 1600, 13300)
+        let q = land.quote(mut map, ann, .L, free[0].x0 + Size.L.side() / 2, free[0].z0 + Size.L.side() / 2)
+        assert q.no == ["You already hold 16 parcels on the huge lands, the most there can be; sell one first."]
+        // They leave the six parcels elsewhere alone.
+        assert land.parcels_held(ann, false) == 0
+    }
+}
+
+test "parcel prices are the original's" {
+    provide { std.sys.SystemFs } {
+        let kinds = SiteTables.load()
+        // The five sums the original checks itself with: chunks, distance, size, nation, coast, standing, price.
+        let map = nat_fixture()
+        map.spawn = (0, 0, 72)
+        for (chunks, far, size, nation, coast, standing, want) in [
+            (36i64, 2000i64, Size.S, "", false, 0i64, 9000i64), (144i64, 2000i64, Size.M, "saltmarsh", true, 0i64, 39000i64),
+            (144i64, 800i64, Size.M, "ostrand", true, 0i64, 275500i64), (361i64, 2000i64, Size.L, "kaldera", false, 50i64, 77000i64)] {
+            assert parcel_price(kinds, map, Area { x0: far, z0: 0, x1: far, z1: 0 }, size, chunks, nation, coast, standing) == want
+        }
+        assert chunk_price(0.0) == 2400 && chunk_price(400.0) == 1800 && chunk_price(2000.0) == 300
+    }
+}
+
+test "estate: free squares lie beside the player's own dock, and a land grant takes nine chunks or none" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let map = nat_fixture()
+        let ann = test_who(1, "Ann")
+        assert land.docks_of(ann).is_empty()
+        let dock = Size.S.at(1500, 1500)
+        land.lots[1].kind = "drydock"
+        land.lots[1].area = dock
+        let _ = land.sign(ann, .Lot { key: land.lots[1].key.clone() }, dock, 1000)
+        assert land.docks_of(ann) == [dock]
+        let found = land.find_by_docks(mut map, ann, .S, land.docks_of(ann))
+        assert !found.is_empty() && found.len() <= 5
+        for a in found { assert a.gap(dock.x0, dock.z0) < 400.0 && !a.meets(dock) }
+
+        let (cx, cz) = (found[0].x0 >> 4, found[0].z0 >> 4)
+        let had = land.deeds.len()
+        assert !land.claim_grant(map, ann, cx + 1, cz + 1, { _n, _w => false }).0 && land.deeds.len() == had
+        let paid: i64 = 0
+        let (done, said) = land.claim_grant(map, ann, cx + 1, cz + 1) { n, _w =>
+            paid += n
+            true
+        }
+        assert done && said.starts_with("Claimed 9 chunks for ") && land.deeds.len() == had + 9
+        let sum: i64 = 0
+        for d in land.deeds[had..land.deeds.len()] { sum += d.paid }
+        assert sum == paid && paid > 0
+        assert land.claim_grant(map, ann, cx + 1, cz + 1, { _n, _w => true }) == (false, "All of this land is already yours.")
+    }
+}
+
+test "a lot is bought once, protected, shared and sold back" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let map = nat_fixture()
+        let ann = test_who(1, "Ann")
+        let bob = test_who(2, "Bob")
+        assert land.refuses(ann, 3005, 3005) == "This lot is for sale. Visit the Cornerstone Realty office."
+        assert land.refuses(ann, 60, 60) == "The Industrial Park is private property." && land.refuses(ann, 5000, 5000) == ""
+        assert land.buy_lot(map, ann, 1, { _n, _w => false }) == "Not enough money ($7,100)." && land.deeds.len() == 0
+        let paid: i64 = 0
+        assert land.buy_lot(map, ann, 1) { n, _w =>
+            paid = n
+            true
+        } == "Purchased the Small Shop, 12x12 building, in Ostrand for $7,100."
+        assert paid == 7100
+        assert land.buy_lot(map, bob, 1, { _n, _w => true }) == "That lot has already been sold."
+        assert land.refuses(ann, 3005, 3005) == "" && land.refuses(bob, 3005, 3005) == "This is Ann's property."
+        assert land.add_partner(bob, 0, "Bob", .Some(Person { key: 2, name: "Bob" })) == "Only the owner can manage partners."
+        assert land.add_partner(ann, 0, "Bob", .Some(Person { key: 2, name: "Bob" })) == "Bob can now build and use machines here."
+        assert land.refuses(bob, 3005, 3005) == ""
+        assert land.drop_partner(ann, 0, 2) == "Bob removed." && land.refuses(bob, 3005, 3005) != ""
+        let out: Vec<Payment> = []
+        assert land.sell(bob, 0, mut out) == "You don't own that." && out.len() == 0
+        assert land.sell(ann, 0, mut out) == "Sold back. $6,035 to your own account."
+        assert out.len() == 1 && out[0].amount == 6035 && out[0].to == 1 && land.deeds.len() == 0
+        let foe = test_who(3, "Foe")
+        foe.standing.insert("ostrand", -5)
+        assert land.buy_lot(map, foe, 1, { _n, _w => true }).starts_with("Needs standing 0 with Ostrand (you: -5)")
+    }
+}
+
+test "a company's land is shared, handed over, and split when the company closes" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let map = nat_fixture()
+        land.firms.insert("acme", "Acme")
+        let ann = Who { key: 1, name: "Ann", company: "acme", companies: ["acme"], boss_of: ["acme"] }
+        let bob = Who { key: 2, name: "Bob", companies: ["acme"] }
+        let _ = land.buy_lot(map, ann, 2, { _n, _w => true })
+        assert land.refuses(bob, 3100, 3000) == "" && land.refuses(test_who(3, "Cy"), 3100, 3000) == "This is Acme's property."
+        assert land.hand_over(bob, 0, false, "") == "Only a boss of Acme can move it back to a person."
+        assert land.hand_over(ann, 0, false, "") == "Moved back to you." && land.refuses(bob, 3100, 3000) != ""
+        let worker = Who { boss_of: [], ..ann.clone() }
+        assert land.hand_over(worker, 0, true, "acme") == "You can only move things into a company you own." && land.deeds[0].company == ""
+        assert land.hand_over(ann, 0, true, "acme") == "Moved to the company."
+        land.company_closed("acme", "Acme", [Person { key: 1, name: "Ann" }, Person { key: 2, name: "Bob" }, Person { key: 4, name: "Di" }])
+        // It can go into another company and come back; the money of a sale stays with those of the closed one.
+        land.firms.insert("bolt", "Bolt")
+        let now = Who { key: 1, name: "Ann", company: "bolt", companies: ["bolt"], boss_of: ["bolt"] }
+        assert land.hand_over(now, 0, true, "bolt") == "Moved to the company." && land.refuses(bob, 3100, 3000) == "This is Bolt's property."
+        assert land.hand_over(now, 0, false, "") == "Moved back to you."
+        let out: Vec<Payment> = []
+        // 85% of 36,300 is 30,855, which three can share.
+        assert land.sell(ann, 0, mut out) == "Sold back. $30,855 split between 3 of Acme: you got $10,285."
+        assert out.len() == 3 && out.all { p => p.amount == 10285 }
+    }
+}
+
+test "of all planned ground in the way the buyer is told the first in the original's order, and a site of the map bars an oil plot too" {
+    provide { std.sys.SystemFs } {
+        let ann = test_who(1, "Ann")
+        let a = Area { x0: 5000, z0: 5000, x1: 5095, z1: 5095 }
+        let rows = "code\tsay\tx0\tz0\tx1\tz1\tx\tz\nplanned\tPlanned\t5000\t5000\t5100\t5100\t1\t1"
+        let land = Land.new(SiteTables.load(), test_lots, rows)
+        assert land.oil_refused(ann, "ostrand", a) == "Planned at 1, 1."
+        land.now.kept = [Kept { code: "planned", say: "Planned", area: a, at: (2, 2) }]
+        assert land.oil_refused(ann, "ostrand", a) == "Planned at 2, 2."
+        let map = NatMap.none()
+        let no = land.parcel_refused(mut map, ann, .S, a, false)
+        assert no.filter({ why => why.starts_with("Planned") }) == ["Planned at 2, 2."]
+        land.kept.push(Kept { code: "planned_first", say: "Planned", area: a, at: (3, 3) })
+        assert land.oil_refused(ann, "ostrand", a) == "Planned at 3, 3."
+    }
+}
+
+test "an oil plot is a parcel of its buyer, and asks for what a parcel asks" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let (ann, bob) = (test_who(1, "Ann"), test_who(2, "Bob"))
+        let plot = Area { x0: -3008, z0: -1952, x1: -2801, z1: -1601 }
+        // Nothing else is sold on it before it is sold itself.
+        let map = NatMap.none()
+        let free = land.chunk_refused(map, ann, -188, -122)
+        land.oil = [plot]
+        let shut = land.chunk_refused(map, ann, -188, -122)
+        assert shut != free && shut == "An oil plot for sale (/oilplots) lies in the way at -3008, -1952." && land.oil_refused(ann, "ostrand", plot) == ""
+        let _ = land.sign(ann, .Oil { nation: "ostrand" }, plot, 450000)
+        assert land.chunk_refused(map, bob, -188, -122) != shut
+        // Another world than the map's has none of the plots.
+        let plain = test_land()
+        plain.oil = [plot]
+        plain.leave_map()
+        assert plain.oil.is_empty() && plain.chunk_refused(map, ann, -188, -122) == ""
+        land.deeds = []
+        // Bob's chunk lies on it, then Ann's own parcel, then nothing.
+        let _ = land.sign(bob, .Chunk, Area { x0: -3008, z0: -1952, x1: -2993, z1: -1937 }, 300)
+        assert land.oil_refused(ann, "ostrand", plot) == "Land that is already owned lies in the way at -3008, -1952."
+        assert land.oil_refused(bob, "ostrand", plot) == ""
+        land.deeds = []
+        let _ = land.sign(ann, .Parcel { size: .S, nation: "ostrand" }, Size.S.at(-2820, -1610), 9000)
+        assert land.oil_refused(ann, "ostrand", plot) == "Your own parcel at ${land.deeds[0].area.x0}, ${land.deeds[0].area.z0} lies on this plot; sell it first."
+        land.deeds = []
+        ann.standing.insert("ostrand", -1)
+        assert land.oil_refused(ann, "ostrand", plot) == "Ostrand will not sell to you: your standing there must be 0 or better."
+        ann.standing.insert("ostrand", 0)
+        for i in 0..MAX_PARCELS.to_i64() {
+            assert land.oil_refused(ann, "ostrand", plot) == ""
+            // An oil plot is one of the six like any other.
+            let what: What = if i == 0 { .Oil { nation: "verdant" } } else { .Parcel { size: .S, nation: "" } }
+            let _ = land.sign(ann, what, Size.S.at(1000 + i * 200, 5000), 9000)
+        }
+        assert land.oil_refused(ann, "ostrand", plot) == "You already hold 6 parcels, the most there can be; sell one first."
+        // A company counts its own.
+        assert land.oil_refused(Who { company: "acme", ..ann }, "ostrand", plot) == ""
+        assert land.title(land.deeds[0]) == "Oil plot, Verdant" && land.refuses(bob, 1000, 5000) == "This is Ann's property."
+        let again = test_land()
+        assert test_restore(mut again, test_saved(land)) && again.deeds[0].what == .Oil { nation: "verdant" }
+    }
+}
+
+test "chunk claims and parcels keep their distance" {
+    provide { std.sys.SystemFs } {
+        let land = test_land()
+        let map = nat_fixture()
+        let ann = test_who(1, "Ann")
+        let bob = test_who(2, "Bob")
+        assert land.chunk_refused(map, ann, 0, 0).starts_with("Too close to town")
+        assert land.chunk_refused(map, ann, 23, 9).starts_with("That land belongs to the Industrial Park")
+        assert land.chunk_refused(map, ann, 187, 187) == "A lot that is for sale lies in the way at 3000, 3000."
+        assert land.chunk_refused(map, ann, 313, 313) == "Something of the world map is going to be built at 5000, 5000."
+        let free = land.find_free(mut map, ann, .S, 1500, 1500)
+        assert free.len() == 5
+        let (x, z) = free[0].middle()
+        let q = land.quote(mut map, ann, .S, x, z)
+        assert q.area == free[0] && q.no.len() == 0 && q.price > 0
+        assert !land.buy_parcel(mut map, ann, .S, x, z, q.price + 1, { _n, _w => true }).0
+        assert land.buy_parcel(mut map, ann, .S, x, z, q.price, { _n, _w => true }).0
+        assert land.quote(mut map, bob, .S, x, z).no[0].starts_with("Land that is already owned lies in the way")
+        assert land.quote(mut map, ann, .S, x, z).no[0].starts_with("Your own parcel already covers part of this")
+        let beside = Area { x0: free[0].x1 + 9, z0: free[0].z0, x1: free[0].x1 + 104, z1: free[0].z1 }
+        assert land.parcel_refused(mut map, bob, .S, beside, true)[0].starts_with("Another owner's land is closer than 16 blocks")
+        assert land.parcel_refused(mut map, bob, .S, Size.S.at(40000000, 0), true)[0].starts_with("The land ends at the edge of the map")
+        // The owner may still claim chunks on their own parcel, nobody else may.
+        assert land.chunk_refused(map, bob, x >> 4, z >> 4).starts_with("Someone already owns this chunk (Ann)")
+        for i in 0..5 {
+            let more = land.find_free(mut map, ann, .S, 1500, 1500)
+            let (mx, mz) = more[0].middle()
+            let cost = land.quote(mut map, ann, .S, mx, mz).price
+            assert land.buy_parcel(mut map, ann, .S, mx, mz, cost, { _n, _w => true }).0
+        }
+        assert land.quote(mut map, ann, .S, -1500, -1500).no[0] == "You already hold 6 parcels, the most there can be; sell one first."
+        let copy = test_land()
+        let raw = test_saved(land)
+        assert test_restore(mut copy, raw) && test_saved(copy) == raw && copy.deeds.len() == 6
+        for n in 0..raw.len() { assert !test_restore(mut copy, raw.slice(0, n)) }
+    }
+}
+
+test "lines cross areas as the original's do" {
+    let a = Area { x0: 0, z0: 0, x1: 9, z1: 9 }
+    assert a.crossed((-5, 5), (20, 5)) && a.crossed((3, 3), (100, 100)) && a.crossed((-5, 5), (5, -5))
+    assert !a.crossed((-5, 4), (4, -6)) && !a.crossed((11, -5), (11, 50)) && a.crossed((10, -5), (10, 50))
+}
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only

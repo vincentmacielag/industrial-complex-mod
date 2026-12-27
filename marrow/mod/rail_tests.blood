@@ -1,0 +1,584 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The railway on Marrow's pretend server: from the ticket desk to the far platform, the cab, and what trains do to others.
+
+/// A line of 600 metres due east at z = 0.5, from West to East, with its platforms to the south.
+fn rt_game() -> Game {
+    let g = Game.new()
+    let (x, y, z): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    for i in 0..601 {
+        x.push(i.to_f64() - 299.5)
+        y.push(64.0)
+        z.push(0.5)
+    }
+    let l = ic_rail.Line.new(1, "West - East", ic_rail.Path.metres(move x, move y, move z), 1, 2)
+    l.crossings.push(ic_rail.Crossing { at: 400, x: 100, y: 64, z: 0 })
+    let (a, b) = (cell(l.from) - 300, cell(l.to) - 300)
+    g.rails.net.stations.push(ic_rail.Station { id: 1, name: "West", nation: "", x: a, y: 64, z: 0, ux: 1, uz: 0, side: 1 })
+    g.rails.net.stations.push(ic_rail.Station { id: 2, name: "East Terminal", nation: "", x: b, y: 64, z: 0, ux: -1, uz: 0, side: -1 })
+    l.open()
+    g.rails.net.lines.push(move l)
+    // the boards of its stations are another test's
+    g.rails.boards = [1, 2]
+    g
+}
+
+fn rt_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = marrow.sim_new()
+    let _ = marrow.sim_add_player(sim, 1, 0, marrow.Vec3d { x: 0.5, y: 64.0, z: 40.5 })
+    marrow.sim_register_block_state(sim, MT_STONE, "minecraft:stone", true, 0, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+    marrow.sim_set_chunks_loaded(sim, 0, -21, -3, 20, 2, true)
+    // other mods have entities too, so ours do not have the numbers a count of our own table gives
+    let ents = ic_core.Table.parse(entities_tsv())
+    for r in 0..ents.len() { marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), our(ents.text(r, 0)), 2000 - r.to_u32()) }
+    // who comes without a Tablet is given one after three seconds, into the hand that a test clicks with
+    provide { marrow.SimHost(sim) } { assert ic_host.set_player_stack_meta(1, 9, item_bits("tablet")[0], 1, 0) }
+    sim
+}
+
+/// One tick of the world, whose clock shows `day`.
+fn rt_tick(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, mut day: i64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    day += 1
+    marrow.sim_set_world_info(sim, 0, marrow.WorldInfo { game_time: day, day_time: day, ..marrow.world_info_empty() })
+    g.tick()
+    for b in g.desk.blows_due() { b.land() }
+    for b in std.mem.take(mut g.gunmen.hits) { b.land() }
+    // to the real game every seat is a living thing
+    for b in g.garage.benches {
+        marrow.sim_set_entity_flags(sim, ai.EntityId { bits: b.entity }, marrow.ENTITY_FLAG_LIVING)
+        for e in b.more { marrow.sim_set_entity_flags(sim, ai.EntityId { bits: e.0 }, marrow.ENTITY_FLAG_LIVING) }
+    }
+}
+
+fn rt_stand(x: f64, y: f64, z: f64) needs { marrow.WorldWrite } { assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: x, y: y, z: z }, 0.0, 0.0) }
+
+fn rt_seat(g: Game, prop: u64) -> u64 {
+    for b in g.garage.benches { if b.prop == prop { return b.entity } }
+    0
+}
+
+/// The tick of the day at which the first train is a second away from leaving.
+fn rt_before_first(g: Game) -> i64 { ((g.rails.net.lines[0].table.first - 360).to_f64() / 0.06).to_i64() - 60 }
+
+fn rt_click(entity: u64, sneaks: bool) -> ic_host.Event needs { marrow.Core } { ic_host.Event { flags: if sneaks { 1 } else { 0 }, ..mt_use(0, entity, .None) } }
+
+test "a ticket is bought, punched when the train leaves, and brings its owner to the other platform" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let day = rt_before_first(g)
+        let coach = car_prop(1, 1)
+        // somebody else waits on the platform where the middle of the train stands
+        let _ = marrow.sim_add_player(sim, 2, 0, marrow.Vec3d { x: g.rails.net.stations[0].x.to_f64(), y: 64.0, z: 9.5 })
+        marrow.sim_set_player_vitals(sim, 2, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, ..marrow.player_vitals_empty() }))
+        rt_tick(sim, mut g, mut day)
+        let key = g.trade.account(1)
+        let money = g.trade.market.balance(key)
+        // Nobody gets on without a ticket.
+        let c = g.rails.net.lines[0].car(1)
+        rt_stand(c.x, 64.0, c.z + 4.0)
+        for _i in 0..20 { rt_tick(sim, mut g, mut day) }
+        assert g.scene.get(coach) is .Some(p) && std.f64.abs(p.x - c.x) < 0.01 && p.model == ic_scene.model_key(if has_model("rail_coach") { "rail_coach" } else { "train_wagon" })
+        assert g.garage.benches.len() == 8
+        assert rt_seat(g, coach) != 0
+        assert g.garage.aboard(coach).is_empty()
+        let desk = tb_block(1, "ticket_desk", cell(c.x).to_i32())
+        assert g.use_block(desk)
+        assert gt_chat_has(sim, "Ticket to East Terminal bought for $64. Next train")
+        assert [s for s in 0u16..36 if ic_host.name_on(ic_host.player_stack_get(1, s).meta) == "Ticket: ${g.rails.net.stations[0].name} > East Terminal"].len() == 1
+        assert g.trade.market.balance(key) == money - 64
+        assert ticket_slot(g, 1, 1) is .Some(_)
+        assert ticket_slot(g, 1, 2) is .None
+        // the train looks round for passengers twice a second
+        for _i in 0..10 { if g.garage.aboard(coach).is_empty() { rt_tick(sim, mut g, mut day) } }
+        assert g.garage.aboard(coach) == [key]
+        // the real game says soon that they sit; who does not is off again
+        mt_vitals(sim, rt_seat(g, coach), 20.0)
+        for _i in 0..20 { rt_tick(sim, mut g, mut day) }
+        assert g.garage.aboard(coach) == [key]
+        assert g.rails.passengers.len() == 1
+        assert g.rails.passengers[0].from == 1
+        assert gt_chat_has(sim, "On board to East Terminal. Leaves")
+        assert ticket_slot(g, 1, 1) is .Some(_)
+        let left = false
+        let sat = false
+        for _i in 0..2400 {
+            rt_tick(sim, mut g, mut day)
+            if g.rails.passengers.is_empty() { break }
+            let now = g.rails.net.lines[0].car(1)
+            rt_stand(now.x, 64.6, now.z)
+            if g.rails.net.lines[0].train.engine.v > 5.0 {
+                left = true
+                sat = g.garage.aboard(coach) == [key] && ticket_slot(g, 1, 1) is .None
+            }
+        }
+        assert left
+        assert sat
+        // It stands at East, and they stand on its platform to the south.
+        assert g.rails.net.lines[0].stands_at() == .Some(2)
+        assert g.garage.aboard(coach).is_empty()
+        let .Some((_dim, x, y, z, _yaw)) = ic_host.server_player_pose(1) else { return }
+        assert std.f64.abs(x - g.rails.net.lines[0].car(1).x) < 2.0
+        assert std.f64.abs(z - 6.1) < 0.01
+        assert std.f64.abs(y - 64.05) < 0.01
+        // It is called out 40 blocks around the station; the coach stands just outside of that, as in the original.
+        let called: u64 = 0
+        for m in marrow.sim_player_messages(sim) {
+            if m.text.starts_with("[West] Platform 1: the ") && m.text.ends_with("passenger train to East Terminal is leaving. Doors closing.") {
+                assert m.player_id == 2
+                called += 1
+            }
+        }
+        assert called == 1
+        // Who got off is not pulled in again, ticket or no ticket.
+        mt_vitals(sim, 0, 20.0)
+        g.trade.give(1, ic_market.Gift { item: "rail_ticket", count: 1, piece: ic_market.Piece { damage: 1 } })
+        g.rails.left = [(key, 1)]
+        for _i in 0..20 { rt_tick(sim, mut g, mut day) }
+        assert g.garage.aboard(coach).is_empty()
+        assert g.rails.left.len() == 1
+        rt_stand(x, 64.0, 30.0)
+        for _i in 0..20 { rt_tick(sim, mut g, mut day) }
+        assert g.rails.left.is_empty()
+    }
+}
+
+test "an owner puts their locomotive on a line, paints it, drives it and takes it back" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let day = rt_before_first(g)
+        let c = g.rails.net.lines[0].car(0)
+        rt_stand(c.x, 64.0, c.z + 4.0)
+        for _i in 0..5 { rt_tick(sim, mut g, mut day) }
+        let key = g.trade.account(1)
+        let cab = car_prop(1, 0)
+        let seat = rt_seat(g, cab)
+        assert seat != 0
+        // Clicked anywhere along its twenty metres it is the engine.
+        for b in g.garage.benches { if b.prop == cab { assert b.more.len() == 6 && b.first == 8 && b.seats == 1 } }
+        assert g.garage.benches.len() == 8
+        let item = item_bits("locomotive")[0]
+        assert ic_host.set_player_stack_meta(1, 0, item, 1, 0)
+        assert g.use_item(rt_click(seat, false))
+        assert ic_host.player_stack_get(1, 0).count == 0
+        assert g.rails.net.lines[0].owner is .Some(o) && o.key == key && o.paint is .None
+        assert ic_host.set_player_stack_meta(1, 0, content.id_hash("minecraft", "red_dye"), 1, 0)
+        assert g.use_item(rt_click(seat, false))
+        assert g.rails.net.lines[0].owner is .Some(o) && o.paint == .Some(14)
+        assert g.use_item(rt_click(seat, false))
+        assert g.rails.shown[0].driver == key
+        assert g.rails.shown[0].cab == 0
+        for _i in 0..3 { rt_tick(sim, mut g, mut day) }
+        assert g.garage.aboard(cab) == [key]
+        // the real game says within half a second that they sit; who does not is off again
+        mt_vitals(sim, seat, 20.0)
+        // The new paint is seen at once, though the train stands still.
+        assert g.scene.get(cab) is .Some(p) && p.look == 15
+        assert g.scene.get(car_prop(1, 7)) is .Some(p) && p.look == 0
+        // Its name goes along on the leading engine only.
+        if g.rails.net.lines[0].owner is .Some(o) { g.rails.net.lines[0].owner = .Some(ic_rail.Owner { title: "Big Ada", ..o.clone() }) }
+        for _i in 0..21 { rt_tick(sim, mut g, mut day) }
+        assert g.folk.names.hung.len() == 1 && g.folk.names.hung[0].tag.name == "Big Ada" && g.folk.names.hung[0].tag.prop == cab
+        // It is on both sides of the long hood, each to be read from its own side.
+        let (stage, words) = (ic_scene.Stage.new(), ic_host.FloatWords.new())
+        let .Some(loco) = g.scene.get(cab) else { return }
+        stage.put_own(cab, loco)
+        names_draw([g.folk.names.hung[0].tag.clone()], stage, mut words, 0.0)
+        assert words.cmds.len() == 2 && (std.text.from_utf8(words.text.clone()) ?? "") == "Big AdaBig Ada"
+        // Pale letters, three hundredths of a block to a pixel; more than 150 pixels shrink to four and a half blocks.
+        assert words.cmds.all({ c => c.rgba == 0xF4E8C8FF && c.scale == 0.03f32 })
+        let long = ic_host.FloatWords.new()
+        names_draw([NameTag { name: "Thirty letters of a long name.", ..g.folk.names.hung[0].tag.clone() }], stage, mut long, 0.0)
+        assert long.cmds.len() == 2 && long.cmds.all({ c => c.scale == 0.025f32 })
+        for k in 0..2u64 {
+            let (c, other) = (words.cmds[k], words.cmds[1 - k])
+            let (px, pz) = (c.pos[0] - other.pos[0], c.pos[2] - other.pos[2])
+            let (qy, qw) = (c.quat[1].to_f64(), c.quat[3].to_f64())
+            assert std.f64.abs(2.0 * qy * qw * px + (1.0 - 2.0 * qy * qy) * pz - 2.6) < 0.001
+            assert std.f64.abs(c.pos[1] - loco.y - 2.84375) < 0.001 && std.f64.abs(ic_core.hypot(c.pos[0] - loco.x, c.pos[2] - loco.z) - ic_core.hypot(1.3, 4.125)) < 0.001
+        }
+        assert g.garage.aboard(cab) == [key]
+        // The train waits for the throttle, then runs as it is told.
+        for _i in 0..120 { rt_tick(sim, mut g, mut day) }
+        assert g.rails.net.lines[0].train.engine.state == ic_rail.DWELL
+        mt_keys(sim, 1, 0, false)
+        for _i in 0..200 {
+            let now = g.rails.net.lines[0].car(0)
+            rt_stand(now.x, 64.6, now.z)
+            rt_tick(sim, mut g, mut day)
+        }
+        assert g.rails.net.lines[0].train.engine.v > 3.0
+        assert g.rails.net.lines[0].train.driver is .Some(d) && d.notch == 5
+        mt_keys(sim, 0, 0, false)
+        // Up and away: the train goes on by itself.
+        mt_vitals(sim, 0, 20.0)
+        for _i in 0..15 { rt_tick(sim, mut g, mut day) }
+        assert g.rails.net.lines[0].train.driver is .None
+        assert g.rails.shown[0].driver == 0
+        g.rails.net.lines[0].train.engine.v = 0.0
+        g.rails.net.lines[0].train.engine.state = ic_rail.HELD
+        g.rails.net.lines[0].train.engine.timer = 60.0
+        let at = g.rails.net.lines[0].car(0)
+        rt_stand(at.x, 64.0, at.z + 4.0)
+        for _i in 0..5 { rt_tick(sim, mut g, mut day) }
+        assert g.use_item(rt_click(rt_seat(g, cab), true))
+        assert g.rails.net.lines[0].owner is .None
+        for _i in 0..21 { rt_tick(sim, mut g, mut day) }
+        assert g.folk.names.hung.is_empty()
+        // Its paint stays with it.
+        assert g.trade.name_of(ic_host.player_stack_get(1, 0).bits) == "locomotive"
+        assert g.use_item(rt_click(rt_seat(g, cab), false))
+        assert g.rails.net.lines[0].owner is .Some(o) && o.paint == .Some(14)
+    }
+}
+
+test "a train brakes for what lies on its rails, can be held and shot down, and its crossings flash" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        marrow.sim_register_block_state(sim, 700, "indcomplex:crossing_signal[active=false,facing=north,phase=false]", true, 0, 2.0, [])
+        marrow.sim_register_block_state(sim, 701, "indcomplex:crossing_signal[active=true,facing=north,phase=false]", true, 0, 2.0, [])
+        marrow.sim_register_block_state(sim, 702, "indcomplex:crossing_signal[active=true,facing=north,phase=true]", true, 0, 2.0, [])
+        assert g.rails.signal_state(700, true, true) == .Some(702)
+        assert g.rails.signal_state(702, true, false) == .Some(701)
+        assert g.rails.signal_state(701, false, false) == .Some(700)
+        assert g.rails.signal_state(MT_STONE, true, true) is .None
+        let day: i64 = 100
+        g.rails.net.lines[0].train.engine.state = ic_rail.RUN
+        g.rails.net.lines[0].train.engine.s = 200.0
+        g.rails.net.lines[0].train.engine.v = 10.0
+        rt_stand(0.5, 64.0, 40.5)
+        rt_tick(sim, mut g, mut day)
+        assert !rails_blocked(g, 0)
+        // as the original, it looks at every sixth metre only, so less than that could go unseen
+        for x in 21..27i32 { ic_host.set_block(0, x, 66, 0, MT_STONE) }
+        assert rails_blocked(g, 0)
+        for _i in 0..200 { rt_tick(sim, mut g, mut day) }
+        assert g.rails.net.lines[0].train.engine.v == 0.0
+        assert g.rails.net.lines[0].train.engine.state == ic_rail.RUN
+        assert g.rails.net.lines[0].train.engine.leading(g.rails.net.lines[0].train.long) < 320.0
+        for x in 21..27i32 { ic_host.set_block(0, x, 66, 0, 0) }
+        for _i in 0..200 { rt_tick(sim, mut g, mut day) }
+        assert g.rails.net.lines[0].train.engine.v > 2.0
+        // Hits on a wagon do nothing, those on an engine add up.
+        let c = g.rails.net.lines[0].car(0)
+        rt_stand(c.x, 64.0, c.z + 8.0)
+        for _i in 0..3 { rt_tick(sim, mut g, mut day) }
+        let (engine, wagon) = (rt_seat(g, car_prop(1, 0)), rt_seat(g, car_prop(1, 1)))
+        assert engine != 0
+        assert wagon != 0
+        // it runs over others, not its own seats
+        assert marrow.WorldRead.entity_get(ai.EntityId { bits: engine }) is .Some(e) && e.flags & marrow.ENTITY_FLAG_LIVING != 0 && e.health == 20.0 && e.type_hash == our("train")
+        assert area_hurt(mut g, ic_host.Hurt { target: wagon, amount: 500.0 })
+        assert g.rails.net.lines[0].train.engine.health == ic_rail.ENGINE_HEALTH
+        assert area_hurt(mut g, ic_host.Hurt { target: engine, player: 1, amount: 100.0 })
+        assert g.rails.net.lines[0].train.engine.state == ic_rail.RUN
+        assert g.use_item(rt_click(engine, false))
+        assert g.rails.net.lines[0].train.engine.state == ic_rail.HELD
+        assert area_hurt(mut g, ic_host.Hurt { target: engine, player: 1, amount: 60.0 })
+        assert g.rails.net.lines[0].train.engine.state == ic_rail.DISABLED
+        assert g.trade.market.news.stories[g.trade.market.news.stories.len() - 1].headline == "West - East Freight halted: locomotive disabled by gunfire"
+    }
+}
+
+test "the Trains app shows the next trains, sells tickets and reminds" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let day: i64 = 10
+        rt_tick(sim, mut g, mut day)
+        let _ = g.trade.account(1)
+        // the player stands a step nearer to the other station, so this one is named
+        assert g.open(1, rail_app(1))
+        assert gt_seen(g, 1).title == "Trains"
+        let rows: Vec<ic_ui.Line> = []
+        for w in gt_seen(g, 1).widgets { if w is .List { verb, lines, .. } && verb == DO_REMIND { rows = lines.clone() } }
+        assert rows.len() == 6
+        assert rows[1].cells[1].ends_with("East")
+        assert rows[1].cells[4] == "-"
+        assert gt_do(mut g, 1, DO_REMIND, rows[1].a, 0)
+        assert g.rails.net.reminders.len() == 1
+        assert gt_do(mut g, 1, DO_BUY, 1, 1)
+        assert ticket_slot(g, 1, 1) is .Some(_)
+        // Not a ticket from a station the line does not touch.
+        assert gt_do(mut g, 1, DO_BUY, 1, 9)
+        assert gt_do(mut g, 1, DO_STATION, 2, 0)
+        assert gt_seen(g, 1).value("Time") == ic_rail.clock_text(ic_rail.clock(day))
+        for w in gt_seen(g, 1).widgets { if w is .List { verb, lines, .. } && verb == DO_REMIND { assert lines[0].cells[1].ends_with("West") } }
+    }
+}
+
+test "the departure board is put up once, told to who is near, and reads back" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    g.rails.boards = []
+    provide { marrow.SimHost(sim) } {
+        for (id, name) in [(800u32, "minecraft:black_concrete"), (801, "minecraft:polished_blackstone_bricks"), (802, "indcomplex:departure_board[facing=north]")] { marrow.sim_register_block_state(sim, id, name, true, 0, 1.0, []) }
+        let day: i64 = 0
+        rt_stand(-200.0, 64.0, 5.0)
+        for _i in 0..30 { rt_tick(sim, mut g, mut day) }
+        assert g.rails.boards == [1]
+        let x = g.rails.net.stations[0].x.to_i32() + 28
+        assert ic_host.get_block(0, x, 66, 9) == 802
+        assert ic_host.get_block(0, x + 1, 66, 9) == 800
+        assert ic_host.get_block(0, x + 6, 66, 9) == 801
+        let .Some(seen) = boards_unpack(g.rails.told[0].1) else {
+            assert "the packet" == "unreadable"
+            return
+        }
+        assert seen.len() == 1
+        assert seen[0].x == x
+        assert seen[0].y == 66
+        assert seen[0].turn == 2
+        assert seen[0].name == "WEST"
+        assert seen[0].rows.len() == 6
+        assert seen[0].rows[1].to.ends_with("East")
+        assert boards_unpack(g.rails.told[0].1.slice(0, 40)) is .None
+        // Far away the client forgets it.
+        rt_stand(250.0, 64.0, 5.0)
+        g.rails.boards = [1, 2]
+        for _i in 0..20 { rt_tick(sim, mut g, mut day) }
+        let .Some(now) = boards_unpack(g.rails.told[0].1) else { return }
+        assert now.len() == 1
+        assert now[0].name == "EAST TERMINAL"
+    }
+}
+
+test "the railway comes back from a save, and riders who left the game get back on" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let day: i64 = 100
+        rt_tick(sim, mut g, mut day)
+        let key = g.trade.account(1)
+        g.rails.passengers.push(Passenger { key: key, line: 1, from: 0 })
+        g.rails.net.lines[0].train.engine.state = ic_rail.RUN
+        g.rails.net.lines[0].train.engine.s = 200.0
+        g.rails.joined = true
+        let data = area_save(g, .Rail)
+        let h = rt_game()
+        assert (try area_load(mut h, .Rail, data.clone())) is .Ok(_)
+        assert area_save(h, .Rail) == data
+        assert h.rails.passengers[0].away
+        assert (try area_load(mut h, .Rail, data.slice(0, data.len() - 3))) is .Err { .. }
+        // They are brought to the coach. While the game does not seat them it is tried again, and nobody loses their place.
+        for _i in 0..30 { rt_tick(sim, mut h, mut day) }
+        let coach = car_prop(1, 1)
+        let seat = rt_seat(h, coach)
+        assert seat != 0
+        assert h.rails.passengers.len() == 1
+        assert h.rails.left.is_empty()
+        for _i in 0..3 { if h.garage.aboard(coach).is_empty() { rt_tick(sim, mut h, mut day) } }
+        assert h.garage.aboard(coach) == [key]
+        // Once they sit they stay, and getting off by hand counts again.
+        mt_vitals(sim, seat, 20.0)
+        for _i in 0..60 { rt_tick(sim, mut h, mut day) }
+        assert h.garage.aboard(coach) == [key]
+        assert h.rails.passengers.len() == 1
+        assert h.rails.passengers[0].until == 0
+        mt_vitals(sim, 0, 20.0)
+        for _i in 0..15 { rt_tick(sim, mut h, mut day) }
+        assert h.garage.aboard(coach).is_empty()
+        assert h.rails.passengers.is_empty()
+    }
+}
+
+test "a boxcar on a freight trip is forced open, and an escort is paid for what is left" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        let day: i64 = 100
+        rt_tick(sim, mut g, mut day)
+        let key = g.trade.account(1)
+        let c = g.rails.net.lines[0].car(0)
+        rt_stand(c.x, 64.0, c.z + 5.0)
+        rt_tick(sim, mut g, mut day)
+        // The market knows both stations before long.
+        for _i in 0..20 { rt_tick(sim, mut g, mut day) }
+        let stations: u64 = 0
+        for s in g.trade.market.ship.stops { if s.kind == "station" { stations += 1 } }
+        assert stations == 2
+        // and when a train takes goods from each to the other, whatever its own clock shows
+        assert g.trade.market.rides.len() == 2
+        assert g.trade.market.rides[0].x1 == g.trade.market.rides[1].x0
+        assert std.num.max(day - g.trade.market.now - g.trade.market.day_ahead, g.trade.market.day_ahead + g.trade.market.now - day) <= 1
+        // Only a train that carries freight has an offer, and only the second click takes it.
+        freight_desk(mut g, 1, 1, 0, day, day)
+        assert g.freight.offers.is_empty()
+        g.rails.net.lines[0].train.freight = true
+        freight_desk(mut g, 1, 1, 0, day, day)
+        assert g.freight.escorts.is_empty()
+        assert gt_chat_has(sim, "Escort offer: West - East Freight to East Terminal")
+        freight_desk(mut g, 1, 1, 0, day, day)
+        assert g.freight.escorts.len() == 1
+        assert g.freight.offers.is_empty()
+        assert gt_chat_has(sim, "Contract accepted: escort West - East")
+        let pay = g.freight.escorts[0].pay
+        // A boxcar is forced while the train stands.
+        let car: u64 = 99
+        for k in 0..g.rails.net.lines[0].train.cars.len() { if g.rails.net.lines[0].train.cars[k] == ic_rail.BOX { car = k } }
+        assert car != 99
+        let b = g.rails.net.lines[0].car(car)
+        rt_stand(b.x, 64.0, b.z + 3.0)
+        rt_tick(sim, mut g, mut day)
+        let .Some(r) = ic_host.rider(1) else { assert "a player" == "none"; return }
+        // ground for the guards beside the second car
+        let second = g.rails.net.lines[0].car(1)
+        for n in 0..ic_rail.TRAIN_GUARDS {
+            let (x, z) = ic_rail.guard_place(second, n)
+            marrow.WorldWrite.set_block(0, x.to_i32(), 63, z.to_i32(), MT_STONE)
+            marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x.to_i32(), z.to_i32(), 63)
+        }
+        // it has only just come in: one that is due would leave as soon as the door is done, and be full again
+        g.rails.net.lines[0].train.stood = 0
+        let wait = g.rails.net.lines[0].train.engine.timer
+        assert force_door(mut g, 0, car, r, ic_rail.DRILL_DOOR).starts_with("Forcing the boxcar door")
+        // Three guards get out, calm so far; whoever falls stays away.
+        assert g.freight.guards.len() == ic_rail.TRAIN_GUARDS
+        assert g.freight.guards[0].at.y == 64
+        let mine = Area.Rail.number()
+        let there: u64 = 0
+        for m in g.folk.cast.members { if m.area == mine && m.guard { there += 1 } }
+        assert there == ic_rail.TRAIN_GUARDS
+        assert g.combat.guards.angry.is_empty()
+        for _i in 0..69 { rt_tick(sim, mut g, mut day) }
+        // the train waits as long as somebody is at a door
+        assert g.rails.net.lines[0].train.looted == 0
+        assert g.rails.net.lines[0].train.engine.timer == wait
+        for _i in 0..2 { rt_tick(sim, mut g, mut day) }
+        assert g.rails.net.lines[0].train.looted == 1 << car.to_u32()
+        assert g.freight.doors.is_empty()
+        assert g.lands.realm.stars(key) >= 2
+        // So near the middle of the map guards only warn. The train does not wait for its time any more.
+        assert g.combat.guards.angry.is_empty()
+        assert g.rails.net.lines[0].train.engine.timer <= 25.0
+        g.folk.cast.fallen.push(ic_people.Fallen { area: mine, key: g.freight.guards[0].key, at: g.freight.guards[0].at })
+        gunmen_fallen(mut g)
+        assert g.freight.guards.len() == ic_rail.TRAIN_GUARDS - 1
+        assert g.folk.cast.fallen.is_empty()
+        guards_come(mut g, 0)
+        assert g.freight.guards.len() == ic_rail.TRAIN_GUARDS - 1
+        // a save keeps them, and they stand there again at the next tick
+        let kept = Game.new()
+        assert (try area_load(mut kept, .Rail, area_save(g, .Rail))) is .Ok(_)
+        assert kept.freight.guards.len() == ic_rail.TRAIN_GUARDS - 1
+        assert kept.freight.guards[0].at.y == 64
+        assert kept.freight.guards_out == g.freight.guards_out
+        show_gunmen(mut kept)
+        assert kept.folk.cast.id_of(mine, g.freight.guards[0].key) is .Some(_)
+        guards_leave(mut g, 0)
+        assert g.freight.guards.is_empty()
+        assert !g.folk.cast.members.any({ m => m.area == mine })
+        assert force_door(mut g, 0, car, r, ic_rail.DRILL_DOOR) == "This car has been emptied."
+        // The train sets off with its escort; a robbed car costs part of the pay.
+        rt_stand(c.x, 64.0, c.z + 5.0)
+        rt_tick(sim, mut g, mut day)
+        escorts_leave(mut g, 0)
+        assert g.freight.escorts[0].on_way
+        let data = area_save(g, .Rail)
+        let h = Game.new()
+        assert (try area_load(mut h, .Rail, data.clone())) is .Ok(_)
+        assert h.freight.escorts.len() == 1
+        assert area_save(h, .Rail) == data
+        let had = g.trade.market.balance(key)
+        escorts_arrive(mut g, 0, 2)
+        let (whole, all) = g.rails.net.lines[0].train.cargo()
+        assert whole < all
+        assert g.trade.market.balance(key) == had + ic_rail.escort_share(pay, whole, all)
+        assert g.freight.escorts.is_empty()
+    }
+}
+
+/// Ground for people to stand on between two columns of the line.
+fn rt_ground(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, from: i32, to: i32) {
+    for x in from..to { for z in -45..46i32 { marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z, 63) } }
+}
+
+test "bandits block the line of an escorted train, rob it when nobody stops them, and take their barrier with them" {
+    let sim = rt_sim()
+    defer marrow.sim_close(move sim)
+    let g = rt_game()
+    provide { marrow.SimHost(sim) } {
+        mt_vitals(sim, 0, 20.0)
+        rt_ground(sim, -120, 140)
+        marrow.sim_register_block_state(sim, 710, "minecraft:oak_log[axis=y]", true, 0, 2.0, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+        marrow.sim_register_block_state(sim, 711, "minecraft:hay_block[axis=y]", true, 0, 0.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+        let day: i64 = 100
+        rt_stand(-40.5, 64.0, 8.5)
+        rt_tick(sim, mut g, mut day)
+        let key = g.trade.account(1)
+        g.rails.net.lines[0].train.freight = true
+        g.rails.net.lines[0].train.engine.state = ic_rail.RUN
+        g.rails.net.lines[0].train.engine.s = 200.0
+        g.rails.net.lines[0].train.engine.v = 10.0
+        g.freight.escorts.push(ic_rail.Escort { key: key, line: 1, from: 1, to: 2, pay: 1000, on_way: true, spot: 590.0 })
+        rt_tick(sim, mut g, mut day)
+        assert g.gunmen.sieges.is_empty()
+        // now it comes near the place
+        g.freight.escorts[0].spot = 320.0
+        rt_tick(sim, mut g, mut day)
+        assert g.freight.escorts[0].held
+        assert g.gunmen.sieges.len() == 1
+        assert g.gunmen.sieges[0].stands
+        assert g.gunmen.sieges[0].bandits.len() == ic_rail.BANDITS
+        assert g.gunmen.sieges[0].blocks.len() > 12
+        let mine = Area.Rail.number()
+        let there: u64 = 0
+        for m in g.folk.cast.members { if m.area == mine && !m.guard && !m.raider { there += 1 } }
+        assert there == ic_rail.BANDITS
+        let wall = g.gunmen.sieges[0].blocks[0]
+        assert ic_host.get_block(0, wall.0, wall.1, wall.2) != 0
+        // what still stands when the world closes is cleared away in the next session
+        let kept = Game.new()
+        assert (try area_load(mut kept, .Rail, area_save(g, .Rail))) is .Ok(_)
+        assert kept.gunmen.litter.len() == g.gunmen.sieges[0].blocks.len()
+        assert kept.freight.escorts[0].held
+        assert kept.freight.escorts[0].spot == 320.0
+        // The train stops before the barrier, and they come to it: ninety blocks on foot.
+        for _i in 0..1200 { if g.gunmen.sieges[0].h.ticks == 0 { rt_tick(sim, mut g, mut day) } }
+        assert g.rails.net.lines[0].train.engine.v < 0.3
+        assert g.gunmen.sieges[0].bandits.any({ b => g.at_the_cars(0, b.key) })
+        let gap = g.gunmen.sieges[0].h.s - g.rails.net.lines[0].train.engine.leading(g.rails.net.lines[0].train.long)
+        assert gap > 20.0
+        assert gap < 56.0
+        assert g.gunmen.sieges[0].h.ticks > 0
+        assert gt_chat_has(sim, "Bandits! Kill them before they loot the cars!")
+        // Left alone, they empty every car, and the way is free.
+        let (whole, _all) = g.rails.net.lines[0].train.cargo()
+        assert whole > 0
+        g.gunmen.sieges[0].h.ticks = 899
+        rt_tick(sim, mut g, mut day)
+        assert g.rails.net.lines[0].train.cargo().0 == 0
+        assert gt_chat_has(sim, "The bandits looted $whole car(s) and are running!")
+        assert ic_host.get_block(0, wall.0, wall.1, wall.2) == 0
+        g.gunmen.sieges[0].h.left = 0
+        rt_tick(sim, mut g, mut day)
+        assert g.gunmen.sieges.is_empty()
+        assert !g.folk.cast.members.any({ m => m.area == mine })
+        // Those who are beaten give the way free too.
+        assert siege_begin(mut g, 0)
+        assert !siege_begin(mut g, 0)
+        rt_tick(sim, mut g, mut day)
+        assert g.gunmen.sieges[0].stands
+        for b in g.gunmen.sieges[0].bandits { g.folk.cast.fallen.push(ic_people.Fallen { area: mine, key: b.key, at: b.at }) }
+        rt_tick(sim, mut g, mut day)
+        assert g.gunmen.sieges.is_empty()
+        assert gt_chat_has(sim, "The road is clear. The train is moving again.")
+        clear_litter(mut kept)
+        assert kept.gunmen.litter.is_empty()
+    }
+}

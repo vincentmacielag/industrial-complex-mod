@@ -1,0 +1,462 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Heron's flight at real scale, stepped once at start: downrange x and height h over a round planet with
+// thinning air. Mission time is seconds from liftoff; `clock` squeezes it into about three minutes of game ticks.
+
+const GRAVITY: f64 = 9.80665
+const PLANET: f64 = 6371000.0
+const BOOSTER_DRY: f64 = 20000.0
+const THRUST_SEA: f64 = 7600000.0
+const THRUST_VACUUM: f64 = 8200000.0
+const IMPULSE_SEA: f64 = 282.0
+const IMPULSE_VACUUM: f64 = 311.0
+const FRONT: f64 = 10.5
+const STEP: f64 = 0.05
+const SAMPLE: f64 = 0.25
+const END_SECONDS: f64 = 660.0
+pub const HERON_LIFTOFF: f64 = 40.0
+pub const HERON_DONE: f64 = 3600.0
+const UPPER_AT: f64 = 27.0
+const FAIRING_AT: f64 = 33.0
+const NINE_ENGINES: u64 = 0x1ff
+const THREE_ENGINES: u64 = 0x23
+
+@derive(Copy)
+pub struct Motion {
+    pub x: f64 = 0.0
+    pub h: f64 = 0.0
+    pub vx: f64 = 0.0
+    pub vh: f64 = 0.0
+}
+
+/// Moments of the flight, once in mission seconds and once in game ticks.
+pub struct Marks {
+    pub max_q: f64 = 0.0
+    pub meco: f64 = 0.0
+    pub sep: f64 = 0.0
+    pub flip: f64 = 0.0
+    pub upper: f64 = 0.0
+    pub boost: f64 = 0.0
+    pub boost_end: f64 = 0.0
+    pub fins: f64 = 0.0
+    pub entry: f64 = 0.0
+    pub entry_end: f64 = 0.0
+    pub land: f64 = 0.0
+    pub legs: f64 = 0.0
+    pub touch: f64 = 0.0
+    pub fairing: f64 = 0.0
+    pub seco: f64 = 0.0
+    pub deploy: f64 = 0.0
+}
+
+pub struct Heron {
+    booster: Vec<Motion>
+    upper: Vec<Motion>
+    clock: Curve
+    pub seconds: Marks
+    pub ticks: Marks
+    pub max_pressure: f64
+    pub aim: f64
+    pub booster_left: f64
+    pub upper_left: f64
+    priv apart: Motion
+    priv brake: Motion
+}
+
+pub fn Heron.new() -> Heron {
+    let heron = Heron {
+        booster: [], upper: [], clock: Curve { keys: [] }, seconds: Marks {}, ticks: Marks {},
+        max_pressure: 0.0, aim: 0.0, booster_left: 0.0, upper_left: 0.0, apart: Motion {}, brake: Motion {},
+    }
+    climb(mut heron)
+    let low = -3000.0
+    let high = 0.0
+    for _ in 0..40 {
+        let middle = (low + high) / 2.0
+        let (end, burn) = fall(mut heron, middle, false)
+        if end.x + end.vx * burn / 2.0 > 0.0 { high = middle } else { low = middle }
+    }
+    heron.aim = (low + high) / 2.0
+    let _ = fall(mut heron, heron.aim, true)
+    orbit(mut heron)
+    set_clock(mut heron)
+    heron
+}
+
+priv fn air(h: f64) -> f64 {
+    if h > 120000.0 { 0.0 } else { 1.225 * ic_core.exp(-(if h > 0.0 { h } else { 0.0 }) / 8500.0) }
+}
+
+priv fn weight(h: f64) -> f64 {
+    let k = PLANET / (PLANET + h)
+    GRAVITY * k * k
+}
+
+/// One step under the given thrust and drag; gravity and the planet's curve are added here.
+priv fn push(s: Motion, ax: f64, ah: f64) -> Motion {
+    let r = PLANET + s.h
+    let vx = s.vx + (ax - s.vx * s.vh / r) * STEP
+    let vh = s.vh + (ah - weight(s.h) + s.vx * s.vx / r) * STEP
+    Motion { x: s.x + vx * STEP, h: s.h + vh * STEP, vx, vh }
+}
+
+priv fn next_time(t: f64) -> f64 {
+    std.f64.floor((t + STEP) / STEP + 0.5) * STEP
+}
+
+priv fn keep(mut samples: Vec<Motion>, t: f64, s: Motion) {
+    let due = samples.len().to_f64() * SAMPLE
+    if std.f64.abs(t - due) < STEP / 2.0 { samples.push(s) }
+}
+
+priv fn climb(mut heron: Heron) {
+    let s = Motion {}
+    let fuel: f64 = 430000.0
+    let t: f64 = 0.0
+    keep(mut heron.booster, 0.0, s)
+    while fuel > 74000.0 && t < 250.0 {
+        let mass = BOOSTER_DRY + 62000.0 + 3500.0 + 1500.0 + 2000.0 + fuel
+        let speed = ic_core.hypot(s.vx, s.vh)
+        let density = air(s.h)
+        let vacuum = 1.0 - density / 1.225
+        let thrust = THRUST_SEA + (THRUST_VACUUM - THRUST_SEA) * vacuum
+        let impulse = IMPULSE_SEA + (IMPULSE_VACUUM - IMPULSE_SEA) * vacuum
+        let wanted = if t > 45.0 && t < 72.0 { 0.72 } else { 1.0 }
+        let throttle = std.num.min(wanted, 3.6 * GRAVITY * mass / thrust)
+        let tilt = climb_tilt(s, t, speed)
+        let drag = 0.5 * density * speed * speed * 0.4 * FRONT / mass
+        let a = thrust * throttle / mass
+        let drag_x = if speed > 0.0 { drag * s.vx / speed } else { 0.0 }
+        let drag_h = if speed > 0.0 { drag * s.vh / speed } else { 0.0 }
+        s = push(s, a * ic_core.sin(tilt) - drag_x, a * ic_core.cos(tilt) - drag_h)
+        fuel -= thrust * throttle / (impulse * GRAVITY) * STEP
+        t = next_time(t)
+        let pressure = 0.5 * air(s.h) * (s.vx * s.vx + s.vh * s.vh)
+        if pressure > heron.max_pressure {
+            heron.max_pressure = pressure
+            heron.seconds.max_q = t
+        }
+        keep(mut heron.booster, t, s)
+    }
+    heron.seconds.meco = t
+    heron.seconds.sep = t + 3.0
+    heron.seconds.upper = t + 8.0
+    while t < heron.seconds.sep - STEP / 2.0 {
+        s = push(s, 0.0, 0.0)
+        t = next_time(t)
+        keep(mut heron.booster, t, s)
+    }
+    heron.apart = s
+    heron.booster_left = fuel
+}
+
+priv fn climb_tilt(s: Motion, t: f64, speed: f64) -> f64 {
+    if t <= 9.0 { return 0.0 }
+    let kick = 4.2 * RADIANS * std.num.min(1.0, (t - 9.0) / 5.0)
+    if t < 14.0 { return kick }
+    std.num.max(if speed > 1.0 { ic_core.atan2(s.vx, s.vh) } else { 0.0 }, kick)
+}
+
+@derive(Copy)
+priv enum Fall { Flip, Back, Coast, Entry, Drop }
+
+/// From separation to the start of the landing burn: where that is and how long the burn takes.
+priv fn fall(mut heron: Heron, target: f64, record: bool) -> (Motion, f64) {
+    let s = heron.apart
+    let fuel = heron.booster_left
+    let t = heron.seconds.sep
+    let flip_end = t + 14.0
+    let entry = 0.0
+    let entry_end = 0.0
+    let boost_end = 0.0
+    let stage: Fall = .Flip
+    while t < 640.0 {
+        let mass = BOOSTER_DRY + std.num.max(0.0, fuel)
+        let speed = ic_core.hypot(s.vx, s.vh)
+        let drag = 0.5 * air(s.h) * speed * speed * 2.0 * FRONT / mass
+        let ax = if speed > 0.0 { -drag * s.vx / speed } else { 0.0 }
+        let ah = if speed > 0.0 { -drag * s.vh / speed } else { 0.0 }
+        let thrust = 0.0
+        if stage is .Flip && t >= flip_end { stage = .Back }
+        if stage is .Back {
+            if s.vx <= target {
+                stage = .Coast
+                boost_end = t
+            } else {
+                thrust = THRUST_VACUUM * 3.0 / 9.0
+                ax -= thrust / mass
+            }
+        }
+        if stage is .Coast && s.vh < 0.0 && s.h < 55000.0 {
+            stage = .Entry
+            entry = t
+        }
+        if stage is .Entry {
+            if speed <= 750.0 || t - entry > 30.0 {
+                stage = .Drop
+                entry_end = t
+            } else {
+                thrust = THRUST_VACUUM * 3.0 / 9.0 * 0.85
+                ax -= thrust / mass * s.vx / speed
+                ah -= thrust / mass * s.vh / speed
+            }
+        }
+        if stage is .Drop | .Coast && s.vh < 0.0 && s.h < 2600.0 && s.h <= s.vh * s.vh / (2.0 * 19.0) { break }
+        s = push(s, ax, ah)
+        fuel -= thrust / (IMPULSE_VACUUM * GRAVITY) * STEP
+        t = next_time(t)
+        if record { keep(mut heron.booster, t, s) }
+    }
+    let burn = 2.0 * s.h / std.num.max(1.0, -s.vh)
+    if record {
+        heron.seconds.boost = flip_end
+        heron.seconds.boost_end = boost_end
+        heron.seconds.fins = boost_end + 10.0
+        heron.seconds.entry = entry
+        heron.seconds.entry_end = entry_end
+        heron.seconds.land = t
+        heron.seconds.touch = t + burn
+        heron.seconds.legs = t + burn - 4.0
+        heron.brake = s
+        heron.booster_left = fuel - (BOOSTER_DRY + std.num.max(0.0, fuel))
+            * (1.0 - ic_core.exp(-(19.0 + GRAVITY) * burn / (IMPULSE_SEA * GRAVITY)))
+    }
+    (s, burn)
+}
+
+priv fn orbit(mut heron: Heron) {
+    let s = heron.apart
+    let fuel = 62000.0
+    let t = heron.seconds.sep
+    let orbit_speed = ic_core.sqrt(GRAVITY * PLANET * PLANET / (PLANET + 200000.0))
+    let fairing = true
+    let cut = false
+    let shared: u64 = 0
+    while shared.to_f64() * SAMPLE <= t {
+        heron.upper.push(heron.booster[shared])
+        shared += 1
+    }
+    while t < END_SECONDS - STEP {
+        let ax = 0.0
+        let ah = 0.0
+        if t >= heron.seconds.upper && !cut {
+            let mass = 3500.0 + fuel + (if fairing { 1500.0 } else { 0.0 }) + 2000.0
+            let a = 500000.0 / mass
+            let left = std.num.max(25.0, (orbit_speed - s.vx) / (a * 1.15))
+            let level = 6.0 * (200000.0 - s.h) / (left * left) - 4.0 * s.vh / left
+            let need = level + weight(s.h) - s.vx * s.vx / (PLANET + s.h)
+            let lean = std.num.max(-0.4, std.num.min(0.75, need / a))
+            ah = a * lean
+            ax = a * ic_core.sqrt(1.0 - lean * lean)
+            fuel -= 500000.0 / (348.0 * GRAVITY) * STEP
+            if s.vx >= orbit_speed {
+                cut = true
+                heron.seconds.seco = t
+                heron.seconds.deploy = t + 25.0
+                ax = 0.0
+                ah = 0.0
+            }
+        }
+        if cut {
+            s.vh *= 1.0 - STEP / 8.0
+            ah = weight(s.h) - s.vx * s.vx / (PLANET + s.h)
+        }
+        s = push(s, ax, ah)
+        t = next_time(t)
+        if fairing && s.h > 110000.0 && t > heron.seconds.upper + 20.0 {
+            fairing = false
+            heron.seconds.fairing = t
+        }
+        keep(mut heron.upper, t, s)
+    }
+    heron.upper_left = fuel
+}
+
+priv fn set_clock(mut heron: Heron) {
+    heron.seconds.flip = heron.seconds.sep + 1.0
+    let clock = game_clock(heron.seconds)
+    heron.ticks = ticks_of(clock, heron.seconds)
+    heron.clock = move clock
+}
+
+priv fn game_clock(s: Marks) -> Curve {
+    let burn = std.f64.floor((s.touch - s.land) * 20.0 + 0.5)
+    let ticks: [f64; 14] = [0.0, HERON_LIFTOFF, 280.0, 560.0, 880.0, 1000.0, 1300.0, 1800.0, 2040.0, 2400.0, 2400.0 + burn,
+        2900.0, 3200.0, HERON_DONE]
+    let times: [f64; 14] = [-2.0, 0.0, 12.0, s.max_q, s.meco, s.upper, s.boost_end, s.entry, s.entry_end, s.land, s.touch,
+        s.seco, s.deploy, s.deploy + 40.0]
+    let keys: Vec<Key> = []
+    for i in 0..ticks.len() { keys.push(Key { tick: ticks[i], value: times[i], slope: .None }) }
+    let last = keys.len() - 1
+    keys[0].slope = .Some((times[1] - times[0]) / (ticks[1] - ticks[0]))
+    keys[last].slope = .Some((times[last] - times[last - 1]) / (ticks[last] - ticks[last - 1]))
+    Curve.new(move keys)
+}
+
+priv fn ticks_of(clock: Curve, s: Marks) -> Marks {
+    Marks {
+        max_q: tick_of(clock, s.max_q), meco: tick_of(clock, s.meco), sep: tick_of(clock, s.sep),
+        flip: tick_of(clock, s.flip), upper: tick_of(clock, s.upper), boost: tick_of(clock, s.boost),
+        boost_end: tick_of(clock, s.boost_end), fins: tick_of(clock, s.fins), entry: tick_of(clock, s.entry),
+        entry_end: tick_of(clock, s.entry_end), land: tick_of(clock, s.land), legs: tick_of(clock, s.legs),
+        touch: tick_of(clock, s.touch), fairing: tick_of(clock, s.fairing), seco: tick_of(clock, s.seco),
+        deploy: tick_of(clock, s.deploy),
+    }
+}
+
+priv fn tick_of(clock: Curve, seconds: f64) -> f64 {
+    let low = 0.0
+    let high = HERON_DONE
+    for _ in 0..40 {
+        let middle = (low + high) / 2.0
+        if clock.at(middle) < seconds { low = middle } else { high = middle }
+    }
+    std.f64.floor(high + 0.5)
+}
+
+pub fn Marks.named(marks: Marks, name: str) -> Option<f64> {
+    match name {
+        "max_q" => .Some(marks.max_q),
+        "meco" => .Some(marks.meco),
+        "sep" => .Some(marks.sep),
+        "flip" => .Some(marks.flip),
+        "upper" => .Some(marks.upper),
+        "boost" => .Some(marks.boost),
+        "fairing" => .Some(marks.fairing),
+        "fins" => .Some(marks.fins),
+        "entry" => .Some(marks.entry),
+        "land" => .Some(marks.land),
+        "legs" => .Some(marks.legs),
+        "touch" => .Some(marks.touch),
+        "seco" => .Some(marks.seco),
+        "deploy" => .Some(marks.deploy),
+        _ => .None,
+    }
+}
+
+pub fn Heron.mission(heron: Heron, tick: f64) -> f64 { heron.clock.at(tick) }
+
+/// The booster, and the whole rocket before separation, at a mission time.
+pub fn Heron.booster_at(heron: Heron, t: f64) -> Motion {
+    let land = heron.seconds.land
+    let touch = heron.seconds.touch
+    if t <= 0.0 || t >= touch { return Motion {} }
+    if t <= land { return sampled(heron.booster, t, .Some((land, heron.brake))) }
+    let d = touch - land
+    let u = (t - land) / d
+    let u2 = u * u
+    let u3 = u2 * u
+    let from = heron.brake
+    Motion {
+        x: from.x * (2.0 * u3 - 3.0 * u2 + 1.0) + from.vx * d * (u3 - 2.0 * u2 + u),
+        h: from.h * (1.0 - u) * (1.0 - u),
+        vx: (from.x * (6.0 * u2 - 6.0 * u) + from.vx * d * (3.0 * u2 - 4.0 * u + 1.0)) / d,
+        vh: from.vh * (1.0 - u),
+    }
+}
+
+pub fn Heron.upper_at(heron: Heron, t: f64) -> Motion {
+    if t <= heron.seconds.sep { heron.booster_at(t) } else { sampled(heron.upper, t, .None) }
+}
+
+/// Between two samples; `last` is the moment and motion that end the samples early.
+priv fn sampled(samples: Vec<Motion>, time: f64, last: Option<(f64, Motion)>) -> Motion {
+    let t = std.num.min(time, END_SECONDS - SAMPLE)
+    let i = (t / SAMPLE).to_u64()
+    let start = i.to_f64() * SAMPLE
+    let end = start + SAMPLE
+    let b = samples[std.num.min(i + 1, samples.len() - 1)]
+    if last is .Some(stop) {
+        if i + 1 >= samples.len() || end > stop.0 {
+            end = stop.0
+            b = stop.1
+        }
+    }
+    let a = if i < samples.len() { samples[i] } else { b }
+    let k = if end > start { clamp01((t - start) / (end - start)) } else { 0.0 }
+    Motion { x: a.x + (b.x - a.x) * k, h: a.h + (b.h - a.h) * k, vx: a.vx + (b.vx - a.vx) * k, vh: a.vh + (b.vh - a.vh) * k }
+}
+
+/// Real metres squeezed into blocks, one to one near the ground.
+priv fn squeeze(metres: f64) -> f64 {
+    let size = 300.0 * log1p(std.f64.abs(metres) / 300.0)
+    if metres < 0.0 { -size } else { size }
+}
+
+priv fn path_tilt(s: Motion) -> f64 {
+    if ic_core.hypot(s.vx, s.vh) < 3.0 { 0.0 } else { ic_core.atan2(s.vx, s.vh) * DEGREES }
+}
+
+/// Flips after separation, nose back for the boostback, engines first for the fall, upright to land.
+priv fn booster_tilt(heron: Heron, at: Marks, tick: f64, seconds: f64) -> f64 {
+    let start = path_tilt(heron.booster_at(heron.mission(at.sep)))
+    if tick < at.boost { return start + (-90.0 - start) * smooth((tick - at.sep) / (at.boost - at.sep)) }
+    let e = heron.booster_at(heron.seconds.entry)
+    let entry = ic_core.atan2(-e.vx, -e.vh) * DEGREES
+    if tick < at.entry { return -90.0 + (entry + 90.0) * smooth((tick - at.boost_end) / 150.0) }
+    let s = heron.booster_at(std.num.min(seconds, heron.seconds.land))
+    let back = ic_core.atan2(-s.vx, std.num.max(1.0, -s.vh)) * DEGREES
+    if tick < at.land { return back }
+    back * (1.0 - smooth((tick - at.land) / (0.6 * (at.touch - at.land))))
+}
+
+const STACK: u64 = 0
+const BOOSTER: u64 = 1
+const UPPER: u64 = 2
+const FAIRING_LEFT: u64 = 3
+
+/// Bodies: 0 the stack (after separation hidden and near the upper stage), 1 booster, 2 upper stage, 3 and 4 fairing.
+pub fn Heron.place(heron: Heron, body: u64, at_tick: f64, fault: Fault) -> Place {
+    place_at(heron, heron.ticks, body, at_tick, fault)
+}
+
+priv fn place_at(heron: Heron, at: Marks, body: u64, at_tick: f64, fault: Fault) -> Place {
+    let broke = fault.kind is .Breakup && at_tick >= fault.at.to_f64()
+    let tick = if broke { fault.at.to_f64() } else if fault.kind is .Abort { std.num.min(at_tick, 0.0) } else { at_tick }
+    let seconds = heron.mission(tick)
+    let apart = tick >= at.sep
+    let high = body >= UPPER || (body == STACK && apart)
+    let s = if high { heron.upper_at(seconds) } else { heron.booster_at(seconds) }
+    let since = smooth((tick - at.sep) / 200.0)
+    let place = Place {
+        along: squeeze(s.x), up: squeeze(std.num.max(0.0, s.h)),
+        pitch: if high || !apart { path_tilt(s) } else { booster_tilt(heron, at, tick, seconds) },
+        visible: if body == STACK { !apart } else { apart && (body <= UPPER || tick < at.fairing + 200.0) },
+        height: std.num.max(0.0, s.h), speed: ic_core.hypot(s.vx, s.vh),
+    }
+    let offset = 0.0
+    if body == BOOSTER {
+        booster_parts(at, tick, fault, mut place)
+    } else if body <= UPPER {
+        if apart || body == UPPER { offset = UPPER_AT + 40.0 * since }
+        if apart && body == STACK { offset = (UPPER_AT + 40.0) * since }
+        if tick >= at.upper && tick < at.seco && (body == UPPER || apart) { place.lit = 1 }
+        if body == STACK && !apart && tick >= 0.0 && tick < at.meco { place.lit = NINE_ENGINES & fault.running(tick) }
+    } else {
+        offset = if apart { FAIRING_AT + 40.0 * since } else { FAIRING_AT }
+        if tick > at.fairing {
+            let u = tick - at.fairing
+            offset -= 0.0015 * u * u
+            place.side = (if body == FAIRING_LEFT { -1.0 } else { 1.0 }) * 0.12 * u
+        }
+    }
+    let axis = if high || !apart { place.pitch } else { 0.0 }
+    place.along += offset * sin_deg(axis)
+    place.up += offset * cos_deg(axis)
+    if broke { place.visible = false }
+    if broke || fault.kind is .Abort { place.lit = 0 }
+    place
+}
+
+priv fn booster_parts(at: Marks, tick: f64, fault: Fault, mut place: Place) {
+    place.toward_pad = smooth((tick - at.boost) / (at.land - at.boost))
+    place.legs = smooth((tick - at.legs) / 60.0)
+    place.fins = smooth((tick - at.fins) / 40.0)
+    if tick >= at.boost && tick < at.boost_end || tick >= at.entry && tick < at.entry_end { place.lit = THREE_ENGINES }
+    if tick >= at.land && tick < at.touch { place.lit = 1 }
+    if fault.kind is .Miss { place.side = 18.0 * smooth((tick - at.land) / (at.touch - at.land)) }
+    if fault.kind is .Miss | .Hard && tick > at.touch {
+        place.pitch = 90.0 * smooth((tick - at.touch) / 30.0)
+        if tick > at.touch + 100.0 { place.visible = false }
+    }
+}

@@ -1,0 +1,163 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The keys players choose, on Marrow's pretend game. It keeps which of our keys is held apart from which letter is down, as the
+// real one does.
+
+fn ky_entry(id: str, code: i32, label: str) -> marrow.SimKeybindEntry {
+    let name = "key.indcomplex.$id"
+    marrow.SimKeybindEntry {
+        info: marrow.KeybindInfo { id_hash: std.hash.xxh64(name, 0), key_code: code, default_key_code: code, context: marrow.KEYBIND_CTX_INGAME, ..marrow.keybind_info_empty() },
+        def_id_hash: std.hash.xxh64("indcomplex:$id", 0), name_key: name, display_name: "", category_key: "key.category.indcomplex.main", category_label: "",
+        key_name: "", key_label: label.clone(), default_key_name: "", default_key_label: label.clone(),
+    }
+}
+
+/// A game with a player and all our keys where they are at first.
+fn ky_keys_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = marrow.sim_new()
+    let _ = marrow.sim_add_player(sim, 0, 0, marrow.Vec3d { x: 0.5, y: 65.0, z: 0.5 })
+    // The keys are read in a world only, and a world is where the player has a health.
+    marrow.sim_set_player_vitals(sim, 0, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, ..marrow.player_vitals_empty() }))
+    let entries: Vec<marrow.SimKeybindEntry> = []
+    // The game counts its letters from 4.
+    for (id, key, _s) in KEYS { entries.push(ky_entry(id, key.to_i32() - 61, std.text.from_utf8([key.to_u8()].to_vec()) ?? "")) }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| { marrow.sim_set_keybinds(mut st, entries.clone()) })
+    sim
+}
+
+fn ky_hold(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str, down: bool) {
+    let hash = std.hash.xxh64("indcomplex:$id", 0)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| { marrow.sim_set_keybind(mut st, hash, down) })
+}
+
+fn ky_press(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, code: i32, native: i32) {
+    let e = marrow.RawInputEvent { kind: marrow.RAW_INPUT_KEY, action: marrow.RAW_INPUT_ACTION_PRESS, code: code, native_code: native, ..marrow.raw_input_event_empty() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| { marrow.sim_set_raw_input_event(mut st, .Some(e)) })
+}
+
+/// Every one of the 14, as the areas read them: bits in the order of KEYS after the first five.
+fn ky_read() -> u32 needs { marrow.Input } {
+    let land = ic_host.vehicle_stick(false).2
+    let ship = ic_host.vehicle_stick(true).2
+    let fly = ic_host.fly_keys()
+    let suit = ic_host.suit_keys()
+    let out: u32 = 0
+    let bit: u32 = 1
+    for on in [ic_host.gun_keys().reload, suit.goggles, land & 4 != 0, land & 8 != 0, land & 16 != 0, land & 32 != 0, land & 2 != 0, ship & 4 != 0, fly.leave, fly.chase, suit.missiles, suit.fire, suit.cycle, suit.toggle] {
+        if on { out |= bit }
+        bit <<= 1
+    }
+    out
+}
+
+test "each of the 14 keys is read where the player has put it, and the letter it had does nothing" {
+    let sim = ky_keys_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        for (_id, key, _s) in KEYS { marrow.sim_set_key(sim, key.to_u32(), true) }
+        assert ky_read() == 0
+        for k in 5..KEYS.len() {
+            ky_hold(sim, KEYS[k].0, true)
+            assert ky_read() == 1u32 << (k - 5).to_u32()
+            ky_hold(sim, KEYS[k].0, false)
+        }
+        assert ky_read() == 0
+    }
+}
+
+fn ky_says(c: Client, s: ic_ui.Stack, words: str) -> bool { c.screen.tips.about(s, false, []).any({ l => l.0.contains(words) }) }
+
+test "after a change of keys the hints, the tooltips and the guide name the new key" {
+    let sim = ky_keys_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let c = Client.new()
+        assert c.learn_keys() is .Some(first) && first.starts_with("J\nM\nB\nK\nI\nR\n")
+        c.key_watch.told = true
+        // Nothing changed, nothing to say.
+        assert c.learn_keys() is .None
+        let gun = ic_ui.Stack { item: item_hash("smg"), count: 1 }
+        assert ky_says(c, gun, "R reload")
+        assert marrow.InputWrite.keybind_set(std.hash.xxh64("key.indcomplex.reload", 0), marrow.KEY_TYPE_MOUSE, 4, 0)
+        assert marrow.InputWrite.keybind_set(std.hash.xxh64("key.indcomplex.vehicle_action", 0), marrow.KEY_TYPE_MOUSE, 5, 0)
+        let .Some(packet) = c.learn_keys() else {
+            assert "the change" == "not seen"
+            return
+        }
+        assert ky_says(c, gun, "Button 4 reload") && !ky_says(c, gun, "R reload") && c.screen.tips.keys.of("vehicle_action") == "Button 5" && c.screen.tips.keys.of("vehicle_up") == "R"
+        // The server writes the guide and the lines above the hotbar.
+        let g = Game.new()
+        let line = "hold {key:vehicle_action} or {key:vehicle_up}"
+        assert g.with_keys(7, line) == "hold G or R"
+        assert g.hear_keys(7, packet) && g.garage.key_names.len() == 1 && g.with_keys(7, line) == "hold Button 5 or R" && g.with_keys(8, line) == "hold G or R"
+        let p = ic_ui.Page.new("Guide")
+        p.text("Guns: {key:reload} reloads.", .Plain)
+        p.text("Nothing here", .Plain)
+        p.fill_keys(g.keys_of(7))
+        assert p.widgets[0] is .Text { text, .. } && text == "Guns: Button 4 reloads." && p.widgets[1] is .Text { text: other, .. } && other == "Nothing here"
+        // Too few names, or one that is far too long, change nothing.
+        assert !g.hear_keys(7, "a\nb") && g.with_keys(7, line) == "hold Button 5 or R"
+        g.leave(7)
+        assert g.garage.key_names.len() == 0
+    }
+}
+
+test "while a drone is flown only its own two keys reach the game, wherever they are" {
+    let sim = ky_keys_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let v = DroneView.new()
+        v.hear(Feed { id: 5, kind: 0, battery: 1.0, range: 10, speed: 0, throttle: 0.0, height: 5, flags: 0 })
+        let stage = ic_scene.Stage.new()
+        assert v.on()
+        // V leaves, E would open the inventory.
+        ky_press(sim, 86, 25)
+        assert !v.swallows(ic_host.press(), stage, 0.0)
+        ky_press(sim, 69, 8)
+        assert v.swallows(ic_host.press(), stage, 0.0)
+        // Now L leaves, and V is kept from the game like any other.
+        assert marrow.InputWrite.keybind_set(std.hash.xxh64("key.indcomplex.drone_exit", 0), marrow.KEY_TYPE_KEYBOARD, 15, 0)
+        ky_press(sim, 76, 15)
+        assert !v.swallows(ic_host.press(), stage, 0.0)
+        ky_press(sim, 86, 25)
+        assert v.swallows(ic_host.press(), stage, 0.0)
+        ky_hold(sim, "drone_exit", true)
+        assert v.tick(false) == .Some(DRONE_LEAVE)
+    }
+}
+
+test "every key named in a text is one of ours" {
+    let names = first_keys()
+    for n in names.list { assert n.1.len() == 1 }
+    for table in [guide_text(), tip_table()] {
+        let pieces = table.split("{key:")
+        assert pieces.len() > 1 && !names.fill(table).contains("{key:")
+        for i in 1..pieces.len() { assert names.list.any({ n => pieces[i].starts_with("${n.0}}") }) }
+    }
+}
+
+test "the inventory key starts a search where a letter does, wherever the player has put it, and closes every other page" {
+    for (verb, key, native, keeps) in [(ic_ui.VERB_SEARCH, 69i32, 8i32, true), (ic_ui.VERB_SEARCH, 70, 9, false), (ic_ui.VERB_FIND, 69, 8, false)] {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        let inventory = marrow.SimKeybindEntry { info: marrow.KeybindInfo { id_hash: std.hash.xxh64("key.inventory", 0), key_code: 8, default_key_code: 8, ..marrow.keybind_info_empty() }, ..ky_entry("inventory", 8, "E") }
+        let known = marrow.SimKnownKeyEntry { info: marrow.KnownKeyInfo { name_hash: std.hash.xxh64("key.keyboard.e", 0), code: 8, key_type: marrow.KEY_TYPE_KEYBOARD, flags: 0 }, name: "key.keyboard.e", display_name: "E" }
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            marrow.sim_set_keybinds(mut st, [inventory.clone()])
+            marrow.sim_set_known_keys(mut st, [known.clone()])
+        })
+        let page = ic_ui.Page.new("Tablet")
+        page.field(verb, 0, "Type to search", "", 40)
+        let s = ic_ui.Screen.new()
+        s.apply(ic_ui.Frame { screen: 4, rev: 1, page: .Some(page) })
+        provide { marrow.SimHost(sim) } {
+            assert s.draw(1.0) is .None
+            ky_press(sim, key, native)
+            assert s.keeps_letter(ic_host.inventory_letter()) == keeps
+            assert s.draw(1.1) is .None
+            std.test.assert_eq("the search", s.draft(), if keeps { "e" } else { "" })
+            // Once the field has the keyboard the key is the game's again, which types it.
+            if keeps { assert !s.keeps_letter(ic_host.inventory_letter()) }
+        }
+    }
+}

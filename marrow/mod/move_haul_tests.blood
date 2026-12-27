@@ -1,0 +1,110 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hired drivers on Marrow's pretend server, with two yards 400 blocks apart.
+
+const HIRE_ONE: u32 = 72
+const LET_ONE_GO: u32 = 73
+
+/// The player's account with money, two yards and the staff's record; the driver is not hired yet.
+fn mh_game() -> (Game, str, u64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let g = Game.new()
+    for z in [0i64, -400] { g.trade.market.know_stop(ic_market.Stop { kind: "yard", name: "Yard $z", x: -20, z: z }) }
+    for _k in 0..45 { g.tick() }
+    let key = g.trade.accounts.lookup(1) ?? 0
+    g.trade.market.add_personal(key, 50000, "test", 0)
+    let account = "p:$key"
+    let i = g.work.crew_of(account)
+    g.work.balances.insert(account.clone(), g.trade.purse(account, key))
+    (g, account, i)
+}
+
+fn mh_order(mut g: Game, account: str, verb: u32, role: i64) -> str { g.work.staff_act(account, ic_ui.Action { screen: 0, verb: verb, a: role }, g.trade.market.now / 24000) }
+
+fn mh_truck(account: str) -> ic_sea.Vehicle { ic_sea.Vehicle { id: 7, account: account.clone(), ride: 0, place: 0, condition: 40 } }
+
+test "a hired driver needs a truck, repairs it, takes the best paid load and brings pay and deposit home once" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let (g, account, i) = mh_game()
+        assert mh_order(mut g, account, HIRE_ONE, 1).starts_with("Driver hired")
+        for _k in 0..220 { g.tick() }
+        assert g.work.office.crews[i].parked.contains("needs a truck") && g.work.office.crews[i].drives.len() == 0
+        // The staff may spend nothing: the truck is repaired, no load is taken.
+        let before = tt_money(g, 1)
+        g.work.office.crews[i].limit = 0
+        g.waters.company.vehicles.push(mh_truck(account))
+        for _k in 0..220 { g.tick() }
+        assert g.work.office.crews[i].parked.contains("deposit and fuel") && g.work.office.crews[i].drives.len() == 0
+        assert g.waters.company.vehicles[0].condition == 100 && tt_money(g, 1) == before - 3600
+        // With Automatic off he takes nothing either.
+        g.work.office.crews[i].limit = 25000
+        g.work.office.crews[i].auto = false
+        for _k in 0..220 { g.tick() }
+        assert g.work.office.crews[i].drives.len() == 0
+        g.work.office.crews[i].auto = true
+        for _k in 0..220 { g.tick() }
+        assert g.work.office.crews[i].drives.len() == 1 && g.work.office.crews[i].parked == ""
+        let d = g.work.office.crews[i].drives[0].clone()
+        let fuel = d.pay * 15 / 100
+        assert d.pay > 0 && d.deposit == ic_market.haul_deposit(d.pay) && tt_money(g, 1) == before - 3600 - d.deposit - fuel
+        for b in g.trade.market.haul.boards { for o in b.offers { assert o.id != d.load && o.pay <= d.pay } }
+        // Nobody else gets the truck meanwhile.
+        let key = g.trade.accounts.lookup(1) ?? 0
+        assert g.waters.company.vehicles[0].condition == 98 && g.waters.company.cannot(0, false).contains("hired driver")
+        assert !g.waters.company.withdraw(mut g.trade.market, account, key, 7).0.ok && g.waters.company.vehicles.len() == 1
+        // Let go on the road, he still brings the load home, and it pays once.
+        assert mh_order(mut g, account, LET_ONE_GO, 1).contains("let go")
+        for _k in 0..2400 { g.tick() }
+        assert g.work.office.crews[i].drives.len() == 0 && tt_money(g, 1) == before - 3600 + d.pay - fuel
+        assert g.waters.company.free_truck(account) == .Some(0)
+    }
+}
+
+test "while everybody is away a manager keeps the driver going, and a deposit is no earning" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let (g, account, i) = mh_game()
+        assert mh_order(mut g, account, HIRE_ONE, 0).starts_with("Manager hired") && mh_order(mut g, account, HIRE_ONE, 1).starts_with("Driver hired")
+        work_books(mut g, 1)
+        g.waters.company.vehicles.push(mh_truck(account))
+        g.waters.company.vehicles[0].condition = 100
+        g.trade.leave(1)
+        let pay: i64 = 0
+        for _k in 0..8000 {
+            g.trade.accounts = Map.new()
+            staff_go(mut g, ft_nobody())
+            work_books(mut g, 0)
+            g.work.time += 1
+            g.trade.market.now += 1
+            if pay == 0 && g.work.office.crews[i].drives.len() == 1 {
+                pay = g.work.office.crews[i].drives[0].pay
+                // One load is enough.
+                g.work.office.crews[i].auto = false
+            }
+        }
+        assert pay > 0 && g.work.office.crews[i].drives.len() == 0
+        assert g.work.office.crews[i].net == pay - pay * 15 / 100
+    }
+}
+
+test "a company that is no more gives the deposit back to its owner" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        mt_floor(48, MT_STONE)
+        mt_vitals(sim, 0, 20.0)
+        let (g, _account, _i) = mh_game()
+        let key = g.trade.accounts.lookup(1) ?? 0
+        let gone = g.work.crew_of("b:gone")
+        g.work.office.crews[gone].drives.push(ic_work.Drive { hire: 1, what: "Ada: a load", load: 5, truck: 7, owner: key, pay: 5000, deposit: 750, left: 100000 })
+        let before = tt_money(g, 1)
+        for _k in 0..220 { g.tick() }
+        assert g.work.office.crews[gone].drives.len() == 0 && tt_money(g, 1) == before + 750
+    }
+}

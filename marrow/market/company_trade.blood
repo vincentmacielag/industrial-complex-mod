@@ -1,0 +1,282 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What companies do beyond their account: the orders their kind brings in, selling a whole company to another
+// player, and moving money between two of them.
+
+const OFFERS_A_DAY: u64 = 3
+const OFFER_DAYS: i64 = 3
+const FILLED_A_DAY: i64 = 2
+const OFFER_GOODS: i64 = 6000
+const OFFER_FEE: i64 = 250
+const SALE_DAYS: i64 = 2
+
+/// What the orders of each kind of company ask for.
+priv const KIND_GOODS: [(str, str); 7] = [
+    ("pharma", "painkillers|antidote|trauma_kit|knee_implant|titanium_fixation_pin|allergy_tablets|rehydration_salts|saline_vials|vaccine_vials|injector_pens"),
+    ("space", "nose_cone|fin_set|airframe_tube_set|solar_panel_frame|titanium_lattice_bracket"),
+    ("aerospace", "wing_spar_assembly|wing_skin_panel|compressor_blade_set|nacelle_cowling|cabin_interior_kit"),
+    ("chip", "connector_set|electronics_enclosure|camera_module|sensor_suite|flight_controller|graphics_card|boxed_cpu|ram_kit|laptop|gaming_desktop|workstation|desktop_computer|compute_server"),
+    ("energy", "power_cell|generator_set_m|gas_blade_set_m|nozzle_ring_m"),
+    ("marine", "welded_hull_section|propeller|hull_plate|marine_engine"),
+    ("auto", "brake_rotor|flywheel|gearbox_housing|roll_cage_tubes|vehicle_fender"),
+]
+/// Shops ask for toys; kept apart because the list above is full of parts.
+priv const RETAIL_GOODS: str = "gear_fidget|desk_dragon|rocket_model"
+/// These count only once the quality lab has passed them as grade A or B.
+priv const LAB_GOODS: str = "allergy_tablets|rehydration_salts|saline_vials|vaccine_vials|injector_pens"
+
+@derive(bind.Pack)
+pub struct Offer { pub biz: str, pub day: i64, pub n: u64, pub item: str, pub qty: i64, pub pay: i64, pub done: bool = false }
+
+/// How many company orders somebody filled on a day.
+@derive(bind.Pack)
+pub struct Filled { pub u: u64, pub day: i64, pub n: i64 }
+
+@derive(bind.Pack)
+pub struct FirmSale { pub biz: str, pub seller: u64, pub buyer: u64, pub price: i64, pub least: i64, pub until: i64 }
+
+@derive(bind.Pack)
+pub struct FirmState { pub offers: Vec<Offer> = [], pub filled: Vec<Filled> = [], pub sales: Vec<FirmSale> = [], pub made: Vec<OfferMade> = [] }
+
+// ---- orders for the company ----
+
+priv fn kind_goods(kind: str) -> Vec<str> {
+    if kind == "retail" { return parts(RETAIL_GOODS) }
+    for k in KIND_GOODS { if k.0 == kind { return parts(k.1) } }
+    []
+}
+
+/// The open orders of a company. Every day brings three, each stays three days; the same world and day give the same.
+pub fn Market.firm_offers(mut market: Market, at: u64, day: i64) -> Vec<u64> {
+    let id = market.biz.list[at].id.clone()
+    market.firm.offers = market.firm.offers.filter { o => o.day > day - OFFER_DAYS && o.day <= day }
+    let goods = kind_goods(market.biz.list[at].kind)
+    let pool: Vec<str> = []
+    let looked = false
+    for d in std.num.max(0, day - OFFER_DAYS + 1)..=day {
+        if goods.len() == 0 || market.firm.offers.filter({ o => o.biz == id && o.day == d }).len() > 0 { continue }
+        if !looked {
+            looked = true
+            for item in goods {
+                let .Some(good) = market.good(item) else { continue }
+                // Only what a machine makes and no shop sells, else the order would be free money.
+                if market.p.goods[good].base <= 0 || market.p.goods[good].sold || market.works.ways[good] is .None { continue }
+                if market.cost_floor(item, day) == 0.0 { pool.push(item.clone()) }
+            }
+        }
+        if pool.len() == 0 { break }
+        let rng = ic_core.Rng.new(market.seed * 31 + ic_core.java_hash(id) * 1000003 + d)
+        for n in 0..OFFERS_A_DAY {
+            let item = pool[rng.next_int(pool.len())].clone()
+            let base = market.base(item)
+            let most: i64 = if market.item_stack(item) > 1 { 64 } else { 16 }
+            let qty = std.num.max(1, std.num.min(most, OFFER_GOODS / base))
+            let pay = jround((base * qty).to_f64() * 1.5) + OFFER_FEE
+            market.firm.offers.push(Offer { biz: id.clone(), day: d, n: n, item: item, qty: qty, pay: pay })
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..market.firm.offers.len() { if market.firm.offers[i].biz == id { out.push(i) } }
+    out
+}
+
+/// What somebody may still hand over out of a shipping crate: the goods of won contracts, of group orders nobody paid yet and of
+/// open company orders.
+pub fn Market.promised(market: Market) -> Vec<str> {
+    let day = market.now / 24000
+    let out = [c.item.clone() for c in market.board.contracts if c.winner != 0 && (c.state == 1 || c.state == 6)]
+    for d in market.deals { if d.goods.is_empty() { out.push(d.item.clone()) } }
+    for o in market.firm.offers { if !o.done && o.day > day - OFFER_DAYS { out.push(o.item.clone()) } }
+    out
+}
+
+priv fn offer_counts(held: Held, item: str) -> bool {
+    fits_order(held, item, -1) && (!parts(LAB_GOODS).contains(item) || (held.piece.inspected && held.piece.grade >= 0 && held.piece.grade <= 1))
+}
+
+priv fn filled_on(market: Market, player: u64, day: i64) -> i64 {
+    for f in market.firm.filled { if f.u == player && f.day == day { return f.n } }
+    0
+}
+
+/// Fills one order out of the player's hands; the company gets the money.
+pub fn Market.fill_offer(mut market: Market, player: u64, at: u64, offer_day: i64, n: u64, held: Vec<Held>, day: i64, mut gifts: Vec<Gift>,
+    take: (u64, i64) -> bool) -> str {
+    let biz = market.biz.list[at].id.clone()
+    if market.biz.list[at].role(player) < 0 { return "You are not in that company." }
+    let found: Option<u64> = .None
+    for i in 0..market.firm.offers.len() {
+        let o = market.firm.offers[i]
+        if o.biz == biz && o.day == offer_day && o.n == n && o.day > day - OFFER_DAYS { found = .Some(i) }
+    }
+    let .Some(i) = found else { return "That order is no longer open." }
+    let offer = market.firm.offers[i].clone()
+    if offer.done { return "That order is already filled." }
+    let today = filled_on(market, player, day)
+    if today >= FILLED_A_DAY { return "You can fill $FILLED_A_DAY company orders a day. Come back tomorrow." }
+    let fitting: Vec<Held> = []
+    for h in held { if offer_counts(h, offer.item) { fitting.push(h.clone()) } }
+    let have = held_for(fitting, offer.item, -1)
+    if have < offer.qty {
+        return "You carry $have of ${offer.qty} ${market.item_name(offer.item)}${if parts(LAB_GOODS).contains(offer.item) { " that passed the quality lab with grade A or B" } else { "" }}."
+    }
+    if !take_goods(fitting, offer.item, -1, offer.qty, mut gifts, take) { return MOVED }
+    market.firm.offers[i].done = true
+    market.firm.filled = market.firm.filled.filter { f => f.u != player && f.day == day }
+    market.firm.filled.push(Filled { u: player, day: day, n: today + 1 })
+    market.biz_income(at, player, offer.pay, "Company order: ${offer.qty}x ${market.item_name(offer.item)}", day)
+    "Filled! ${market.biz.list[at].name} got ${ic_core.money(offer.pay)}."
+}
+
+// ---- selling a company ----
+
+/// Why this company cannot be sold by this player now, or "".
+/// `bound` is what else keeps it, such as land or builders, which the game knows.
+priv fn sale_block(market: Market, at: u64, seller: u64, buyer: u64, bound: str) -> str {
+    let biz = market.biz.list[at]
+    if biz.role(seller) < OWNER { return "Only an owner can sell a company." }
+    for m in biz.members { if m.u != seller && m.share > 0 { return "${m.name} owns a share of it. A company with partners who own shares cannot be sold." } }
+    // Only employees stay: an owner or partner left behind could take the money out of the buyer's company.
+    for m in biz.members {
+        if m.u != seller && m.u != buyer && m.role >= PARTNER {
+            return "${m.name} is still ${if m.role >= OWNER { "an owner" } else { "a partner" }} of it. Remove them or make them an employee first."
+        }
+    }
+    for d in market.biz.drafts { if d.amend == biz.id { return "An agreement for this company is still waiting. Cancel it first." } }
+    if bound != "" { return bound.clone() }
+    if !biz.holding { return "" }
+    let under = market.daughters(biz.id).len()
+    if under > 0 { return "Take the companies out of ${biz.name} first ($under under it)." }
+    if market.holding_of(buyer) is .Some(_) { "The buyer already owns a parent company." } else { "" }
+}
+
+priv fn sale_of(market: Market, biz: str) -> Option<u64> {
+    for i in 0..market.firm.sales.len() { if market.firm.sales[i].biz == biz { return .Some(i) } }
+    .None
+}
+
+pub fn Market.offer_firm(mut market: Market, seller: u64, at: u64, buyer: u64, price: i64, day: i64, bound: str = "") -> str {
+    let blocked = sale_block(market, at, seller, buyer, bound)
+    if blocked != "" { return blocked }
+    if buyer == seller || !market.here.contains(buyer) { return "Pick another player who is online." }
+    if price < 1 || price > MAX_ASK { return "Enter a price." }
+    let id = market.biz.list[at].id.clone()
+    market.firm.sales = market.firm.sales.filter { s => s.biz != id }
+    market.firm.sales.push(FirmSale { biz: id, seller: seller, buyer: buyer, price: price, least: market.biz.list[at].balance, until: day + SALE_DAYS })
+    market.tell(buyer, "${market.player_name(seller)} offers you the company ${market.biz.list[at].name} for ${ic_core.money(price)}. See Companies, Papers on your tablet.")
+    ""
+}
+
+pub fn Market.cancel_sale(mut market: Market, player: u64, biz: str) -> str {
+    let .Some(i) = sale_of(market, biz) else { return "There is no offer to cancel." }
+    let owns = if market.biz_find(biz) is .Some(at) { market.biz.list[at].role(player) >= OWNER } else { false }
+    if market.firm.sales[i].buyer != player && !owns { return "That offer is not yours." }
+    market.firm.sales = market.firm.sales.filter { s => s.biz != biz }
+    ""
+}
+
+/// The buyer pays from their own money and takes over. `price` and `balance` are what their screen showed.
+pub fn Market.buy_firm(mut market: Market, buyer: u64, biz: str, price: i64, balance: i64, day: i64, bound: str = "") -> str {
+    let .Some(i) = sale_of(market, biz) else { return "That offer is no longer open." }
+    let sale = market.firm.sales[i].clone()
+    if sale.buyer != buyer || day >= sale.until { return "That offer is no longer open." }
+    if price != sale.price { return "The price changed. Look again before you buy." }
+    let .Some(at) = market.biz_find(biz) else { return "That offer is no longer open." }
+    let blocked = sale_block(market, at, sale.seller, buyer, bound)
+    if blocked != "" { return "The company cannot be sold right now: $blocked" }
+    let name = market.biz.list[at].name.clone()
+    if market.biz.list[at].role(buyer) < 0 && !market.biz.list[at].holding && full(market, buyer) { return TOO_MANY }
+    if market.biz.list[at].balance < std.num.max(sale.least, balance) { return "$name has less money than you were shown. Look again before you buy." }
+    if market.personal_balance(buyer) < price { return "You need ${ic_core.money(price)} in your own account." }
+    market.add_personal(buyer, -price, "Bought the company $name", day)
+    market.add_personal(sale.seller, price, "Sold the company $name", day)
+    let line = "D$day  ${market.biz.list[at].member_name(sale.seller)} sold the company to ${market.player_name(buyer)} for ${ic_core.money(price)}"
+    let who = market.player_name(buyer)
+    let staff = market.biz.list[at].members.filter { m => m.u != sale.seller && m.u != buyer }
+    for m in mut staff { m.limit = 0 }
+    staff.push(Member { u: buyer, role: OWNER, name: who, share: 100 })
+    market.biz.list[at].members = staff
+    market.biz.list[at].emp_limit = 0
+    market.biz.list[at].start_total = market.biz.list[at].balance
+    market.biz.list[at].parent = ""
+    note(mut market.biz.list[at], line)
+    forget_ask(mut market, biz)
+    drop_invite(mut market, buyer, biz)
+    reselect(mut market, sale.seller)
+    set_link(mut market.biz.selected, buyer, biz)
+    market.firm.sales = market.firm.sales.filter { s => s.biz != biz }
+    market.tell(sale.seller, "${market.player_name(buyer)} bought your company $name for ${ic_core.money(price)}.")
+    ""
+}
+
+/// Others own part of it, and both are in one group: then its money leaves it only as a payout by shares.
+priv fn pays_shares(market: Market, player: u64, from: u64, to: u64) -> bool {
+    let group = group_of(market.biz.list[from])
+    from != to && group != "" && group == group_of(market.biz.list[to]) && part_owners(market.biz.list[from], player).len() > 0
+}
+
+/// What of the amount reaches the other company when it goes by shares: the part of who moves it.
+priv fn reaches(biz: Biz, player: u64, amount: i64) -> i64 {
+    for part in biz.shares_of(amount) { if part.0 == player { return part.1 } }
+    0
+}
+
+/// What the player reads before money goes to a company of the group though others own part of it; "" when it all arrives.
+priv fn move_warning(market: Market, player: u64, from: u64, to_id: str, amount: i64) -> str {
+    let .Some(to) = market.biz_find(to_id) else { return "" }
+    if amount <= 0 || !pays_shares(market, player, from, to) { return "" }
+    let biz = market.biz.list[from]
+    let mine = reaches(biz, player, amount)
+    if mine <= 0 { return "" }
+    let names: Vec<str> = []
+    for part in biz.shares_of(amount) { if part.0 != player { names.push(biz.member_name(part.0)) } }
+    if names.is_empty() { return "" }
+    "About ${ic_core.money(mine)} reaches ${market.biz.list[to].name}. The other ${ic_core.money(amount - mine)} is paid to ${std.text.join(names, " and ")} for good. Press again to send it."
+}
+
+/// Moves money from a company the player owns to another they belong to. Inside a group everybody who owns part of it gets theirs.
+pub fn Market.move_money(mut market: Market, player: u64, from: u64, to_id: str, amount: i64, day: i64) -> str {
+    if market.biz.list[from].role(player) < OWNER { return "Only an owner can move money out of a company." }
+    let .Some(to) = market.biz_find(to_id) else { return "You are not in the company you picked." }
+    if market.biz.list[to].role(player) < 0 { return "You are not in the company you picked." }
+    if from == to { return "Pick two different companies." }
+    if amount <= 0 { return "Enter an amount." }
+    let has = market.biz.list[from].balance
+    let (from_name, to_name) = (market.biz.list[from].name.clone(), market.biz.list[to].name.clone())
+    let shares = pays_shares(market, player, from, to)
+    if shares && (market.biz.list[to].role(player) < OWNER || market.biz.list[market.biz_find(group_of(market.biz.list[from])) ?? from].role(player) < OWNER) {
+        return "Only someone who owns the parent company and both companies can move money between them."
+    }
+    if has < amount { return "$from_name only has ${ic_core.money(has)}." }
+    let mine = if shares { reaches(market.biz.list[from], player, amount) } else { amount }
+    if mine <= 0 { return "You hold no share of $from_name, so nothing would reach $to_name." }
+    if shares {
+        for part in market.biz.list[from].shares_of(amount) { if part.0 != player && part.1 > 0 { market.add_personal(part.0, part.1, "Payout by shares from $from_name", day) } }
+    }
+    let who = market.player_name(player)
+    if shares { shift_money(mut market, from, to, amount, mine, day, "$who paid out ${ic_core.money(amount)} by shares; ${ic_core.money(mine)} of it went to $to_name", "${ic_core.money(mine)} came in from $from_name ($who's share of a payout)") }
+    else { shift_money(mut market, from, to, amount, amount, day, "$who moved ${ic_core.money(amount)} to $to_name", "$who moved ${ic_core.money(amount)} in from $from_name") }
+    ""
+}
+
+/// Books money from one company to another, with a line for each. Neither earns by it. `mine` is what arrives, the rest was paid to partners.
+priv fn shift_money(mut market: Market, from: u64, to: u64, amount: i64, mine: i64, day: i64, gone: str, came: str) {
+    // Profit leaves first; only what goes beyond it comes off the partners' own money, so the weekly payout stays right.
+    let own = std.num.max(0, amount - std.num.max(0, market.biz.list[from].balance - market.biz.list[from].start_total))
+    market.biz.list[from].start_total = std.num.max(0, market.biz.list[from].start_total - own)
+    market.biz.list[from].balance -= amount
+    market.biz.list[to].balance += mine
+    market.biz.list[to].start_total += mine
+    note(mut market.biz.list[from], "D$day  $gone")
+    note(mut market.biz.list[to], "D$day  $came")
+    book(mut market.biz.list[from], day, "payouts", amount - mine)
+    book(mut market.biz.list[from], day, "transfers", -mine)
+    book(mut market.biz.list[to], day, "transfers", mine)
+}
+
+/// A closed company leaves no orders and no offer behind.
+priv fn firm_closed(mut market: Market, id: str) {
+    market.firm.offers = market.firm.offers.filter { o => o.biz != id }
+    market.firm.sales = market.firm.sales.filter { s => s.biz != id }
+    market.firm.made = market.firm.made.filter { m => m.biz != id }
+}

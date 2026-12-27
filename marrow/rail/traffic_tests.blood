@@ -1,0 +1,527 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn tc_text(name: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("ic/data/oracle/$name") ?? ""
+    if text.len() > 0 { return text }
+    std.sys.Fs.read_text("../../../ic/data/oracle/$name") ?? text
+}
+
+priv fn tc_table(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    ic_core.Table.parse(tc_text(name))
+}
+
+priv fn tc_i(t: ic_core.Table, r: u64, c: u64) -> i64 { t.int(r, c) }
+
+priv fn tc_f64(t: ic_core.Table, r: u64, c: u64) -> f64 {
+    std.f64.from_bits(t.int(r, c).to_u64())
+}
+
+priv fn tc_f32(t: ic_core.Table, r: u64, c: u64) -> f32 {
+    std.f32.from_bits(t.int(r, c).to_u32())
+}
+
+priv fn tc_eq(label: str, got: str, want: str) needs { std.test.Asserts } {
+    if got != want { std.test.assert_eq("${label} got=${got} want=${want}", got, want) }
+}
+
+priv fn tc_f64_eq(label: str, got: f64, want: f64) needs { std.test.Asserts } {
+    let got_bits = std.f64.to_bits(got)
+    let w = std.f64.to_bits(want)
+    if got_bits != w { std.test.assert_eq("${label} got=${got_bits} want=${w}", "${got_bits}", "${w}") }
+}
+
+priv fn tc_f32_eq(label: str, got: f32, want: f32) needs { std.test.Asserts } {
+    let got_bits = std.f32.to_bits(got)
+    let w = std.f32.to_bits(want)
+    if got_bits != w { std.test.assert_eq("${label} got=${got_bits} want=${w}", "${got_bits}", "${w}") }
+}
+
+fn tc_build_route(input: ic_core.Table, scenario: str) -> Path {
+    let route = Path.new()
+    for row in 0..input.len() {
+        if input.text(row, 0) == scenario {
+            route.add(tc_f64(input, row, 2), tc_f64(input, row, 3), tc_f64(input, row, 4),
+                input.int(row, 5).to_u8())
+        }
+    }
+    route
+}
+
+fn tc_tag_route(tags: ic_core.Table, scenario: str) -> Path {
+    let values = Vec.new()
+    for row in 0..tags.len() {
+        if tags.text(row, 0) == scenario {
+            values.push(tags.int(row, 2))
+        }
+    }
+    // half metres, and the height in quarters with what lies there above it: as the original sends a route to its clients
+    let route = Path.new()
+    for i in 0..(values.len() - 1) / 3 {
+        let (x, y, z) = (values[i * 3 + 1], values[i * 3 + 2], values[i * 3 + 3])
+        route.add(x.to_f64() / 2.0, (y & 1048575).to_f64() / 4.0 - 64.0, z.to_f64() / 2.0, ((y >> 20) & 1).to_u8())
+    }
+    route
+}
+
+fn tc_route_by_index(input: ic_core.Table, index: i64) -> Path {
+    let name = "s${index}"
+    tc_build_route(input, name)
+}
+
+test "oracle: traffic kinds, parts, colours and pick tables match original" {
+    provide { std.sys.SystemFs } {
+        let kinds = tc_table("transport_traffic_kinds.tsv")
+        assert kinds.len() == 8
+        for row in 0..kinds.len() {
+            let kind = tc_i(kinds, row, 0).to_u8()
+            let where = "traffic kind ${kind}"
+            tc_eq("${where} id", traffic_kind_id(kind), kinds.text(row, 1).to_owned())
+            tc_eq("${where} name", traffic_kind_name(kind), kinds.text(row, 2).to_owned())
+            tc_f32_eq("${where} len", traffic_kind_len(kind), tc_f32(kinds, row, 3))
+            tc_f32_eq("${where} wid", traffic_kind_width(kind), tc_f32(kinds, row, 4))
+            tc_f32_eq("${where} hgt", traffic_kind_height(kind), tc_f32(kinds, row, 5))
+            tc_f32_eq("${where} hp", traffic_kind_hp(kind), tc_f32(kinds, row, 6))
+            tc_f32_eq("${where} speed", traffic_kind_speed(kind), tc_f32(kinds, row, 7))
+            tc_f32_eq("${where} wheel", traffic_kind_wheel(kind), tc_f32(kinds, row, 8))
+            tc_f32_eq("${where} entity width", traffic_vehicle_width(kind), tc_f32(kinds, row, 10))
+            tc_f32_eq("${where} entity height", traffic_kind_height(kind), tc_f32(kinds, row, 11))
+        }
+        let parts = tc_table("transport_traffic_parts.tsv")
+        assert parts.len() == 30
+        for kind in 0..8u8 {
+            let want = Vec.new()
+            for row in 0..parts.len() {
+                if tc_i(parts, row, 0).to_u8() == kind {
+                    want.push(tc_f32(parts, row, 2).to_f64())
+                }
+            }
+            tc_eq("part count ${kind}", "${traffic_parts(kind) * 2}", "${want.len()}")
+            for i in 0..want.len() {
+                let off = (i / 2 + 1).to_f32() * 2.2f32
+                tc_f64_eq("part ${kind} ${i}", (if i % 2 == 0 { off } else { -off }).to_f64(), want[i])
+            }
+        }
+        let picks = tc_table("transport_traffic_pick.tsv")
+        assert picks.len() == 104
+        for row in 0..picks.len() {
+            let seed = tc_i(picks, row, 0)
+            let highway = tc_i(picks, row, 1) != 0
+            let mode = tc_i(picks, row, 2)
+            let force = tc_i(picks, row, 3)
+            let want_kind = tc_i(picks, row, 4)
+            let want_color = tc_i(picks, row, 5)
+            let rng = ic_core.Rng.new(seed)
+            let where = "traffic pick ${row}"
+            if mode == 0 {
+                let kind = traffic_kind_pick(mut rng, highway)
+                let color = traffic_pick_color(kind, mut rng)
+                tc_eq("${where} kind", "${kind}", "${want_kind}")
+                tc_eq("${where} color", "${color}", "${want_color}")
+            } else {
+                let kind = force.to_u8()
+                let color = traffic_pick_color(kind, mut rng)
+                tc_eq("${where} forced kind", "${kind}", "${want_kind}")
+                tc_eq("${where} forced color", "${color}", "${want_color}")
+            }
+        }
+    }
+}
+
+test "oracle: route geometry and tail match original" {
+    provide { std.sys.SystemFs } {
+        let input = tc_table("transport_traffic_route_input.tsv")
+        let queries = tc_table("transport_traffic_route.tsv")
+        let tags = tc_table("transport_traffic_tag.tsv")
+        let mth = ic_core.MthTable.new()
+        assert input.len() == 61 && queries.len() == 100 && tags.len() == 183
+        for row in 0..queries.len() {
+            let scenario = queries.text(row, 0).to_owned()
+            let route_val = if scenario.starts_with("tag_") {
+                let base = scenario[4..scenario.len()].clone()
+                tc_tag_route(tags, base)
+            } else {
+                tc_build_route(input, scenario)
+            }
+            let s = tc_f64(queries, row, 2)
+            let point_val = route_val.at(s)
+            let where = "route ${scenario} q${tc_i(queries, row, 1)}"
+            tc_f64_eq("${where} x", point_val.0, tc_f64(queries, row, 3))
+            tc_f64_eq("${where} y", point_val.1, tc_f64(queries, row, 4))
+            tc_f64_eq("${where} z", point_val.2, tc_f64(queries, row, 5))
+            tc_f32_eq("${where} yaw", route_val.yaw(mth, s), tc_f32(queries, row, 6))
+            tc_f64_eq("${where} bend", route_val.bend(mth, s), tc_f64(queries, row, 7))
+            tc_eq("${where} flag", "${route_val.flag_at(s)}", "${tc_i(queries, row, 8)}")
+            tc_eq("${where} bridge", "${(route_val.flag_at(s) & 1) != 0}", "${tc_i(queries, row, 9) != 0}")
+            let tail = route_val.tail(s)
+            tc_eq("${where} tail n", "${tail.x.len()}", "${tc_i(queries, row, 10)}")
+            tc_f64_eq("${where} tail len", tail.length(), tc_f64(queries, row, 11))
+            let first = tail.at(0.0)
+            let last = tail.at(tail.length())
+            tc_f64_eq("${where} tail first x", first.0, tc_f64(queries, row, 12))
+            tc_f64_eq("${where} tail first y", first.1, tc_f64(queries, row, 13))
+            tc_f64_eq("${where} tail first z", first.2, tc_f64(queries, row, 14))
+            tc_f64_eq("${where} tail last x", last.0, tc_f64(queries, row, 15))
+            tc_f64_eq("${where} tail last y", last.1, tc_f64(queries, row, 16))
+            tc_f64_eq("${where} tail last z", last.2, tc_f64(queries, row, 17))
+        }
+    }
+}
+
+test "oracle: traffic cruise, place and free tick match original bit for bit" {
+    provide { std.sys.SystemFs } {
+        let input = tc_table("transport_traffic_route_input.tsv")
+        let cruise_rows = tc_table("transport_traffic_cruise.tsv")
+        let mth = ic_core.MthTable.new()
+        assert cruise_rows.len() == 256
+        for row in 0..cruise_rows.len() {
+            let route = tc_route_by_index(input, tc_i(cruise_rows, row, 0))
+            let kind = tc_i(cruise_rows, row, 1).to_u8()
+            let veh = traffic_new(kind, 0.0)
+            veh.personal = tc_f64(cruise_rows, row, 2)
+            veh.lane = tc_f64(cruise_rows, row, 3)
+            veh.s = tc_f64(cruise_rows, row, 4)
+            let got = traffic_cruise(mth, route, veh)
+            tc_f64_eq("cruise ${row}", got, tc_f64(cruise_rows, row, 5))
+        }
+        let place_rows = tc_table("transport_traffic_place.tsv")
+        assert place_rows.len() == 192
+        for row in 0..place_rows.len() {
+            let route = tc_route_by_index(input, tc_i(place_rows, row, 0))
+            let first = tc_i(place_rows, row, 1) != 0
+            let veh = traffic_new(0u8, 0.0)
+            veh.s = tc_f64(place_rows, row, 2)
+            veh.lane = tc_f64(place_rows, row, 3)
+            veh.y0 = tc_f64(place_rows, row, 4)
+            veh.yaw = tc_f64(place_rows, row, 5).to_f32()
+            traffic_place(mth, mut veh, route, first)
+            let where = "place ${row}"
+            tc_f64_eq("${where} x", veh.x, tc_f64(place_rows, row, 6))
+            tc_f64_eq("${where} y", veh.y, tc_f64(place_rows, row, 7))
+            tc_f64_eq("${where} z", veh.z, tc_f64(place_rows, row, 8))
+            tc_f32_eq("${where} yaw", veh.yaw, tc_f32(place_rows, row, 9))
+            tc_f64_eq("${where} y0", veh.y0, tc_f64(place_rows, row, 10))
+        }
+        let free_rows = tc_table("transport_traffic_free.tsv")
+        assert free_rows.len() == 192
+        for row in 0..free_rows.len() {
+            let route = tc_route_by_index(input, tc_i(free_rows, row, 0))
+            let kind = tc_i(free_rows, row, 1).to_u8()
+            let veh = traffic_new(kind, 0.0)
+            veh.s = tc_f64(free_rows, row, 2)
+            veh.speed = tc_f64(free_rows, row, 3)
+            veh.gap = tc_f64(free_rows, row, 4)
+            veh.gap_is_living = tc_i(free_rows, row, 5) != 0
+            veh.blocked = tc_i(free_rows, row, 6).to_u32()
+            veh.flee_ticks = tc_i(free_rows, row, 7).to_i32()
+            veh.horn_cd = tc_i(free_rows, row, 8).to_i32()
+            veh.personal = tc_f64(free_rows, row, 9)
+            veh.lane = tc_f64(free_rows, row, 10)
+            veh.y0 = tc_f64(free_rows, row, 11)
+            veh.yaw = tc_f64(free_rows, row, 12).to_f32()
+            let out = traffic_free_tick(mth, mut veh, route)
+            traffic_place(mth, mut veh, route, false)
+            let where = "free ${row}"
+            tc_f64_eq("${where} speed", veh.speed, tc_f64(free_rows, row, 13))
+            tc_f64_eq("${where} s", veh.s, tc_f64(free_rows, row, 14))
+            tc_eq("${where} blocked", "${veh.blocked}", "${tc_i(free_rows, row, 15)}")
+            tc_eq("${where} flags", "${veh.flags}", "${tc_i(free_rows, row, 16).to_u8()}")
+            tc_eq("${where} flee", "${veh.flee_ticks}", "${tc_i(free_rows, row, 17)}")
+            tc_eq("${where} horn cd", "${veh.horn_cd}", "${tc_i(free_rows, row, 18)}")
+            tc_f64_eq("${where} y0", veh.y0, tc_f64(free_rows, row, 19))
+            tc_f64_eq("${where} x", veh.x, tc_f64(free_rows, row, 20))
+            tc_f64_eq("${where} y", veh.y, tc_f64(free_rows, row, 21))
+            tc_f64_eq("${where} z", veh.z, tc_f64(free_rows, row, 22))
+            tc_f32_eq("${where} yaw", veh.yaw, tc_f32(free_rows, row, 23))
+            tc_eq("${where} horn event", "${out.horn}", "${(veh.flags & 4u8) != 0u8}")
+        }
+    }
+}
+
+test "oracle: traffic supply and convoy schedule match original" {
+    provide { std.sys.SystemFs } {
+        let supply_rows = tc_table("transport_traffic_supply.tsv")
+        assert supply_rows.len() == 30
+        for row in 0..supply_rows.len() {
+            let supply = TrafficSupply.new()
+            supply.set_supply("valemont", tc_f64(supply_rows, row, 0))
+            supply.add_supply("valemont", tc_f64(supply_rows, row, 1))
+            tc_f64_eq("supply add ${row}", supply.supply_of("valemont"), tc_f64(supply_rows, row, 2))
+            supply.set_supply("valemont", tc_f64(supply_rows, row, 3))
+            tc_f64_eq("supply set ${row}", supply.supply_of("valemont"), tc_f64(supply_rows, row, 4))
+            tc_f64_eq("supply missing ${row}", supply.supply_of("missing"), tc_f64(supply_rows, row, 5))
+        }
+        let input = tc_table("transport_traffic_route_input.tsv")
+        let rows = tc_table("transport_traffic_convoy.tsv")
+        let mth = ic_core.MthTable.new()
+        assert rows.len() == 72
+        let now: i64 = 1000000i64
+        for row in 0..rows.len() {
+            let route = tc_route_by_index(input, tc_i(rows, row, 0))
+            let pattern = tc_i(rows, row, 1)
+            let delta_ticks = tc_i(rows, row, 2)
+            let len = tc_i(rows, row, 3).to_u64()
+            let c = Convoy.new(100i64 + row.to_i64(), "valemont", "", "a", "b",
+                tc_i(rows, row, 10) != 0)
+            c.kind = Vec.new()
+            c.hp = Vec.new()
+            c.kind.push(7u8)
+            c.hp.push(if pattern == 2 { 0.0f32 } else { 260.0f32 })
+            for k in 1..len {
+                c.kind.push(6u8)
+                c.hp.push(if pattern == 1 && k == 2u64 { 0.0f32 } else { 140.0f32 })
+            }
+            c.s = tc_f64(rows, row, 5)
+            c.speed = tc_f64(rows, row, 6)
+            c.gap = tc_f64(rows, row, 7)
+            c.gap_t = now - tc_i(rows, row, 8)
+            c.hold_until = now + tc_i(rows, row, 9)
+            c.ambush_s = tc_f64(rows, row, 12)
+            let supply = TrafficSupply.new()
+            supply.set_supply("valemont", 0.2)
+            let out = convoy_tick_step(mth, mut c, route, now, delta_ticks)
+            if out.ambush_due { c.ambush_done = true }
+            if out.arrived {
+                c.arrived = true
+                supply.add_supply("valemont", convoy_arrival_supply(c.trucks(), c.is_test))
+            }
+            let where = "convoy ${row}"
+            tc_f64_eq("${where} speed", c.speed, tc_f64(rows, row, 13))
+            tc_f64_eq("${where} s", c.s, tc_f64(rows, row, 14))
+            tc_eq("${where} ambush", "${c.ambush_done}", "${tc_i(rows, row, 15) != 0}")
+            tc_eq("${where} arrived", "${c.arrived}", "${tc_i(rows, row, 16) != 0}")
+            tc_eq("${where} trucks", "${c.trucks()}", "${tc_i(rows, row, 17)}")
+            tc_eq("${where} units", "${c.units()}", "${tc_i(rows, row, 18)}")
+            tc_f64_eq("${where} supply", supply.supply_of("valemont"), tc_f64(rows, row, 19))
+            tc_f32_eq("${where} hp0", c.hp[0], tc_f32(rows, row, 20))
+            tc_f32_eq("${where} hp1", c.hp[1], tc_f32(rows, row, 21))
+            let hp2 = if c.hp.len() > 2u64 { c.hp[2] } else { 0.0f32 }
+            let hp3 = if c.hp.len() > 3u64 { c.hp[3] } else { 0.0f32 }
+            tc_f32_eq("${where} hp2", hp2, tc_f32(rows, row, 22))
+            tc_f32_eq("${where} hp3", hp3, tc_f32(rows, row, 23))
+        }
+    }
+}
+
+test "oracle: Minecraft Mth.atan2 lookup approximation matches original" {
+    provide { std.sys.SystemFs } {
+        let mth = ic_core.MthTable.new()
+        let rows = tc_table("transport_traffic_atan2.tsv")
+        assert rows.len() == 800
+        for row in 0..rows.len() {
+            let y = tc_f64(rows, row, 0)
+            let x = tc_f64(rows, row, 1)
+            let got = mth.atan2(y, x)
+            tc_f64_eq("mth atan2 ${row}", got, tc_f64(rows, row, 2))
+        }
+    }
+}
+
+test "oracle: convoy puppet placement matches original" {
+    provide { std.sys.SystemFs } {
+        let input = tc_table("transport_traffic_route_input.tsv")
+        let rows = tc_table("transport_traffic_puppet.tsv")
+        let mth = ic_core.MthTable.new()
+        assert rows.len() == 96
+        let now: i64 = 1000000i64
+        for row in 0..rows.len() {
+            let route = tc_route_by_index(input, tc_i(rows, row, 0))
+            let kind = tc_i(rows, row, 1).to_u8()
+            let unit = tc_i(rows, row, 2).to_i32()
+            let convoy_s = tc_f64(rows, row, 3)
+            let cspeed = tc_f64(rows, row, 4)
+            let hold = tc_i(rows, row, 5)
+            let alive = tc_i(rows, row, 7 + 0) != 0
+            // column 6 is alive; column 7 is removed
+            let alive_col = tc_i(rows, row, 6) != 0
+            let veh = traffic_new(kind, 0.0)
+            veh.convoy_id = 55i64
+            veh.unit = unit
+            veh.age = 1u32
+            veh.yaw = 0.0f32
+            let discard = traffic_puppet_tick(mth, mut veh, route, convoy_s, cspeed, alive_col, unit,
+                now + hold, now)
+            let where = "puppet ${row}"
+            tc_eq("${where} removed", "${discard}", "${tc_i(rows, row, 7) != 0}")
+            tc_eq("${where} ent_set", "${!discard}", "${tc_i(rows, row, 16) != 0}")
+            tc_f64_eq("${where} s", veh.s, tc_f64(rows, row, 8))
+            tc_f64_eq("${where} speed", veh.speed, tc_f64(rows, row, 9))
+            tc_eq("${where} flags", "${veh.flags}", "${tc_i(rows, row, 10)}")
+            tc_f64_eq("${where} x", veh.x, tc_f64(rows, row, 11))
+            tc_f64_eq("${where} y", veh.y, tc_f64(rows, row, 12))
+            tc_f64_eq("${where} z", veh.z, tc_f64(rows, row, 13))
+            tc_f32_eq("${where} yaw", veh.yaw, tc_f32(rows, row, 14))
+            tc_f64_eq("${where} y0", veh.y0, tc_f64(rows, row, 15))
+            let _ = alive
+        }
+    }
+}
+
+test "oracle: traffic hurt and wreck rules match original" {
+    provide { std.sys.SystemFs } {
+        let rows = tc_table("transport_traffic_hurt.tsv")
+        assert rows.len() == 192
+        let now: i64 = 1000000i64
+        for row in 0..rows.len() {
+            let kind = tc_i(rows, row, 0).to_u8()
+            let health0 = tc_f32(rows, row, 1)
+            let amount = tc_f32(rows, row, 2)
+            let culprit = tc_i(rows, row, 3) != 0
+            let wanted_age = tc_i(rows, row, 4)
+            let horn_cd = tc_i(rows, row, 5).to_i32()
+            let veh = traffic_new(kind, 0.0)
+            veh.health = health0
+            veh.horn_cd = horn_cd
+            veh.last_wanted = now - wanted_age
+            let out = traffic_hurt_nonconvoy(mut veh, amount, culprit, 12345u64, now)
+            let where = "hurt ${row}"
+            tc_eq("${where} removed", "${veh.removed}", "${tc_i(rows, row, 6) != 0}")
+            tc_f32_eq("${where} health", veh.health, tc_f32(rows, row, 7))
+            tc_eq("${where} flags", "${veh.flags}", "${tc_i(rows, row, 8)}")
+            tc_eq("${where} flee", "${veh.flee_ticks}", "${tc_i(rows, row, 9)}")
+            tc_eq("${where} horn_cd", "${veh.horn_cd}", "${tc_i(rows, row, 10)}")
+            tc_eq("${where} wanted_age_after", "${now - veh.last_wanted}", "${tc_i(rows, row, 11)}")
+            tc_eq("${where} attacker_set", "${out.attacker_set}", "${tc_i(rows, row, 12) != 0}")
+            let crime_msg = if out.crime { "Witnesses saw you attack a civilian vehicle." } else { "" }
+            tc_eq("${where} crime", crime_msg, rows.text(row, 13).to_owned())
+        }
+        let crow = tc_table("transport_traffic_convoy_hurt.tsv")
+        assert crow.len() == 96
+        for row in 0..crow.len() {
+            let unit_kind = tc_i(crow, row, 0).to_u8()
+            let is_test = tc_i(crow, row, 1) != 0
+            let health0 = tc_f32(crow, row, 2)
+            let amount = tc_f32(crow, row, 3)
+            let culprit = tc_i(crow, row, 4) != 0
+            let other_alive = tc_i(crow, row, 5) != 0
+            let veh = traffic_new(unit_kind, 0.0)
+            veh.convoy_id = 77i64
+            veh.unit = 1i32
+            veh.health = health0
+            let c = Convoy.new(77i64, "valemont", "", "a", "b", is_test)
+            c.kind.push(7u8)
+            c.kind.push(unit_kind)
+            c.hp.push(if other_alive { 260.0f32 } else { 0.0f32 })
+            c.hp.push(health0)
+            c.hold_until = now - 10i64
+            let supply = TrafficSupply.new()
+            supply.set_supply("valemont", 0.5)
+            let out = traffic_hurt_convoy(mut veh, mut c, amount, culprit, 12345u64, now)
+            if out.supply_delta != 0.0 {
+                supply.add_supply("valemont", out.supply_delta)
+            }
+            let where = "convoy hurt ${row}"
+            tc_eq("${where} removed", "${out.removed}", "${tc_i(crow, row, 6) != 0}")
+            tc_eq("${where} v removed", "${veh.removed}", "${tc_i(crow, row, 6) != 0}")
+            tc_f32_eq("${where} health", veh.health, tc_f32(crow, row, 7))
+            tc_eq("${where} flags", "${veh.flags}", "${tc_i(crow, row, 8)}")
+            tc_eq("${where} flee", "${veh.flee_ticks}", "${tc_i(crow, row, 9)}")
+            tc_eq("${where} horn_cd", "${veh.horn_cd}", "${tc_i(crow, row, 10)}")
+            tc_f32_eq("${where} convoy hp", c.hp[1], tc_f32(crow, row, 11))
+            let hostile_remaining = if c.hostile_to != 0u64 { c.hostile_until - now } else { 0i64 }
+            tc_eq("${where} hostile", "${hostile_remaining}", "${tc_i(crow, row, 12)}")
+            tc_eq("${where} hold", "${c.hold_until - now}", "${tc_i(crow, row, 13)}")
+            tc_eq("${where} arrived", "${c.arrived}", "${tc_i(crow, row, 14) != 0}")
+            tc_f64_eq("${where} supply", supply.supply_of("valemont"), tc_f64(crow, row, 15))
+        }
+    }
+}
+
+test "traffic timers handle several players, night lights, horn and flee" {
+    provide { std.sys.SystemFs } {
+        let input = tc_table("transport_traffic_route_input.tsv")
+        let route = tc_build_route(input, "s0")
+        let veh = traffic_new(0u8, 0.0)
+        veh.age = 6u32
+        veh.horn_cd = 2
+        veh.flee_ticks = 1
+        veh.flags = TRAFFIC_FLAG_HORN | TRAFFIC_FLAG_FLEE
+        let discard = traffic_server_timers(mut veh, route, true, true)
+        assert !discard && veh.age == 7u32
+        assert veh.horn_cd == 1 && veh.flee_ticks == 0
+        assert traffic_has_flag(veh, TRAFFIC_FLAG_LIGHTS)
+        assert !traffic_has_flag(veh, TRAFFIC_FLAG_FLEE)
+        assert traffic_has_flag(veh, TRAFFIC_FLAG_HORN)
+        // A non-convoy with no nearby player is discarded on the 7 mod 20 scan tick.
+        let alone = traffic_new(0u8, 0.0)
+        alone.age = 6u32
+        assert traffic_server_timers(mut alone, route, false, true)
+        assert alone.age == 7u32 && !traffic_has_flag(alone, TRAFFIC_FLAG_LIGHTS)
+        let veh2 = traffic_new(1u8, 0.0)
+        veh2.age = 5u32
+        veh2.horn_cd = 1
+        veh2.flags = TRAFFIC_FLAG_HORN
+        assert !traffic_server_timers(mut veh2, route, false, true)
+        assert veh2.horn_cd == 0 && !traffic_has_flag(veh2, TRAFFIC_FLAG_HORN)
+        let veh3 = traffic_new(6u8, 0.0)
+        veh3.convoy_id = 99i64
+        veh3.age = 6u32
+        veh3.flee_ticks = 3
+        veh3.flags = TRAFFIC_FLAG_HORN
+        assert !traffic_server_timers(mut veh3, route, false, true)
+        assert traffic_has_flag(veh3, TRAFFIC_FLAG_LIGHTS)
+        assert veh3.flee_ticks == 2
+        let veh4 = traffic_new(0u8, 0.0)
+        veh4.age = 0u32
+        assert traffic_server_timers(mut veh4, Path.new(), true, false)
+        let veh5 = traffic_new(0u8, 0.0)
+        veh5.show = true
+        assert traffic_server_timers(mut veh5, route, true, false)
+    }
+}
+
+test "convoy helpers cover loot, trucks, offsets, escort pay and ambush roll" {
+    provide { std.sys.SystemFs } {
+        let c = Convoy.new(7i64, "valemont", "red_mesa", "capital", "front", false)
+        c.kind.push(7u8)
+        c.hp.push(260.0f32)
+        c.kind.push(6u8)
+        c.hp.push(140.0f32)
+        c.kind.push(6u8)
+        c.hp.push(0.0f32)
+        assert c.trucks() == 1 && c.units() == 2
+        assert c.alive(0u64) && c.alive(1u64) && !c.alive(2u64) && !c.alive(9u64)
+        assert c.offset(3u64) == 39.0
+        assert convoy_arrival_supply(2u32, false) > 0.249 && convoy_arrival_supply(2u32, false) < 0.251
+        assert convoy_arrival_supply(0u32, false) == 0.0 && convoy_arrival_supply(2u32, true) == 0.0
+        assert convoy_escort_pay(2500i64, 2u32) == 2620i64
+        assert convoy_unit_destroyed_supply(6u8, false) == -0.08
+        assert convoy_unit_destroyed_supply(7u8, false) == 0.0
+        assert convoy_unit_destroyed_supply(6u8, true) == 0.0
+        assert convoy_unit_destroyed_reward(6u8) == 600i64 && convoy_unit_destroyed_reward(7u8) == 300i64
+        assert convoy_zero_one_truck(mut c) && c.hp[1] == 0.0f32 && c.hp[0] == 260.0f32
+        assert !convoy_zero_one_truck(mut c)
+        let rng = ic_core.Rng.new(0)
+        let rolled = convoy_ambush_fallback_zero(mut rng)
+        let rng_check = ic_core.Rng.new(0)
+        assert rolled == (rng_check.next_int(100u64) < 35u64)
+    }
+}
+
+test "traffic states stay independent for several players" {
+    provide { std.sys.SystemFs } {
+        let a = traffic_new(0u8, 0.25)
+        let b = traffic_new(0u8, 0.75)
+        a.convoy_id = 11i64
+        b.convoy_id = 22i64
+        a.unit = 0i32
+        b.unit = 0i32
+        let now: i64 = 500000i64
+        let convoy_a = Convoy.new(11i64, "valemont", "", "a", "b", false)
+        let convoy_b = Convoy.new(22i64, "red_mesa", "", "c", "d", false)
+        convoy_a.kind.push(7u8)
+        convoy_a.hp.push(260.0f32)
+        convoy_b.kind.push(7u8)
+        convoy_b.hp.push(260.0f32)
+        let out_a = traffic_hurt_convoy(mut a, mut convoy_a, 5.0f32, true, 101u64, now)
+        let out_b = traffic_hurt_convoy(mut b, mut convoy_b, 7.0f32, true, 202u64, now)
+        assert a.health == 55.0f32 && b.health == 53.0f32
+        assert convoy_a.hostile_to == 101u64 && convoy_b.hostile_to == 202u64
+        assert a.unit == 0i32 && b.unit == 0i32
+        assert !out_a.removed && !out_b.removed
+        let runner = traffic_new(7u8, 0.9)
+        runner.flee_ticks = TRAFFIC_FLEE_TICKS
+        assert traffic_flee_now(mut runner)
+        assert runner.flee_ticks == 280i32 && runner.horn_cd == 25i32
+        assert traffic_has_flag(runner, TRAFFIC_FLAG_FLEE) && traffic_has_flag(runner, TRAFFIC_FLAG_HORN)
+    }
+}

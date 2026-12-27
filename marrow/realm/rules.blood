@@ -1,0 +1,336 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+@derive(bind.Pack)
+pub struct ReadyEntry {
+    pub kind: str
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    pub alive_sentinel: bool
+    pub due: i64
+}
+
+@derive(Copy, bind.Pack)
+pub struct PlayerUntil {
+    pub player: u64
+    pub until: i64
+}
+
+@derive(bind.Pack)
+pub struct LockedDoor { pub at: Spot3, pub lower: str, pub upper: str }
+
+@derive(bind.Pack)
+pub struct RulesState {
+    pub spared: Vec<PlayerUntil>
+    pub lethal: Vec<PlayerUntil>
+    pub warned: Vec<PlayerUntil>
+    pub arrest_due: Vec<PlayerUntil>
+    pub ready: Vec<ReadyEntry>
+    pub mending: Mending
+    /// Shop doors that are iron for the night, and what they are by day.
+    pub locked: Vec<LockedDoor>
+}
+
+pub fn RulesState.new() -> RulesState {
+    RulesState {
+        spared: [], lethal: [], warned: [], arrest_due: [], ready: [],
+        mending: Mending.new(), locked: [],
+    }
+}
+
+fn player_until_set(list: Vec<PlayerUntil>, player: u64, until: i64) -> Vec<PlayerUntil> {
+    let out: Vec<PlayerUntil> = []
+    let found = false
+    for index in 0..list.len() {
+        if list[index].player == player {
+            if until < 0 {
+                continue
+            }
+            out.push(PlayerUntil { player: player, until: until })
+            found = true
+        } else {
+            out.push(list[index])
+        }
+    }
+    if !found && until >= 0 {
+        out.push(PlayerUntil { player: player, until: until })
+    }
+    out
+}
+
+fn player_until_get(list: Vec<PlayerUntil>, player: u64, now: i64) -> bool {
+    for index in 0..list.len() {
+        if list[index].player == player {
+            return now < list[index].until
+        }
+    }
+    false
+}
+
+fn player_until_remove(list: Vec<PlayerUntil>, player: u64) -> Vec<PlayerUntil> {
+    let out: Vec<PlayerUntil> = []
+    for index in 0..list.len() {
+        if list[index].player != player { out.push(list[index]) }
+    }
+    out
+}
+
+pub fn rules_respawn_wait(tables: Tables) -> i64 {
+    rule_int(tables, "rules_respawn_wait_ticks", 12000)
+}
+
+pub fn rules_rebuild_ticks(tables: Tables) -> i64 {
+    rule_int(tables, "rules_rebuild_ticks", 12000)
+}
+
+pub fn rules_dealer_ticks(tables: Tables) -> i64 {
+    rule_int(tables, "rules_dealer_ticks", 12000)
+}
+
+pub fn rules_protect_ticks(tables: Tables) -> i64 {
+    rule_int(tables, "rules_protect_ticks", 300)
+}
+
+pub fn rules_death_loss(tables: Tables) -> i64 {
+    rule_int(tables, "rules_death_loss", 8)
+}
+
+pub fn rules_lethal_ticks(tables: Tables) -> i64 {
+    rule_int(tables, "rules_lethal_ticks", 6000)
+}
+
+fn ready_slot(realm: Realm, kind: str, x: i64, y: i64, z: i64) -> i64 {
+    for index in 0..realm.rules.ready.len() {
+        let entry = realm.rules.ready[index]
+        if entry.kind == kind && entry.x == x && entry.y == y && entry.z == z {
+            return index.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn Realm.rule_note_alive(mut realm: Realm, kind: str, x: i64, y: i64, z: i64) {
+    let slot = ready_slot(realm, kind, x, y, z)
+    if slot < 0 {
+        if realm.rules.ready.len() < 20000 {
+            realm.rules.ready.push(ReadyEntry {
+                kind: kind.clone(), x: x, y: y, z: z, alive_sentinel: true, due: 0,
+            })
+        }
+    } else if !realm.rules.ready[slot.to_u64()].alive_sentinel {
+        realm.rules.ready[slot.to_u64()].alive_sentinel = true
+        realm.rules.ready[slot.to_u64()].due = 0
+    }
+}
+
+pub fn Realm.rule_note_loss(mut realm: Realm, tables: Tables, kind: str, x: i64, y: i64,
+    z: i64, now: i64) {
+    let slot = ready_slot(realm, kind, x, y, z)
+    if slot < 0 {
+        if realm.rules.ready.len() < 20000 {
+            realm.rules.ready.push(ReadyEntry {
+                kind: kind.clone(), x: x, y: y, z: z, alive_sentinel: false,
+                due: now + rules_respawn_wait(tables),
+            })
+        }
+    } else if realm.rules.ready[slot.to_u64()].alive_sentinel {
+        realm.rules.ready[slot.to_u64()].alive_sentinel = false
+        realm.rules.ready[slot.to_u64()].due = now + rules_respawn_wait(tables)
+    }
+}
+
+pub fn Realm.rule_respawn_ready(mut realm: Realm, tables: Tables, kind: str, x: i64, y: i64,
+    z: i64, now: i64) -> bool {
+    let slot = ready_slot(realm, kind, x, y, z)
+    if slot < 0 { return true }
+    let index = slot.to_u64()
+    if realm.rules.ready[index].alive_sentinel {
+        realm.rules.ready[index].alive_sentinel = false
+        realm.rules.ready[index].due = now + rules_respawn_wait(tables)
+        return false
+    }
+    if now >= realm.rules.ready[index].due {
+        let replaced = realm.rules.ready[index].clone()
+        realm.rules.ready = realm.rules.ready.filter { entry =>
+            !(entry.kind == replaced.kind && entry.x == replaced.x && entry.y == replaced.y
+                && entry.z == replaced.z)
+        }
+        return true
+    }
+    false
+}
+
+pub fn in_spawn_area(px: i64, pz: i64, town_x: i64, town_z: i64) -> bool {
+    px >= town_x - 280 && px <= town_x + 490 && (pz - town_z).abs() <= 250
+}
+
+pub fn Realm.rule_is_spared(realm: Realm, player: u64, now: i64) -> bool {
+    player_until_get(realm.rules.spared, player, now)
+}
+
+/// True once, when a player's protection has run out.
+pub fn Realm.rule_spare_over(mut realm: Realm, player: u64, now: i64) -> bool {
+    if !realm.rules.spared.any({ s => s.player == player && s.until <= now }) { return false }
+    realm.rules.spared = player_until_remove(realm.rules.spared, player)
+    true
+}
+
+pub fn Realm.rule_is_lethal(realm: Realm, player: u64, now: i64) -> bool {
+    player_until_get(realm.rules.lethal, player, now)
+}
+
+@derive(Copy)
+pub struct SpawnGuardState {
+    pub ownerless: bool
+    pub in_spawn: bool
+    pub lethal: bool
+}
+
+pub fn rule_spawn_guard_calm(state: SpawnGuardState) -> bool {
+    state.ownerless && state.in_spawn && !state.lethal
+}
+
+@derive(Copy)
+pub struct GuardAttackState {
+    pub ownerless: bool
+    pub in_spawn: bool
+}
+
+pub fn Realm.rule_guard_attacked(mut realm: Realm, tables: Tables, player: u64,
+    state: GuardAttackState, now: i64) -> bool {
+    realm.rules.spared = player_until_remove(realm.rules.spared, player)
+    if state.ownerless && state.in_spawn {
+        realm.rules.lethal = player_until_set(realm.rules.lethal, player,
+            now + rules_lethal_ticks(tables))
+        return true
+    }
+    false
+}
+
+pub fn Realm.rule_thief_seen(mut realm: Realm, tables: Tables, player: u64, now: i64) -> bool {
+    let last: i64 = -1
+    for index in 0..realm.rules.warned.len() {
+        if realm.rules.warned[index].player == player {
+            last = realm.rules.warned[index].until
+        }
+    }
+    if last >= 0 && now - last < 400 { return false }
+    realm.rules.warned = player_until_set(realm.rules.warned, player, now)
+    realm.rules.arrest_due = player_until_set(realm.rules.arrest_due, player,
+        now + rule_int(tables, "rules_arrest_delay", 100))
+    true
+}
+
+pub fn Realm.rule_arrest_due(mut realm: Realm, player: u64, now: i64) -> bool {
+    let due: i64 = -1
+    for index in 0..realm.rules.arrest_due.len() {
+        if realm.rules.arrest_due[index].player == player {
+            due = realm.rules.arrest_due[index].until
+        }
+    }
+    if due >= 0 && now >= due {
+        realm.rules.arrest_due = player_until_remove(realm.rules.arrest_due, player)
+        return true
+    }
+    false
+}
+
+pub struct RespawnRule {
+    pub protect_ticks: i64
+    pub message: str
+}
+
+pub fn Realm.rule_respawn(mut realm: Realm, tables: Tables, player: u64, now: i64) -> RespawnRule {
+    let ticks = rules_protect_ticks(tables)
+    if ticks > 0 {
+        realm.rules.spared = player_until_set(realm.rules.spared, player, now + ticks)
+        return RespawnRule {
+            protect_ticks: ticks,
+            message: "[Respawn] You are off the radar for ${ticks / 20} seconds. Guards, police and soldiers have forgotten you. Attacking ends it.",
+        }
+    }
+    RespawnRule { protect_ticks: 0, message: "" }
+}
+
+@derive(Copy)
+pub struct DamageState {
+    pub spared: bool
+    pub environment: bool
+    pub by_player: bool
+    pub guard_sentry: bool
+}
+
+pub fn rule_damage_allowed(state: DamageState) -> bool {
+    !state.spared || state.environment || state.by_player || state.guard_sentry
+}
+
+pub fn Realm.rule_attacker_breaks_spare(mut realm: Realm, attacker: u64, victim: u64) -> bool {
+    if attacker == victim { return false }
+    let found = false
+    for index in 0..realm.rules.spared.len() {
+        if realm.rules.spared[index].player == attacker { found = true }
+    }
+    if !found { return false }
+    realm.rules.spared = player_until_remove(realm.rules.spared, attacker)
+    true
+}
+
+pub fn Realm.rule_on_death(mut realm: Realm, player: u64) {
+    realm.rules.lethal = player_until_remove(realm.rules.lethal, player)
+    realm.rules.arrest_due = player_until_remove(realm.rules.arrest_due, player)
+    realm.rules.warned = player_until_remove(realm.rules.warned, player)
+    realm.provokes = realm.provokes.filter { entry => entry.player != player }
+    for i in 0..realm.desert.tempers.len() { if realm.desert.tempers[i].player == player { realm.desert.tempers[i].hostile_until = 0 } }
+}
+
+/// A nation's `who` ("soldiers" or "police") killed the player: their standing sinks, but never so far that they are shot
+/// at sight again. Gives what to tell them.
+pub fn Realm.rule_death_standing(mut realm: Realm, tables: Tables, player: u64, nation: str,
+    who: str, in_spawn: bool, day: i64) -> Option<str> {
+    let loss = rules_death_loss(tables)
+    if loss <= 0 || in_spawn || !nation_exists(tables, nation) { return .None }
+    let _ = realm.add_standing(tables, player, nation, -loss, "you died", day)
+    let floor = hostile_below(tables, nation) + 1
+    let mid = realm.standing(tables, player, nation)
+    if mid < floor {
+        let _ = realm.add_standing(tables, player, nation, floor - mid, "forgiven", day)
+    }
+    .Some("[Standing] ${nation_name(tables, nation)} $who killed you. Your standing with them drops by ${loss}.")
+}
+
+pub fn game_kind_dimensions(tables: Tables, kind: str) -> (i64, i64, i64) {
+    for row in 0..tables.casino_kinds.len() {
+        if tables.casino_kinds.text(row, 0) == kind {
+            return (table_int(tables.casino_kinds, row, 1), table_int(tables.casino_kinds, row, 2),
+                table_int(tables.casino_kinds, row, 3))
+        }
+    }
+    (1, 1, 2)
+}
+
+pub fn game_kind_cell(kind: str, facing: str, local_x: i64, ly: i64, lz: i64, ox: i64, oy: i64,
+    oz: i64) -> (i64, i64, i64) {
+    let dx = if facing == "west" { -lz }
+        else if facing == "north" { -local_x }
+        else if facing == "east" { lz } else { local_x }
+    let dz = if facing == "west" { local_x }
+        else if facing == "north" { -lz }
+        else if facing == "east" { -local_x } else { lz }
+    (ox + dx, oy + ly, oz + dz)
+}
+
+/// Who works at a table and where they stand; nobody at a slot machine.
+pub fn game_staff(tables: Tables, p: GamePlace) -> Option<(str, Spot3)> {
+    let kind = kind_name(p.kind)
+    if kind == "SLOT" { return .None }
+    let (x, y, z) = dealer_spot(tables, kind, p.x, p.y, p.z, p.face)
+    .Some((if kind == "CASHIER" { "cashier" } else { "dealer" }, Spot3 { x: x, y: y, z: z }))
+}
+
+fn dealer_spot(tables: Tables, kind: str, x: i64, y: i64, z: i64, facing: str
+    ) -> (i64, i64, i64) {
+    let dims = game_kind_dimensions(tables, kind)
+    let w = dims.0
+    let local_x = if kind == "CASHIER" { 0 } else { w / 2 }
+    game_kind_cell(kind, facing, local_x, 0, -1, x, y, z)
+}

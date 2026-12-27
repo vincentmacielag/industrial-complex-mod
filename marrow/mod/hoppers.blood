@@ -1,0 +1,630 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hoppers, droppers and crafters of the game against our blocks. Only a block that has one of them beside it is a hatch, and
+// they find a few holes in it: an outlet below for each thing that may be taken, and an inlet for each thing a neighbour
+// holds and we want. One item at a time goes through a hole, and what went is booked before anything of ours moves again.
+
+/// Hatches there may be at once, and holes in each: what the game keeps for us.
+const HATCHES_MOST: u64 = 16384
+const HOLES_MOST: u64 = 128
+/// A hatch is looked at again this often, and what its neighbours hold this often: a hopper moves something every 8 ticks.
+const HATCH_TICKS: u64 = 40
+const FEEDER_TICKS: u64 = 4
+/// Docks and sentries, whose rules cost more, change this often unless something just went in.
+const SLOW_TICKS: u64 = 20
+/// After a refusal of the game a hatch rests.
+const HATCH_REST: u64 = 100
+/// The slow round for hoppers nobody was seen placing: so many blocks are read each tick, and so many things passed by.
+const FIND_READS: u64 = 96
+const FIND_STEPS: u64 = 256
+const HATCH_ROLES: [ic_work.Role; 5] = [.Machine, .Smelter, .Store, .Belt, .Tank]
+/// A crafter lays down a whole stack, and what is left of its ingredients beside it.
+const CRAFTED_STACKS: u32 = 9
+
+const SIDE_NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+const BELOW: u64 = 0
+
+@derive(Copy, Eq)
+pub enum Feeder { None, Hopper, Dropper, Crafter }
+
+/// Which of them a block is, and the side it pushes to.
+@derive(Copy)
+pub struct Spout { what: Feeder, to: u64 }
+
+fn spout_of(state: str) -> Spout {
+    for (what, start, prop) in [(Feeder.Hopper, "minecraft:hopper[", "facing"), (Feeder.Dropper, "minecraft:dropper[", "facing"), (Feeder.Crafter, "minecraft:crafter[", "orientation")] {
+        if !state.starts_with(start) { continue }
+        let way = ic_build.value_of(state, prop)
+        for side in 0..6u64 { if way.starts_with(SIDE_NAMES[side]) { return Spout { what: what, to: side } } }
+    }
+    Spout { what: .None, to: 0 }
+}
+
+/// Something a neighbour holds that we know in every detail; `meta` is what the game calls its marks.
+@derive(Copy)
+pub struct Offer { side: u8, item: ic_work.Stack, meta: u32 }
+
+/// `most` of `item` lie here to be taken, or may come in; closed when it is 0. An inlet without an item takes anything.
+@derive(Copy)
+pub struct HatchHole { side: u8, out: bool, item: ic_work.Stack, meta: u32, most: u32 }
+
+fn HatchHole.is(a: HatchHole, b: HatchHole) -> bool { a.side == b.side && a.out == b.out && a.most == b.most && a.meta == b.meta && a.item.same(b.item) }
+
+/// A hole as the game has it now; `left` is what lies in it, `sure` whether it is as we last showed it.
+@derive(Copy)
+pub struct HoleNow { hole: HatchHole, seq: u64, left: u32, sure: bool }
+
+pub struct Hatch {
+    dim: i32,
+    at: ic_work.Pos,
+    feeders: [Feeder; 6],
+    /// A hopper below pulls.
+    drains: bool,
+    offers: Vec<Offer>,
+    shown: Vec<HoleNow>,
+    /// The feeders of the same thing before this hatch's own and all of them, whether one is a crafter, and the same for the drains.
+    feeds_before: u64,
+    feeds: u64,
+    crafts: bool,
+    drains_before: u64,
+    drains_all: u64,
+    /// Something went through since it was last shown.
+    moved: bool,
+    rests_until: u64,
+}
+
+pub struct Hoppers {
+    hatches: Vec<Hatch>,
+    at: Map<ic_work.CellKey, u64>,
+    /// What each state of a block is, once seen.
+    spouts: Map<u32, Spout>,
+    /// Places beside which something changed.
+    look: Vec<(i32, ic_work.Pos)>,
+    /// Where the slow round is: the kind of thing, its number and its block.
+    role: u64,
+    idx: u64,
+    cell: u64,
+    holes: Vec<HatchHole>,
+    /// Moves from before the mod was loaded may still wait.
+    fresh: bool,
+}
+
+pub fn Hoppers.new() -> Hoppers {
+    Hoppers { hatches: [], at: Map.new(), spouts: Map.new(), look: [], role: 0, idx: 0, cell: 0, holes: [], fresh: true }
+}
+
+fn hatch_key(dim: i32, p: ic_work.Pos) -> ic_work.CellKey { ic_work.CellKey { dim: dim, x: p.x, y: p.y, z: p.z } }
+
+fn step_to(p: ic_work.Pos, side: u64) -> ic_work.Pos { p.offset(SIDE_STEPS[side].0, SIDE_STEPS[side].1, SIDE_STEPS[side].2) }
+
+// ---- what stands behind a hatch ----
+
+@derive(Copy)
+enum Behind { Thing(ic_work.Cell), Dock(u64), Sentry(u64), Dump(u64), Desk(u64) }
+
+fn behind(g: Game, dim: i32, p: ic_work.Pos) -> Option<Behind> {
+    if g.work.cell_at(dim, p) is .Some(c) {
+        for role in HATCH_ROLES { if c.role == role { return .Some(.Thing(c)) } }
+        return .None
+    }
+    if g.work.docks.lookup(hatch_key(dim, p)) is .Some(owner) { return .Some(.Dock(owner)) }
+    if g.combat.posts.at(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()) is .Some(i) { return .Some(.Sentry(i)) }
+    if dim == 0 && g.camp.war.dump(ic_war.Spot { x: p.x, y: p.y, z: p.z }) is .Some(d) { return .Some(.Dump(d)) }
+    if dim == 0 && g.grid.mines.desk_at(p) is .Some(i) { return .Some(.Desk(i)) }
+    .None
+}
+
+/// Where on a belt lands what comes in at this side; nowhere at its front.
+fn belt_start(face: u8, side: u8) -> Option<f64> {
+    let from = SIDE_FACES[side.to_u64()]
+    if from == face { .None } else if from == ic_work.face_opposite(face) { .Some(0.0) } else { .Some(ic_work.FROM_SIDE) }
+}
+
+fn sentry_round(g: Game, i: u64, st: ic_work.Stack) -> ic_fight.Round {
+    if st.grade >= 0 || st.wear > 0 || st.inspected { return .Empty }
+    round_for(g.combat.rules.t, g.combat.posts.all[i].s.kind, ic_host.StackInfo { bits: g.work.t.items.hashes[st.id.to_u64()], count: st.count, meta: 0 })
+}
+
+/// How many of a stack an ammo dump takes: ammunition of any kind, and nothing that is not plain.
+fn dump_room(g: Game, d: u64, st: ic_work.Stack) -> u32 {
+    if !st.same(ic_work.Stack.of(st.id, 1)) || !ic_war.is_supply(g.work.t.items.ids[st.id.to_u64()]) { return 0 }
+    std.num.clamp(ic_war.DUMP_ROOM - g.camp.war.book.dumps[d].total(), 0, st.count.to_i64()).to_u32()
+}
+
+/// How many of `st` may come in at this side now.
+fn hatch_room(g: Game, b: Behind, dim: i32, p: ic_work.Pos, side: u8, st: ic_work.Stack) -> u32 {
+    match b {
+        .Thing(c) => {
+            let start = if c.role == .Belt { belt_start(g.work.belts[c.idx].at.face, side) ?? return 0 } else { 0.0 }
+            g.work.takes(c, st, start)
+        },
+        .Dock(owner) => g.trade.market.dock_room(owner, dock_spot(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), stack_goods(g.work.t, st)).to_u32(),
+        .Sentry(i) => {
+            let round = sentry_round(g, i, st)
+            if round == .Empty { return 0 }
+            let room: u32 = 0
+            for a in g.combat.posts.all[i].s.slots { if a.count == 0 || a.round == round { room += round_pile(round) - a.count.to_u32() } }
+            std.num.min(room, st.count)
+        },
+        .Dump(d) => dump_room(g, d, st),
+        .Desk(i) => if st.same(ic_work.Stack.of(st.id, 1)) { std.num.min(g.grid.mines.rack_room(i, g.work.t.items.ids[st.id.to_u64()]), st.count.to_i64()).to_u32() } else { 0 },
+    }
+}
+
+/// Whether `n` neighbours may each bring one item in the same tick, whatever they bring. Else they take turns.
+fn roomy(w: ic_work.Work, b: Behind, st: ic_work.Stack, n: u32) -> bool {
+    let .Thing(c) = b else { return false }
+    if c.role == .Belt { return false }
+    if c.role == .Tank { return w.tanks[c.idx].amount > 0 && w.takes(c, st.with_count(n), 0.0) >= n }
+    if w.takes(c, st.with_count(n), 0.0) < n { return false }
+    let (pile, free): (u32, u32) = (0, 0)
+    for i in 0..w.slot_count(c) {
+        let room = w.slot_room(c, i, st)
+        let there = w.slot(c, i)
+        if room == 0 { continue }
+        if there.is_empty() { free += 1 } else if there.same(st) && there.count < room { pile += room - there.count }
+    }
+    pile >= n || free >= n
+}
+
+/// Puts `st` in and gives back what has no room at all.
+fn hatch_in(mut g: Game, b: Behind, dim: i32, p: ic_work.Pos, side: u8, st: ic_work.Stack) -> ic_work.Stack needs { marrow.WorldRead, marrow.WorldWrite } {
+    match b {
+        .Thing(c) => {
+            let start = if c.role == .Belt { belt_start(g.work.belts[c.idx].at.face, side) ?? ic_work.FROM_SIDE } else { 0.0 }
+            let rest = g.work.give(c, st, start)
+            if rest.is_empty() { return rest }
+            // It is in our hands now, so a machine keeps it beyond what its job is short of.
+            if c.role == .Machine { return rest.with_count(g.work.machines[c.idx].add_stock(g.work.t, rest)) }
+            if c.role == .Belt {
+                g.work.belts[c.idx].lay(rest, start)
+                return ic_work.Stack.empty()
+            }
+            rest
+        },
+        .Dock(owner) => {
+            let took = g.trade.market.dock_feed(owner, 0, dock_spot(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32()), stack_goods(g.work.t, st), g.trade.market.now)
+            st.with_count(st.count - took.to_u32())
+        },
+        .Sentry(i) => {
+            let round = sentry_round(g, i, st)
+            st.with_count(st.count - g.combat.posts.all[i].s.load(g.combat.rules.t, round, st.count.to_i32(), round_pile(round).to_i32()).to_u32())
+        },
+        .Dump(d) => {
+            let n = dump_room(g, d, st)
+            let item: str = g.work.t.items.ids[st.id.to_u64()].clone()
+            if n > 0 { n = g.camp.war.book.dumps[d].put(item, n.to_i64()).to_u32() }
+            st.with_count(st.count - n)
+        },
+        .Desk(i) => {
+            let h = held_of(g, st)
+            st.with_count(rack_in(mut g, i, h).count)
+        },
+    }
+}
+
+fn hatch_out(mut w: ic_work.Work, c: ic_work.Cell, st: ic_work.Stack) {
+    let left = st.count
+    let (from, to) = w.outlets(c)
+    for i in from..to { if left > 0 && w.on_offer(c, i).same(st) { left -= w.draw(c, i, left).count } }
+}
+
+// ---- booking ----
+
+/// Books what hoppers moved since the last time. Before our own step, a save, a click and a break.
+pub fn Game.hoppers_book(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !g.items_known || !g.hoppers.fresh && g.hoppers.hatches.is_empty() { return }
+    g.hoppers.fresh = false
+    let moves: [ic_host.Moved; 64] = [ic_host.Moved {}; 64]
+    loop {
+        let n = ic_host.holes_moved(mut moves)
+        for m in moves[0..n] { hopper_moved(mut g, m) }
+        if n < ic_host.MOVED_MOST { return }
+    }
+}
+
+fn hopper_moved(mut g: Game, m: ic_host.Moved) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = ic_work.Pos.new(m.x.to_i64(), m.y.to_i64(), m.z.to_i64())
+    let (st, what) = (stack_of(g, m.what), m.what)
+    let side: u8 = 1
+    if g.hoppers.at.lookup(hatch_key(m.dim, p)) is .Some(i) {
+        g.hoppers.hatches[i].moved = true
+        let slot = m.slot.to_u64()
+        if slot < g.hoppers.hatches[i].shown.len() {
+            let was = g.hoppers.hatches[i].shown[slot]
+            side = was.hole.side
+            if !m.into {
+                st = was.hole.item.with_count(m.what.count)
+                what.meta = was.hole.meta
+            }
+            g.hoppers.hatches[i].shown[slot] = HoleNow { seq: m.seq, left: m.left, ..was }
+        }
+    }
+    let there = behind(g, m.dim, p)
+    // A worn tool is no stack of `ic_work`, so the rack gets the thing itself.
+    if there is .Some(.Desk(i)) {
+        if m.into { drop_held(m.dim, m.x, m.y, m.z, rack_in(mut g, i, what)) } else { rack_out(mut g, i, what) }
+        return
+    }
+    if !m.into {
+        if there is .Some(.Thing(c)) { hatch_out(mut g.work, c, st) }
+        return
+    }
+    let rest = m.what
+    if !st.is_empty() && there is .Some(b) { rest = held_of(g, hatch_in(mut g, b, m.dim, p, side, st)) }
+    drop_held(m.dim, m.x, m.y, m.z, rest)
+}
+
+// ---- which blocks are hatches ----
+
+/// A player put something down or took it away: the places around it are looked at in the next tick.
+pub fn Game.hoppers_look(mut g: Game, ev: ic_host.Event) {
+    if ev.player_id == 0 { return }
+    let p = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    g.hoppers.look.push((ev.dim, p))
+    for side in 0..6u64 { g.hoppers.look.push((ev.dim, step_to(p, side))) }
+}
+
+fn spout_at(mut h: Hoppers, dim: i32, p: ic_work.Pos) -> Spout needs { marrow.WorldRead } {
+    let state = ic_host.get_block(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+    if h.spouts.lookup(state) is .Some(s) { return s }
+    let s = spout_of(ic_host.state_name(state))
+    h.spouts.insert(state, s)
+    s
+}
+
+/// Makes the block a hatch, changes it or ends it, by what stands around it now.
+fn hatch_check(mut g: Game, dim: i32, p: ic_work.Pos) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let known = g.hoppers.at.lookup(hatch_key(dim, p))
+    let feeders: [Feeder; 6] = [.None; 6]
+    let (drains, any) = (false, false)
+    if ic_host.is_loaded(dim, p.x.to_i32(), p.z.to_i32()) && behind(g, dim, p) is .Some(b) {
+        for side in 0..6u64 {
+            let s = spout_at(mut g.hoppers, dim, step_to(p, side))
+            // North and south, up and down: a side and its opposite are neighbours in number.
+            if s.what != .None && s.to == side ^ 1 { feeders[side] = s.what }
+            if side == BELOW && s.what == .Hopper && (b is .Thing(_) || b is .Desk(_)) { drains = true }
+            any = any || drains || feeders[side] != .None
+        }
+    }
+    let i: u64 = 0
+    if known is .Some(k) {
+        i = k
+        if !any {
+            hatch_end(mut g, i)
+            return
+        }
+        // Shown once more, it tells whether the game still has it.
+        if g.hoppers.hatches[i].shown.len() > 0 { g.hoppers.hatches[i].shown[0].sure = false }
+        if g.hoppers.hatches[i].feeders == feeders && g.hoppers.hatches[i].drains == drains { return }
+        g.hoppers.hatches[i].feeders = feeders
+        g.hoppers.hatches[i].drains = drains
+    } else {
+        if !any || g.hoppers.hatches.len() >= HATCHES_MOST { return }
+        i = g.hoppers.hatches.len()
+        g.hoppers.at.insert(hatch_key(dim, p), i)
+        g.hoppers.hatches.push(Hatch { dim: dim, at: p, feeders: feeders, drains: drains, offers: [], shown: [], feeds_before: 0, feeds: 0, crafts: false, drains_before: 0, drains_all: 0, moved: true, rests_until: 0 })
+    }
+    g.hoppers.hatches[i].moved = true
+    hatches_count(mut g, dim, whole_at(g, dim, p))
+}
+
+fn hatch_end(mut g: Game, i: u64) needs { marrow.WorldWrite } {
+    let (dim, p) = (g.hoppers.hatches[i].dim, g.hoppers.hatches[i].at)
+    ic_host.holes_close(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32())
+    let whole = whole_at(g, dim, p)
+    let _ = g.hoppers.at.remove(hatch_key(dim, p))
+    let _ = g.hoppers.hatches.swap_remove(i) ?? return
+    if i < g.hoppers.hatches.len() { g.hoppers.at.insert(hatch_key(g.hoppers.hatches[i].dim, g.hoppers.hatches[i].at), i) }
+    hatches_count(mut g, dim, whole)
+}
+
+/// Where the thing stands that this block is a part of.
+fn whole_at(g: Game, dim: i32, p: ic_work.Pos) -> ic_work.Pos { match g.work.cell_at(dim, p) { .Some(c) => g.work.place_of(c).pos, .None => p } }
+
+/// Counts again who feeds and drains one thing: together they must not take more than there is, nor bring more than fits.
+fn hatches_count(mut g: Game, dim: i32, whole: ic_work.Pos) {
+    let (feeds, drains, crafts): (u64, u64, bool) = (0, 0, false)
+    for pass in 0..2 {
+        for i in 0..g.hoppers.hatches.len() {
+            if g.hoppers.hatches[i].dim != dim || whole_at(g, dim, g.hoppers.hatches[i].at) != whole { continue }
+            if pass == 1 {
+                g.hoppers.hatches[i].feeds = feeds
+                g.hoppers.hatches[i].drains_all = drains
+                g.hoppers.hatches[i].crafts = crafts
+                continue
+            }
+            g.hoppers.hatches[i].feeds_before = feeds
+            g.hoppers.hatches[i].drains_before = drains
+            for f in g.hoppers.hatches[i].feeders {
+                if f != .None { feeds += 1 }
+                if f == .Crafter { crafts = true }
+            }
+            if g.hoppers.hatches[i].drains { drains += 1 }
+        }
+    }
+}
+
+/// The slow round: a few blocks of what stands near players each tick. It finds hoppers that a piston, a command or the map
+/// put there, and all of them after a load.
+fn hatches_find(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (reads, steps): (u64, u64) = (0, 0)
+    while reads < FIND_READS && steps < FIND_STEPS {
+        steps += 1
+        if g.hoppers.role >= HATCH_ROLES.len() {
+            for key in g.work.docks.keys_view() { g.hoppers.look.push((key.dim, ic_work.Pos.new(key.x, key.y, key.z))) }
+            for k in 0..g.combat.posts.all.len() {
+                let s = g.combat.posts.all[k].s
+                g.hoppers.look.push((s.dim, ic_work.Pos.new(s.x.to_i64(), s.y.to_i64(), s.z.to_i64())))
+            }
+            for k in 0..g.camp.war.book.dumps.len() {
+                let at = g.camp.war.book.dumps[k].at
+                g.hoppers.look.push((0, ic_work.Pos.new(at.x, at.y, at.z)))
+            }
+            for k in 0..g.grid.mines.plots.len() { g.hoppers.look.push((0, g.grid.mines.t.pads[g.grid.mines.plots[k].pad].desk())) }
+            g.hoppers.look.retain({ l => c.near(l.0, l.1) })
+            g.hoppers.role = 0
+            return
+        }
+        let me = ic_work.Cell { role: HATCH_ROLES[g.hoppers.role], idx: g.hoppers.idx }
+        if me.idx >= g.work.count_of(me.role) {
+            g.hoppers.role += 1
+            g.hoppers.idx = 0
+            g.hoppers.cell = 0
+            continue
+        }
+        let at = g.work.place_of(me)
+        let def = g.work.t.machines[at.kind.to_u64()]
+        let (wide, deep, high) = (def.w.to_u64(), def.d.to_u64(), def.h.to_u64())
+        let n = g.hoppers.cell
+        if n >= wide * deep * high || !c.near(at.dim, at.pos) {
+            g.hoppers.idx += 1
+            g.hoppers.cell = 0
+            continue
+        }
+        g.hoppers.cell += 1
+        let (x, z, y) = (n % wide, n / wide % deep, n / wide / deep)
+        let inside = x > 0 && x + 1 < wide && z > 0 && z + 1 < deep && y > 0 && y + 1 < high
+        let p = ic_work.cell_pos(def, at.pos, at.face, x, y, z)
+        if inside || g.hoppers.at.contains(hatch_key(at.dim, p)) { continue }
+        reads += 6
+        let found = false
+        for side in 0..6u64 { if spout_at(mut g.hoppers, at.dim, step_to(p, side)).what != .None { found = true } }
+        if found { hatch_check(mut g, at.dim, p) }
+    }
+}
+
+// ---- what they are shown ----
+
+/// Reads what the neighbours hold. Only what a store of ours could give back exactly as it is becomes an offer.
+fn hatch_offers(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (dim, at) = (g.hoppers.hatches[i].dim, g.hoppers.hatches[i].at)
+    let desk = behind(g, dim, at) is .Some(.Desk(_))
+    let n: u64 = 0
+    for side in 0..6u64 {
+        let slots: u16 = match g.hoppers.hatches[i].feeders[side] { .Hopper => 5, .Dropper => 9, _ => 0 }
+        let p = step_to(at, side)
+        for s in 0..slots {
+            let h = ic_host.storage_get(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32(), s)
+            let id = g.item_of.lookup(h.bits) ?? 0
+            if h.count == 0 || id == 0 { continue }
+            let seen = false
+            for k in 0..n {
+                let o = g.hoppers.hatches[i].offers[k]
+                if o.side.to_u64() == side && o.item.id == id && o.meta == h.meta { seen = true }
+            }
+            if seen { continue }
+            // The same as last time in this place needs no second look.
+            if n < g.hoppers.hatches[i].offers.len() {
+                let o = g.hoppers.hatches[i].offers[n]
+                if o.side.to_u64() == side && o.item.id == id && o.meta == h.meta {
+                    n += 1
+                    continue
+                }
+            }
+            let one = if h.meta == 0 || desk && g.grid.mines.t.tool(g.trade.name_of(h.bits)) is .Some(_) { ic_work.Stack.of(id, 1) } else { whole_of(g, some_of(h, 1)) }
+            if one.is_empty() { continue }
+            let offer = Offer { side: side.to_u8(), item: one, meta: h.meta }
+            if n < g.hoppers.hatches[i].offers.len() { g.hoppers.hatches[i].offers[n] = offer } else { g.hoppers.hatches[i].offers.push(offer) }
+            n += 1
+        }
+    }
+    g.hoppers.hatches[i].offers.truncate(n)
+}
+
+/// One more stack that a hopper below may take. What is alike shares a hole.
+fn outlet(mut out: Vec<HatchHole>, first: u64, there: ic_work.Stack, meta: u32) {
+    if there.is_empty() { return }
+    let k = first
+    while k < out.len() && !(out[k].item.same(there) && out[k].meta == meta) { k += 1 }
+    if k < out.len() { out[k].most += there.count } else if k < HOLES_MOST { out.push(HatchHole { side: BELOW.to_u8(), out: true, item: there.with_count(1), meta: meta, most: there.count }) }
+}
+
+/// The holes this hatch should have now.
+fn hatch_holes(g: Game, i: u64, b: Behind, turn: u64, mut out: Vec<HatchHole>) needs { marrow.WorldWrite } {
+    let (dim, at, n) = (g.hoppers.hatches[i].dim, g.hoppers.hatches[i].at, g.hoppers.hatches[i].feeds)
+    let mine = g.hoppers.hatches[i].feeds_before
+    for side in 0..6u64 {
+        let what = g.hoppers.hatches[i].feeders[side]
+        if what == .None { continue }
+        let my_turn = n < 2 || turn % n == mine
+        mine += 1
+        if what == .Crafter {
+            if my_turn { crafter_holes(g, b, dim, at, side.to_u8(), mut out) }
+            continue
+        }
+        for o in g.hoppers.hatches[i].offers {
+            if o.side.to_u64() != side { continue }
+            let open = hatch_room(g, b, dim, at, o.side, o.item) > 0 && (my_turn || !g.hoppers.hatches[i].crafts && roomy(g.work, b, o.item, n.to_u32()))
+            out.push(HatchHole { side: o.side, out: false, item: o.item, meta: o.meta, most: if open { 1 } else { 0 } })
+        }
+    }
+    if !g.hoppers.hatches[i].drains { return }
+    let first = out.len()
+    match b {
+        .Thing(c) => {
+            let (from, to) = g.work.outlets(c)
+            for s in from..to { outlet(mut out, first, g.work.on_offer(c, s), 0) }
+        },
+        .Desk(d) => {
+            for t in g.grid.mines.plots[d].tools {
+                let h = tool_stack(t)
+                outlet(mut out, first, ic_work.Stack.of(g.item_of.lookup(h.bits) ?? 0, 1), h.meta)
+            }
+            outlet(mut out, first, ic_work.Stack.of(g.work.t.item(ic_energy.PACK), g.grid.mines.plots[d].packs.to_u32()), 0)
+        },
+        _ => (),
+    }
+    let all = g.hoppers.hatches[i].drains_all
+    let takes_turn = all < 2 || turn % all == g.hoppers.hatches[i].drains_before
+    for k in first..out.len() { out[k].most = if out[k].most.to_u64() >= all || takes_turn { 1 } else { 0 } }
+}
+
+/// What a crafter makes is not known before, so whatever is wanted here gets an inlet of its own.
+fn crafter_holes(g: Game, b: Behind, dim: i32, at: ic_work.Pos, side: u8, mut out: Vec<HatchHole>) {
+    let first = out.len()
+    match b {
+        .Thing(c) => match c.role {
+            .Machine => {
+                let job = g.work.machines[c.idx].job_of(g.work.t)
+                if job == u32.MAX { return }
+                for input in g.work.t.jobs[job.to_u64()].inputs { for id in input.alts { crafter_hole(g, b, dim, at, side, id, first, mut out) } }
+            },
+            .Smelter => for melt in g.work.t.smelts {
+                if melt.kind != g.work.smelters[c.idx].kind { continue }
+                for input in melt.inputs { for id in input.alts { crafter_hole(g, b, dim, at, side, id, first, mut out) } }
+            },
+            .Tank => for kind in 0..3i8 { crafter_hole(g, b, dim, at, side, ic_work.barrel_item(g.work.t, kind), first, mut out) },
+            .Belt => {
+                let most = hatch_room(g, b, dim, at, side, ic_work.Stack.of(1, ic_work.TRAY))
+                if most > 0 { out.push(HatchHole { side: side, out: false, item: ic_work.Stack.empty(), meta: 0, most: most }) }
+            },
+            _ => {
+                let free: u32 = 0
+                for s in 0..g.work.slot_count(c) { if free < CRAFTED_STACKS && g.work.slot(c, s).is_empty() { free += 1 } }
+                for _k in 0..free { out.push(HatchHole { side: side, out: false, item: ic_work.Stack.empty(), meta: 0, most: 64 }) }
+                if free > 0 { return }
+                for s in 0..g.work.slot_count(c) {
+                    let there = g.work.slot(c, s)
+                    if there.same(ic_work.Stack.of(there.id, 1)) { crafter_hole(g, b, dim, at, side, there.id, first, mut out) }
+                }
+            },
+        },
+        .Dock(owner) => for order in g.trade.market.board.contracts {
+            if order.kind == 3 && order.state == 1 && order.winner == owner { crafter_hole(g, b, dim, at, side, g.work.t.item(order.item), first, mut out) }
+        },
+        .Sentry(_) | .Dump(_) => for id in ROUND_ITEMS { crafter_hole(g, b, dim, at, side, g.work.t.item(id), first, mut out) },
+        .Desk(_) => {
+            crafter_hole(g, b, dim, at, side, g.work.t.item(ic_energy.PACK), first, mut out)
+            for t in g.grid.mines.t.tools { crafter_hole(g, b, dim, at, side, g.work.t.item(t.item), first, mut out) }
+        },
+    }
+}
+
+fn crafter_hole(g: Game, b: Behind, dim: i32, at: ic_work.Pos, side: u8, id: u32, first: u64, mut out: Vec<HatchHole>) {
+    if id == 0 || out.len() >= HOLES_MOST { return }
+    for k in first..out.len() { if out[k].item.id == id { return } }
+    let most = hatch_room(g, b, dim, at, side, ic_work.Stack.of(id, 64))
+    if most > 0 { out.push(HatchHole { side: side, out: false, item: ic_work.Stack.of(id, 1), meta: 0, most: most }) }
+}
+
+fn hatch_show(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.clock < g.hoppers.hatches[i].rests_until { return }
+    let (dim, at) = (g.hoppers.hatches[i].dim, g.hoppers.hatches[i].at)
+    let holes = std.mem.take(mut g.hoppers.holes)
+    holes.clear()
+    // Nothing behind it any more closes them all; the hatch itself ends at the next look.
+    if behind(g, dim, at) is .Some(b) {
+        let slow = b is .Dock(_) || b is .Sentry(_)
+        if slow && !g.hoppers.hatches[i].moved && g.clock % SLOW_TICKS != 0 {
+            g.hoppers.holes = holes
+            return
+        }
+        hatch_holes(g, i, b, if slow { g.clock / SLOW_TICKS } else { g.clock }, mut holes)
+    }
+    g.hoppers.hatches[i].moved = false
+    let (x, y, z) = (at.x.to_i32(), at.y.to_i32(), at.z.to_i32())
+    while g.hoppers.hatches[i].shown.len() > holes.len() {
+        let last = g.hoppers.hatches[i].shown.len() - 1
+        ic_host.hole_close(dim, x, y, z, last.to_u16())
+        g.hoppers.hatches[i].shown.truncate(last)
+    }
+    for k in 0..holes.len() {
+        let new = k == g.hoppers.hatches[i].shown.len()
+        let seq: u64 = 0
+        if !new {
+            let was = g.hoppers.hatches[i].shown[k]
+            if was.sure && was.hole.is(holes[k]) && was.left == (if holes[k].out { holes[k].most } else { 0 }) { continue }
+            seq = was.seq
+        }
+        let h = holes[k]
+        let item = if h.item.is_empty() { ic_host.StackInfo {} } else if h.out && h.meta == 0 { held_of(g, h.item) } else { ic_host.StackInfo { bits: g.work.t.items.hashes[h.item.id.to_u64()], count: 1, meta: h.meta } }
+        let now = HoleNow { hole: h, seq: seq, left: if h.out { h.most } else { 0 }, sure: true }
+        match ic_host.hole_show(dim, x, y, z, k.to_u16(), ic_host.Hole { side: h.side, out: h.out, item: item, most: h.most }, seq) {
+            .Shown { seq: s } => now.seq = s,
+            .Other { seq: s } => {
+                now.seq = s
+                now.sure = false
+            },
+            // The chunk was away for a moment: all of them are new again.
+            .Gone => {
+                now.seq = 0
+                now.sure = false
+                for j in 0..g.hoppers.hatches[i].shown.len() {
+                    g.hoppers.hatches[i].shown[j].seq = 0
+                    g.hoppers.hatches[i].shown[j].sure = false
+                }
+            },
+            .Refused => {
+                // Better no hole than one that promises what is no longer there.
+                ic_host.holes_close(dim, x, y, z)
+                g.hoppers.hatches[i].shown.clear()
+                g.hoppers.hatches[i].rests_until = g.clock + HATCH_REST
+                break
+            },
+        }
+        if new { g.hoppers.hatches[i].shown.push(now) } else { g.hoppers.hatches[i].shown[k] = now }
+    }
+    g.hoppers.holes = holes
+}
+
+/// Shows the hoppers what there is now. After everything of ours that moves items.
+pub fn Game.hoppers_show(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } { for i in 0..g.hoppers.hatches.len() { hatch_show(mut g, i) } }
+
+/// A belt that ends at a sentry, an ammo dump, a claim desk or an export dock hands its first tray over, as it does to a store.
+fn belts_feed(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for i in 0..g.work.belts.len() {
+        if (g.clock + i) % 4 != 0 || g.work.belts[i].items.is_empty() || g.work.belts[i].items[0].at < 0.999 { continue }
+        let at = g.work.belts[i].at
+        let way = ic_work.dir_vec(at.face)
+        let ahead = at.pos.offset(way.x, if g.work.belts[i].slope == ic_work.SLOPE_UP { 1 } else { 0 }, way.z)
+        if !c.near(at.dim, at.pos) { continue }
+        let .Some(b) = behind(g, at.dim, ahead) else { continue }
+        if b is .Thing(_) { continue }
+        let rest = hatch_in(mut g, b, at.dim, ahead, 0, g.work.belts[i].items[0].stack)
+        if rest.is_empty() { let _ = g.work.belts[i].items.try_remove(0) } else { g.work.belts[i].items[0].stack = rest }
+    }
+}
+
+/// The end of a tick: who stands beside what, what they hold, and what they are shown.
+fn hoppers_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.hoppers.look.len() > 0 {
+        let look = std.mem.take(mut g.hoppers.look)
+        for (dim, p) in look { hatch_check(mut g, dim, p) }
+        look.clear()
+        g.hoppers.look = look
+    }
+    hatches_find(mut g, c)
+    belts_feed(mut g, c)
+    let i: u64 = 0
+    while i < g.hoppers.hatches.len() {
+        if (g.clock + i) % HATCH_TICKS == 0 {
+            let n = g.hoppers.hatches.len()
+            hatch_check(mut g, g.hoppers.hatches[i].dim, g.hoppers.hatches[i].at)
+            if g.hoppers.hatches.len() < n { continue }
+        }
+        if (g.clock + i) % FEEDER_TICKS == 0 || g.hoppers.hatches[i].moved { hatch_offers(mut g, i) }
+        i += 1
+    }
+    g.hoppers_show()
+}

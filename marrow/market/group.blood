@@ -1,0 +1,161 @@
+namespace ic_market
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Founding a parent company costs this, from the founder's own money.
+pub const GROUP_FEE: i64 = 250000
+
+/// Putting a company under a parent waits here until every other part owner said yes.
+@derive(bind.Pack)
+pub struct GroupAsk { pub company: str, pub parent: str, pub asker: u64, pub yes: Vec<u64> }
+
+/// The parent company this player owns.
+pub fn Market.holding_of(market: Market, player: u64) -> Option<u64> {
+    for at in 0..market.biz.list.len() {
+        if market.biz.list[at].holding && market.biz.list[at].role(player) >= OWNER { return .Some(at) }
+    }
+    .None
+}
+
+/// Nobody may own two parent companies. "" when `target` may become an owner of company `at`.
+pub fn Market.owner_block(market: Market, at: u64, target: u64) -> str {
+    if !market.biz.list[at].holding { return "" }
+    let .Some(other) = market.holding_of(target) else { return "" }
+    if other == at { return "" }
+    let who = market.biz.list[at].member_name(target)
+    "$who already owns the parent company ${market.biz.list[other].name}. One per player."
+}
+
+/// The companies under a parent, oldest first.
+pub fn Market.daughters(market: Market, parent: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for at in 0..market.biz.list.len() { if market.biz.list[at].parent == parent { found.push(at) } }
+    found
+}
+
+pub fn Market.found_group(mut market: Market, player: u64, player_name: str, raw_name: str, color: i64,
+    day: i64) -> str {
+    if market.holding_of(player) is .Some(at) {
+        return "You already own a parent company: ${market.biz.list[at].name}."
+    }
+    let count: u64 = 0
+    for biz in market.biz.list { if !biz.holding && biz.role(player) >= OWNER { count += 1 } }
+    if count < 2 { return "A parent company needs 2 companies that you own. You own $count." }
+    let name = raw_name.trim().clone()
+    let wrong = name_error(market, name, "")
+    if wrong != "" { return wrong }
+    for draft in market.biz.drafts {
+        if eq_ci(draft.name, name) { return "An agreement with that name is already waiting." }
+    }
+    let has = market.personal_balance(player)
+    if has < GROUP_FEE {
+        let fee = ic_core.money(GROUP_FEE)
+        return "Founding a parent company costs $fee from your own money. You have ${ic_core.money(has)}."
+    }
+    market.add_personal(player, -GROUP_FEE, "Founded parent company $name", day)
+    market.biz.sunk += GROUP_FEE
+    let biz = new_biz(mut market, name, color)
+    biz.holding = true
+    biz.members.push(Member { u: player, role: OWNER, name: player_name.clone() })
+    note(mut biz, "D$day  $player_name founded the parent company")
+    market.biz.list.push(biz)
+    ""
+}
+
+/// Everybody besides `player` who owns part of the company.
+priv fn part_owners(biz: Biz, player: u64) -> Vec<Member> {
+    biz.members.filter { member => member.u != player && (member.role >= PARTNER || member.share > 0) }
+}
+
+/// Does this question still wait for the player's answer?
+pub fn Market.asked_group(market: Market, ask: GroupAsk, player: u64) -> bool {
+    if ask.asker == player || ask.yes.contains(player) { return false }
+    let .Some(at) = market.biz_find(ask.company) else { return false }
+    part_owners(market.biz.list[at], 0).filter({ m => m.u == player }).len() > 0
+}
+
+priv fn ask_at(market: Market, company: str) -> Option<u64> {
+    for index in 0..market.group.len() { if market.group[index].company == company { return .Some(index) } }
+    .None
+}
+
+priv fn forget_ask(mut market: Market, company: str) {
+    market.group = market.group.filter { ask => ask.company != company }
+}
+
+pub fn Market.join_group(mut market: Market, player: u64, company: str, day: i64) -> str {
+    let .Some(parent) = market.holding_of(player) else { return "Found a parent company first." }
+    let refusal = "Only an owner of a company can put it under a parent company."
+    let .Some(at) = market.biz_find(company) else { return refusal }
+    let biz = market.biz.list[at]
+    if biz.role(player) < OWNER { return refusal }
+    if biz.holding { return "A parent company cannot be put under another one." }
+    if market.biz_find(biz.parent) is .Some(now) {
+        return "${biz.name} is already under ${market.biz.list[now].name}."
+    }
+    let parent_id = market.biz.list[parent].id.clone()
+    let yes: Vec<u64> = []
+    if ask_at(market, company) is .Some(index) {
+        if market.group[index].parent == parent_id { yes = market.group[index].yes.clone() }
+    }
+    let waiting: Vec<str> = []
+    for member in part_owners(biz, player) { if !yes.contains(member.u) { waiting.push(member.name.clone()) } }
+    if waiting.len() > 0 {
+        let verb = if waiting.len() == 1 { "owns" } else { "own" }
+        let text = "${std.text.join(waiting, " and ")} $verb part of ${biz.name} and must say yes first, "
+        text.push("in their own parent company screen. Then press this again.")
+        forget_ask(mut market, company)
+        market.group.push(GroupAsk { company: company.clone(), parent: parent_id, asker: player, yes: yes })
+        return text
+    }
+    let line = "D$day  ${biz.member_name(player)} put the company under ${market.biz.list[parent].name}"
+    let parent_line = "D$day  ${biz.name} joined the group"
+    market.biz.list[at].parent = parent_id
+    forget_ask(mut market, company)
+    note(mut market.biz.list[at], line)
+    note(mut market.biz.list[parent], parent_line)
+    ""
+}
+
+/// A part owner answers; `shown` is the parent their screen named, so a changed question is not answered.
+pub fn Market.answer_group(mut market: Market, player: u64, company: str, shown: str, yes: bool, day: i64) -> str {
+    let .Some(index) = ask_at(market, company) else { return "That question is no longer open." }
+    let parent = market.group[index].parent.clone()
+    if parent != shown { return "The question has changed. Read it again." }
+    let .Some(over) = market.biz_find(parent) else { return "That question is no longer open." }
+    let .Some(at) = market.biz_find(company) else { return "That question is no longer open." }
+    let biz = market.biz.list[at]
+    if part_owners(biz, 0).filter({ member => member.u == player }).len() == 0 {
+        return "Only an owner or partner of ${biz.name} can answer that."
+    }
+    let word = if yes { "yes" } else { "no" }
+    let line = "D$day  ${biz.member_name(player)} said $word to putting the company under ${market.biz.list[over].name}"
+    if !yes {
+        forget_ask(mut market, company)
+    } else if !market.group[index].yes.contains(player) { market.group[index].yes.push(player) }
+    note(mut market.biz.list[at], line)
+    ""
+}
+
+/// Takes a company out of its group; money, property and goods stay where they are.
+pub fn Market.leave_group(mut market: Market, player: u64, company: str, day: i64) -> str {
+    let gone = "That company is not under a parent company."
+    let .Some(at) = market.biz_find(company) else { return gone }
+    let biz = market.biz.list[at]
+    let .Some(over) = market.biz_find(biz.parent) else { return gone }
+    let parent = market.biz.list[over]
+    if biz.role(player) < OWNER && parent.role(player) < OWNER {
+        return "Only an owner of ${biz.name} or of ${parent.name} can take it out."
+    }
+    let line = "D$day  ${biz.member_name(player)} took the company out of ${parent.name}"
+    let parent_line = "D$day  ${biz.name} left the group"
+    market.biz.list[at].parent = ""
+    forget_ask(mut market, company)
+    note(mut market.biz.list[at], line)
+    note(mut market.biz.list[over], parent_line)
+    ""
+}
+
+/// Daughters of a closed parent go on alone with all they have.
+pub fn Market.group_closed(mut market: Market, id: str) {
+    for biz in mut market.biz.list { if biz.parent == id { biz.parent = "" } }
+    market.group = market.group.filter { ask => ask.company != id && ask.parent != id }
+}

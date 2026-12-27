@@ -1,0 +1,138 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The warehouse of a mine at its ore counter: each account's part as a chest, a page at a time. The goods are the live ones of
+// `ic_energy.Section`, piled up by kind, so a stack may move to another place when something is put in or taken out.
+
+const ITEM_WEAR: str = "minecraft:damage"
+const NO_PART_HERE: str = "Only the company's owners and partners can take from its warehouse."
+
+/// A single thing as the warehouse and the tool rack keep it, `.None` when it could not be given back as it was.
+fn tool_from(g: Game, h: ic_host.StackInfo) -> Option<ic_energy.Tool> needs { marrow.WorldRead } {
+    let (name, data) = (g.trade.name_of(h.bits), ic_host.meta_text(h.meta)?)
+    if name == "" { return .None }
+    .Some(ic_energy.Tool { item: name, worn: (ic_host.item_word(h.meta, ITEM_WEAR) ?? 0).to_i64(), data: data })
+}
+
+fn tool_stack(t: ic_energy.Tool) -> ic_host.StackInfo needs { marrow.WorldWrite } {
+    let meta = ic_host.meta_from(t.data) ?? 0
+    ic_host.StackInfo { bits: item_bits(t.item)[0], count: 1, meta: if t.worn > 0 { ic_host.meta_with(meta, ITEM_WEAR, t.worn.to_i32()) } else { meta } }
+}
+
+/// Parts of this warehouse the player may take from: their own first, then those of their companies.
+fn store_accounts(g: Game, key: u64, mine: u64) -> Vec<str> {
+    let (own, out): (str, Vec<str>) = ("p:$key", [])
+    if g.grid.mines.may_enter(own, mine) { out.push(own.clone()) }
+    for a in g.grid.mines.access { if a.mine == mine && a.account != own && g.trade.rank(a.account, key) >= ic_market.PARTNER { out.push(a.account.clone()) } }
+    out
+}
+
+/// A click on the counter: the player's part, sneaking its next page; without any the offer to buy access.
+fn store_use(mut g: Game, player: u32, at: Option<u64>, v: View) -> Option<View> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(mine) = at else {
+        let _ = ic_host.tell(player, "This counter belongs to no mine or quarry warehouse.")
+        return .None
+    }
+    let key = g.trade.account(player)
+    let mine_of = store_accounts(g, key, mine)
+    if mine_of.is_empty() {
+        if g.grid.mines.access.any({ a => a.mine == mine && g.trade.rank(a.account, key) >= 0 }) {
+            let _ = ic_host.tell(player, NO_PART_HERE)
+            return .None
+        }
+        return .Some(View { id: mine.to_i64() + 1, ..v })
+    }
+    let s = g.grid.mines.section(mine_of[0], mine)
+    let page = (g.grid.shelf.lookup(player) ?? 0) + if ic_host.is_sneaking(player) { 1 } else { 0 }
+    page = page % g.grid.mines.shelves(s).to_u32()
+    g.grid.shelf.insert(player, page)
+    .Some(View { kind: STORE, id: s.to_i64(), tab: page, ..v })
+}
+
+fn at_store(g: Game, player: u32, mine: u64) -> bool needs { marrow.WorldRead } {
+    let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return false }
+    dim == 0 && store_near(g, mine, (whole(x), whole(z)))
+}
+
+/// From the page of a plot.
+fn store_open(mut g: Game, player: u32, account: str, mine: u64) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !at_store(g, player, mine) { return "Go to ${g.grid.mines.t.mines[mine].name} to open its warehouse." }
+    if g.trade.rank(account, g.trade.account(player)) < ic_market.PARTNER { return NO_PART_HERE }
+    let s = g.grid.mines.section(account, mine)
+    g.go(player, View { area: .Energy, kind: STORE, id: s.to_i64(), anchored: false })
+    ""
+}
+
+/// The part this screen shows, as long as the player may take from it and is there.
+fn store_seen(g: Game, player: u32, v: View) -> Option<u64> needs { marrow.WorldRead } {
+    if v.kind != STORE || v.id < 0 || v.id.to_u64() >= g.grid.mines.sections.len() { return .None }
+    let s = v.id.to_u64()
+    let key = g.trade.accounts.lookup(player)?
+    if g.trade.rank(g.grid.mines.sections[s].account, key) < ic_market.PARTNER || !at_store(g, player, g.grid.mines.sections[s].mine) { return .None }
+    .Some(s)
+}
+
+fn store_place(g: Game, s: u64, v: View, slot: u64) -> i64 { v.tab.to_i64() % g.grid.mines.shelves(s) * ic_energy.SHELF + slot.to_i64() }
+
+fn store_slots(v: View) -> u64 { if v.kind == STORE { ic_energy.SHELF.to_u64() } else { 0 } }
+
+fn store_get(g: Game, player: u32, v: View, slot: u64) -> ic_host.StackInfo needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(s) = store_seen(g, player, v) else { return ic_host.StackInfo {} }
+    let (count, one) = g.grid.mines.sections[s].stack(store_place(g, s, v, slot))
+    if count == 0 { ic_host.StackInfo {} } else { ic_host.StackInfo { count: count.to_u32(), ..tool_stack(one) } }
+}
+
+/// How many of it lie in one place of a chest, 0 for something we do not know.
+fn store_pile(g: Game, h: ic_host.StackInfo) -> u32 { match g.trade.by_bits.lookup(h.bits) { .Some(n) => g.trade.piles[n], .None => 0 } }
+
+fn store_set(mut g: Game, player: u32, v: View, slot: u64, h: ic_host.StackInfo) needs { marrow.WorldRead } {
+    let .Some(s) = store_seen(g, player, v) else { return }
+    let at = store_place(g, s, v, slot)
+    let one = if h.count == 0 { ic_energy.Tool { item: "", worn: 0 } } else { tool_from(g, h) ?? return }
+    g.grid.mines.sections[s].lay(at, h.count.to_i64(), one, store_pile(g, h) == 1)
+}
+
+/// Things that pile up are kept by kind and number, so those with something written on them stay out.
+fn store_room(g: Game, player: u32, v: View, h: ic_host.StackInfo) -> u32 needs { marrow.WorldRead } {
+    if store_seen(g, player, v) is .None { return 0 }
+    let .Some(one) = tool_from(g, h) else { return 0 }
+    let most = store_pile(g, h)
+    if most == 1 || h.meta == 0 && most.to_i64() == ic_energy.pile(one.item) { most } else { 0 }
+}
+
+fn store_page(g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let s = store_seen(g, player, v)?
+    let (mine, pages) = (g.grid.mines.sections[s].mine, g.grid.mines.shelves(s))
+    let p = ic_ui.Page.new("${g.grid.mines.t.mines[mine].name} warehouse ${v.tab.to_i64() % pages + 1}/$pages")
+    let stacks: Vec<ic_ui.Stack> = []
+    for slot in 0..store_slots(v) { stacks.push(look_of(g, store_get(g, player, v, slot))) }
+    p.grid("", 0, 9, move stacks)
+    p.widgets.push(.Split { shares: [50, 50] })
+    p.button(ic_energy.STORE_TURN, -1, 0, "Page before")
+    p.widgets.push(.Next)
+    p.button(ic_energy.STORE_TURN, 1, 0, "Next page")
+    p.widgets.push(.End)
+    let all = store_accounts(g, g.trade.accounts.lookup(player) ?? 0, mine)
+    for n in 0..all.len() {
+        if all[n] == g.grid.mines.sections[s].account { continue }
+        p.button(ic_energy.STORE_OTHER, n.to_i64(), 0, if g.trade.company(all[n]) is .Some(at) { "The section of ${g.trade.market.biz.list[at].name}" } else { "Your own section" })
+    }
+    p.widgets.push(.Inventory)
+    .Some(p)
+}
+
+fn store_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(s) = store_seen(g, player, v) else { return "" }
+    let mine = g.grid.mines.sections[s].mine
+    if act.verb == ic_energy.STORE_TURN {
+        let pages = g.grid.mines.shelves(s)
+        let page = ((v.tab.to_i64() % pages + if act.a > 0 { 1 } else { pages - 1 }) % pages).to_u32()
+        g.grid.shelf.insert(player, page)
+        g.turn(player, View { tab: page, ..v })
+    } else if act.verb == ic_energy.STORE_OTHER && act.a >= 0 {
+        let all = store_accounts(g, g.trade.account(player), mine)
+        if act.a.to_u64() >= all.len() { return "" }
+        let other = g.grid.mines.section(all[act.a.to_u64()], mine)
+        g.turn(player, View { id: other.to_i64(), tab: 0, ..v })
+    }
+    ""
+}

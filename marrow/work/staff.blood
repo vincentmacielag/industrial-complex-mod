@@ -1,0 +1,1100 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Hired staff of a player or a company: wages, what they may spend, what runs while everybody is away, and
+// the manager, who buys the material open orders lack. Money goes through `spend` and `book`.
+
+pub const RUNS_IT: u8 = 0
+/// Drives loads of the hauling board; the refinery has a driver of its own.
+const ROAD_DRIVER: u8 = 1
+pub const COURIER: u8 = 2
+/// What a courier is out for: nothing, stolen goods to a fence, guns to a buyer.
+pub const RUN_FREE: u8 = 0
+pub const RUN_FENCE: u8 = 1
+pub const RUN_GUNS: u8 = 2
+const RUN_TEXT: [str; 3] = ["here, free to go", "out selling goods", "out with your guns"]
+const TECHNICIAN: u8 = 3
+pub const LAUNCH_DIRECTOR: u8 = 4
+pub const FLIGHT_CONTROLLER: u8 = 5
+pub const PAD_CREW: u8 = 6
+/// Fuel for one load as a part of its pay, in percent. It does not come back.
+const FUEL_PERCENT: i64 = 15
+/// Ticks from buying to the goods being in a store.
+const LEAD: i64 = 2400
+/// How often each account's staff do something.
+pub const STAFF_ROUND: i64 = 200
+const SHIFT: i64 = 1200
+const KEEP_BOUGHT: u64 = 20
+const KEEP_LOG: u64 = 10
+/// A price asked for is good for a minute.
+const QUOTE_TICKS: i64 = 1200
+const BUDGETS: [i64; 11] = [0, 1000, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 2500000]
+const HE_ORDERS: str = "Your manager orders what the shops sell."
+const NOT_BOSS: str = "Only the owner or a partner can do that."
+const FIRST_NAMES: [str; 16] = ["Ada", "Bruno", "Carmen", "Dmitri", "Elena", "Femi", "Greta", "Hugo", "Ines", "Jonas", "Kira", "Luca", "Mara", "Nils", "Otto", "Priya"]
+
+/// `away` marks those who are paid for work without their boss.
+struct Seat { title: str, wage: i64, most: u64, away: bool }
+
+const SEATS: [Seat; 7] = [
+    Seat { title: "Manager", wage: 600, most: 1, away: true },
+    Seat { title: "Driver", wage: 600, most: 4, away: true },
+    Seat { title: "Courier", wage: 350, most: 2, away: false },
+    Seat { title: "Data Center Technician", wage: 350, most: 2, away: true },
+    Seat { title: "Launch Director", wage: 600, most: 1, away: false },
+    Seat { title: "Flight Controller", wage: 600, most: 1, away: false },
+    Seat { title: "Pad Crew", wage: 350, most: 2, away: false },
+]
+/// In the order of the page.
+const HIRED_HERE: [u8; 7] = [RUNS_IT, ROAD_DRIVER, COURIER, TECHNICIAN, LAUNCH_DIRECTOR, FLIGHT_CONTROLLER, PAD_CREW]
+
+@derive(bind.Pack)
+pub struct Hire {
+    pub id: u32, pub role: u8, pub name: str, pub last_day: i64, pub owed: i64 = 0, pub warned: i64 = 0,
+    /// What a courier is out for, one of RUN_*. Only `courier_go` and `courier_home` change it.
+    pub run: u8 = RUN_FREE
+}
+
+@derive(bind.Pack)
+pub struct Bought { pub item: str, pub shop: str, pub count: i64, pub order: u32, pub price: i64, pub arrive: i64 }
+
+/// Paid for and not yet in a store. It stays here until it is in: a full or a broken store loses nothing.
+@derive(bind.Pack)
+pub struct Parcel {
+    pub account: str, pub owner: u64, pub item: str, pub count: i64, pub arrive: i64, pub dim: i32, pub pos: Pos,
+    pub told: bool = false, pub retry: i64 = 0
+}
+
+/// A contract somebody took for an account; `own` when a player did it, not the manager.
+@derive(bind.Pack)
+pub struct Contracted { pub contract: u64, pub account: str, pub own: bool }
+
+@derive(Copy, bind.Pack)
+pub struct Asked { pub who: u64, pub order: u32, pub price: i64, pub until: i64 }
+
+/// A load a hired driver is out with: `left` ticks of driving, then the pay and the deposit come in. It ends well even when
+/// the driver was let go. `owner` gets the deposit when the company is no more.
+@derive(bind.Pack)
+pub struct Drive { pub hire: u32, pub what: str, pub load: u64, pub truck: u32, pub owner: u64, pub pay: i64, pub deposit: i64, pub left: i64 }
+
+@derive(bind.Pack)
+pub struct Crew {
+    pub account: str,
+    pub staff: Vec<Hire> = [],
+    pub drives: Vec<Drive> = [],
+    /// Why a driver here has no load, "" when nothing is in the way.
+    pub parked: str = "",
+    pub auto: bool = true,
+    /// What the staff may spend a day, and what the manager may spend on supplies besides.
+    pub limit: i64 = 25000,
+    pub budget: i64 = 25000,
+    pub reserve: i64 = 0,
+    pub day: i64 = -1,
+    pub spent: i64 = 0,
+    pub supplied: i64 = 0,
+    pub short_day: i64 = -1,
+    pub log: Vec<str> = [],
+    pub bought: Vec<Bought> = [],
+    /// While everybody is away: the share of the time they work, wages run up in dollar-ticks, and what the next login is told.
+    pub rate: f64 = 0.0,
+    pub waiting: bool = false,
+    pub accrued: i64 = 0,
+    pub ticks: i64 = 0,
+    pub total: i64 = 0,
+    pub earned: i64 = 0,
+    pub wages: i64 = 0,
+    pub net: i64 = 0,
+    pub new_day: i64 = -1,
+    pub new_wage: i64 = 0,
+    pub why: Vec<str> = []
+}
+
+/// A won contract whose clock stood still while its winner was away; `eased` once it was given its extra minutes.
+@derive(Copy, bind.Pack)
+pub struct Waited { pub who: u64, pub contract: u64, pub now: bool = true, pub eased: bool = false }
+
+@derive(bind.Pack)
+pub struct Office {
+    pub crews: Vec<Crew> = [], pub hired: u32 = 0, pub parcels: Vec<Parcel> = [], pub taken: Vec<Contracted> = [],
+    pub asked: Vec<Asked> = [], pub waited: Vec<Waited> = [], pub floors: Vec<Floor> = []
+}
+
+/// What the cheapest shop within reach asks for some pieces; 0 when none sells it, and `shop` says why.
+pub struct Priced { pub price: i64, pub shop: str }
+
+/// One account's turn. `boss` is its owner or a partner who is here, 0 for nobody; `day_left` the rest of the day in ticks.
+@derive(Copy)
+pub struct Turn {
+    pub day: i64, pub day_left: i64, pub boss: u64, pub rate: f64,
+    /// List prices of what a technician uses: a power supply and a service kit.
+    pub parts: [i64; 2]
+}
+
+// ---- hiring ----
+
+pub fn Work.crew_at(w: Work, account: str) -> Option<u64> {
+    for i in 0..w.office.crews.len() { if w.office.crews[i].account == account { return .Some(i) } }
+    .None
+}
+
+pub fn Work.crew_of(mut w: Work, account: str) -> u64 {
+    if w.crew_at(account) is .Some(i) { return i }
+    w.office.crews.push(Crew { account: account.clone() })
+    w.office.crews.len() - 1
+}
+
+/// What a company that closes had here goes to its heir's account. An oil plot keeps it from closing.
+pub fn Work.company_passes(mut w: Work, from: str, to: str) {
+    w.hosting_passes(from, to)
+    for o in mut w.orders { if o.account == from { o.account = to.clone() } }
+    for p in mut w.office.parcels { if p.account == from { p.account = to.clone() } }
+    for c in mut w.office.taken { if c.account == from { c.account = to.clone() } }
+    for b in mut w.booked { if b.who == from { b.who = to.clone() } }
+    for a in mut w.accts { if a.owner == from { a.owner = to.clone() } }
+    for l in mut w.claims { if l.owner == from { l.owner = l.holder.clone() } }
+    let _ = w.balances.remove(from)
+    let _ = w.oil.sold.remove(from)
+    let .Some(i) = w.crew_at(from) else { return }
+    if w.crew_at(to) is .Some(own) {
+        // Two staffs become one, which keeps the limits and the log of the heir's.
+        for h in w.office.crews[i].staff.clone() { w.office.crews[own].staff.push(h.clone()) }
+        w.office.crews[own].accrued += w.office.crews[i].accrued
+        w.office.crews.retain { c => c.account != from }
+    } else { w.office.crews[i].account = to.clone() }
+}
+
+fn Crew.has(c: Crew, role: u8) -> u64 {
+    let n: u64 = 0
+    for h in c.staff { if h.role == role { n += 1 } }
+    n
+}
+
+fn Crew.day_wages(c: Crew, away: bool) -> i64 {
+    let sum: i64 = 0
+    for h in c.staff { if !away || SEATS[h.role.to_u64()].away { sum += SEATS[h.role.to_u64()].wage } }
+    sum
+}
+
+pub fn Crew.note(mut c: Crew, line: str) {
+    c.log.push(line.clone())
+    if c.log.len() > KEEP_LOG { c.log = c.log.slice(1, c.log.len()) }
+}
+
+/// Is one of its shifts on while everybody is away? 0.5 is every other one.
+fn Crew.turn(c: Crew, now: i64) -> bool {
+    let n = (now / SHIFT).to_f64()
+    std.f64.ceil((n + 1.0) * c.rate - 0.000000001) > std.f64.ceil(n * c.rate - 0.000000001)
+}
+
+/// Does somebody run the account's business while all of its people are away?
+pub fn Work.on_shift(w: Work, account: str) -> bool {
+    let i = w.crew_at(account) ?? return false
+    let c = w.office.crews[i]
+    c.has(RUNS_IT) > 0 && !c.waiting && c.turn(w.time)
+}
+
+fn Work.hire_staff(mut w: Work, i: u64, role: u8, day: i64) -> str {
+    let seat = SEATS[role.to_u64()]
+    let account = w.office.crews[i].account.clone()
+    if w.office.crews[i].has(role) >= seat.most { return "You already have ${seat.most} of this job, which is the most." }
+    if !w.spend(account, seat.wage, "First day's wage: ${seat.title}") { return "You need ${ic_core.money(seat.wage)} for the first day's wage." }
+    w.office.hired += 1
+    let id = w.office.hired
+    w.office.crews[i].staff.push(Hire { id: id, role: role, name: FIRST_NAMES[id.to_u64() % FIRST_NAMES.len()].clone(), last_day: day })
+    "${seat.title} hired. ${ic_core.money(seat.wage)} per game day."
+}
+
+fn Work.let_go_staff(mut w: Work, i: u64, role: u8) -> str {
+    let k = w.office.crews[i].staff.len()
+    while k > 0 {
+        k -= 1
+        if w.office.crews[i].staff[k].role == role {
+            let _ = w.office.crews[i].staff.try_remove(k)
+            return "${SEATS[role.to_u64()].title} let go."
+        }
+    }
+    "Nobody has that job."
+}
+
+/// Buys something for the staff's own work, within the day's limit.
+fn Work.staff_buys(mut w: Work, i: u64, amount: i64, why: str) -> bool {
+    let account = w.office.crews[i].account.clone()
+    if amount < 0 || amount > w.limit_left(i) || !w.spend(account, amount, "Staff: ${why}") { return false }
+    w.staff_spent(i, amount, why)
+    true
+}
+
+/// What is left of the limit the staff may spend today.
+pub fn Work.limit_left(w: Work, i: u64) -> i64 { std.num.max(0, w.office.crews[i].limit - w.office.crews[i].spent) }
+
+/// Counts money that was already taken from the account against that limit.
+pub fn Work.staff_spent(mut w: Work, i: u64, amount: i64, why: str) {
+    w.office.crews[i].spent += amount
+    w.office.crews[i].note("Spent ${ic_core.money(amount)}: ${why}")
+}
+
+// For areas whose hired people do their work there, such as a launch crew.
+
+pub fn Work.staff_count(w: Work, account: str, role: u8) -> i64 {
+    let i = w.crew_at(account) ?? return 0
+    w.office.crews[i].has(role).to_i64()
+}
+
+/// Everybody hired for a job: the number and the name of each.
+pub fn Work.staff_of(w: Work, account: str, role: u8) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    let i = w.crew_at(account) ?? return out
+    for h in w.office.crews[i].staff { if h.role == role { out.push((h.id, h.name.clone())) } }
+    out
+}
+
+// A courier does one thing at a time. Whoever sends one asks and says so here, and keeps the trip itself.
+
+/// What a courier is out for, `.None` once they were let go or have left.
+pub fn Work.courier_run(w: Work, hire: u32) -> Option<u8> {
+    for c in w.office.crews { for h in c.staff { if h.id == hire && h.role == COURIER { return .Some(h.run) } } }
+    .None
+}
+
+/// Sends a free courier off. False, and nothing changes, when they are out already or not hired any more.
+pub fn Work.courier_go(mut w: Work, hire: u32, run: u8) -> bool {
+    if w.courier_run(hire) != .Some(RUN_FREE) { return false }
+    w.set_run(hire, run)
+    true
+}
+
+/// The courier is back from `run`. Whatever else they are out for by now goes on.
+pub fn Work.courier_home(mut w: Work, hire: u32, run: u8) { if w.courier_run(hire) == .Some(run) { w.set_run(hire, RUN_FREE) } }
+
+fn Work.set_run(mut w: Work, hire: u32, run: u8) {
+    for i in 0..w.office.crews.len() { for k in 0..w.office.crews[i].staff.len() { if w.office.crews[i].staff[k].id == hire { w.office.crews[i].staff[k].run = run } } }
+}
+
+// ---- drivers ----
+
+/// A hired driver without a load: the number and the name.
+pub fn Work.idle_driver(w: Work, i: u64) -> Option<(u32, str)> {
+    for h in w.office.crews[i].staff {
+        if h.role != ROAD_DRIVER { continue }
+        let out = false
+        for d in w.office.crews[i].drives { if d.hire == h.id { out = true } }
+        if !out { return .Some((h.id, h.name.clone())) }
+    }
+    .None
+}
+
+/// What setting out with a load of this pay takes from the account: the deposit and the fuel.
+pub fn drive_cost(pay: i64, deposit: i64) -> i64 { deposit + pay * FUEL_PERCENT / 100 }
+
+/// A driver sets out. False, and nothing changes, when the staff may not spend that much today or the account has not got it.
+pub fn Work.drive_out(mut w: Work, i: u64, name: str, move d: Drive) -> bool {
+    let account = w.office.crews[i].account.clone()
+    let sum = drive_cost(d.pay, d.deposit)
+    if sum > w.staff_room(account) || !w.spend(account, d.deposit, "Haul deposit, load #${d.load}") { return false }
+    let _ = w.spend(account, sum - d.deposit, "Haul fuel, load #${d.load}")
+    w.office.crews[i].spent += sum
+    w.office.crews[i].note("Driver ${name} took a load, pays ${ic_core.money(d.pay)}")
+    w.office.crews[i].drives.push(move d)
+    true
+}
+
+/// A round of driving. A load that is there pays once: it is off the list before the money moves.
+fn Work.drive_on(mut w: Work, i: u64) {
+    if w.office.crews[i].drives.len() == 0 { return }
+    let account = w.office.crews[i].account.clone()
+    for d in std.mem.take(mut w.office.crews[i].drives) {
+        let on = d.clone()
+        on.left -= STAFF_ROUND
+        if on.left > 0 {
+            w.office.crews[i].drives.push(on)
+            continue
+        }
+        w.book(account, d.deposit, "Haul deposit back, load #${d.load}")
+        w.book(account, d.pay, "Haul pay, load #${d.load}")
+        w.office.crews[i].note("${d.what}: paid ${ic_core.money(d.pay)}")
+    }
+}
+
+fn Crew.drivers_text(c: Crew, mut p: ic_ui.Page) {
+    for d in c.drives { p.text("${d.what}: pays ${ic_core.money(d.pay)}, about ${d.left / 1200 + 1} min of driving left.", .Plain) }
+    let idle = c.has(ROAD_DRIVER) > c.drives.len()
+    if c.has(ROAD_DRIVER) == 0 { p.text("Takes the best paid loads of the Hauling app by himself, in a truck of your shipping company. Without one you can haul a load yourself.", .Muted) }
+    else if !c.auto { p.text("Automatic is off, so your drivers take nothing.", .Muted) }
+    else if idle { p.text(if c.parked == "" { "A free driver takes the next good offer by himself." } else { c.parked }, if c.parked == "" { .Muted } else { .Warn }) }
+}
+
+/// Is the account's Automatic switch on?
+pub fn Work.staff_works(w: Work, account: str) -> bool {
+    let i = w.crew_at(account) ?? return false
+    w.office.crews[i].auto
+}
+
+/// What the staff can still spend today: the limit, and no more than the account has.
+pub fn Work.staff_room(w: Work, account: str) -> i64 {
+    let i = w.crew_at(account) ?? return 0
+    std.num.max(0, std.num.min(w.limit_left(i), w.balances.lookup_str(account) ?? 0))
+}
+
+pub fn Work.staff_pays(mut w: Work, account: str, amount: i64, why: str) -> bool {
+    let i = w.crew_at(account) ?? return false
+    w.staff_buys(i, amount, why)
+}
+
+/// A contract was paid: a manager who took it gets a tenth.
+pub fn Work.contract_paid(mut w: Work, contract: u64, pay: i64) {
+    for k in 0..w.office.taken.len() {
+        let d = w.office.taken[k].clone()
+        if d.contract != contract { continue }
+        let _ = w.office.taken.try_remove(k)
+        if !d.own { w.manager_part(d.account, pay / 10, "Manager's part of order #${contract}") }
+        return
+    }
+}
+
+/// The manager's part of something they brought in, and never more than the account has. Nobody takes it once he was let go.
+pub fn Work.manager_part(mut w: Work, account: str, part: i64, why: str) {
+    if w.staff_count(account, RUNS_IT) == 0 { return }
+    let share = std.num.min(part, w.balances.lookup_str(account) ?? 0)
+    if share <= 0 { return }
+    w.book(account, -share, why)
+    if w.crew_at(account) is .Some(i) { w.office.crews[i].note("${why}: ${ic_core.money(share)}") }
+}
+
+/// The account a contract was taken for, empty for the person's own.
+pub fn Work.contract_account(w: Work, contract: u64) -> str {
+    for d in w.office.taken { if d.contract == contract { return d.account.clone() } }
+    ""
+}
+
+pub fn Work.contract_taken(mut w: Work, contract: u64, account: str, own: bool) {
+    for d in w.office.taken { if d.contract == contract { return } }
+    w.office.taken.push(Contracted { contract: contract, account: account.clone(), own: own })
+}
+
+/// How many contracts the account's manager has in hand.
+pub fn Work.managed(w: Work, account: str) -> u64 {
+    let n: u64 = 0
+    for d in w.office.taken { if d.account == account && !d.own { n += 1 } }
+    n
+}
+
+/// Has the owner a robot that works on orders, and a crate it can fill?
+pub fn Work.robots_ready(w: Work, who: u64) -> bool {
+    let any = false
+    for b in w.bots { if !b.packed && b.mode == MODE_TEND && !b.keeps_part && w.same_side(b.owner, who) { any = true } }
+    if !any { return false }
+    for x in w.containers { if w.t.machines[x.at.kind.to_u64()].kind == "CRATE" && w.may_use(who, x.at.dim, x.at.pos) { return true } }
+    false
+}
+
+/// Has the owner a machine that makes it?
+pub fn Work.has_maker(w: Work, who: u64, item: u32) -> bool {
+    if !orderable(w.t, item) { return false }
+    for m in w.machines { for j in w.t.makers[item.to_u64()] { if runs(w.t, m.kind, j) && w.may_use(who, m.dim, m.pos) { return true } } }
+    false
+}
+
+/// The machines that make it, in words, or "".
+pub fn makers_text(t: Tables, item: u32) -> str { if orderable(t, item) { machine_for(t, t.makers[item.to_u64()][0]) } else { "" } }
+
+// ---- a round ----
+
+/// One account's turn. True when its manager may take new work now.
+pub fn Work.staff_round(mut w: Work, i: u64, r: Turn, offer: (u64, Tables, u32, i64) -> Priced) -> bool {
+    if w.office.crews[i].staff.len() == 0 {
+        if r.boss != 0 { w.drive_on(i) }
+        return false
+    }
+    if w.office.crews[i].day != r.day {
+        w.office.crews[i].day = r.day
+        w.office.crews[i].spent = 0
+        w.office.crews[i].supplied = 0
+    }
+    w.office.crews[i].rate = r.rate
+    if r.boss == 0 {
+        if !w.book_away(i, r) || !w.office.crews[i].turn(w.time) { return false }
+    } else {
+        w.office.crews[i].waiting = false
+        w.come_home(i, r)
+        w.pay_wages(i, r)
+    }
+    w.drive_on(i)
+    if !w.office.crews[i].auto { return false }
+    w.buy_supplies(i, r, offer)
+    if w.office.crews[i].has(TECHNICIAN) > 0 && w.mend_server(i, r.parts) { return false }
+    w.office.crews[i].has(RUNS_IT) > 0
+}
+
+/// Wages for each day with the boss here. Unpaid once is a warning, twice and they leave.
+fn Work.pay_wages(mut w: Work, i: u64, r: Turn) {
+    let account = w.office.crews[i].account.clone()
+    let left: Vec<Hire> = []
+    for h in w.office.crews[i].staff.clone() {
+        let x = h.clone()
+        if x.last_day != r.day {
+            let title = SEATS[x.role.to_u64()].title.clone()
+            x.last_day = r.day
+            x.owed += 1
+            if w.spend(account, x.owed * SEATS[x.role.to_u64()].wage, "Wages: ${x.name}, ${title}") {
+                x.owed = 0
+                x.warned = 0
+            } else if x.warned == 0 {
+                x.warned = x.owed
+                w.tell(r.boss, "[Staff] ${x.name} (${title}) was not paid. One more unpaid day and they leave.")
+            } else {
+                w.office.crews[i].note("${x.name} (${title}) left: wages not paid.")
+                w.tell(r.boss, "[Staff] ${x.name} (${title}) left because the wages were not paid.")
+                continue
+            }
+        }
+        left.push(x)
+    }
+    w.office.crews[i].staff = left
+}
+
+fn Crew.stopped(mut c: Crew, why: str) { if c.why.len() < 4 && !c.why.contains(why) { c.why.push(why.clone()) } }
+
+/// Books a round without anybody: wages follow the speed, at double. True when the staff are at work.
+fn Work.book_away(mut w: Work, i: u64, r: Turn) -> bool {
+    w.office.crews[i].total += STAFF_ROUND
+    if w.office.crews[i].has(RUNS_IT) == 0 {
+        w.office.crews[i].stopped("you have no Manager, so your staff did not work")
+        return false
+    }
+    let more = std.f64.floor((w.office.crews[i].day_wages(true) * STAFF_ROUND).to_f64() * r.rate * AWAY_WAGES.to_f64() + 0.5).to_i64()
+    if w.office.crews[i].ticks >= GAME_DAY { w.settle_wages(i) }
+    // Never work that could not be paid for.
+    let has = w.balances.lookup_str(w.office.crews[i].account) ?? 0
+    w.office.crews[i].waiting = has < (w.office.crews[i].accrued + more) / GAME_DAY
+    if w.office.crews[i].waiting {
+        w.office.crews[i].stopped("the account could not pay the wages, so the staff waited")
+        return false
+    }
+    w.office.crews[i].accrued += more
+    w.office.crews[i].ticks += STAFF_ROUND
+    // A day that begins while away is paid by the line above, not as a day wage too.
+    for k in 0..w.office.crews[i].staff.len() {
+        let seat = SEATS[w.office.crews[i].staff[k].role.to_u64()]
+        if w.office.crews[i].staff[k].last_day == r.day || !seat.away { continue }
+        w.office.crews[i].staff[k].last_day = r.day
+        if w.office.crews[i].new_day != r.day {
+            w.office.crews[i].new_day = r.day
+            w.office.crews[i].new_wage = 0
+        }
+        w.office.crews[i].new_wage += seat.wage
+    }
+    true
+}
+
+/// Pays the whole dollars run up so far; what cannot be paid stays owed.
+fn Work.settle_wages(mut w: Work, i: u64) {
+    let due = w.office.crews[i].accrued / GAME_DAY
+    let account = w.office.crews[i].account.clone()
+    if due <= 0 || !w.spend(account, due, "Wages for work while you were away (manager's shift)") { return }
+    w.office.crews[i].accrued -= due * GAME_DAY
+    w.office.crews[i].ticks = 0
+    w.office.crews[i].wages += due
+}
+
+/// Somebody is back: the rest of a day that began without them is paid at the normal wage.
+fn Work.come_home(mut w: Work, i: u64, r: Turn) {
+    let wage = w.office.crews[i].new_wage
+    if wage > 0 {
+        let due = if w.office.crews[i].new_day == r.day { wage * r.day_left / GAME_DAY } else { 0 }
+        let account = w.office.crews[i].account.clone()
+        w.office.crews[i].new_wage = 0
+        if !w.spend(account, due, "Wages: the rest of today") { w.office.crews[i].accrued += due * GAME_DAY }
+    }
+    w.settle_wages(i)
+}
+
+/// Money an account made or paid while its people were away, for the next login.
+pub fn Work.away_money(mut w: Work, account: str, amount: i64) {
+    let i = w.crew_at(account) ?? return
+    if w.office.crews[i].staff.len() == 0 { return }
+    w.office.crews[i].net += amount
+    if amount > 0 { w.office.crews[i].earned += amount }
+}
+
+/// The same for a business that keeps its own books: the change of the balance, what it earned, and the wages in it.
+pub fn Work.away_books(mut w: Work, account: str, net: i64, earned: i64, wages: i64) {
+    let i = w.crew_at(account) ?? return
+    w.office.crews[i].net += net
+    w.office.crews[i].earned += earned
+    w.office.crews[i].wages += wages
+}
+
+pub struct Homecoming { pub text: str = "", pub nets: Vec<(str, i64)> = [] }
+
+/// What the owner is told at login about all their businesses, and what each account's history gets.
+pub fn Work.welcome_back(mut w: Work, r: Turn, mine: (str) -> bool) -> Homecoming {
+    let out = Homecoming {}
+    let (ticks, earned, wages) = (0i64, 0i64, 0i64)
+    let why: Vec<str> = []
+    for i in 0..w.office.crews.len() {
+        if w.office.crews[i].total == 0 || !mine(w.office.crews[i].account) { continue }
+        w.come_home(i, r)
+        let c = w.office.crews[i].clone()
+        if c.net != 0 { out.nets.push((c.account.clone(), c.net)) }
+        ticks = std.num.max(ticks, c.total)
+        earned += c.earned
+        wages += c.wages
+        for s in c.why { if !why.contains(s) { why.push(s.clone()) } }
+        w.office.crews[i].total = 0
+        w.office.crews[i].earned = 0
+        w.office.crews[i].wages = 0
+        w.office.crews[i].net = 0
+        w.office.crews[i].waiting = false
+        w.office.crews[i].why = []
+    }
+    // A short absence is not worth a word.
+    if ticks < SHIFT || earned == 0 && wages == 0 && why.len() == 0 { return out }
+    let stops = if why.len() == 0 { "" } else { " Stopped: ${std.text.join(why, "; ")}." }
+    out.text = "[Staff] While you were away (${ticks / 1200} min of server time): earned ${ic_core.money(earned)}, wages ${ic_core.money(wages)}.${stops}"
+    out
+}
+
+/// One broken or worn server; the part is bought within the staff's limit.
+fn Work.mend_server(mut w: Work, i: u64, parts: [i64; 2]) -> bool {
+    for n in 0..w.nodes.len() {
+        let lot = w.lot_at(w.nodes[n].at.dim, w.nodes[n].at.pos)
+        if lot < 0 || w.claims[lot.to_u64()].owner != w.office.crews[i].account { continue }
+        for s in w.nodes[n].slots {
+            if server_kind(w.t, s) is .None || !is_broken(s) && condition(s) >= FAILS_BELOW + 10 { continue }
+            let price = parts[if is_broken(s) { 0 } else { 1 }]
+            if price <= 0 || !w.staff_buys(i, price, "${if is_broken(s) { "Power Supply" } else { "Server Service Kit" }} for a server") { return false }
+            let _ = w.mend(n, is_broken(s))
+            return true
+        }
+    }
+    false
+}
+
+// ---- supplies ----
+
+/// What one open order still lacks over all its steps. `insert` is the level of a cutting insert to bring;
+/// `blockers` say why it cannot be made at all; `chest` is where its material belongs.
+struct Lack { order: u32, missing: Vec<(u32, i64)>, insert: u8, blockers: Vec<str>, dim: i32, chest: Option<Pos> }
+
+/// Parts brought whole for one order.
+const WHOLE_MOST: u64 = 16
+
+fn merge_count(mut list: Vec<(u32, i64)>, item: u32, n: i64) {
+    for i in 0..list.len() {
+        if list[i].0 == item {
+            list[i] = (item, list[i].1 + n)
+            return
+        }
+    }
+    list.push((item, n))
+}
+
+/// The robots' own planner over every open order in the robots' turn, with what is on the way counted in. `.None`
+/// when no robot sees the floor, or a chest of theirs lies on land that is not loaded: nothing is bought on a guess.
+fn Work.shortage(mut w: Work, who: u64, offer: (u64, Tables, u32, i64) -> Priced) -> Option<Vec<Lack>> {
+    w.look_over(who)
+    let v = w.view_of(who)?
+    if v.need.len() == 0 { return .None }
+    for (dim, p) in w.unread {
+        if dim != v.dim || !w.may_take(who, dim, p) { continue }
+        if v.spots.any({ s => w.same_site(dim, s.pos, p) }) || w.bots.any({ b => !b.packed && b.dim == dim && b.a == .Some(p) && w.same_side(b.owner, who) }) { return .None }
+    }
+    let chests: Vec<Pos> = []
+    let run = v.base.clone()
+    for b in w.bots {
+        // An insert in a robot's hands is on its way to the machine, not missing.
+        for st in b.carry { if !st.is_empty() { run.bring(w.t, st.id, 1, true) } }
+        if b.packed || b.dim != v.dim || !w.same_side(b.owner, who) { continue }
+        if b.a is .Some(p) && w.cell_at(v.dim, p) is .Some(c) && c.role == .Store && !w.kind_at(v.dim, p, "CRATE") && w.may_take(who, v.dim, p) { chests.push(p) }
+    }
+    for p in v.boxes { if !chests.contains(p) { chests.push(p) } }
+    for p in w.office.parcels { if p.owner == who { run.bring(w.t, w.t.item(p.item), p.count, false) } }
+    let out: Vec<Lack> = []
+    for n in v.need {
+        let at = w.order_at(n.order) ?? continue
+        let o = w.orders[at].clone()
+        let _ = take_from(mut run.stock, o.item, n.loose)
+        let _ = take_from(mut run.coming, o.item, n.made)
+        if n.n <= 0 { continue }
+        let shop = Shop { order: o.id, spots: v.spots.clone(), barred: w.barred_for(who, v.dim) }
+        let whole: Vec<(u32, i64)> = []
+        let trial = run.clone()
+        let p = Plan {}
+        for _pass in 0..WHOLE_MOST {
+            trial = run.clone()
+            for x in whole { add_to(mut trial.stock, x.0, x.1) }
+            let used: Vec<Pos> = []
+            p = plan_order(w.t, shop, o.item, n.n, o.min_grade, mut trial, mut used)
+            // A part with no machine for it is brought whole when a shop has it, the last one first: then nobody needs what goes into it.
+            let buy: u32 = 0
+            let k = p.no_machine.len()
+            while buy == 0 && k > 0 {
+                k -= 1
+                if p.no_machine[k].item != o.item && offer(who, w.t, p.no_machine[k].item, 1).price > 0 { buy = p.no_machine[k].item }
+            }
+            if buy == 0 { break }
+            let count: i64 = 0
+            for x in p.no_machine { if x.item == buy { count += x.count } }
+            merge_count(mut whole, buy, count)
+        }
+        // Chosen before the part it goes into was: that much is not needed any more.
+        for i in 0..whole.len() { whole[i] = (whole[i].0, whole[i].1 - take_from(mut trial.stock, whole[i].0, whole[i].1)) }
+        whole.retain({ x => x.1 > 0 })
+        let lack = Lack { order: o.id, missing: p.missing.clone(), insert: 0, blockers: [], dim: v.dim, chest: .None }
+        for x in whole { merge_count(mut lack.missing, x.0, x.1) }
+        for s in p.problems {
+            let level: u8 = 0
+            for k in 1u8..4 { if s == "Needs a ${INSERT_NAMES[k.to_u64()]} insert in a supply chest" { level = k } }
+            if level == 0 { lack.blockers.push(s.clone()) } else { lack.insert = std.num.max(lack.insert, level) }
+        }
+        if o.note.starts_with("Parts keep coming out") { lack.blockers.push(o.note.clone()) }
+        // An order nothing can go on with holds nothing back from the ones after it.
+        if lack.blockers.len() == 0 {
+            run = trial
+            if lack.insert > 0 { run.inserts[lack.insert.to_u64()] += 1 }
+        }
+        // Robots take material only from the machine's own site.
+        let can: Vec<Pos> = []
+        for s in v.spots { for j in w.t.makers[o.item.to_u64()] { if runs(w.t, s.kind, j) && !can.contains(s.pos) { can.push(s.pos) } } }
+        for c in chests {
+            let near = can.len() == 0
+            for m in can { if w.same_site(v.dim, m, c) { near = true } }
+            if near && lack.chest is .None { lack.chest = .Some(c) }
+        }
+        out.push(lack)
+    }
+    .Some(out)
+}
+
+fn Ledger.bring(mut l: Ledger, t: Tables, item: u32, n: i64, only_inserts: bool) {
+    if t.items.is_insert[item.to_u64()] { l.inserts[std.num.min(t.items.ins_lvl[item.to_u64()].to_u64(), 3)] += n }
+    else if !only_inserts { add_to(mut l.stock, item, n) }
+}
+
+/// One lot to buy: what each thing costs, and why something cannot be bought.
+struct Basket { list: Vec<(u32, i64)>, cost: i64, cannot: str }
+
+fn Work.basket(w: Work, o: ShopOrder, l: Lack, offer: (u64, Tables, u32, i64) -> Priced) -> Basket {
+    let b = Basket { list: [], cost: 0, cannot: "" }
+    for x in l.missing {
+        // Never what the order is to deliver.
+        if x.0 == o.item { continue }
+        let f = offer(o.owner, w.t, x.0, x.1)
+        if f.price > 0 {
+            b.list.push(x)
+            b.cost += f.price
+        } else if b.cannot.len() == 0 { b.cannot = f.shop.clone() }
+    }
+    if l.insert == 0 { return b }
+    let best: u32 = 0
+    let price: i64 = 0
+    for id in 1..w.t.items.ids.len() {
+        if !w.t.items.is_insert[id] || w.t.items.ins_lvl[id] < l.insert { continue }
+        let f = offer(o.owner, w.t, id.to_u32(), 1)
+        if f.price > 0 && (best == 0 || f.price < price) {
+            best = id.to_u32()
+            price = f.price
+        }
+    }
+    if best > 0 {
+        merge_count(mut b.list, best, 1)
+        b.cost += price
+    } else if b.cannot.len() == 0 { b.cannot = "No shop sells you the cutting insert the order needs." }
+    b
+}
+
+/// Paid for: it arrives a little later.
+fn Work.send_parcel(mut w: Work, i: u64, o: u64, item: u32, n: i64, f: Priced, dim: i32, chest: Pos) {
+    let order = w.orders[o].clone()
+    let id = w.t.items.ids[item.to_u64()].clone()
+    let arrive = w.time + LEAD
+    w.orders[o].paid += f.price
+    w.office.parcels.push(Parcel { account: w.office.crews[i].account.clone(), owner: order.owner, item: id.clone(), count: n, arrive: arrive, dim: dim, pos: chest })
+    w.office.crews[i].bought.push(Bought { item: id, shop: f.shop.clone(), count: n, order: order.id, price: f.price, arrive: arrive })
+    let kept = w.office.crews[i].bought.len()
+    if kept > KEEP_BOUGHT { w.office.crews[i].bought = w.office.crews[i].bought.slice(1, kept) }
+}
+
+/// Notes why nothing is bought. The amounts in the words move from day to day: only a new kind of reason is said.
+fn Work.hold_back(mut w: Work, o: u64, ask: bool, why: str, aloud: bool, mut said: Vec<(u32, str)>) {
+    let had = w.orders[o].clone()
+    w.orders[o].not_bought = why.clone()
+    w.orders[o].ask = ask
+    if aloud && (had.not_bought.len() == 0 || had.ask != ask) { said.push((had.id, "Order #${had.id}: ${why}${if ask { " Not bought. Approve it on the Staff page." } else { "" }}")) }
+}
+
+/// One look at the account's orders and one lot of buying.
+fn Work.buy_supplies(mut w: Work, i: u64, r: Turn, offer: (u64, Tables, u32, i64) -> Priced) {
+    if w.office.crews[i].has(RUNS_IT) == 0 || w.office.crews[i].budget <= 0 { return }
+    let account = w.office.crews[i].account.clone()
+    let owners: Vec<u64> = []
+    for o in w.orders { if !o.over() && o.payer() == account && !owners.contains(o.owner) { owners.push(o.owner) } }
+    let said: Vec<(u32, str)> = []
+    let served: Vec<u32> = []
+    let total: i64 = 0
+    let over: i64 = 0
+    for who in owners {
+        w.clear_crate(who)
+        let lacks = w.shortage(who, offer) ?? continue
+        for k in 0..w.orders.len() {
+            let short = false
+            for l in lacks { if l.order == w.orders[k].id { short = true } }
+            if w.orders[k].owner == who && !short { w.orders[k].not_bought = "" }
+        }
+        for l in lacks {
+            let at = w.order_at(l.order) ?? continue
+            let o = w.orders[at].clone()
+            if o.payer() != account { continue }
+            if l.blockers.len() > 0 {
+                let none = l.blockers[0].starts_with("No machine of yours")
+                w.hold_back(at, false, if none { "${l.blockers[0]}. Nothing is bought for this order." } else { l.blockers[0].clone() }, none, mut said)
+                continue
+            }
+            let b = w.basket(o, l, offer)
+            if b.cannot.len() == 0 { w.orders[at].not_bought = "" }
+            if b.list.len() == 0 {
+                if b.cannot.len() > 0 { w.hold_back(at, false, b.cannot, true, mut said) }
+                continue
+            }
+            let .Some(chest) = l.chest else {
+                w.hold_back(at, false, "Put a chest next to the machines, so the supplies have somewhere to go.", true, mut said)
+                continue
+            }
+            let ask = if o.approved { "" } else if o.pay > 0 && o.paid + b.cost > o.pay { "Supplies cost ${ic_core.money(o.paid + b.cost)} and the order pays ${ic_core.money(o.pay)}." }
+                else if o.deadline > 0 && w.time + LEAD > o.deadline { "Supplies (${ic_core.money(b.cost)}) would arrive after the deadline." } else { "" }
+            if ask.len() > 0 {
+                w.orders[at].not_bought = o.not_bought.clone()
+                w.hold_back(at, true, ask, true, mut said)
+                continue
+            }
+            if b.cannot.len() > 0 { w.hold_back(at, false, b.cannot, true, mut said) }
+            for x in b.list {
+                let item = x.0
+                let n = x.1
+                let room = std.num.max(std.num.min(w.office.crews[i].budget - w.office.crews[i].supplied, (w.balances.lookup_str(account) ?? 0) - w.office.crews[i].reserve), 0)
+                let f = offer(who, w.t, item, n)
+                if f.price > room {
+                    // As many as fit.
+                    let full = f.price
+                    let lo: i64 = 0
+                    let hi = n - 1
+                    while lo < hi {
+                        let mid = (lo + hi + 1) / 2
+                        if offer(who, w.t, item, mid).price <= room { lo = mid } else { hi = mid - 1 }
+                    }
+                    n = lo
+                    if n > 0 { f = offer(who, w.t, item, n) }
+                    if f.price > room { n = 0 }
+                    over += full - if n > 0 { f.price } else { 0 }
+                }
+                if n <= 0 || !w.spend(account, f.price, "Supplies: ${n}x ${w.t.items.name(item)} from ${f.shop}") { continue }
+                w.office.crews[i].supplied += f.price
+                total += f.price
+                if !served.contains(o.id) { served.push(o.id) }
+                w.send_parcel(i, at, item, n, f, l.dim, chest)
+            }
+        }
+    }
+    let (budget, reserve, supplied) = (w.office.crews[i].budget, w.office.crews[i].reserve, w.office.crews[i].supplied)
+    let words: Vec<str> = []
+    if total > 0 {
+        let line = "Bought supplies for ${served.len()} ${if served.len() == 1 { "order" } else { "orders" }}: ${ic_core.money(total)}. Budget left today: ${ic_core.money(std.num.max(budget - supplied, 0))}."
+        w.office.crews[i].note(line)
+        words.push(line)
+    }
+    if said.len() > 1 {
+        let ids: Vec<str> = []
+        for s in said { ids.push("#${s.0}") }
+        words.push("Nothing bought yet for orders ${std.text.join(ids, ", ")}: see the Staff page.")
+    } else { for s in said { words.push(s.1.clone()) } }
+    if over > 0 && w.office.crews[i].short_day != r.day {
+        w.office.crews[i].short_day = r.day
+        let keeps = (w.balances.lookup_str(account) ?? 0) - reserve < budget - supplied
+        words.push("${ic_core.money(over)} more is needed for supplies than ${if keeps { "the account may spend (it keeps ${ic_core.money(reserve)})." } else { "today's budget of ${ic_core.money(budget)} allows." }}")
+    }
+    if words.len() > 0 && r.boss > 0 { w.tell(r.boss, "[Manager] ${std.text.join(words, " ")}") }
+}
+
+/// Material in the shipping crate goes to other stores on the site: robots take none from there. What somebody
+/// ordered or is promised stays, also when the robots are done with it, and so does anything marked or worn.
+fn Work.clear_crate(mut w: Work, who: u64) {
+    let v = w.view_of(who) ?? return
+    let at = v.crate_at ?? return
+    let crate_c = w.cell_at(v.dim, at) ?? return
+    for s in 0..w.slot_count(crate_c) {
+        let st = w.slot(crate_c, s)
+        if st.is_empty() || !st.same(Stack.of(st.id, 1)) || !w.t.is_material(st.id) { continue }
+        if w.promised.contains(st.id) || w.orders.any({ o => o.item == st.id }) { continue }
+        for p in v.boxes {
+            let c = w.cell_at(v.dim, p) ?? continue
+            let some = w.takes(c, w.slot(crate_c, s), 0.0)
+            if some > 0 && w.same_site(v.dim, at, p) { let _ = w.give(c, w.draw(crate_c, s, some), 0.0) }
+        }
+    }
+}
+
+/// Does some machine's job take it?
+fn Tables.is_material(t: Tables, item: u32) -> bool {
+    for j in t.jobs { for x in j.inputs { if x.alts.contains(item) { return true } } }
+    false
+}
+
+/// The "Buy missing parts" button: the first press names the price, the second within a minute pays it.
+pub fn Work.buy_parts(mut w: Work, o: u64, who: u64, offer: (u64, Tables, u32, i64) -> Priced) -> str {
+    let order = w.orders[o].clone()
+    let lacks = w.shortage(order.owner, offer) ?? return "Your robots, machines and chests can't be seen right now. Stand near them and press again."
+    let found: Option<Lack> = .None
+    for l in lacks { if l.order == order.id { found = .Some(l.clone()) } }
+    let .Some(l) = found else { return "Order #${order.id} lacks no parts." }
+    if l.blockers.len() > 0 { return "${l.blockers[0]}. Nothing was bought." }
+    let b = w.basket(order, l, offer)
+    if b.list.len() == 0 { return if b.cannot.len() > 0 { b.cannot.clone() } else { "Order #${order.id} lacks no parts." } }
+    let .Some(chest) = l.chest else { return "Put a chest next to the machines, so the parts have somewhere to go." }
+    let what: Vec<str> = []
+    for x in b.list { if what.len() < 3 { what.push("${x.1}x ${w.t.items.name(x.0)}") } }
+    let words = std.text.join(what, ", ")
+    if b.list.len() > 3 { words.push(" and ${b.list.len() - 3} more") }
+    let tail = if b.cannot.len() > 0 { " ${b.cannot}" } else { "" }
+    let agreed = false
+    for q in w.office.asked { if q.who == who && q.order == order.id && q.until >= w.time && b.cost <= q.price { agreed = true } }
+    let now = w.time
+    w.office.asked.retain({ q => q.who != who && q.until >= now })
+    if !agreed {
+        w.office.asked.push(Asked { who: who, order: order.id, price: b.cost, until: now + QUOTE_TICKS })
+        return "${words}: ${ic_core.money(b.cost)}. Press Pay to buy.${tail}"
+    }
+    if !w.spend(order.payer(), b.cost, "Parts for order #${order.id}") { return "The account can't pay ${ic_core.money(b.cost)}. Nothing was bought." }
+    let i = w.crew_of(order.payer())
+    for x in b.list { w.send_parcel(i, o, x.0, x.1, offer(order.owner, w.t, x.0, x.1), l.dim, chest) }
+    "Bought ${words} for ${ic_core.money(b.cost)}. They reach your supply chest in about 2 minutes.${tail}"
+}
+
+fn Work.parts_label(w: Work, o: ShopOrder, who: u64) -> str {
+    for q in w.office.asked { if q.who == who && q.order == o.id && q.until >= w.time { return "Pay ${ic_core.money(q.price)} for parts" } }
+    "Buy missing parts"
+}
+
+/// Why the manager buys nothing for the order, or that he does.
+fn Work.why_unbought(w: Work, o: ShopOrder) -> str {
+    let i = w.crew_at(o.payer()) ?? return "No manager is hired, so nothing is bought for you."
+    let c = w.office.crews[i]
+    if c.has(RUNS_IT) == 0 { return "No manager is hired, so nothing is bought for you." }
+    if !c.auto { return "Your manager is not on automatic, so he buys nothing." }
+    if c.budget <= 0 { return "Your manager buys nothing: his supply budget is ${ic_core.money(0)}." }
+    if o.not_bought.len() > 0 { return "Your manager cannot buy it: ${o.not_bought}" }
+    if c.supplied >= c.budget { return "Your manager has used today's supply budget of ${ic_core.money(c.budget)}." }
+    if (w.balances.lookup_str(c.account) ?? 0) <= c.reserve { return "Your manager cannot buy: no money above the ${ic_core.money(c.reserve)} he keeps." }
+    HE_ORDERS.clone()
+}
+
+/// What of the missing material is on its way, and when it is here.
+fn Work.supply_text(w: Work, o: ShopOrder, missing: Vec<(u32, i64)>) -> str {
+    let here: Vec<str> = []
+    let later: Vec<str> = []
+    let arrive: i64 = 0
+    for x in missing {
+        let coming: i64 = 0
+        for p in w.office.parcels {
+            if p.owner != o.owner || w.t.item(p.item) != x.0 { continue }
+            coming += p.count
+            arrive = std.num.max(arrive, p.arrive)
+        }
+        let n = std.num.min(x.1, coming)
+        if n > 0 { here.push("${n}x ${w.t.items.name(x.0)}") }
+        if n < x.1 { later.push("${x.1 - n}x ${w.t.items.name(x.0)}") }
+    }
+    let out = "Waiting for delivery:"
+    if here.len() > 0 { out.push(" ${std.text.join(here, ", ")}${if arrive > w.time { ", here in about ${minutes(arrive - w.time)} min." } else { ", arrived, waiting for room in a chest." }}") }
+    if later.len() > 0 { out.push(" Your manager still has to order ${std.text.join(later, ", ")}.") }
+    out
+}
+
+fn minutes(ticks: i64) -> i64 { (ticks + 1199) / 1200 }
+
+/// Puts goods that are due into their store, then into others on the site; what does not fit waits. Gives back what
+/// its owner gets by hand, because they have neither an open order nor that store any more.
+pub fn Work.parcels_tick(mut w: Work) -> Vec<Parcel> {
+    let out: Vec<Parcel> = []
+    if w.time % 40 != 13 { return out }
+    let k = w.office.parcels.len()
+    while k > 0 {
+        k -= 1
+        let p = w.office.parcels[k].clone()
+        if p.arrive > w.time || w.time < p.retry { continue }
+        let item = w.t.item(p.item)
+        let into: Vec<Cell> = []
+        if w.cell_at(p.dim, p.pos) is .Some(c) && c.role == .Store && !w.kind_at(p.dim, p.pos, "CRATE") && w.may_use(p.owner, p.dim, p.pos) { into.push(c) }
+        let there = into.len() > 0
+        for i in 0..w.containers.len() {
+            let at = w.containers[i].at
+            if at.dim != p.dim || at.pos == p.pos || w.containers[i].items.len() == 0 || w.kind_at(at.dim, at.pos, "CRATE") || !w.same_site(p.dim, p.pos, at.pos) || !w.may_take(p.owner, at.dim, at.pos) { continue }
+            into.push(Cell { role: .Store, idx: i })
+        }
+        let left = p.count
+        for c in into {
+            while left > 0 {
+                let n = std.num.min(left, w.t.items.max_stack[item.to_u64()].to_i64())
+                let rest = w.give(c, Stack.of(item, n.to_u32()), 0.0).count.to_i64()
+                left -= n - rest
+                if rest > 0 { break }
+            }
+        }
+        w.office.parcels[k].count = left
+        if left <= 0 {
+            let _ = w.office.parcels.try_remove(k)
+            continue
+        }
+        w.office.parcels[k].retry = w.time + if there { 40 } else { 600 }
+        if !there {
+            let waits = false
+            for o in w.orders { if o.owner == p.owner && !o.over() { waits = true } }
+            if !waits {
+                out.push(w.office.parcels[k].clone())
+                let _ = w.office.parcels.try_remove(k)
+                continue
+            }
+            // To where the robots take material from now.
+            if w.view_of(p.owner) is .Some(v) && v.boxes.len() > 0 {
+                w.office.parcels[k].pos = v.boxes[0]
+                w.office.parcels[k].dim = v.dim
+            }
+        }
+        if p.told { continue }
+        w.office.parcels[k].told = true
+        let why = if into.len() == 0 { "there is no chest on the site (the shipping crate does not count). Place one." } else { "every container on the site is full." }
+        w.tell(p.owner, "[Manager] No room for supplies: ${why} ${left} ${w.t.items.name(item)} wait and come in as there is room.")
+    }
+    out
+}
+
+// ---- the Staff page ----
+
+pub const DO_HIRE_STAFF: u32 = 72
+const DO_FIRE_STAFF: u32 = 73
+const DO_AUTOMATIC: u32 = 74
+const DO_BUDGET: u32 = 75
+const DO_RESERVE: u32 = 76
+const DO_SPEND_LIMIT: u32 = 77
+const DO_APPROVE: u32 = 78
+pub const DO_BUY_PARTS: u32 = 79
+/// Opens the Staff page, and shows it for another account; the host does both.
+pub const DO_STAFF: u32 = 80
+
+/// `name` is the company, or empty for a player alone. `boss` is whether the one who looks may order, not only look.
+pub fn Work.staff_page(w: Work, account: str, name: str, boss: bool, tab: u32) -> ic_ui.Page {
+    let c = match w.crew_at(account) { .Some(i) => w.office.crews[i].clone(), .None => Crew { account: account.clone() } }
+    let no: str = if boss { "" } else { NOT_BOSS }
+    let p = ic_ui.Page.new(if name == "" { "Your staff" } else { "Staff of ${name}" })
+    p.tabs = ["Staff", "Supplies", "Money"]
+    p.tab = std.num.min(tab, 2)
+    let has = w.balances.lookup_str(account) ?? 0
+    let manager = c.has(RUNS_IT) > 0
+    if p.tab == 0 {
+        p.row("Automatic", if c.auto { "On" } else { "Off" }, if c.auto { .Good } else { .Warn })
+        p.text(if !c.auto { "No hired person takes or starts new work. Work already running finishes." } else if manager { "Your staff take and run jobs by themselves." } else { "Hire a manager to have jobs accepted for you." }, .Muted)
+        p.button_if(DO_AUTOMATIC, 0, 0, if c.auto { "Turn off" } else { "Turn on" }, no)
+        for role in HIRED_HERE {
+            let seat = SEATS[role.to_u64()]
+            let n = c.has(role)
+            p.row("${seat.title}${if n > 0 { "  x${n}" } else { "" }}", "${ic_core.money(seat.wage)} per game day each, starts at once", .Plain)
+            if role == RUNS_IT { p.text(if n > 0 { "While you are away he runs things at 50% speed; all wages are double per work done." } else { "Without a Manager everything stops when you leave. With one it runs at 50% speed, at double wages per work done." }, .Muted) }
+            if role == ROAD_DRIVER { c.drivers_text(mut p) }
+            if role == COURIER {
+                p.text("Sells stolen goods for you and keeps 20%, an outside runner 30%: Underworld app, Courier.", .Muted)
+                for h in c.staff { if h.role == COURIER { p.text("${h.name}: ${RUN_TEXT[h.run.to_u64()]}.", .Plain) } }
+            }
+            p.widgets.push(.Split { shares: [1, 1] })
+            p.button_if(DO_HIRE_STAFF, role.to_i64(), 0, "Hire", if !boss { no.clone() } else if n >= seat.most { "You already have ${seat.most} of this job, which is the most." } else if has < seat.wage { "You need ${ic_core.money(seat.wage)} for the first day's wage." } else { "" })
+            p.widgets.push(.Next)
+            p.button_if(DO_FIRE_STAFF, role.to_i64(), 0, "Let go", if !boss { no.clone() } else if n == 0 { "Nobody has that job." } else { "" })
+            p.widgets.push(.End)
+        }
+        return p
+    }
+    if p.tab == 1 {
+        if !manager { p.text("Hire a manager to have the material of your orders bought.", .Warn) }
+        p.row("Supplies budget a game day", ic_core.money(c.budget), .Plain)
+        p.text(if c.budget <= 0 { "He buys nothing." } else { "Spent today ${ic_core.money(c.supplied)}, left ${ic_core.money(std.num.max(c.budget - c.supplied, 0))}.${if c.auto { "" } else { " Automatic is off: nothing is bought." }}" }, .Muted)
+        step_buttons(mut p, DO_BUDGET, no)
+        if no == "" { p.field(DO_BUDGET, 0, "Type amount", "", 11) }
+        p.row("Keep at least this in the account", ic_core.money(c.reserve), .Plain)
+        p.text("Only for order materials: separate from the staff spending limit.", .Muted)
+        step_buttons(mut p, DO_RESERVE, no)
+        if no == "" { p.field(DO_RESERVE, 0, "Type amount", "", 11) }
+        for o in w.orders {
+            if o.over() || o.not_bought.len() == 0 || o.payer() != account { continue }
+            p.row("Order #${o.id}: supplies not bought", w.what(o), .Warn)
+            p.text(o.not_bought, .Warn)
+            if o.ask { p.button_if(DO_APPROVE, o.id.to_i64(), 0, "Buy anyway", no) }
+        }
+        for k in 0..c.bought.len() {
+            let b = c.bought[c.bought.len() - 1 - k]
+            let waits = false
+            for x in w.office.parcels { if x.account == account && x.arrive == b.arrive && x.item == b.item { waits = true } }
+            let when = if b.arrive > w.time { "Arrives in ${minutes(b.arrive - w.time)} min." } else if waits { "Waiting for room in the supply chest." } else { "Delivered." }
+            p.row("${b.count}x ${w.t.items.name(w.t.item(b.item))} for order #${b.order}", "${ic_core.money(b.price)} from ${b.shop}. ${when}", if b.arrive <= w.time && waits { .Warn } else { .Plain })
+        }
+        return p
+    }
+    p.row("Balance", ic_core.money(has), .Plain)
+    p.text("Wages ${ic_core.money(c.day_wages(false))} per game day. A manager also takes 10% of the pay of jobs accepted for you.", .Muted)
+    p.row("Staff may spend a game day", ic_core.money(c.limit), if c.spent >= c.limit { .Warn } else { .Plain })
+    p.text(if c.spent >= c.limit { "Your staff reached today's spending limit." } else { "${ic_core.money(c.spent)} spent today" }, .Muted)
+    step_buttons(mut p, DO_SPEND_LIMIT, no)
+    for k in 0..c.log.len() { p.text(c.log[c.log.len() - 1 - k], .Plain) }
+    p
+}
+
+const MOST_TYPED: i64 = 999_999_999
+
+fn step_buttons(mut p: ic_ui.Page, verb: u32, no: str) {
+    p.widgets.push(.Split { shares: [1, 1] })
+    p.button_if(verb, -1, 0, "Less", no)
+    p.widgets.push(.Next)
+    p.button_if(verb, 1, 0, "More", no)
+    p.widgets.push(.End)
+}
+
+fn stepped(v: i64, up: bool) -> i64 {
+    let below = v
+    for x in BUDGETS {
+        if up && x > v { return x }
+        if x < v { below = x }
+    }
+    if up { v } else { below }
+}
+
+/// What somebody who may order asked for on the Staff page.
+pub fn Work.staff_act(mut w: Work, account: str, act: ic_ui.Action, day: i64) -> str {
+    let i = w.crew_of(account)
+    if act.verb == DO_HIRE_STAFF || act.verb == DO_FIRE_STAFF {
+        for role in HIRED_HERE { if role.to_i64() == act.a { return if act.verb == DO_HIRE_STAFF { w.hire_staff(i, role, day) } else { w.let_go_staff(i, role) } } }
+        return "No such job here."
+    }
+    if act.verb == DO_AUTOMATIC {
+        w.office.crews[i].auto = !w.office.crews[i].auto
+        return if w.office.crews[i].auto { "Automatic is on." } else { "Automatic is off." }
+    }
+    if act.verb == DO_APPROVE {
+        if act.a <= 0 || act.a > u32.MAX.to_i64() { return "" }
+        let o = w.order_at(act.a.to_u32()) ?? return "That order no longer waits for you."
+        if !w.orders[o].ask || w.orders[o].not_bought.len() == 0 || w.orders[o].payer() != account { return "That order no longer waits for you." }
+        w.orders[o].approved = true
+        w.orders[o].not_bought = ""
+        return "Approved. He buys for order #${act.a} on his next round, within the budget."
+    }
+    let up = act.a > 0
+    w.office.crews[i].short_day = -1
+    let typed = if act.a == 0 && act.text != "" { std.num.parse_i64(act.text.trim().replace("$", "").replace(",", "")) ?? return "Type a number." } else { -1 }
+    if act.verb == DO_BUDGET {
+        let v = if act.a == 0 && act.text != "" { std.num.clamp(typed, 0, MOST_TYPED) } else { stepped(w.office.crews[i].budget, up) }
+        w.office.crews[i].budget = v
+        return if v == 0 { "He buys no supplies now." } else { "Supplies budget: ${ic_core.money(v)} a game day." }
+    }
+    if act.verb == DO_RESERVE {
+        w.office.crews[i].reserve = if act.a == 0 && act.text != "" { std.num.clamp(typed, 0, MOST_TYPED) } else { stepped(w.office.crews[i].reserve, up) }
+        return "He keeps at least ${ic_core.money(w.office.crews[i].reserve)} in the account."
+    }
+    if act.verb != DO_SPEND_LIMIT { return "" }
+    w.office.crews[i].limit = stepped(w.office.crews[i].limit, up)
+    "Staff may spend ${ic_core.money(w.office.crews[i].limit)} a game day."
+}

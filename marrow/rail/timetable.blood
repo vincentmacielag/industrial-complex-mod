@@ -1,0 +1,115 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// When trains go. Times are game minutes: 1440 to a day of 24000 ticks, which begins at six in the morning.
+
+/// Game minutes in a tick.
+pub const TICK_MINUTES: f64 = 0.06
+pub const DAY_MINUTES: i64 = 1440
+/// The first train of the day leaves then.
+const FIRST: i64 = 360
+/// How long a train stands at a station, by the table.
+const STAND: i64 = 30
+/// What is put on top of a run, so that a train can make up for a stop. An owner who is no later than this was on time.
+pub const MARGIN: f64 = 10.0
+/// A trip is given up when its train is later than this.
+const LATEST: f64 = 40.0
+/// A late train still stands this many ticks.
+pub const SHORTEST_STAND: i64 = 240
+
+/// Minutes since midnight.
+pub fn clock(day_time: i64) -> f64 {
+    let t = (day_time % 24000 + 24000) % 24000
+    (t.to_f64() * TICK_MINUTES + FIRST.to_f64()) % DAY_MINUTES.to_f64()
+}
+
+/// Minutes since the world began, which go on past midnight.
+pub fn minutes(day_time: i64) -> f64 { day_time.to_f64() * TICK_MINUTES }
+
+pub fn clock_text(minute: f64) -> str {
+    let m = std.f64.floor((minute % 1440.0 + 1440.0) % 1440.0).to_i64()
+    "${two_digits(m / 60)}:${two_digits(m % 60)}"
+}
+
+fn two_digits(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn up_to_ten(m: f64) -> i64 { (std.f64.ceil(m / 10.0 - 1.0e-9) * 10.0).to_i64() }
+
+/// The table of one line.
+@derive(Copy, Eq, bind.Pack)
+pub struct Timetable {
+    /// Minutes from one end to the other.
+    pub run: i64 = 0
+    /// Minutes until a train is back where it was; 0 while there is no table.
+    pub cycle: i64 = 0
+    /// Trips a day.
+    pub trips: i64 = 0
+    pub first: i64 = 0
+    /// A bit for each trip that carries freight.
+    pub freight: i64 = 0
+}
+
+pub fn Timetable.make(track: Path, line: i64, fastest: f64, a: f64, b: f64) -> Timetable {
+    let long = train_length(CONSIST)
+    let game = std.f64.max(run_seconds(track, a, b, long, fastest), run_seconds(track, b, a, long, fastest)) * 1.2
+    let cycle = 2 * (up_to_ten(game + MARGIN) + STAND)
+    let trips = std.num.max(1, DAY_MINUTES / cycle)
+    Timetable { run: std.f64.floor(game + 0.5).to_i64(), cycle: cycle, trips: trips, first: FIRST + 10 * (line % 4),
+        freight: if trips >= 2 { 1 | (1 << (trips / 2)) } else { 1 } }
+}
+
+/// How many seconds a train takes with nothing in its way.
+pub fn run_seconds(track: Path, from: f64, to: f64, long: f64, line: f64) -> f64 {
+    let most = std.f64.min(ENGINE_SPEED, line)
+    let limits = speed_limits(track, most)
+    let dir = if to > from { 1 } else { -1 }
+    // the original's own run at the other way round, which its table never asks for
+    let e = Engine { state: RUN, dir: dir, s: from }
+    let o = Orders { from: if dir > 0 { from } else { to }, to: if dir > 0 { to } else { from }, fastest: most, alone: true }
+    let t = 0.0f64
+    while t < 6000.0 {
+        let at = e.tick(long, limits, o)
+        t += DT
+        if at.what == .Arrived { break }
+    }
+    t
+}
+
+/// The minute of the day trip `k` leaves one end.
+pub fn Timetable.leaves(t: Timetable, at_a: bool, k: i64) -> i64 { (t.first + k * t.cycle + (if at_a { 0 } else { t.cycle / 2 })) % DAY_MINUTES }
+
+pub fn Timetable.is_freight(t: Timetable, k: i64) -> bool { k >= 0 && k < 32 && (t.freight >> k) & 1 != 0 }
+
+/// The trip that leaves next from one end, and in how many minutes. Below 0 it should have left already.
+pub fn Timetable.next(t: Timetable, at_a: bool, now: f64) -> (i64, f64) {
+    let best = (0, 1.0e9)
+    for k in 0..std.num.max(1, t.trips) {
+        let off = (t.leaves(at_a, k).to_f64() - now + 720.0 + 2880.0) % 1440.0 - 720.0
+        if off >= -LATEST && off < best.1 { best = (k, off) }
+    }
+    if best.1 < 1.0e9 { return best }
+    for k in 0..std.num.max(1, t.trips) {
+        let off = ((t.leaves(at_a, k).to_f64() - now) % 1440.0 + 1440.0) % 1440.0
+        if off < best.1 { best = (k, off) }
+    }
+    best
+}
+
+/// The freight trip that leaves next from one end, and in how many minutes; one that should have left already counts until it is given up.
+pub fn Timetable.next_freight(t: Timetable, at_a: bool, now: f64) -> Option<(i64, f64)> {
+    let best: (i64, f64) = (-1, 1.0e9)
+    for k in 0..t.trips {
+        if !t.is_freight(k) { continue }
+        let off = (t.leaves(at_a, k).to_f64() - now + 720.0 + 2880.0) % 1440.0 - 720.0
+        if off < -LATEST { off += 1440.0 }
+        if off < best.1 { best = (k, off) }
+    }
+    if best.0 < 0 { .None } else { .Some(best) }
+}
+
+/// The trip after the next `i` ones, and in how many minutes it leaves when the next one does in `off`.
+pub fn Timetable.after(t: Timetable, at_a: bool, next: i64, off: f64, i: i64) -> (i64, f64) {
+    let k = (next + i) % t.trips
+    let laps = (next + i) / t.trips
+    let later = ((t.leaves(at_a, k) - t.leaves(at_a, next)) % DAY_MINUTES + DAY_MINUTES) % DAY_MINUTES
+    (k, off + later.to_f64() + (laps * DAY_MINUTES).to_f64())
+}

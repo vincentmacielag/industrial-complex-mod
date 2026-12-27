@@ -1,0 +1,352 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+const GT_X: i32 = 2000
+
+/// Player 1 in survival on a floor of stone at x = 2000, far from the spawn town.
+fn wt_ground(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    marrow.sim_set_chunks_loaded(sim, 0, 120, -6, 130, 6, true)
+    ft_state(sim, 1, "minecraft:stone")
+    for x in (GT_X - 40)..(GT_X + 41) { for z in (-40i32)..41i32 { marrow.WorldWrite.set_block(0, x, 63, z, 1) } }
+    ft_pilot(sim, "breaching_charge", 0.0, 0.0)
+    // people only get a body when the simulator knows its kind
+    marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), content.id_hash("indcomplex", "industrial_npc"), 1)
+    marrow.sim_register_def(sim, content.TBL_ENTITY.to_u8(), content.id_hash("indcomplex", "town_npc"), 2)
+    wt_stand(GT_X.to_f64() + 0.5)
+}
+
+/// Puts player 1 there with their body, which the simulator leaves behind when a player is moved.
+fn wt_stand(x: f64) needs { marrow.WorldWrite } {
+    assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: x, y: 64.0, z: 0.5 }, 0.0, 0.0)
+    assert marrow.WorldWrite.entity_set_pose(marrow.player_entity(1), x, 64.0, 0.5, 0.0, 0.0)
+}
+
+/// A guard as any area shows them.
+fn wt_guard(mut g: Game, x: i32, z: i32) -> u64 {
+    let at = ic_people.block(0, x, 64, z)
+    g.folk.show(.Realm, [ic_people.Part { key: 5, name: "Ada Reed", look: "soldier", from: at, safe: false, guard: true,
+        order: ic_people.Order { role: ic_people.STEADY, place: at, goal: .Guard, speed: ic_people.walk_speed(0.24, 1.0) } }])
+    match g.folk.cast.id_of(Area.Realm.number(), 5) { .Some(id) => g.folk.cast.find(id) ?? 99, .None => 99 }
+}
+
+test "a guard who is hit shoots back until it is over, then stands at the post again" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _t in 0..5 { g.tick() }
+        let me = g.trade.account(1)
+        let m = wt_guard(mut g, GT_X, 15)
+        for _t in 0..30 { g.tick() }
+        assert g.combat.guards.angry.len() == 0 && g.lands.realm.stars(me) == 0
+        fighter_struck(mut g, m, 1, false)
+        assert g.combat.guards.angry.len() == 1 && g.lands.realm.stars(me) == 1
+        // the simulator keeps what vitals say apart from the body that is hurt
+        let full = ft_health(ic_host.player_body(1))
+        let least = full
+        for _t in 0..200 {
+            kt_tick(mut g)
+            least = std.num.min(least, ft_health(ic_host.player_body(1)))
+        }
+        assert least < full && g.folk.cast.members[m].aims
+        // far away and a minute later nobody is after the player
+        wt_stand(2300.0)
+        for _t in 0..1300 { g.tick() }
+        assert g.combat.guards.angry.len() == 0 && !g.folk.cast.members[m].aims
+        assert g.folk.crowd.bodies[g.folk.crowd.find(g.folk.cast.members[m].id) ?? 0].order.place.z == 15
+    }
+}
+
+test "guards shown in the same tick as the alarm take it up, and being shown again does not call them back" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _t in 0..5 { g.tick() }
+        let m = wt_guard(mut g, GT_X, 34)
+        raise_alarm(mut g, ic_fight.Spot { dim: 0, x: GT_X, y: 64, z: 34 }, 1, 40, false, 1)
+        assert g.combat.guards.angry.len() == 1 && g.folk.cast.members[m].area == Area.Realm.number()
+        for _t in 0..100 {
+            g.tick()
+            let _ = wt_guard(mut g, GT_X, 34)
+        }
+        // they came nearer although their area keeps naming the old place
+        let b = g.folk.crowd.find(g.folk.cast.members[m].id) ?? 0
+        assert g.folk.cast.members[m].fights && g.folk.crowd.bodies[b].z < 32.0 && g.folk.cast.members[m].post.place.z == 34
+    }
+}
+
+test "guards of the spawn town only warn a thief, until somebody hurts one of them" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_floor(sim)
+        ft_pilot(sim, "carbine", 0.0, 0.0)
+        for _t in 0..5 { g.tick() }
+        let m = wt_guard(mut g, 0, 12)
+        raise_alarm(mut g, ic_fight.Spot { dim: 0, x: 0, y: 64, z: 5 }, 1, 40, false, 1)
+        assert g.combat.guards.angry.len() == 0 && gt_chat_has(sim, "Stop right there!")
+        fighter_struck(mut g, m, 1, false)
+        assert g.combat.guards.angry.len() == 1
+        fighter_struck(mut g, m, 1, true)
+        assert g.lands.realm.stars(g.trade.account(1)) == 3
+    }
+}
+
+test "a robbery brings guards after half a minute, six at most, who hold up a drill and go home in the end" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _t in 0..5 { g.tick() }
+        let bank = ic_fight.Spot { dim: 0, x: GT_X, y: 64, z: 4 }
+        raise_alarm(mut g, bank, 1, 60, true, 1)
+        for _t in 0..590 { g.tick() }
+        assert g.combat.guards.sent.len() == 0
+        for _t in 0..40 { g.tick() }
+        assert g.combat.guards.sent.len() == 3 && g.combat.guards.angry.len() == 3 && gt_chat_has(sim, "Ironclad reinforcements inbound! (3)")
+        assert guards_round(g, bank) == 3
+        let b = g.folk.crowd.find(g.combat.guards.angry[0].id) ?? 0
+        let here = spot_in(body_at(g.folk.crowd.bodies[b]), 0)
+        let drill = v3(middle(here))
+        assert guards_at_drill(g, 0, drill) >= 1 && guards_at_drill(g, 0, ic_fight.vec_add3(drill, 0.0, 9.0, 0.0)) == 0 && guards_at_drill(g, 1, drill) == 0
+        wt_stand(2300.0)
+        for _t in 0..3000 { g.tick() }
+        assert g.combat.guards.sent.len() == 0 && g.combat.guards.angry.len() == 0 && guards_round(g, bank) == 0
+    }
+}
+
+test "a breaching charge takes one from the hand, opens a door after four seconds, digs nothing, and the door comes back" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        ft_state(sim, 30, "minecraft:iron_door[half=lower]")
+        ft_state(sim, 31, "indcomplex:cracked_vault_wall")
+        for _t in 0..5 { g.tick() }
+        marrow.WorldWrite.set_block(0, GT_X, 64, 12, 30)
+        for x in 1i32..6 { marrow.WorldWrite.set_block(0, GT_X + x, 64, 12, 31) }
+        let click = ic_host.Event { hook: 1, dim: 0, x: GT_X, y: 64, z: 12, player_id: 1, face: 2, flags: 0, block_hash: 0, item_hash: item_hash("breaching_charge"), block_state_id: 30 }
+        assert g.use_block(click) && g.combat.guards.charges.len() == 1
+        assert find_item(1, item_hash("breaching_charge")) is .None
+        for _t in 0..79 { g.tick() }
+        assert ic_host.get_block(0, GT_X, 64, 12) == 30
+        // It blinks red: once a second, then twice, then five times.
+        let blinks = rt_puffs(sim, "minecraft:dust")
+        assert blinks.len() >= 7 && blinks.all({ n => n == 3 })
+        for _t in 0..3 { g.tick() }
+        // Each of the six blocks flies to pieces, with the look and sound of its own kind.
+        let bits = std.sync.Shared.with_mutex(sim, |mut st: marrow.SimState| -> Vec<u32> { [e.data for e in st.fluid_block.level_events if e.event_id == marrow.LEVEL_EVENT_DESTROY_BLOCK] })
+        assert bits.len() == 6 && bits.filter({ b => b == 31 }).len() == 5 && bits.contains(30)
+        assert ic_host.get_block(0, GT_X, 64, 12) == 0 && ic_host.get_block(0, GT_X, 63, 12) == 1
+        // the whole cracked wall, not just what is near
+        for x in 1i32..6 { assert ic_host.get_block(0, GT_X + x, 64, 12) == 0 }
+        assert g.combat.guards.holes.len() == 6 && g.lands.realm.stars(g.trade.account(1)) == 3
+        let h = Game.new()
+        fight_load(mut h, fight_save(g))?
+        assert h.combat.guards.holes.len() == 6 && h.combat.guards.holes[0].due == g.combat.guards.holes[0].due - g.clock.to_i64()
+        h.combat.guards.mend(11000)
+        assert h.combat.guards.holes.len() == 6
+        h.combat.guards.mend(12000)
+        assert h.combat.guards.holes.len() == 0 && ic_host.get_block(0, GT_X, 64, 12) == 30 && ic_host.get_block(0, GT_X + 5, 64, 12) == 31
+    }
+}
+
+test "two breaching charges put on a vault's frame by hand open its door" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let id: u32 = 540
+    for open in ["false", "true"] {
+        let names: Vec<str> = ["vault_door[facing=north,open=$open]"]
+        for col in 0..3i64 { for row in 0..3i64 { names.push("vault_frame[col=$col,facing=north,open=$open,row=$row]") } }
+        for n in names {
+            marrow.sim_register_block_state(sim, id, "indcomplex:$n", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+            id += 1
+        }
+    }
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = g.trade.account(1)
+        assert ic_host.set_named_block(0, 5, 65, 5, "indcomplex:vault_door[facing=north,open=false]")
+        g.place(rt_block(1, "vault_door", 5, 5))
+        assert rt_frame("open=false") == 8
+        g.trade.give(1, ic_market.Gift { item: "breaching_charge", count: 2, piece: ic_market.Piece {} })
+        for n in 0..2i64 {
+            let _ = ic_host.teleport(1, 0, 5.5, 65.0, 2.5)
+            marrow.sim_set_player_selected_slot(sim, 1, tt_slot(g, 1, "breaching_charge").to_u32())
+            assert g.use_block(ic_host.Event { hook: 1, face: 2, item_hash: item_hash("breaching_charge"), ..rt_block(1, "vault_frame", 4, 5) })
+            assert g.combat.guards.charges.len() == 1 && tt_count(g, 1, "breaching_charge") == 1 - n
+            gt_move(1, 0, 40.5)
+            for _t in 0..85 { g.tick() }
+            assert g.combat.guards.charges.len() == 0
+            assert rt_frame("open=true") == (if n == 1 { 8i64 } else { 0 })
+        }
+        assert g.lands.realm.stars(g.trade.account(1)) == 3
+    }
+}
+
+fn wt_person(key: u64, x: i32, z: i32) -> ic_people.Part {
+    let at = ic_people.block(0, x, 64, z)
+    ic_people.Part { key: key, name: "Somebody", look: "soldier", from: at, safe: false, order: ic_people.Order { role: ic_people.STEADY, place: at, goal: .Guard, speed: ic_people.walk_speed(0.28, 1.0) } }
+}
+
+test "people of two areas fight each other, hold fire for whoever is no enemy, and leave the player alone" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        // a raider of one area and a guard of another, 16 blocks apart, the player well beside them
+        g.folk.show(.Realm, [wt_person(1, GT_X + 10, 0)])
+        g.folk.show(.Work, [wt_person(2, GT_X + 10, 16)])
+        for _t in 0..40 { g.tick() }
+        assert g.folk.actors.len() == 2
+        let me = ic_host.player_body(1)
+        let full = ft_health(me)
+        let .Some(raider) = Fighter.new(g, Area.Realm.number(), 1) else {
+            assert false
+            return
+        }
+        let struck = false
+        for _t in 0..200 {
+            g.tick()
+            let near = threats(g, [1], true)
+            let left = person_fights(mut g, mut raider, near, ic_fight.Skill {}, ft_crowd(), [1], { s => match s { .Person { area, .. } => area == Area.Work.number(), _ => false } })
+            for b in g.desk.blows_due() { b.land() }
+            let m = g.folk.cast.id_of(Area.Work.number(), 2)
+            struck = struck || m is .None || match m { .Some(id) => match g.folk.cast.find(id) { .Some(i) => cast_health(g.folk, i) < 40.0, .None => true }, .None => true }
+            if struck {
+                assert left == .Busy
+                break
+            }
+        }
+        assert struck && ft_health(me) == full
+        // the same shot at the same one, with a neighbour in between
+        g.folk.show(.Realm, [wt_person(1, GT_X + 10, 0)])
+        g.folk.show(.Work, [wt_person(3, GT_X - 10, 8)])
+        g.folk.show(.Site, [wt_person(4, GT_X - 10, 4)])
+        for _t in 0..40 { g.tick() }
+        let near = threats(g, [1], true)
+        let at: Option<u64> = .None
+        for i in 0..near.len() { if near[i].someone is .Person { area, .. } { if area == Area.Work.number() { at = .Some(i) } } }
+        let .Some(i) = at else {
+            assert false
+            return
+        }
+        let eyes = ic_fight.vec3((GT_X - 10).to_f64() + 0.5, 65.62, 0.5)
+        assert !person_fires(mut g, 0, eyes, near[i], ic_fight.Skill { spread: 0.0 }, ft_crowd(), [1], { _s => false })
+        assert person_fires(mut g, 0, eyes, near[i], ic_fight.Skill { spread: 0.0 }, ft_crowd(), [1], { s => match s { .Person { area, .. } => area == Area.Site.number(), _ => false } })
+    }
+}
+
+test "bandits attack a player unprovoked for 3.5 a hit, shoot past each other, and fighting them is no crime" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        for _t in 0..5 { g.tick() }
+        let me = g.trade.account(1)
+        // the leader stands behind another one, as seen from the player
+        let front = wt_person(1, GT_X, 12)
+        front.health = 26.0
+        let leader = wt_person(2, GT_X, 16)
+        leader.health = 44.0
+        g.folk.show(.Realm, [front, leader])
+        for _t in 0..40 { g.tick() }
+        let .Some(m) = g.folk.cast.find(g.folk.cast.id_of(Area.Realm.number(), 1) ?? 0) else {
+            assert false
+            return
+        }
+        assert g.folk.cast.members[m].health == 26.0 && g.folk.cast.members[m].full == 26.0
+        let skill = ic_fight.Skill { hit: 3.5, spread: 0.0, pause: 2.0, sees: 40.0, fires: 30.0 }
+        let body = ic_host.player_body(1)
+        let .Some(boss) = Fighter.new(g, Area.Realm.number(), 2) else {
+            assert false
+            return
+        }
+        let full = ft_health(body)
+        for _t in 0..200 {
+            g.tick()
+            let near = threats(g, [1], true)
+            let _ = person_fights(mut g, mut boss, near, skill, ft_crowd(), [1], { s => match s { .Player { .. } => true, _ => false } })
+            for b in g.desk.blows_due() { b.land() }
+            if ft_health(body) < full { break }
+        }
+        assert ft_health(body) == full - 3.5 && cast_health(g.folk, m) == 26.0
+        // on a deck he stays where the ship puts him, though he would have to come nearer to shoot; ashore he walks up
+        let .Some(b) = g.folk.crowd.find(boss.id) else {
+            assert false
+            return
+        }
+        let deck = g.folk.crowd.bodies[b]
+        let close = ic_fight.Skill { hit: 3.5, spread: 0.0, pause: 2.0, sees: 40.0, fires: 4.0 }
+        for ashore in [false, true] {
+            if ashore { g.folk.crowd.let_go(boss.id) }
+            for _t in 0..80 {
+                if !ashore { let _ = g.folk.crowd.fix(boss.id, deck.x, deck.y, deck.z, deck.yaw) }
+                g.tick()
+                let near = threats(g, [1], true)
+                assert person_fights(mut g, mut boss, near, close, ft_crowd(), [1], { s => match s { .Player { .. } => true, _ => false } }) == .Busy
+                let _ = g.desk.blows_due()
+            }
+            let now = g.folk.crowd.bodies[b]
+            assert (std.f64.abs(now.x - deck.x) + std.f64.abs(now.z - deck.z) > 1.0) == ashore
+        }
+        // hit and killed by the player
+        fighter_struck(mut g, m, 1, false)
+        fighter_struck(mut g, m, 1, true)
+        g.tick()
+        assert g.lands.realm.stars(me) == 0 && g.combat.guards.angry.len() == 0
+        assert g.combat.fixtures.security.sites.len() == 0 && g.combat.fixtures.security.waves.len() == 0
+        // one who is out of sight range is left alone
+        wt_stand(2060.0)
+        g.tick()
+        let far = threats(g, [1], true)
+        for _t in 0..12 { assert person_fights(mut g, mut boss, far, skill, ft_crowd(), [1], { s => match s { .Player { .. } => true, _ => false } }) != .Busy }
+    }
+}
+
+test "in a fight with insurgents the first burst at a guard or the police is only a warning, and a drone that goes off among crooks is no crime" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        wt_ground(sim)
+        g.folk.show(.Realm, [ic_people.Part { look: "insurgent", attacker: true, ..wt_person(1, GT_X + 10, 0) }])
+        g.folk.show(.Work, [ic_people.Part { guard: true, ..wt_person(2, GT_X + 10, 16) }])
+        for _t in 0..40 { g.tick() }
+        let (me, other) = (g.trade.account(1), g.trade.account(2))
+        let crook = g.folk.cast.find(g.folk.cast.id_of(Area.Realm.number(), 1) ?? 0) ?? 99
+        let guard = g.folk.cast.find(g.folk.cast.id_of(Area.Work.number(), 2) ?? 0) ?? 99
+        let drone = ic_fight.vec3(GT_X.to_f64() + 10.5, 64.0, 0.5)
+        let near: Vec<ic_host.Body> = []
+        ic_host.bodies(0, [drone.x - 3.0, 60.0, drone.z - 3.0], [drone.x + 3.0, 70.0, drone.z + 3.0], mut near)
+        assert near.len() == 1
+        g.combat.drones.blown.push(Blown { player: 1, dim: 0, at: drone, near: near })
+        drones_blown(mut g)
+        assert g.lands.realm.stars(me) == 0
+
+        // the crook fights nobody yet: a hit is a hit
+        fighter_struck(mut g, guard, 2, false)
+        assert g.lands.realm.stars(other) == 1
+        g.combat.guards.angry.clear()
+        g.folk.cast.members[crook].after = other
+        fighter_struck(mut g, guard, 1, false)
+        assert g.lands.realm.stars(me) == 0 && g.combat.guards.angry.is_empty() && gt_chat_has(sim, "Watch your fire! You hit a guard.")
+        g.combat.police.cars.push(Patrol { id: 9, c: ic_fight.Cruiser.new(false, .Parked, ic_fight.vec3(GT_X.to_f64() + 5.5, 64.0, 5.5), 0.0) })
+        assert patrol_struck(mut g, patrol_prop(9), 1.0, 2)
+        assert g.lands.realm.stars(other) == 1 && g.combat.police.cars[0].c.drive == .Parked
+        // the next burst counts
+        g.lands.realm.now += 21
+        fighter_struck(mut g, guard, 1, false)
+        assert g.lands.realm.stars(me) == 1
+        assert patrol_struck(mut g, patrol_prop(9), 1.0, 2)
+        assert g.lands.realm.stars(other) == 2 && g.combat.police.cars[0].c.drive != .Parked
+    }
+}

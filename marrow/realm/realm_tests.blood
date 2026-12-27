@@ -1,0 +1,2781 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// Tables from the checkout. Tests run in `ic/` or somewhere below it.
+pub fn Tables.load() -> Tables needs { std.sys.Fs } {
+    let root = "ic/data"
+    // The nearest one: further up may lie the data of another checkout.
+    for up in ["", "../", "../../", "../../../"] {
+        if (std.sys.Fs.read_text("${up}ic/data/realm/nations.tsv") ?? "") != "" { root = "${up}ic/data"; break }
+    }
+    Tables.read({ name => std.sys.Fs.read_text("$root/$name") ?? "" })
+}
+
+priv fn new_realm() -> Realm needs { std.sys.Fs } {
+    Realm.new(Tables.load())
+}
+
+/// The realm after a save and a load, checked to save to the same bytes again.
+priv fn reloaded(realm: Realm) -> Realm needs { std.sys.Fs } {
+    let raw = realm.save()
+    let back = new_realm()
+    assert back.load(raw) && back.save() == raw
+    back
+}
+
+test "a damaged save changes nothing" {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        let _ = realm.set_relation("ostrand", "valemont", -40)
+        realm.set_mission(7, "ostrand", "valemont", true, 2000)
+        let raw = realm.save()
+        let other = new_realm()
+        let fresh = other.save()
+        for cut in 0..raw.len() { assert !other.load(raw[0..cut]) }
+        raw[0] = raw[0] ^ 1
+        assert !other.load(raw) && other.save() == fresh
+    }
+}
+
+priv fn oracle_table(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("ic/data/oracle/$name") ?? ""
+    let chosen = if text.len() > 0 {
+        text
+    } else {
+        std.sys.Fs.read_text("../../../ic/data/oracle/$name") ?? ""
+    }
+    ic_core.Table.parse(chosen)
+}
+
+priv fn parse_i64(text: str) -> i64 {
+    std.num.parse_i64(text) ?? 0
+}
+
+priv fn parse_f64(text: str) -> f64 {
+    std.num.parse_f64(text) ?? 0.0
+}
+
+priv fn parse_bool(text: str) -> bool {
+    text == "true"
+}
+
+@overflow(wrap)
+priv fn fnv1a64(text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for byte in std.bytes.of_str(text) { hash = (hash ^ byte.to_u64()) * 1099511628211 }
+    hash
+}
+
+priv fn hex_u64(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for index in 0..16 {
+        let shift = (60 - index.to_i64() * 4).to_u64()
+        let nibble = (value >> shift) & 15
+        out.push(digits[nibble..nibble + 1])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn parse_hex_i64(text: str) -> i64 {
+    let value: i64 = 0
+    for index in 0..text.len() {
+        let ch = text[index..index + 1]
+        let digit: i64 = if ch >= "0" && ch <= "9" { std.num.parse_i64(ch) ?? 0 }
+            else if ch == "a" { 10 } else if ch == "b" { 11 } else if ch == "c" { 12 }
+            else if ch == "d" { 13 } else if ch == "e" { 14 } else if ch == "f" { 15 } else { 0 }
+        value = value * 16 + digit
+    }
+    value
+}
+
+priv fn table_columns(table: ic_core.Table, row: u64, start: u64, count: u64) -> str {
+    let out = ""
+    for column in start..start + count {
+        if column > start { out.push("\t") }
+        out.push(table.text(row, column))
+    }
+    out
+}
+
+priv fn join_pipe(items: Vec<str>) -> str {
+    let out = ""
+    for index in 0..items.len() {
+        if index > 0 { out.push("|") }
+        out.push(items[index].clone())
+    }
+    out
+}
+
+test "oracle every nation, policy and relation baseline row matches the original" {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        let table = oracle_table("realm_nations.tsv")
+        assert table.len() == 10
+        for row_index in 0..table.len() {
+            let id = table.text(row_index, 0).to_owned()
+            assert nation_exists(realm.t, id)
+            assert nation_name(realm.t, id) == table.text(row_index, 1)
+            assert nation_adjective(realm.t, id) == table.text(row_index, 2)
+            assert nation_leader(realm.t, id) == table.text(row_index, 3)
+            assert nation_color(realm.t, id) == table.text(row_index, 4)
+            assert nation_start_standing(realm.t, id) == parse_i64(table.text(row_index, 5))
+            assert join_pipe(nation_rivals(realm.t, id)) == table.text(row_index, 6)
+            assert nation_rival(realm.t, id) == table.text(row_index, 7)
+            assert nation_coastal(realm.t, id) == parse_bool(table.text(row_index, 8))
+            assert nation_short_name(realm.t, id) == table.text(row_index, 9)
+            assert nation_blurb(realm.t, id) == table.text(row_index, 10)
+        }
+        let short_table = oracle_table("realm_short_names.tsv")
+        assert short_table.len() == 17
+        for row_index in 0..short_table.len() {
+            let id = short_table.text(row_index, 0).to_owned()
+            assert nation_short_name(realm.t, id) == short_table.text(row_index, 1)
+            if !nation_exists(realm.t, id) {
+                assert nation_name(realm.t, id) == ""
+                assert nation_start_standing(realm.t, id) == 0
+                assert !nation_coastal(realm.t, id)
+            }
+        }
+        let policy_table = oracle_table("realm_policies.tsv")
+        assert policy_table.len() == 14
+        for row_index in 0..policy_table.len() {
+            let id = policy_table.text(row_index, 0).to_owned()
+            let got = policy_of(realm.t, id)
+            assert got.foreign == policy_table.text(row_index, 1)
+            assert got.domestic == policy_table.text(row_index, 2)
+            assert got.foreign_text == policy_table.text(row_index, 3)
+            assert got.domestic_text == policy_table.text(row_index, 4)
+            assert got.aggression == parse_i64(policy_table.text(row_index, 5))
+            assert got.police == parse_i64(policy_table.text(row_index, 6))
+            assert got.gun_law == policy_table.text(row_index, 7)
+            assert got.tax == parse_f64(policy_table.text(row_index, 8))
+            assert got.smuggling_risk == parse_i64(policy_table.text(row_index, 9))
+            assert got.tax_mul == parse_f64(policy_table.text(row_index, 10))
+            assert got.provoke_ticks == parse_i64(policy_table.text(row_index, 11))
+            assert got.hostile_below == parse_i64(policy_table.text(row_index, 12))
+            assert got.has_curfew == parse_bool(policy_table.text(row_index, 13))
+            assert got.curfew_fine == parse_i64(policy_table.text(row_index, 14))
+            assert got.sells_to_both == parse_bool(policy_table.text(row_index, 15))
+        }
+        let pair_table = oracle_table("realm_pairs.tsv")
+        assert pair_table.len() > 100
+        for row_index in 0..pair_table.len() {
+            let first = pair_table.text(row_index, 1).to_owned()
+            let second = pair_table.text(row_index, 2).to_owned()
+            let key = pair_table.text(row_index, 0).to_owned()
+            let expected_baseline = parse_i64(pair_table.text(row_index, 3))
+            let expected_limit = parse_i64(pair_table.text(row_index, 4))
+            assert relation_key(first, second) == key
+            assert relation_key(second, first) == key
+            assert baseline(realm.t, first, second) == expected_baseline
+            assert baseline(realm.t, second, first) == expected_baseline
+            assert war_limit(realm.t, first, second) == expected_limit
+            assert war_limit(realm.t, second, first) == expected_limit
+        }
+    }
+}
+
+test "oracle every seeded relation, war pair and reason sequence matches the original" {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        let states = oracle_table("realm_relation_states.tsv")
+        assert states.len() > 2000
+        for row_index in 0..states.len() {
+            let first = states.text(row_index, 0).to_owned()
+            let second = states.text(row_index, 1).to_owned()
+            let operation = states.text(row_index, 2).to_owned()
+            let has_stored = parse_bool(states.text(row_index, 3))
+            let stored = parse_i64(states.text(row_index, 4))
+            let has_truce = parse_bool(states.text(row_index, 5))
+            let truce_until = parse_i64(states.text(row_index, 6))
+            let delta = parse_i64(states.text(row_index, 7))
+            let day = parse_i64(states.text(row_index, 8))
+            realm.rel = Map.new()
+            realm.truce = Map.new()
+            realm.fin = Map.new()
+            realm.last_war = ""
+            if has_stored { let _ = realm.set_relation(first, second, stored) }
+            if has_truce { realm.truce.insert(relation_key(first, second), truce_until) }
+            assert relation_key(first, second) == states.text(row_index, 9)
+            assert baseline(realm.t, first, second) == parse_i64(states.text(row_index, 10))
+            assert war_limit(realm.t, first, second) == parse_i64(states.text(row_index, 11))
+            assert realm.relation(first, second) == parse_i64(states.text(row_index, 12))
+            assert realm.truce_active(first, second, day) == parse_bool(states.text(row_index, 14))
+            if operation == "set" { let _ = realm.set_relation(first, second, delta) }
+            else if operation == "add" { let _ = realm.add_relation(first, second, delta) }
+            assert realm.relation(first, second) == parse_i64(states.text(row_index, 13))
+            assert realm.truce_active(first, second, day) == parse_bool(states.text(row_index, 15))
+        }
+        let wars = oracle_table("realm_war_states.tsv")
+        assert wars.len() > 900
+        for row_index in 0..wars.len() {
+            realm.war_a = wars.text(row_index, 0).to_owned()
+            realm.war_b = wars.text(row_index, 1).to_owned()
+            let first = wars.text(row_index, 2).to_owned()
+            let second = wars.text(row_index, 3).to_owned()
+            assert realm.at_war() == parse_bool(wars.text(row_index, 4))
+            assert realm.war_between(first, second) == parse_bool(wars.text(row_index, 5))
+            assert realm.enemy_of(first) == wars.text(row_index, 6)
+        }
+        let reasons = oracle_table("realm_reasons.tsv")
+        assert reasons.len() > 80
+        let current_seq: i64 = -1
+        for row_index in 0..reasons.len() {
+            let seq = parse_i64(reasons.text(row_index, 0))
+            if seq != current_seq {
+                realm.reasons = []
+                current_seq = seq
+            }
+            let player = parse_i64(reasons.text(row_index, 2)).to_u64()
+            let nation = reasons.text(row_index, 3).to_owned()
+            realm.add_reason(player, nation, parse_i64(reasons.text(row_index, 4)),
+                reasons.text(row_index, 5).to_owned(), parse_i64(reasons.text(row_index, 6)))
+            let count = realm.reason_count(player, reasons.text(row_index, 3).to_owned())
+            assert count == parse_i64(reasons.text(row_index, 7))
+            let lines: Vec<str> = []
+            for index in 0..count {
+                lines.push(realm.reason_at(player, reasons.text(row_index, 3).to_owned(), index))
+            }
+            assert join_pipe(lines) == reasons.text(row_index, 8)
+        }
+    }
+}
+
+test "property: seeded realm save round-trips" (seed: u64) {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        let rng = ic_core.Rng.new(seed.to_i64() + 17)
+        let pool = ["ostrand", "valemont", "red_mesa", "verdant", "ironhaven", "brinehold",
+            "saltmarsh", "tarnfell", "kaldera", "sunreach", "dust_reckoning", "unknown", ""]
+        for _index in 0..rng.next_int(16) + 1 {
+            let first = pool[rng.next_int(pool.len())].clone()
+            let second = pool[rng.next_int(pool.len())].clone()
+            let _ = realm.set_relation(first, second, rng.next_int(241).to_i64() - 120)
+        }
+        for _index in 0..rng.next_int(8) + 1 {
+            let first = pool[rng.next_int(pool.len())].clone()
+            let second = pool[rng.next_int(pool.len())].clone()
+            realm.truce.insert(relation_key(first, second), rng.next_int(2000).to_i64() - 100)
+        }
+        for _index in 0..rng.next_int(6) + 1 {
+            let nation = pool[rng.next_int(pool.len())].clone()
+            let _ = realm.set_fin(nation, rng.next_int(20).to_i64())
+        }
+        realm.last_war = if rng.next_int(2) == 0 { "ostrand|valemont" } else { "" }
+        realm.war_a = pool[rng.next_int(pool.len())].clone()
+        realm.war_b = pool[rng.next_int(pool.len())].clone()
+        realm.war_end = rng.next_int(1000).to_i64()
+        realm.next_war_check = rng.next_int(1000).to_i64()
+        for index in 0..rng.next_int(6) + 1 {
+            let player = 100u64 + index
+            realm.set_mission(player, pool[rng.next_int(pool.len())].clone(),
+                pool[rng.next_int(pool.len())].clone(), rng.next_int(2) == 0,
+                rng.next_int(5000).to_i64())
+            for step in 0..rng.next_int(7) + 1 {
+                realm.add_reason(player, pool[rng.next_int(pool.len())].clone(),
+                    rng.next_int(71).to_i64() - 35,
+                    if rng.next_int(3) == 0 { "gift" } else { "trade route" },
+                    rng.next_int(30).to_i64())
+            }
+        }
+        for index in 0..rng.next_int(8) + 1 {
+            let player = 200u64 + index
+            let nation = pool[rng.next_int(pool.len())].clone()
+            let _ = realm.set_standing(player, nation, rng.next_int(241).to_i64() - 120)
+        }
+        for _index in 0..rng.next_int(5) + 1 {
+            let nation = pool[rng.next_int(pool.len())].clone()
+            realm.sites.push(Site {
+                nation: nation, capital: rng.next_int(2) == 0,
+                x: rng.next_int(500).to_i64() - 250, y: 64,
+                z: rng.next_int(500).to_i64() - 250, name: "site",
+            })
+        }
+        for index in 0..rng.next_int(5) + 1 {
+            realm.provokes.push(ProvokeEntry {
+                player: 300u64 + index, nation: pool[rng.next_int(pool.len())].clone(),
+                until: rng.next_int(2000).to_i64(),
+            })
+        }
+        for index in 0..rng.next_int(5) + 1 {
+            realm.done.push(DoneEntry {
+                player: 400u64 + index,
+                key: if rng.next_int(2) == 0 { "trade:ostrand:1" } else { "c:valemont:2:0" },
+            })
+        }
+        for index in 0..rng.next_int(5) + 1 {
+            realm.cooldowns.push(CooldownEntry {
+                player: 500u64 + index, action: "gift",
+                until: rng.next_int(5000).to_i64(),
+            })
+        }
+        for index in 0..rng.next_int(5) + 1 {
+            realm.gun_strikes.push(GunStrike {
+                player: 600u64 + index, count: rng.next_int(5).to_i64(),
+                last: rng.next_int(5000).to_i64(),
+            })
+        }
+        for index in 0..rng.next_int(4) + 1 {
+            realm.citizens.push(EmbassyCitizen {
+                player: 700u64 + index, nation: pool[rng.next_int(pool.len())].clone(),
+                since: rng.next_int(30).to_i64(),
+            })
+        }
+        for index in 0..rng.next_int(4) + 1 {
+            realm.limits.push(EmbassyLimit {
+                player: 800u64 + index, nation: pool[rng.next_int(pool.len())].clone(),
+                bucket: "env", day: rng.next_int(20).to_i64(),
+                count: rng.next_int(11).to_i64(),
+            })
+        }
+        for index in 0..rng.next_int(4) + 1 {
+            realm.agreements.push(Agreement {
+                player: 900u64 + index, nation: pool[rng.next_int(pool.len())].clone(),
+                item: "indcomplex:steel_ingot", per: 8 + rng.next_int(4).to_i64() * 8,
+                days: 5, start: rng.next_int(20).to_i64(), done: rng.next_int(5).to_i64(),
+                cur: rng.next_int(17).to_i64(), miss: rng.next_int(2).to_i64(),
+                cred: rng.next_int(2) == 0,
+            })
+        }
+        for index in 0..rng.next_int(4) + 1 {
+            realm.curfew.push(CurfewEntry {
+                player: 1000u64 + index, stage: rng.next_int(4).to_i64(),
+                last: rng.next_int(5000).to_i64(), nation_hash: rng.next_int(1000).to_i64() - 500,
+            })
+        }
+        for index in 0..rng.next_int(4) + 1 {
+            realm.papers.push(PaperEntry {
+                player: 1100u64 + index, last: rng.next_int(5000).to_i64(),
+            })
+        }
+        for index in 0..rng.next_int(4) + 1 {
+            realm.naval.push(NavalContract {
+                player: 1200u64 + index, client: pool[rng.next_int(pool.len())].clone(),
+                enemy: pool[rng.next_int(pool.len())].clone(), left: rng.next_int(6).to_i64(),
+                reward: rng.next_int(9000).to_i64(),
+            })
+        }
+        let loaded = reloaded(realm)
+        assert loaded.relation("ostrand", "valemont") == realm.relation("ostrand", "valemont")
+    }
+}
+
+test "two players keep separate mission and reason state with shared relations" {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        let first: u64 = 111
+        let second: u64 = 222
+        let _ = realm.set_relation("ostrand", "valemont", -40)
+        realm.war_a = "ostrand"
+        realm.war_b = "valemont"
+        realm.set_mission(first, "ostrand", "valemont", true, 3000)
+        realm.add_reason(first, "ostrand", 5, "gift", 10)
+        realm.add_reason(first, "ostrand", 2, "trade", 11)
+        realm.add_reason(second, "ostrand", -4, "caught", 10)
+        assert realm.mission_of(first).present && realm.mission_of(first).peace
+        assert realm.mission_of(first).deadline == 3000
+        assert !realm.mission_of(second).present
+        assert realm.reason_count(first, "ostrand") == 2
+        assert realm.reason_at(first, "ostrand", 0) == "+2  trade  (day 11)"
+        assert realm.reason_at(first, "ostrand", 1) == "+5  gift  (day 10)"
+        assert realm.reason_count(second, "ostrand") == 1
+        assert realm.reason_at(second, "ostrand", 0) == "-4  caught  (day 10)"
+        assert realm.reason_count(first, "valemont") == 0
+        assert realm.war_between("ostrand", "valemont")
+        assert realm.enemy_of("ostrand") == "valemont"
+        assert realm.enemy_of("verdant") == "red_mesa"
+        realm.clear_mission(first)
+        assert !realm.mission_of(first).present && realm.mission_of(second).present == false
+        realm.set_mission(second, "valemont", "verdant", false, 4000)
+        let loaded = reloaded(realm)
+        assert loaded.reason_count(first, "ostrand") == 2
+        assert loaded.mission_of(second).from == "valemont"
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn realm_lookup_budget(tables: Tables, realm: Realm) -> i64 {
+    baseline(tables, "ostrand", "valemont") + war_limit(tables, "ostrand", "valemont")
+        + policy_aggression(tables, "ostrand") + realm.war_end
+}
+
+test "relation, war limit and policy lookups allocate nothing" {
+    provide { std.sys.SystemFs } {
+        let realm = new_realm()
+        assert realm_lookup_budget(realm.t, realm) == -35
+    }
+}
+
+priv fn state_pool(tables: Tables) -> Vec<str> {
+    let pool: Vec<str> = []
+    for index in 0..tables.nations.len() {
+        pool.push(tables.nations.text(index, 0).to_owned())
+    }
+    pool.push("dust_reckoning")
+    pool.push("")
+    pool.push("unknown_nation")
+    pool.push("OSTRAND")
+    pool.push("")
+    pool.push("unknown")
+    pool.push("OSTRAND")
+    pool
+}
+
+priv fn reset_realm(mut realm: Realm) {
+    realm.rel = Map.new()
+    realm.truce = Map.new()
+    realm.fin = Map.new()
+    realm.last_war = ""
+    realm.war_a = ""
+    realm.war_b = ""
+    realm.war_end = 0
+    realm.next_war_check = 0
+    realm.missions = []
+    realm.reasons = []
+    realm.standing = []
+    realm.sites = []
+    realm.provokes = []
+    realm.done = []
+    realm.cooldowns = []
+    realm.gun_strikes = []
+    realm.citizens = []
+    realm.limits = []
+    realm.agreements = []
+    realm.curfew = []
+    realm.papers = []
+    realm.naval = []
+}
+
+priv fn new_market() -> ic_market.Market needs { std.sys.Fs } {
+    ic_market.Market.new(ic_market.Tables.load())
+}
+
+priv fn join_comma(items: Vec<str>) -> str {
+    let out = ""
+    for index in 0..items.len() {
+        if index > 0 { out.push(",") }
+        out.push(items[index].clone())
+    }
+    out
+}
+
+priv fn joined_reasons(realm: Realm, player: u64, nation: str) -> str {
+    let count = realm.reason_count(player, nation)
+    let lines: Vec<str> = []
+    for index in 0..count {
+        lines.push(realm.reason_at(player, nation, index))
+    }
+    join_pipe(lines)
+}
+
+test "oracle standing defaults, seeded states and add calls match the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let defaults = oracle_table("realm_standing_defaults.tsv")
+        assert defaults.len() == 14
+        for row in 0..defaults.len() {
+            let id = defaults.text(row, 0).to_owned()
+            assert nation_start_standing(tables, id) == parse_i64(defaults.text(row, 1))
+            if id == "dust_reckoning" {
+                assert realm.standing(tables, 1, id) == parse_i64(defaults.text(row, 3))
+                assert realm.extra_standing(tables, 1, id) == parse_i64(defaults.text(row, 3))
+            } else {
+                assert realm.standing(tables, 1, id) == parse_i64(defaults.text(row, 2))
+                assert realm.extra_standing(tables, 1, id) == parse_i64(defaults.text(row, 3))
+            }
+        }
+        let pool = state_pool(tables)
+        let states = oracle_table("realm_standing_states.tsv")
+        assert states.len() == 2000
+        for row in 0..states.len() {
+            reset_realm(mut realm)
+            let seed = parse_i64(states.text(row, 0))
+            let rng = ic_core.Rng.new(seed)
+            let player = 1000u64 + row
+            let nation = pool[rng.next_int(pool.len())].clone()
+            let has_init = rng.next_int(2) == 0
+            let init = rng.next_int(321).to_i64() - 160
+            if has_init { let _ = realm.set_standing(player, nation, init) }
+            let dust = nation == "dust_reckoning"
+            let before = if dust {
+                if realm.stored_standing(player, nation) { realm.standing_value(player, nation) } else { 0 }
+            } else {
+                realm.standing(tables, player, nation)
+            }
+            let extra_before = if dust { realm.extra_standing(tables, player, nation) } else { 0 }
+            let op_index = rng.next_int(3)
+            let operation = if op_index == 0 { "set" } else if op_index == 1 { "add" } else { "query" }
+            let arg = rng.next_int(241).to_i64() - 120
+            if operation == "set" { let _ = realm.set_standing(player, nation, arg) }
+            else if operation == "add" { let _ = realm.add_standing_raw(tables, player, nation, arg) }
+            let after = if dust {
+                if realm.stored_standing(player, nation) { realm.standing_value(player, nation) } else { 0 }
+            } else {
+                realm.standing(tables, player, nation)
+            }
+            let extra_after = if dust { realm.extra_standing(tables, player, nation) } else { 0 }
+            let has_stored = realm.stored_standing(player, nation)
+            let stored_val = realm.standing_value(player, nation)
+            assert nation == states.text(row, 1)
+            assert has_init == parse_bool(states.text(row, 2))
+            assert init == parse_i64(states.text(row, 3))
+            assert operation == states.text(row, 4)
+            assert arg == parse_i64(states.text(row, 5))
+            assert before == parse_i64(states.text(row, 6))
+            assert after == parse_i64(states.text(row, 7))
+            assert extra_before == parse_i64(states.text(row, 8))
+            assert extra_after == parse_i64(states.text(row, 9))
+            assert has_stored == parse_bool(states.text(row, 10))
+            assert stored_val == parse_i64(states.text(row, 11))
+        }
+        let calls = oracle_table("realm_standing_calls.tsv")
+        assert calls.len() == 800
+        let letters = ["a", "b", "c", "d", "e", "f", "g", "h"]
+        for row in 0..calls.len() {
+            reset_realm(mut realm)
+            let seed = parse_i64(calls.text(row, 0))
+            let rng = ic_core.Rng.new(seed)
+            let player = 2000u64 + row
+            let nation = pool[rng.next_int(pool.len())].clone()
+            let has_init = rng.next_int(2) == 0
+            let init = rng.next_int(241).to_i64() - 120
+            if has_init { let _ = realm.set_standing(player, nation, init) }
+            let delta = rng.next_int(241).to_i64() - 120
+            let zero = rng.next_int(8) == 0
+            let real_delta = if zero { 0 } else { delta }
+            let why = if rng.next_int(4) == 0 { "" } else { "why ${letters[rng.next_int(8)]}" }
+            let day = rng.next_int(60).to_i64()
+            let change = realm.add_standing(tables, player, nation, real_delta, why, day)
+            assert nation == calls.text(row, 1)
+            assert has_init == parse_bool(calls.text(row, 2))
+            assert init == parse_i64(calls.text(row, 3))
+            assert real_delta == parse_i64(calls.text(row, 4))
+            assert why == calls.text(row, 5)
+            assert day == parse_i64(calls.text(row, 6))
+            assert change.before == parse_i64(calls.text(row, 7))
+            assert change.after == parse_i64(calls.text(row, 8))
+            assert realm.stored_standing(player, nation) == parse_bool(calls.text(row, 9))
+            assert realm.standing_value(player, nation) == parse_i64(calls.text(row, 10))
+            assert realm.reason_count(player, nation) == parse_i64(calls.text(row, 11))
+            assert joined_reasons(realm, player, nation) == calls.text(row, 12)
+            assert change.changed == (change.before != change.after)
+        }
+    }
+}
+
+test "oracle territory, sanctions and policy thresholds match the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let policies = oracle_table("realm_policies.tsv")
+        for row in 0..policies.len() {
+            let id = policies.text(row, 0).to_owned()
+            assert provoke_ticks(tables, id) == parse_i64(policies.text(row, 11))
+            assert hostile_below(tables, id) == parse_i64(policies.text(row, 12))
+            assert has_curfew(id) == parse_bool(policies.text(row, 13))
+            assert curfew_fine(tables, id) == parse_i64(policies.text(row, 14))
+            assert sells_to_both(tables, id) == parse_bool(policies.text(row, 15))
+        }
+        let territory = oracle_table("realm_territory.tsv")
+        assert territory.len() == 2200
+        for row in 0..territory.len() {
+            reset_realm(mut realm)
+            let seed = parse_i64(territory.text(row, 0))
+            let rng = ic_core.Rng.new(seed)
+            let site_count = 1 + rng.next_int(8)
+            assert site_count.to_i64() == parse_i64(territory.text(row, 1))
+            for index in 0..site_count {
+                let nation = tables.nations.text(rng.next_int(tables.nations.len()), 0).to_owned()
+                let capital = rng.next_bool()
+                let site_x = rng.next_int(801).to_i64() - 400
+                let site_z = rng.next_int(801).to_i64() - 400
+                realm.sites.push(Site {
+                    nation: nation, capital: capital, x: site_x, y: 64, z: site_z, name: "site",
+                })
+            }
+            let has_town = rng.next_int(2) == 0
+            let town_x = rng.next_int(801).to_i64() - 400
+            let town_z = rng.next_int(801).to_i64() - 400
+            let x = rng.next_int(1001).to_i64() - 500
+            let z = rng.next_int(1001).to_i64() - 500
+            assert has_town == parse_bool(territory.text(row, 2))
+            assert town_x == parse_i64(territory.text(row, 3))
+            assert town_z == parse_i64(territory.text(row, 4))
+            assert x == parse_i64(territory.text(row, 5))
+            assert z == parse_i64(territory.text(row, 6))
+            assert realm.territory_at(tables, x, z, town_x, town_z, has_town) == territory.text(row, 7)
+        }
+        let sanctioned = oracle_table("realm_sanctioned.tsv")
+        assert sanctioned.len() == 2200
+        for row in 0..sanctioned.len() {
+            reset_realm(mut realm)
+            let seed = parse_i64(sanctioned.text(row, 0))
+            let rng = ic_core.Rng.new(seed)
+            let player = 3000u64 + row
+            for i in 0..tables.nations.len() {
+                for j in i + 1..tables.nations.len() {
+                    if rng.next_int(2) == 0 {
+                        let first = tables.nations.text(i, 0)
+                        let second = tables.nations.text(j, 0)
+                        let value = rng.next_int(241).to_i64() - 120
+                        realm.rel.insert(relation_key(first, second), value)
+                    }
+                }
+            }
+            for index in 0..tables.nations.len() {
+                let nation = tables.nations.text(index, 0).to_owned()
+                let value = rng.next_int(201).to_i64() - 100
+                let _ = realm.set_standing(player, nation, value)
+            }
+            let nation = tables.nations.text(rng.next_int(tables.nations.len()), 0).to_owned()
+            assert realm.sanctioned(tables, player, nation) == sanctioned.text(row, 2)
+        }
+    }
+}
+
+test "oracle unit values, diplomatic actions, contracts and smuggle routes match" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let units = oracle_table("realm_unit.tsv")
+        assert units.len() == 32
+        for row in 0..units.len() {
+            assert unit(units.text(row, 0)) == parse_i64(units.text(row, 1))
+        }
+        let actions = oracle_table("realm_diplo_actions.tsv")
+        assert actions.len() == 8
+        for row in 0..actions.len() {
+            let id = actions.text(row, 1).to_owned()
+            assert action_row(tables, id) >= 0
+            assert action_cost(tables, id) == parse_i64(actions.text(row, 3))
+            assert action_min_standing(tables, id) == parse_i64(actions.text(row, 4))
+            assert action_cooldown_ticks(tables, id) == parse_i64(actions.text(row, 5)) * 1200
+            assert action_caught(tables, id) == parse_i64(actions.text(row, 6))
+        }
+        let smuggle = oracle_table("realm_smuggle.tsv")
+        assert smuggle.len() == 120
+        for row in 0..smuggle.len() {
+            let nation = smuggle.text(row, 0).to_owned()
+            let day = parse_i64(smuggle.text(row, 1))
+            let is_smuggler = parse_bool(smuggle.text(row, 2))
+            assert smuggler(nation) == is_smuggler
+            if is_smuggler {
+                assert realm.smuggle_dest(tables, day, nation) == smuggle.text(row, 3)
+            }
+        }
+        let contract_rows = oracle_table("realm_contracts.tsv")
+        assert contract_rows.len() > 2400
+        let row_index = 0
+        while row_index < contract_rows.len() {
+            let nation = contract_rows.text(row_index, 0).to_owned()
+            let day = parse_i64(contract_rows.text(row_index, 1))
+            let war_tag = parse_i64(contract_rows.text(row_index, 2))
+            let citizen = parse_bool(contract_rows.text(row_index, 3))
+            let resolved_enemy = contract_rows.text(row_index, 4).to_owned()
+            reset_realm(mut realm)
+            if war_tag > 0 {
+                realm.war_a = nation.clone()
+                realm.war_b = resolved_enemy.clone()
+            }
+            let got = contracts(tables, realm, day, nation, citizen)
+            assert realm.enemy_of(nation) == resolved_enemy
+            let idx = 0
+            while row_index < contract_rows.len() {
+                if contract_rows.text(row_index, 0) != nation
+                    || parse_i64(contract_rows.text(row_index, 1)) != day
+                    || parse_i64(contract_rows.text(row_index, 2)) != war_tag
+                    || parse_bool(contract_rows.text(row_index, 3)) != citizen { break }
+                assert idx < got.len()
+                let item = got[idx]
+                assert parse_i64(contract_rows.text(row_index, 5)) == idx.to_i64()
+                assert item.kind == contract_rows.text(row_index, 6)
+                assert item.item == contract_rows.text(row_index, 7)
+                assert item.count == parse_i64(contract_rows.text(row_index, 8))
+                assert item.reward == parse_i64(contract_rows.text(row_index, 9))
+                assert item.war == parse_bool(contract_rows.text(row_index, 10))
+                assert item.enemy == contract_rows.text(row_index, 11)
+                assert item.standing == parse_i64(contract_rows.text(row_index, 12))
+                idx += 1
+                row_index += 1
+            }
+            assert idx == got.len()
+        }
+    }
+}
+
+test "oracle diplomatic requests match original state and money hooks" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let requests = oracle_table("realm_requests.tsv")
+        assert requests.len() == 700
+        let market = new_market()
+        for row in 0..requests.len() {
+            reset_realm(mut realm)
+            let player = 500000u64 + row
+            let action = requests.text(row, 1).to_owned()
+            let a = requests.text(row, 2).to_owned()
+            let b = requests.text(row, 3).to_owned()
+            let day = parse_i64(requests.text(row, 4))
+            let rng_seed = parse_i64(requests.text(row, 5))
+            let charge_ok = parse_bool(requests.text(row, 6))
+            let cap_b = parse_bool(requests.text(row, 7))
+            let standing_a = parse_i64(requests.text(row, 8))
+            let standing_b = parse_i64(requests.text(row, 9))
+            let has_rel = parse_bool(requests.text(row, 10))
+            let rel_val = parse_i64(requests.text(row, 11))
+            let has_truce = parse_bool(requests.text(row, 12))
+            let truce_until = parse_i64(requests.text(row, 13))
+            let fin_a = parse_i64(requests.text(row, 14))
+            let war_present = parse_bool(requests.text(row, 15))
+            let war_a = requests.text(row, 16).to_owned()
+            let war_b = requests.text(row, 17).to_owned()
+            let war_end = parse_i64(requests.text(row, 18))
+            let war_next = parse_i64(requests.text(row, 19))
+            let _ = realm.set_standing(player, a, standing_a)
+            if b != "" { let _ = realm.set_standing(player, b, standing_b) }
+            if cap_b && b != "" {
+                realm.sites.push(Site { nation: b.clone(), capital: true, x: 100, y: 64, z: 200, name: "capital" })
+            }
+            if has_rel && b != "" { realm.rel.insert(relation_key(a, b), rel_val) }
+            if has_truce && b != "" { realm.truce.insert(relation_key(a, b), truce_until) }
+            if fin_a != 0 { realm.fin.insert(a.clone(), fin_a) }
+            if war_present {
+                realm.war_a = war_a.clone()
+                realm.war_b = war_b.clone()
+                realm.war_end = war_end
+                realm.next_war_check = war_next
+            }
+            market.ensure_account(player, "", 0)
+            if market.acct.p_idx.lookup(player) is .Some(index) {
+                market.acct.p_bal[index] = if charge_ok { 10000000 } else { 0 }
+            }
+            let rng = ic_core.Rng.new(rng_seed)
+            let outcome = realm.request(tables, mut market, player, action, a, b,
+                day, 0, 0, mut rng)
+            assert outcome.charges == requests.text(row, 20)
+            assert outcome.deposits == requests.text(row, 21)
+            if b != "" { assert realm.relation(a, b) == parse_i64(requests.text(row, 22)) }
+            assert (realm.truce.lookup(relation_key(a, b)) ?? 0) == parse_i64(requests.text(row, 23))
+            assert realm.fin_value(a) == parse_i64(requests.text(row, 24))
+            assert realm.standing(tables, player, a) == parse_i64(requests.text(row, 25))
+            if b != "" { assert realm.standing(tables, player, b) == parse_i64(requests.text(row, 26)) }
+            assert realm.reason_count(player, a) == parse_i64(requests.text(row, 27))
+            assert realm.reason_at(player, a, 0) == requests.text(row, 28)
+            let mission = realm.mission_of(player)
+            assert mission.present == parse_bool(requests.text(row, 29))
+            if mission.present {
+                assert mission.from == requests.text(row, 30)
+                assert mission.to == requests.text(row, 31)
+                assert mission.peace == parse_bool(requests.text(row, 32))
+                assert mission.deadline == parse_i64(requests.text(row, 33))
+            }
+            assert realm.war_a == requests.text(row, 34)
+            assert realm.war_b == requests.text(row, 35)
+            assert realm.war_end == parse_i64(requests.text(row, 36))
+            assert realm.next_war_check == parse_i64(requests.text(row, 37))
+            let cooldown = realm.cooldown_until(player, action)
+            let cooldown_set = parse_bool(requests.text(row, 38))
+            assert (cooldown > 0) == cooldown_set
+            assert (if cooldown_set { cooldown } else { 0 }) == parse_i64(requests.text(row, 39))
+        }
+    }
+}
+
+test "mission delivery pays, moves relations and expires cleanly" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let market = new_market()
+        let player: u64 = 11
+        market.ensure_account(player, "", 0)
+        let start_balance = market.personal_balance(player)
+        let _ = realm.set_standing(player, "ostrand", 30)
+        let _ = realm.set_standing(player, "valemont", -20)
+        realm.sites.push(Site { nation: "valemont", capital: true, x: 100, y: 64, z: 200, name: "Valemont" })
+        realm.set_mission(player, "ostrand", "valemont", true, 5000)
+        let relation_before = realm.relation("ostrand", "valemont")
+        let outside = realm.deliver_mission(tables, mut market, player, 5, 1000, 160, 200)
+        assert !outside.delivered && realm.mission_of(player).present
+        let delivered = realm.deliver_mission(tables, mut market, player, 5, 1000, 120, 210)
+        assert delivered.delivered && delivered.deposits == "800@Diplomatic letter"
+        assert !realm.mission_of(player).present
+        assert realm.relation("ostrand", "valemont") == relation_before + 12
+        assert realm.standing(tables, player, "valemont") == -16
+        assert realm.standing(tables, player, "ostrand") == 33
+        assert market.personal_balance(player) == start_balance + 800
+        realm.set_mission(player, "ostrand", "verdant", false, 900)
+        let stale = realm.deliver_mission(tables, mut market, player, 5, 1000, 0, 0)
+        assert stale.expired && !realm.mission_of(player).present
+        assert realm.reason_at(player, "valemont", 0) == "+4  Delivered a letter  (day 5)"
+    }
+}
+
+test "oracle statements and 50 seeded 400-day world steps match the original day by day" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let statements = oracle_table("realm_statements.tsv")
+        assert statements.len() == 90
+        for row in 0..statements.len() {
+            let a = statements.text(row, 0).to_owned()
+            let b = statements.text(row, 1).to_owned()
+            assert policy_of(tables, a).foreign == statements.text(row, 2)
+            assert statement(tables, a, b) == statements.text(row, 3)
+        }
+        let world = oracle_table("realm_worldstep.tsv")
+        assert world.len() == 20000
+        let ids = realm_ids(tables)
+        let seed_seen: i64 = -1
+        let diplo_rng = ic_core.Rng.new(0)
+        let factions_rng = ic_core.Rng.new(0)
+        let full = oracle_table("realm_worldstep_full.tsv")
+        assert full.len() == 400
+        let full_row: u64 = 0
+        for row in 0..world.len() {
+            let seed = parse_hex_i64(world.text(row, 0))
+            let day = parse_i64(world.text(row, 1))
+            if seed != seed_seen {
+                reset_realm(mut realm)
+                seed_seen = seed
+                diplo_rng = ic_core.Rng.new(seed)
+                factions_rng = ic_core.Rng.new(seed)
+            }
+            let _ = realm.world_step(tables, day, mut diplo_rng, mut factions_rng)
+            let rel_parts: Vec<str> = []
+            let truce_parts: Vec<str> = []
+            let fin_parts: Vec<str> = []
+            let rel_values: Vec<str> = []
+            let truce_values: Vec<str> = []
+            let fin_values: Vec<str> = []
+            for index in 0..ids.len() {
+                let id = ids[index].clone()
+                fin_parts.push("${id}=${realm.fin_value(id)}")
+                fin_values.push("${realm.fin_value(id)}")
+                for other in index + 1..ids.len() {
+                    let key = relation_key(id, ids[other])
+                    let value = realm.relation(id, ids[other])
+                    let until = realm.truce.lookup(key) ?? 0
+                    rel_parts.push("${key}=${value}")
+                    truce_parts.push("${key}=${until}")
+                    rel_values.push("$value")
+                    truce_values.push("$until")
+                }
+            }
+            // The states written in full come first: they say what differs, the hash only that something does.
+            if day % 50 == 0 {
+                assert full.text(full_row, 0) == world.text(row, 0)
+                assert parse_i64(full.text(full_row, 1)) == day
+                assert realm.last_war == full.text(full_row, 2)
+                assert realm.war_a == full.text(full_row, 3)
+                assert realm.war_b == full.text(full_row, 4)
+                assert realm.war_end == parse_i64(full.text(full_row, 5))
+                assert realm.next_war_check == parse_i64(full.text(full_row, 6))
+                assert join_comma(rel_values) == full.text(full_row, 7)
+                assert join_comma(truce_values) == full.text(full_row, 8)
+                assert join_comma(fin_values) == full.text(full_row, 9)
+                full_row += 1
+            }
+            let head = "${realm.last_war}\t${realm.war_a}\t${realm.war_b}\t${realm.war_end}\t${realm.next_war_check}"
+            let state = "$head\t${join_comma(rel_parts)}\t${join_comma(truce_parts)}\t${join_comma(fin_parts)}"
+            assert hex_u64(fnv1a64(state)) == world.text(row, 2)
+        }
+    }
+}
+
+
+priv fn standings_string(realm: Realm, tables: Tables, player: u64) -> str {
+    let parts: Vec<str> = []
+    for index in 0..tables.nations.len() {
+        let id = tables.nations.text(index, 0).to_owned()
+        parts.push("${id}=${realm.standing(tables, player, id)}")
+    }
+    join_comma(parts)
+}
+
+priv fn fund_account(mut market: ic_market.Market, player: u64, amount: i64) {
+    market.ensure_account(player, "", 0)
+    if market.acct.p_idx.lookup(player) is .Some(index) {
+        market.acct.p_bal[index] = amount
+    }
+}
+
+priv fn tables_match(tables: ic_core.Table, oracle: ic_core.Table, width: u64) -> bool {
+    if tables.len().to_i64() != oracle.len().to_i64() { return false }
+    for row in 0..oracle.len() {
+        for column in 0..width {
+            if tables.text(row, column) != oracle.text(row, column) { return false }
+        }
+    }
+    true
+}
+
+test "oracle citizenship, perks, gifts, envoys and supply agreements match the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let market = new_market()
+        let prices = oracle_table("realm_citizenship_prices.tsv")
+        assert prices.len() == 11
+        for row in 0..prices.len() {
+            let id = prices.text(row, 0).to_owned()
+            assert citizenship_price(tables, id) == parse_i64(prices.text(row, 1))
+        }
+        let perks_table = oracle_table("realm_embassy_perks.tsv")
+        assert perks_table.len() == 60
+        let perk_nations: Vec<str> = []
+        for row in 0..perks_table.len() {
+            let nation = perks_table.text(row, 0).to_owned()
+            let seen = false
+            for index in 0..perk_nations.len() {
+                if perk_nations[index] == nation { seen = true }
+            }
+            if !seen {
+                perk_nations.push(nation.clone())
+                let lines: Vec<str> = []
+                for check in 0..perks_table.len() {
+                    if perks_table.text(check, 0) == nation {
+                        lines.push(perks_table.text(check, 2).to_owned())
+                    }
+                }
+                assert join_pipe(perks(tables, nation)) == join_pipe(lines)
+            }
+        }
+        assert perks_table.len() == 60
+        let cit = oracle_table("realm_embassy_cit.tsv")
+        assert cit.len() == 140
+        for row in 0..cit.len() {
+            reset_realm(mut realm)
+            let player = 700000u64 + row
+            let action = cit.text(row, 1).to_owned()
+            let nation = cit.text(row, 2).to_owned()
+            let day = parse_i64(cit.text(row, 3))
+            let old_citizen = cit.text(row, 4).to_owned()
+            let wanted = parse_bool(cit.text(row, 5))
+            let provoked = parse_bool(cit.text(row, 6))
+            let charge_ok = parse_bool(cit.text(row, 7))
+            let standing = parse_i64(cit.text(row, 8))
+            let _ = realm.set_standing(player, nation, standing)
+            if old_citizen != "" { realm.set_citizen(player, old_citizen, 0) }
+            fund_account(mut market, player, if charge_ok { 1000000 } else { 0 })
+            let outcome = if action == "cit_buy" {
+                realm.buy_citizen(tables, mut market, player, nation, day, CitizenAccess { wanted: wanted, provoked: provoked })
+            } else {
+                realm.renounce_citizen(tables, player, nation)
+            }
+            assert citizenship_price(tables, nation) == parse_i64(cit.text(row, 9))
+            assert outcome.charges == cit.text(row, 10)
+            assert outcome.deposits == cit.text(row, 11)
+            assert outcome.message == cit.text(row, 12)
+            assert realm.citizen_of(player) == cit.text(row, 13)
+            assert standings_string(realm, tables, player) == cit.text(row, 14)
+            assert realm.reason_count(player, nation) == parse_i64(cit.text(row, 15))
+            assert realm.reason_at(player, nation, 0) == cit.text(row, 16)
+        }
+        let env = oracle_table("realm_embassy_env.tsv")
+        assert env.len() == 180
+        for row in 0..env.len() {
+            reset_realm(mut realm)
+            let player = 710000u64 + row
+            let action = env.text(row, 1).to_owned()
+            let nation = env.text(row, 2).to_owned()
+            let day = parse_i64(env.text(row, 3))
+            let game_time = parse_i64(env.text(row, 5))
+            let standing = parse_i64(env.text(row, 6))
+            let provoked = parse_bool(env.text(row, 7))
+            let used_env = parse_i64(env.text(row, 8))
+            let used_deal = parse_i64(env.text(row, 9))
+            let used_part = parse_i64(env.text(row, 10))
+            let used_fav = parse_i64(env.text(row, 11))
+            let have = parse_i64(env.text(row, 12))
+            let held = parse_i64(env.text(row, 13))
+            let item = env.text(row, 14).to_owned()
+            let base_price = parse_i64(env.text(row, 15))
+            let _ = realm.set_standing(player, nation, standing)
+            realm.set_limit(player, nation, "env", day, used_env)
+            realm.set_limit(player, nation, "deal", day, used_deal)
+            realm.set_limit(player, nation, "part", day, used_part)
+            realm.set_limit(player, nation, "fav", day, used_fav)
+            for site_index in 0..tables.nations.len() {
+                let site_nation = tables.nations.text(site_index, 0).to_owned()
+                realm.sites.push(Site {
+                    nation: site_nation, capital: true, x: 100 + site_index.to_i64() * 300,
+                    y: 64, z: 200 + site_index.to_i64() * 300, name: "capital",
+                })
+            }
+            fund_account(mut market, player, 1000000)
+            let message = ""
+            let deposits = ""
+            let charges = ""
+            let bucket = ""
+            let have_after = have
+            let crate_dest = ""
+            let crate_reward: i64 = 0
+            let crate_deadline: i64 = 0
+            if action == "env_deal" {
+                let offers = contracts(tables, realm, day, nation, false)
+                let offer = offers[0]
+                assert offer.item == item
+                let outcome = realm.envoy_deal(tables, mut market, player, nation, day, have, provoked)
+                message = outcome.message
+                deposits = outcome.deposits
+                charges = outcome.charges
+                bucket = "deal"
+                have_after = have - outcome.consumed
+            } else if action == "env_part" {
+                let outcome = realm.envoy_part(tables, mut market, player, nation, day, held,
+                    item, PartPrice { value: base_price, cap: parse_f64(env.text(row, 28)) }, provoked)
+                message = outcome.message
+                deposits = outcome.deposits
+                charges = outcome.charges
+                bucket = "part"
+                have_after = held - outcome.consumed
+            } else {
+                let outcome = realm.envoy_favour(tables, market, player, nation, day, game_time,
+                    FavourAccess { provoked: provoked, has_crate: false })
+                message = outcome.message
+                bucket = "fav"
+                crate_dest = outcome.dest.clone()
+                crate_reward = outcome.reward
+                if crate_dest != "" { crate_deadline = outcome.deadline - game_time }
+            }
+            assert message == env.text(row, 18)
+            assert charges == env.text(row, 16)
+            assert deposits == env.text(row, 17)
+            assert standings_string(realm, tables, player) == env.text(row, 19)
+            assert realm.reason_count(player, nation) == parse_i64(env.text(row, 20))
+            assert realm.reason_at(player, nation, 0) == env.text(row, 21)
+            assert realm.used_limit(player, nation, "env", day) == parse_i64(env.text(row, 22))
+            assert realm.used_limit(player, nation, bucket, day) == parse_i64(env.text(row, 23))
+            assert have_after == parse_i64(env.text(row, 24))
+            assert crate_dest == env.text(row, 25)
+            assert crate_reward == parse_i64(env.text(row, 26))
+            assert crate_deadline == parse_i64(env.text(row, 27))
+        }
+        let agr = oracle_table("realm_embassy_agr.tsv")
+        assert agr.len() == 180
+        for row in 0..agr.len() {
+            reset_realm(mut realm)
+            let player = 720000u64 + row
+            let action = agr.text(row, 1).to_owned()
+            let nation = agr.text(row, 2).to_owned()
+            let day = parse_i64(agr.text(row, 3))
+            let day_time = parse_i64(agr.text(row, 4))
+            let standing = parse_i64(agr.text(row, 6))
+            let provoked = parse_bool(agr.text(row, 7))
+            let used_env = parse_i64(agr.text(row, 8))
+            let have = parse_i64(agr.text(row, 9))
+            let in_item = agr.text(row, 10).to_owned()
+            let in_per = parse_i64(agr.text(row, 11))
+            let in_days = parse_i64(agr.text(row, 12))
+            let in_start = parse_i64(agr.text(row, 13))
+            let in_done = parse_i64(agr.text(row, 14))
+            let in_cur = parse_i64(agr.text(row, 15))
+            let in_miss = parse_i64(agr.text(row, 16))
+            let in_cred = parse_bool(agr.text(row, 17))
+            let shop_price = parse_i64(agr.text(row, 35))
+            let _ = realm.set_standing(player, nation, standing)
+            realm.set_limit(player, nation, "env", day, used_env)
+            fund_account(mut market, player, 1000000)
+            let outcome = EmbassyOutcome { message: "", charges: "", deposits: "", consumed: 0 }
+            if action == "agr_start" {
+                outcome = realm.agr_start(tables, mut market, player, nation, day, day_time, provoked)
+            } else {
+                let _setup = realm.agr_start(tables, mut market, player, nation, day, day_time, provoked)
+                let has_initial = realm.has_agreement(player, nation)
+                assert has_initial == (in_item != "")
+                if has_initial {
+                    let slot: u64 = 0
+                    for index in 0..realm.agreements.len() {
+                        if realm.agreements[index].player == player
+                            && realm.agreements[index].nation == nation { slot = index }
+                    }
+                    assert realm.agreements[slot].item == in_item
+                    assert realm.agreements[slot].per == in_per
+                    realm.agreements[slot].item = in_item.clone()
+                    realm.agreements[slot].per = in_per
+                    realm.agreements[slot].days = in_days
+                    realm.agreements[slot].start = in_start
+                    realm.agreements[slot].done = in_done
+                    realm.agreements[slot].cur = in_cur
+                    realm.agreements[slot].miss = in_miss
+                    realm.agreements[slot].cred = in_cred
+                }
+                if action == "sync" {
+                    outcome = realm.sync_embassy(tables, mut market, player, day, { _item => shop_price })
+                } else if action == "agr_deliver" {
+                    outcome = realm.agr_deliver(tables, mut market, player, nation, day, have,
+                        { _item => shop_price })
+                } else {
+                    outcome = realm.agr_cancel(tables, player, nation, day)
+                }
+            }
+            assert outcome.message == agr.text(row, 20)
+            assert outcome.charges == agr.text(row, 18)
+            assert outcome.deposits == agr.text(row, 19)
+            assert standings_string(realm, tables, player) == agr.text(row, 21)
+            assert realm.reason_count(player, nation) == parse_i64(agr.text(row, 22))
+            assert realm.reason_at(player, nation, 0) == agr.text(row, 23)
+            let present = realm.has_agreement(player, nation)
+            assert present == parse_bool(agr.text(row, 24))
+            if present {
+                let slot: u64 = 0
+                for index in 0..realm.agreements.len() {
+                    if realm.agreements[index].player == player
+                        && realm.agreements[index].nation == nation { slot = index }
+                }
+                let agreement = realm.agreements[slot]
+                assert agreement.item == agr.text(row, 25)
+                assert agreement.per == parse_i64(agr.text(row, 26))
+                assert agreement.days == parse_i64(agr.text(row, 27))
+                assert agreement.start == parse_i64(agr.text(row, 28))
+                assert agreement.done == parse_i64(agr.text(row, 29))
+                assert agreement.cur == parse_i64(agr.text(row, 30))
+                assert agreement.miss == parse_i64(agr.text(row, 31))
+                assert agreement.cred == parse_bool(agr.text(row, 32))
+            }
+            assert realm.used_limit(player, nation, "env", day) == parse_i64(agr.text(row, 33))
+            assert have - outcome.consumed == parse_i64(agr.text(row, 34))
+        }
+    }
+}
+
+test "oracle desert folk and trade standing match the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        assert tables_match(tables.desert_folk, oracle_table("realm_desert_folk.tsv"), 2)
+        assert tables_match(tables.item_names, oracle_table("realm_item_names.tsv"), 2)
+        let folk = oracle_table("realm_desert_folk.tsv")
+        for row in 0..folk.len() {
+            assert desert_folk(tables, parse_i64(folk.text(row, 0))) == folk.text(row, 1)
+        }
+        assert desert_folk(tables, 0) == folklore_head()
+        assert desert_allowed(DesertAccess { near_raid: true, hostile: false }, "dust_tea").allowed
+        assert !desert_allowed(DesertAccess { near_raid: true, hostile: false }, "dust_arms").allowed
+        assert !desert_allowed(DesertAccess { near_raid: false, hostile: true }, "dust_arms").allowed
+        let change = realm.open_market_trade(tables, 99, "ostrand", 4)
+        assert change.changed && change.after == 1 && change.message == "Ostrand Union standing +1 -> 1  (Trade)"
+        let again = realm.open_market_trade(tables, 99, "ostrand", 4)
+        assert !again.changed && again.after == 1
+        let next_day = realm.open_market_trade(tables, 99, "ostrand", 5)
+        assert next_day.changed && next_day.after == 2
+    }
+}
+
+priv fn folklore_head() -> str {
+    "Fewer buyers since the soldiers came. Mind the stalls on the left; they are honest."
+}
+
+test "curfew, tarnfell papers and gun law charge through the market" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let market = new_market()
+        fund_account(mut market, 1, 1200)
+        let warning = realm.curfew_step(tables, mut market, 1, "ostrand", 0, 1000, true)
+        assert warning.active && warning.charged == 0
+        assert warning.message == "Curfew in Ostrand Union. Get indoors or leave, or you will be fined."
+        let waiting = realm.curfew_step(tables, mut market, 1, "ostrand", 0, 2000, true)
+        assert waiting.message == "" && waiting.charged == 0
+        let fined = realm.curfew_step(tables, mut market, 1, "ostrand", 0, 2300, true)
+        assert fined.charge_paid && fined.charged == 240
+        assert fined.message == "Curfew fine: $240."
+        assert market.personal_balance(1) == 960
+        let leave = realm.curfew_step(tables, mut market, 1, "ostrand", 0, 2400, false)
+        assert !leave.active && realm.curfew.len() == 0
+        let _ = realm.set_standing(1, "tarnfell", 10)
+        let papers = realm.papers_step(tables, mut market, 1, "tarnfell", 0, 1000)
+        assert papers.charge_paid && papers.charged == 120
+        assert papers.message == "Tarnfell border papers check: $120 entry fee. Higher standing makes it free."
+        assert market.personal_balance(1) == 840
+        let no_check = realm.papers_step(tables, mut market, 1, "tarnfell", 0, 5000)
+        assert no_check.charged == 0 && no_check.message == ""
+        let _ = realm.set_standing(1, "tarnfell", 25)
+        let welcome = realm.papers_step(tables, mut market, 1, "tarnfell", 0, 13001)
+        assert welcome.charged == 0 && welcome.message == "Tarnfell papers check: in order. Welcome."
+        assert market.personal_balance(1) == 840
+        let banned = realm.gun_law_step(tables, mut market, 0, 2, "ostrand", GunCarry { holding: true, licensed: false }, 1000)
+        assert banned.message == "Ostrand Union bans carrying guns in the open. Put it away."
+        let banned_wait = realm.gun_law_step(tables, mut market, 0, 2, "ostrand", GunCarry { holding: true, licensed: false }, 1500)
+        assert banned_wait.message == ""
+        let last_warning = realm.gun_law_step(tables, mut market, 0, 2, "ostrand", GunCarry { holding: true, licensed: false }, 1601)
+        assert last_warning.message == "Last warning: holster that weapon or Ostrander police will deal with you."
+        let armed = realm.gun_law_step(tables, mut market, 0, 2, "ostrand", GunCarry { holding: true, licensed: false }, 2202)
+        assert armed.provoked && realm.provoked(2, "ostrand", 2202)
+        assert realm.standing(tables, 2, "ostrand") == -5
+        let licensed = realm.gun_law_step(tables, mut market, 0, 2, "valemont", GunCarry { holding: true, licensed: false }, 3000)
+        assert licensed.message == "Valemont Republic requires a gun licence. Buy one at a gun shop or put the weapon away."
+        let licensed_warn = realm.gun_law_step(tables, mut market, 0, 2, "valemont", GunCarry { holding: true, licensed: false }, 3601)
+        assert licensed_warn.message == "Last warning: no licence, no weapon. A fine is next."
+        fund_account(mut market, 2, 500)
+        let licensed_fine = realm.gun_law_step(tables, mut market, 0, 2, "valemont", GunCarry { holding: true, licensed: false }, 4202)
+        assert licensed_fine.charge_paid && licensed_fine.charged == 300
+        assert licensed_fine.message == "Fined $300 for an unlicensed weapon."
+        assert market.personal_balance(2) == 200
+        let kaldera_one = realm.gun_law_step(tables, mut market, 0, 2, "kaldera", GunCarry { holding: true, licensed: false }, 5000)
+        assert kaldera_one.message == "Kaldera Combine requires a gun licence. Buy one at a gun shop or put the weapon away."
+        fund_account(mut market, 2, 600)
+        let kaldera_fine = realm.gun_law_step(tables, mut market, 0, 2, "kaldera", GunCarry { holding: true, licensed: false }, 5601)
+        assert kaldera_fine.charge_paid && kaldera_fine.charged == 500
+        assert market.personal_balance(2) == 100
+        let _ = realm.set_standing(2, "tarnfell", 0)
+        let poor_first = realm.gun_law_step(tables, mut market, 0, 2, "tarnfell", GunCarry { holding: true, licensed: false }, 6400)
+        assert poor_first.message == "Tarnfell Cantons requires a gun licence. Buy one at a gun shop or put the weapon away."
+        let poor_second = realm.gun_law_step(tables, mut market, 0, 2, "tarnfell", GunCarry { holding: true, licensed: false }, 7001)
+        assert poor_second.message == "Last warning: no licence, no weapon. A fine is next."
+        let poor = realm.gun_law_step(tables, mut market, 0, 2, "tarnfell", GunCarry { holding: true, licensed: false }, 7602)
+        assert poor.charged == 300
+        assert !poor.charge_paid && poor.standing_delta == -3
+        assert realm.standing(tables, 2, "tarnfell") == -3
+        assert market.personal_balance(2) == 100
+    }
+}
+
+test "contract delivery, naval contracts, smuggling and envoy gifts" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let market = new_market()
+        fund_account(mut market, 1, 10000)
+        let _ = realm.set_standing(1, "ostrand", 40)
+        realm.set_limit(1, "ostrand", "env", 0, 0)
+        let offers = contracts(tables, realm, 0, "ostrand", false)
+        let supply = offers[0]
+        let delivered = realm.contract_deliver(tables, mut market, 1, "ostrand", 0, 0, 1000, false)
+        assert delivered.valid && delivered.consumed == supply.count
+        let reward = contract_reward(supply, 40, 1.0)
+        assert delivered.message == "Paid $$${reward}."
+        assert delivered.deposits == "${reward}@Contract: Ostrand Union"
+        assert market.personal_balance(1) == 10000 + reward
+        assert realm.standing(tables, 1, "ostrand") == 43
+        let again = realm.contract_deliver(tables, mut market, 1, "ostrand", 0, 0, 1000, false)
+        assert again.message == "Already fulfilled today." && again.deposits == ""
+        let sun_offers = contracts(tables, realm, 0, "sunreach", false)
+        let war_arg: i64 = 0
+        for index in 0..sun_offers.len() {
+            if sun_offers[index].kind == "war" { war_arg = index.to_i64() }
+        }
+        let _ = realm.set_standing(1, "sunreach", 40)
+        let refused = realm.contract_deliver(tables, mut market, 1, "sunreach", 0, war_arg, 1000, false)
+        assert refused.message == "Sunreach does not pay for war." && refused.deposits == ""
+        let _ = realm.set_standing(1, "ostrand", -50)
+        let low = realm.contract_deliver(tables, mut market, 1, "ostrand", 1, 0, 1000, false)
+        assert low.message == "Standing too low for contracts."
+        realm.war_a = "ostrand"
+        realm.war_b = "valemont"
+        let offer = realm.naval_contract(tables, 1, "ostrand", 0)
+        assert offer.offered && offer.enemy == "valemont"
+        let left_rng = ic_core.Rng.new(ic_core.java_hash("ostrand"))
+        let left = 3 + left_rng.next_int(3).to_i64()
+        assert offer.left == left && offer.reward == left * 2500
+        assert offer.message == "Sink ${left} Valemonter warships."
+        assert !realm.naval_contract(tables, 1, "ostrand", 0).offered
+        let wrong = realm.naval_sunk(tables, mut market, 1, "ostrand", 0)
+        assert wrong.message == "" && !wrong.completed
+        for _step in 1..left {
+            let sunk = realm.naval_sunk(tables, mut market, 1, "valemont", 0)
+            assert !sunk.completed && sunk.left == left - _step && sunk.message == "${left - _step} enemy ships left for the contract."
+        }
+        let before_navy = market.personal_balance(1)
+        let final_sink = realm.naval_sunk(tables, mut market, 1, "valemont", 0)
+        assert final_sink.completed && final_sink.deposits == "${left * 2500}@Naval contract"
+        assert final_sink.message == "Naval contract complete: $$${left * 2500}"
+        assert market.personal_balance(1) == before_navy + left * 2500
+        assert realm.naval.len() == 0
+        realm.sites.push(Site { nation: "ostrand", capital: true, x: 45, y: 64, z: 90, name: "Ostrand" })
+        let _ = realm.set_standing(1, "ostrand", 0)
+        let crate = realm.smuggle_crate(tables, 1, "red_mesa", 0, 5000, false)
+        assert crate.made && crate.dest == "ostrand" && crate.deadline == 35000
+        let crate_rng = ic_core.Rng.new(ic_core.java_hash("ostrand"))
+        let crate_reward = 1200 + crate_rng.next_int(1800).to_i64()
+        assert crate.reward == crate_reward
+        assert crate.message == "Deliver the crate to Ostrand Union (45, 90) within 25 minutes."
+        let wrong_buyer = realm.deliver_crate(tables, mut market, 1, "valemont", 0, 6000, "ostrand", 35000,
+            crate.reward, "red_mesa", CrateState { has_crate: true, favour: false })
+        assert wrong_buyer.message == "Wrong buyer." && !wrong_buyer.consumed
+        let late = realm.deliver_crate(tables, mut market, 1, "ostrand", 0, 35001, "ostrand", 35000,
+            crate.reward, "red_mesa", CrateState { has_crate: true, favour: false })
+        assert late.message == "Too late - they no longer want it." && late.consumed
+        assert realm.standing(tables, 1, "red_mesa") == -53
+        let balance_before = market.personal_balance(1)
+        let paid = realm.deliver_crate(tables, mut market, 1, "ostrand", 0, 6000, "ostrand", 35000,
+            crate.reward, "red_mesa", CrateState { has_crate: true, favour: false })
+        assert paid.consumed && paid.deposits == "${crate_reward}@Contraband delivery"
+        assert paid.message == "Delivered. Paid $$${crate_reward}."
+        assert market.personal_balance(1) == balance_before + crate_reward
+        assert realm.standing(tables, 1, "ostrand") == 10
+        assert realm.standing(tables, 1, "red_mesa") == -49
+        assert realm.standing(tables, 1, "valemont") == -14
+        assert realm.gifts_left(tables, 1, "valemont", 0) == 2
+        fund_account(mut market, 1, 200000)
+        let gift = realm.envoy_gift(tables, mut market, 1, "valemont", 0)
+        assert gift.charges == "250@Gift to Valemont Republic"
+        assert gift.message == "The quartermaster accepts your gift."
+        assert market.personal_balance(1) == 199750
+        let _ = realm.envoy_gift(tables, mut market, 1, "valemont", 0)
+        let no_more = realm.envoy_gift(tables, mut market, 1, "valemont", 0)
+        assert no_more.message == "They have accepted enough gifts today." && no_more.charges == ""
+        assert market.personal_balance(1) == 199500
+        let _ = realm.set_standing(1, "sunreach", 65)
+        let bought = realm.buy_citizen(tables, mut market, 1, "sunreach", 0, CitizenAccess { wanted: false, provoked: false })
+        assert bought.charges == "120000@Citizenship - Sunreach Federation"
+        assert bought.message == "You are now a citizen of Sunreach Federation."
+        assert realm.is_citizen(1, "sunreach")
+        assert market.personal_balance(1) == 79500
+        let _ = realm.set_standing(1, "sunreach", -1)
+        let revoked = realm.revoke_citizenship(tables, 1)
+        assert revoked == "[Sunreach Federation] Your citizenship is revoked: you lost their trust."
+        assert !realm.is_citizen(1, "sunreach")
+    }
+}
+
+priv fn flow_total(tags: str) -> i64 {
+    if tags == "" { return 0 }
+    let total: i64 = 0
+    for piece in tags.split("|") {
+        let pieces = piece.split("@")
+        total += parse_i64(pieces[0])
+    }
+    total
+}
+
+test "two players keep money conserved through tax, fines, gifts and bribes over a random run" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = Realm.new(Tables.load())
+        let market = new_market()
+        fund_account(mut market, 1, 100000000)
+        fund_account(mut market, 2, 100000000)
+        let shadow_one = market.personal_balance(1)
+        let shadow_two = market.personal_balance(2)
+        for index in 0..tables.nations.len() {
+            let nation = tables.nations.text(index, 0).to_owned()
+            let _ = realm.set_standing(1, nation, 80)
+            let _ = realm.set_standing(2, nation, 80)
+            realm.sites.push(Site {
+                nation: tables.nations.text(index, 0).to_owned(), capital: true,
+                x: 100 + index.to_i64() * 300, y: 64, z: 200 + index.to_i64() * 300,
+                name: "capital",
+            })
+        }
+        let rng = ic_core.Rng.new(0xC0FFEE)
+        let charges_total: i64 = 0
+        let deposits_total: i64 = 0
+        let fine_count: i64 = 0
+        let gift_count: i64 = 0
+        let bribe_count: i64 = 0
+        for step in 0..420 {
+            let player = if step % 2 == 0 { 1u64 } else { 2u64 }
+            let day = step.to_i64()
+            let now_tick = step.to_i64() * 20000 + 1000
+            realm.war_a = ""
+            realm.war_b = ""
+            let operation = rng.next_int(15).to_i64()
+            let paid: i64 = 0
+            let earned: i64 = 0
+            if operation == 0 {
+                let outcome = realm.request(tables, mut market, player, "gift", "brinehold", "", day,
+                    now_tick, day * 24000, mut rng)
+                paid += flow_total(outcome.charges)
+                earned += flow_total(outcome.deposits)
+                if outcome.charges != "" { bribe_count += 1 }
+            } else if operation == 1 {
+                let outcome = realm.request(tables, mut market, player, "trade", "ostrand", "sunreach",
+                    day, now_tick, day * 24000, mut rng)
+                paid += flow_total(outcome.charges)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 2 {
+                realm.war_a = "ostrand"
+                realm.war_b = "valemont"
+                let outcome = realm.request(tables, mut market, player, "truce", "ostrand", "valemont",
+                    day, now_tick, day * 24000, mut rng)
+                paid += flow_total(outcome.charges)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 3 {
+                realm.war_a = "ostrand"
+                realm.war_b = "valemont"
+                let outcome = realm.request(tables, mut market, player, "finance", "ostrand", "valemont",
+                    day, now_tick, day * 24000, mut rng)
+                paid += flow_total(outcome.charges)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 4 {
+                let outcome = realm.request(tables, mut market, player, "rumour", "ostrand", "valemont",
+                    day, now_tick, day * 24000, mut rng)
+                paid += flow_total(outcome.charges)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 5 {
+                let outcome = realm.request(tables, mut market, player, "falseflag", "valemont", "ostrand",
+                    day, now_tick, day * 24000, mut rng)
+                paid += flow_total(outcome.charges)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 6 {
+                let first = realm.curfew_step(tables, mut market, player, "ostrand", day, now_tick, true)
+                if first.charge_paid { paid += first.charged; fine_count += 1 }
+                let second = realm.curfew_step(tables, mut market, player, "ostrand", day, now_tick + 1300, true)
+                if second.charge_paid { paid += second.charged; fine_count += 1 }
+            } else if operation == 7 {
+                let one = realm.gun_law_step(tables, mut market, day, player, "valemont", GunCarry { holding: true, licensed: false }, now_tick)
+                if one.charge_paid { paid += one.charged; fine_count += 1 }
+                let two = realm.gun_law_step(tables, mut market, day, player, "valemont", GunCarry { holding: true, licensed: false }, now_tick + 700)
+                if two.charge_paid { paid += two.charged; fine_count += 1 }
+                let three = realm.gun_law_step(tables, mut market, day, player, "valemont", GunCarry { holding: true, licensed: false }, now_tick + 1400)
+                if three.charge_paid { paid += three.charged; fine_count += 1 }
+            } else if operation == 8 {
+                let _ = realm.set_standing(player, "tarnfell", 10)
+                let papers = realm.papers_step(tables, mut market, player, "tarnfell", day, now_tick)
+                if papers.charge_paid { paid += papers.charged; fine_count += 1 }
+            } else if operation == 9 {
+                let nation = if rng.next_int(2) == 0 { "brinehold" } else { "ostrand" }
+                let outcome = realm.envoy_gift(tables, mut market, player, nation, day)
+                let amount = flow_total(outcome.charges)
+                paid += amount
+                if amount > 0 { gift_count += 1 }
+            } else if operation == 10 {
+                realm.set_limit(player, "ostrand", "deal", day, 0)
+                let outcome = realm.envoy_deal(tables, mut market, player, "ostrand", day, 1000, false)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 11 {
+                realm.set_limit(player, "valemont", "part", day, 0)
+                let outcome = realm.envoy_part(tables, mut market, player, "valemont", day, 16,
+                    "indcomplex:steel_plate", PartPrice { value: 26, cap: -1.0 }, false)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 12 {
+                let _ = realm.set_standing(player, "ostrand", 80)
+                let outcome = realm.contract_deliver(tables, mut market, player, "ostrand", day, 0, 1000, false)
+                earned += flow_total(outcome.deposits)
+            } else if operation == 13 {
+                let reward = 500 + rng.next_int(900).to_i64()
+                let outcome = realm.deliver_crate(tables, mut market, player, "ostrand", day, day * 24000,
+                    "ostrand", day * 24000 + 30000, reward, "red_mesa", CrateState { has_crate: true, favour: false })
+                earned += flow_total(outcome.deposits)
+            } else {
+                let nation = if rng.next_int(2) == 0 { "ostrand" } else { "valemont" }
+                let _ = realm.set_standing(player, nation, 80)
+                let outcome = realm.buy_citizen(tables, mut market, player, nation, day, CitizenAccess { wanted: false, provoked: false })
+                paid += flow_total(outcome.charges)
+            }
+            charges_total += paid
+            deposits_total += earned
+            if player == 1 {
+                shadow_one = shadow_one - paid + earned
+                assert market.personal_balance(1) == shadow_one
+                assert market.personal_balance(2) == shadow_two
+            } else {
+                shadow_two = shadow_two - paid + earned
+                assert market.personal_balance(2) == shadow_two
+                assert market.personal_balance(1) == shadow_one
+            }
+        }
+        assert market.personal_balance(1) + market.personal_balance(2)
+            == 200000000 - charges_total + deposits_total
+        assert charges_total > 0 && deposits_total > 0
+        assert fine_count > 0 && gift_count > 0 && bribe_count > 0
+    }
+}
+
+test "hostile_to uses safe zone, provoke, standing threshold and territory" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        assert hostile_below(tables, "ostrand") == -30
+        assert hostile_to(tables, HostileInput {
+            nation: "ostrand", soldier_armed: true, player_eligible: true, spared: false,
+            safe_zone: false, provoked: false, standing: -39, territory: "ostrand",
+            factions_hostile: true,
+        })
+        assert !hostile_to(tables, HostileInput {
+            nation: "ostrand", soldier_armed: true, player_eligible: true, spared: false,
+            safe_zone: false, provoked: false, standing: -30, territory: "ostrand",
+            factions_hostile: true,
+        })
+        assert hostile_to(tables, HostileInput {
+            nation: "ostrand", soldier_armed: true, player_eligible: true, spared: false,
+            safe_zone: false, provoked: true, standing: 100, territory: "valemont",
+            factions_hostile: false,
+        })
+        assert !hostile_to(tables, HostileInput {
+            nation: "ostrand", soldier_armed: true, player_eligible: true, spared: false,
+            safe_zone: true, provoked: true, standing: -100, territory: "ostrand",
+            factions_hostile: true,
+        })
+        assert !hostile_to(tables, HostileInput {
+            nation: "ostrand", soldier_armed: true, player_eligible: true, spared: true,
+            safe_zone: false, provoked: true, standing: -100, territory: "ostrand",
+            factions_hostile: true,
+        })
+        assert !hostile_to(tables, HostileInput {
+            nation: "ostrand", soldier_armed: false, player_eligible: true, spared: false,
+            safe_zone: false, provoked: true, standing: -100, territory: "ostrand",
+            factions_hostile: true,
+        })
+        assert !hostile_to(tables, HostileInput {
+            nation: "ostrand", soldier_armed: true, player_eligible: true, spared: false,
+            safe_zone: false, provoked: false, standing: -100, territory: "valemont",
+            factions_hostile: true,
+        })
+    }
+}
+
+priv fn join_cards(cards: Vec<i64>) -> str {
+    let out = ""
+    for index in 0..cards.len() {
+        if index > 0 { out.push(",") }
+        out.push("${cards[index]}")
+    }
+    out
+}
+
+priv fn parse_roul_bets(text: str) -> Vec<Bet> {
+    let out: Vec<Bet> = []
+    if text == "" { return out }
+    for piece in text.split("|") {
+        let parts = piece.split(":")
+        out.push(Bet { key: parts[0].clone(), amount: parse_i64(parts[1]) })
+    }
+    out
+}
+
+priv fn parse_craps_bets(text: str) -> Vec<Bet> {
+    let out: Vec<Bet> = []
+    if text == "" { return out }
+    for piece in text.split("|") {
+        let parts = piece.split(":")
+        out.push(Bet { key: parts[0].clone(), amount: parse_i64(parts[1]) })
+    }
+    out
+}
+
+priv fn standings_line(tables: Tables, realm: Realm, player: u64) -> str {
+    let out = ""
+    for index in 0..tables.nations.len() {
+        if index > 0 { out.push(",") }
+        let nation = tables.nations.text(index, 0)
+        out.push(nation)
+        out.push("=")
+        out.push("${realm.standing(tables, player, nation)}")
+    }
+    out
+}
+
+test "oracle casino tables match the original's reels, wheel, poker pays and kinds" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        assert tables_match(tables.casino_reels, oracle_table("realm_casino_reels.tsv"), 4)
+        assert tables_match(tables.casino_wheel, oracle_table("realm_casino_wheel.tsv"), 3)
+        assert tables_match(tables.casino_poker, oracle_table("realm_casino_poker.tsv"), 3)
+        assert tables_match(tables.casino_kinds, oracle_table("realm_casino_kinds.tsv"), 4)
+        assert casino_edge(tables) == 0.04
+        assert is_red_number(tables, 1) && is_red_number(tables, 36) && !is_red_number(tables, 0)
+        assert !is_red_number(tables, 2) && !is_red_number(tables, 37)
+    }
+}
+
+test "oracle slot outcomes match 5,000 seeded spins plus forced jackpots" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let rows = oracle_table("realm_casino_slot.tsv")
+        assert rows.len() >= 5005
+        for row in 0..rows.len() {
+            let seed = parse_i64(rows.text(row, 0))
+            let bet = parse_i64(rows.text(row, 1))
+            let jackpot_before = parse_i64(rows.text(row, 2))
+            let expected_a = parse_i64(rows.text(row, 3))
+            let expected_b = parse_i64(rows.text(row, 4))
+            let expected_c = parse_i64(rows.text(row, 5))
+            let expected_marker = parse_i64(rows.text(row, 6))
+            let expected_pay = parse_i64(rows.text(row, 7))
+            let expected_msg = rows.text(row, 8)
+            let expected_jackpot = parse_i64(rows.text(row, 9))
+            let fresh = CasinoState.new()
+            realm.casino = fresh
+            realm.casino.jackpot = jackpot_before
+            realm.casino.chips.push(ChipAccount { player: 1, chips: 200000 })
+            let slot = realm.casino_table(1, "slot")
+            realm.casino.tables[slot].bet = bet
+            let rng = ic_core.Rng.new(seed)
+            let outcome = realm.casino_slot(tables, 1, 1, 1000, 0, mut rng)
+            assert outcome.ok
+            assert outcome.number == expected_a
+            assert outcome.second == expected_b
+            assert outcome.third == expected_c
+            assert outcome.marker == expected_marker
+            assert outcome.pay == expected_pay
+            assert outcome.message == expected_msg
+            assert realm.casino.tables[slot].v[0] == expected_a
+            assert realm.casino.tables[slot].v[1] == expected_b
+            assert realm.casino.tables[slot].v[2] == expected_c
+            assert realm.casino.tables[slot].v[3] == expected_marker
+            assert realm.casino.jackpot == expected_jackpot
+        }
+    }
+}
+
+test "oracle roulette outcomes match 5,000 seeded spins with mixed bets" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let rows = oracle_table("realm_casino_roulette.tsv")
+        assert rows.len() >= 5000
+        for row in 0..rows.len() {
+            let seed = parse_i64(rows.text(row, 0))
+            let bets = parse_roul_bets(rows.text(row, 1).to_owned())
+            let total = parse_i64(rows.text(row, 2))
+            let expected_number = parse_i64(rows.text(row, 3))
+            let expected_second = parse_i64(rows.text(row, 4))
+            let expected_gross = parse_i64(rows.text(row, 5))
+            let expected_msg = rows.text(row, 6)
+            let expected_hist = parse_i64(rows.text(row, 7))
+            let fresh = CasinoState.new()
+            realm.casino = fresh
+            realm.casino.chips.push(ChipAccount { player: 1, chips: 200000 })
+            let rng = ic_core.Rng.new(seed)
+            let outcome = realm.casino_roulette(tables, 1, 1, bets, 1000, 0, mut rng)
+            assert outcome.ok
+            assert outcome.staked == total
+            assert outcome.number == expected_number
+            assert outcome.second == expected_second
+            assert outcome.pay == expected_gross
+            assert outcome.message == expected_msg
+            let slot = realm.casino_table_slot(1)
+            let hist = realm.casino.tables[slot.to_u64()].hist
+            assert hist[hist.len() - 1] == expected_hist
+        }
+    }
+}
+
+test "oracle craps outcomes match 5,000 seeded rolls including point state" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let rows = oracle_table("realm_casino_craps.tsv")
+        assert rows.len() >= 5000
+        for row in 0..rows.len() {
+            let seed = parse_i64(rows.text(row, 0))
+            let point_in = parse_i64(rows.text(row, 1))
+            let pass_in = parse_i64(rows.text(row, 2))
+            let bets = parse_craps_bets(rows.text(row, 3).to_owned())
+            let expected_d1 = parse_i64(rows.text(row, 4))
+            let expected_d2 = parse_i64(rows.text(row, 5))
+            let expected_point = parse_i64(rows.text(row, 6))
+            let expected_pass = parse_i64(rows.text(row, 7))
+            let expected_third = parse_i64(rows.text(row, 8))
+            let expected_pay = parse_i64(rows.text(row, 9))
+            let expected_msg = rows.text(row, 10)
+            let fresh = CasinoState.new()
+            realm.casino = fresh
+            realm.casino.chips.push(ChipAccount { player: 1, chips: 200000 })
+            let slot = realm.casino_table(1, "craps")
+            realm.casino.tables[slot].v[2] = point_in
+            realm.casino.tables[slot].pass_amt = pass_in
+            let rng = ic_core.Rng.new(seed)
+            let outcome = realm.casino_craps(tables, 1, 1, bets, 1000, 0, mut rng)
+            assert outcome.ok
+            assert outcome.d1 == expected_d1
+            assert outcome.d2 == expected_d2
+            assert outcome.point == expected_point
+            assert outcome.pass_amt == expected_pass
+            assert outcome.second == expected_third
+            assert outcome.pay == expected_pay
+            assert outcome.message == expected_msg
+            assert realm.casino.tables[slot].v[2] == expected_point
+            assert realm.casino.tables[slot].pass_amt == expected_pass
+            assert realm.casino.tables[slot].v[3] == expected_third
+        }
+    }
+}
+
+test "oracle blackjack outcomes match 5,000 seeded hands with hits, stands and doubles" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let rows = oracle_table("realm_casino_blackjack.tsv")
+        assert rows.len() >= 5000
+        for row in 0..rows.len() {
+            let seed = parse_i64(rows.text(row, 0))
+            let bet = parse_i64(rows.text(row, 1))
+            let actions = rows.text(row, 2).to_owned()
+            let expected_pc = rows.text(row, 3)
+            let expected_dc = rows.text(row, 4)
+            let expected_pay = parse_i64(rows.text(row, 5))
+            let expected_bet = parse_i64(rows.text(row, 6))
+            let expected_phase = parse_i64(rows.text(row, 7))
+            let expected_msg = rows.text(row, 8)
+            let fresh = CasinoState.new()
+            realm.casino = fresh
+            realm.casino.chips.push(ChipAccount { player: 1, chips: 200000 })
+            let rng = ic_core.Rng.new(seed)
+            let pieces = actions.split("|")
+            for index in 0..pieces.len() {
+                let action = pieces[index]
+                let arg = if index == 0 { bet } else { 0 }
+                let _ = realm.casino_blackjack(tables, 1, 1, action, arg, 1000, 0, mut rng)
+            }
+            let slot = realm.casino_table_slot(1)
+            let table = realm.casino.tables[slot.to_u64()]
+            assert join_cards(table.pc) == expected_pc
+            assert join_cards(table.dc) == expected_dc
+            assert table.pay_amt == expected_pay
+            assert table.bet == expected_bet
+            assert table.phase == expected_phase
+            assert table.pay_msg == expected_msg
+            assert table.has_pay
+        }
+    }
+}
+
+test "oracle poker outcomes match 5,000 seeded draw hands" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let rows = oracle_table("realm_casino_poker_rounds.tsv")
+        assert rows.len() >= 5000
+        for row in 0..rows.len() {
+            let seed = parse_i64(rows.text(row, 0))
+            let bet = parse_i64(rows.text(row, 1))
+            let mask = parse_i64(rows.text(row, 2))
+            let expected_rank = parse_i64(rows.text(row, 3))
+            let expected_pc = rows.text(row, 4)
+            let expected_pay = parse_i64(rows.text(row, 5))
+            let expected_msg = rows.text(row, 6)
+            let fresh = CasinoState.new()
+            realm.casino = fresh
+            realm.casino.chips.push(ChipAccount { player: 1, chips: 200000 })
+            let rng = ic_core.Rng.new(seed)
+            let _ = realm.casino_poker(tables, 1, 1, "deal", bet, 1000, 0, mut rng)
+            let outcome = realm.casino_poker(tables, 1, 1, "draw", mask, 1000, 0, mut rng)
+            let slot = realm.casino_table_slot(1)
+            let table = realm.casino.tables[slot.to_u64()]
+            assert outcome.rank == expected_rank
+            assert table.v[0] == expected_rank
+            assert join_cards(table.pc) == expected_pc
+            assert table.pay_amt == expected_pay
+            assert table.pay_msg == expected_msg
+            assert outcome.message == expected_msg
+        }
+    }
+}
+
+test "casino chips, table takeover and mid-round server stop keep every chip exact" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let market = new_market()
+        fund_account(mut market, 1, 50000)
+        fund_account(mut market, 2, 50000)
+        fund_account(mut market, 3, 50000)
+        let bought1 = realm.casino_buy_chips(mut market, 1, 10000, 0)
+        let bought2 = realm.casino_buy_chips(mut market, 2, 5000, 0)
+        let bought3 = realm.casino_buy_chips(mut market, 3, 1000, 0)
+        assert bought1.ok && bought2.ok && bought3.ok
+        assert market.personal_balance(1) == 40000 && realm.casino_chips(1) == 10000
+        assert market.personal_balance(2) == 45000 && realm.casino_chips(2) == 5000
+        assert market.personal_balance(3) == 49000 && realm.casino_chips(3) == 1000
+
+        assert realm.casino_claim(7, "blackjack", 1, OtherPlayerState { online: false, same_level: false, dist_sq: 999.0 }, 1000, true)
+        assert !realm.casino_claim(7, "blackjack", 2, OtherPlayerState { online: true, same_level: true, dist_sq: 4.0 }, 1000, true)
+        assert realm.casino_claim(8, "blackjack", 3, OtherPlayerState { online: false, same_level: false, dist_sq: 999.0 }, 1000, true)
+        assert realm.casino_taken(7, 2, OtherPlayerState { online: true, same_level: true, dist_sq: 4.0 }, 1000)
+        assert !realm.casino_taken(7, 2, OtherPlayerState { online: true, same_level: true, dist_sq: 4.0 }, 1000 + 6001)
+        assert !realm.casino.tables[realm.casino_table_slot(7).to_u64()].has_user
+
+        let rng = ic_core.Rng.new(123456)
+        let _ = realm.casino_blackjack(tables, 7, 1, "deal", 100, 1000, 0, mut rng)
+        let slot7 = realm.casino_table_slot(7).to_u64()
+        if realm.casino.tables[slot7].phase == 1 {
+            let _ = realm.casino_blackjack(tables, 7, 1, "stand", 0, 1000, 0, mut rng)
+        }
+        assert realm.casino.tables[slot7].has_pay
+        let pending = realm.casino.tables[slot7].pay_amt
+        assert realm.casino_chips(1) == 9900
+
+        realm.casino_leave(7, 1)
+        assert !realm.casino.tables[slot7].has_user
+        assert realm.casino_claim(7, "blackjack", 2, OtherPlayerState { online: false, same_level: false, dist_sq: 0.0 }, 1000, true)
+        assert realm.casino.tables[slot7].user == 2
+        assert realm.casino.tables[slot7].has_pay
+        assert realm.casino.tables[slot7].pay_user == 1
+        let settled = realm.casino_settle(7, 2000, true, 0)
+        assert settled.settled && settled.paid == pending
+        assert realm.casino_chips(1) == 9900 + pending
+        assert realm.casino_chips(2) == 5000
+        assert realm.casino_settle(7, 3000, true, 0).settled == false
+
+        let slot9 = realm.casino_table(9, "slot")
+        realm.casino.tables[slot9].bet = 25
+        let slot_rng = ic_core.Rng.new(777)
+        let spin = realm.casino_slot(tables, 9, 3, 3000, 0, mut slot_rng)
+        assert spin.ok
+        let pending9 = realm.casino.tables[slot9].pay_amt
+        assert realm.casino.tables[slot9].has_pay
+        assert realm.casino_settle(9, 3000 + 10, true, 0).settled == false
+        let loaded = reloaded(realm)
+        let offline = loaded.casino_settle(9, 5000, false, 0)
+        assert !offline.settled && loaded.casino.tables[slot9].has_pay
+        let online = loaded.casino_settle(9, 5000, true, 0)
+        assert online.settled && online.paid == pending9
+        assert loaded.casino_chips(3) == 1000 - 25 + pending9
+        assert !loaded.casino.tables[slot9].has_pay
+
+        let cash = loaded.casino_cashout(mut market, 1, -1, false, 0)
+        assert cash.ok
+        let after = loaded.casino_chips(1)
+        assert after == 0
+        assert market.personal_balance(1) == 40000 + 9900 + pending
+        let blocked = loaded.casino_cashout(mut market, 2, 100, true, 0)
+        assert !blocked.ok
+    }
+}
+
+
+test "oracle soldier roles and faction event standing, reasons and provoke match the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let roles = oracle_table("realm_soldier_roles.tsv")
+        assert roles.len() >= 7
+        for row in 0..roles.len() {
+            let role = roles.text(row, 1)
+            assert soldier_prefix(role) == roles.text(row, 2)
+            assert soldier_armed(role) == parse_bool(roles.text(row, 3))
+            assert soldier_max_health(tables, role) == parse_i64(roles.text(row, 4))
+            assert soldier_max_health(tables, role) == parse_i64(roles.text(row, 5))
+        }
+        let events = oracle_table("realm_faction_events.tsv")
+        assert events.len() == 360
+        for row in 0..events.len() {
+            let kind = events.text(row, 0)
+            let faction = events.text(row, 1).to_owned()
+            let detail = events.text(row, 2).to_owned()
+            let war_a = events.text(row, 3).to_owned()
+            let war_b = events.text(row, 4).to_owned()
+            let expected_standings = events.text(row, 5)
+            let expected_count = parse_i64(events.text(row, 6))
+            let expected_latest = events.text(row, 7)
+            let expected_provoked = parse_bool(events.text(row, 8))
+            let expected_delta = parse_i64(events.text(row, 9))
+            let realm = new_realm()
+            realm.war_a = war_a
+            realm.war_b = war_b
+            if kind == "ship" {
+                let market = new_market()
+                assert realm.ship_sunk(tables, mut market, 1, faction, detail, 20).message == ""
+            } else {
+                let change = realm.vehicle_stolen(tables, 1, faction, detail, 20, 1000)
+                assert change.changed
+            }
+            assert standings_line(tables, realm, 1) == expected_standings
+            assert realm.reason_count(1, faction) == expected_count
+            assert realm.reason_at(1, faction, 0) == expected_latest
+            assert realm.provoked(1, faction, 1000) == expected_provoked
+            if expected_provoked {
+                assert realm.provoked(1, faction, 1000 + expected_delta - 1)
+                assert !realm.provoked(1, faction, 1000 + expected_delta)
+            }
+        }
+    }
+}
+
+test "soldier squad, skirmish, contraband, battery and route rules follow the tables" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let rng = ic_core.Rng.new(42)
+        let coast = squad_plan(tables, 100, 200, 4, true, mut rng)
+        assert coast.len() == 4
+        for index in 0..coast.len() {
+            let spot = coast[index]
+            assert spot.x >= 97 && spot.x <= 103 && spot.z >= 197 && spot.z <= 203
+            assert spot.role == if index == 0 { "patrol" } else { "marine" }
+        }
+        let inland = squad_plan(tables, 0, 0, 3, false, mut rng)
+        assert inland[0].role == "patrol" && inland[1].role == "trooper" && inland[2].role == "trooper"
+
+        let none = skirmish_plan(tables, 0, 0, "", "ostrand", "valemont", 0, SkirmishInput { at_war: true, supply_low: false }, 2000, 0, mut rng)
+        assert !none.spawn
+        assert !skirmish_plan(tables, 0, 0, "ostrand", "ostrand", "valemont", 0, SkirmishInput { at_war: false, supply_low: false }, 2000, 0, mut rng).spawn
+        assert !skirmish_plan(tables, 0, 0, "ostrand", "ostrand", "valemont", 10, SkirmishInput { at_war: true, supply_low: false }, 2000, 0, mut rng).spawn
+        assert !skirmish_plan(tables, 0, 0, "ostrand", "ostrand", "valemont", 0, SkirmishInput { at_war: true, supply_low: true }, 2000, 0, mut rng).spawn
+        assert !skirmish_plan(tables, 0, 0, "ostrand", "ostrand", "valemont", 0, SkirmishInput { at_war: true, supply_low: false }, 200, 300, mut rng).spawn
+        assert !skirmish_plan(tables, 0, 0, "red_mesa", "ostrand", "valemont", 0, SkirmishInput { at_war: true, supply_low: false }, 2000, 0, mut rng).spawn
+        let skirmish = skirmish_plan(tables, 0, 0, "ostrand", "ostrand", "valemont", 0, SkirmishInput { at_war: true, supply_low: false }, 2000, 0, mut rng)
+        assert skirmish.spawn && skirmish.foe == "valemont" && skirmish.life == 4800 && skirmish.next_cooldown == 3200
+        let center_distance = ic_core.sqrt((skirmish.center_x * skirmish.center_x + skirmish.center_z * skirmish.center_z).to_f64())
+        assert center_distance >= 34.0 && center_distance <= 50.0
+        let sep_x = skirmish.second_x - skirmish.center_x
+        let sep_z = skirmish.second_z - skirmish.center_z
+        let separation_distance = ic_core.sqrt((sep_x * sep_x + sep_z * sep_z).to_f64())
+        assert separation_distance >= 25.0 && separation_distance <= 27.0
+
+        let realm = new_realm()
+        let no_crate = contraband_plan(tables, realm, 0, 0, "ostrand", false, "", 0, mut rng)
+        assert !no_crate.spawn
+        let too_near = contraband_plan(tables, realm, 0, 0, "ostrand", true, "", 6, mut rng)
+        assert !too_near.spawn
+        let spawned = false
+        for seed in 0..40 {
+            let crng = ic_core.Rng.new(seed.to_i64())
+            let plan = contraband_plan(tables, realm, 0, 0, "ostrand", true, "", 0, mut crng)
+            if plan.spawn {
+                spawned = true
+                assert plan.foe == "ostrand" && plan.life == 3600 && plan.provoke_ticks == 2400
+                let dist = ic_core.sqrt((plan.center_x * plan.center_x + plan.center_z * plan.center_z).to_f64())
+                assert dist >= 29.0 && dist <= 31.0
+            }
+        }
+        assert spawned
+        realm.war_a = "ostrand"
+        realm.war_b = "valemont"
+        let war_spawn = false
+        for seed in 0..40 {
+            let crng = ic_core.Rng.new(seed.to_i64() + 100)
+            let plan = contraband_plan(tables, realm, 0, 0, "ostrand", true, "ostrand", 0, mut crng)
+            if plan.spawn {
+                war_spawn = true
+                assert plan.foe == "valemont"
+            }
+        }
+        assert war_spawn
+
+        assert battery_player_hostile(tables, BatteryTarget { spared: false, provoked: true, standing: 100 })
+        assert battery_player_hostile(tables, BatteryTarget { spared: false, provoked: false, standing: -40 })
+        assert battery_player_hostile(tables, BatteryTarget { spared: false, provoked: false, standing: -100 })
+        assert !battery_player_hostile(tables, BatteryTarget { spared: false, provoked: false, standing: -39 })
+        assert !battery_player_hostile(tables, BatteryTarget { spared: true, provoked: true, standing: -100 })
+        assert battery_facing(5.0, 1.0) == "east"
+        assert battery_facing(-5.0, 1.0) == "west"
+        assert battery_facing(1.0, 5.0) == "south"
+        assert battery_facing(1.0, -1.0) == "north"
+        assert battery_target_in_range(4096.0, tables)
+        assert !battery_target_in_range(4097.0, tables)
+        assert battery_damage(tables, true) == 8.0f32
+        assert battery_damage(tables, false) == 14.0f32
+        assert battery_next_period(tables, true) == 70
+        assert battery_next_period(tables, false) == 40
+        let brng = ic_core.Rng.new(9)
+        let offset = battery_hit_offset(mut brng)
+        assert offset.x >= -1.5 && offset.x <= 1.5
+        assert offset.y >= -0.5 && offset.y <= 0.5
+        assert offset.z >= -0.5 && offset.z <= 0.5
+
+        assert soldier_bullet_damage(tables) == 3.0f32
+        assert soldier_shot_sigma(10.0, false) == (0.018 + 10.0 * 0.0011) * 1.0
+        assert soldier_shot_sigma(10.0, true) == (0.018 + 10.0 * 0.0011) * 1.7
+        assert soldier_route_step(tables, 0.0, 0.0, 30, 0) == (21, 0)
+        assert soldier_route_step(tables, 0.0, 0.0, 0, 0) == (0, 0)
+        assert soldier_route_arrived(0.5, 0.5, 0, 0)
+        assert !soldier_route_arrived(10.5, 0.5, 5, 0)
+        assert soldier_route_arrived(4.4, 0.5, 0, 0)
+        assert soldier_route_index(2, 5, 5.5, 0.5, 5, 0) == 3
+        assert soldier_route_index(2, 5, 0.0, 0.0, 5, 0) == 2
+    }
+}
+
+test "oracle law config, frisk chance and road blocks match the original" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let config = oracle_table("realm_law_config.tsv")
+        assert config.len() == 7
+        for row in 0..config.len() {
+            let stars = parse_i64(config.text(row, 0))
+            assert sentence_secs(tables, stars) == parse_i64(config.text(row, 1))
+            assert bail_amount(tables, stars) == parse_i64(config.text(row, 2))
+            assert fine_amount(tables, stars) == parse_i64(config.text(row, 3))
+            assert rule_int(tables, "law_max_police", 48) == parse_i64(config.text(row, 4))
+            assert rule_int(tables, "law_search_seconds", 40) * 20 == parse_i64(config.text(row, 5))
+        }
+        let frisk = oracle_table("realm_frisk.tsv")
+        assert frisk.len() == 80
+        for row in 0..frisk.len() {
+            let nation = frisk.text(row, 0)
+            let night = parse_bool(frisk.text(row, 1))
+            let expected = parse_f64(frisk.text(row, 2))
+            assert frisk_chance(tables, nation, FriskState { night: night, escorts: 0, riding: false }) == expected
+        }
+        assert frisk_chance(tables, "ostrand", FriskState { night: false, escorts: 1, riding: false })
+            < frisk_chance(tables, "ostrand", FriskState { night: false, escorts: 0, riding: false })
+        assert frisk_chance(tables, "ostrand", FriskState { night: false, escorts: 2, riding: false })
+            == frisk_chance(tables, "ostrand", FriskState { night: false, escorts: 3, riding: false })
+        assert frisk_chance(tables, "ostrand", FriskState { night: false, escorts: 0, riding: true })
+            < frisk_chance(tables, "ostrand", FriskState { night: false, escorts: 0, riding: false })
+        assert frisk_chance(tables, "ostrand", FriskState { night: true, escorts: 0, riding: false })
+            == frisk_chance(tables, "ostrand", FriskState { night: false, escorts: 0, riding: false }) - 0.08
+        for row in 0..oracle_table("realm_road_blocks.tsv").len() {
+            let roads = oracle_table("realm_road_blocks.tsv")
+            let block = roads.text(row, 0)
+            assert is_road_block(tables, block) == parse_bool(roads.text(row, 1))
+        }
+        assert is_road_block(tables, "minecraft:gravel")
+        assert !is_road_block(tables, "minecraft:bedrock")
+    }
+}
+
+
+test "travel countdown, cooldown, back mark, cancels and calm teleport rules match" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let refused_wanted = realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: true, in_vehicle: false }, 0.0, 0.0, 0.0, 0)
+        assert !refused_wanted.started && refused_wanted.message == "Can't fast travel while wanted."
+        let refused_vehicle = realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: false, in_vehicle: true }, 0.0, 0.0, 0.0, 0)
+        assert !refused_vehicle.started && refused_vehicle.message == "Get out of the vehicle first."
+        let refused_back = realm.travel_start(tables, 1, 1000, TravelStartState { back: true, wanted: false, in_vehicle: false }, 0.0, 0.0, 0.0, 0)
+        assert !refused_back.started && refused_back.message == "Nowhere to go back to: use /spawn first."
+        let started = realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 1.4, 64.0, 3.0, 0)
+        assert started.started && started.actionbar == "Travelling in 5 s. Stand still..."
+        assert realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 1.4, 64.0, 3.0, 0).message
+            == "Already travelling. Stand still."
+        let hurt = realm.travel_hurt(1)
+        assert hurt == "Travel cancelled: you took damage." && realm.travel_hurt(1) == ""
+
+        let moved_start = realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 1.4, 64.0, 3.0, 0)
+        assert moved_start.started
+        let moved = realm.travel_tick(tables, 1, 1001, TravelTickState { alive: true, wanted: false, in_vehicle: false }, 0, 4.4, 64.0, 3.0, 0.0, 0.0, 0, 0, 70.0)
+        assert moved.cancelled && moved.message == "Travel cancelled: you moved."
+        let wanted_start = realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 1.4, 64.0, 3.0, 0)
+        assert wanted_start.started
+        let wanted = realm.travel_tick(tables, 1, 1001, TravelTickState { alive: true, wanted: true, in_vehicle: false }, 0, 1.4, 64.0, 3.0, 0.0, 0.0, 0, 0, 70.0)
+        assert wanted.cancelled && wanted.system == "Travel cancelled: you are wanted."
+        let veh_start = realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 1.4, 64.0, 3.0, 0)
+        assert veh_start.started
+        let veh = realm.travel_tick(tables, 1, 1001, TravelTickState { alive: true, wanted: false, in_vehicle: true }, 0, 1.4, 64.0, 3.0, 0.0, 0.0, 0, 0, 70.0)
+        assert veh.cancelled && veh.message == "Travel cancelled: you got in a vehicle."
+
+        let spawn_start = realm.travel_start(tables, 1, 1000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 1.4, 64.0, 3.0, 7)
+        assert spawn_start.started
+        let mut_now = 1001i64
+        let active = realm.travel_tick(tables, 1, mut_now, TravelTickState { alive: true, wanted: false, in_vehicle: false }, 7, 1.4, 64.0, 3.0, 30.0, 10.0, 0, 0, 70.0)
+        assert active.active && !active.complete
+        for step in 0..19 {
+            let inner = realm.travel_tick(tables, 1, mut_now + step.to_i64() + 1, TravelTickState { alive: true, wanted: false, in_vehicle: false }, 7, 1.4, 64.0, 3.0, 30.0, 10.0, 0, 0, 70.0)
+            assert inner.active && !inner.complete
+            if step == 18 { assert inner.message == "Travelling in 4 s. Stand still..." }
+        }
+        mut_now += 20
+        for step in 0..79 {
+            let inner = realm.travel_tick(tables, 1, mut_now + step.to_i64() + 1, TravelTickState { alive: true, wanted: false, in_vehicle: false }, 7, 1.4, 64.0, 3.0, 30.0, 10.0, 0, 0, 70.0)
+            assert inner.active && !inner.complete
+        }
+        mut_now += 79
+        let done = realm.travel_tick(tables, 1, mut_now + 1, TravelTickState { alive: true, wanted: false, in_vehicle: false }, 7, 1.4, 64.0, 3.0, 30.0, 10.0, 0, 0, 70.0)
+        mut_now += 1
+        assert done.complete && done.to_spawn && done.dest_dim == 0
+        assert done.x == 0.5 && done.y == 70.0 && done.z == 10.5 && done.yaw == 180.0
+        assert done.message == "Welcome to the Industrial Exchange. /back returns you."
+        assert done.system == "Welcome to the Industrial Exchange. /back returns you to where you left."
+        assert realm.travel.marks.len() == 1
+        let cool = realm.travel_start(tables, 1, mut_now + 1, TravelStartState { back: false, wanted: false, in_vehicle: false }, 1.4, 64.0, 3.0, 7)
+        assert !cool.started && cool.message == "Fast travel cooling down: 60 s left."
+        let back_start = realm.travel_start(tables, 1, mut_now + 1, TravelStartState { back: true, wanted: false, in_vehicle: false }, 0.0, 64.0, 0.0, 7)
+        assert back_start.started
+        let back_now = mut_now + 2
+        for _step in 0..99 {
+            let inner = realm.travel_tick(tables, 1, back_now, TravelTickState { alive: true, wanted: false, in_vehicle: false }, 7, 0.0, 64.0, 0.0, 0.0, 0.0, 0, 0, 70.0)
+            assert inner.active || inner.complete
+            back_now += 1
+        }
+        let back = realm.travel_tick(tables, 1, back_now, TravelTickState { alive: true, wanted: false, in_vehicle: false }, 7, 0.0, 64.0, 0.0, 0.0, 0.0, 0, 0, 70.0)
+        assert back.complete && !back.to_spawn && back.dest_dim == 7
+        assert back.x == 1.4 && back.y == 64.0 && back.z == 3.0 && back.yaw == 30.0 && back.pitch == 10.0
+        assert back.message == "Back where you were." && back.system == "Back where you were: 1, 64, 3"
+        assert realm.travel.marks.len() == 0
+        let offline_start = realm.travel_start(tables, 2, 1000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 0.0, 0.0, 0.0, 0)
+        assert offline_start.started
+        let offline = realm.travel_tick(tables, 2, 1001, TravelTickState { alive: false, wanted: false, in_vehicle: false }, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 70.0)
+        assert !offline.active && !offline.cancelled
+        assert realm.travel.pending.len() == 0
+        realm.travel_logout(1)
+        assert realm.travel.cooldowns.len() == 0
+
+        let calm = realm.calm_move(tables, 3, 5, -0.5, 64.0, -1.5, 0.0, 0.0, 100, false)
+        assert calm.waiting && calm.message == "Travelling to -1 -2 ..."
+        assert realm.calm_tick(3, 499, CalmTickState { alive: true, ready: false }).active
+        let arrived = realm.calm_tick(3, 500, CalmTickState { alive: true, ready: false })
+        assert arrived.moved && arrived.dim == 5 && arrived.x == -0.5 && arrived.z == -1.5
+        assert realm.travel.calms.len() == 0
+        let immediate = realm.calm_move(tables, 4, 0, 10.0, 64.0, 20.0, 1.0, 2.0, 100, true)
+        assert !immediate.waiting && realm.travel.calms.len() == 0
+        let _ = realm.calm_move(tables, 4, 0, 10.0, 80.0, 20.0, 1.0, 2.0, 100, false)
+        let ready = realm.calm_tick(4, 101, CalmTickState { alive: true, ready: true })
+        assert ready.moved && ready.y == 80.0
+        let _ = realm.calm_move(tables, 4, 0, 10.0, 80.0, 20.0, 1.0, 2.0, 100, false)
+        let dead = realm.calm_tick(4, 101, CalmTickState { alive: false, ready: false })
+        assert !dead.moved && realm.travel.calms.len() == 0
+
+        let _ = realm.travel_start(tables, 1, 5000, TravelStartState { back: false, wanted: false, in_vehicle: false }, 2.0, 64.0, 2.0, 0)
+        let loaded = reloaded(realm)
+    }
+}
+
+test "freight boxes, stacking, waiting queue, speed, trips, dock lift and complaints match" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        assert freight_boxes(tables, 0) == 1 && freight_boxes(tables, 1) == 1
+        assert freight_boxes(tables, 64) == 1 && freight_boxes(tables, 65) == 2
+        assert freight_boxes(tables, 129) == 3 && freight_boxes(tables, 193) == 4
+        assert freight_boxes(tables, 1000) == 4
+        assert freight_method_valid("truck") && freight_method_valid("train") && freight_method_valid("ship")
+        assert !freight_method_valid("air") && !freight_method_valid("")
+        let realm = new_realm()
+        let ignored = realm.freight_visit(tables, FreightVisitInput { lane_on: false, method: "truck", near_player: true, no_player_needed: false, items: 100, delivery: true, owner: 1, ax: 0, ay: 64, az: 0, now: 1000, is_test: false })
+        assert !ignored.requested
+        let far = realm.freight_visit(tables, FreightVisitInput { lane_on: true, method: "truck", near_player: false, no_player_needed: false, items: 100, delivery: true, owner: 1, ax: 0, ay: 64, az: 0, now: 1000, is_test: false })
+        assert !far.requested
+        let accepted = realm.freight_visit(tables, FreightVisitInput { lane_on: true, method: "truck", near_player: true, no_player_needed: false, items: 100, delivery: true, owner: 1, ax: 0, ay: 64, az: 0, now: 1000, is_test: false })
+        assert accepted.requested && accepted.boxes == 2 && accepted.request.boxes == 2
+        let first = accepted.request.show_index.to_u64()
+        assert realm.freight.shows[first].phase == 0 && realm.freight.shows[first].owner == 1
+        let merged = realm.freight_request(tables, 2, 0, 64, 0, 3, FreightRequestState { delivery: true, is_test: false, now: 1010 })
+        assert merged.merged && !merged.queued && merged.boxes == 4 && merged.show_index == 0
+        assert realm.freight.shows.len() == 1
+        let too_far = realm.freight_request(tables, 2, 13, 64, 0, 1, FreightRequestState { delivery: true, is_test: false, now: 1010 })
+        assert freight_at_near(0, 64, 0, 13, 64, 0, 144.0) == false
+        assert too_far.merged == false && realm.freight.shows.len() == 2
+        let diff_delivery = realm.freight_request(tables, 3, 10, 64, 0, 2, FreightRequestState { delivery: false, is_test: false, now: 1010 })
+        assert !diff_delivery.merged && realm.freight.shows.len() == 3
+        let full = realm.freight_request(tables, 4, 100, 64, 100, 1, FreightRequestState { delivery: true, is_test: false, now: 1010 })
+        assert !full.accepted && realm.freight.shows.len() == 3
+        realm.freight.shows[first].phase = 3
+        let queued = realm.freight_request(tables, 5, 0, 64, 0, 2, FreightRequestState { delivery: true, is_test: false, now: 1020 })
+        assert queued.merged && queued.queued && realm.freight.waiting.len() == 1
+        assert realm.freight.shows[first].boxes == 4
+        let _ = realm.freight_request(tables, 6, 0, 64, 0, 1, FreightRequestState { delivery: true, is_test: false, now: 1020 })
+        assert realm.freight.waiting.len() == 1
+        realm.freight_end_show(tables, first, "done", 2000)
+        assert realm.freight.shows[first].phase == 4 && realm.freight.shows[first].why == "done"
+        assert realm.freight.waiting[0].from == 2100
+        realm.freight.shows = realm.freight.shows.filter { entry => entry.phase != 4 }
+        realm.freight_tick_waiting(tables, 2099)
+        assert realm.freight.shows.len() == 2
+        realm.freight_tick_waiting(tables, 2100)
+        assert realm.freight.shows.len() == 3 && realm.freight.waiting.len() == 0
+        assert realm.freight_may_complain(tables, 9, 0)
+        assert !realm.freight_may_complain(tables, 9, 5999)
+        assert realm.freight_may_complain(tables, 9, 6000)
+
+        let (s1, distance1) = show_speed_step(tables, 0.0, 100.0, 1, ShowSpeedState { reverse_out: false, blocked: false })
+        assert s1 == 0.02 && distance1 == 0.02
+        let (s2, _) = show_speed_step(tables, 0.40, 4.0, 1, ShowSpeedState { reverse_out: false, blocked: false })
+        assert s2 > 0.40 && s2 < 0.42
+        let (s3, _) = show_speed_step(tables, 0.40, 100.0, 3, ShowSpeedState { reverse_out: true, blocked: false })
+        assert s3 == 0.252
+        let (s4, _) = show_speed_step(tables, 0.40, 100.0, 3, ShowSpeedState { reverse_out: false, blocked: false })
+        assert s4 == 0.42
+        let (s5, _) = show_speed_step(tables, 0.30, 100.0, 1, ShowSpeedState { reverse_out: false, blocked: true })
+        assert s5 == 0.0
+        assert show_arrived(10.0, 9.98) && !show_arrived(10.0, 9.979)
+        assert show_unload_trips(tables, 4, 2, 10.0) == 2
+        assert show_unload_trips(tables, 1, 2, 10.0) == 1
+        assert show_unload_trips(tables, 4, 1, 10.0) == 0
+        let (ox, oz) = show_whistle_offset(0.0, 10.0, 9.0, 12)
+        assert ox == 0 && oz == 9
+        let pose = dock_lift_pose(tables, 30)
+        assert pose.0 == 0.5 && pose.1 == 2.5 && pose.2 == 0.5 && pose.3 && pose.4 == 0
+        let pose20 = dock_lift_pose(tables, 20)
+        assert pose20.4 == 1
+        let pose60 = dock_lift_pose(tables, 60)
+        assert pose60.1 == 4.0 && pose60.4 == 2
+        let pose80 = dock_lift_pose(tables, 80)
+        assert pose80.0 == 1.5 && pose80.1 == 4.0 && pose80.3
+        let pose99 = dock_lift_pose(tables, 99)
+        assert pose99.3
+        let pose100 = dock_lift_pose(tables, 100)
+        assert !pose100.3
+
+        let _ = realm.freight_request(tables, 7, 50, 70, 50, 1, FreightRequestState { delivery: false, is_test: true, now: 3000 })
+        let loaded = reloaded(realm)
+    }
+}
+
+test "news event builders write exact stories into the shared market feed" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let market = new_market()
+        let war_id = news_war_started(mut market, tables, "ostrand", "valemont", false, 30, 1000)
+        assert war_id > 0
+        let story = market.news.stories[market.news.stories.len() - 1].clone()
+        assert story.kind == "war" && story.nation == "ostrand" && story.big
+        assert story.headline == "Ostrand declares war on Valemont"
+        assert story.detail == "Fighting is expected along the border. War contracts pay double at the quartermasters of both nations.\nA ceasefire is expected around day 30."
+        assert story.players == "" && story.amount == 0 && !story.has_pos
+        let naval_id = news_war_started(mut market, tables, "ostrand", "valemont", true, 31, 1001)
+        let naval = market.news.stories[market.news.stories.len() - 1].clone()
+        assert naval_id != war_id && naval.kind == "naval" && naval.big
+        assert naval.headline == "Naval war: Ostrand declares war on Valemont"
+        assert naval.detail == "Fleets are putting to sea. War contracts pay double at the quartermasters of both nations.\nA ceasefire is expected around day 31."
+        let _ = news_war_ended(mut market, tables, "ostrand", "valemont", 1002)
+        let ended = market.news.stories[market.news.stories.len() - 1].clone()
+        assert ended.kind == "war" && ended.nation == "valemont" && ended.big
+        assert ended.headline == "Ostrand and Valemont agree to a ceasefire"
+        assert ended.detail == "The fighting has stopped for now. War contract prices return to normal."
+
+        let _ = news_ship_sunk(mut market, tables, "valemont", "frigate", "Alex", true, 5, 64, 6, 1003)
+        let sunk = market.news.stories[market.news.stories.len() - 1].clone()
+        assert sunk.kind == "naval" && !sunk.big && sunk.players == "Alex" && sunk.has_pos
+        assert sunk.headline == "Valemont frigate sunk by Alex"
+        assert sunk.detail == "The vessel went down after a naval engagement. Alex was credited with the kill."
+        let _ = news_ship_sunk(mut market, tables, "ostrand", "", "", false, 0, 0, 0, 1004)
+        let lost = market.news.stories[market.news.stories.len() - 1].clone()
+        assert lost.headline == "Ostrand warship lost at sea" && !lost.has_pos
+        let _ = news_vehicle_stolen(mut market, tables, "valemont", "stealth_jet", "Alex", 1, 2, 3, 1005)
+        let stolen = market.news.stories[market.news.stories.len() - 1].clone()
+        assert stolen.kind == "military" && !stolen.big && stolen.headline == "Valemont stealth jet stolen by Alex"
+        assert stolen.detail == "A military stealth jet was hotwired and driven off its base. The nation has put out an alert."
+
+        let placed = vault_place(tables, 0, 0, "", "valemont")
+        assert placed.0 == "bank" && placed.1 == "Valemont National Bank" && placed.2 == "valemont"
+        let casino = vault_place(tables, 0, 0, "Golden Spindle Casino (north)", "ostrand")
+        assert casino.0 == "casino" && casino.1 == "Golden Spindle Casino" && casino.2 == "ostrand"
+        assert spindle_near((100, 50), -105 + 42, 50 + 56) == "Golden Spindle Casino at -105, 50" && spindle_near((100, 50), -105 + 43, 50 + 56) == ""
+        assert vault_place(tables, 0, 0, spindle_near((100, 50), -105, 50), "") == ("casino", "Golden Spindle Casino at -105, 50", "")
+        let default_bank = vault_place(tables, 0, 0, "", "")
+        assert default_bank.1 == "First Industrial Bank"
+        let drill = news_vault_drilled(mut market, tables, "Valemont National Bank", false, "Alex", 10, 64, 20, "valemont", 1100)
+        let drill_story = market.news.stories[market.news.stories.len() - 1].clone()
+        assert drill > 0 && drill_story.kind == "heist" && drill_story.big && drill_story.key == "drill:${pack_pos(10, 64, 20)}"
+        assert drill_story.headline == "ALARM at Valemont National Bank: Alex is drilling the vault"
+        assert drill_story.detail == "Sirens are sounding and guards are rushing the building. The vault door is being cut with a thermal drill.\nEvery guard in the district has been alerted."
+        let cash_drill = news_vault_drilled(mut market, tables, "Golden Spindle", true, "Alex", 20, 64, 20, "ostrand", 1101)
+        let cash_story = market.news.stories[market.news.stories.len() - 1].clone()
+        assert cash_drill != drill && cash_story.headline == "ALARM at Golden Spindle vault: Alex is drilling the vault"
+
+        let count_before = market.news.stories.len()
+        let rob_id = news_robbed(mut market, tables, "bank", "Alex", 1000, 100, 64, 100, "valemont", "bank", "Valemont National Bank", 2000)
+        let bank_rob = market.news.stories[market.news.stories.len() - 1].clone()
+        assert bank_rob.id == rob_id && bank_rob.kind == "heist" && rob_id == count_before + 1
+        assert bank_rob.headline == "Valemont National Bank robbed by Alex: $1,000 taken"
+        assert bank_rob.amount == 1000 && bank_rob.key == "rob:bank:Alex:1:1"
+        let _ = news_robbed(mut market, tables, "bank", "Alex", 500, 100, 64, 100, "valemont", "bank", "Valemont National Bank", 2100)
+        let bank_rob2 = market.news.stories[market.news.stories.len() - 1].clone()
+        assert bank_rob2.id == rob_id && bank_rob2.amount == 1500 && bank_rob2.headline == "Valemont National Bank robbed by Alex: $1,500 taken"
+        assert market.news.stories.len() == count_before + 1
+        let _ = news_robbed(mut market, tables, "bank", "Alex", 0, 100, 64, 100, "valemont", "bank", "Valemont National Bank", 2200)
+        let bank_rob3 = market.news.stories[market.news.stories.len() - 1].clone()
+        assert bank_rob3.amount == 1500 && bank_rob3.headline == "Valemont National Bank robbed by Alex: $1,500 taken"
+        let _ = news_robbed(mut market, tables, "casino", "Alex", 0, 100, 64, 100, "valemont", "casino", "Valemont Royale Casino", 2300)
+        let casino_rob = market.news.stories[market.news.stories.len() - 1].clone()
+        assert casino_rob.headline == "Valemont Royale Casino vault hit by Alex"
+        assert casino_rob.detail == "The house vault was cracked and the high-roller plaques are gone. Security is reviewing the footage."
+        let _ = news_robbed(mut market, tables, "cashcrate", "Alex", 0, 10, 64, 10, "ostrand", "bank", "", 2400)
+        let cashcrate = market.news.stories[market.news.stories.len() - 1].clone()
+        assert cashcrate.headline == "Cash crate stolen at Ostrand port by Alex"
+        assert cashcrate.detail == "A bolt-cut crate of cash was found empty after a silent alarm tripped."
+        let _ = news_robbed(mut market, tables, "crate", "Alex", 0, 11, 64, 11, "ostrand", "bank", "", 2500)
+        let crate = market.news.stories[market.news.stories.len() - 1].clone()
+        assert crate.headline == "Ostrand port warehouse raided by Alex"
+        assert crate.detail == "A secured cargo crate was cut open on the docks. Metals and parts are missing."
+        let _ = news_robbed(mut market, tables, "ship", "Alex", 0, 12, 64, 12, "valemont", "bank", "", 2600)
+        let ship = market.news.stories[market.news.stories.len() - 1].clone()
+        assert ship.headline == "Cargo ship hold cracked off the Valemont coast by Alex"
+        assert ship.detail == "The crew sounded the alarm after raiders forced the hold. Coast guard patrols are searching the sea lanes."
+        let _ = news_robbed(mut market, tables, "truck", "Alex", 0, 13, 64, 13, "valemont", "bank", "", 2700)
+        let truck = market.news.stories[market.news.stories.len() - 1].clone()
+        assert truck.headline == "Armored cash truck hit by Alex"
+        assert truck.detail == "A cash-in-transit truck was breached on the road. Guards fired back; the raiders escaped with the vault boxes."
+        let _ = news_truck_breached(mut market, tables, "Sam", 14, 64, 14, "", 2800)
+        let truck2 = market.news.stories[market.news.stories.len() - 1].clone()
+        assert truck2.headline == "Armored cash truck hit by Sam"
+
+        let _ = news_orbited(mut market, "Ann", "Satellite", 1, 2, 3, 3200)
+        let orbited = market.news.stories[market.news.stories.len() - 1].clone()
+        assert orbited.kind == "space" && orbited.big && orbited.headline == "Ann puts a Satellite into orbit"
+        assert orbited.detail == "A rocket launched by Ann reached orbit and released its payload. Satellite owners get new perks."
+        let _ = news_property_sold(mut market, PropertySale { player_name: "Ann", buyer: "Bob", what: "Corner Lot", place_region: "Red Mesa" }, 5000, 4, 5, 6, 3300)
+        let sold = market.news.stories[market.news.stories.len() - 1].clone()
+        assert sold.kind == "town" && !sold.big && sold.headline == "Bob buys Corner Lot in Red Mesa for $5,000"
+        assert sold.players == "Ann" && sold.amount == 5000
+        let _ = news_property_sold(mut market, PropertySale { player_name: "Ann", buyer: "Bob", what: "Corner Lot", place_region: "" }, 5000, 4, 5, 6, 3301)
+        let sold2 = market.news.stories[market.news.stories.len() - 1].clone()
+        assert sold2.headline == "Bob buys Corner Lot for $5,000"
+        let _ = news_jackpot(mut market, "Ann", 2500, 7, 8, 9, 3400)
+        let jackpot = market.news.stories[market.news.stories.len() - 1].clone()
+        assert jackpot.kind == "town" && jackpot.big && jackpot.headline == "Ann hits the $2,500 jackpot at the Golden Spindle"
+        assert jackpot.amount == 2500 && jackpot.has_pos
+        let near_dup = news_jackpot(mut market, "Ann", 2500, 7, 8, 9, 3500)
+        assert near_dup > 0
+        let dup1 = news_jackpot(mut market, "Ann", 2500, 7, 8, 9, 6000)
+        assert dup1 != 0 && dup1 != near_dup
+        let dup2 = news_jackpot(mut market, "Ann", 2500, 7, 8, 9, 6100)
+        assert dup2 == dup1
+    }
+}
+
+
+test "stash sites and crime events follow the law tables" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        assert crime_event_pick_kind(tables, true, 0.0) == "ambush"
+        assert crime_event_pick_kind(tables, true, 0.399) == "ambush"
+        assert crime_event_pick_kind(tables, true, 0.4001) == "checkpoint"
+        assert crime_event_pick_kind(tables, true, 0.6501) == "smuggle"
+        assert crime_event_pick_kind(tables, true, 0.8001) == "robbery"
+        assert crime_event_pick_kind(tables, true, 0.9201) == "shakedown"
+        assert crime_event_pick_kind(tables, false, 0.0) == "ambush"
+        assert crime_event_pick_kind(tables, false, 0.1201) == "checkpoint"
+        assert crime_event_pick_kind(tables, false, 0.2201) == "smuggle"
+        assert crime_event_pick_kind(tables, false, 0.4501) == "robbery"
+        assert crime_event_pick_kind(tables, false, 0.7501) == "shakedown"
+        let ev_rng = ic_core.Rng.new(1234)
+        assert !realm.crime_event_due(tables, 0, mut ev_rng)
+        let first_due = realm.crime.next_event_at
+        assert first_due >= 12000 && first_due <= 22800
+        assert !realm.crime_event_due(tables, first_due - 1, mut ev_rng) && realm.crime_event_due(tables, first_due, mut ev_rng)
+        realm.crime_event_tried(tables, first_due, .None, mut ev_rng)
+        assert realm.crime.next_event_at == first_due + 1200 && !realm.crime_event_due(tables, first_due + 1199, mut ev_rng)
+        let going = CrimeEvent { kind: "ambush", label: "", at: Spot3 { x: 0, y: 64, z: 0 }, start: 0, end: 7200, crooks: [], sent: 4, fighters: [], blocks: [], loot: [], flee: .None, paid_at: 0 }
+        realm.crime_event_tried(tables, first_due + 1200, .Some(going), mut ev_rng)
+        assert realm.crime.next_event_at >= first_due + 25200 && realm.crime.next_event_at <= first_due + 49200
+        assert !realm.crime_event_due(tables, first_due + 90000, mut ev_rng)
+
+        let stash = stash_site_plan(tables, 1)
+        assert stash.0 == 15 && stash.1 == 13 && stash.2 == 4 && stash.3 == 1
+        assert stash.4 == 36000 && stash.5 == 49999 && stash.6 == 4000 && stash.7 == 6999
+        assert stash.8 == 9 && stash.9 == 3
+        let stash3 = stash_site_plan(tables, 3)
+        assert stash3.0 == 33 && stash3.1 == 25 && stash3.9 == 7
+    }
+}
+
+test "desert temper and raids conserve value and state" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let market = new_market()
+        let desert_realm = new_realm()
+        let _ = desert_realm.desert_add_site(tables, "insurgent_city", 100, 64, 200, 12345)
+        let idy = desert_site_identity(tables, 12345, 100, 200, "insurgent_city")
+        assert idy.0 == (12345 * 31 ^ 100 * 73856093 ^ 200 * 19349663)
+        assert idy.1 && idy.2 == "Kharad Port" && idy.3 >= 25 && idy.3 <= 45
+        assert idy.4 == 88 && idy.5 == 24
+        let _ = desert_realm.desert_add_site(tables, "insurgent_village", 300, 64, 300, 12345)
+        let vidy = desert_site_identity(tables, 12345, 300, 300, "insurgent_village")
+        assert vidy.4 == 32 && vidy.5 == 6 && vidy.2 != ""
+        assert desert_realm.desert.sites[1].market == vidy.1
+
+        desert_realm.desert.war_change_at = 0
+        let war_rng = ic_core.Rng.new(5)
+        let war0 = desert_realm.desert_war_tick(tables, 500, mut war_rng)
+        assert war0 == "red_mesa" && desert_realm.desert.war_change_at >= 48500
+        assert desert_realm.desert.war_change_at <= 96500
+        let enemy_rng = ic_core.Rng.new(10)
+        let enemy = desert_pick_enemy(tables, mut enemy_rng)
+        assert enemy == "red_mesa" || enemy == "ostrand" || enemy == "valemont" || enemy == "verdant"
+            || enemy == "ironhaven" || enemy == "brinehold" || enemy == "saltmarsh"
+
+        let temper_realm = new_realm()
+        let first = temper_realm.desert_provoke(tables, 1, 1000, "you aimed a gun at them", TemperProvokeState { grave: false, creative: false, spectator: false })
+        assert first.marked && first.first && first.message.starts_with("The Dust Reckoning has marked you")
+        assert temper_realm.desert_hostile(1, 1099) && !temper_realm.desert_hostile(1, 13000)
+        let creative = temper_realm.desert_provoke(tables, 2, 1000, "x", TemperProvokeState { grave: true, creative: true, spectator: false })
+        assert !creative.marked
+        let _ = temper_realm.desert_peace(tables, 1, 2000, 100, "calm")
+        assert !temper_realm.desert_hostile(1, 2000) && temper_realm.desert_peaceful(1, 2099)
+        let ignored = temper_realm.desert_provoke(tables, 1, 2050, "x", TemperProvokeState { grave: false, creative: false, spectator: false })
+        assert !ignored.marked
+        let grave = temper_realm.desert_provoke(tables, 1, 2050, "you killed one of them", TemperProvokeState { grave: true, creative: false, spectator: false })
+        assert grave.marked && !temper_realm.desert_peaceful(1, 2051)
+        assert temper_realm.desert_aim_tick(tables, 2, 1000, true) == false
+        assert temper_realm.desert_aim_tick(tables, 2, 1001, true) == true
+        assert temper_realm.desert_hostile(2, 1001)
+        let _ = temper_realm.desert_aim_tick(tables, 2, 1002, false)
+        let tick_marked = temper_realm.desert_temper_tick(tables, 3, 1000, TemperTickState { inside: true, marked: true, marked_why: "you wear the enemy's colours", enemy_standing: 0, is_war_nation: true })
+        assert tick_marked.provoked && tick_marked.why == "you wear the enemy's colours"
+        let tick_open = temper_realm.desert_temper_tick(tables, 4, 1000, TemperTickState { inside: true, marked: false, marked_why: "", enemy_standing: 30, is_war_nation: true })
+        assert tick_open.provoked && tick_open.why == "you deal openly with their enemy"
+        let tick_again = temper_realm.desert_temper_tick(tables, 4, 1001, TemperTickState { inside: true, marked: false, marked_why: "", enemy_standing: 30, is_war_nation: true })
+        assert !tick_again.provoked
+        let cooled = temper_realm.desert_temper_tick(tables, 4, 13000, TemperTickState { inside: false, marked: false, marked_why: "", enemy_standing: 0, is_war_nation: true })
+        assert cooled.cooled && cooled.message == "The Dust Reckoning has cooled off. Watch yourself."
+
+        let raid_realm = new_realm()
+        let raid_id = raid_realm.desert_add_site(tables, "insurgent_village", 0, 64, 0, 999)
+        raid_realm.desert.sites[0].next_raid_min = 0.0
+        raid_realm.desert.sites[0].market = true
+        let raid_war_rng = ic_core.Rng.new(11)
+        let _ = raid_realm.desert_war_tick(tables, 1000, mut raid_war_rng)
+        let raid_rng = ic_core.Rng.new(321)
+        let warn = raid_realm.desert_raid_tick(tables, raid_id, 1000, true, 0, mut raid_rng)
+        assert warn.warning && warn.enemy != "" && warn.message.ends_with("Raid in about a minute.")
+        assert raid_realm.desert.sites[0].state == 1 && raid_realm.desert.sites[0].state_until == 2200
+        let start = raid_realm.desert_raid_tick(tables, raid_id, 2200, true, 0, mut raid_rng)
+        assert start.started && start.raiders == 4 && start.extra_fighters == 2
+        assert start.vehicle == "apc" || start.vehicle == "helicopter"
+        assert start.message.starts_with("Soldiers of ") && start.message.contains(" are attacking ") && start.message.ends_with("!")
+        let site = raid_realm.desert.sites[0].clone()
+        assert site.state == 2 && site.state_until >= 2200 + 4800 && site.state_until <= 2200 + 7200
+        let still = raid_realm.desert_raid_tick(tables, raid_id, 2300, true, 3, mut raid_rng)
+        assert !still.finished && !still.cleanup
+        let wiped = raid_realm.desert_raid_tick(tables, raid_id, site.state_until - 3000, true, 0, mut raid_rng)
+        assert wiped.finished && wiped.won
+        assert wiped.message.starts_with("The raid on ") && wiped.message.ends_with(" withdrew.")
+        assert raid_realm.desert.sites[0].state == 3
+        let cleanup = raid_realm.desert_raid_tick(tables, raid_id, site.state_until - 3000 + 300, true, 0, mut raid_rng)
+        assert cleanup.cleanup && cleanup.message.starts_with("Clean-up in ")
+        assert raid_realm.desert.sites[0].state == 0
+        assert raid_realm.desert.sites[0].closed_until >= site.state_until + 11999
+        assert raid_realm.desert.sites[0].next_raid_min >= 25.0 && raid_realm.desert.sites[0].next_raid_min <= 45.0
+
+        let kill_realm = new_realm()
+        let kill_id = kill_realm.desert_add_site(tables, "insurgent_village", 0, 64, 0, 42)
+        kill_realm.desert.sites[0].state = 2
+        let kill_market = new_market()
+        fund_account(mut kill_market, 7, 0)
+        let kill1 = kill_realm.desert_raider_killed(tables, mut kill_market, 7, kill_id, 500, 0)
+        assert kill1.bounty == 150 && !kill1.peace && kill_market.personal_balance(7) == 150
+        let kill2 = kill_realm.desert_raider_killed(tables, mut kill_market, 7, kill_id, 600, 0)
+        assert kill2.bounty == 150 && kill2.peace && kill_market.personal_balance(7) == 300
+        assert kill2.message.starts_with("You fought for ") && kill_realm.desert_peaceful(7, 609)
+        assert kill2.message.contains("The people there will not forget it.")
+        let kill3 = kill_realm.desert_raider_killed(tables, mut kill_market, 7, kill_id, 601, 0)
+        assert kill3.bounty == 150 && !kill3.peace
+        let loaded = reloaded(kill_realm)
+    }
+}
+
+test "heist designs, keys, passes, job plans, restocks and save match the original rules" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let bank = heist_design(tables, "valemont", "capital")
+        assert bank.found && bank.design_id == "bank_valemont" && bank.title == "Bank of Valemont"
+        assert bank.sx == 40 && bank.sz == 38 && bank.guards == 4 && bank.cameras == 5
+        assert bank.vault_door && bank.shelves == 6 && bank.crates == 2
+        let branch = heist_design(tables, "valemont", "branch")
+        assert branch.found && branch.title == "Bank of Valemont Branch" && branch.sx == 20 && branch.sz == 22
+        assert branch.guards == 2 && branch.cameras == 1 && !branch.vault_door && branch.crates == 2
+        assert heist_site_title(tables, "valemont", "branch", true) == "Bank of Valemont Harbor Branch"
+        assert heist_site_title(tables, "valemont", "branch", false) == "Bank of Valemont Branch"
+        assert heist_site_title(tables, "red_mesa", "branch", true) == "Mesa Town Bank & Trust"
+        assert heist_site_title(tables, "ironhaven", "branch", true) == "Harbor Branch"
+        let casino = heist_design(tables, "valemont", "casino")
+        assert casino.found && casino.title == "Valemont Royale Casino" && casino.sx == 66 && casino.sz == 62
+        assert casino.guards == 6 && casino.racks == 8 && casino.crates == 4
+        let other = heist_design(tables, "unknown_nation", "capital")
+        assert other.found && other.sx == 32 && other.sz == 36
+        assert heist_site_title(tables, "valemont", "bank", false) == ""
+
+        assert heist_site_key("valemont", "capital", 10, 20) == "bank:valemont:capital:10,20"
+        assert heist_site_key("valemont", "town", 10, 20) == "branch:valemont:10,20"
+        assert heist_site_key("valemont", "port", 10, 20) == "branch:valemont:10,20"
+        assert heist_casino_key("red_mesa", 1, 2) == "casino:red_mesa:1,2"
+        assert heist_nation_has_casino("valemont") && heist_nation_has_casino("red_mesa")
+        assert !heist_nation_has_casino("ostrand")
+        assert heist_max_radius(0, 150, 40) == 182
+        assert heist_max_radius(1, 150, 40) == 282
+        let cap0 = heist_capital_passes(0, 150)
+        assert cap0.len() == 1 && cap0[0].slope == 3 && cap0[0].radius == 150 && cap0[0].edge
+        let cap1 = heist_capital_passes(1, 150)
+        assert cap1.len() == 3 && cap1[0].slope == 6 && cap1[0].radius == 200 && cap1[0].edge
+        assert cap1[1].radius == 250 && cap1[1].edge && !cap1[2].edge
+        let passes = heist_branch_passes(22, 30)
+        assert passes.len() == 3 && passes[0].slope == 3 && passes[0].radius == 30 && !passes[0].edge
+        assert passes[1].slope == 7 && passes[1].radius == 45
+        assert passes[2].slope == 14 && passes[2].radius == 60
+        let small = heist_branch_passes(10, 10)
+        assert small[0].radius == 20 && small[1].radius == 40 && small[2].radius == 60
+
+        assert heist_job_rotation("south") == 0 && heist_job_rotation("west") == 1
+        assert heist_job_rotation("north") == 2 && heist_job_rotation("east") == 3
+        let plan = heist_job_plan(40, 38, "bank_valemont", 100, 200, 64, "west", 40)
+        assert plan.rot == 1 && plan.switched && plan.ww == 38 && plan.wd == 40
+        assert plan.wx == 101 && plan.wz == 200 && plan.wy == 64
+        assert plan.min_x == 101 && plan.min_y == 54 && plan.min_z == 200
+        assert plan.max_x == 138 && plan.max_y == 124 && plan.max_z == 239
+        assert plan.seed == 101 * 341873128712 + 200 * 132897987541 + ic_core.java_hash("bank_valemont")
+        let same_front = heist_job_plan(40, 38, "bank_valemont", 100, 200, 64, "south", 40)
+        assert !same_front.switched && same_front.ww == 40 && same_front.wd == 38
+        assert same_front.wx == 100 && same_front.wz == 201
+        let slices = heist_job_slice_count(same_front)
+        assert slices == 81
+
+        let realm = new_realm()
+        realm.heist_on_settlement(tables, "valemont", 100, 64, 200, "capital", 300)
+        realm.heist_on_settlement(tables, "ostrand", 0, 64, 0, "town", 100)
+        realm.heist_on_settlement(tables, "ostrand", 0, 64, 0, "estate", 100)
+        assert realm.heist.pending.len() == 2
+        assert realm.heist_mark_key("bank:valemont:capital:100,200")
+        assert !realm.heist_mark_key("bank:valemont:capital:100,200")
+        realm.heist_add_site("bank", "valemont", "Bank of Valemont", 101, 64, 200, 139, 124, 239)
+        assert realm.heist.sites.len() == 1
+        realm.heist_schedule_restock(tables, 5, 6, 7, 1000)
+        assert realm.heist.restock.len() == 1 && realm.heist.restock[0].at == 37000
+        realm.heist_schedule_restock(tables, 5, 6, 7, 40000)
+        realm.heist_schedule_restock(tables, 5, 6, 7, 41000)
+        assert realm.heist.restock.len() == 1 && realm.heist.restock[0].at == 77000
+        assert heist_guard_replace_allowed(0, 11999, 12000, false) == false
+        assert heist_guard_replace_allowed(0, 12000, 12000, false)
+        assert !heist_guard_replace_allowed(0, 12000, 12000, true)
+        assert !heist_guard_replace_allowed(-1, 99999, 12000, false)
+        assert heist_restock_ticks(tables) == 36000
+        assert heist_guard_respawn_ticks(tables) == 12000
+        assert heist_safe_radius(tables) == 64
+        let loaded = reloaded(realm)
+        assert loaded.heist.sites.len() == 1 && loaded.heist.sites[0].name == "Bank of Valemont" && loaded.heist.restock[0].at == 77000 && loaded.heist.pending.len() == 2
+    }
+}
+
+test "regional places, compass, discovery, GPS, rumors and trader factors match the regions tables" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        assert tables.regions.len() == 9
+        assert region_rows(tables) == 9
+        assert region_name(tables, "sandreach_bazaar") == "Sandreach Bazaar"
+        assert region_kind(tables, "sandreach_bazaar") == "market"
+        assert region_is_market(tables, "sandreach_bazaar")
+        assert !region_is_market(tables, "lumber_mill")
+        assert region_biome(tables, "frostpine_post") == "Snowy taiga"
+        assert region_sells(tables, "gull_harbor") == "fish, boat parts, cheap shipping"
+        assert region_rumor_text(tables, "oil_field") == "is an oil field full of pumpjacks and storage tanks"
+        let markets: i64 = 0
+        for row in 0..tables.regions.len() {
+            if region_is_market(tables, tables.regions.text(row, 0)) { markets += 1 }
+        }
+        assert markets == 6
+        assert region_dist(0, 0, 3, 4) == 5.0
+        assert region_compass(1.0, 0.0) == "east"
+        assert region_compass(1.0, 1.0) == "south-east"
+        assert region_compass(0.0, 1.0) == "south"
+        assert region_compass(-1.0, 1.0) == "south-west"
+        assert region_compass(-1.0, 0.0) == "west"
+        assert region_compass(-1.0, -1.0) == "north-west"
+        assert region_compass(0.0, -1.0) == "north"
+        assert region_compass(1.0, -1.0) == "north-east"
+        assert region_track_index(0.0, 0.0, 1.0) == 0
+        assert region_track_index(0.0, 1.0, 0.0) == 6
+        assert region_track_index(90.0, 1.0, 0.0) == 4
+        assert region_track_index(-90.0, 1.0, 0.0) == 0
+        assert region_track_index(180.0, 0.0, 1.0) == 4
+        let line = region_track_line(tables, "sandreach_bazaar", 0.0, 3.0, 4.0)
+        assert line == "↖  Sandreach Bazaar  5 m"
+        assert region_track_line(tables, "sandreach_bazaar", 0.0, 0.0, 5.0) == "↑  Sandreach Bazaar  5 m"
+
+        let realm = new_realm()
+        assert realm.region_add_place("sandreach_bazaar", 10, 20)
+        assert !realm.region_add_place("sandreach_bazaar", 50, 20)
+        assert realm.region_add_place("sandreach_bazaar", 100, 20)
+        assert realm.regions.places.len() == 2
+        assert realm.region_discover(1, "sandreach_bazaar", 100, 20)
+        assert realm.region_discover(1, "sandreach_bazaar", 100, 20) == false
+        assert realm.region_knows(1, "sandreach_bazaar", 100, 20)
+        assert realm.region_knows(1, "sandreach_bazaar", 200, 20)
+        assert !realm.region_knows(1, "sandreach_bazaar", 300, 20)
+        assert !realm.region_knows(2, "sandreach_bazaar", 100, 20)
+        let near_realm = new_realm()
+        let _ = near_realm.region_add_place("gull_harbor", 0, 0)
+        let first_near = near_realm.region_discover_near(tables, 1, 63.0, 0.0)
+        assert first_near.len() == 1 && first_near[0] == "[Atlas] Discovered Gull Harbor! It is now in your Trade Atlas."
+        assert near_realm.region_discover_near(tables, 1, 64.0, 0.0).len() == 0
+        assert near_realm.region_discover_near(tables, 2, 64.0, 0.0).len() == 0
+        assert near_realm.region_discover_near(tables, 2, 63.5, 0.0).len() == 1
+        near_realm.region_set_track(1, "gull_harbor", 0, 0)
+        assert near_realm.region_track_of(1).id == "gull_harbor"
+        near_realm.region_set_track(1, "sandreach_bazaar", 10, 10)
+        assert near_realm.region_track_of(1).x == 10 && near_realm.regions.track.len() == 1
+
+        let market = new_market()
+        fund_account(mut market, 1, 100)
+        let gps_realm = new_realm()
+        let cands: Vec<GpsCandidate> = []
+        cands.push(GpsCandidate { id: "lumber_mill", x: 10, z: 0 })
+        cands.push(GpsCandidate { id: "sandreach_bazaar", x: 300, z: 0 })
+        let gps = gps_realm.region_gps(tables, mut market, 1, 0.0, 0.0, 0.0, cands, false, 0)
+        assert gps.found && gps.charged == 10 && gps.refunded == 0
+        assert gps.actionbar == "←  Sandreach Bazaar  300 m"
+        assert gps.system == "GPS: marked Sandreach Bazaar - walk within 64 blocks to discover it. Hold the GPS to keep the arrow on screen."
+        assert market.personal_balance(1) == 90
+        assert gps_realm.region_track_of(1).id == "sandreach_bazaar"
+        let cands2: Vec<GpsCandidate> = []
+        cands2.push(GpsCandidate { id: "sandreach_bazaar", x: 300, z: 0 })
+        let _ = gps_realm.region_discover(1, "sandreach_bazaar", 300, 0)
+        let no_more = gps_realm.region_gps(tables, mut market, 1, 0.0, 0.0, 0.0, cands2, false, 0)
+        assert !no_more.found && no_more.charged == 10 && no_more.refunded == 10
+        assert no_more.message == "GPS: no undiscovered markets within 2000 blocks."
+        assert market.personal_balance(1) == 90
+        let far_none: Vec<GpsCandidate> = []
+        far_none.push(GpsCandidate { id: "frostpine_post", x: 4500, z: 0 })
+        let perk_none = gps_realm.region_gps(tables, mut market, 1, 0.0, 0.0, 0.0, far_none, true, 0)
+        assert !perk_none.found && perk_none.charged == 0 && perk_none.refunded == 0
+        assert market.personal_balance(1) == 90
+        let far: Vec<GpsCandidate> = []
+        far.push(GpsCandidate { id: "frostpine_post", x: 2500, z: 0 })
+        let far_ping = gps_realm.region_gps(tables, mut market, 1, 0.0, 0.0, 0.0, far, false, 0)
+        assert !far_ping.found && far_ping.charged == 10 && far_ping.refunded == 10
+        assert market.personal_balance(1) == 90
+        let perk = gps_realm.region_gps(tables, mut market, 1, 0.0, 0.0, 0.0, far, true, 0)
+        assert perk.found && perk.charged == 0 && perk.refunded == 0
+        assert market.personal_balance(1) == 90
+        let poor = new_realm()
+        let poor_market = new_market()
+        fund_account(mut poor_market, 2, 5)
+        let broke = poor.region_gps(tables, mut poor_market, 2, 0.0, 0.0, 0.0, cands2, false, 0)
+        assert !broke.found && broke.charged == 0 && broke.message == "GPS: a ping costs $10 and you can't afford it."
+
+        let rumor_cands: Vec<RumorCandidate> = []
+        rumor_cands.push(RumorCandidate { id: "lumber_mill", x: 10, z: 0, available: true })
+        rumor_cands.push(RumorCandidate { id: "sandreach_bazaar", x: 300, z: 0, available: true })
+        rumor_cands.push(RumorCandidate { id: "gull_harbor", x: 0, z: 200, available: true })
+        rumor_cands.push(RumorCandidate { id: "oil_field", x: 0, z: 10, available: true })
+        let order_rng = ic_core.Rng.new(7)
+        let order = region_rumor_order(tables, rumor_cands, mut order_rng)
+        assert order.len() == 4 && order[0].id != "lumber_mill" && order[0].id != "oil_field"
+        assert (order[0].id == "sandreach_bazaar" || order[0].id == "gull_harbor")
+        assert order[2].id == "lumber_mill" || order[2].id == "oil_field"
+        let rumor_market = new_market()
+        fund_account(mut rumor_market, 3, 60)
+        let rumor_realm = new_realm()
+        let none_pick = RumorCandidate { id: "", x: 0, z: 0, available: false }
+        let no_rumor = rumor_realm.region_rumor(tables, mut rumor_market, 3, 0, 0, "Bob", none_pick, false, 0)
+        assert !no_rumor.added && no_rumor.charged == 0
+        assert no_rumor.message == "Bob: \"Nothing new I can tell you, friend. You've heard about everywhere near here.\""
+        let pick = RumorCandidate { id: "sandreach_bazaar", x: 300, z: 0, available: true }
+        let got = rumor_realm.region_rumor(tables, mut rumor_market, 3, 0, 0, "Bob", pick, true, 0)
+        assert got.added && got.charged == 25 && rumor_market.personal_balance(3) == 35
+        assert got.message == "Bob: \"Heard the Sandreach Bazaar has a market with cheap glass and spices, and a back alley where you can buy guns. About 300 blocks east.\""
+        assert got.atlas_message == "[Atlas] Added Sandreach Bazaar to your Trade Atlas ($25 tip paid)."
+        assert rumor_realm.region_knows(3, "sandreach_bazaar", 300, 0)
+        let pick2 = RumorCandidate { id: "gull_harbor", x: 0, z: 100, available: true }
+        let low_round = rumor_realm.region_rumor(tables, mut rumor_market, 3, 0, 0, "", pick2, true, 0)
+        assert low_round.added && low_round.charged == 25
+        assert low_round.message == "The local: \"Heard the Gull Harbor is a fishing harbor with fresh fish, boat parts and cheap shipping. About 100 blocks south.\""
+        let poor_rumor = rumor_realm.region_rumor(tables, mut rumor_market, 3, 0, 0, "Bob", pick2, true, 0)
+        assert !poor_rumor.added && poor_rumor.charged == 0
+        assert poor_rumor.message == "Bob: \"I might know something... for $25.\""
+
+        let region_realm = new_realm()
+        let _ = region_realm.region_add_place("gull_harbor", 4, 5)
+        let _ = region_realm.region_discover(9, "gull_harbor", 4, 5)
+        region_realm.region_set_track(9, "gull_harbor", 4, 5)
+        let loaded = reloaded(region_realm)
+    }
+}
+
+test "server rules, respawn protection, death standing, rebuild queue and dealers match" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        realm.rule_note_alive("guard", 1, 2, 3)
+        assert realm.rules.ready.len() == 1 && realm.rules.ready[0].alive_sentinel
+        assert !realm.rule_respawn_ready(tables, "guard", 1, 2, 3, 100)
+        assert !realm.rules.ready[0].alive_sentinel && realm.rules.ready[0].due == 12100
+        realm.rule_note_alive("guard", 1, 2, 3)
+        assert realm.rules.ready[0].alive_sentinel
+        realm.rule_note_loss(tables, "guard", 1, 2, 3, 200)
+        assert !realm.rules.ready[0].alive_sentinel && realm.rules.ready[0].due == 12200
+        realm.rule_note_loss(tables, "guard", 1, 2, 3, 500)
+        assert realm.rules.ready[0].due == 12200
+        assert !realm.rule_respawn_ready(tables, "guard", 1, 2, 3, 12199)
+        assert realm.rule_respawn_ready(tables, "guard", 1, 2, 3, 12200)
+        assert realm.rules.ready.len() == 0
+        assert realm.rule_respawn_ready(tables, "guard", 1, 2, 3, 0)
+        realm.rule_note_loss(tables, "guard", 1, 2, 3, 300)
+        assert realm.rules.ready[0].due == 12300
+        assert in_spawn_area(0, 0, 0, 0)
+        assert in_spawn_area(-280, 250, 0, 0) && !in_spawn_area(-281, 0, 0, 0)
+        assert in_spawn_area(490, -250, 0, 0) && !in_spawn_area(491, 0, 0, 0)
+        assert !in_spawn_area(0, 251, 0, 0) && !in_spawn_area(0, -251, 0, 0)
+
+        let respawn = realm.rule_respawn(tables, 1, 1000)
+        assert respawn.protect_ticks == 300
+        assert respawn.message == "[Respawn] You are off the radar for 15 seconds. Guards, police and soldiers have forgotten you. Attacking ends it."
+        assert realm.rule_is_spared(1, 1299) && !realm.rule_is_spared(1, 1300)
+        assert rule_spawn_guard_calm(SpawnGuardState { ownerless: true, in_spawn: true, lethal: false })
+        assert !rule_spawn_guard_calm(SpawnGuardState { ownerless: false, in_spawn: true, lethal: false })
+        assert !rule_spawn_guard_calm(SpawnGuardState { ownerless: true, in_spawn: true, lethal: true })
+        assert !rule_spawn_guard_calm(SpawnGuardState { ownerless: true, in_spawn: false, lethal: false })
+        assert rule_damage_allowed(DamageState { spared: false, environment: false, by_player: false, guard_sentry: false })
+        assert !rule_damage_allowed(DamageState { spared: true, environment: false, by_player: false, guard_sentry: false })
+        assert rule_damage_allowed(DamageState { spared: true, environment: true, by_player: false, guard_sentry: false })
+        assert rule_damage_allowed(DamageState { spared: true, environment: false, by_player: true, guard_sentry: false })
+        assert rule_damage_allowed(DamageState { spared: true, environment: false, by_player: false, guard_sentry: true })
+        let _ = realm.rule_respawn(tables, 1, 2000)
+        assert realm.rule_attacker_breaks_spare(2, 1) == false
+        assert !realm.rule_attacker_breaks_spare(1, 1)
+        assert realm.rule_is_spared(1, 2200)
+        assert realm.rule_attacker_breaks_spare(1, 2)
+        assert !realm.rule_is_spared(1, 2200)
+        assert !realm.rule_spare_over(1, 9999)
+        let _ = realm.rule_respawn(tables, 1, 2000)
+        assert !realm.rule_spare_over(1, 2299) && realm.rule_spare_over(1, 2300) && !realm.rule_spare_over(1, 2301)
+        let _ = realm.rule_respawn(tables, 2, 2000)
+        assert realm.rule_guard_attacked(tables, 2, GuardAttackState { ownerless: true, in_spawn: true }, 2100)
+        assert !realm.rule_is_spared(2, 2101) && realm.rule_is_lethal(2, 8099)
+        assert !realm.rule_is_lethal(2, 8100)
+        assert !realm.rule_guard_attacked(tables, 3, GuardAttackState { ownerless: true, in_spawn: false }, 2100)
+        assert !realm.rule_is_lethal(3, 2101)
+        assert realm.rule_thief_seen(tables, 4, 1000)
+        assert !realm.rule_thief_seen(tables, 4, 1399)
+        assert realm.rule_thief_seen(tables, 4, 1400)
+        assert !realm.rule_arrest_due(4, 1499)
+        assert realm.rule_arrest_due(4, 1500)
+        assert !realm.rule_arrest_due(4, 1501)
+        assert realm.rule_thief_seen(tables, 4, 1800)
+        assert !realm.rule_thief_seen(tables, 4, 2199)
+
+        let floor = hostile_below(tables, "ostrand") + 1
+        let _ = realm.set_standing(1, "ostrand", 0)
+        assert realm.rule_death_standing(tables, 1, "ostrand", "soldiers", false, 5) == .Some("[Standing] Ostrand Union soldiers killed you. Your standing with them drops by 8.")
+        assert realm.standing(tables, 1, "ostrand") == -8
+        let _ = realm.set_standing(1, "ostrand", -38)
+        assert realm.rule_death_standing(tables, 1, "ostrand", "police", false, 5) is .Some(_) && realm.standing(tables, 1, "ostrand") == floor
+        assert realm.reason_count(1, "ostrand") >= 2
+        let _ = realm.set_standing(1, "ostrand", 10)
+        assert realm.rule_death_standing(tables, 1, "ostrand", "police", true, 5) is .None && realm.standing(tables, 1, "ostrand") == 10
+        assert realm.rule_death_standing(tables, 1, "unknown", "police", false, 5) is .None && realm.rule_death_standing(tables, 1, "", "police", false, 5) is .None
+        realm.provoke_by(1, "ostrand", 1000, 600, false)
+        realm.rule_note_loss(tables, "x", 0, 0, 0, 1000)
+        let _ = realm.rule_thief_seen(tables, 1, 5000)
+        realm.rule_on_death(1)
+        assert realm.provokes.len() == 0 && !realm.rule_is_lethal(1, 2101)
+        assert !realm.rule_arrest_due(1, 9999)
+
+        assert dealer_spot(tables, "BLACKJACK", 0, 0, 0, "south") == (1, 0, -1)
+        assert dealer_spot(tables, "BLACKJACK", 0, 0, 0, "west") == (1, 0, 1)
+        assert dealer_spot(tables, "BLACKJACK", 0, 0, 0, "north") == (-1, 0, 1)
+        assert dealer_spot(tables, "BLACKJACK", 0, 0, 0, "east") == (-1, 0, -1)
+        assert dealer_spot(tables, "CASHIER", 0, 0, 0, "south") == (0, 0, -1)
+        assert dealer_spot(tables, "CASHIER", 0, 0, 0, "west") == (1, 0, 0)
+        assert dealer_spot(tables, "CASHIER", 0, 0, 0, "north") == (0, 0, 1)
+        assert dealer_spot(tables, "CASHIER", 0, 0, 0, "east") == (-1, 0, 0)
+
+        let saved = new_realm()
+        assert saved.rules.mending.takes(Spot3 { x: 1, y: 64, z: 1 }, "minecraft:bricks", [], 0)
+        saved.rule_respawn(tables, 1, 100)
+        saved.rule_note_loss(tables, "x", 1, 2, 3, 100)
+        let loaded = reloaded(saved)
+    }
+}
+
+test "casino tills, staff respawns and VIP wager gate match" {
+    provide { std.sys.SystemFs } {
+        let tables = Tables.load()
+        let realm = new_realm()
+        let behind_rng = ic_core.Rng.new(5)
+        let behind = realm.casino_rob_till(tables, 1, 10, 64, 10, 1, 0, 1.0, 0.0, 1000, mut behind_rng)
+        assert !behind.handled && !behind.robbed
+        let till_rng = ic_core.Rng.new(77)
+        let robbed = realm.casino_rob_till(tables, 1, 10, 64, 10, 1, 0, -1.0, 0.0, 1000, mut till_rng)
+        assert robbed.handled && robbed.robbed && realm.stars(1) == 2
+        assert robbed.amount >= 150 && robbed.amount <= 450
+        assert robbed.message.starts_with("Till robbed: $") && robbed.message.ends_with(" in chips")
+        assert robbed.restock_at == 1000 + 12 * 1200
+        assert realm.casino.tills.len() == 1
+        let empty_rng = ic_core.Rng.new(9)
+        let empty = realm.casino_rob_till(tables, 1, 10, 64, 10, 1, 0, -1.0, 0.0, 2200, mut empty_rng)
+        assert empty.handled && !empty.robbed && empty.message == "This till is empty. Back in 11 min."
+        assert empty.restock_at == 15400
+        let after_rng = ic_core.Rng.new(9)
+        let after = realm.casino_rob_till(tables, 1, 10, 64, 10, 1, 0, -1.0, 0.0, 15400, mut after_rng)
+        assert after.robbed
+
+        let pockets = ic_core.Rng.new(11)
+        for _i in 0..40 {
+            let (cage, table) = (staff_chips(tables, "cashier", mut pockets), staff_chips(tables, "dealer", mut pockets))
+            assert cage >= 80 && cage <= 200 && table >= 30 && table <= 100
+        }
+        assert !realm.casino_vip_open(tables, 1)
+        realm.casino.stats.push(CasinoStat { player: 1, wagered: 9999, day: 0, net: 0 })
+        assert !realm.casino_vip_open(tables, 1)
+        realm.casino.stats[0].wagered = 10000
+        assert realm.casino_vip_open(tables, 1)
+    }
+}
+

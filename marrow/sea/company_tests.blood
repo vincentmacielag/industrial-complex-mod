@@ -1,0 +1,644 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The original's shipping company next to ours: its places and lanes, and long random histories, order by order; from the seventh on with ports of the players' own.
+// tools/dump/CargoOracle.java wrote them.
+
+fn ct_text(name: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("ic/$name") ?? ""
+    if text.len() > 0 { return text }
+    std.sys.Fs.read_text("../../../ic/$name") ?? ""
+}
+
+fn ct_atlas() -> Atlas needs { std.sys.Fs } {
+    let name = "mod/assets/indcomplex/data/sea/atlas.bin"
+    let data = std.sys.Fs.read("ic/$name") ?? []
+    if data.is_empty() { data = std.sys.Fs.read("../../../ic/$name") ?? [] }
+    Atlas.load(move data)
+}
+
+/// A mine of the map at a place where no real one is.
+fn ct_pit(mut a: Atlas, x: i64, z: i64) {
+    let land = a.land_at(x, z)
+    a.add(Place { id: "mine:pit", kind: .Mine, name: "Test Pit warehouse", nation: "", x: x, z: z, land: land })
+    a.of_map = (a.places.len(), a.of_map.1)
+}
+
+test "the atlas has the original's lanes" {
+    provide { std.sys.Host } {
+        let t = ic_core.Table.parse(ct_text("data/oracle/sea_ways.tsv"))
+        let a = ct_atlas()
+        assert t.len() == 1500 && a.places.len() > 150
+        for r in 0..t.len() {
+            let (from, to) = (a.find(t.text(r, 1)) ?? ANY_BAY, a.find(t.text(r, 2)) ?? ANY_BAY)
+            let at = way_point(a.way(from, to), t.num(r, 4))
+            assert std.f64.abs(a.long(from, to) - t.num(r, 3)) < 0.001 && std.f64.abs(at.0 - t.num(r, 5)) < 0.001 && std.f64.abs(at.1 - t.num(r, 6)) < 0.001
+        }
+    }
+}
+
+test "a lane is near on its whole way, and the middle of a country is not" {
+    provide { std.sys.Host } {
+        let a = ct_atlas()
+        assert a.lanes.len() > 0
+        let way = a.lanes[0].points.clone()
+        for i in 1..way.len() {
+            let (x, z) = ((way[i].0 + way[i - 1].0) / 2, (way[i].1 + way[i - 1].1) / 2)
+            assert a.lane_near(x, z, 2.0)
+        }
+        assert !a.lane_near(way[0].0 + 100000, way[0].1, 48.0) && !Atlas.none().lane_near(way[0].0, way[0].1, 48.0)
+    }
+}
+
+test "a Loading Bay is on the original's island" {
+    provide { std.sys.Host } {
+        let t = ic_core.Table.parse(ct_text("data/oracle/sea_bay_land.tsv"))
+        let a = ct_atlas()
+        assert t.len() == 1500
+        for r in 0..t.len() { assert a.land_at(t.int(r, 1), t.int(r, 2)) == t.int(r, 3) }
+    }
+}
+
+const CT_ITEMS: [str; 4] = ["minecraft:iron_ingot", "minecraft:ender_pearl", "minecraft:iron_sword", "minecraft:cobblestone"]
+
+fn ct_kind(k: TripKind) -> str { match k { .Haul => "HAUL", .Bring => "BRING", .Sea => "SEA", .Air => "AIR", .Transfer => "TRANSFER", .Carried => "CARRIED" } }
+
+fn ct_step(s: TripStep) -> str {
+    match s { .Position => "POSITION", .Load => "LOAD", .Travel => "TRAVEL", .Unload => "UNLOAD", .Settle => "SETTLE", .Return => "RETURN", .Wait => "WAIT" }
+}
+
+fn ct_id(c: Cargo, p: u32) -> str { c.atlas.places[p.to_u64()].id.clone() }
+
+fn ct_maybe(c: Cargo, p: Option<u32>) -> str { if p is .Some(q) { ct_id(c, q) } else { "" } }
+
+/// What there is, piece by piece, as the original's trace writes it.
+fn ct_state(c: Cargo, m: ic_market.Market, firm: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("money ${m.personal_balance(1)} ${m.personal_balance(2)} $firm")
+    let held: i64 = 0
+    for h in c.held { held += h.sum }
+    out.push("held ${c.held.len()} $held ${c.earned_now(m, 1)} ${c.cap_for(m, 1)}")
+    for v in c.vehicles {
+        let route = std.text.join(v.route.map { p => ct_id(c, p) }, ",")
+        out.push("v${v.id} ${v.account} ${RIDES[v.ride].id} ${ct_id(c, v.place)} ${v.condition} ${v.mends} ${v.hauls} ${v.paid} $route ${v.waits}")
+    }
+    for h in c.crew { out.push("c${h.id} ${h.account} ${h.role} ${h.name} ${if c.trip_with(h.id) is .Some(i) { c.trips[i].id } else { 0u32 }}") }
+    for t in c.trips {
+        let way = "${ct_id(c, t.from)} ${ct_id(c, t.to)} ${t.pay} ${t.cost} ${t.escrow} ${t.arrives} ${t.due}"
+        let how = "${t.storm} ${t.breakdown} ${t.turned} ${t.late} ${t.aboard.len()} ${t.loads} ${t.door_fee} ${t.carry_fee}"
+        out.push("j${t.id} ${ct_kind(t.kind)} ${ct_step(t.step)} ${t.start} ${t.end} $way $how via=${ct_maybe(c, t.via)} then=${ct_maybe(c, t.then)} ${t.cargo} ")
+    }
+    for s in c.stores {
+        let count: u64 = 0
+        for g in s.slots { count += g.count.to_u64() }
+        let name = if c.is_bay(s.place) { "isle${c.land(s.place)}" } else { ct_id(c, s.place) }
+        if count > 0 { out.push("s ${s.account} $name ${c.used(s.account, s.place)} $count") }
+    }
+    for i in 0..c.ports.len() {
+        let o = c.ports[i]
+        let account = c.port_owner(i)
+        let p = c.atlas.places[o.place.to_u64()]
+        out.push("p ${p.id} $account ${!p.closed} ${o.licence} ${p.land} ${p.nation} ${p.name} ${c.owns(account, o.place)} ${c.capacity(account, o.place)}")
+    }
+    out
+}
+
+/// The original writes a trip's sentence behind it, which may be a second old; ours is made when somebody looks.
+fn ct_same(theirs: str, ours: str) -> bool { if ours.starts_with("j") { theirs.starts_with(ours) } else { theirs == ours } }
+
+fn ct_place(c: Cargo, id: str) -> u32 { c.atlas.find(id) ?? ANY_BAY - 1 }
+
+fn ct_load(c: Cargo, id: str) -> Load {
+    let p = id.split("/")
+    if p.len() != 5 { return Load { mode: .Truck, from: ANY_BAY - 1, to: ANY_BAY - 1, n: 0, day: 0 } }
+    let mode: Mode = match p[0] { "T" => .Truck, "S" => .Sea, _ => .Air }
+    Load { mode: mode, from: ct_place(c, p[2]), to: ct_place(c, p[3]), n: (std.num.parse_u64(p[4]) ?? 0).to_u32(), day: std.num.parse_i64(p[1]) ?? 0 }
+}
+
+fn ct_market() -> ic_market.Market needs { std.sys.Fs } {
+    let m = ic_market.Market.new(ic_market.Tables.load_text { name => ct_text("data/$name") })
+    for who in 1..4u64 {
+        m.add_personal(who, 20000000 - m.personal_balance(who), "", 0)
+        m.here.push(who)
+    }
+    let members: Vec<ic_market.Member> = [ic_market.Member { u: 1, role: ic_market.OWNER, name: "Boss" }, ic_market.Member { u: 2, role: ic_market.PARTNER, name: "Mate" }, ic_market.Member { u: 3, role: ic_market.EMPLOYEE, name: "Hand" }]
+    m.biz.list.push(ic_market.Biz { id: "b1", name: "Firm", color: 0, balance: 40000000, members: members })
+    m
+}
+
+/// Where a port of the trace stands, and its sea ways.
+fn ct_start(c: Cargo, start: i64) -> (Pos, Vec<(u32, Vec<(i64, i64)>)>) needs { std.sys.Fs } {
+    let t = ic_core.Table.parse(ct_text("data/oracle/sea_port_ways.tsv"))
+    let ways: Vec<(u32, Vec<(i64, i64)>)> = []
+    let office = Pos { x: 0, y: 64, z: 0 }
+    for r in 0..t.len() {
+        if t.int(r, 0) != start { continue }
+        office = Pos { x: t.int(r, 1), y: 64, z: t.int(r, 2) }
+        ways.push((ct_place(c, t.text(r, 3)), lane_points(t.text(r, 4).to_owned())))
+    }
+    (office, ways)
+}
+
+/// Carries out one row's order. The answer, or "" where the original gives none; then what the row notes besides.
+fn ct_order(mut c: Cargo, mut m: ic_market.Market, t: ic_core.Table, r: u64) -> (str, str) needs { std.sys.Fs } {
+    let (op, who, account, a, b, x) = (t.text(r, 2).to_owned(), t.int(r, 3).to_u64(), t.text(r, 4).to_owned(), t.text(r, 5).to_owned(), t.text(r, 6).to_owned(), t.text(r, 7).to_owned())
+    let id = t.int(r, 5).to_u32()
+    let says = match op {
+        "hire" => c.hire(m, account, who, a),
+        "fire" => c.fire(m, account, who, id),
+        "buy" => c.buy(mut m, account, who, ride_named(a) ?? 99, t.int(r, 6), t.int(r, 7)),
+        "register" => c.register(mut m, account, who, ride_named(a) ?? 99, t.int(r, 6), t.int(r, 7)),
+        "repair" => c.repair(mut m, account, who, id),
+        "autorepair" => c.set_mends(m, account, who, id, b == "true"),
+        "berth" => c.buy_berth(mut m, account, who, ct_place(c, a)),
+        "bring" => c.bring(mut m, account, who, id, ct_place(c, b), x == "true"),
+        "transfer" => c.transfer(mut m, account, who, id, ct_place(c, b), ct_place(c, x)),
+        "ship" => c.ship(mut m, account, who, ct_place(c, a), ct_place(c, b), if x == "line" { .Line } else { .Airfirm }, t.int(r, 8).to_u32()),
+        "move" => c.move_truck(mut m, account, who, id, ct_place(c, b)),
+        "turnback" => c.turn_back(mut m, account, who, id),
+        "redirect" => c.redirect(mut m, account, who, id, if b == "bay" { ANY_BAY } else { ct_place(c, b) }),
+        "hauling" => c.set_hauls(m, account, who, id, b == "true"),
+        "route" => c.set_route(m, account, who, id, b.split(",").map { p => ct_place(c, p) }, x == "true"),
+        "openport" => {
+            let (office, ways) = ct_start(c, t.int(r, 5))
+            c.open_port(mut m, account, who, office, ways)
+        },
+        "routeoff" => c.end_route(m, account, who, id),
+        "withdraw" => {
+            let (says, back) = c.withdraw(mut m, account, who, id)
+            return ("${if says.ok { "1" } else { "0" }} ${says.says}", if back.is_some() == (b == "1") { "" } else { "item" })
+        },
+        "put" => {
+            let word = b.split("*")
+            let goods = Goods { item: CT_ITEMS.find_index({ i => i == word[0] }) ?? 9, count: t.int(r, 7).to_u32(), most: t.int(r, 8).to_u32() }
+            let last = Answer { ok: false, says: "" }
+            for _k in 0..std.num.parse_u64(word[1]) ?? 0 { last = c.put(m, account, who, ct_place(c, a), goods).0 }
+            last
+        },
+        "take" => {
+            let (says, got) = c.take(m, account, who, ct_place(c, a), t.int(r, 6).to_u64())
+            return ("${if says.ok { "1" } else { "0" }} ${says.says}", if got.count.to_i64() == t.int(r, 7) { "" } else { "took ${got.count}" })
+        },
+        "book" => {
+            let load = ct_load(c, b)
+            let list = if c.vehicle(id) is .Some(at) { c.offers(m, at, 40) } else { [] }
+            let wrong = if list.len().to_i64() == t.int(r, 8) { "" } else { "${list.len()} offers" }
+            // The trace took one of the eight best.
+            if b != "gone" {
+                if list.find_index({ o => o.load == load }) is .Some(at) {
+                    let rate = list[at].rate
+                    if list.filter({ o => o.rate > rate }).len() >= 8 { wrong = "not a good offer" }
+                } else { wrong = "no such offer" }
+            }
+            let says = c.book(mut m, account, who, id, load, x == "true")
+            return ("${if says.ok { "1" } else { "0" }} ${says.says}", wrong)
+        },
+        _ => {
+            match op {
+                "bay" => c.place_bay(account, t.int(r, 5), 64, t.int(r, 6)),
+                "nobay" => c.take_bay(t.int(r, 5), 64, t.int(r, 6)),
+                "online" => {
+                    m.here.retain { p => p != who }
+                    if a == "1" { m.here.push(who) }
+                },
+                "away" => {
+                    c.away.retain { z => z != account }
+                    if a == "1" { c.away.push(account) }
+                },
+                "worn" => if c.vehicle(id) is .Some(at) { c.vehicles[at].condition = t.int(r, 6) },
+                "close" => m.biz.list = [],
+                "shutport" => c.close_port(c.ports.find_index({ o => ct_id(c, o.place) == a }) ?? 999, "the land is no longer yours"),
+                _ => {
+                    c.tick(mut m)
+                    c.run_ports(mut m)
+                },
+            }
+            let first = if op != "tick" || c.trips.is_empty() { "" } else { c.sentence(c.trips[0], m.now) }
+            return (" ", if op != "tick" || first == a { "" } else { first })
+        },
+    }
+    ("${if says.ok { "1" } else { "0" }} ${says.says}", "")
+}
+
+/// Plays one history. "" when all went as in the original, else the first difference.
+fn ct_history(seed: i64) -> str needs { std.sys.Fs } {
+    let t = ic_core.Table.parse(ct_text("data/oracle/sea_company.tsv"))
+    if t.len() < 5000 { return "no trace" }
+    let c = Cargo.new(ct_atlas(), seed)
+    let m = ct_market()
+    let before: Vec<str> = []
+    let firm: i64 = 40000000
+    for r in 0..t.len() {
+        if t.int(r, 0) != seed { continue }
+        m.now = t.int(r, 1)
+        let (says, wrong) = ct_order(mut c, mut m, t, r)
+        // The trace's owner has no daily limit for work done while away, and keeps no list of payments.
+        m.away = ic_market.AwayState.new()
+        m.acct.hist = []
+        let row = "seed $seed row $r ${t.text(r, 2)} ${t.text(r, 4)} ${t.text(r, 5)} ${t.text(r, 6)} ${t.text(r, 7)} ${t.text(r, 8)}: "
+        if says != "${t.text(r, 9)} ${t.text(r, 10)}" { return "${row}says '$says', not '${t.text(r, 9)} ${t.text(r, 10)}'" }
+        if wrong != "" { return "$row$wrong" }
+        let told = std.text.join(c.words.map { w => "${w.account} ${w.text}" }, " ; ")
+        c.words = []
+        if told != t.text(r, 13) { return "${row}told '$told', not '${t.text(r, 13)}'" }
+        if m.biz_find("b1") is .Some(at) { firm = m.biz.list[at].balance }
+        let now = ct_state(c, m, firm)
+        let fresh = t.text(r, 12).to_owned().split(" ; ").filter { x => x != "" }
+        for x in fresh { if !now.any({ o => ct_same(x, o) }) {
+            let word = x.split(" ")[0].clone()
+            return "has '${std.text.join(now.filter { o => o.starts_with("$word ") }, " ; ")}', ${row}lacks '$x'"
+        } }
+        for o in now { if !before.contains(o) && !fresh.any({ x => ct_same(x, o) }) { return "${row}has '$o'" } }
+        if now.len().to_i64() != t.int(r, 11) { return "${row}has ${now.len()} pieces, not ${t.int(r, 11)}" }
+        before = now
+        // A game that is saved and loaded goes on as if nothing had happened.
+        if r % 97 == 0 {
+            let (_sea, again) = load_all(save_all(Sea.new(), c), c) catch { _ => return "${row}the save cannot be read" }
+            if ct_state(again, m, firm) != before || again.stores.map({ s => s.slots.clone() }) != c.stores.map({ s => s.slots.clone() }) { return "${row}the save reads differently" }
+            // A place nobody uses any more, such as a Loading Bay that was taken down, is left out, so only from here on it is the same to the byte.
+            let data = save_all(Sea.new(), again)
+            let (_s, third) = load_all(data.clone(), again) catch { _ => return "${row}the second save cannot be read" }
+            if save_all(Sea.new(), third) != data { return "${row}the second save reads differently" }
+            c = again
+        }
+    }
+    ""
+}
+
+test "history 1 goes as in the original" { provide { std.sys.Host } { assert ct_history(1) == "" } }
+test "history 2 goes as in the original" { provide { std.sys.Host } { assert ct_history(2) == "" } }
+test "history 3 goes as in the original" { provide { std.sys.Host } { assert ct_history(3) == "" } }
+test "history 4 goes as in the original" { provide { std.sys.Host } { assert ct_history(4) == "" } }
+test "history 5 goes as in the original" { provide { std.sys.Host } { assert ct_history(5) == "" } }
+test "history 6 goes as in the original" { provide { std.sys.Host } { assert ct_history(6) == "" } }
+test "history 7, with own ports, goes as in the original" { provide { std.sys.Host } { assert ct_history(7) == "" } }
+test "history 8, with own ports, goes as in the original" { provide { std.sys.Host } { assert ct_history(8) == "" } }
+test "history 9, with own ports, goes as in the original" { provide { std.sys.Host } { assert ct_history(9) == "" } }
+test "history 10, with own ports, goes as in the original" { provide { std.sys.Host } { assert ct_history(10) == "" } }
+
+test "a fare goes back once to the purse that paid, also after a restart, and never after the landing" {
+    provide { std.sys.SystemFs } {
+        let c = Cargo.new(Atlas.none(), 1)
+        let m = ct_market()
+        let had = m.personal_balance(1)
+        for who in [1u64, 2, 3] { c.paid_flight(who, 1, player_account(1), 435, "Free Port International") }
+        c.paid_flight(4, 2, "b:b1", 600, "Free Port International")
+        let (_sea, again) = load_all(save_all(Sea.new(), c), c)?
+        assert again.fares == c.fares
+        again.flight_landed(3)
+        for _k in 0..2 { for who in [2u64, 3] { again.cancel_flight(mut m, who, "you left the flight") } }
+        assert m.personal_balance(1) == had + 435 && m.personal_balance(2) == had && again.fares.len() == 2
+        for who in [1u64, 4] { again.cancel_flight(mut m, who, "the server stopped") }
+        assert m.personal_balance(1) == had + 870 && account_balance(m, "b:b1") == 40000600 && again.fares.is_empty()
+        let told = std.text.join(m.acct.inbox.map { n => "${n.p} ${n.msg}" }, " ; ")
+        assert told.contains("1 [Travel] A passenger's flight to Free Port International was cancelled: $$435 went back to your account.")
+        assert told.contains("1 [Travel] Your flight to Free Port International was cancelled (the server stopped): $$435 went back to your account.")
+        assert told.contains("2 [Travel] A passenger's flight to Free Port International was cancelled: $$600 went back to Firm.")
+    }
+}
+
+test "an own truck takes a mine's goods to the Loading Bay or a port on its land, and nothing goes where it may not" {
+    provide { std.sys.SystemFs } {
+        let semi = RIDES.find_index({ r => r.id == "semi" }) ?? 0
+        let me = player_account(1)
+        // Beside a port west and north of the middle of the world, and beside one east or south of it.
+        let all = ct_atlas()
+        let sides: Vec<u32> = []
+        for west in [true, false] {
+            for i in 0..all.places.len() {
+                let p = all.places[i]
+                if p.kind == .Port && p.hub is .None && (if west { p.x < -500 && p.z < -500 } else { p.x > 500 || p.z > 500 }) {
+                    sides.push(i.to_u32())
+                    break
+                }
+            }
+        }
+        assert sides.len() == 2
+        for port in sides {
+            let c = Cargo.new(all.clone(), 1)
+            let m = ct_market()
+            let (x, z) = (all.places[port.to_u64()].x, all.places[port.to_u64()].z)
+            ct_pit(mut c.atlas, x, z)
+            let pit = c.atlas.find("mine:pit") ?? 0
+            assert c.atlas.places.len() == all.places.len() + 1 && c.name(pit) == "Test Pit warehouse"
+            // On a coast the land is that of whatever is nearest: here the port's.
+            c.atlas.places[pit.to_u64()].land = c.land(port)
+            let goods: Vec<Goods> = []
+            for _i in 0..150 { goods.push(Goods { item: 5, count: 64, most: 64 }) }
+            assert c.buy(mut m, me, 1, semi, x, z).ok
+            let truck = c.vehicles[0].id
+            c.vehicles[0].place = port
+            assert c.from_mine(mut m, me, 1, truck, pit, port, goods).0.says == "Needs a driver. Hire one at the desk."
+            assert c.hire(m, me, 1, "driver").ok
+            c.place_bay("p:2", x, 70, z)
+            let strange = c.bays_of("p:2")[0]
+            assert c.from_mine(mut m, me, 1, truck, pit, strange, goods).0.says == "That is not your Loading Bay."
+            assert c.from_mine(mut m, me, 1, truck, port, port, goods).0.says == "Pick one of your own mine or quarry warehouses."
+            assert c.from_mine(mut m, me, 1, truck, pit, port, []).0.says == "Nothing is stored at Test Pit warehouse."
+            let far = c.atlas.places.find_index({ p => p.kind == .Port && p.land != c.land(pit) }) ?? 0
+            assert c.from_mine(mut m, me, 1, truck, pit, far.to_u32(), goods).0.says == "A truck cannot drive there: it is on another land mass."
+            assert c.trips.is_empty()
+
+            c.place_bay(me, x + 40, 70, z)
+            let bay = c.bays_of(me)[0]
+            c.atlas.places[bay.to_u64()].land = c.land(port)
+            assert c.from_mine(mut m, me, 1, truck, pit, bay, goods).0.says == "Needs a loader at the Loading Bay. Hire one at the desk."
+            assert c.hire(m, me, 1, "loader").ok
+            let had = m.personal_balance(1)
+            let (sent, n) = c.from_mine(mut m, me, 1, truck, pit, bay, goods)
+            assert sent.ok && n == RIDES[semi].stacks && c.trips[0].loader != 0
+            assert sent.says == "Sent with $n stacks. Costs ${ic_core.money(had - m.personal_balance(1))}."
+            // The mine keeps its number and its name in a save.
+            let (_sea, again) = load_all(save_all(Sea.new(), c), c)?
+            assert again.trips[0].from == (again.atlas.find("mine:pit") ?? 0) && again.name(again.trips[0].from) == "Test Pit warehouse"
+            // Turned back, all of it is at the mine again.
+            assert c.turn_back(mut m, me, 1, c.trips[0].id).ok
+            for _k in 0..2000 { if !c.trips.is_empty() {
+                m.now += 100
+                c.tick(mut m)
+            } }
+            assert c.trips.is_empty() && c.used(me, pit) == n && c.used(me, bay) == 0
+        }
+    }
+}
+
+test "the haulage firm fetches at a mine for the shipping line's price, one truck's load at a time, and drives back when told to" {
+    provide { std.sys.SystemFs } {
+        let me = player_account(1)
+        let all = ct_atlas()
+        // One port north-west of the middle of the world, and one that is not.
+        for west in [true, false] {
+            let c = Cargo.new(all.clone(), 1)
+            let m = ct_market()
+            let port = (all.places.find_index({ p => p.kind == .Port && p.hub is .None && (p.x < -500 && p.z < -500) == west }) ?? 0).to_u32()
+            ct_pit(mut c.atlas, all.places[port.to_u64()].x + 900, all.places[port.to_u64()].z)
+            let pit = c.atlas.find("mine:pit") ?? 0
+            c.atlas.places[pit.to_u64()].land = c.land(port)
+            let goods: Vec<Goods> = []
+            for _i in 0..120 { goods.push(Goods { item: 5, count: 64, most: 64 }) }
+            assert c.haul_by_firm(mut m, me, 1, pit, port, []).0.says == "Nothing is stored at Test Pit warehouse."
+            assert c.haul_by_firm(mut m, me, 1, port, pit, goods).0.says == "Pick one of your own mine or quarry warehouses."
+            assert c.haul_by_firm(mut m, me, 1, pit, pit, goods).0.says == "Pick your Loading Bay, a port or an airport."
+            let had = m.personal_balance(1)
+            let (sent, n) = c.haul_by_firm(mut m, me, 1, pit, port, goods)
+            let way = c.atlas.long(pit, port)
+            let fee = 800 + whole(108.0 * (60.0 + 8.0 * way / 1000.0))
+            assert sent.ok && n == 108 && had - m.personal_balance(1) == fee && sent.says == "The haulage firm has 108 stacks. Fee ${ic_core.money(fee)}."
+            let t = c.trips[0].clone()
+            assert t.vehicle == 0 && t.ticks[2] == way_ticks(9, way)
+            // At the mine a truck is seen, not the line's ship.
+            let .Some(seen) = c.shows(t, t.start + SHOW_MOVE + 1) else { assert false; return }
+            assert seen.mode == .Truck && seen.ride is .None
+            let (_sea, again) = load_all(save_all(Sea.new(), c), c)?
+            assert again.trips[0].carrier == .Some(.Haulier)
+            assert c.turn_back(mut m, me, 1, t.id).ok
+            for _k in 0..2000 { if !c.trips.is_empty() {
+                m.now += 100
+                c.tick(mut m)
+            } }
+            assert c.trips.is_empty() && c.used(me, pit) == 108 && c.used(me, port) == 0
+            // Nearly all of the fee is back: it had only just begun.
+            assert had - m.personal_balance(1) < fee / 10 && c.landed.is_empty()
+            // What it brings to a Loading Bay is noted once, however many stacks it was, and only as long as it lies there.
+            c.place_bay(me, all.places[port.to_u64()].x, 70, all.places[port.to_u64()].z)
+            let bay = c.bays_of(me)[0]
+            c.atlas.places[bay.to_u64()].land = c.land(port)
+            let few = goods.clone()
+            few.truncate(40)
+            assert c.haul_by_firm(mut m, me, 1, pit, bay, few).0.ok
+            for _k in 0..2000 { if !c.trips.is_empty() {
+                m.now += 100
+                c.tick(mut m)
+            } }
+            assert c.used(me, bay) == 40 && c.landed.len() == 1 && c.landed[0].bay == bay && c.landed[0].goods.count == 40 * 64
+            assert c.take_some(me, bay, 0, 64) == 64 && c.still_there(c.landed[0]) == 39 * 64
+            let (_s, later) = load_all(save_all(Sea.new(), c), c)?
+            assert later.landed.len() == 1 && later.still_there(later.landed[0]) == 39 * 64
+        }
+    }
+}
+
+test "a truck sent while the owner is away is slowed once, whoever runs the shipping company" {
+    provide { std.sys.SystemFs } {
+        let semi = RIDES.find_index({ r => r.id == "semi" }) ?? 0
+        let me = player_account(1)
+        for listed in [false, true] {
+            let c = Cargo.new(ct_atlas(), 1)
+            let m = ct_market()
+            let gate = c.gate(-3006, 64, -1849)
+            assert c.buy(mut m, me, 1, semi, -3006, -1849).ok && c.hire(m, me, 1, "driver").ok
+            m.here = []
+            if listed { c.away = [me.clone()] }
+            let slow = 1.0 / m.away_rate(me, m.now / HOUR)
+            assert c.fetch(mut m, me, 1, gate, [Goods { item: 5, count: 16, most: 16 }], true).stacks == 1
+            assert slow > 1.0 && c.trips[0].ticks[1] == whole(LOAD_TICKS.to_f64() * slow)
+            // Its due hour stands still until the owner is back, who is told once and has ten minutes left, also once.
+            let due = c.trips[0].due
+            c.hold_due(m, 20)
+            c.hold_due(m, 20)
+            assert c.trips[0].due == due + 40 && c.waited == [(1, 1)]
+            m.here = [1]
+            c.hold_due(m, 20)
+            assert c.trips[0].due == due + 40 && c.back_home(m, 2, due + 900) == 0
+            assert c.back_home(m, 1, due + 900) == 1 && c.trips[0].due == due + 900 && c.back_home(m, 1, due + 9000) == 0
+            m.here = []
+            c.hold_due(m, 20)
+            assert c.back_home(m, 1, due + 9000) == 1 && c.trips[0].due == due + 920
+        }
+    }
+}
+
+test "a truck fetches barrels at a refinery's gate for the warehouse at the port, slower and dearer while the owner is away" {
+    provide { std.sys.SystemFs } {
+        let me = player_account(1)
+        let took: Vec<(i64, i64)> = []
+        for away in [false, true] {
+            let c = Cargo.new(ct_atlas(), 1)
+            let m = ct_market()
+            let port = ct_place(c, "port:valemont").to_u64()
+            let (x, z) = (c.atlas.places[port].x - 300, c.atlas.places[port].z - 40)
+            let from = c.gate(x, 64, z)
+            assert c.gate(x, 64, z) == from && c.bays_of(me).is_empty()
+            let goods: Vec<Goods> = [Goods { item: 7, count: 64 } for _i in 0..60]
+            assert c.fetch_lacks(me, from) == "Missing: you have no truck."
+            assert c.fetch(mut m, me, 1, from, goods, away).says == "Waiting for a truck of your shipping company on this land mass."
+            c.vehicles.push(Vehicle { id: 900, account: me.clone(), ride: 0, place: from })
+            assert c.fetch_lacks(me, from) == "Missing: a truck driver (hire one in Shipping co)." && c.fetch(mut m, me, 1, from, goods, away).says.starts_with("Needs a driver.")
+            c.crew.push(Hand { id: 901, account: me.clone(), role: "driver", name: "Bo" })
+            assert c.fetch_lacks(me, from) == ""
+            assert c.fetch(mut m, me, 2, from, goods, away).says == "That is not your account."
+            let had = m.personal_balance(1)
+            let got = c.fetch(mut m, me, 1, from, goods, away)
+            // A box truck holds 36 stacks.
+            assert got.stacks == 36 && got.cost > 0 && m.personal_balance(1) == had - got.cost && c.trips.len() == 1 && c.trips[0].aboard.len() == 36
+            took.push((got.cost, c.trips[0].arrives - m.now))
+            assert c.fetch(mut m, me, 1, from, goods, away).says == "A truck is on the way."
+            let to = c.trips[0].to
+            for _k in 0..40000 {
+                if c.trips.is_empty() { break }
+                m.now += 20
+                c.tick(mut m)
+            }
+            assert c.trips.is_empty() && c.used(me, to) == 36 && c.fetch_store(me, from).ends_with(": 36/54 stacks")
+            // Only 18 more fit, and then none.
+            c.vehicles[0].place = from
+            assert c.fetch(mut m, me, 1, from, goods, away).stacks == 18
+            c.trips = []
+            let _ = c.insert(me, to, Goods { item: 8, count: 64 * 18 }, 54)
+            assert c.fetch(mut m, me, 1, from, goods, away).says.ends_with(" is full.")
+        }
+        assert took[1].0 > took[0].0 && took[1].1 > took[0].1
+    }
+}
+
+test "ore leaves a mine by road with the haulage firm or an own truck, and comes back when the truck is turned round" {
+    provide { std.sys.SystemFs } {
+        let c = Cargo.new(ct_atlas(), 1)
+        let (m, me) = (ct_market(), player_account(1))
+        let from = c.mine_place("ostrand_mine") ?? 0
+        let goals = c.haul_goals(me, from, 6)
+        assert !goals.is_empty() && goals.all({ p => c.land(p) == c.land(from) && !c.is_bay(p) }) && c.name(from) == "Ostburg Iron Mine warehouse"
+        for i in 1..goals.len() { assert c.atlas.apart(from, goals[i - 1]) <= c.atlas.apart(from, goals[i]) }
+        let to = goals[0]
+        let goods: Vec<Goods> = [Goods { item: 7, count: 64 } for _i in 0..120]
+        assert c.haul(mut m, me, 2, from, to, goods, false).says == "That is not your account."
+        assert c.haul(mut m, me, 1, from, from, goods, false).says.starts_with("Pick your Loading Bay") && c.haul(mut m, me, 1, from, to, [], false).says.starts_with("Nothing is stored")
+        assert c.haul(mut m, me, 1, from, to, goods, true).says == "You have no truck on this land mass."
+        // The firm charges like the shipping line, for one 18-wheeler at most.
+        let had = m.personal_balance(1)
+        let got = c.haul(mut m, me, 1, from, to, goods, false)
+        let fee = 800 + whole(108.0 * (60.0 + 8.0 * c.atlas.long(from, to) / 1000.0))
+        assert got.stacks == 108 && got.cost == fee && c.haul_fee(from, to, 120).0 == fee && m.personal_balance(1) == had - fee
+        let bytes = save_all(Sea.new(), c)
+        let (sea, back) = load_all(bytes.clone(), Cargo.new(ct_atlas(), 1))?
+        assert save_all(sea, back) == bytes && back.trips[0].carrier == .Some(.Haulier) && back.trips[0].from == from
+        // The port's warehouse holds half of it; the rest waits until there is room.
+        for _k in 0..40000 {
+            if c.used(me, to) == 54 { break }
+            m.now += 20
+            c.tick(mut m)
+        }
+        assert c.used(me, to) == 54 && c.trips[0].step == .Wait && c.trips[0].aboard.len() == 54
+        c.stores = []
+        for _k in 0..40000 {
+            if c.trips.is_empty() { break }
+            m.now += 20
+            c.tick(mut m)
+        }
+        assert c.trips.is_empty() && c.used(me, to) == 54 && c.brought_back().is_empty()
+        // An own truck is turned round under way.
+        c.vehicles.push(Vehicle { id: 900, account: me.clone(), ride: 0, place: from })
+        c.crew.push(Hand { id: 901, account: me.clone(), role: "driver", name: "Bo" })
+        assert c.haul(mut m, me, 1, from, to, goods, true).says.starts_with("Sent with 36 stacks. Costs ")
+        for _k in 0..40000 {
+            if c.trips[0].step == .Travel { break }
+            m.now += 20
+            c.tick(mut m)
+        }
+        assert c.turn_back(mut m, me, 1, c.trips[0].id).ok
+        for _k in 0..40000 {
+            if c.trips.is_empty() { break }
+            m.now += 20
+            c.tick(mut m)
+        }
+        let home = c.brought_back()
+        assert home.len() == 1 && home[0].0 == me && home[0].1 == "ostrand_mine" && home[0].2.len() == 36 && c.brought_back().is_empty()
+    }
+}
+
+test "an airport that nobody has opened has no loads, stands, stops or planes, and the others keep theirs" {
+    provide { std.sys.SystemFs } {
+        let all = ct_atlas()
+        let a = all.clone()
+        let open = a.airports().map { p => (p.0, opens_itself(p.1)) }
+        a.open_airports(open)
+        let airs = [i.to_u32() for i in 0..a.places.len() if a.is(i.to_u32(), .Airport)]
+        assert airs.len() == 33 && airs.filter({ p => a.unopened(p) }).len() == 10
+        let again = a.clone()
+        let every = a.airports().map { p => (p.0, true) }
+        again.open_airports(every)
+        assert again.flights == all.flights && again.roads == all.roads
+        assert a.passages == all.passages && a.flights.len() > 0 && a.flights.len() < all.flights.len()
+        assert a.flights == all.flights.filter { w => !a.unopened(w.0) && !a.unopened(w.1) }
+        assert a.roads == all.roads.filter { w => !a.unopened(w.1) }
+
+        let (shut, near, far) = (a.find("air:valemont_intl") ?? 0, a.find("air:valemont_air") ?? 0, a.find("air:big_valemont_air") ?? 0)
+        let (x, z) = (a.places[shut.to_u64()].x, a.places[shut.to_u64()].z)
+        let c = Cargo.new(move a, 1)
+        let m = ct_market()
+        let me = player_account(1)
+        // A plane bought right beside the closed airport stands at the nearest open one.
+        let plane = RIDES.find_index({ r => r.mode == .Air }) ?? 0
+        assert c.first_place(me, plane, x, z) == near
+        let had = m.personal_balance(1)
+        assert c.buy_berth(mut m, me, 1, shut).says == "That airport is not open yet." && m.personal_balance(1) == had
+        assert c.buy_berth(mut m, me, 1, near).ok && m.personal_balance(1) < had
+        assert c.door_route(me, near, shut, .Airfirm, 1).why == "Serenza International is not open yet." && c.door_route(me, near, far, .Airfirm, 1).why == ""
+        assert c.place_kind(me, shut) == "not open" && c.place_kind(me, far) == "airport"
+    }
+}
+
+/// A map of one port, with a company on it that has something in every list. All of it is at the port of its own.
+fn ct_little(mines: u64) -> Cargo {
+    let a = Atlas.none()
+    a.add(Place { id: "port:far", kind: .Port, name: "Far", nation: "", x: 900, z: -900, land: 0 })
+    for i in 0..mines { a.add(Place { id: "mine:$i", kind: .Mine, name: "Pit", nation: "", x: 0, z: 0, land: 0 }) }
+    a.of_map = (a.places.len(), 0)
+    Cargo.new(a, 1)
+}
+
+fn ct_filled() -> Cargo needs { std.sys.Fs } {
+    let c = ct_little(0)
+    let m = ct_market()
+    let me = player_account(1)
+    assert c.open_port(mut m, me, 1, Pos { x: -300, y: 64, z: -400 }, [(0, [(-300, -400), (900, -900)])]).ok
+    let p = c.ports[0].place
+    let goods = Goods { item: 7, count: 64, grade: 3, inspected: true, wear: 5, paid: 700, brand: 8, build: 9, used: 2, note: c.note_of("Beam") }
+    let load = Load { mode: .Sea, from: p, to: p, n: 1, day: 2 }
+    c.vehicles.push(Vehicle { id: 1, account: me.clone(), ride: 2, place: p, route: [p, p] })
+    c.trips.push(Trip { id: 2, kind: .Sea, account: me.clone(), from: p, to: p, cargo: "grain", sender: 1, boss: 1, carrier: .Some(.Line), then: .Some(p), via: .Some(p), load: .Some(load), home: .Some(p), aboard: [goods, goods] })
+    c.stores.push(Store { account: me.clone(), place: p, slots: [goods] })
+    c.landed.push(Landed { account: me.clone(), bay: p, goods: goods })
+    c.berths.push((me.clone(), p))
+    c.bays.push((me.clone(), p))
+    c.taken.push(load)
+    c.fitted.push(Fitted { account: me.clone(), ride: 1, condition: 50 })
+    c
+}
+
+test "a save finds every place again when the map has got one more" {
+    provide { std.sys.Host } {
+        let c = ct_filled()
+        let p = c.ports[0].place.to_u64()
+        let (_sea, again) = load_all(save_all(Sea.new(), c), ct_little(1))?
+        // What still had the old number would be at the mine now.
+        assert again.atlas.places[p].id == "mine:0" && again.names(again.saved_ports()) == ["port:far", "", "port:own1"]
+        assert again.port_owner(0) == player_account(1) && again.ports[0].name == c.ports[0].name && again.ways_from(2) == c.ways_from(1) && again.vehicles[0].ride == 2 && again.stores[0].slots == c.stores[0].slots
+    }
+}
+
+test "a note that lies nowhere any more is not saved, and its number is free" {
+    provide { std.sys.Host } {
+        let c = ct_filled()
+        let _ = c.note_of("Beam")
+        assert c.note_of("gone") == 2 && c.note_of("last") == 3
+        c.stores[0].slots[0].note = 3
+        let (_sea, again) = load_all(save_all(Sea.new(), c), c)?
+        assert again.notes == ["Beam", "", "last"] && again.note(again.stores[0].slots[0].note) == "last"
+        assert again.note_of("new") == 2 && again.note_of("last") == 3 && again.note_of("more") == 4
+    }
+}
+
+test "a damaged save is refused or read, and never stops the game" {
+    provide { std.sys.Host } {
+        let c = ct_filled()
+        let data = save_all(Sea.new(), c)
+        let refused: u64 = 0
+        for i in 0..data.len() { for wrong in [0u8, 1, 0x7F, 0x80, 0xFF] {
+            let bad = data.clone()
+            bad[i] = wrong
+            if (try load_all(bad, c)) is .Err(_) { refused += 1 }
+        } }
+        assert refused > data.len()
+        for cut in 0..data.len() { assert (try load_all(data.slice(0, cut), c)) is .Err(_) }
+    }
+}

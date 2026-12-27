@@ -1,0 +1,93 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn world_ground(_x: f64, _z: f64) -> f64 {
+    61.0
+}
+
+priv fn parse_sticks(text: str) -> DroneInput {
+    let parts = text.split(",")
+    DroneInput {
+        forward: bits_f32(parts[0]), strafe: bits_f32(parts[1]), up: bits_f32(parts[2]),
+        yaw: bits_f32(parts[3]), pitch: bits_f32(parts[4]), action: parts[5] == "1",
+    }
+}
+
+test "oracle drone flights match every tick: sticks, walls, targets, battery, range, landing and crashing" {
+    provide { std.sys.SystemFs } {
+        let mth = ic_core.MthTable.new()
+        let t = oracle_table("fight_drone_flight.tsv")
+        assert t.len() == 2571
+        // flat ground and the two walls of the oracle world
+        let solids: [ClipBox; 3] = [
+            ClipBox { min_x: -1000.0, min_y: 0.0, min_z: -1000.0, max_x: 1000.0, max_y: 61.0, max_z: 1000.0 },
+            ClipBox { min_x: -30.0, min_y: 61.0, min_z: 20.0, max_x: 31.0, max_y: 101.0, max_z: 21.0 },
+            ClipBox { min_x: 20.0, min_y: 61.0, min_z: -30.0, max_x: 21.0, max_y: 101.0, max_z: 31.0 },
+        ]
+        let d = Drone.new(1, .Quad, 0, 7, vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 0.0, 1.0)
+        let last: i64 = -1
+        let flight: i64 = -1
+        for row in 0..t.len() {
+            let owner = parse_vec_bits(t.text(row, t.col("owner")))
+            let move_name = t.text(row, t.col("move")).clone()
+            if number(t, row, "case") != flight {
+                flight = number(t, row, "case")
+                last = -1
+                let kind_name = t.text(row, t.col("kind"))
+                let kind: DroneKind = if kind_name == "QUAD" { DroneKind.Quad } else if kind_name == "FPV" { DroneKind.Fpv }
+                    else { DroneKind.Uav }
+                let start = parse_vec_bits(t.text(row, t.col("start")))
+                d = Drone.new(1, kind, 0, 7, owner, start, bits_f32(t.text(row, t.col("yaw0"))),
+                    bits_f32(t.text(row, t.col("battery0"))))
+                if kind == .Uav { d.launch(mth, bits_f32(t.text(row, t.col("pitch0")))) } else { d.landed = move_name == "fly" }
+                if move_name != "idle" && move_name != "home" { d.set_pilot(7) }
+            }
+            let input = t.text(row, t.col("input")).clone()
+            if input.len() > 0 {
+                d.steer(parse_sticks(input))
+            }
+            let zombie = standing(1, .Hostile, 0, parse_vec_bits(t.text(row, t.col("zombie"))))
+            let range = number(t, row, "range").to_i32()
+            let event = DroneEvent.Flying
+            while last < number(t, row, "tick") {
+                last += 1
+                event = d.tick(mth, .Some(owner), range, { box, step => slide_along(box, step, solids) }, world_ground,
+                    { box => boxes_touch(box, zombie.box) })
+            }
+            let end = if event == .Detonated { "detonate" } else if event == .Crashed { "crash" } else { "" }
+            let at = parse_vec_bits(t.text(row, t.col("pos")))
+            let where = "${move_name} ${last}"
+            assert "${where} ${end}" == "${where} ${t.text(row, t.col("end"))}"
+            assert "${where} ${d.pos.x} ${d.pos.y} ${d.pos.z}" == "${where} ${at.x} ${at.y} ${at.z}"
+            assert f32_text(d.yaw) == t.text(row, t.col("yaw"))
+            assert f32_text(d.pitch) == t.text(row, t.col("pitch"))
+            assert f32_text(d.roll) == t.text(row, t.col("roll"))
+            assert f32_text(d.speed) == t.text(row, t.col("speed"))
+            assert f32_text(d.throttle) == t.text(row, t.col("throttle"))
+            assert f32_text(d.battery) == t.text(row, t.col("battery"))
+            if end == "" {
+                assert f32_text(d.thrust) == t.text(row, t.col("thrust"))
+                assert d.landed == flag(t, row, "landed")
+                assert (d.pilot != 0) == flag(t, row, "piloted")
+                assert d.returning == flag(t, row, "returning")
+            }
+        }
+    }
+}
+
+test "a plane whose pilot is gone stays near its owner and well above the ground" {
+    let mth = ic_core.MthTable.new()
+    let me = vec3(0.0, 64.0, 0.0)
+    let d = Drone.new(1, .Uav, 0, 7, me, vec3(0.0, 65.5, 0.0), 0.0, 1.0)
+    d.launch(mth, 0.0)
+    d.set_pilot(7)
+    let lost = false
+    for t in 0..2400 {
+        if d.pilot != 0 { d.steer(DroneInput { forward: 1.0, strafe: 0.0, up: 0.0, yaw: 0.0, pitch: -5.0, action: false }) }
+        if d.tick(mth, .Some(me), 64, { _box, step => step }, { _x, _z => 64.0 }, { _box => false }) == .SignalLost { lost = true }
+        d.stay_near(.Some(me))
+        // a range of 64 means 160 blocks of loaded land: the first turn, from full speed, takes most of them
+        assert vec_len(vec_sub(d.pos, me)) < (if t < 600 { 160.0 } else { 140.0 })
+        if t > 600 { assert d.pos.y > 70.0 }
+    }
+    assert lost && !d.landed
+}

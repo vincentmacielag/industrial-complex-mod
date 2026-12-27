@@ -1,0 +1,213 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The air bases and military outposts: what is parked there, who and what is replaced, and the alarm when a player drives
+// off in one of the vehicles. The soldiers are in area_regions.blood, the driving and shooting in move_crew.blood.
+
+/// How often a camp gets new people and vehicles, and how many at most.
+const CAMP_TICKS: i64 = 6000
+const CAMP_FILLS: u64 = 5
+const ALARM_TICKS: i64 = 3600
+/// Vehicles are put down before a player can see them.
+const PARK_NEAR: f64 = 256.0
+/// How far from its middle a camp hears of a theft, and of any other alarm.
+const THEFT_HEARD: i64 = 200
+const ALARM_HEARD: i64 = 150
+const STRUCK_HEARD: i64 = 90
+const STRUCK_TICKS: i64 = 6000
+/// Soldiers further off than this do not come.
+const RUN_FAR: f64 = 200.0
+
+struct Alert {
+    camp: u64
+    /// 0 when the alarm is over and only the hunters are still about.
+    until: i64
+    car: u32
+    at: (i64, i64)
+    hunters: Vec<u32>
+}
+
+fn camp_loaded(at: (i32, i32, i32)) -> bool needs { marrow.WorldRead } { ic_host.loaded(0, at.0.to_f64(), at.2.to_f64()) }
+
+fn camp_near(g: Game, x: i64, z: i64, reach: i64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = reach * reach
+    for i in 0..g.regions.camps.len() {
+        let (dx, dz) = (g.regions.camps[i].at.0.to_i64() - x, g.regions.camps[i].at.2.to_i64() - z)
+        if dx * dx + dz * dz > least { continue }
+        least = dx * dx + dz * dz
+        best = .Some(i)
+    }
+    best
+}
+
+fn camp_of(g: Game, key: u64) -> Option<u64> { if key < g.regions.posts.len() { g.regions.posts[key].camp } else { .None } }
+
+// ---- parked vehicles ----
+
+/// Puts a vehicle down that belongs to somebody and that nobody drives.
+fn park(mut g: Game, kind: str, nation: str, x: f64, y: f64, z: f64, yaw: f64) -> u32 {
+    let p = g.garage.profile_of(kind)
+    let i = g.garage.add(p, 0, x, y, z, yaw)
+    g.garage.m.v[i].extra.faction = nation.clone()
+    g.garage.m.v[i].uid
+}
+
+/// Whether no other vehicle is where this one is to stand.
+fn car_fits(g: Game, kind: str, x: f64, y: f64, z: f64) -> bool {
+    let p = g.garage.m.t.profile_id(kind).to_u64()
+    let body = ic_move.body_at(x, y, z, g.garage.m.t.width[p], g.garage.m.t.height[p])
+    for i in 0..g.garage.m.len() { if g.garage.m.v[i].dim == 0 && g.garage.m.body(i).meets(body) { return false } }
+    true
+}
+
+/// False as long as something else stands on the spot.
+fn car_parks(mut g: Game, camp: u64, p: ic_realm.Parked) -> bool {
+    let nation = g.regions.camps[camp].nation.clone()
+    let (x, y, z) = (p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5)
+    if !car_fits(g, p.kind, x, y, z) { return false }
+    // there is always somebody in a tank
+    let uid = if p.patrols || p.kind == "tank" { g.garage.enlist(p.kind, nation, 0, x, y, z, p.yaw) } else { park(mut g, p.kind, nation, x, y, z, p.yaw) }
+    if !p.patrols && p.kind == "tank" { g.garage.order(uid, x, z, []) }
+    g.regions.parked.retain({ c => c.0 != p.row })
+    g.regions.parked.push((p.row, uid))
+    true
+}
+
+/// The first time a player comes near, everything is there.
+fn camps_open(mut g: Game, who: Crowd) needs { marrow.WorldRead } {
+    for camp in 0..g.regions.camps.len() {
+        if player_far(who, g.regions.camps[camp].at.0.to_f64(), g.regions.camps[camp].at.2.to_f64()) > PARK_NEAR { continue }
+        for p in g.regions.camps[camp].cars.clone() { if camp_loaded((p.x, p.y, p.z)) && !g.regions.parked.any({ c => c.0 == p.row }) { let _ = car_parks(mut g, camp, p) } }
+    }
+}
+
+/// Whether a camp may replace the one that is missing from this spot; `came` are the camps of those it got at this look.
+fn camp_sends(mut g: Game, camp: u64, came: Vec<u64>, at: (i32, i32, i32), now: i64) -> bool needs { marrow.WorldRead } {
+    came.filter({ n => n == camp }).len() < CAMP_FILLS && camp_loaded(g.regions.camps[camp].at) && camp_loaded(at) && !g.regions.alerts.any({ a => a.camp == camp && a.until > now })
+        && g.lands.realm.rule_respawn_ready(g.lands.t, "mil", at.0.to_i64(), at.1.to_i64(), at.2.to_i64(), now)
+}
+
+/// Whoever and whatever is gone is missed at the first look, and the wait starts then.
+fn camps_fill(mut g: Game, now: i64) needs { marrow.WorldRead } {
+    let came: Vec<u64> = []
+    for row in std.mem.take(mut g.regions.lost) {
+        if camp_of(g, row.to_u64()) is .Some(camp) {
+            let p = g.regions.posts[row.to_u64()]
+            if camp_sends(mut g, camp, came, (p.x, p.y, p.z), now) {
+                came.push(camp)
+                continue
+            }
+        }
+        g.regions.lost.push(row)
+    }
+    for camp in 0..g.regions.camps.len() {
+        for p in g.regions.camps[camp].cars.clone() {
+            let uid: Option<u32> = .None
+            for c in g.regions.parked { if c.0 == p.row { uid = .Some(c.1) } }
+            let .Some(car) = uid else { continue }
+            // a stolen one that is far away counts as gone
+            let here = match g.garage.m.find(car) { .Some(i) => ic_host.loaded(g.garage.m.v[i].dim, g.garage.m.v[i].x, g.garage.m.v[i].z), .None => false }
+            if here { if camp_loaded((p.x, p.y, p.z)) { g.lands.realm.rule_note_alive("mil", p.x.to_i64(), p.y.to_i64(), p.z.to_i64()) } }
+            else if camp_sends(mut g, camp, came, (p.x, p.y, p.z), now) && car_parks(mut g, camp, p) { came.push(camp) }
+        }
+    }
+}
+
+/// Whoever hits anything by hand near a camp has the air defences of its nation after them for five minutes, but nobody else;
+/// a gang's people there are no loss.
+fn camp_struck(mut g: Game, h: ic_host.Hurt) needs { marrow.WorldRead } {
+    if h.player == 0 || h.dim != 0 || h.arrow || h.bullet || h.boom { return }
+    let .Some(key) = g.trade.accounts.lookup(h.player) else { return }
+    let .Some(camp) = camp_near(g, std.f64.floor(h.x).to_i64(), std.f64.floor(h.z).to_i64(), STRUCK_HEARD) else { return }
+    if who_at(g.folk, h.dim, h.x, h.y, h.z) is .Some(id) && g.folk.cast.find(id) is .Some(m) && g.folk.cast.members[m].area == HIDEOUT_CAST { return }
+    let nation = g.regions.camps[camp].nation.clone()
+    let now = g.lands.realm.now
+    g.regions.marked.retain({ m => m.2 > now && (m.0 != key || m.1 != nation) })
+    g.regions.marked.push((key, nation, now + STRUCK_TICKS))
+}
+
+/// Whether the air defences of a nation are after somebody for that.
+pub fn camp_after(g: Game, key: u64, nation: str) -> bool { g.regions.marked.any({ m => m.0 == key && m.1 == nation && m.2 > g.lands.realm.now }) }
+
+// ---- the alarm ----
+
+/// Any alarm within earshot brings a camp's soldiers.
+fn camp_hears(mut g: Game, at: ic_fight.Spot) { if at.dim == 0 && camp_near(g, at.x.to_i64(), at.z.to_i64(), ALARM_HEARD) is .Some(camp) { camp_runs(mut g, camp, (at.x.to_i64(), at.z.to_i64())) } }
+
+fn camp_runs(mut g: Game, camp: u64, to: (i64, i64)) {
+    for i in 0..g.regions.soldiers.len() {
+        if camp_of(g, g.regions.soldiers[i].key) != .Some(camp) { continue }
+        let .Some(b) = soldier_body(g, g.regions.soldiers[i].key) else { continue }
+        let (dx, dz) = (b.x - to.0.to_f64() - 0.5, b.z - to.1.to_f64() - 0.5)
+        if dx * dx + dz * dz < RUN_FAR * RUN_FAR { g.regions.soldiers[i].called = .Some(to) }
+    }
+}
+
+fn lamps(places: [(i32, i32, i32)], lit: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(state) = ic_host.state_id("minecraft:redstone_lamp[lit=$lit]") else { return }
+    for p in places { if ic_host.get_block(0, p.0, p.1, p.2) != state && ic_host.block_name(0, p.0, p.1, p.2).contains("redstone_lamp") { ic_host.put_state(0, p.0, p.1, p.2, state) } }
+}
+
+/// Lets the bar of the gate down or up; it is striped red and white.
+fn camp_gate(c: ic_realm.ArmyCamp, shut: bool) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let stripe: [u32; 2] = [ic_host.state_id("minecraft:red_concrete") ?? 0, ic_host.state_id("minecraft:white_concrete") ?? 0]
+    for k in 0..c.shut.len() { ic_host.put_state(0, c.shut[k].0, c.shut[k].1, c.shut[k].2, if shut { stripe[k % 2] } else { 0 }) }
+    for p in c.open { ic_host.put_state(0, p.0, p.1, p.2, if shut { 0 } else { stripe[(p.1 & 1).to_u64()] }) }
+}
+
+/// A player got vehicle `i` of an army going: the nearest camp shuts its gate, runs there and sends something after them.
+fn camp_robbed(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (x, z) = (g.garage.m.v[i].x, g.garage.m.v[i].z)
+    let to = (std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64())
+    let .Some(camp) = camp_near(g, to.0, to.1, THEFT_HEARD) else { return }
+    let c = g.regions.camps[camp].clone()
+    let alert = Alert { camp: camp, until: g.lands.realm.now + ALARM_TICKS, car: g.garage.m.v[i].uid, at: to, hunters: [] }
+    for a in g.regions.alerts { if a.camp == camp { alert.hunters = a.hunters.clone() } }
+    camp_gate(c, true)
+    lamps(c.floods, true)
+    camp_runs(mut g, camp, to)
+    let n = 1 + g.regions.rng.next_int(2).to_i32()
+    let sent: Vec<(str, (i32, i32, i32))> = []
+    if g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].kind >= 2 {
+        for k in 0..n { sent.push(("attack_helicopter", (c.air.0 + k * 26, c.air.1, c.air.2))) }
+        // jets come in from high up
+        if c.base { sent.push(("fighter_jet", (c.air.0 - 60, c.air.1 + 70, c.air.2 - 52))) }
+    } else if g.regions.rng.next_int(3) == 0 { sent.push(("tank", c.ground)) } else { for k in 0..n { sent.push(("apc", (c.ground.0 + k * 10, c.ground.1, c.ground.2))) } }
+    for (kind, at) in sent {
+        let (hx, hz) = (at.0.to_f64() + 0.5, at.2.to_f64() + 0.5)
+        // those of the last alarm may still be there
+        for _k in 0..4 { if !car_fits(g, kind, hx, at.1.to_f64(), hz) { hx += 10.0 } }
+        alert.hunters.push(g.garage.enlist(kind, c.nation, 0, hx, at.1.to_f64(), hz, ic_core.atan2(hx - x, z - hz) * 57.29577951308232))
+    }
+    g.regions.alerts.retain({ a => a.camp != camp })
+    g.regions.alerts.push(alert)
+}
+
+/// Every half second. The hunters stay on until the next round look after the alarm.
+fn alerts_tick(mut g: Game, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for k in 0..g.regions.alerts.len() {
+        let a = g.regions.alerts[k].clone()
+        let c = g.regions.camps[a.camp].clone()
+        if a.until == 0 || !camp_loaded(c.at) { continue }
+        if now >= a.until {
+            g.regions.alerts[k].until = 0
+            camp_gate(c, false)
+            lamps(c.floods, false)
+            lamps(c.alarms, false)
+            continue
+        }
+        let lit = now / 10 % 2 == 0
+        lamps(c.alarms, lit)
+        if lit { for p in c.alarms { ic_host.dust(0xFF0D0D, 0, (p.0.to_f64() + 0.5, p.1.to_f64() + 1.2, p.2.to_f64() + 0.5), 0.4, 3, 3.0) } }
+        if now % 40 < 10 {
+            let at = [c.at.0.to_f64() + 0.5, c.at.1.to_f64() + 0.5, c.at.2.to_f64() + 0.5]
+            ic_host.sound(ic_host.hash_of("minecraft:event.raid.horn"), 0, at, 6.0, 1.6, .Hostile)
+            ic_host.sound(ic_host.hash_of("minecraft:block.bell.use"), 0, at, 4.0, 0.6, .Hostile)
+        }
+        if g.garage.m.find(a.car) is .Some(i) { g.regions.alerts[k].at = (std.f64.floor(g.garage.m.v[i].x).to_i64(), std.f64.floor(g.garage.m.v[i].z).to_i64()) }
+        if now % 60 < 10 { camp_runs(mut g, a.camp, g.regions.alerts[k].at) }
+    }
+    if now % CAMP_TICKS >= 10 { return }
+    for a in g.regions.alerts { if a.until == 0 { for uid in a.hunters { g.garage.dismiss(mut g.scene, uid) } } }
+    g.regions.alerts.retain({ a => a.until > 0 })
+}

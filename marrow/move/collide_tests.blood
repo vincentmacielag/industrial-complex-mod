@@ -1,0 +1,125 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn block_box(x: i64, y: i64, z: i64, top: f64) -> Solid {
+    Solid { lo: [x.to_f64(), y.to_f64(), z.to_f64()], hi: [x.to_f64() + 1.0, y.to_f64() + top, z.to_f64() + 1.0] }
+}
+
+/// How high the block at x, y, z of an oracle scene is (`buildScene` in MoveOracle.java); 0 is air.
+fn scene_top(scenario: str, y: i64, z: i64) -> f64 {
+    if z < -8 || z > 232 { return 0.0 }
+    if scenario == "water" { return if y == -3 { 1.0 } else { 0.0 } }
+    if y == -1 { return 1.0 }
+    if scenario == "slope" && z >= 8 {
+        let k = std.num.min((z - 8) / 2, 24)
+        return if y >= 0 && y < k / 2 { 1.0 } else if y == k / 2 && k % 2 == 1 { 0.5 } else { 0.0 }
+    }
+    if scenario == "step" && z >= 20 && y == 0 { return 1.0 }
+    if scenario == "wall" && (z == 24 || z == 25) && y >= 0 && y <= 2 { return 1.0 }
+    0.0
+}
+
+fn cell(v: f64) -> i64 { std.f64.floor(v).to_i64() }
+
+fn gather_scene(mut near: Vec<Solid>, scenario: str, ground: i64, area: Solid) {
+    near.clear()
+    for y in cell(area.lo[1]) - 1..cell(area.hi[1]) + 1 {
+        for z in cell(area.lo[2]) - 1..cell(area.hi[2]) + 2 {
+            let top = scene_top(scenario, y - ground, z)
+            if top == 0.0 { continue }
+            for x in cell(area.lo[0]) - 1..cell(area.hi[0]) + 2 { near.push(block_box(x, y, z, top)) }
+        }
+    }
+}
+
+test "oracle: our driving and our collision climb, bump and float through every rough run like the original" {
+    provide { std.sys.SystemFs } {
+        let moves = Move.new(move test_tables())
+        let tape = Tape.open("move_runs.tsv")
+        let near: Vec<Solid> = []
+        let index: u64 = 0
+        let ground: i64 = 0
+        let ticks: u64 = 0
+        let bumps: u64 = 0
+        while tape.next() {
+            let scenario = tape.text("scenario")
+            if scenario != "slope" && scenario != "step" && scenario != "wall" && scenario != "water" { continue }
+            if tape.known[0] == 0 {
+                index = start_run(mut moves, tape)
+                ground = cell(moves.v[index].y) + (if scenario == "water" { 1 } else { 0 })
+            }
+            let profile = moves.v[index].profile.to_u64()
+            let (width, height) = (moves.t.width[profile], moves.t.height[profile])
+            let body = body_at(moves.v[index].x, moves.v[index].y, moves.v[index].z, width, height)
+            let water_top = (ground - 1).to_f64() + 0.8888889f32.to_f64()
+            let wet = scenario == "water" && water_top >= body.lo[1] + 0.001
+            let grounded = moves.v[index].on_ground != 0
+            moves.v[index].dark = tape.int("dark").to_u8()
+            moves.set_input(index, tape.f64("fwd"), tape.f64("steer"), tape.int("flags").to_u32(), 0.5, true)
+            let wanted = step_land(mut moves, index, { _x, _y, _z => Ground { grounded: grounded, in_water: wet } })
+            let want = [wanted.vx, wanted.vy, wanted.vz]
+            let step = moves.t.step_height[profile]
+            gather_scene(mut near, scenario, ground, reach(body, want, step))
+            let moved = sweep(near, body, want, step, grounded)
+            moves.settle_keep(index, want, moved, 0.5)
+            tape.agree("x1", moves.v[index].x)
+            tape.agree("y1", moves.v[index].y)
+            tape.agree("z1", moves.v[index].z)
+            tape.agree("vx1", moves.v[index].vx)
+            tape.agree("vy1", moves.v[index].vy)
+            tape.agree("vz1", moves.v[index].vz)
+            assert tape.on("in_water0") == wet
+            assert tape.on("grounded1") == moved.grounded
+            assert tape.on("hcol") == (moved.hit[0] || moved.hit[2])
+            ticks += 1
+            if tape.on("hcol") { bumps += 1 }
+        }
+        assert ticks == 16 * 200 && bumps > 100
+    }
+}
+
+fn boxes_of(text: str, floor: i64, mut near: Vec<Solid>) {
+    near.clear()
+    for x in -12i64..13i64 { for z in -12i64..13i64 { near.push(block_box(x, floor, z, 1.0)) } }
+    for part in text.split("|") {
+        if part.len() == 0 { continue }
+        let n: [f64; 6] = [0.0; 6]
+        let i: u64 = 0
+        for word in part.split(",") {
+            n[i] = (std.num.parse_i64(word) catch { _ => 0 }).to_f64() / 16.0
+            i += 1
+        }
+        near.push(Solid { lo: [n[0], n[1], n[2]], hi: [n[3], n[4], n[5]] })
+    }
+}
+
+fn bits_of(table: ic_core.Table, row: u64, name: str) -> f64 { std.f64.from_bits(table.int(row, table.col(name)).to_u64()) }
+
+test "oracle: moves among random slabs, stairs, fences, walls and carpets end where the original's do" {
+    provide { std.sys.SystemFs } {
+        let tables = test_tables()
+        let table = ic_core.Table.parse(file_text("ic/data/oracle/move_sweep.tsv"))
+        let near: Vec<Solid> = []
+        let climbed: u64 = 0
+        let stopped: u64 = 0
+        for row in 0..table.len() {
+            let profile = tables.profile_id(table.text(row, 0)).to_u64()
+            if table.text(row, table.col("boxes")).len() > 0 { boxes_of(table.text(row, table.col("boxes")), cell(bits_of(table, row, "y")) - 1, mut near) }
+            let want = [bits_of(table, row, "vx"), bits_of(table, row, "vy"), bits_of(table, row, "vz")]
+            let start = [bits_of(table, row, "x"), bits_of(table, row, "y"), bits_of(table, row, "z")]
+            let body = body_at(start[0], start[1], start[2], tables.width[profile], tables.height[profile])
+            let moved = sweep(near, body, want, tables.step_height[profile], table.int(row, table.col("ground")) != 0)
+            let far = moved.by[0] * moved.by[0] + moved.by[1] * moved.by[1] + moved.by[2] * moved.by[2] > TINY
+            let ends = ["x1", "y1", "z1"]
+            for axis in 0..3 {
+                let end = if far { start[axis] + moved.by[axis] } else { start[axis] }
+                if end != bits_of(table, row, ends[axis]) { std.test.assert_eq("row $row ${ends[axis]}", "$end", "${bits_of(table, row, ends[axis])}") }
+            }
+            assert (moved.hit[0] || moved.hit[2]) == (table.int(row, table.col("hcol")) != 0)
+            assert moved.hit[1] == (table.int(row, table.col("vcol")) != 0)
+            assert moved.grounded == (table.int(row, table.col("ground1")) != 0)
+            if moved.by[1] > 0.0 && want[1] <= 0.0 { climbed += 1 }
+            if moved.hit[0] || moved.hit[2] { stopped += 1 }
+        }
+        assert table.len() == 1200 && climbed > 50 && stopped > 200
+    }
+}

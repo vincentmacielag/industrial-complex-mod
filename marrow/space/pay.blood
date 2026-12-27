@@ -1,0 +1,313 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// What the rules want told or done outside the space records; the mod empties the list.
+@derive(bind.Pack)
+pub enum Notice {
+    /// owner, words
+    Tell(str, str)
+    /// A first of this owner for the newspaper: owner, words
+    /// Whose news, the words after the name, and whether everybody hears it or only its own people.
+    News(str, str, bool)
+    /// player, words
+    Say(u64, str)
+    /// A player is taken somewhere: player, where, words. `Home(0 0 0)` is the world's spawn.
+    Go(u64, Goal, str)
+    /// The last of its crew has left: a landed ship's hatch and hull go.
+    Unpark(Pos)
+    /// player, nation, change, why
+    Standing(u64, str, i64, str)
+    /// An own satellite is up: owner, launcher, item. It turns its bonus on and fills an orbital order.
+    Orbited(str, u64, str)
+    /// A player wants to see a flight: player, flight.
+    Watch(u64, u64)
+    /// Cargo came down at the moon base of this owner.
+    Landed(str)
+}
+
+pub fn Space.standing(mut space: Space, job: Offer, change: i64, why: str) {
+    space.notices.push(.Standing(job.by, job.nation.clone(), change, why.clone()))
+}
+
+// ---- the hourly ledger
+
+const HOUR_MS: i64 = 3_600_000
+
+@derive(bind.Pack)
+pub struct Payment {
+    pub person: str
+    pub at_ms: i64
+    pub amount: i64
+}
+
+/// Space pay waits here and goes out at no more than `Rules.hour_cap` in a real hour for each person.
+@derive(bind.Pack)
+pub struct Ledger {
+    pub owed: Map<str, i64>
+    /// The launch crews' part of what is owed.
+    pub shares: Map<str, i64>
+    pub payments: Vec<Payment>
+}
+
+pub fn Ledger.new() -> Ledger { Ledger { owed: Map.new(), shares: Map.new(), payments: [] } }
+
+pub fn Ledger.waiting(ledger: Ledger, owner: str) -> i64 { ledger.owed.lookup(owner) ?? 0 }
+
+pub fn Ledger.add(mut ledger: Ledger, owner: str, amount: i64) {
+    if amount > 0 { ledger.owed.insert(owner.clone(), ledger.waiting(owner) + amount) }
+}
+
+pub fn Ledger.used(ledger: Ledger, person: str, now_ms: i64) -> i64 {
+    let sum: i64 = 0
+    for payment in ledger.payments {
+        if payment.person == person && payment.at_ms > now_ms - HOUR_MS { sum += payment.amount }
+    }
+    sum
+}
+
+/// Takes what may be paid now. The limit is the person's, so one person's companies share it.
+pub fn Ledger.take(mut ledger: Ledger, owner: str, person: str, now_ms: i64, cap: i64) -> i64 {
+    let amount = std.num.min(ledger.waiting(owner), cap - ledger.used(person, now_ms))
+    if amount <= 0 { return 0 }
+    ledger.payments.retain { payment => payment.at_ms > now_ms - HOUR_MS }
+    ledger.payments.push(Payment { person: person.clone(), at_ms: now_ms, amount })
+    let rest = ledger.waiting(owner) - amount
+    ledger.owed.remove(owner)
+    ledger.add(owner, rest)
+    amount
+}
+
+/// The crew's part of a payment that just went out: all that is left of it with the last one.
+pub fn Ledger.crew_part(mut ledger: Ledger, owner: str, amount: i64) -> i64 {
+    let due = ledger.shares.lookup(owner) ?? 0
+    let left = ledger.waiting(owner)
+    let part = if left <= 0 {
+        due
+    } else {
+        std.num.min(due, (due.to_f64() * amount.to_f64() / (amount + left).to_f64()).to_i64())
+    }
+    ledger.shares.remove(owner)
+    if part < due { ledger.shares.insert(owner.clone(), due - part) }
+    part
+}
+
+// ---- what a flight earns
+
+@derive(bind.Pack)
+pub struct InOrbit {
+    pub flight: u64
+    pub owner: str
+    pub name: str
+    pub customer: str
+    pub day: i64
+}
+
+const KEPT_SATELLITES: u64 = 100
+
+/// Which job a flight carries: a stack flies heavy jobs only, a Heron all others but those to the Moon.
+priv fn suits(kind: FlownBy, flight: Flight) -> bool {
+    match kind {
+        .Heron => flight.plan is .Orbit,
+        .Capsule => flight.plan is .Orbit && flight.capsule,
+        .Stack => flight.plan is .Ascent,
+        .Moon => false,
+    }
+}
+
+/// Notes the job and the satellite at ignition, while the upper stage is still on the record.
+priv fn Space.load_job(mut space: Space, catalog: Catalog, index: u64) {
+    if space.jobs.accepted(space.flights[index].owner) is .Some(at) {
+        let kind = catalog.job(space.jobs.boards[at.0].offers[at.1].kind).flown_by
+        if suits(kind, space.flights[index]) { space.flights[index].job = space.jobs.boards[at.0].offers[at.1].id }
+    }
+    for rocket in space.rockets {
+        if !space.flights[index].rockets.contains(rocket.id) { continue }
+        for part in rocket.upper {
+            if part.item.ends_with("_satellite") && !part.bought { space.flights[index].satellite = part.item.clone() }
+        }
+    }
+}
+
+/// Takes the flight's job off the list, once: a second call finds nothing.
+priv fn Space.settle_job(mut space: Space, index: u64) -> Option<Offer> {
+    let id = space.flights[index].job
+    if id == 0 { return .None }
+    space.flights[index].job = 0
+    let .Some(at) = space.jobs.accepted(space.flights[index].owner) else { return .None }
+    if space.jobs.boards[at.0].offers[at.1].id != id { return .None }
+    space.jobs.take(space.flights[index].owner)
+}
+
+/// Pay, first times and satellites of an event that just happened on a flight.
+pub fn Space.flight_event(mut space: Space, catalog: Catalog, index: u64, event: str, day: i64) {
+    let plan = space.flights[index].plan
+    let goes_up = plan is .Orbit | .Ascent
+    let owner = space.flights[index].owner.clone()
+    match event {
+        "ignition" => if goes_up { space.load_job(catalog, index) },
+        "liftoff" => space.look_for_capsule(catalog, index),
+        "deploy" => if goes_up {
+            space.deployed(catalog, index, day)
+            space.station_up(catalog, index)
+        },
+        "ascent_fail" => if goes_up { space.job_lost(catalog, index) },
+        "booster_down" => {
+            let _ = space.first(catalog, owner, if plan is .Hop { "hop" } else { "landing" }, false)
+            if !(plan is .Hop) && space.flown_before(index) { let _ = space.first(catalog, owner, "reflight", false) }
+        },
+        "done" => {
+            let crewed = space.flights[index].crew_job
+            if space.flights[index].paid {
+                space.flights[index].report.push(catalog.say(if crewed { "report_crew" } else { "report_satellite" }, []))
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn Space.flown_before(space: Space, index: u64) -> bool {
+    for rocket in space.rockets {
+        if rocket.flights >= 1 && space.flights[index].rockets.contains(rocket.id) { return true }
+    }
+    false
+}
+
+/// The first time an owner does something, it is news.
+pub fn Space.first(mut space: Space, catalog: Catalog, owner: str, what: str, to_all: bool) -> bool {
+    let key = "$owner $what"
+    if space.firsts.contains(key) { return false }
+    space.firsts.push(move key)
+    space.notices.push(.News(owner.clone(), catalog.say("first_$what", []), to_all))
+    true
+}
+
+/// A first that counts once for the owner and once for the person who flew it, so a new company never earns it again.
+pub fn Space.first_by(mut space: Space, catalog: Catalog, owner: str, player: u64, what: str, reward: i64) {
+    let person = "person:$player $what"
+    if space.firsts.contains(person) || !space.first(catalog, owner, what, true) { return }
+    space.firsts.push(move person)
+    if reward <= 0 { return }
+    space.ledger.add(owner, reward)
+    space.notices.push(.Tell(owner.clone(), catalog.say("first_reward", [ic_core.money(reward)])))
+}
+
+priv fn Space.deployed(mut space: Space, catalog: Catalog, index: u64, day: i64) {
+    let owner = space.flights[index].owner.clone()
+    let settled = space.settle_job(index)
+    let .Some(job) = settled else {
+        let _ = space.first(catalog, owner, "orbit", false)
+        return
+    }
+    let crewed = catalog.job(job.kind).flown_by is .Capsule
+    space.flights[index].paid = true
+    space.flights[index].crew_job = crewed
+    space.earn(owner, job)
+    if !crewed { let _ = space.first(catalog, owner, "orbit", false) }
+    if job.kind == "own" {
+        if space.flights[index].satellite != job.satellite {
+            space.notices.push(.Tell(owner, catalog.say("own_atlas", [])))
+            return
+        }
+        let satellite = catalog.satellite(job.satellite)
+        space.keep_satellite(index, satellite.name, "yours", day)
+        space.notices.push(.Tell(owner.clone(), catalog.say("own_up", [satellite.name.clone(), satellite.bonus.clone()])))
+        space.notices.push(.Orbited(owner, space.flights[index].launcher, job.satellite.clone()))
+        return
+    }
+    if crewed {
+        space.standing(job, 2, "astronauts flown to orbit")
+    } else {
+        space.standing(job, 2, "satellite delivered")
+        space.keep_satellite(index, job.kind, job.customer, day)
+    }
+    let line = if crewed { "crew_paid" } else { "satellite_paid" }
+    space.notices.push(.Tell(owner, catalog.say(line, [job.customer.clone(), ic_core.money(job.pay)])))
+}
+
+priv fn Space.keep_satellite(mut space: Space, index: u64, name: str, customer: str, day: i64) {
+    let owner = space.flights[index].owner.clone()
+    let flight = space.flights[index].id
+    space.satellites.push(InOrbit { flight, owner: owner.clone(), name: name.clone(), customer: customer.clone(), day })
+    let mine = [satellite.flight for satellite in space.satellites if satellite.owner == owner]
+    if mine.len() > KEPT_SATELLITES { space.satellites.retain { satellite => satellite.flight != mine[0] } }
+}
+
+priv fn Space.job_lost(mut space: Space, catalog: Catalog, index: u64) {
+    let settled = space.settle_job(index)
+    let .Some(job) = settled else { return }
+    if job.kind != "own" { space.standing(job, -2, "satellite lost in launch") }
+    let line = if catalog.job(job.kind).flown_by is .Capsule { "crew_escaped" } else { "satellite_lost" }
+    space.notices.push(.Tell(space.flights[index].owner.clone(), catalog.say(line, [])))
+}
+
+// ---- jobs of the Moon ships
+
+/// Puts the government's pod aboard a cargo flight.
+pub fn Space.board_cargo(mut space: Space, owner: str) -> bool {
+    let .Some(at) = space.jobs.accepted(owner) else { return false }
+    let job = space.jobs.boards[at.0].offers[at.1].kind.clone()
+    if job != "moon_cargo" || space.jobs.boards[at.0].offers[at.1].state is .Aboard { return false }
+    space.jobs.boards[at.0].offers[at.1].state = .Aboard
+    true
+}
+
+/// A job that a ship and not a launch fulfils is done, such as a crew landed on the Moon.
+pub fn Space.finish_job(mut space: Space, catalog: Catalog, owner: str, kind: str) -> bool {
+    let .Some(at) = space.jobs.accepted(owner) else { return false }
+    if space.jobs.boards[at.0].offers[at.1].kind != kind { return false }
+    let .Some(job) = space.jobs.take(owner) else { return false }
+    space.earn(owner, job)
+    let orbit = kind == "crew_orbit"
+    space.standing(job, 2, if orbit { "astronauts flown to orbit" } else { "Moon job done" })
+    let line = if orbit { "crew_paid" } else { "moon_paid" }
+    space.notices.push(.Tell(owner.clone(), catalog.say(line, [job.customer.clone(), ic_core.money(job.pay)])))
+    true
+}
+
+// ---- every tick
+
+/// Of every owner the newest flights that are over stay, for the reports and to be seen again.
+const KEPT_FLIGHTS: u64 = 20
+
+fn Space.forget_flights(mut space: Space) {
+    let old: Vec<u64> = []
+    for i in 0..space.flights.len() {
+        let flight = space.flights[i]
+        if flight.active() { continue }
+        let newer: u64 = 0
+        for k in 0..space.flights.len() {
+            let other = space.flights[k]
+            if !other.active() && other.owner == flight.owner && (other.start > flight.start || (other.start == flight.start && k > i)) { newer += 1 }
+        }
+        if newer >= KEPT_FLIGHTS { old.push(flight.id) }
+    }
+    if !old.is_empty() { space.flights.retain { flight => !old.contains(flight.id) } }
+}
+
+/// A rocket that struck the catch arms bends them; one that came down short or broke up in the air does not.
+priv fn Space.arms_struck(mut space: Space, catalog: Catalog, index: u64, event: str) {
+    let flight = space.flights[index]
+    if !flight.big() || !(flight.fault.kind is .Hard) || event != "booster_lost" && event != "ship_lost" { return }
+    let (base, owner) = (flight.pad, flight.owner.clone())
+    if space.site.bend(base, owner) { space.notices.push(.Tell(owner, catalog.say("tower_struck", []))) }
+}
+
+/// Moves every flight on. `watched` tells whether an owner is near a mount, `presence` where a seated player is, `keeps_test` whether an owner's rockets stay tested after a landing. Rows of `events.tsv` that happened are added
+/// to `happened` with their flight, for sounds and props. True when the records changed.
+pub fn Space.fly(mut space: Space, catalog: Catalog, now: i64, keeps_test: (str) -> bool, watched: (Flight) -> bool, presence: (u64) -> Presence, mut happened: Vec<(u64, u64)>) -> bool {
+    let changed = false
+    for i in 0..space.flights.len() {
+        if !space.flights[i].active() { continue }
+        let tick = now - space.flights[i].start
+        let around = Around { watched: tick >= 0 || watched(space.flights[i]), keeps_test: keeps_test(space.flights[i].owner) }
+        let events: Vec<u64> = []
+        if space.flights[i].step(catalog, tick, around, mut space.rockets, mut events) { changed = true }
+        for event in events {
+            space.flight_event(catalog, i, catalog.events[event].name, now / DAY_TICKS)
+            space.crew_event(catalog, i, catalog.events[event].name, presence)
+            space.arms_struck(catalog, i, catalog.events[event].name)
+            happened.push((space.flights[i].id, event))
+        }
+    }
+    if changed { space.forget_flights() }
+    changed
+}

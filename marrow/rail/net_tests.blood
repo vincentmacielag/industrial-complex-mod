@@ -1,0 +1,183 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+/// As a file of the mod: the version, and then all of it.
+fn packed<T: bind.Pack>(x: T) -> Vec<u8> {
+    let out = ic_core.SaveWriter.new(SAVE_VERSION).finish()
+    bind.Pack.pack(x, mut out.items)
+    out
+}
+
+fn nations() -> Net needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("ic/data/rail/nations.bin") ?? []
+    if raw.is_empty() { raw = std.sys.Fs.read("../../../ic/data/rail/nations.bin") ?? [] }
+    match try Net.load(move raw) { .Ok { value } => value, .Err { .. } => Net.new() }
+}
+
+/// Lets a line run for some ticks from `day` on and gives the tick its train left and came in, 0 for never.
+fn watch(mut l: Line, day: i64, ticks: i64, w: Sight) -> (i64, i64) {
+    let left: i64 = 0
+    let came: i64 = 0
+    for t in 1..ticks + 1 {
+        let s = l.tick(day + t, t, w)
+        if s.what == .Left && left == 0 { left = t }
+        if s.what == .Arrived && came == 0 { came = t }
+    }
+    (left, came)
+}
+
+test "the nations' lines are those the original built, with the timetables it made for them" {
+    provide { std.sys.SystemFs } {
+        let n = nations()
+        assert n.lines.len() == 3 && n.stations.len() == 6
+        for l in n.lines {
+            assert l.runs() && l.limits.of.len() == l.track.len()
+            assert Timetable.make(l.track, l.id.to_i64(), l.fastest, l.from, l.to) == l.table
+            assert l.stands_at() == .Some(l.a) && l.to == l.track.length() - OVERRUN
+            // The platforms lie where the rails end.
+            for (id, s) in [(l.a, l.from), (l.b, l.to)] {
+                let i = n.station(id) ?? 99
+                let (x, y, z) = l.track.at(s)
+                assert std.f64.abs(x - n.stations[i].x.to_f64() - 0.5) < 1.1 && std.f64.abs(z - n.stations[i].z.to_f64() - 0.5) < 1.1
+                assert std.f64.abs(y - n.stations[i].y.to_f64()) < 1.0
+            }
+        }
+        assert n.lines[1].crossings.len() == 33 && n.lines[2].crossings.len() == 13
+        assert n.name_of(n.lines[0].b) == "Valemont Terminal" && n.lines[0].fare() == 72
+        assert n.nearest(10.0, 90.0, 60.0) is .Some(i) && n.stations[i].name == "Spawn Town" && n.nearest(3000.0, 0.0, 60.0) is .None
+        // The office of Spawn Town is on the town's side, to the north.
+        assert n.stations[0].spot(10, 12) == (10, 88)
+    }
+}
+
+test "a train leaves on time, comes in on time, stands a while, and a save changes nothing" {
+    provide { std.sys.SystemFs } {
+        let n = nations()
+        let l = n.lines[0].clone()
+        // The first train leaves at 06:20, 334 ticks after sunrise, and takes 83 minutes.
+        assert l.table.first == 380
+        let (left, came) = watch(mut l, 0, 1800, Sight {})
+        assert left == 334 && l.train.trip == 0 && l.train.freight
+        assert came > left && std.num.max(came - left - 83 * 1000 / 60, left + 83 * 1000 / 60 - came) < 20
+        assert l.stands_at() == .Some(l.b) && l.train.late < 1.0 && l.train.stood == 1800 - came
+        n.lines[0] = l
+        n.titles.push("Old Smoky")
+        n.lines[1].owner = .Some(Owner { key: 77, name: "Ann", paint: .Some(14), title: "Old Smoky" })
+        let row = n.departures(n.lines[0].b, 1800, 6)
+        assert row.len() == 6 && row[0].to == n.lines[0].a && row[0].row.status == .Boarding && row[0].row.off < row[5].row.off
+        assert n.remind(5, n.lines[0].b, row[1], 1800).starts_with("Reminder set: you get a message one game hour before the ")
+        let raw = packed(n)
+        let back = match try Net.load(raw.clone()) { .Ok { value } => value, .Err { .. } => Net.new() }
+        assert packed(back) == raw && back.lines.len() == 3
+        assert watch(mut back.lines[0], 1800, 6000, Sight {}) == watch(mut n.lines[0], 1800, 6000, Sight {})
+        // A broken file is refused, not half read.
+        assert (try Net.load(raw.slice(0, raw.len() / 2))) is .Err { .. }
+        let other = nations()
+        other.join(move back)
+        assert other.lines.len() == 3 && other.stations.len() == 6
+    }
+}
+
+test "a driver holds the train at the platform, then opens the throttle and is paid at the other end" {
+    provide { std.sys.SystemFs } {
+        let l = nations().lines[0].clone()
+        l.train.driver = .Some(Driver.new(0))
+        let waited: i64 = 0
+        for t in 1..501i64 { if l.tick(300 + t, t, Sight {}).waits { waited += 1 } }
+        assert waited == 467 && l.train.engine.state == DWELL
+        let run = Run.TooShort
+        let horns: i64 = 0
+        for t in 501..4000i64 {
+            let s = l.tick(300 + t, t, Sight { along: 1.0, side: if t < 700 { 1.0 } else { 0.0 } })
+            if s.cab == .Horn { horns += 1 }
+            if s.what == .Arrived {
+                run = s.run
+                break
+            }
+        }
+        assert horns == 5 && run.pay() >= 150 && l.stands_at() == .Some(l.b)
+        assert l.train.driver is .Some(d) && d.notch == 0
+    }
+}
+
+test "somebody who sets the clock does not make trains late, and a train sent off by hand is on its next trip" {
+    provide { std.sys.SystemFs } {
+        let n = nations()
+        n.clock_moves(0)
+        n.lines[0].send_off()
+        let s = n.lines[0].tick(10, 1, Sight {})
+        assert s.what == .Left && n.lines[0].train.trip == 0 && n.lines[0].train.late == 0.0
+        let due = n.lines[0].train.due
+        n.clock_moves(1)
+        assert n.lines[0].train.due == due
+        n.clock_moves(12001)
+        assert std.f64.abs(n.lines[0].train.due - due - 720.0) < 1.0e-6
+        // Nobody may be robbed of their escort by the clock either: a boxcar's door holds a train in the station.
+        let l = n.lines[1].clone()
+        assert watch(mut l, 0, 2000, Sight { forced: true }) == (0, 0)
+    }
+}
+
+test "crossings flash from sixty metres ahead of the train until its end has passed" {
+    provide { std.sys.SystemFs } {
+        let l = nations().lines[1].clone()
+        let half = l.train.long / 2.0
+        let c = l.crossings[0]
+        l.train.engine.v = 20.0
+        for (s, lit) in [(-61.0f64, false), (-59.0, true), (0.0, true), (half * 2.0 + 9.0, true), (half * 2.0 + 11.0, false)] {
+            l.train.engine.s = c.at.to_f64() - half + s
+            assert l.guards(c) == lit
+        }
+        l.train.engine.dir = -1
+        l.train.engine.s = c.at.to_f64() + half + 59.0
+        assert l.guards(c)
+        l.train.engine.v = 0.0
+        assert !l.guards(c)
+    }
+}
+
+test "reminders come an hour ahead, once, and wait for those who are away" {
+    provide { std.sys.SystemFs } {
+        let n = nations()
+        let st = n.lines[0].a
+        let d = n.departures(st, 0, 3)[1]
+        let _ = n.remind(5, st, d, 0)
+        assert n.remind(5, st, d, 0) == "Reminder removed." && n.reminders.is_empty()
+        let _ = n.remind(5, st, d, 0)
+        let when = (n.reminders[0].at / TICK_MINUTES).to_i64()
+        assert n.reminders_due(when - 1100, [5]).is_empty()
+        assert n.reminders_due(when - 900, [6]).is_empty() && n.reminders.len() == 1
+        let told = n.reminders_due(when - 900, [4, 5])
+        assert told.len() == 1 && told[0].0 == 5 && told[0].1.contains("to Valemont Terminal from Spawn Town leaves in 54 game minutes.") && n.reminders.is_empty()
+    }
+}
+
+test "a locomotive's item remembers its paint and name" {
+    let n = Net.new()
+    let o = Owner { key: 1, name: "Ann", paint: .Some(15), title: first_18("The Flying Machinist") }
+    assert o.title == "The Flying Machini" && first_18("Größe über Straßen!!") == "Größe über Straßen"
+    let note = n.loco_note(o)
+    assert n.loco_note(o) == note && n.titles.len() == 1
+    let (paint, title) = n.loco_of(note)
+    assert paint == .Some(15) && title == o.title
+    assert n.loco_of(n.loco_note(Owner { key: 1, name: "", paint: .None, title: "" })) == (.None, "") && n.loco_of(60000).1 == ""
+}
+
+test "goods go with the next freight trip of the timetable, and one that is late still counts" {
+    provide { std.sys.SystemFs } {
+        let n = nations()
+        for l in n.lines { for at_a in [true, false] {
+            let first = l.table.leaves(at_a, 0)
+            // half an hour before the first trip, which is always a freight trip
+            let day = ((first - 360).to_f64() / TICK_MINUTES).to_i64() - 500
+            let .Some(r) = l.next_freight(at_a, day) else { assert "a freight train" == "none"; return }
+            assert l.table.is_freight(0) && r.out == first && r.due == (first + l.table.run) % 1440
+            assert std.num.max(r.leaves - day - 500, day + 500 - r.leaves) <= 1 && r.secs == std.num.max(5, l.table.run * 5 / 6)
+            // twenty minutes late it is about to leave; after an hour it is another one
+            let .Some(late) = l.next_freight(at_a, day + 500 + 333) else { assert "a freight train" == "none"; return }
+            assert late.out == first && late.leaves == day + 833
+            let .Some(other) = l.next_freight(at_a, day + 1500) else { assert "a freight train" == "none"; return }
+            assert other.leaves > day + 1500 && (l.table.trips < 2 || other.out != first)
+        } }
+        assert Timetable {}.next_freight(true, 400.0) is .None
+    }
+}

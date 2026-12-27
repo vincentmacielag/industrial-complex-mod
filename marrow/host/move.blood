@@ -1,0 +1,321 @@
+namespace ic_host
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What vehicles need of the game: who sits where, what keys riders hold, and the blocks in the way.
+
+/// A player as the server has them.
+@derive(Copy)
+pub struct Rider {
+    pub id: u32
+    /// The number of their account.
+    pub key: u64
+    pub dim: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    /// How high their eyes are above `y`.
+    pub eyes: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub slot: u16
+    pub health: f64
+    pub creative: bool
+    pub watching: bool
+    /// The entity they ride, 0 when none.
+    pub vehicle: u64
+}
+
+pub fn rider(player_id: u32) -> Option<Rider> needs { marrow.WorldRead } { rider_at(standing(player_id) ?? return .None) }
+
+/// Only where a player is and looks.
+pub fn standing(player_id: u32) -> Option<Rider> needs { marrow.WorldRead } {
+    let .Some((p, yaw, pitch)) = marrow.WorldRead.player_pose(player_id) else { return .None }
+    .Some(Rider { id: player_id, key: 0, dim: marrow.WorldRead.player_dim(player_id), x: p.x, y: p.y, z: p.z, eyes: eye_height(player_id), yaw: yaw, pitch: pitch, slot: 0, health: 0.0, creative: false, watching: false, vehicle: 0 })
+}
+
+/// All the rest about somebody `standing`; their account too, unless `key` has it already.
+pub fn rider_at(r: Rider) -> Option<Rider> needs { marrow.WorldRead } {
+    let .Some(v) = marrow.WorldRead.player_vitals(r.id) else { return .None }
+    let key = if r.key != 0 { r.key } else { account_key(r.id) }
+    if key == 0 { return .None }
+    .Some(Rider { key: key, slot: marrow.WorldRead.player_selected_slot(r.id.to_u64()).to_u16(), health: v.health.to_f64(),
+        creative: v.game_mode == 1, watching: v.game_mode == 3, vehicle: v.vehicle.bits, ..r })
+}
+
+@derive(Copy)
+pub struct Stick { pub forward: f64, pub left: f64, pub jump: bool, pub sprint: bool }
+
+/// The keys a rider holds, as their client told the server.
+pub fn stick(player_id: u32) -> Stick needs { marrow.WorldRead } {
+    let i = marrow.WorldRead.rider_input(marrow.player_entity(player_id))
+    Stick { forward: i.forward.to_f64(), left: i.strafe.to_f64(), jump: i.jump, sprint: i.sprint }
+}
+
+// ---- the entity that carries riders and takes clicks and hits ----
+
+/// The number the game gave an entity type of a mod. It counts those of all mods, so only the game knows it.
+pub fn entity_number(kind: u64) -> Option<u32> needs { marrow.Data } { marrow.Data.find_def_id(content.TBL_ENTITY.to_u8(), kind) }
+
+pub fn seat_spawn(def: u32, dim: i32, x: f64, y: f64, z: f64, width: f32, height: f32) -> u64 needs { marrow.WorldWrite } {
+    marrow.WorldWrite.spawn_entity(def, dim, marrow.Vec3d { x: x, y: y, z: z }, width / 2.0, height, 20.0).bits
+}
+pub fn seat_pose(id: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.entity_set_pose(ai.EntityId { bits: id }, x, y, z, yaw, pitch)
+}
+pub fn seat_mount(player_id: u32, id: u64, seat: u32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.entity_mount(marrow.player_entity(player_id), ai.EntityId { bits: id }, seat)
+}
+pub fn seat_leave(player_id: u32) needs { marrow.WorldWrite } { let _ = marrow.WorldWrite.entity_dismount(marrow.player_entity(player_id)) }
+pub fn seat_remove(id: u64) needs { marrow.WorldWrite } { let _ = marrow.WorldWrite.entity_despawn(ai.EntityId { bits: id }) }
+
+/// Where an entity is, `.None` when there is none of that id.
+pub fn entity_at(id: u64) -> Option<(f64, f64, f64)> needs { marrow.WorldRead } {
+    let .Some(i) = marrow.WorldRead.entity_get(ai.EntityId { bits: id }) else { return .None }
+    .Some((i.pos.x, i.pos.y, i.pos.z))
+}
+
+pub fn put_player(r: Rider, x: f64, y: f64, z: f64) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.player_teleport(r.id, r.dim, marrow.Vec3d { x: x, y: y, z: z }, r.yaw, r.pitch)
+}
+
+pub enum EntityNews { Hurt, Died, Gone, Other }
+
+/// What happened to an entity, `target`, and where it stands.
+@derive(Copy)
+/// `weapon` is what the attacker holds, or else the kind of damage.
+pub struct Hurt { pub target: u64, pub player: u32 = 0, pub attacker: u64 = 0, pub weapon: u64 = 0, pub arrow: bool = false, pub bullet: bool = false, pub boom: bool = false, pub amount: f64 = 0.0, pub dim: i32 = 0, pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0 }
+
+pub fn entity_news() -> (EntityNews, Hurt) needs { marrow.Core, marrow.WorldRead } {
+    let e = marrow.Core.event_context()
+    let c = marrow.Core.combat_info()
+    let kind = marrow.entity_event_kind(e)
+    let target = if kind == marrow.ENTITY_EVENT_HURT || kind == marrow.ENTITY_EVENT_DEATH { c.target_id } else { e.block_hash }
+    let (x, y, z) = entity_place(target, e.x, e.y, e.z)
+    let hurt = Hurt { target: target, attacker: c.attacker_id, player: player_of(c.attacker_id),
+        weapon: c.weapon_hash, arrow: c.flags & marrow.COMBAT_FLAG_PROJECTILE != 0, boom: c.flags & marrow.COMBAT_FLAG_IS_EXPLOSION != 0,
+        amount: c.damage_in.to_f64(), dim: e.dim, x: x, y: y, z: z }
+    (if kind == marrow.ENTITY_EVENT_HURT { .Hurt } else if kind == marrow.ENTITY_EVENT_DEATH { .Died } else if kind == marrow.ENTITY_EVENT_REMOVED { .Gone } else { .Other }, hurt)
+}
+
+pub fn damage_kind(name: str) -> u64 { marrow.damage_type_hash(name) }
+
+/// The top of the ground there, leaves and water too. `.None` where nobody has loaded it.
+pub fn cover_top(dim: i32, x: f64, z: f64) -> Option<f64> needs { marrow.WorldRead } {
+    match marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, std.f64.floor(x).to_i32(), std.f64.floor(z).to_i32()) { .Some(y) => .Some(y.to_f64()), .None => .None }
+}
+
+/// Where an entity stands, or the middle of the block its event names when the game no longer has it.
+pub fn entity_place(id: u64, x: i32, y: i32, z: i32) -> (f64, f64, f64) needs { marrow.WorldRead } {
+    entity_at(id) ?? (x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)
+}
+
+// ---- blocks ----
+
+pub const UNLOADED: u32 = marrow.BLOCK_UNLOADED
+
+pub fn blocks(dim: i32, x: i64, y: i64, z: i64, wide: u64, tall: u64, deep: u64, mut out: [u32]) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.get_blocks(dim, x.to_i32(), y.to_i32(), z.to_i32(), wide.to_u32(), tall.to_u32(), deep.to_u32(), mut out).to_u64() == wide * tall * deep
+}
+
+/// The highest block of a column that stops movement, .None when it is not loaded.
+pub fn top_block(dim: i32, x: i64, z: i64) -> Option<i64> needs { marrow.WorldRead } {
+    let .Some(above) = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_MOTION_BLOCKING, x.to_i32(), z.to_i32()) else { return .None }
+    .Some(above.to_i64() - 1)
+}
+
+/// Whether a block is water, and its collision boxes: six numbers each, into `out`.
+pub fn block_shape(state: u32, mut out: [f32]) -> (bool, u64) needs { marrow.WorldRead } {
+    let facts: [marrow.BlockFacts; 1] = [marrow.BlockFacts { flags: 0, hardness: 0.0, first_box: 0, box_count: 0 }]
+    if marrow.WorldRead.block_facts([state], mut facts) == 0 { return (false, 0) }
+    let n = std.num.min(facts[0].box_count.to_u64(), out.len() / 6)
+    let got = if n == 0 { 0 } else { marrow.WorldRead.block_boxes(facts[0].first_box, mut out[0..n * 6]).to_u64() }
+    (facts[0].flags & marrow.BLOCK_FLUID_WATER != 0, got)
+}
+
+/// The top of the first solid thing below, up to `far` blocks down.
+pub fn floor_below(dim: i32, x: f64, y: f64, z: f64, far: f64) -> Option<f64> needs { marrow.WorldRead } {
+    match marrow.WorldRead.raycast_shapes(dim, marrow.Vec3d { x: x, y: y, z: z }, marrow.Vec3d { x: 0.0, y: -1.0, z: 0.0 }, far.to_f32(), marrow.RAYCAST_COLLISION) {
+        .Some(h) => .Some(h.hit_pos.y), .None => .None,
+    }
+}
+
+/// Earth, sand, snow and gravel, where narrow and slick tyres are no good.
+pub fn soft_ground(state: u32) -> bool needs { marrow.WorldRead } {
+    let name = state_name(state)
+    for id in SOFT { if name == id || (name.starts_with(id) && name[id.len()..id.len() + 1] == "[") { return true } }
+    false
+}
+
+const SOFT: [str; 17] = ["minecraft:dirt", "minecraft:grass_block", "minecraft:podzol", "minecraft:coarse_dirt", "minecraft:mycelium",
+    "minecraft:rooted_dirt", "minecraft:moss_block", "minecraft:pale_moss_block", "minecraft:mud", "minecraft:muddy_mangrove_roots",
+    "minecraft:sand", "minecraft:red_sand", "minecraft:suspicious_sand", "minecraft:gravel", "minecraft:snow", "minecraft:snow_block",
+    "minecraft:powder_snow"]
+
+/// Where a player's look meets water or ground, up to `far` blocks away.
+/// A block with its properties, as `ns:path[k=v]`; "" when unknown.
+pub fn state_name(state: u32) -> str needs { marrow.WorldRead } {
+    let raw: [u8; 256] = [0; 256]
+    let n = marrow.WorldRead.block_state_name(state, mut raw)
+    if n <= 0 || n > 256 { return "" }
+    str.from_utf8(raw[0..n.to_u64()].to_vec()) ?? ""
+}
+pub fn state_id(name: str) -> Option<u32> needs { marrow.WorldRead } { marrow.WorldRead.block_state_id(name) }
+
+/// May use the commands of a game master.
+pub fn operator(player_id: u32) -> bool needs { marrow.WorldRead } { marrow.WorldRead.player_perm_level(player_id) >= 2 }
+
+pub fn look_spot(r: Rider, far: f64) -> Option<(f64, f64, f64)> needs { marrow.WorldRead } {
+    let turn = 0.017453292519943295
+    let (sy, cy) = ic_core.sin_cos(r.yaw.to_f64() * turn)
+    let (sp, cp) = ic_core.sin_cos(r.pitch.to_f64() * turn)
+    match marrow.WorldRead.raycast_shapes(r.dim, marrow.Vec3d { x: r.x, y: r.y + r.eyes, z: r.z }, marrow.Vec3d { x: -sy * cp, y: -sp, z: cy * cp }, far.to_f32(),
+        marrow.RAYCAST_OUTLINE | marrow.RAYCAST_HIT_FLUIDS) {
+        .Some(h) => .Some((h.hit_pos.x, h.hit_pos.y, h.hit_pos.z)), .None => .None,
+    }
+}
+
+/// Takes health, but never the last of it, and pushes the player.
+pub fn knock(r: Rider, harm: f64, left: f64, vx: f64, vy: f64, vz: f64) needs { marrow.WorldWrite } {
+    let hurt = std.num.min(harm, r.health - left)
+    if hurt > 0.0 { let _ = marrow.WorldWrite.player_set_health(r.id, (r.health - hurt).to_f32()) }
+    let _ = marrow.player_set_velocity(r.id, vx.to_f32(), vy.to_f32(), vz.to_f32())
+}
+
+/// An effect without particles, or its end when `ticks` is 0.
+pub fn effect(player_id: u32, name: str, ticks: i32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.player_effect(marrow.player_entity(player_id).bits, content.canonical_parse_hash(name), ticks, 0, true, false)
+}
+
+/// The same with a level, 0 for the first, and with its particles when `shown`; no ticks takes it away.
+pub fn effect_of(player_id: u32, name: str, ticks: i32, level: u8, shown: bool) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.player_effect(marrow.player_entity(player_id).bits, content.canonical_parse_hash(name), ticks, level, !shown, shown)
+}
+
+// What moves about but is never in the way of a door.
+const LIGHT_THINGS: [str; 9] = ["minecraft:experience_orb", "minecraft:arrow", "minecraft:spectral_arrow", "minecraft:item_frame", "minecraft:glow_item_frame",
+    "minecraft:painting", "minecraft:item_display", "minecraft:text_display", "minecraft:block_display"]
+const WIDE_THING: f64 = 1.2
+
+/// Whether somebody or something stands in a room. A vehicle is longer than the square box the game knows it by, so wide
+/// things count `more` further around. `living` leaves out everything else.
+pub fn is_taken(dim: i32, low: (f64, f64, f64), high: (f64, f64, f64), more: f64, living: bool) -> bool needs { marrow.WorldRead } {
+    let ids: [ai.EntityId; 64] = [ai.ENTITY_NULL; 64]
+    let n = marrow.WorldRead.entity_query_box(dim, marrow.Vec3d { x: low.0 - more, y: low.1 - more, z: low.2 - more },
+        marrow.Vec3d { x: high.0 + more, y: high.1 + more, z: high.2 + more }, mut ids).to_u64()
+    for id in ids[0..std.num.min(n, 64)] {
+        let .Some(e) = marrow.WorldRead.entity_get(id) else { continue }
+        if e.flags & (marrow.ENTITY_FLAG_SPECTATOR | marrow.ENTITY_FLAG_DEAD) != 0 { continue }
+        if living && e.flags & marrow.ENTITY_FLAG_LIVING == 0 { continue }
+        if LIGHT_THINGS.any({ name => content.canonical_parse_hash(name) == e.type_hash }) { continue }
+        let m = if e.bb_max.x - e.bb_min.x >= WIDE_THING { more } else { 0.0 }
+        if e.bb_max.x > low.0 - m && e.bb_min.x < high.0 + m && e.bb_max.y > low.1 - m && e.bb_min.y < high.1 + m && e.bb_max.z > low.2 - m && e.bb_min.z < high.2 + m { return true }
+    }
+    false
+}
+
+/// Half hearts.
+pub fn heal(player_id: u32, amount: f64) needs { marrow.WorldWrite } { let _ = marrow.WorldWrite.player_heal(player_id, amount.to_f32()) }
+
+/// How much of a cooldown is left, from 1 to 0.
+pub fn cooldown(player_id: u32, item: u64) -> f32 needs { marrow.WorldRead } { marrow.WorldRead.player_item_cooldown(player_id, item) }
+
+/// An item that was just used cannot be used again for so many ticks.
+pub fn set_cooldown(player_id: u32, item: u64, ticks: i32) needs { marrow.WorldWrite } { let _ = marrow.WorldWrite.player_set_item_cooldown(player_id, item, ticks) }
+
+// ---- sounds and words ----
+
+/// `sound` for most things of the world: a block's own unless `slider` says otherwise.
+pub fn noise(name: str, dim: i32, x: f64, y: f64, z: f64, volume: f64, pitch: f64, slider: Slider = .Blocks) needs { marrow.WorldWrite } {
+    sound(content.canonical_parse_hash(name), dim, [x, y, z], volume.to_f32(), pitch.to_f32(), slider)
+}
+
+/// A sound that goes on under `voice` until it is stopped; call it again to move it or change its pitch.
+pub fn hum(sound: u64, voice: u64, dim: i32, x: f64, y: f64, z: f64, volume: f64, pitch: f64, stop: bool) needs { marrow.WorldWrite } {
+    let flags = (marrow.encode_client_sound_flags(marrow.SOUND_SOURCE_NEUTRAL, true) ?? 0) | (if stop { 4 } else { 3 })
+    marrow.WorldWrite.play_sound(sound, voice, dim, marrow.Vec3d { x: x, y: y, z: z }, volume.to_f32(), pitch.to_f32(), flags)
+}
+pub fn hash_of(name: str) -> u64 { content.canonical_parse_hash(name) }
+
+/// A line above the hotbar.
+pub fn say_bar(player_id: u32, text: str) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_ACTIONBAR, text)
+}
+
+/// A few words large in the middle of the screen, and smaller ones below them.
+pub fn say_big(player_id: u32, text: str, below: str) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_SUBTITLE, below)
+    let _ = marrow.WorldWrite.send_player_message(player_id, marrow.MSG_KIND_TITLE, text)
+}
+
+// ---- the client's side ----
+
+/// Whether there is a world around the player at all.
+pub fn in_world() -> bool needs { marrow.WorldRead } { marrow.WorldRead.player_vitals(0) is .Some(_) }
+
+pub fn riding() -> bool needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_vitals(0) { .Some(v) => v.vehicle.bits != 0, .None => false }
+}
+
+/// What a rider holds: forward and left as -1 to 1, and horn, up, down, action, missile, sprint and jump as bits 4, 8, 16, 32, 2, 64
+/// and 128. The horn of a ship has a key of its own.
+pub fn vehicle_stick(ship: bool) -> (i8, i8, u8) needs { marrow.Input } {
+    let fwd: i8 = (if marrow.Input.action_down(marrow.ACTION_FORWARD) { 1 } else { 0 }) - (if marrow.Input.action_down(marrow.ACTION_BACK) { 1 } else { 0 })
+    let left: i8 = (if marrow.Input.action_down(marrow.ACTION_LEFT) { 1 } else { 0 }) - (if marrow.Input.action_down(marrow.ACTION_RIGHT) { 1 } else { 0 })
+    let out: u8 = 0
+    if marrow.Input.action_down(marrow.ACTION_SPRINT) { out |= 64 }
+    if marrow.Input.action_down(marrow.ACTION_JUMP) { out |= 128 }
+    if key_held(if ship { "indcomplex:ship_horn" } else { "indcomplex:vehicle_horn" }) { out |= 4 }
+    if key_held("indcomplex:vehicle_up") { out |= 8 }
+    if key_held("indcomplex:vehicle_down") { out |= 16 }
+    if key_held("indcomplex:vehicle_action") { out |= 32 }
+    if key_held("indcomplex:vehicle_missile") { out |= 2 }
+    (fwd, left, out)
+}
+
+
+pub fn view_angles() -> (f32, f32) needs { marrow.Input } { marrow.Input.view_angles() }
+
+/// Where the camera of this frame is.
+pub fn camera_now() -> (f64, f64, f64) needs { marrow.Gpu } {
+    let c = marrow.Gpu.camera_pose()
+    (c.x, c.y, c.z)
+}
+/// 0 from the eyes, 1 from behind, 2 from in front, as the player set it.
+pub fn camera_kind() -> u8 needs { marrow.Gpu } { marrow.Gpu.camera_state().camera_type }
+/// Puts the camera there and leaves F5 to the player; `Gpu.set_camera` would hold the game in first person.
+pub fn camera_put(x: f64, y: f64, z: f64, yaw: f64, pitch: f64) needs { marrow.Gpu } {
+    let spec = marrow.detached_camera_spec_from_pose(true, x, y, z, yaw.to_f32(), pitch.to_f32())
+    spec.flags = spec.flags & ~marrow.CAM_DETACH_LOCK_FIRST_PERSON
+    let _ = marrow.Gpu.set_detached_camera(spec)
+}
+pub fn camera_free() needs { marrow.Gpu } { marrow.Gpu.set_camera(false, 0.0, 0.0, 0.0, 0.0, 0.0) }
+
+/// How far one can go from a point along a direction before something solid, at most `far`.
+pub fn room_along(dim: i32, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, far: f64) -> f64 needs { marrow.WorldRead } {
+    match marrow.WorldRead.raycast_shapes(dim, marrow.Vec3d { x: x, y: y, z: z }, marrow.Vec3d { x: dx, y: dy, z: dz }, far.to_f32(), marrow.RAYCAST_COLLISION) {
+        .Some(h) => ic_core.sqrt((h.hit_pos.x - x) * (h.hit_pos.x - x) + (h.hit_pos.y - y) * (h.hit_pos.y - y) + (h.hit_pos.z - z) * (h.hit_pos.z - z)),
+        .None => far,
+    }
+}
+
+/// Whether a place lies inside the world's border.
+pub fn in_border(dim: i32, x: i64, z: i64) -> bool needs { marrow.WorldRead } {
+    match marrow.WorldRead.world_border(dim) {
+        .Some(b) => x.to_f64() >= b.min_x && x.to_f64() < b.max_x && z.to_f64() >= b.min_z && z.to_f64() < b.max_z, .None => true,
+    }
+}
+
+/// Every player this client sees who rides something, and where their feet are.
+pub fn riders_here(mut out: Vec<(u32, f64, f64, f64)>) needs { marrow.WorldRead } {
+    out.clear()
+    let ids: [u32; 64] = [0; 64]
+    let n = std.num.min(marrow.WorldRead.player_list(mut ids).to_u64(), 64)
+    for id in ids[0..n] {
+        if id == 0 || (marrow.WorldRead.player_vitals(id) is .Some(v) && v.vehicle.bits == 0) { continue }
+        if marrow.WorldRead.player_pose(id) is .Some((p, _yaw, _pitch)) { out.push((id, p.x, p.y, p.z)) }
+    }
+}
+
+/// Draws a player two blocks lower for this frame, with all they wear and hold.
+pub fn sink_figure(player: u32) needs { marrow.Gpu } {
+    for part in marrow.POSE_PART_HEAD..marrow.POSE_PART_ROOT { let _ = marrow.Gpu.entity_pose_offset(marrow.player_entity(player), part, [0.0; 3], [0.0, 2.0, 0.0]) }
+}

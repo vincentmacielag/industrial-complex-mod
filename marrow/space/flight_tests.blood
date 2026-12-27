@@ -1,0 +1,337 @@
+namespace ic_space
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn data(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("ic/data/$name") ?? (std.sys.Fs.read_text("../../../ic/data/$name") ?? "")
+}
+
+priv fn oracle(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    let table = ic_core.Table.parse(data("oracle/$name"))
+    assert table.len() > 0
+    table
+}
+
+/// The catalog with the original's own list prices.
+priv fn test_catalog() -> Catalog needs { std.sys.Fs } {
+    let prices = oracle("market_base.tsv")
+    let tables: Map<str, str> = Map.new()
+    for name in ["curves", "texts", "burns", "events", "kits", "rockets", "atlas", "needs", "jobs", "satellites", "modules", "shots"] {
+        tables.insert(name.clone(), data("space/$name.tsv"))
+    }
+    let items = ic_core.Table.parse(data("registry/items.tsv"))
+    let ours = oracle("space_moon_items.tsv")
+    Catalog.new(
+        { name => tables.lookup(name) ?? "" },
+        { item => if ours.row(item) is .Some(row) { ours.int(row, 2) } else { prices.int(prices.row(item) ?? 0, 1) } },
+        { item => if ours.row(item) is .Some(row) { ours.text(row, 1).to_owned() } else { items.text(items.row(item) ?? 0, 1).to_owned() } },
+    )
+}
+
+priv fn bits(table: ic_core.Table, row: u64, column: u64) -> f64 {
+    std.f64.from_bits(table.int(row, column).to_u64())
+}
+
+priv fn bits32(table: ic_core.Table, row: u64, column: u64) -> f32 {
+    std.f32.from_bits((table.int(row, column) & 0xffff_ffff).to_u32())
+}
+
+priv fn yes(table: ic_core.Table, row: u64, column: u64) -> bool { table.int(row, column) == 1 }
+
+priv fn fail_named(name: str) -> Fail {
+    match name {
+        "abort" => .Abort,
+        "ascent" => .Breakup,
+        "hard" => .Hard,
+        "miss" => .Miss,
+        _ => .Fine,
+    }
+}
+
+priv fn read_fault(table: ic_core.Table, row: u64, column: u64) -> Fault {
+    Fault {
+        kind: fail_named(table.text(row, column)),
+        at: table.int(row, column + 1),
+        engine: table.int(row, column + 2),
+        engine_at: table.int(row, column + 3),
+    }
+}
+
+/// A flight of `space_cases.tsv`.
+priv fn case_flight(cases: ic_core.Table, row: u64) -> Flight {
+    Flight {
+        id: row,
+        owner: "p:1",
+        plan: plan_named(cases.text(row, 1)),
+        start: 0,
+        mount: Pos { x: cases.int(row, 6), y: cases.int(row, 7), z: cases.int(row, 8) },
+        pad: Pos { x: cases.int(row, 9), y: cases.int(row, 10), z: cases.int(row, 11) },
+        launcher: 0,
+        kind: kind_named(cases.text(row, 12)),
+        pad_top: bits(cases, row, 13),
+        onto_booster: yes(cases, row, 14),
+        capsule: yes(cases, row, 15),
+        stacked: yes(cases, row, 16),
+        on_mount: yes(cases, row, 17),
+        yaw: bits32(cases, row, 18),
+        rockets: [],
+        odds: Odds {},
+        fault: read_fault(cases, row, 2),
+    }
+}
+
+priv fn seconds_of(heron: Heron, s: Marks) -> Vec<f64> {
+    [
+        s.max_q, heron.max_pressure, s.meco, s.sep, s.upper, s.boost, s.boost_end, s.fins, s.entry, s.entry_end,
+        s.land, s.legs, s.touch, s.fairing, s.seco, s.deploy, heron.aim, heron.booster_left, heron.upper_left,
+    ]
+}
+
+priv fn ticks_list(t: Marks) -> Vec<f64> {
+    [
+        t.max_q, t.meco, t.sep, t.upper, t.flip, t.boost, t.boost_end, t.fins, t.entry, t.entry_end, t.land, t.legs,
+        t.touch, t.fairing, t.seco, t.deploy,
+    ]
+}
+
+test "the Heron's simulated flight is the original's, bit for bit" {
+    provide { std.sys.Host } {
+        let heron = Heron.new()
+        let marks = oracle("space_heron.tsv")
+        let seconds = seconds_of(heron, heron.seconds)
+        for i in 0..seconds.len() { assert seconds[i] == bits(marks, i, 1) }
+        let ticks = ticks_list(heron.ticks)
+        for i in 0..ticks.len() { assert ticks[i].to_i64() == marks.int(seconds.len() + i, 1) }
+        let path = oracle("space_heron_path.tsv")
+        for i in 0..path.len() {
+            let at = bits(path, i, 0)
+            let b = heron.booster_at(at)
+            let u = heron.upper_at(at)
+            let got = [b.x, b.h, b.vx, b.vh, u.x, u.h, u.vx, u.vh, heron.mission(at * 5.6)]
+            for k in 0..got.len() { assert got[k] == bits(path, i, k + 1) }
+        }
+    }
+}
+
+test "every body of every flight stands where the original draws it, bit for bit" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let cases = oracle("space_cases.tsv")
+        let poses = oracle("space_poses.tsv")
+        let flights: Vec<Flight> = []
+        for i in 0..cases.len() {
+            let flight = case_flight(cases, i)
+            flight.seen = flight.fault
+            flight.prepare(catalog)
+            assert flight.bodies().to_i64() == cases.int(i, 19)
+            flights.push(move flight)
+        }
+        for i in 0..poses.len() {
+            let body = poses.int(i, 1).to_u64()
+            let row = poses.int(i, 0).to_u64()
+            let at = flights[row].pose(catalog, body, bits(poses, i, 2))
+            assert flights[row].model(catalog, body) == poses.text(i, 3)
+            assert at.x == bits(poses, i, 4) && at.y == bits(poses, i, 5) && at.z == bits(poses, i, 6)
+            assert at.yaw == bits32(poses, i, 7) && at.pitch == bits32(poses, i, 8)
+            assert at.lit.to_i64() == poses.int(i, 9)
+            assert at.legs == bits32(poses, i, 10) && at.fins == bits32(poses, i, 11) && at.flaps == bits32(poses, i, 12)
+            assert at.visible == yes(poses, i, 13)
+            assert at.height == bits(poses, i, 14) && at.speed == bits(poses, i, 15)
+        }
+        let arms = oracle("space_arms.tsv")
+        for i in 0..arms.len() {
+            let got = flights[arms.int(i, 0).to_u64()].arms(bits(arms, i, 1)) ?? (0.0, 0.0)
+            assert got.0 == bits32(arms, i, 2) && got.1 == bits(arms, i, 3)
+        }
+    }
+}
+
+test "every flight has the original's events in the original's order" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let cases = oracle("space_cases.tsv")
+        let events = oracle("space_events.tsv")
+        let row: u64 = 0
+        for i in 0..cases.len() {
+            let flight = case_flight(cases, i)
+            flight.seen = flight.fault
+            flight.prepare(catalog)
+            for moment in flight.timeline {
+                assert events.int(row, 0) == i.to_i64() && events.int(row, 1) == moment.tick
+                assert catalog.events[moment.event].name == events.text(row, 2)
+                assert catalog.events[moment.event].label == events.text(row, 3)
+                row += 1
+            }
+        }
+        assert row == events.len()
+    }
+}
+
+test "odds, their explanation and every draw are the original's" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let rows = oracle("space_odds.tsv")
+        for i in 0..rows.len() {
+            let tech = rows.int(i, 6)
+            let odds = Odds {
+                hopper: !yes(rows, i, 0),
+                grade: rows.int(i, 1),
+                fired: yes(rows, i, 2),
+                serviced: yes(rows, i, 3),
+                thunder: yes(rows, i, 4),
+                landings: rows.int(i, 5),
+                throttle: tech & 1 != 0,
+                legs: tech & 2 != 0,
+                shield: tech & 4 != 0,
+            }
+            let seed = rows.int(i, 7)
+            assert odds.landing() == bits(rows, i, 8) && odds.engine_failure() == bits(rows, i, 9)
+            let plan: Plan = if odds.hopper { .Hop } else { .Orbit }
+            assert std.text.join(odds.lines(catalog, plan), "|") == rows.text(i, 10)
+            assert std.text.join(odds.lines(catalog, .Ascent), "|") == rows.text(i, 23)
+            assert std.text.join(odds.lines(catalog, .Return), "|") == rows.text(i, 24)
+            assert odds.draw(catalog, .Orbit, seed) == read_fault(rows, i, 11)
+            assert odds.draw(catalog, .Ascent, seed) == read_fault(rows, i, 15)
+            assert odds.draw(catalog, .Return, seed) == read_fault(rows, i, 19)
+        }
+    }
+}
+
+priv fn state_named(flight: Flight) -> str {
+    match flight.phase {
+        .Countdown => "COUNTDOWN",
+        .Done => "DONE",
+        .Aborted => "ABORTED",
+        .Failed => "FAILED",
+        _ => "FLYING",
+    }
+}
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "0" } }
+
+/// A rocket as `space_steps.tsv` writes it: both fuels start full, and a rocket only ever burns its own.
+priv fn told(flight: Flight, rockets: Vec<Rocket>, catalog: Catalog) -> str {
+    let out = ""
+    for id in flight.rockets {
+        let before = out.len()
+        for rocket in rockets { if rocket.id == id { tell(rocket, catalog, mut out) } }
+        if out.len() == before { out.push("gone;") }
+    }
+    out
+}
+
+priv fn tell(r: Rocket, catalog: Catalog, mut out: str) {
+    let methane = r.kind is .Anvil | .Argosy
+    let kerosene = if methane { 5 } else { r.fuel }
+    let other = if methane { r.fuel } else { 13 }
+    let state = match r.state {
+        .Building => "BUILDING",
+        .Ready => "READY",
+        .Flying => "FLYING",
+        .NeedsService => "NEEDS_SERVICE",
+    }
+    out.push("${catalog.rocket(r.kind).id},$state,${r.oxygen},$kerosene,$other,${r.flights},${r.landings},")
+    out.push("${flag(r.serviced)},${flag(r.fired)},${flag(r.rest.is_some())},${flag(r.in_orbit)};")
+}
+
+priv fn flying(id: u64, kind: Kind, mount: Pos) -> Rocket {
+    let fuel = if kind is .Anvil | .Argosy { 13 } else { 5 }
+    Rocket { id, owner: "p:1", kind, mount, state: .Flying, oxygen: 40, fuel, serviced: true, fired: true }
+}
+
+test "whole flights change phase, rockets and reports at the ticks the original does, at any pace" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let cases = oracle("space_cases.tsv")
+        let steps = oracle("space_steps.tsv")
+        let row: u64 = 0
+        for i in 0..cases.len() {
+            let paces: [i64; 3] = [1, 37, 900]
+            for pace in paces {
+                let flight = case_flight(cases, i)
+                let rockets: Vec<Rocket> = []
+                if !(flight.plan is .Return) { rockets.push(flying(1, flight.kind, flight.mount)) }
+                if flight.big() { rockets.push(flying(2, .Argosy, flight.mount)) }
+                for rocket in rockets { flight.rockets.push(rocket.id) }
+                flight.odds = case_odds(i)
+                flight.prepare(catalog)
+                let happened: Vec<u64> = []
+                let last = ""
+                let phase = flight.phase
+                let tick: i64 = 0
+                while tick < 4000 && flight.active() {
+                    let _ = flight.step(catalog, tick, Around {}, mut rockets, mut happened)
+                    assert flight.phase >= phase
+                    phase = flight.phase
+                    let seen = flight.seen
+                    let fail = match seen.kind {
+                        .Fine => "",
+                        .Abort => "abort",
+                        .Breakup => "ascent",
+                        .Hard => "hard",
+                        .Miss => "miss",
+                    }
+                    let now = "${state_named(flight)}\t${flight.fired}\t$fail\t${seen.engine}\t${told(flight, rockets, catalog)}\t${std.text.join(flight.report, "|")}"
+                    if now != last {
+                        let want = "${steps.text(row, 3)}\t${steps.text(row, 4)}\t${steps.text(row, 5)}\t${steps.text(row, 6)}\t${steps.text(row, 7)}\t${steps.text(row, 8)}"
+                        assert steps.int(row, 0) == i.to_i64() && steps.int(row, 1) == pace && steps.int(row, 2) == tick
+                        assert now == want
+                        row += 1
+                        last = now
+                    }
+                    tick += pace
+                }
+            }
+        }
+        assert row == steps.len()
+    }
+}
+
+/// The odds the oracle gives case `i`.
+priv fn case_odds(i: u64) -> Odds {
+    Odds { grade: (i % 3).to_i64(), fired: i % 2 == 0, serviced: i % 4 != 0, thunder: i % 5 == 0, landings: (i % 7).to_i64() }
+}
+
+test "a countdown nobody watches stands down after five seconds and uses nothing up" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let flight = case_flight(oracle("space_cases.tsv"), 8)
+        let rockets: Vec<Rocket> = [flying(1, .Heron, flight.mount)]
+        flight.rockets.push(1)
+        flight.prepare(catalog)
+        let happened: Vec<u64> = []
+        for i in 0..99 {
+            assert !flight.step(catalog, i.to_i64() - 200, Around { watched: false }, mut rockets, mut happened)
+        }
+        assert !flight.step(catalog, -101, Around { watched: true }, mut rockets, mut happened)
+        for i in 0..99 {
+            assert !flight.step(catalog, i.to_i64() - 100, Around { watched: false }, mut rockets, mut happened)
+        }
+        assert flight.step(catalog, -1, Around { watched: false }, mut rockets, mut happened)
+        assert flight.phase is .Aborted && rockets[0].state is .Ready && rockets[0].oxygen == 40
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn draw_all(flights: Vec<Flight>, catalog: Catalog) -> f64 {
+    let sum = 0.0
+    for i in 0..flights.len() {
+        for body in 0..flights[i].bodies() {
+            for tick in 0..60 { sum += flights[i].pose(catalog, body, tick.to_f64() * 61.0).y }
+        }
+    }
+    sum
+}
+
+test "poses allocate nothing" {
+    provide { std.sys.Host } {
+        let catalog = test_catalog()
+        let cases = oracle("space_cases.tsv")
+        let flights: Vec<Flight> = []
+        for i in 0..cases.len() {
+            let flight = case_flight(cases, i)
+            flight.seen = flight.fault
+            flight.prepare(catalog)
+            flights.push(move flight)
+        }
+        assert draw_all(flights, catalog) > 0.0
+    }
+}

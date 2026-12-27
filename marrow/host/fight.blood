@@ -1,0 +1,477 @@
+namespace ic_host
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What combat needs of the game: where players aim, what stands in the way, and hurting it.
+
+pub const OFF_HAND: u16 = 40
+
+/// Where a player looks from, as the server has it.
+@derive(Copy)
+pub struct Aim {
+    pub dim: i32
+    pub eye: [f64; 3]
+    pub yaw: f32
+    pub pitch: f32
+    pub slot: u16
+    pub creative: bool
+    pub alive: bool
+    pub health: f32
+    pub vehicle: u64
+}
+
+pub fn aim(player_id: u32) -> Option<Aim> needs { marrow.WorldRead } {
+    let .Some((p, yaw, pitch)) = marrow.WorldRead.player_pose(player_id) else { return .None }
+    let .Some(v) = marrow.WorldRead.player_vitals(player_id) else { return .None }
+    .Some(Aim { dim: marrow.WorldRead.player_dim(player_id), eye: [p.x, p.y + eye_height(player_id), p.z], yaw: yaw, pitch: pitch,
+        slot: marrow.WorldRead.player_selected_slot(player_id.to_u64()).to_u16(), creative: v.game_mode == 1,
+        alive: v.health > 0.0 && v.game_mode != 3, health: v.health, vehicle: v.vehicle.bits })
+}
+
+@derive(Copy)
+pub struct Body {
+    pub id: u64
+    pub kind: u64
+    /// 0 for what is no player.
+    pub player: u32
+    pub at: [f64; 3]
+    pub min: [f64; 3]
+    pub max: [f64; 3]
+    pub speed: [f64; 3]
+    pub health: f32
+    pub hostile: bool
+    pub tamed: bool
+    pub dead: bool
+}
+
+/// The player an entity is, 0 for anything else.
+pub fn player_of(entity: u64) -> u32 needs { marrow.WorldRead } { marrow.entity_player_id(ai.EntityId { bits: entity }) ?? 0 }
+
+pub fn body(id: u64) -> Option<Body> needs { marrow.WorldRead } {
+    let e = ai.EntityId { bits: id }
+    let .Some(i) = marrow.WorldRead.entity_get(e) else { return .None }
+    .Some(Body { id: id, kind: i.type_hash, player: player_of(id), at: [i.pos.x, i.pos.y, i.pos.z],
+        min: [i.bb_min.x, i.bb_min.y, i.bb_min.z], max: [i.bb_max.x, i.bb_max.y, i.bb_max.z], speed: [i.vel.x, i.vel.y, i.vel.z],
+        health: i.health, hostile: i.flags & marrow.ENTITY_FLAG_HOSTILE != 0, tamed: i.flags & marrow.ENTITY_FLAG_TAMED != 0, dead: i.flags & marrow.ENTITY_FLAG_DEAD != 0 })
+}
+
+/// Everything that touches the box, into `out`.
+pub fn bodies(dim: i32, min: [f64; 3], max: [f64; 3], mut out: Vec<Body>) needs { marrow.WorldRead } {
+    out.clear()
+    let ids: [ai.EntityId; 1024] = [ai.ENTITY_NULL; 1024]
+    let n = marrow.WorldRead.entity_query_box(dim, marrow.Vec3d { x: min[0], y: min[1], z: min[2] }, marrow.Vec3d { x: max[0], y: max[1], z: max[2] }, mut ids)
+    for id in ids[0..n.to_u64()] { if body(id.bits) is .Some(b) { out.push(b) } }
+}
+
+pub const BLOCK_MISSING: u32 = marrow.BLOCK_UNLOADED
+
+pub struct BlockKind { pub name: str, pub hardness: f32, pub air: bool, pub fluid: bool }
+
+pub fn block_kind(state: u32) -> BlockKind needs { marrow.WorldRead } {
+    let f: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let _ = marrow.WorldRead.block_facts([state], mut f)
+    let raw: [u8; 256] = [0; 256]
+    let n = std.num.min(marrow.WorldRead.block_state_name(state, mut raw), 256)
+    let end: u64 = 0
+    while end.to_i64() < n && raw[end] != 91 { end += 1 }
+    let name = std.text.from_utf8(raw[0..end].to_vec()) ?? ""
+    let fluid = f[0].flags & marrow.BLOCK_FLUID_ANY != 0
+    let air = name == "minecraft:air" || name == "minecraft:cave_air" || name == "minecraft:void_air"
+    BlockKind { name: name, hardness: f[0].hardness, air: air, fluid: fluid }
+}
+
+/// One property of a block state, such as "facing"; `.None` when it has none like it.
+pub fn state_prop(state: u32, key: str) -> Option<str> needs { marrow.WorldRead } {
+    let raw: [u8; 128] = [0; 128]
+    let n = marrow.WorldRead.block_state_prop(state, key, mut raw)
+    if n < 0 { .None } else { .Some(std.text.from_utf8_lossy(raw[0..n.to_u64()].to_vec())) }
+}
+
+pub fn get_state(dim: i32, x: i32, y: i32, z: i32, key: str) -> Option<str> needs { marrow.WorldRead } { state_prop(get_block(dim, x, y, z), key) }
+
+/// Changes one property of the block that stands there; false when it has none like it.
+pub fn set_state(dim: i32, x: i32, y: i32, z: i32, key: str, value: str) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let was = get_block(dim, x, y, z)
+    let .Some(state) = marrow.WorldRead.block_state_with(was, key, value) else { return false }
+    if state != was { set_block(dim, x, y, z, state) }
+    true
+}
+
+test "one property of a block is read and changed, and a chest turns as one on its own" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    marrow.sim_register_block_state(sim, 1, "minecraft:stone", true, 0, 1.5, whole)
+    marrow.sim_register_block_state(sim, 2, "indcomplex:charging_station[cell=0,facing=north]", true, 0, 1.5, whole)
+    marrow.sim_register_block_state(sim, 3, "indcomplex:charging_station[cell=1,facing=north]", true, 0, 1.5, whole)
+    marrow.sim_register_block_state(sim, 4, "minecraft:chest[facing=west,type=left,waterlogged=false]", true, 0, 2.5, whole)
+    marrow.sim_register_block_state(sim, 5, "minecraft:chest[facing=west,type=single,waterlogged=false]", true, 0, 2.5, whole)
+    marrow.sim_register_block_state(sim, 6, "minecraft:chest[facing=north,type=single,waterlogged=false]", true, 0, 2.5, whole)
+    marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+    provide { marrow.SimHost(sim) } {
+        set_block(0, 1, 64, 1, 1)
+        set_block(0, 2, 64, 1, 2)
+        assert get_state(0, 2, 64, 1, "cell") == .Some("0") && get_state(0, 2, 64, 1, "facing") == .Some("north")
+        assert get_state(0, 2, 64, 1, "ell") is .None && get_state(0, 1, 64, 1, "facing") is .None
+        assert set_state(0, 2, 64, 1, "cell", "1") && get_block(0, 2, 64, 1) == 3 && set_state(0, 2, 64, 1, "cell", "1")
+        assert !set_state(0, 2, 64, 1, "cell", "7") && !set_state(0, 1, 64, 1, "facing", "north") && get_block(0, 1, 64, 1) == 1
+        assert turned_state(4, 1) == 6 && turned_state(4, 0) == 5 && turned_state(1, 1) == 1
+    }
+}
+
+pub fn read_box(dim: i32, base: [i64; 3], side: u64, mut out: Vec<u32>) needs { marrow.WorldRead } {
+    let n = side * side * side
+    out.clear()
+    for _i in 0..n { out.push(BLOCK_MISSING) }
+    let s = side.to_u32()
+    let _ = marrow.WorldRead.get_blocks(dim, base[0].to_i32(), base[1].to_i32(), base[2].to_i32(), s, s, s, mut out.view_of_mut())
+}
+
+pub fn loaded(dim: i32, x: f64, z: f64) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.is_loaded(dim, std.f64.floor(x / 16.0).to_i32(), std.f64.floor(z / 16.0).to_i32())
+}
+
+/// Takes a block away, with or without what it leaves.
+pub fn blow_away(dim: i32, at: [i64; 3], state: u32, drops: bool) needs { marrow.WorldWrite } {
+    let x = at[0].to_i32()
+    let y = at[1].to_i32()
+    let z = at[2].to_i32()
+    if drops { let _ = marrow.WorldWrite.drop_block_loot(dim, x, y, z, state, 0, marrow.TOOL_SLOT_NONE, 0, 0, 0) }
+    marrow.WorldWrite.set_block(dim, x, y, z, 0)
+}
+
+/// Breaks a block with its sound and bits, and leaves nothing.
+pub fn crush(dim: i32, at: [i64; 3], state: u32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.level_event(dim, marrow.LEVEL_EVENT_DESTROY_BLOCK, at[0].to_i32(), at[1].to_i32(), at[2].to_i32(), state)
+    blow_away(dim, at, state, false)
+}
+
+/// Four bytes, the lowest first, the uppermost bit for the sign.
+fn number_in(b: [u8], at: u64) -> i64 {
+    let n = b[at].to_i64() + b[at + 1].to_i64() * 0x100 + b[at + 2].to_i64() * 0x10000 + b[at + 3].to_i64() * 0x1000000
+    if n >= 0x80000000 { n - 0x100000000 } else { n }
+}
+
+/// The blocks that the explosion the game asks about is going to take.
+pub fn doomed_blocks() -> Vec<[i64; 3]> needs { marrow.WorldWrite } {
+    let out: Vec<[i64; 3]> = []
+    let page: [u8; 3072] = [0u8; 3072]
+    loop {
+        let from = out.len().to_u32()
+        let all = marrow.WorldWrite.explosion_targets(marrow.EXPLOSION_TARGET_BLOCKS, from, mut page)
+        if from >= all { return out }
+        for i in 0..std.num.min((all - from).to_u64(), marrow.EXPLOSION_TARGETS_PAGE_MAX) {
+            out.push([number_in(page, i * 12), number_in(page, i * 12 + 4), number_in(page, i * 12 + 8)])
+        }
+    }
+}
+
+/// Which of them, by their number, it leaves alone.
+pub fn spare_blocks(numbers: [u32]) needs { marrow.WorldWrite } { if numbers.len() > 0 { let _ = marrow.WorldWrite.explosion_remove(marrow.EXPLOSION_TARGET_BLOCKS, numbers) } }
+
+/// What the areas hear when a block of ours is gone without a player breaking it by hand.
+pub fn broken_event(dim: i32, at: [i64; 3], name: str, by: u32) -> Event {
+    Event { hook: 0, dim: dim, x: at[0].to_i32(), y: at[1].to_i32(), z: at[2].to_i32(), player_id: by, face: 0, flags: 0,
+        block_hash: content.canonical_parse_hash(name), item_hash: 0, block_state_id: 0 }
+}
+
+/// Adds to the speed of a body, in blocks each tick.
+pub fn push(b: Body, add: [f64; 3]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if add[0] == 0.0 && add[1] == 0.0 && add[2] == 0.0 { return }
+    if b.player != 0 { let _ = marrow.WorldWrite.act(b.player, marrow.Act.nudge([(add[0] * 20.0).to_f32(), (add[1] * 20.0).to_f32(), (add[2] * 20.0).to_f32()], 1.0, false)) }
+    else { let _ = marrow.WorldWrite.entity_set_velocity(ai.EntityId { bits: b.id }, (b.speed[0] + add[0]).to_f32(), (b.speed[1] + add[1]).to_f32(), (b.speed[2] + add[2]).to_f32()) }
+}
+
+pub fn player_body(player_id: u32) -> u64 { marrow.player_entity(player_id).bits }
+
+/// How high its eyes are above its feet, as it is now: smaller for the young.
+pub fn Body.eyes(b: Body) -> f64 needs { marrow.WorldRead } { (marrow.WorldRead.entity_eye_height(ai.EntityId { bits: b.id }) ?? marrow.DEFAULT_PLAYER_EYE_HEIGHT).to_f64() }
+
+/// The first solid thing from `from` along the unit vector `dir`: the place, and which way its face looks.
+pub fn block_ray(dim: i32, from: [f64; 3], dir: [f64; 3], far: f64) -> Option<([f64; 3], [f64; 3])> needs { marrow.WorldRead } {
+    let .Some(h) = marrow.WorldRead.raycast_shapes(dim, marrow.Vec3d { x: from[0], y: from[1], z: from[2] },
+        marrow.Vec3d { x: dir[0], y: dir[1], z: dir[2] }, far.to_f32(), marrow.RAYCAST_COLLISION) else { return .None }
+    let face: [f64; 3] = match h.face {
+        0 => [0.0, -1.0, 0.0], 1 => [0.0, 1.0, 0.0], 2 => [0.0, 0.0, -1.0], 3 => [0.0, 0.0, 1.0], 4 => [-1.0, 0.0, 0.0], _ => [1.0, 0.0, 0.0],
+    }
+    .Some(([h.hit_pos.x, h.hit_pos.y, h.hit_pos.z], face))
+}
+
+pub fn hurt(target: u64, damage: str, amount: f32, by_player: u32) needs { marrow.WorldWrite } {
+    let _ = marrow.WorldWrite.apply_damage(ai.EntityId { bits: target }, marrow.damage_type_hash(damage), amount, marrow.player_entity(by_player))
+}
+
+/// Sets a body alight for this many ticks.
+pub fn set_fire(target: u64, ticks: i32) needs { marrow.WorldWrite } { let _ = marrow.WorldWrite.entity_set_fire(ai.EntityId { bits: target }, ticks) }
+
+/// The volume slider in the player's options that a sound obeys.
+@derive(Copy, Eq, bind.Pack)
+pub enum Slider { Blocks, Hostile, Neutral, Players, Ambient, Records, Master }
+
+fn Slider.source(s: Slider) -> u8 {
+    match s {
+        .Blocks => marrow.SOUND_SOURCE_BLOCKS, .Hostile => marrow.SOUND_SOURCE_HOSTILE, .Neutral => marrow.SOUND_SOURCE_NEUTRAL, .Players => marrow.SOUND_SOURCE_PLAYERS,
+        .Ambient => marrow.SOUND_SOURCE_AMBIENT, .Records => marrow.SOUND_SOURCE_RECORDS, .Master => marrow.SOUND_SOURCE_MASTER,
+    }
+}
+
+/// Heard by everyone near `at`.
+pub fn sound(name: u64, dim: i32, at: [f64; 3], volume: f32, pitch: f32, slider: Slider = .Players) needs { marrow.WorldWrite } {
+    let flags = marrow.encode_client_sound_flags(slider.source(), false) ?? 0
+    marrow.WorldWrite.play_sound(name, 0, dim, marrow.Vec3d { x: at[0], y: at[1], z: at[2] }, volume, pitch, flags)
+}
+
+/// Heard by this player alone, at their own ears wherever they go. The game sends at most 128 of these a tick to all players together.
+pub fn sound_to(player: u32, name: str, volume: f32, pitch: f32, slider: Slider = .Players) needs { marrow.WorldWrite } {
+    let flags = marrow.encode_client_sound_flags(slider.source(), true) ?? 0
+    let _ = marrow.WorldWrite.play_sound_to_player(player, hash_of(name), marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }, volume, pitch, flags)
+}
+
+// What a gun carries is one number in a component entry of our own; the rest of the item stays as it was.
+const KEY_GUN: str = "indcomplex:gun"
+// What the bar on the icon reads, see the items in mod/lib.blood.
+const KEY_ROUNDS: str = "indcomplex:rounds"
+const KEY_ROOM: str = "indcomplex:room"
+
+pub fn gun_word(meta_id: u32) -> u32 needs { marrow.WorldRead } { (item_word(meta_id, KEY_GUN) ?? 0).to_u32() }
+/// All that is written on a gun: its word, and out of that the rounds in the magazine and its size for the bar on the icon.
+pub fn gun_words(word: i32) -> Vec<(str, i32)> { [(KEY_GUN, word), (KEY_ROUNDS, word & 511), (KEY_ROOM, word >> 20 & 511)] }
+
+pub fn set_gun_word(player_id: u32, slot: u16, st: StackInfo, word: u32) -> bool needs { marrow.WorldWrite } { set_item_words(player_id, slot, st, gun_words(word.to_i32())) }
+
+// ---- the client's side ----
+
+pub fn my_slot() -> u16 needs { marrow.WorldRead } { marrow.WorldRead.player_selected_slot(0).to_u16() }
+pub fn my_dim() -> i32 needs { marrow.WorldRead } { marrow.WorldRead.player_dim(0) }
+pub fn my_eyes() -> [f64; 3] needs { marrow.WorldRead } {
+    let .Some((p, _yaw, _pitch)) = marrow.WorldRead.player_pose(0) else { return [0.0; 3] }
+    [p.x, p.y + (marrow.WorldRead.player_eye_height(0) ?? marrow.DEFAULT_PLAYER_EYE_HEIGHT).to_f64(), p.z]
+}
+pub fn my_creative() -> bool needs { marrow.WorldRead } {
+    match marrow.WorldRead.player_vitals(0) { .Some(v) => v.game_mode == 1, .None => false }
+}
+
+/// The attack button, the use button and the reload key, as the player really holds them.
+@derive(Copy, Eq)
+pub struct GunKeys { pub fire: bool = false, pub aim: bool = false, pub reload: bool = false }
+
+pub fn gun_keys() -> GunKeys needs { marrow.Input } {
+    GunKeys { fire: marrow.Input.action_raw_down(marrow.ACTION_ATTACK), aim: marrow.Input.action_raw_down(marrow.ACTION_USE), reload: key_held("indcomplex:reload") }
+}
+
+/// What `on_input` is asked about. Letting go is never part of it: a release kept from the game leaves its button down.
+/// `key` is -1 when it is no key that went down, `wheel` how far the wheel was turned.
+@derive(Copy)
+pub struct Press { pub attack: bool = false, pub use: bool = false, pub key: i32 = -1, pub wheel: f32 = 0.0, pub again: bool = false }
+
+pub fn press() -> Press needs { marrow.Input } {
+    let .Some(e) = marrow.Input.raw_event() else { return Press {} }
+    if e.kind == marrow.RAW_INPUT_SCROLL { return Press { wheel: f32.from_bits((e.native_code.to_i64() & 0xFFFF_FFFF).to_u32()) } }
+    // A key held down comes again and again, and each time the game takes it for down.
+    if e.action == marrow.RAW_INPUT_ACTION_RELEASE { return Press {} }
+    if e.kind == marrow.RAW_INPUT_MOUSE_BTN { Press { attack: e.code == 0, use: e.code == 1 } } else if e.kind == marrow.RAW_INPUT_KEY { Press { key: e.code, again: e.action == marrow.RAW_INPUT_ACTION_REPEAT } } else { Press {} }
+}
+
+/// Whether the local player looks at a block of ours from close by.
+pub fn looks_at_our_block() -> bool needs { marrow.WorldRead } {
+    let .Some(v) = marrow.WorldRead.player_vitals(0) else { return false }
+    if v.target_kind != marrow.TARGET_BLOCK { return false }
+    let name: [u8; 96] = [0; 96]
+    let n = marrow.WorldRead.block_state_name(marrow.WorldRead.get_block(marrow.WorldRead.player_dim(0), v.target_bx, v.target_by, v.target_bz), mut name)
+    n > 11 && std.bytes.eq(name[0..11], "indcomplex:")
+}
+
+/// Turns the player's view by this much, on top of what the mouse does.
+pub fn turn_view(yaw: f32, pitch: f32) needs { marrow.InputWrite } { marrow.InputWrite.turn_view(yaw, pitch) }
+
+/// Makes everything look `zoom` times as near; 1 is the player's own view.
+pub fn zoom(times: f32) needs { marrow.Gpu } {
+    marrow.Gpu.set_fov(if times <= 1.001 { 1.0 } else { marrow.fov_scale_for_tangent(marrow.Gpu.camera_state().fov_deg, 1.0 / times) })
+}
+
+/// `flat` is how much smaller the world is drawn than the game's own hand.
+@derive(Copy)
+pub struct Lens { pub eye: [f64; 3], pub yaw: f32, pub pitch: f32, pub part: f32, pub first_person: bool, pub flat: f32, pub half: f32 }
+
+fn half_tan(deg: f32) -> f32 { std.f32.tan(deg * 0.008726646) }
+
+/// The camera, while the world looks `times` as near.
+pub fn lens(times: f32) -> Lens needs { marrow.Gpu } {
+    let c = marrow.Gpu.camera_pose()
+    let s = marrow.Gpu.camera_state()
+    let hand = half_tan(if s.hud_fov_deg > 1.0 { s.hud_fov_deg } else { 70.0 })
+    Lens { eye: [c.x, c.y, c.z], yaw: c.yaw, pitch: c.pitch, part: c.partial_tick, first_person: s.camera_type == marrow.CAMERA_TYPE_FIRST_PERSON,
+        flat: half_tan(s.fov_deg) / times / hand, half: half_tan(s.fov_deg) / times }
+}
+
+/// Component data that only makes a stack look different on this client.
+pub fn look_meta(key: str, payload: [u8]) -> u32 needs { marrow.Ui } {
+    let p = component.ComponentPatch.new()
+    p.set_key(key, payload)
+    let meta = marrow.Ui.component_intern_client(component.encode_patch(p).view_of())
+    if meta == marrow.META_ID_INVALID { 0 } else { meta }
+}
+
+/// An item model in the world, lit by what is around it. No display settings of the model apply.
+pub fn item_at(item: u64, meta: u32, at: [f64; 3], turn: [f32; 4], scale: [f32; 3]) -> marrow.WorldItemInstance {
+    marrow.WorldItemInstance { item_hash: item, meta_id: meta, display_ctx: marrow.ITEM_DISPLAY_NONE, space: marrow.WORLD_ITEM_SPACE_WORLD, block_light: 0, sky_light: 0,
+        pos: at, quat: turn, scale: scale, flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT, pad: 0 }
+}
+pub fn draw_items(items: [marrow.WorldItemInstance]) needs { marrow.Gpu } { if items.len() > 0 { let _ = marrow.Gpu.world_item_draw(items) } }
+pub fn hide_cross(hidden: bool) needs { marrow.Ui } { let _ = marrow.Ui.set_hud_suppress(if hidden { marrow.HUD_SUPPRESS_CROSSHAIR } else { 0 }) }
+
+pub fn hide_hand(hidden: bool) needs { marrow.Gpu } { let _ = marrow.Gpu.set_hand_hidden(hidden) }
+
+pub fn clock_ns() -> u64 needs { marrow.Core } { marrow.Core.monotonic_ns() }
+
+/// A glowing streak between two places seen from `eye`; colors are 0xRRGGBBAA.
+pub fn streak(eye: [f64; 3], from: [f64; 3], to: [f64; 3], width: f32, tail: u32, head: u32) -> marrow.BeamSegment {
+    marrow.BeamSegment {
+        rel_start: [(from[0] - eye[0]).to_f32(), (from[1] - eye[1]).to_f32(), (from[2] - eye[2]).to_f32()],
+        width: width,
+        rel_end: [(to[0] - eye[0]).to_f32(), (to[1] - eye[1]).to_f32(), (to[2] - eye[2]).to_f32()],
+        glow_or_dash: 2.5,
+        rgba_start: marrow.pack_rgba_le(tail), rgba_end: marrow.pack_rgba_le(head),
+        uv_flags: [marrow.BEAM_WORLD_WIDTH | marrow.BEAM_ADDITIVE_HDR, 0, 0, 0],
+    }
+}
+/// A thin line between two places seen from `eye`, two pixels wide; the color is 0xRRGGBBAA.
+pub fn line(eye: [f64; 3], from: [f64; 3], to: [f64; 3], rgba: u32) -> marrow.BeamSegment {
+    marrow.BeamSegment { width: 2.0, glow_or_dash: 0.0, uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0, 0, 0], ..streak(eye, from, to, 2.0, rgba, rgba) }
+}
+pub fn draw_lines(s: [marrow.BeamSegment]) needs { marrow.Gpu } { if s.len() > 0 { marrow.Gpu.line_draw(s, false) } }
+
+pub fn draw_streaks(s: [marrow.BeamSegment]) needs { marrow.Gpu } { if s.len() > 0 { marrow.Gpu.beam_draw(s, true) } }
+
+/// `soft` is the picture of a puff of smoke, `glow` of fire (see `glow_pixels`); chips (`.Cutout`) are plain little squares. Smoke goes first, so
+/// that fire shines through it.
+pub fn draw_sparks(pool: particle.ParticlePool, eye: [f64; 3], soft: u32, glow: u32, mut buf: [u8]) needs { marrow.Gpu } {
+    if pool.alive_count == 0 { return }
+    // Chips cover what is behind them too, so that they can fade.
+    for (kind, blend, picture) in [(particle.BLEND_ALPHA, particle.BLEND_ALPHA, soft), (particle.BLEND_CUTOUT, particle.BLEND_ALPHA, 0u32), (particle.BLEND_ADDITIVE, particle.BLEND_ADDITIVE, glow)] {
+        let n = particle.pack_instances(pool, eye[0], eye[1], eye[2], kind, mut buf)
+        if n > 0 { let _ = marrow.Gpu.particles_draw_textured(blend, picture, buf[0..n.to_u64() * particle.PARTICLE_INSTANCE_BYTES]) }
+    }
+}
+/// The same picture for light that is added: the game adds the color as it is and never asks for alpha, so what alpha
+/// hides has to be black.
+pub fn glow_pixels(pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(pixels.len())
+    for i in 0..pixels.len() { out.push(if i % 4 == 3 { pixels[i] } else { (pixels[i].to_u32() * pixels[i - i % 4 + 3].to_u32() / 255).to_u8() }) }
+    out
+}
+pub fn soft_picture(wide: u32, high: u32, pixels: [u8]) -> u32 needs { marrow.Gpu } { marrow.Gpu.texture_upload_rgba8(wide, high, pixels, marrow.TEX_FLAG_LINEAR) }
+
+pub fn glyph_big(text: str, x: f32, y: f32, scale: f32, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.glyph_run("", text, x, y, 0, scale, rgba, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+}
+
+// ---- blocks around what flies by itself ----
+
+/// How many chunks around a place are loaded on every side, at most `most`.
+pub fn loaded_ring(dim: i32, x: f64, z: f64, most: i32) -> i32 needs { marrow.WorldRead } {
+    let cx = std.f64.floor(x / 16.0).to_i32()
+    let cz = std.f64.floor(z / 16.0).to_i32()
+    let n = 0
+    while n < most {
+        let k = n + 1
+        for c in [(cx + k, cz), (cx - k, cz), (cx, cz + k), (cx, cz - k)] { if !marrow.WorldRead.is_loaded(dim, c.0, c.1) { return n } }
+        n = k
+    }
+    n
+}
+
+/// Draws an outline through walls around these bodies, for this client alone; none ends it.
+pub fn light_up(bodies: [u64]) needs { marrow.Gpu } {
+    let ids: Vec<ai.EntityId> = []
+    for b in bodies { ids.push(ai.EntityId { bits: b }) }
+    let _ = marrow.Gpu.set_entity_glow_overrides(ids[0..ids.len()])
+}
+
+/// What the game calls a body.
+pub fn body_name(id: u64) -> str needs { marrow.WorldRead } {
+    let raw: [u8; 512] = [0u8; 512]
+    let n = marrow.WorldRead.entity_display_name(ai.EntityId { bits: id }, mut raw)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(raw[0..std.num.min(n.to_u64(), 512)].to_vec()) }
+}
+
+/// What the game is about to say of the player who dies right now.
+pub fn death_text() -> str needs { marrow.WorldRead } {
+    let raw: [u8; 1024] = [0u8; 1024]
+    let n = marrow.WorldRead.death_event_text(marrow.DEATH_TEXT_PLAIN, mut raw)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(raw[0..std.num.min(n.to_u64(), 1024)].to_vec()) }
+}
+
+/// A stack of one with a number of ours on it.
+pub fn item_with_word(item: u64, key: str, word: i32) -> StackInfo needs { marrow.WorldWrite } { item_with_words(item, [(key.clone(), word)]) }
+
+/// A stack of one with numbers of ours on it.
+pub fn item_with_words(item: u64, words: [(str, i32)]) -> StackInfo needs { marrow.WorldWrite } { with_words(StackInfo { bits: item, count: 1, meta: 0 }, words) }
+
+/// The same stack with these numbers written on it as well.
+pub fn with_words(st: StackInfo, words: [(str, i32)]) -> StackInfo needs { marrow.WorldWrite } {
+    let meta = marrow.WorldWrite.component_merge(st.meta, component.encode_patch(patch_of(words)).view_of())
+    if meta == marrow.META_ID_INVALID { st } else { StackInfo { meta: meta, ..st } }
+}
+
+/// The keys of someone who flies a drone.
+pub struct FlyKeys { pub moves: u8, pub act: bool, pub leave: bool, pub chase: bool }
+
+pub fn fly_keys() -> FlyKeys needs { marrow.Input } {
+    let moves: u8 = 0
+    let bit: u8 = 1
+    for a in [marrow.ACTION_FORWARD, marrow.ACTION_BACK, marrow.ACTION_LEFT, marrow.ACTION_RIGHT, marrow.ACTION_JUMP, marrow.ACTION_SNEAK] {
+        if marrow.Input.action_raw_down(a) { moves |= bit }
+        bit <<= 1
+    }
+    FlyKeys { moves: moves, act: marrow.Input.action_raw_down(marrow.ACTION_ATTACK), leave: key_held("indcomplex:drone_exit"), chase: key_held("indcomplex:drone_view") }
+}
+
+/// Looks from somewhere else than the player's eyes, until `camera_free`.
+pub fn set_camera(at: [f64; 3], yaw: f32, pitch: f32) needs { marrow.Gpu } { marrow.Gpu.set_camera(true, at[0], at[1], at[2], yaw, pitch) }
+
+/// Sees so many degrees from top to bottom, whatever the player has set.
+pub fn see_wide(degrees: f32) needs { marrow.Gpu } {
+    let own = marrow.Gpu.camera_state().fov_deg
+    if own > 1.0 { marrow.Gpu.set_fov(degrees / own) }
+}
+
+/// Widens or narrows the view by plain division, never below `least` degrees; `least` may be above what the player has set.
+pub fn widen(times: f32, least: f32) needs { marrow.Gpu } {
+    let own = marrow.Gpu.camera_state().fov_deg
+    if own > 1.0 { marrow.Gpu.set_fov(std.num.max(own / times, least) / own) }
+}
+
+/// The mouse turns the view this much slower than the player has set; 1 is as set.
+pub fn turn_slower(times: f32) needs { marrow.Gpu } { let _ = marrow.Gpu.set_look_sensitivity_scale(1.0 / times) }
+
+/// A living thing, not a player and not sneaking, that stands on a block of ours now.
+pub struct Step { pub state: u32, pub body: Body }
+
+pub fn stepped() -> Option<Step> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let e = marrow.WorldWrite.block_event()?
+    if e.kind != marrow.BEV_STEP_ON || e.flags & marrow.BEV_FLAG_LIVING == 0 || e.flags & (marrow.BEV_FLAG_PLAYER | marrow.BEV_FLAG_SNEAKING) != 0 { return .None }
+    .Some(Step { state: e.state, body: body(e.entity_id)? })
+}
+
+/// Adds to the speed of the player at this client, in blocks each tick.
+pub fn push_me(x: f64, z: f64) needs { marrow.InputWrite } { let _ = marrow.InputWrite.local_player_set_velocity(x.to_f32(), 0.0, z.to_f32(), marrow.LOCAL_VEL_ADD) }
+
+pub fn comparator(dim: i32, x: i32, y: i32, z: i32, level: u8) needs { marrow.WorldWrite } { marrow.WorldWrite.comparator_set(dim, x, y, z, level) }
+
+/// One particle that only the player at this client sees; `item` for the kind that is made of one.
+pub fn my_puff(particle: u64, at: [f64; 3], speed: [f64; 3], item: u64) needs { marrow.Gpu } {
+    let _ = marrow.Gpu.spawn_client_particle(particle, marrow.Vec3d { x: at[0], y: at[1], z: at[2] }, marrow.Vec3d { x: speed[0], y: speed[1], z: speed[2] }, item, if item != 0 { marrow.PARTICLE_FLAG_ITEM } else { 0 })
+}
+
+/// A dot of dust in a colour, which only the player at this client sees, from however far.
+pub fn my_dust(at: [f64; 3], rgba: u32) needs { marrow.Gpu } {
+    let _ = marrow.Gpu.spawn_client_particle(content.canonical_parse_hash("minecraft:dust"), marrow.Vec3d { x: at[0], y: at[1], z: at[2] }, marrow.Vec3d { x: 0.0, y: 0.0, z: 0.0 }, rgba.to_u64(),
+        marrow.PARTICLE_FLAG_TINT | marrow.PARTICLE_FLAG_OVERRIDE_LIMITER | marrow.PARTICLE_FLAG_ALWAYS_SHOW)
+}
+
+pub enum VoiceStep { Start, Keep, Stop }
+
+/// A sound that goes on until it is stopped, heard at this client alone. False when there is no such voice to keep.
+pub fn my_voice(sound: u64, number: u64, at: [f64; 3], volume: f32, step: VoiceStep, slider: Slider) -> bool needs { marrow.Ui } {
+    let flags = match step { .Start => wire.SOUND_LOOP, .Keep => wire.SOUND_UPDATE, .Stop => wire.SOUND_STOP }
+    marrow.Ui.play_client_sound_voice(sound, number, slider.source(), volume, 1.0, flags, marrow.Vec3d { x: at[0], y: at[1], z: at[2] })
+}

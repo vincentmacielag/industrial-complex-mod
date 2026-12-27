@@ -1,0 +1,220 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Car dealers: six cars on display round a salesman. A click names the price and a second one buys, sneaking and
+// clicking changes the paint, and the car waits at the delivery bay outside. The salesman sells the same cars.
+
+const SALESMAN: str = "car_salesman"
+/// Where a display car stands from the salesman, all facing south: the original has one floor plan for every nation.
+struct Shown { x: i32, z: i32, kind: str, paint: u8 }
+const SHOWN: [Shown; 6] = [
+    Shown { x: -12, z: 3, kind: "car_hatchback", paint: 2 },
+    Shown { x: -6, z: 3, kind: "car_sedan", paint: 0 },
+    Shown { x: 6, z: 3, kind: "car_pickup", paint: 5 },
+    Shown { x: 12, z: 3, kind: "car_van", paint: 4 },
+    Shown { x: -11, z: 12, kind: "car_sports", paint: 3 },
+    Shown { x: 11, z: 12, kind: "car_sedan", paint: 1 },
+]
+const BAY_Z: f64 = 12.0
+const PAINTS: u8 = 8
+const PAINT_NAMES: [str; 8] = ["Ember Red", "Ocean Blue", "Forest Green", "Sun Yellow", "Pearl White", "Graphite", "Silver", "Burnt Orange"]
+/// So near to a player a showroom has its cars.
+const SHOWROOM_NEAR: f64 = 96.0
+const DEALER_REACH: f64 = 45.0
+const ASK_TICKS: u64 = 200
+const KIND_DEALER: u32 = 1
+const DO_BUY_CAR: u32 = 10
+const DO_SELL_CAR: u32 = 11
+
+/// A player who was told the price of a car and may click again to buy it.
+struct Asked { player: u32, uid: u32, until: u64 }
+
+/// Fills the showrooms players come near to.
+fn car_dealers_tick(mut g: Game, c: Crowd) needs { marrow.WorldRead } {
+    if g.clock % 20 != 7 { return }
+    if !g.garage.dealers_known {
+        g.garage.dealers_known = true
+        for row in 0..g.folk.people.t.towns.rows.len() { if g.folk.people.t.towns.rows[row].role == SALESMAN { g.garage.dealers.push(row) } }
+    }
+    let clock = g.clock
+    g.garage.asked.retain { a => a.until >= clock }
+    for row in g.garage.dealers {
+        let at = g.folk.people.t.towns.rows[row].at
+        let near = false
+        for k in 0..c.count { if c.dims[k] == at.dim && ic_core.hypot((c.xs[k] - at.x.to_i64()).to_f64(), (c.zs[k] - at.z.to_i64()).to_f64()) < SHOWROOM_NEAR { near = true } }
+        if near { g.garage.fill_showroom(at) }
+    }
+}
+
+fn Garage.fill_showroom(mut g: Garage, at: ic_people.Block) {
+    for s in SHOWN {
+        let (x, y, z) = ((at.x + s.x).to_f64() + 0.5, at.y.to_f64(), (at.z + s.z).to_f64() + 0.5)
+        let there = false
+        for i in 0..g.m.len() { if g.m.v[i].extra.display && g.m.v[i].dim == at.dim && ic_core.hypot(g.m.v[i].x - x, g.m.v[i].z - z) < 2.0 { there = true } }
+        if there { continue }
+        let p = g.profile_of(s.kind)
+        let i = g.add(p, at.dim, x, y, z, 0.0)
+        g.m.v[i].extra.display = true
+        g.m.v[i].look = s.paint
+    }
+}
+
+fn paint_name(m: ic_move.Move, i: u64) -> str { PAINT_NAMES[(m.v[i].look % PAINTS).to_u64()].clone() }
+
+/// True when the click was on a car on display.
+fn Game.dealer_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.garage.stand_of(ev.entity) else { return false }
+    if !g.garage.m.v[i].extra.display || !g.garage.is_car(i) { return false }
+    if ev.flags & OFF_HAND_USE != 0 { return true }
+    let .Some(r) = ic_host.rider(ev.player_id) else { return true }
+    let price = g.garage.car_price(i)
+    if price <= 0 {
+        ic_host.say_bar(r.id, "Not for sale.")
+        return true
+    }
+    let label = ic_move.car_kind_label(g.garage.m, i)
+    let (uid, clock) = (g.garage.m.v[i].uid, g.clock)
+    let told = g.garage.asked.any({ a => a.player == r.id && a.uid == uid && a.until >= clock })
+    g.garage.asked.retain { a => a.player != r.id }
+    if ev.flags & SNEAKING_USE != 0 {
+        g.garage.m.v[i].look = (g.garage.m.v[i].look + 1) % PAINTS
+        g.garage.sound(i, "minecraft:item.brush.brushing.generic", 1.0, 1.2)
+        ic_host.say_bar(r.id, "$label paint: ${paint_name(g.garage.m, i)}  (${ic_core.money(price)})")
+        return true
+    }
+    if !told {
+        g.garage.asked.push(Asked { player: r.id, uid: uid, until: clock + ASK_TICKS })
+        ic_host.say_bar(r.id, "$label, ${paint_name(g.garage.m, i)}: ${ic_core.money(price)}. Right-click again to buy. Sneak + click changes the colour.")
+        return true
+    }
+    let (sold, line) = g.buy_shown(r, i)
+    if sold { let _ = ic_host.tell(r.id, line) } else { ic_host.say_bar(r.id, line) }
+    true
+}
+
+/// The player pays for one like display car `i`, which waits outside; whether it was sold, and what to tell them.
+fn Game.buy_shown(mut g: Game, r: ic_host.Rider, i: u64) -> (bool, str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let price = g.garage.car_price(i)
+    let (profile, dim, look) = (g.garage.m.v[i].profile, g.garage.m.v[i].dim, g.garage.m.v[i].look)
+    let label = ic_move.car_kind_label(g.garage.m, i)
+    let bay: Option<(f64, f64, f64)> = .None
+    let best = DEALER_REACH
+    for row in g.garage.dealers {
+        let at = g.folk.people.t.towns.rows[row].at
+        let (x, z) = (at.x.to_f64() + 0.5, at.z.to_f64() + 0.5 + BAY_Z)
+        let d = ic_core.hypot(x - g.garage.m.v[i].x, z - g.garage.m.v[i].z)
+        if at.dim != dim || d >= best { continue }
+        best = d
+        bay = .Some((x, at.y.to_f64(), z))
+    }
+    let .Some((x, y, z)) = g.garage.free_bay(i, bay) else { return (false, "No free place to hand over the car. Clear the front of the showroom.") }
+    if !g.trade.market.charge(r.key, price, "Car: $label", g.trade.market.now / DAY) { return (false, "You can't afford ${ic_core.money(price)}.") }
+    let k = g.garage.add(profile, dim, x, y, z, g.garage.m.v[i].yaw)
+    g.garage.m.v[k].look = look
+    ic_move.car_set_owner(mut g.garage.m, k, r.key)
+    g.garage.sound(i, "indcomplex:cash_register", 1.0, 1.0)
+    (true, "Sold! Your ${paint_name(g.garage.m, k)} $label is waiting outside. Resale: 50% (/mycar sell near a dealer).")
+}
+
+/// The delivery bay, or else a free place in front of the car, under open sky if there is one.
+fn Garage.free_bay(mut g: Garage, i: u64, bay: Option<(f64, f64, f64)>) -> Option<(f64, f64, f64)> needs { marrow.WorldRead } {
+    if bay is .Some((x, y, z)) { if g.fits(i, x, y, z, 0.35, 0.35) { return bay } }
+    let (sin, cos) = ic_core.sin_cos(g.m.v[i].yaw * g.m.t.rules.deg_to_rad)
+    for open in [true, false] {
+        for step in 4..14 {
+            for side in [0.0f64, 3.5, -3.5, 7.0, -7.0, 10.5, -10.5] {
+                let k = step.to_f64() * 2.0
+                let (x, z) = (g.m.v[i].x - sin * k + cos * side, g.m.v[i].z + cos * k + sin * side)
+                for up in 0..5 {
+                    let y = std.f64.floor(g.m.v[i].y) + 2.0 - up.to_f64()
+                    if g.fits(i, x, y - 1.0, z, 0.75, 2.15) { continue }
+                    if open && ic_host.cover_top(g.m.v[i].dim, x, z) is .Some(top) { if top > y + 2.0 { break } }
+                    if g.fits(i, x, y, z, 0.75, 2.15) { return .Some((x, y, z)) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether one like vehicle `i` has room there, with some to spare at its sides and ends.
+fn Garage.fits(mut g: Garage, i: u64, x: f64, y: f64, z: f64, sides: f64, ends: f64) -> bool needs { marrow.WorldRead } {
+    let (p, dim) = (g.m.v[i].profile.to_u64(), g.m.v[i].dim)
+    let body = ic_move.body_at(x, y, z, g.m.t.width[p], g.m.t.height[p])
+    body.lo[0] -= sides
+    body.hi[0] += sides
+    body.lo[2] -= ends
+    body.hi[2] += ends
+    body.lo[1] += 0.05
+    body.hi[1] -= 0.05
+    if !g.terrain.look(dim, body) { return false }
+    for j in 0..g.m.len() { if g.m.v[j].dim == dim { g.terrain.near.push(g.m.body(j)) } }
+    !g.terrain.blocked(body)
+}
+
+// ---- the salesman ----
+
+/// True when the click was on a car salesman, whose page then opens.
+fn Game.salesman_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (x, y, z) = ic_host.entity_place(ev.entity, ev.x, ev.y, ev.z)
+    let .Some(id) = who_at(g.folk, ev.dim, x, y, z) else { return false }
+    let sells = false
+    for i in 0..g.folk.people.ids.len() { if g.folk.people.ids[i] == id.to_i64() { sells = g.folk.people.role_of(i) == SALESMAN } }
+    if !sells { return false }
+    ev.flags & OFF_HAND_USE != 0 || car_counter(mut g, ev.player_id)
+}
+
+/// Opens the page of the dealer the player stands at; false when none is near. For whoever hears the click on the salesman.
+pub fn car_counter(mut g: Game, player: u32) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(r) = ic_host.rider(player) else { return false }
+    let best = DEALER_REACH
+    let v: Option<View> = .None
+    for row in 0..g.folk.people.t.towns.rows.len() {
+        if g.folk.people.t.towns.rows[row].role != SALESMAN { continue }
+        let at = g.folk.people.t.towns.rows[row].at
+        let d = ic_core.hypot(at.x.to_f64() + 0.5 - r.x, at.z.to_f64() + 0.5 - r.z)
+        if at.dim != r.dim || d >= best { continue }
+        best = d
+        v = .Some(View { area: .Move, kind: KIND_DEALER, id: row.to_i64(), dim: at.dim, x: at.x, y: at.y, z: at.z })
+    }
+    let .Some(view) = v else { return false }
+    g.open(player, view)
+}
+
+/// The cars on his floor, the cheapest first.
+fn Garage.on_floor(g: Garage, v: View) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..g.m.len() {
+        if !g.m.v[i].extra.display || !g.is_car(i) || g.m.v[i].dim != v.dim || g.car_price(i) <= 0 { continue }
+        if ic_core.hypot(g.m.v[i].x - v.x.to_f64(), g.m.v[i].z - v.z.to_f64()) > 40.0 { continue }
+        let at = out.len()
+        out.push(i)
+        while at > 0 && g.car_price(out[at - 1]) > g.car_price(i) {
+            out[at] = out[at - 1]
+            at -= 1
+        }
+        out[at] = i
+    }
+    out
+}
+
+fn dealer_page(g: Game, v: View) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Car salesman")
+    p.text("Welcome! Pick a model and I'll have it brought round to the delivery bay out front. Or click a car twice yourself (sneak + click changes the paint).", .Plain)
+    p.heading("Buy a car")
+    let cars = g.garage.on_floor(v)
+    if cars.len() == 0 { p.text("No cars on the floor right now. Come back later.", .Muted) }
+    for i in cars { p.button(DO_BUY_CAR, g.garage.m.v[i].uid.to_i64(), 0, "${ic_move.car_kind_label(g.garage.m, i)}, ${paint_name(g.garage.m, i)}  ${ic_core.money(g.garage.car_price(i))}") }
+    p.heading("Sell my car")
+    p.button(DO_SELL_CAR, 0, 0, "Sell the car parked here")
+    p
+}
+
+fn move_act(mut g: Game, player: u32, v: View, act: ic_ui.Action) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind != KIND_DEALER { return "" }
+    let .Some(r) = ic_host.rider(player) else { return "" }
+    if act.verb == DO_SELL_CAR { return g.sell_car(r) }
+    if act.verb != DO_BUY_CAR { return "" }
+    // Only what stands on this floor: the number comes from the player's computer.
+    for i in g.garage.on_floor(v) { if g.garage.m.v[i].uid.to_i64() == act.a { return g.buy_shown(r, i).1 } }
+    "Sorry, that one just went."
+}

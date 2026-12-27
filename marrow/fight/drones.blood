@@ -1,0 +1,422 @@
+namespace ic_fight
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Drones: a quadcopter that hovers, an FPV that explodes on impact and a plane that never stops.
+
+@derive(Copy, Eq, bind.Pack)
+pub enum DroneKind { Quad, Fpv, Uav }
+
+@derive(Copy)
+pub struct DroneSpec {
+    pub width: f32
+    pub height: f32
+    pub top_speed: f32
+    pub climb: f32
+    pub range: i32
+    pub battery_ticks: i32
+    pub health: f32
+}
+
+pub fn DroneKind.spec(kind: DroneKind) -> DroneSpec {
+    match kind {
+        .Quad => DroneSpec { width: 0.6, height: 0.28, top_speed: 12.0,
+            climb: 4.5, range: 160, battery_ticks: 7200, health: 8.0 },
+        .Fpv => DroneSpec { width: 0.32, height: 0.16, top_speed: 25.0,
+            climb: 10.0, range: 120, battery_ticks: 3000, health: 3.0 },
+        .Uav => DroneSpec { width: 1.3, height: 0.34, top_speed: 35.0,
+            climb: 0.0, range: 300, battery_ticks: 12000, health: 10.0 },
+    }
+}
+
+pub fn DroneKind.item(kind: DroneKind) -> str {
+    match kind { .Quad => "recon_quadcopter", .Fpv => "fpv_strike_drone", .Uav => "recon_uav" }
+}
+
+pub fn DroneKind.title(kind: DroneKind) -> str {
+    match kind { .Quad => "RECON QUAD", .Fpv => "FPV STRIKE", .Uav => "RECON UAV" }
+}
+
+// Keys and look of the pilot; checked and clamped by `Drone.steer`.
+@derive(Copy, bind.Pack)
+pub struct DroneInput {
+    pub forward: f32
+    pub strafe: f32
+    pub up: f32
+    pub yaw: f32
+    pub pitch: f32
+    pub action: bool
+}
+
+@derive(Copy, Eq)
+pub enum DroneEvent { Flying, SignalLost, BatteryEmpty, Landed, Detonated, Crashed }
+
+@derive(Copy, bind.Pack)
+pub struct Drone {
+    pub id: u64
+    pub kind: DroneKind
+    pub dim: i32
+    pub owner: u64
+    pub pilot: u64
+    pub pos: Vec3
+    pub vel: Vec3
+    pub yaw: f32
+    pub pitch: f32
+    pub roll: f32
+    pub speed: f32
+    pub throttle: f32
+    pub thrust: f32
+    pub battery: f32
+    pub health: f32
+    pub landed: bool
+    pub returning: bool
+    pub range: i32
+    pub home: Vec3
+    priv hold_y: f64
+    priv range_return: bool
+    priv idle_ticks: i32
+    priv input: DroneInput
+    priv input_age: i32
+}
+
+const TO_RADIANS: f64 = 0.017453292519943295
+const TO_DEGREES: f64 = 57.29577951308232
+
+pub fn DroneInput.none() -> DroneInput {
+    DroneInput { forward: 0.0, strafe: 0.0, up: 0.0, yaw: 0.0, pitch: 0.0, action: false }
+}
+
+pub fn Drone.new(id: u64, kind: DroneKind, dim: i32, owner: u64, home: Vec3, at: Vec3, yaw: f32, battery: f32) -> Drone {
+    let spec = kind.spec()
+    Drone {
+        id: id, kind: kind, dim: dim, owner: owner, pilot: 0, pos: at, vel: vec3(0.0, 0.0, 0.0), yaw: yaw, pitch: 0.0,
+        roll: 0.0, speed: if kind == .Uav { 20.0 } else { 0.0 }, throttle: 0.5, thrust: 0.0, battery: battery,
+        health: spec.health, landed: kind != .Uav, returning: false, range: spec.range, home: home, hold_y: at.y,
+        range_return: false, idle_ticks: 0, input: DroneInput.none(), input_age: 100,
+    }
+}
+
+pub fn view_vector(mth: ic_core.MthTable, pitch: f32, yaw: f32) -> Vec3 {
+    let down = pitch * 0.017453292f32
+    let side = -yaw * 0.017453292f32
+    let flat = mth.cos(down)
+    vec3((mth.sin(side) * flat).to_f64(), (-mth.sin(down)).to_f64(), (mth.cos(side) * flat).to_f64())
+}
+
+// Thrown by hand: it flies at once.
+pub fn Drone.launch(mut d: Drone, mth: ic_core.MthTable, pitch: f32) {
+    d.landed = false
+    d.pitch = pitch
+    d.speed = 22.0
+    d.hold_y = d.pos.y
+    d.vel = vec_scale(view_vector(mth, d.pitch, d.yaw), d.speed.to_f64() / 20.0)
+}
+
+pub fn Drone.set_pilot(mut d: Drone, pilot: u64) {
+    d.pilot = pilot
+    d.idle_ticks = 0
+    if pilot != 0 { d.hold_y = d.pos.y }
+}
+
+/// A plane nobody flies circles wider than its range, so it turns back before it leaves it, and it circles as high as
+/// it comes home, not where its pilot took over: that is just above the ground.
+pub fn Drone.stay_near(mut d: Drone, owner_at: Option<Vec3>) {
+    if d.kind != .Uav || d.pilot != 0 || d.landed { return }
+    let home = owner_at ?? d.home
+    if vec_len(vec_sub(d.pos, home)) > d.range.to_f64() * 0.9 { d.range_return = true }
+    d.hold_y = std.num.max(d.hold_y, home.y + 14.0)
+}
+
+pub fn Drone.steer(mut d: Drone, input: DroneInput) {
+    d.input = DroneInput {
+        forward: clamp_f32(input.forward, -1.0, 1.0), strafe: clamp_f32(input.strafe, -1.0, 1.0),
+        up: clamp_f32(input.up, -1.0, 1.0), yaw: input.yaw, pitch: clamp_f32(input.pitch, -90.0, 90.0),
+        action: d.input.action || input.action,
+    }
+    d.input_age = 0
+}
+
+pub fn Drone.box(d: Drone) -> ClipBox {
+    let spec = d.kind.spec()
+    let half = (spec.width / 2.0).to_f64()
+    ClipBox {
+        min_x: d.pos.x - half, min_y: d.pos.y, min_z: d.pos.z - half,
+        max_x: d.pos.x + half, max_y: d.pos.y + spec.height.to_f64(), max_z: d.pos.z + half,
+    }
+}
+
+// Drones never load chunks, so they stay inside the ring that ticks.
+pub fn drone_range(kind: DroneKind, view_chunks: i32, tick_chunks: i32) -> i32 {
+    let ring = std.num.min((view_chunks - 2) * 16, (tick_chunks - 1) * 16)
+    if kind == .Uav { ring -= 48 }
+    std.num.min(kind.spec().range, std.num.max(48, ring))
+}
+
+pub fn wrap_degrees(angle: f32) -> f32 {
+    let turned = angle % 360.0
+    if turned >= 180.0 { turned - 360.0 } else if turned < -180.0 { turned + 360.0 } else { turned }
+}
+
+priv fn approach(from: f32, to: f32, most: f32) -> f32 {
+    from + clamp_f32(wrap_degrees(to - from), -most, most)
+}
+
+@derive(Copy)
+priv struct Bump { flat: bool, vertical: bool, ground: bool }
+
+// `slide(box, step)` is how far the box gets before blocks stop it.
+priv fn Drone.advance(mut d: Drone, slide: (ClipBox, Vec3) -> Vec3) -> Bump {
+    let moved = slide(d.box(), d.vel)
+    if vec_len_sqr(moved) > 1.0e-7 { d.pos = vec_add(d.pos, moved) }
+    let vertical = d.vel.y != moved.y
+    Bump {
+        flat: abs_f64(moved.x - d.vel.x) >= 1.0e-5 || abs_f64(moved.z - d.vel.z) >= 1.0e-5,
+        vertical: vertical, ground: vertical && d.vel.y < 0.0,
+    }
+}
+
+// One server tick. `owner_at` is the owner's position when they are online, `ground(x, z)` the top of the
+// blocks there, `touches(box)` whether something other than the owner, items and drones is inside.
+pub fn Drone.tick(mut d: Drone, mth: ic_core.MthTable, owner_at: Option<Vec3>, range: i32, slide: (ClipBox, Vec3) -> Vec3,
+    ground: (f64, f64) -> f64, touches: (ClipBox) -> bool) -> DroneEvent {
+    let spec = d.kind.spec()
+    let home = owner_at ?? d.home
+    let event = DroneEvent.Flying
+    d.range = range
+    d.input_age += 1
+    let fresh = d.pilot != 0 && d.input_age < 8
+    let away = vec_len(vec_sub(d.pos, home))
+    if d.pilot != 0 && away > range.to_f64() {
+        event = .SignalLost
+        d.set_pilot(0)
+        fresh = false
+        if d.kind == .Uav { d.range_return = true }
+    }
+    if d.range_return && away < range.to_f64() * 0.7 { d.range_return = false }
+    let powered = d.battery > 0.0005
+    let low = powered && d.battery < 0.15
+    d.returning = d.kind == .Uav && (d.range_return || low) && !d.landed
+    if !fresh {
+        d.input.forward = 0.0
+        d.input.strafe = 0.0
+        d.input.up = 0.0
+    }
+    let action = d.input.action
+    d.input.action = false
+    if action && d.kind == .Fpv && d.pilot != 0 { return .Detonated }
+    if !d.landed && powered { d.battery = clamp_f32(d.battery - 1.0 / spec.battery_ticks.to_f32(), 0.0, 1.0) }
+    if !powered && d.pilot != 0 && d.landed {
+        event = .BatteryEmpty
+        d.set_pilot(0)
+    }
+    let flown = if d.kind == .Uav { d.fly_plane(mth, fresh, powered, home, slide, ground) }
+        else { d.fly_quad(mth, spec, fresh, powered, slide, touches) }
+    if flown == .Detonated || flown == .Crashed { return flown }
+    if flown == .Landed { event = .Landed }
+    let thrust: f32 = if d.landed { 0.0 } else if d.kind == .Uav { clamp_f32(d.speed / 35.0, 0.2, 1.0) } else {
+        let share = (vec_len(d.vel) * 20.0 / spec.top_speed.to_f64()).to_f32()
+        clamp_f32(0.3 + share * 0.7 + std.num.max(0.0, d.input.up) * 0.2, 0.3, 1.0)
+    }
+    if !powered && !d.landed { thrust *= 0.15 }
+    if std.f32.abs(thrust - d.thrust) > 0.03 { d.thrust = thrust }
+    event
+}
+
+priv fn Drone.touch_down(mut d: Drone) {
+    d.landed = true
+    d.vel = vec3(0.0, 0.0, 0.0)
+    d.speed = 0.0
+    d.roll = 0.0
+    d.pitch = 0.0
+    d.thrust = 0.0
+    d.set_pilot(0)
+}
+
+priv fn Drone.fly_quad(mut d: Drone, mth: ic_core.MthTable, spec: DroneSpec, fresh: bool, powered: bool,
+    slide: (ClipBox, Vec3) -> Vec3, touches: (ClipBox) -> bool) -> DroneEvent {
+    let fpv = d.kind == .Fpv
+    let input = d.input
+    let sticks = std.f32.abs(input.forward) + std.f32.abs(input.strafe)
+    let want_yaw = if fresh { input.yaw } else { d.yaw }
+    if d.landed {
+        d.vel = vec3(0.0, 0.0, 0.0)
+        if fresh { d.yaw = approach(d.yaw, want_yaw, 20.0) }
+        if !fresh || !powered || (input.up <= 0.1 && sticks <= 0.1) { return .Flying }
+        d.landed = false
+        d.pos.y += 0.05
+    }
+    d.yaw = approach(d.yaw, want_yaw, if fpv { 45.0 } else { 16.0 })
+    d.pitch = if fresh { approach(d.pitch, clamp_f32(input.pitch, -85.0, 85.0), if fpv { 40.0 } else { 25.0 }) }
+        else { approach(d.pitch, 0.0, 4.0) }
+    d.idle_ticks = if d.pilot == 0 { d.idle_ticks + 1 } else { 0 }
+    let target = if !powered { vec3(d.vel.x * 0.92, -2.6 / 20.0, d.vel.z * 0.92) }
+        else if !fresh { vec3(0.0, if d.idle_ticks > 600 { -1.6 / 20.0 } else { 0.0 }, 0.0) }
+        else {
+            let turn = d.yaw * 0.017453292f32
+            let ahead = if fpv { view_vector(mth, d.pitch, d.yaw) }
+                else { vec3((-mth.sin(turn)).to_f64(), 0.0, mth.cos(turn).to_f64()) }
+            let left = vec3(mth.cos(turn).to_f64(), 0.0, mth.sin(turn).to_f64())
+            let way = vec_add(vec_scale(ahead, input.forward.to_f64()), vec_scale(left, input.strafe.to_f64()))
+            if vec_len_sqr(way) > 1.0 { way = vec_norm(way) }
+            vec_add3(vec_scale(way, spec.top_speed.to_f64() / 20.0), 0.0, (input.up * spec.climb).to_f64() / 20.0, 0.0)
+        }
+    let before = d.pos
+    d.vel = vec_add(d.vel, vec_scale(vec_sub(target, d.vel), if fpv { 0.22 } else { 0.12 }))
+    let impact = vec_len(d.vel) * 20.0
+    let bump = d.advance(slide)
+    let moved = vec_sub(d.pos, before)
+    if abs_f64(moved.x - d.vel.x) > 1.0e-4 { d.vel.x = 0.0 }
+    if abs_f64(moved.z - d.vel.z) > 1.0e-4 { d.vel.z = 0.0 }
+    if abs_f64(moved.y - d.vel.y) > 1.0e-4 { d.vel.y = 0.0 }
+    if fpv {
+        // the whole way of this tick, so a fast drone never passes through a target
+        let now = d.box()
+        let swept = now
+        swept.min_x = std.num.min(now.min_x, now.min_x - moved.x) - 0.35
+        swept.min_y = std.num.min(now.min_y, now.min_y - moved.y) - 0.35
+        swept.min_z = std.num.min(now.min_z, now.min_z - moved.z) - 0.35
+        swept.max_x = std.num.max(now.max_x, now.max_x - moved.x) + 0.35
+        swept.max_y = std.num.max(now.max_y, now.max_y - moved.y) + 0.35
+        swept.max_z = std.num.max(now.max_z, now.max_z - moved.z) + 0.35
+        if ((bump.flat || bump.vertical) && impact > 7.0) || (impact > 8.0 && touches(swept)) { return .Detonated }
+    }
+    if bump.ground && (!fresh || (input.up <= 0.05 && sticks < 0.1) || !powered) {
+        d.touch_down()
+        return .Landed
+    }
+    .Flying
+}
+
+priv fn Drone.fly_plane(mut d: Drone, mth: ic_core.MthTable, fresh: bool, powered: bool, home: Vec3,
+    slide: (ClipBox, Vec3) -> Vec3, ground: (f64, f64) -> f64) -> DroneEvent {
+    if d.landed {
+        d.vel = vec3(0.0, 0.0, 0.0)
+        return .Flying
+    }
+    let height = d.pos.y - ground(d.pos.x, d.pos.z)
+    let throttle = d.throttle
+    let flare = false
+    let want_roll: f32 = 0.0
+    let want_pitch: f32 = 0.0
+    if !powered {
+        want_pitch = 11.0
+        throttle = 0.0
+        flare = true
+    } else if d.returning {
+        let dx = home.x - d.pos.x
+        let dz = home.z - d.pos.z
+        let left = ic_core.hypot(dx, dz)
+        let heading = (ic_core.atan2(-dx, dz) * TO_DEGREES).to_f32()
+        want_roll = clamp_f32(-wrap_degrees(heading - d.yaw) * 1.2, -50.0, 50.0)
+        if left > 35.0 {
+            want_pitch = clamp_f32(((d.pos.y - (home.y + 14.0)) * 0.5).to_f32(), -14.0, 14.0)
+            throttle = 0.45
+        } else {
+            let drop = d.pos.y - ground(home.x, home.z) - 0.6
+            let slope = ic_core.atan2(drop, std.num.max(left, 3.0)) * TO_DEGREES
+            want_pitch = clamp_f32(slope.to_f32(), 5.0, 14.0)
+            throttle = 0.0
+            flare = true
+        }
+    } else if fresh {
+        want_roll = d.input.strafe * 55.0
+        want_pitch = clamp_f32(d.input.pitch, -42.0, 42.0)
+        throttle = clamp_f32(throttle + d.input.forward * 0.012, 0.0, 1.0)
+        flare = throttle < 0.12
+    } else {
+        // nobody flies it: a lazy circle at the same height
+        want_roll = 20.0
+        want_pitch = clamp_f32(((d.pos.y - d.hold_y) * 0.7).to_f32(), -12.0, 12.0)
+    }
+    if flare {
+        let most = std.num.max(4.0, height * 3.0).to_f32()
+        want_roll = clamp_f32(want_roll, -most, most)
+    }
+    if std.f32.abs(throttle - d.throttle) > 0.005 { d.throttle = throttle }
+    let settling = flare && height < 8.0
+    let slowest = if !settling && powered { 15.0 } else { 6.0 }
+    let want_speed = if !powered { 7.5 } else if settling { 6.5 + height * 0.8 }
+        else { 15.0 + throttle.to_f64() * 20.0 + d.pitch.to_f64() * 0.12 }
+    d.speed += ((clamp_f64(want_speed, slowest, 40.0) - d.speed.to_f64()) * 0.06).to_f32()
+    d.roll += (want_roll - d.roll) * 0.1
+    d.pitch += (want_pitch - d.pitch) * 0.12
+    let turn = 9.81 * ic_core.tan(d.roll.to_f64() * TO_RADIANS) / std.num.max(d.speed, 8.0).to_f64()
+    d.yaw -= (turn * TO_DEGREES / 20.0).to_f32()
+    // before the angle wraps, as in the original: the sine table differs in the last bits
+    d.vel = vec_scale(view_vector(mth, d.pitch, d.yaw), d.speed.to_f64() / 20.0)
+    d.yaw = d.yaw % 360.0
+    d.pitch = d.pitch % 360.0
+    let bump = d.advance(slide)
+    if !bump.flat && !bump.vertical { return .Flying }
+    let soft = bump.ground && !bump.flat && d.speed <= 13.5 && std.f32.abs(d.roll) < 28.0 && d.pitch > -8.0 && d.pitch < 32.0
+    if !soft { return .Crashed }
+    d.touch_down()
+    .Landed
+}
+
+// How far `box` gets along `step` before the solid boxes stop it, in the game's order: y, then the longer flat axis.
+pub fn slide_along(box: ClipBox, step: Vec3, solids: [ClipBox]) -> Vec3 {
+    let path = box
+    if step.x < 0.0 { path.min_x += step.x } else { path.max_x += step.x }
+    if step.y < 0.0 { path.min_y += step.y } else { path.max_y += step.y }
+    if step.z < 0.0 { path.min_z += step.z } else { path.max_z += step.z }
+    let at = box
+    let y = step.y
+    for solid in solids {
+        if !boxes_touch(path, solid) { continue }
+        let in_way = overlap(at.min_x, at.max_x, solid.min_x, solid.max_x) && overlap(at.min_z, at.max_z, solid.min_z, solid.max_z)
+        y = stop_axis(y, at.min_y, at.max_y, solid.min_y, solid.max_y, in_way)
+    }
+    at.min_y += y
+    at.max_y += y
+    let x = step.x
+    let z = step.z
+    let z_first = abs_f64(step.x) < abs_f64(step.z)
+    for pass in 0..2 {
+        let along_z = (pass == 0) == z_first
+        for solid in solids {
+            if !boxes_touch(path, solid) { continue }
+            let level = overlap(at.min_y, at.max_y, solid.min_y, solid.max_y)
+            if along_z {
+                z = stop_axis(z, at.min_z, at.max_z, solid.min_z, solid.max_z, level && overlap(at.min_x, at.max_x, solid.min_x, solid.max_x))
+            } else {
+                x = stop_axis(x, at.min_x, at.max_x, solid.min_x, solid.max_x, level && overlap(at.min_z, at.max_z, solid.min_z, solid.max_z))
+            }
+        }
+        if along_z {
+            at.min_z += z
+            at.max_z += z
+        } else {
+            at.min_x += x
+            at.max_x += x
+        }
+    }
+    vec3(x, y, z)
+}
+
+priv fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> bool {
+    a1 - 1.0e-7 > b0 && a0 + 1.0e-7 < b1
+}
+
+priv fn stop_axis(step: f64, low: f64, high: f64, solid_low: f64, solid_high: f64, in_way: bool) -> f64 {
+    if abs_f64(step) < 1.0e-7 { return 0.0 }
+    if !in_way { return step }
+    let gap = if step > 0.0 { solid_low - high } else { solid_high - low }
+    if step > 0.0 && gap >= -1.0e-7 { std.num.min(step, gap) } else if step < 0.0 && gap <= 1.0e-7 { std.num.max(step, gap) }
+        else { step }
+}
+pub fn DroneKind.number(kind: DroneKind) -> u8 { match kind { .Quad => 0, .Fpv => 1, .Uav => 2 } }
+pub fn drone_numbered(n: u8) -> DroneKind { match n { 1 => .Fpv, 2 => .Uav, _ => .Quad } }
+
+/// What is saved of a drone. Who flies it, its way home and how it moves just now are not: it stands still or glides on by itself.
+@derive(bind.Pack)
+struct DroneRow { id: u64, kind: DroneKind, dim: i32, owner: u64, landed: bool, hold_y: f64, home: Vec3, pos: Vec3, yaw: f32, pitch: f32, roll: f32, speed: f32, throttle: f32, battery: f32, health: f32 }
+
+pub fn Drone.save(d: Drone, mut out: Vec<u8>) {
+    let row = DroneRow { id: d.id, kind: d.kind, dim: d.dim, owner: d.owner, landed: d.landed, hold_y: d.hold_y, home: d.home, pos: d.pos, yaw: d.yaw, pitch: d.pitch, roll: d.roll,
+        speed: d.speed, throttle: d.throttle, battery: d.battery, health: d.health }
+    bind.Pack.pack(row, mut out.items)
+}
+
+pub fn Drone.load_saved(bytes: [u8], mut r: bind.Reader) -> Drone fails { std.Malformed } {
+    let d: DroneRow = bind.Pack.unpack(bytes, mut r)?
+    Drone { landed: d.landed, hold_y: d.hold_y, pitch: d.pitch, roll: d.roll, speed: d.speed, throttle: d.throttle, health: d.health, ..Drone.new(d.id, d.kind, d.dim, d.owner, d.home, d.pos, d.yaw, d.battery) }
+}

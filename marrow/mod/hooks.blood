@@ -1,0 +1,657 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Where Marrow calls in. The server's hooks and the client's run at the same time on two
+// threads, so each half has a box of its own and neither ever waits for the other.
+
+pub const CH_ACTION: str = "indcomplex:action"
+pub const CH_VIEW: str = "indcomplex:view"
+pub const CH_SCENE: str = "indcomplex:scene"
+
+/// The client's half: only what the server sent.
+pub struct Client {
+    pub law: LawView,
+    pub screen: ic_ui.Screen,
+    pub parts: ic_ui.Parts,
+    pub shown: bool,
+    pub stage: ic_scene.Stage,
+    pub drive: DriveView,
+    pub gun: GunView,
+    pub gun_show: GunShow,
+    pub suit: SuitView,
+    pub drone: DroneView,
+    pub space: SpaceView,
+    pub cast: CastView,
+    pub launches: LaunchView,
+    pub shake: ic_host.Shake,
+    no_hand: Option<bool>,
+    pub names: Vec<NameTag>,
+    pub words: ic_host.FloatWords,
+    pub boards: Vec<BoardView>,
+    pub grounds: Vec<WallGround>,
+    pub outline: OutlineView,
+    pub signs: SignSet,
+    pub letters: MapLetters,
+    pub heads: Vec<u32>,
+    pub benches: ic_lab.Benches,
+    pub bench_parts: ic_ui.Parts,
+    pub casino: CasinoView,
+    pub heard: f64,
+    pub range: RangeView,
+    pub deck: DeckView,
+    pub marks: Vec<FloorMark>,
+    /// The links of the robot on the Task Tablet, until they are drawn.
+    pub links: Option<LinkLines>,
+    pub maps: MapsView,
+    pub face: ic_mesh.Portrait,
+    pub works: MachineFx,
+    pub ride: RideSound,
+    brands: Vec<(i32, str, str)>,
+    pub armor: ArmorView,
+    /// The program files on this PC, as they were listed last.
+    pub files: Vec<str>,
+    pub key_watch: KeyWatch,
+}
+
+pub fn Client.new() -> Client {
+    let gun = GunView.new()
+    let c = Client {
+        armor: ArmorView.new(gun.t),
+        law: LawView.new(),
+        screen: ic_ui.Screen.new(),
+        parts: ic_ui.Parts.new(),
+        shown: false,
+        stage: ic_scene.Stage.new(),
+        drive: DriveView.new(),
+        gun: gun,
+        gun_show: GunShow.new(),
+        suit: SuitView.new(),
+        drone: DroneView.new(),
+        space: SpaceView.new(),
+        cast: CastView.new(),
+        launches: LaunchView.new(),
+        shake: ic_host.Shake.new(),
+        no_hand: .None,
+        names: [],
+        words: ic_host.FloatWords.new(),
+        boards: [],
+        grounds: [],
+        outline: OutlineView.new(),
+        signs: SignSet.new(),
+        letters: MapLetters.new(),
+        heads: [],
+        benches: ic_lab.Benches.new(work_table("machines/tools.tsv")),
+        bench_parts: ic_ui.Parts.new(),
+        casino: CasinoView.new(),
+        heard: 0.0,
+        range: RangeView.new(),
+        deck: DeckView.new(),
+        marks: [],
+        links: .None,
+        maps: MapsView.new(),
+        face: ic_mesh.Portrait.new(),
+        works: MachineFx.new(),
+        ride: RideSound.new(),
+        brands: brand_tips(),
+        files: [],
+        key_watch: KeyWatch {},
+    }
+    c.screen.tips = ic_ui.Tips.parse(tip_table())
+    c.screen.tips.keys = first_keys()
+    c
+}
+
+/// Our lines under the name of an item in the game's own inventories.
+fn Client.tell_item(c: Client, h: ic_host.StackInfo, shift: bool) needs { marrow.Ui, marrow.WorldRead } {
+    let (grade, inspected, wear) = ic_host.stack_meta_read(h.meta) ?? (-1i8, false, 0u16)
+    let s = ic_ui.Stack { item: h.bits, count: h.count, grade: grade, wear: wear, inspected: inspected }
+    let brand = ic_host.brand_on(h.meta)
+    if brand != 0 {
+        for b in c.brands {
+            if b.0 != brand { continue }
+            ic_host.hovered_line(b.1, 0x55FFFF)
+            ic_host.hovered_line(b.2, 0xAAAAAA)
+        }
+    }
+    let own = ic_host.stack_about(h.meta)
+    for i in 0..own.len() { ic_host.hovered_line(own[i], ic_ui.label_color(i)) }
+    for (text, color) in c.screen.tips.about(s, shift, c.item_state(h)) { ic_host.hovered_line(text, color) }
+}
+
+/// The one place that decides on the player's own arm: it is gone while they drive, hold a gun of ours or look out of a drone.
+fn Client.set_hand(mut c: Client) needs { marrow.Gpu } {
+    let hide = c.drive.ahead.driving() || c.gun.armed() || c.drone.away || c.cast.away
+    if c.no_hand == .Some(hide) { return }
+    ic_host.hide_hand(hide)
+    c.no_hand = .Some(hide)
+}
+
+priv struct Halves { game: u64, client: u64, draw: u64 }
+
+// The box numbers of both halves. The root is held only while two numbers are copied, so the
+// other thread is never more than a moment away from it.
+priv fn halves() -> Halves needs { marrow.Core } {
+    loop {
+        match marrow.state_try_claim<Halves>() {
+            .Ready { lease } => {
+                let h: Halves = Halves { game: lease.value.game, client: lease.value.client, draw: lease.value.draw }
+                marrow.state_release<Halves>(move lease)
+                return h
+            },
+            .Missing => return Halves { game: 0u64, client: 0u64, draw: 0u64 },
+            .Busy => {},
+        }
+    }
+}
+
+priv fn take<T: std.Storable>(h: u64) -> Option<T> {
+    match std.hot.try_box_claim<T>(h) { .Claimed { value } => .Some(move value), _ => .None }
+}
+
+priv fn put<T: std.Storable>(h: u64, move v: T) { let _: Option<T> = std.hot.try_box_put<T>(h, move v) }
+
+pub fn on_init() needs { marrow.Core } {
+    let h = Halves { game: std.hot.box_new_shared<Game>(Game.new()), client: std.hot.box_new_shared<Client>(Client.new()),
+        draw: std.hot.box_new_shared<ic_mesh.Draw>(ic_mesh.Draw.new()) }
+    if marrow.state_init<Halves>(move h) is .Some(lease) { marrow.state_release<Halves>(move lease) }
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    let h: Halves = halves()
+    let _: bool = std.hot.try_box_drop<Game>(h.game)
+    let _: bool = std.hot.try_box_drop<Client>(h.client)
+    let _: bool = std.hot.try_box_drop<ic_mesh.Draw>(h.draw)
+    marrow.state_drop<Halves>()
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Assets, marrow.Files, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let g: Game = Game.new()
+    let _: str = g.read_settings()
+    g.realty.open_map()
+    g.grid.open_files()
+    g.waters.open_atlas()
+    g.garage.open_planes()
+    g.maps.places = map_places(g.realty.places.all)
+    g.maps.sights = map_sights(g.lands.t, g.realty.places.all)
+    g.build.firms.open()
+    g.built.open()
+    g.campus.open()
+    g.rails.open_lines()
+    g.streets.open_map()
+    g.load_all()
+    g.shake(ic_host.now_ns().to_i64())
+    let h: u64 = halves().game
+    if take<Game>(h) is .Some(_) { put(h, move g) }
+}
+
+pub fn on_world_save() needs { marrow.Core, marrow.Save, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    g.hoppers_book()
+    g.save_all()
+    put(h, move g)
+}
+
+pub fn on_player_leave() needs { marrow.Core } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    g.leave(ic_host.event().player_id)
+    put(h, move g)
+}
+
+pub fn on_player_respawn(ev: marrow.PlayerRespawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    g.rose(ev.player_id, ev.dim)
+    // back from the End is no death
+    if !ev.alive { crime_rose(mut g, ev.player_id) }
+    put(h, move g)
+}
+
+pub fn on_world_spawn(ev: marrow.WorldSpawnEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    g.spawn_asked(ev)
+    put(h, move g)
+}
+
+pub fn on_block_place() -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return false }
+    let ev = ic_host.event()
+    let refused: bool = g.moon_forbids(ev, false) || g.place(ev)
+    g.hoppers_look(ev)
+    put(h, move g)
+    // What stood there comes back, and the item stays in the hand.
+    if refused { ic_host.cancel() }
+    false
+}
+
+/// Runs before the player's things drop.
+pub fn on_player_death(ev: marrow.PlayerDeathEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    death_line(g, ev)
+    crime_death(mut g, ev)
+    player_died(mut g, ev.player_id)
+    put(h, move g)
+}
+
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return false }
+    let ev = ic_host.event()
+    g.hoppers_book()
+    let handled: bool = g.break_block(ev)
+    g.hoppers_look(ev)
+    put(h, move g)
+    handled
+}
+
+pub fn on_block_interact() -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return false }
+    g.hoppers_book()
+    let handled: bool = g.use_block(ic_host.event())
+    g.hoppers_show()
+    put(h, move g)
+    // the returned value alone does not keep a chest from opening
+    if handled { ic_host.cancel() }
+    handled
+}
+
+/// An item of ours used on a block of ours while sneaking, or one of our people clicked.
+pub fn on_item_action() -> u32 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return 0u32 }
+    g.hoppers_book()
+    let handled: bool = g.use_item(ic_host.event())
+    g.hoppers_show()
+    put(h, move g)
+    if handled { ic_host.cancel() }
+    0u32
+}
+
+pub fn on_entity_event() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    let (what, hurt) = ic_host.entity_news()
+    match what {
+        .Hurt => if area_hurt(mut g, hurt) { ic_host.cancel() },
+        .Died => area_gone(mut g, hurt, true),
+        .Gone => area_gone(mut g, hurt, false),
+        .Other => {},
+    }
+    put(h, move g)
+}
+
+pub fn on_explosion_detonate(ev: marrow.ExplosionDetonateEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    g.hoppers_book()
+    g.blown_up(ev.dim, ic_fight.vec3(ev.center.x, ev.center.y, ev.center.z), ev.radius)
+    put(h, move g)
+}
+
+pub fn on_command_exec() needs { marrow.Core, marrow.Data, marrow.Files, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let (from, text, perm): (u32, str, u8) = ic_host.command()
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    g.hoppers_book()
+    let answer: Option<str> = g.command(from, text, perm)
+    g.hoppers_show()
+    put(h, move g)
+    let .Some(said) = answer else { return }
+    ic_host.cancel()
+    if said.len() == 0u64 { return }
+    if from == 0u32 { ic_host.log(said) } else { let _: bool = ic_host.tell(from, said) }
+}
+
+pub fn on_server_tick() -> u64 needs { marrow.Admin, marrow.Assets, marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let h: u64 = halves().game
+    if take<Game>(h) is .Some(g) {
+        g.wall_ms = (ic_host.now_ns() / 1000000u64).to_i64()
+        // Where the oil lies is settled by the world, once and for all.
+        if g.work.time == 0 { g.work.seed = (ic_host.world_seed() >> 1).to_i64() }
+        g.build_map()
+        g.work_airfields()
+        g.build_hideouts()
+        g.tick()
+        for text in std.mem.take(mut g.cosmos.commands) { ic_host.run_command(text) }
+        let blows = g.desk.blows_due()
+        let hits = std.mem.take(mut g.gunmen.hits)
+        put(h, move g)
+        for b in blows { b.land() }
+        for b in hits { b.land() }
+    }
+    ic_host.tick()
+}
+
+/// A new chunk, before anybody sees it: the Moon's ground, or what the nation map has there. Another hook may hold the
+/// game's state while it brings a player there; the Moon needs none, and the map catches up in the next ticks.
+pub fn on_chunk_gen() needs { marrow.Core, marrow.Data, marrow.Assets, marrow.WorldRead, marrow.WorldWrite } {
+    let (dim, cx, cz) = ic_host.new_chunk()
+    if ic_host.dimension_is(dim, "$NS:moon") { grow_moon(dim, cx, cz) }
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    g.chunk_made(dim, cx, cz)
+    put(h, move g)
+}
+
+pub fn on_net_c2s() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return }
+    let buf: [u8; 16384] = [0u8; 16384] // PART_BYTES and the two bytes in front
+    let ch: u64 = ic_host.channel_hash(CH_ACTION)
+    for _i in 0..32u64 {
+        let .Some((from, len)) = ic_host.recv(ch, mut buf) else { break }
+        let n: u64 = len.to_u64()
+        if n > buf.len() || !g.hear(from, buf[0u64..n]) { ic_host.warn("dropped a bad action packet of ${len} bytes from player ${from}") }
+    }
+    let trigger = ic_host.channel_hash(CH_TRIGGER)
+    for _i in 0..256u64 {
+        let .Some((from, len)) = ic_host.recv(trigger, mut buf) else { break }
+        if len == 1 { g.pull_trigger(from, buf[0]) }
+        if len == 2 && buf[0] == GUNNER_KEY { g.waters.trigger(from, buf[1] != 0) }
+        if len == 2 && buf[0] == GUNNER_BITS { g.garage.gripped(from, buf[1]) }
+        if len == 2 && buf[0] == DRONE_KEY { g.combat.drone_key(from, buf[1]) }
+        if len == 2 && buf[0] & SUIT_KEY != 0 { g.press_suit(from, buf[0] & 127, buf[1]) }
+    }
+    let drive: u64 = ic_host.channel_hash(CH_DRIVE)
+    for _i in 0..256u64 {
+        let .Some((from, len)) = ic_host.recv(drive, mut buf) else { break }
+        let n = len.to_u64()
+        if n <= buf.len() && frame_unpack(buf[0u64..n]) is .Some(f) { g.garage.heard(from, f, g.clock) } else { ic_host.warn("dropped a bad driving packet of ${len} bytes from player ${from}") }
+    }
+    let keys = ic_host.channel_hash(CH_KEYS)
+    for _i in 0..64u64 {
+        let .Some((from, len)) = ic_host.recv(keys, mut buf) else { break }
+        if len.to_u64() > buf.len() || !g.hear_keys(from, buf[0u64..len.to_u64()]) { ic_host.warn("dropped a bad packet of key names from player ${from}") }
+    }
+    let maps = ic_host.channel_hash(CH_MAP)
+    for _i in 0..64u64 {
+        let .Some((from, len)) = ic_host.recv(maps, mut buf) else { break }
+        if len.to_u64() <= buf.len() && ic_site.unpack_ask(buf[0u64..len.to_u64()]) is .Some(ask) { g.maps.asks.push((from, ask.clone())) }
+    }
+    let chat = ic_host.channel_hash(CH_CHAT)
+    for _i in 0..8u64 {
+        let .Some((from, len)) = ic_host.recv(chat, mut buf) else { break }
+        if len.to_u64() <= buf.len() && g.trade.accounts.lookup(from) is .Some(key) { g.tablet.state.said_before(key, std.text.from_utf8(buf[0u64..len.to_u64()].to_vec()) ?? "", g.trade.market.now) }
+    }
+    let outline = ic_host.channel_hash(CH_OUTLINE)
+    for _i in 0..32u64 {
+        let .Some((from, len)) = ic_host.recv(outline, mut buf) else { break }
+        if len.to_u64() <= buf.len() { g.estate.spotted(from, buf[0u64..len.to_u64()]) }
+    }
+    put(h, move g)
+}
+
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.WorldRead, marrow.Ui, marrow.Gpu } {
+    let h: u64 = halves().client
+    let .Some(c) = take<Client>(h) else { return }
+    let buf: [u8; 16384] = [0u8; 16384] // PART_BYTES and the two bytes in front
+    let ch: u64 = ic_host.channel_hash(CH_VIEW)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(ch, mut buf) else { break }
+        let n: u64 = len.to_u64()
+        if n > buf.len() {
+            ic_host.warn("dropped a page packet of ${len} bytes")
+            continue
+        }
+        if c.parts.take(buf[0u64..n]) is .Some(raw) {
+            match ic_ui.decode_frame(raw) {
+                .Some(f) => c.screen.apply(move f),
+                .None => ic_host.warn("dropped a bad page of ${raw.len()} bytes"),
+            }
+        }
+    }
+    let news = ic_host.channel_hash(CH_FIGHT)
+    for _i in 0..256u64 {
+        let .Some((_from, len)) = ic_host.recv(news, mut buf) else { break }
+        if len.to_u64() > buf.len() { continue }
+        match news_unpack(buf[0u64..len.to_u64()]) {
+            .Some(.SuitState { flags, waits }) => c.suit.hear(flags, waits),
+            .Some(.Drone { feed }) => c.drone.hear(feed),
+            .Some(.Marked { id }) => c.drone.marked(id),
+            .Some(n) => c.gun.hear(n),
+            .None => {},
+        }
+    }
+    let space: u64 = ic_host.channel_hash(CH_SPACE)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(space, mut buf) else { break }
+        if len.to_u64() <= buf.len() && space_news_unpack(buf[0u64..len.to_u64()]) is .Some(n) {
+            match n {
+                .Cast { film, owner, tick, first } => c.cast.hear(film, owner, tick, first, seconds()),
+                .Flight { film, tick } => c.launches.hear(film, tick, seconds()),
+                _ => c.space.hear(n),
+            }
+        }
+    }
+    let law = ic_host.channel_hash(CH_LAW)
+    for _i in 0..32u64 {
+        let .Some((_from, len)) = ic_host.recv(law, mut buf) else { break }
+        if len.to_u64() > buf.len() { continue }
+        if law_unpack(buf[0u64..len.to_u64()]) is .Some(n) { c.law.hear(n, seconds()) }
+    }
+    let scene: u64 = ic_host.channel_hash(CH_SCENE)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(scene, mut buf) else { break }
+        let n: u64 = len.to_u64()
+        let started: bool = n > 1u64 && buf[1u64] == ic_scene.START
+        if n > buf.len() || !c.stage.take(buf[0u64..n], seconds()) {
+            ic_host.warn("dropped a bad scene packet of ${len} bytes")
+        } else if started {
+            ic_host.log("scene started with ${c.stage.len()} things in sight")
+        }
+    }
+    let bench: u64 = ic_host.channel_hash(CH_BENCH)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(bench, mut buf) else { break }
+        let n: u64 = len.to_u64()
+        if n <= buf.len() && c.bench_parts.take(buf[0u64..n]) is .Some(raw) && !c.benches.take(raw, seconds()) { ic_host.warn("dropped a bad bench packet of ${len} bytes") }
+    }
+    let casino: u64 = ic_host.channel_hash(CH_CASINO)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(casino, mut buf) else { break }
+        let n: u64 = len.to_u64()
+        if n > buf.len() || !c.casino.take(buf[0u64..n], seconds()) { ic_host.warn("dropped a bad casino packet of ${len} bytes") }
+    }
+    let names: u64 = ic_host.channel_hash(CH_NAMES)
+    for _i in 0..8u64 {
+        let .Some((_from, len)) = ic_host.recv(names, mut buf) else { break }
+        let n: u64 = len.to_u64()
+        let tags: Option<Vec<NameTag>> = if n <= buf.len() { names_unpack(buf[0u64..n]) } else { .None }
+        match tags {
+            .Some(t) => c.names = t,
+            .None => ic_host.warn("dropped a bad packet of names of ${len} bytes"),
+        }
+    }
+    let boards: u64 = ic_host.channel_hash(CH_BOARDS)
+    for _i in 0..8u64 {
+        let .Some((_from, len)) = ic_host.recv(boards, mut buf) else { break }
+        let n: u64 = len.to_u64()
+        let seen: Option<Vec<BoardView>> = if n <= buf.len() { boards_unpack(buf[0u64..n]) } else { .None }
+        match seen {
+            .Some(b) => c.boards = b,
+            .None => ic_host.warn("dropped a bad packet of departure boards of ${len} bytes"),
+        }
+    }
+    let range: u64 = ic_host.channel_hash(CH_RANGE)
+    for _i in 0..8u64 {
+        let .Some((_from, len)) = ic_host.recv(range, mut buf) else { break }
+        if len.to_u64() <= buf.len() && range_unpack(buf[0u64..len.to_u64()]) is .Some(s) { c.range.told(s, seconds()) }
+    }
+    let marks: u64 = ic_host.channel_hash(CH_MARKS)
+    for _i in 0..8u64 {
+        let .Some((_from, len)) = ic_host.recv(marks, mut buf) else { break }
+        if len.to_u64() <= buf.len() && marks_unpack(buf[0u64..len.to_u64()]) is .Some(m) { c.marks = m }
+    }
+    let links: u64 = ic_host.channel_hash(CH_LINKS)
+    for _i in 0..8u64 {
+        let .Some((_from, len)) = ic_host.recv(links, mut buf) else { break }
+        if len.to_u64() <= buf.len() { c.links = links_unpack(buf[0u64..len.to_u64()]) }
+    }
+    let dash: u64 = ic_host.channel_hash(CH_DASH)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(dash, mut buf) else { break }
+        if len.to_u64() <= buf.len() && dash_unpack(buf[0u64..len.to_u64()]) is .Some(d) { c.drive.dash = .Some(d) }
+    }
+    let truth: u64 = ic_host.channel_hash(CH_TRUTH)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(truth, mut buf) else { break }
+        if len.to_u64() <= buf.len() { let _ = c.drive.ahead.told(buf[0u64..len.to_u64()], seconds()) }
+    }
+    let maps = ic_host.channel_hash(CH_MAP)
+    for _i in 0..64u64 {
+        let .Some((_from, len)) = ic_host.recv(maps, mut buf) else { break }
+        if len.to_u64() <= buf.len() { c.maps.hear(buf[0u64..len.to_u64()], seconds()) }
+    }
+    let chat = ic_host.channel_hash(CH_CHAT)
+    while ic_host.recv(chat, mut buf) is .Some(_) { let _ = ic_host.send_server(chat, last_said()) }
+    let outline = ic_host.channel_hash(CH_OUTLINE)
+    for _i in 0..8u64 {
+        let .Some((_from, len)) = ic_host.recv(outline, mut buf) else { break }
+        if len.to_u64() <= buf.len() { c.outline.told(buf[0u64..len.to_u64()]) }
+    }
+    let signs = ic_host.channel_hash(CH_SIGNS)
+    for _i in 0..8u64 {
+        let .Some((_from, len)) = ic_host.recv(signs, mut buf) else { break }
+        if len.to_u64() <= buf.len() && signs_unpack(buf[0u64..len.to_u64()]) is .Some(h) {
+            c.heads = h.faces.map { f => head_meta(f.name) }
+            c.signs = h
+        }
+    }
+    put(h, move c)
+}
+
+pub fn on_input() -> bool needs { marrow.Core, marrow.Input, marrow.WorldRead, marrow.Ui } {
+    let h: u64 = halves().client
+    let .Some(c) = take<Client>(h) else { return false }
+    let p = ic_host.press()
+    let screen = ic_host.screen_id()
+    // at a gun, too, the use button works a garage remote in the hand
+    let door = p.use && has_remote(0)
+    let mine = screen == SCREEN_ID.to_u32() && c.screen.keeps_letter(ic_host.inventory_letter()) || screen == CAST_SCREEN.to_u32() && c.cast.swallows(p, seconds()) || screen == 0 && (c.cast.swallows(p, seconds()) || c.outline.press(p) || p.use && !door && c.drive.at_gun() || c.drone.swallows(p, c.stage, seconds()) || !door && c.drive.swallows(p) || c.gun.swallows(p) || c.suit.swallows(p))
+    put(h, move c)
+    if mine { ic_host.cancel() }
+    mine
+}
+
+pub fn on_client_tick() needs { marrow.Core, marrow.Assets, marrow.Save, marrow.Input, marrow.InputWrite, marrow.Ui, marrow.WorldRead, marrow.Net, marrow.Gpu } {
+    let h: u64 = halves().client
+    let .Some(c) = take<Client>(h) else { return }
+    let to_server = ic_host.channel_hash(CH_TRIGGER)
+    let busy = ic_host.screen_id() != 0
+    if c.learn_keys() is .Some(names) { c.key_watch.told = ic_host.send_server(ic_host.channel_hash(CH_KEYS), names) }
+    if c.drive.tick(busy, seconds()) is .Some(f) { let _ = ic_host.send_server(ic_host.channel_hash(CH_DRIVE), frame_pack(f).view_of()) }
+    c.drive.find_crews(c.stage, seconds())
+    if c.drive.grip(busy || c.drone.on()) is .Some(bits) { let _ = ic_host.send_server(to_server, [GUNNER_BITS, bits]) }
+    if c.drone.tick(busy) is .Some(key) { let _ = ic_host.send_server(to_server, [DRONE_KEY, key]) }
+    if c.gun.tick(busy || c.drone.on() || c.drive.armed()) is .Some(bits) { let _ = ic_host.send_server(to_server, [bits]) }
+    if c.drive.trigger(busy || c.drone.on()) is .Some(down) { let _ = ic_host.send_server(to_server, [GUNNER_KEY, down]) }
+    if c.outline.tick() is .Some(raw) { let _ = ic_host.send_server(ic_host.channel_hash(CH_OUTLINE), raw.view_of()) }
+    if std.mem.replace(mut c.links, .None) is .Some(l) { links_draw(l) }
+    c.gun.see_props(c.stage, seconds())
+    c.space.tick()
+    c.cast.frame()
+    c.cast.sound(seconds())
+    let away = busy || c.drone.on()
+    c.deck.tick(c.stage, seconds(), away)
+    ride_belt()
+    c.works.tick(c.stage, seconds())
+    c.ride.tick(c.stage, seconds())
+    c.armor.tick()
+    for k in c.suit.tick(busy || c.drone.on()) { let _ = ic_host.send_server(to_server, k) }
+    c.letters.tick(c.maps.nations, c.maps.copies, c.maps.copied)
+    if c.maps.tick(busy, seconds()) is .Some(ask) { let _ = ic_host.send_server(ic_host.channel_hash(CH_MAP), ic_site.pack_ask(ask)) }
+    if c.benches.list.len() > 0 {
+        let eye = ic_host.eye()
+        let now = seconds()
+        bench_chips(c, now, eye)
+        if now - c.heard > SPINDLE_SECONDS && spindle_near(c, eye) is .Some(at) {
+            c.heard = now
+            ic_host.client_noise("indcomplex:spindle_loop", at, 0.35, 1.0, .Blocks)
+        }
+    }
+    put(h, move c)
+}
+
+/// Armor and suits have a say in every hit on a player; `on_entity_event` hears only of entities that are ours.
+pub fn on_combat_damage() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return false }
+    let stopped = g.player_hit()
+    put(h, move g)
+    if stopped { ic_host.cancel() }
+    stopped
+}
+
+/// What becomes of the hit the game asks about; true when armor stops it whole.
+fn Game.player_hit(mut g: Game) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let hit = ic_host.hit_info()
+    if hit_spared(mut g, hit) { return true }
+    let left = hit.amount
+    let stopped = false
+    match g.combat.hurt_on(hit) {
+        .Keep => {},
+        .Now { amount } => {
+            left = amount
+            ic_host.set_hit(amount)
+        },
+        .Cancel => { stopped = true },
+    }
+    // Nobody dies on the Moon, of what the armor let through.
+    if !stopped && hit.player != 0 && g.moon_saves(hit.player, left) { ic_host.no_damage() } else if !stopped && left > 0.0 { travel_harmed(mut g, hit.player) }
+    stopped
+}
+
+/// A gun is not a tool: it breaks no blocks.
+pub fn on_block_attack() -> bool needs { marrow.Core, marrow.WorldRead } {
+    let h: u64 = halves().game
+    let .Some(g) = take<Game>(h) else { return false }
+    let who = ic_host.event().player_id
+    let armed = ic_host.aim(who) is .Some(a) && g.combat.guns.contains(ic_host.player_stack_get(who, a.slot).bits)
+    put(h, move g)
+    if armed { ic_host.cancel() }
+    armed
+}
+
+/// The clock of everything on the client's stage.
+pub fn seconds() -> f64 needs { marrow.Core } { ic_host.now_ns().to_f64() / 1000000000.0f64 }
+
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Net, marrow.WorldRead, marrow.Files } {
+    let h: u64 = halves().client
+    let .Some(c) = take<Client>(h) else { return }
+    // first, so that a page lies over it
+    c.law.draw(seconds())
+    c.own_cross()
+    let up: bool = c.screen.open && ic_host.screen_id() == SCREEN_ID.to_u32()
+    // Escape takes the game's screen away without a word to us, so the server hears it from here.
+    let act: Option<ic_ui.Action> = if c.shown && c.screen.open && !up {
+        c.screen.open = false
+        .Some(ic_ui.Action { screen: c.screen.screen, verb: ic_ui.VERB_CLOSE })
+    } else if up { c.screen.draw(seconds()) } else { .None }
+    if up { face_draw(mut c.face, c.screen) } else { c.face.want = .None }
+    if up { if c.maps.draw(c.screen, seconds()) is .Some(a) { act = .Some(a) } } else { c.maps.open = false }
+    if up { c.gun_show.draw(c.screen) }
+    c.shown = up
+    if ic_host.hovered() is .Some((h, shift)) { c.tell_item(h, shift) }
+    if c.cast.on() && (ic_host.screen_id() == 0 || ic_host.screen_id() == CAST_SCREEN.to_u32()) { c.cast.draw_hud(seconds()) } else if ic_host.screen_id() == 0 {
+        c.drive.draw()
+        c.space.draw_hud()
+        c.outline.draw_hud()
+        if c.drone.on() { c.drone.draw_hud(c.screen.tips.keys) } else {
+            c.suit.draw_hud(c.screen.tips.keys)
+            c.gun.draw_hud()
+            c.maps.draw_mini(seconds())
+            c.maps.draw_ways()
+            c.maps.draw_sat()
+            c.maps.clock.draw()
+        }
+    }
+    if act is .Some(a) {
+        let raw = ic_ui.encode_action(c.screen.rev, c.with_files(a))
+        for k in 0..ic_ui.part_count(raw.len()) { let _: bool = ic_host.send_server(ic_host.channel_hash(CH_ACTION), ic_ui.part(raw, k)) }
+    }
+    put(h, move c)
+}

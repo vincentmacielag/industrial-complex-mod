@@ -1,0 +1,121 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+fn wl_put(mut g: Game, id: str, x: i64, y: i64, z: i64, face: u8) -> ic_work.Cell {
+    g.work.put(ic_work.Place { kind: g.work.t.machine(id), pos: ic_work.Pos.new(x, y, z), face: face, dim: 0 })
+}
+
+/// How a thing is shown right now.
+fn wl_prop(mut g: Game, c: ic_work.Cell) -> ic_scene.Prop {
+    show_one(mut g, c)
+    g.scene.get(work_prop_id(g.work.place_of(c))) ?? ic_scene.Prop { model: 0 }
+}
+
+test "whatever has a model is shown by it once it stands, and nothing else is" {
+    let g = Game.new()
+    let shown: u64 = 0
+    for i in 0..g.kinds.len() {
+        let id = g.work.t.machines[i].id.clone()
+        let p = wl_prop(mut g, wl_put(mut g, id, i.to_i64() * 20, 64, 0, 0))
+        if ic_mesh.model_number(id) is .Some(n) {
+            shown += 1
+            assert p.model == ic_scene.model_key(id)
+            // Everything placed facing north looks north, whichever way its model was made; the three arms never turn with their block.
+            let turns = id != "robot_arm" && id != "welding_robot" && id != "aircraft_assembly_robot"
+            assert p.yaw == (if !turns || n < ic_mesh.MACHINE_COUNT { 0.0 } else { 0.5 })
+        } else {
+            assert p.model == 0
+        }
+    }
+    assert shown > 99
+    for id in ["conveyor_belt", "robot_arm", "part_bin", "charging_dock", "drone_pad", "desktop_cnc_mill", "desktop_cnc_lathe"] { assert g.kinds[g.work.t.machine(id).to_u64()].model != 0 }
+}
+
+test "a belt runs, opens its rail where another one feeds it, and climbs or descends" {
+    let g = Game.new()
+    // It goes east; south of it one comes in from its right, and one on the north side runs along.
+    let main = wl_put(mut g, "conveyor_belt", 0, 64, 0, 1)
+    let _ = wl_put(mut g, "conveyor_belt", 0, 64, 1, 0)
+    let _ = wl_put(mut g, "conveyor_belt", 0, 64, -1, 1)
+    let flat = wl_prop(mut g, main)
+    assert flat.yaw == 0.75 && flat.spin > 1.19 && flat.spin < 1.21
+    let one = flat.flags
+    assert one == NO_LEFT_RAIL
+    g.work.belts[main.idx].slope = ic_work.SLOPE_UP
+    let up = wl_prop(mut g, main)
+    assert up.model == ic_scene.model_key("conveyor_slope") && up.yaw == 0.75 && up.spin > 1.0 && up.flags == one
+    g.work.belts[main.idx].slope = ic_work.SLOPE_DOWN
+    let down = wl_prop(mut g, main)
+    assert down.model == up.model && down.yaw == 0.25 && down.spin < -1.0 && down.flags == NO_RIGHT_RAIL
+}
+
+test "an arm is told once a cycle where it reaches, and each cycle is news" {
+    let g = Game.new()
+    let arm = wl_put(mut g, "robot_arm", 0, 64, 0, 3)
+    g.clock = 1000
+    g.work.arms[arm.idx].src = .Some(ic_work.Pos.new(-2, 64, 0))
+    g.work.arms[arm.idx].tgt = .Some(ic_work.Pos.new(2, 65, 1))
+    let rest = wl_prop(mut g, arm)
+    assert rest.flags == 0 && rest.look == ic_mesh.arm_look([-2, 0, 0], [2, 1, 1], false) && rest.spin == 0.0
+    g.work.arms[arm.idx].t = 2
+    let first = wl_prop(mut g, arm)
+    assert first.flags == 1 && first.look & 0x1FF_FFFF == rest.look && first.phase > 0.03 && first.phase < 0.032
+    g.clock += 40
+    g.work.arms[arm.idx].t = 42
+    assert wl_prop(mut g, arm) == first
+    g.clock += 26
+    g.work.arms[arm.idx].t = 2
+    let second = wl_prop(mut g, arm)
+    assert second.look != first.look && second.phase == first.phase
+}
+
+test "a bin shows how full it is, a pad its drones and the one on its way" {
+    let g = Game.new()
+    let bin = wl_put(mut g, "part_bin", 0, 64, 0, 0)
+    assert wl_prop(mut g, bin).look == 0
+    g.work.containers[bin.idx].items[0] = ic_work.Stack.of(g.work.t.item("steel_ingot"), 1)
+    assert wl_prop(mut g, bin).look == 1
+    for k in 0..27u64 { g.work.containers[bin.idx].items[k] = ic_work.Stack.of(g.work.t.item("steel_ingot"), 64) }
+    assert wl_prop(mut g, bin).look == 7
+    let pad = wl_put(mut g, "drone_pad", 9, 64, 0, 0)
+    assert wl_prop(mut g, pad).look == 0 && wl_prop(mut g, pad).flags == 0
+    g.work.pad_drones.insert(ic_work.CellKey { dim: 0, x: 9, y: 64, z: 0 }, 2)
+    assert wl_prop(mut g, pad).look == 2
+}
+
+test "each tray keeps its number until it leaves, and a belt taken down leaves none behind" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let c = wl_put(mut g, "conveyor_belt", 5, 64, 0, 1)
+    let at = g.work.place_of(c)
+    let steel = ic_work.Stack.of(g.work.t.item("steel_ingot"), 5)
+    g.work.belts[c.idx].items.push(ic_work.Tray { stack: steel, at: 0.9 })
+    g.work.belts[c.idx].items.push(ic_work.Tray { stack: steel, at: 0.5 })
+    show_one(mut g, c)
+    assert g.scene.get(goods_id(at, TRAY_KIND)) is .Some(a) && a.look == 3 && a.flags != 0 && std.f64.abs(a.x - 5.9) < 0.01
+    assert g.scene.get(goods_id(at, TRAY_KIND + 1)) is .Some(b) && std.f64.abs(b.x - 5.5) < 0.01
+    // The front one leaves, a new one comes behind.
+    let _ = g.work.belts[c.idx].items.remove(0)?
+    g.work.belts[c.idx].items[0].at = 0.74
+    g.work.belts[c.idx].items.push(ic_work.Tray { stack: steel, at: 0.0 })
+    show_one(mut g, c)
+    assert g.scene.get(goods_id(at, TRAY_KIND)) is .None
+    assert g.scene.get(goods_id(at, TRAY_KIND + 1)) is .Some(n) && std.f64.abs(n.x - 5.74) < 0.01
+    assert g.scene.get(goods_id(at, TRAY_KIND + 2)) is .Some(l) && std.f64.abs(l.x - 5.0) < 0.01
+    provide { marrow.SimHost(sim) } { assert work_break(mut g, 0, at.pos) }
+    assert g.scene.len() == 0 && g.trays.len() == 0
+}
+
+test "an arm that grips says how far it is, so it does not start anew" {
+    let g = Game.new()
+    let arm = wl_put(mut g, "robot_arm", 0, 64, 0, 0)
+    g.clock = 500
+    g.work.arms[arm.idx].t = 0
+    let empty = wl_prop(mut g, arm)
+    g.clock += 20
+    g.work.arms[arm.idx].t = 20
+    g.work.arms[arm.idx].held = ic_work.Stack.of(g.work.t.item("steel_ingot"), 1)
+    let full = wl_prop(mut g, arm)
+    assert empty.phase == 0.0 && full.look == empty.look && full.flags >> HELD_BITS != 0 && full.flags & 1 == 1
+    assert std.f64.abs(full.phase - 0.3125) < 0.001
+}

@@ -1,0 +1,734 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The server's half of the maps: who has the world map open, what each layer has for them, and the buttons of its places.
+// A new layer is a line in ic_site.LAYERS and one in `layer_marks`; the marks come from the area that has the places.
+
+/// How often a map that is open, and the letters on the mini map, are looked at for changes.
+const TOLD_TICKS: u64 = 40
+/// How often somebody looks around for works, markets and launch sites, and how far.
+const SPY_TICKS: u64 = 200
+const SPY_REACH: i64 = 5000
+const MAPS_SAVE: u16 = 1
+/// The least time between two answers, and between two buttons pressed.
+const ANSWER_GAP: u64 = 5
+const PRESS_GAP: u64 = 10
+/// How long a second press buys what the first one asked about.
+const SURE_TICKS: u64 = 600
+const OWN_PINS: u64 = 64
+const TRAIN_WAY: u64 = 24
+/// The port of the first capital of Valemont lies away from the town.
+const VALEMONT_PORT: (i64, i64) = (1468, -1052)
+
+/// What the client of one player was told.
+struct Looker {
+    player: u32
+    /// A bit for each layer on their open map, 0 when it is closed, and the sum of what each layer last had.
+    layers: u32
+    sums: Vec<u64>
+    due: u64
+    pins: u64
+    /// How many places of the nation map they know to stand here.
+    copies: u64
+    ways: u64
+    sat: u64
+    pressed: u64
+    /// The oil plot they were asked about, by its row, and until when.
+    sure: Option<(u64, u64)>
+}
+
+/// The harbours of the works, the frontiers and the lands off the coast.
+const HARBOURS: [(str, i64, i64); 23] = [
+    ("Valemont Works", 1696, -2400), ("Ostrand Works", -1776, -3104), ("Red Mesa Works", 96, 3760), ("Ironhaven Works", 7248, -12224),
+    ("Tarnfell Works", -8144, -12624), ("Verdant Works", -12480, -5696), ("Sunreach Works", -7376, 3072), ("Brinehold Works", 8064, -1520),
+    ("Saltmarsh Works", -4064, 8400), ("Kaldera Works", 5728, 5664), ("Free Port", 14112, 10240), ("Space Coast", 14016, -12080),
+    ("Quarry Land", -14016, 13840), ("Ostrand Frontier", 1104, 12592), ("Valemont Frontier", 2224, -12864), ("Red Mesa Frontier", -4320, -13760),
+    ("Verdant Frontier", -8816, -3360), ("Ironhaven Frontier", 5968, -7632), ("Brinehold Frontier", 12304, -1680), ("Saltmarsh Frontier", -7616, 8832),
+    ("Tarnfell Frontier", -7664, -9792), ("Kaldera Frontier", 7360, 9936), ("Sunreach Frontier", -10992, 2752),
+]
+/// Two harbours nearer than this are one on the map.
+const SAME_PORT: i64 = 90
+const LAUNCH_GROUNDS: [[i64; 4]; 2] = [[14688, -12912, 14992, -12608], [14544, -11232, 14848, -10928]]
+/// What the layer of industry and places shows, and how many of it at most.
+const FOUND: [str; 18] = ["steel_mill", "aluminum_smelter", "titanium_works", "superalloy_foundry", "defense_hq", "military_base", "scrapyard", "aerolite_plant", "lumber_mill",
+    "oil_field", "port", "quarry_works", "crossroads_market", "frostpine_post", "gull_harbor", "mangrove_landing", "copperhead_gulch", "sandreach_bazaar"]
+const FOUND_MOST: u64 = 250
+
+/// Only `known` is saved. `places` waits until it is known that this is the nations world; `sights` are those satellites see.
+pub struct Maps {
+    lookers: Vec<Looker>, asks: Vec<(u32, ic_site.MapAsk)>, places: Vec<ic_realm.RegionPlace>, sights: Vec<Sight>
+    /// The places somebody has been near enough to for the world map, by where they are. A map with more of them keeps what is known.
+    known: Map<(i64, i64), bool>
+}
+
+pub fn Maps.new() -> Maps { Maps { lookers: [], asks: [], places: [], sights: [], known: Map.new() } }
+
+fn Maps.looker(mut m: Maps, player: u32) -> u64 {
+    if m.lookers.find_index({ l => l.player == player }) is .Some(i) { return i }
+    m.lookers.push(Looker { player: player, layers: 0, sums: Vec.filled(ic_site.LAYERS.len(), 0u64), due: 0, pins: 0, copies: 0, ways: 0, sat: 0, pressed: 0, sure: .None })
+    m.lookers.len() - 1
+}
+
+fn maps_leave(mut g: Game, player: u32) { g.maps.lookers = g.maps.lookers.filter { l => l.player != player } }
+
+fn maps_view() -> View { View { area: .Maps, anchored: false } }
+
+fn maps_apps(mut out: Vec<App>) { out.push(App { order: 15, label: "World map", item: "minecraft:filled_map", color: 0x0E7490FF, badge: 0, view: maps_view() }) }
+
+/// Only the room for the map: its window, its marks and the page beside it are the client's.
+fn world_page() -> ic_ui.Page {
+    let p = ic_ui.Page.new("World map")
+    p.widgets.push(.Land { verb: 0, x: 0, z: 0, wide: 0, patches: [], markers: [] })
+    p
+}
+
+fn maps_page(mut g: Game, player: u32, v: View) -> Option<ic_ui.Page> needs { marrow.WorldRead, marrow.WorldWrite } {
+    if v.kind == ATLAS { return atlas_page(mut g, player, v) }
+    if v.kind == CONSOLE { return console_page(g, player) }
+    .Some(if v.kind == DIRECTORY { board_page(g, v) } else { world_page() })
+}
+
+fn Game.has_map_open(g: Game, player: u32) -> bool {
+    for s in g.sessions { if s.player == player { return if s.view is .Some(v) { v.area == .Maps && v.kind == 0 } else { false } } }
+    false
+}
+
+/// What a client asked since the last tick, then what changed on the maps that are open.
+fn maps_tick(mut g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    // In place of the list a save brought, which may be from another version of the map.
+    if g.realty.open && !g.maps.places.is_empty() { g.lands.realm.regions.places = std.mem.take(mut g.maps.places) }
+    for (player, ask) in std.mem.take(mut g.maps.asks) {
+        let i = g.maps.looker(player)
+        match ask {
+            .Open => { let _ = g.open(player, maps_view()) },
+            .Item { item } => guide_item(mut g, player, item),
+            .Look { fresh, layers } => {
+                g.maps.lookers[i].layers = layers
+                if fresh { g.maps.lookers[i].sums = Vec.filled(ic_site.LAYERS.len(), 0u64) }
+                g.maps.lookers[i].due = std.num.min(g.maps.lookers[i].due, g.clock + ANSWER_GAP)
+            },
+            .Press { layer, id } => {
+                if g.clock < g.maps.lookers[i].pressed || !g.has_map_open(player) { continue }
+                g.maps.lookers[i].pressed = g.clock + PRESS_GAP
+                let said = press_mark(mut g, i, layer, id)
+                send_parts(player, CH_MAP, ic_site.pack_tell(.Said { text: said }))
+                g.maps.lookers[i].due = g.clock
+            },
+        }
+    }
+    if g.has_towns() && crowd.count > 0 && g.clock % SPY_TICKS == 0 {
+        let k = g.clock / SPY_TICKS % crowd.count
+        if crowd.dims[k] == 0 { spy_around(mut g, crowd.xs[k], crowd.zs[k]) }
+    }
+    for k in 0..crowd.count {
+        let player = crowd.ids[k]
+        let i = g.maps.looker(player)
+        if (g.clock + player.to_u64()) % TOLD_TICKS == 0 { tell_pins(mut g, i) }
+        if (g.clock + player.to_u64()) % 20 == 0 { maps_second(mut g, i, crowd.dims[k], crowd.xs[k], crowd.zs[k]) }
+        if g.maps.lookers[i].layers == 0 || g.clock < g.maps.lookers[i].due { continue }
+        g.maps.lookers[i].due = g.clock + TOLD_TICKS
+        if g.has_map_open(player) { tell_layers(mut g, i, crowd) } else { g.maps.lookers[i].layers = 0 }
+    }
+}
+
+/// What stands within reach of here is on everybody's world map from now on.
+fn spy_around(mut g: Game, x: i64, z: i64) {
+    for p in g.realty.places.all {
+        let (dx, dz) = (p.x - x, p.z - z)
+        if dx * dx + dz * dz <= SPY_REACH * SPY_REACH { g.maps.known.insert((p.x, p.z), true) }
+    }
+}
+
+fn maps_save(g: Game) -> Vec<u8> {
+    let w = ic_core.SaveWriter.new(MAPS_SAVE)
+    let known: Vec<(i64, i64)> = []
+    g.maps.known.for_each { at, _known => known.push(at) }
+    known.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for (x, z) in known {
+        w.i64(x)
+        w.i64(z)
+    }
+    w.finish()
+}
+
+fn maps_load(mut g: Game, move data: Vec<u8>) fails { ic_core.SaveError } {
+    let r = ic_core.SaveReader.new(move data, MAPS_SAVE)?
+    let near: Map<(i64, i64), bool> = Map.new()
+    while r.remaining() > 0 {
+        let x = r.i64()?
+        near.insert((x, r.i64()?), true)
+    }
+    g.maps.known = near
+}
+
+/// The player a map is for, and where they stand.
+struct Onlooker { player: u32, who: ic_site.Who, x: i64, z: i64 }
+
+fn onlooker(mut g: Game, player: u32) -> Option<Onlooker> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (_dim, x, _y, z, _yaw) = ic_host.server_player_pose(player)?
+    let key = g.trade.account(player)
+    if key == 0 { return .None }
+    .Some(Onlooker { player: player, who: who_is(g, player, key), x: whole(x), z: whole(z) })
+}
+
+fn tell_layers(mut g: Game, i: u64, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let .Some(o) = onlooker(mut g, g.maps.lookers[i].player) else { return }
+    for k in 0..ic_site.LAYERS.len() {
+        let layer = ic_site.LAYERS[k].layer
+        // The towns of the nations world are the client's own: an empty list from here would wipe them.
+        if layer == .Towns && g.realty.open || g.maps.lookers[i].layers >> k.to_u32() & 1 == 0 {
+            g.maps.lookers[i].sums[k] = 0
+            continue
+        }
+        let marks = layer_marks(g, layer, o, crowd)
+        if marks.len() > layer.most() { marks = marks.slice(0, layer.most()) }
+        let raw = ic_site.pack_tell(.Marks { layer: layer, marks: marks })
+        let sum = std.hash.xxh64(raw, 0)
+        if sum == g.maps.lookers[i].sums[k] { continue }
+        g.maps.lookers[i].sums[k] = sum
+        send_parts(o.player, CH_MAP, raw)
+    }
+}
+
+/// `Looker.pins` once they know that there are no nations and no pins.
+const NO_PINS: u64 = 1
+
+/// The spawn town, the player's own ground and the hideouts they know, as letters for the mini map.
+fn pins_of(g: Game, o: Onlooker) -> Vec<ic_site.Pin> {
+    let pins: Vec<ic_site.Pin> = []
+    if g.town_middle() is .Some((x, _y, z)) { pins.push(ic_site.Pin { x: x, z: z, letter: "S", ink: 0xF59E0B }) }
+    for d in g.realty.land.deeds {
+        if pins.len() > OWN_PINS { break }
+        if !d.shared_with(o.who) { continue }
+        let (x, z) = d.area.middle()
+        pins.push(ic_site.Pin { x: x, z: z, letter: "H", ink: 0x22C55E })
+    }
+    for s in g.lands.realm.crime.sites {
+        if g.lands.realm.knows_stash(o.who.key, s.id) { pins.push(ic_site.Pin { x: s.x, z: s.z, letter: ic_realm.gang_field(g.lands.t, s.faction, 4), ink: gang_ink(g, s.faction) }) }
+    }
+    pins
+}
+
+fn tell_pins(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    if g.maps.lookers[i].pins == NO_PINS && !g.has_towns() && g.realty.land.deeds.is_empty() && g.lands.realm.crime.sites.is_empty() { return }
+    let .Some(o) = onlooker(mut g, g.maps.lookers[i].player) else { return }
+    if g.maps.lookers[i].pins == 0 { send_parts(o.player, CH_MAP, ic_site.pack_tell(.Hello)) }
+    if g.maps.lookers[i].copies != g.built.twins.len() {
+        g.maps.lookers[i].copies = g.built.twins.len()
+        send_parts(o.player, CH_MAP, ic_site.pack_tell(.Copies { twins: g.built.twins.clone() }))
+    }
+    let pins = pins_of(g, o)
+    let blank = !g.realty.open && pins.is_empty()
+    let raw = ic_site.pack_tell(.Near { nations: g.realty.open, pins: pins })
+    let sum = if blank { NO_PINS } else { std.hash.xxh64(raw, 0) }
+    if sum == g.maps.lookers[i].pins { return }
+    g.maps.lookers[i].pins = sum
+    send_parts(o.player, CH_MAP, raw)
+}
+
+fn gang_ink(g: Game, gang: str) -> u32 { ((std.num.parse_i64(ic_realm.gang_field(g.lands.t, gang, 2)) ?? 0) & 0xFFFFFF).to_u32() }
+
+// ---- the way to a place ----
+
+/// Gives a player a waypoint: a line with an arrow at the top of their screen until they are there. For anything a player
+/// asks the way to; what their work leads to for as long as it lasts is a line in `ways_of`.
+fn point_to(player: u32, goal: ic_site.Goal) needs { marrow.Net } { send_parts(player, CH_MAP, ic_site.pack_tell(.Head { to: .Some(goal.clone()) })) }
+
+/// Ends the player's waypoint, if there is one.
+fn stop_way(player: u32) needs { marrow.Net } { send_parts(player, CH_MAP, ic_site.pack_tell(.Head { to: .None })) }
+
+fn ways_of(g: Game, player: u32, key: u64) -> Vec<ic_site.Goal> needs { marrow.WorldRead } {
+    let out: Vec<ic_site.Goal> = []
+    if haul_way(g.trade.market, key) is .Some(w) { out.push(w) }
+    if gps_way(g, player, key) is .Some(w) { out.push(w) }
+    out
+}
+
+/// What a player at `x`, `z` finds, where their work leads them, and every fifth time what their satellite sees.
+fn maps_second(mut g: Game, i: u64, dim: i32, x: i64, z: i64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let player = g.maps.lookers[i].player
+    let key = g.trade.account(player)
+    if key == 0 { return }
+    if dim == 0 { find_places(mut g, player, key, x, z) }
+    if (g.clock + player.to_u64()) % 100 == 0 && g.combat.rules.perk_has(key, "gps") {
+        let raw = ic_site.pack_tell(.Sat { near: if dim == 0 { sat_goal(g, x, z) } else { .None } })
+        let sum = std.hash.xxh64(raw, 0)
+        if sum != g.maps.lookers[i].sat { send_parts(player, CH_MAP, raw) }
+        g.maps.lookers[i].sat = sum
+    }
+    let ways = ways_of(g, player, key)
+    if ways.is_empty() && g.maps.lookers[i].ways == 0 { return }
+    let none = ways.is_empty()
+    let raw = ic_site.pack_tell(.Ways { ways: ways })
+    let sum = if none { 0 } else { std.hash.xxh64(raw, 0) }
+    if sum == g.maps.lookers[i].ways { return }
+    g.maps.lookers[i].ways = sum
+    send_parts(player, CH_MAP, raw)
+}
+
+/// The yard a load has to go to next. Somebody else's load only shows to who drives the truck with it.
+fn haul_way(m: ic_market.Market, key: u64) -> Option<ic_site.Goal> {
+    if m.no_arrow(key) { return .None }
+    let load = m.haul.active[m.haul_job(key)?]
+    if load.owner != key && !m.trucks.any({ t => t.id == load.truck && t.driver == key }) { return .None }
+    let waits = load.state == ic_market.WAITS
+    let words = if waits { "Load at the ${load.from}" } else { "Deliver to the ${load.to}" }
+    if m.loadings.find_index({ l => l.u == key }) is .Some(l) { words = "${if m.loadings[l].unload { "Unloading" } else { "Loading" }}, ${m.loadings[l].left} s: stay stopped" } else {
+        if load.started { words = "$words  |  time ${if load.ticks < load.limit { ic_market.clock(load.limit - load.ticks) } else { "late, pay falling" }}" }
+        if load.damage > 0.0 { words = "$words  |  damage ${whole(load.damage * 100.0 + 0.5)}%" }
+    }
+    .Some(ic_site.Goal { name: words, x: if waits { load.x0 } else { load.x }, z: if waits { load.z0 } else { load.z }, near: 16, there: "You are at the yard", ink: 0x5EEAD4 })
+}
+
+// ---- the layers ----
+
+/// Where the marks of a layer come from. In the nations world towns are the client's own, which also adds the named places of the map.
+fn layer_marks(g: Game, layer: ic_site.Layer, o: Onlooker, crowd: Crowd) -> Vec<ic_site.Mark> needs { marrow.WorldRead } {
+    match layer {
+        .Towns => nation_towns(g, o.who.key),
+        .Places => found_marks(g, o, false),
+        .Ports => port_marks(g, o),
+        .Airports => airport_marks(g),
+        .Shops => shop_marks(g, o),
+        .Yards => yard_marks(g, o),
+        .Shipyards => shipyard_marks(g, o),
+        .LandSale => sale_marks(g, o),
+        .LandOwn => own_marks(g, o),
+        .Launch => launch_marks(g, o),
+        .Robots => robot_marks(g, o),
+        .Vehicles => vehicle_marks(g, o),
+        .Traffic => traffic_marks(g),
+        .Players => player_marks(o, crowd),
+        .Hideouts => hideout_marks(g, o),
+        .HugeLand => huge_marks(g),
+        .OilPlots => oil_marks(g, o),
+        .Mines => mine_marks(g),
+        .Companies => company_marks(g),
+        .Attacks => attack_marks(g, o),
+    }
+}
+
+/// Whether nothing of `seen` is this near; then it is of them from now on.
+fn first_near(mut seen: Vec<(i64, i64)>, x: i64, z: i64, reach: i64) -> bool {
+    if seen.any({ s => (s.0 - x).abs() < reach && (s.1 - z).abs() < reach }) { return false }
+    seen.push((x, z))
+    true
+}
+
+fn port_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    let seen: Vec<(i64, i64)> = []
+    for p in g.waters.sea.ports {
+        if !first_near(mut seen, p.pos.x, p.pos.z, SAME_PORT) { continue }
+        out.push(ic_site.Mark { id: "port_${p.pos.x}_${p.pos.z}", name: p.name.clone(), x: p.pos.x, z: p.pos.z, text: if p.layout is .Some(_) { "Port with a dock. Sea freight loads here." } else { "Port, not built yet." } })
+    }
+    for s in g.trade.market.ship.stops {
+        if s.kind == "harbour" && first_near(mut seen, s.x, s.z, SAME_PORT) { out.push(ic_site.Mark { id: "stop_${s.name}", name: s.name.clone(), x: s.x, z: s.z, text: "Harbour: tickets and cargo ships." }) }
+    }
+    for s in g.realty.map.sites {
+        // The ports ships sail between: one a nation.
+        if !g.realty.open || !(s.kind == "capital" || s.id == "tarnfell_town_5") { continue }
+        if s.harbour is .Some(h) {
+            let (x, z) = if s.id == "valemont_capital_1" { VALEMONT_PORT } else { (h.0, h.1) }
+            if first_near(mut seen, x, z, SAME_PORT) { out.push(ic_site.Mark { id: "site_${s.id}", name: "${s.name} port", x: x, z: z, text: "Country port." }) }
+        }
+    }
+    if g.realty.open { for h in HARBOURS { out.push(ic_site.Mark { id: "area_port_${h.0}", name: "${h.0} harbour", x: h.1, z: h.2, text: "Harbour and quay" }) } }
+    // The shipping company's own berths, and the ports that players built.
+    let c = g.waters.company
+    let accounts = ic_sea.accounts_of(g.trade.market, o.who.key)
+    for i in 0..c.atlas.places.len() {
+        let p = c.atlas.places[i]
+        if p.kind != .Port { continue }
+        let own = accounts.any({ a => c.owns(a, i.to_u32()) })
+        if own || p.owner != "" { out.push(ic_site.Mark { id: "cargo_${p.id}", name: p.name.clone(), x: p.x, z: p.z, icon: if own { .Some(.Berth) } else { .None }, text: if own { "Your berth" } else { "Port" } }) }
+    }
+    out
+}
+
+fn airport_marks(g: Game) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.realty.open { return out }
+    for p in g.realty.places.all {
+        if p.kind != "airport" || p.note.starts_with("park") { continue }
+        let open = g.airport_open(p.id)
+        let building = g.airport_building(p.id)
+        let mark = ic_site.Mark { id: "air_${p.name}", name: p.name.clone(), x: p.x, z: p.z, ink: if building { 0xFBBF24 } else { 0x9CA3AF }, icon: .Some(.AirportClosed),
+            text: "${if p.note.starts_with("intl") { "International airport" } else { "Airstrip" }}. ${if open { "Open: flights and tickets." } else if building { "Being built, no flights yet." } else { "Closed, no flights." }}" }
+        if open {
+            mark.icon = .Some(.Airport)
+            mark.ink = 0x4ADE80
+            mark.w = p.high.0 - p.low.0 + 1
+            mark.d = p.high.1 - p.low.1 + 1
+        }
+        out.push(mark)
+    }
+    out
+}
+
+/// The numbers of the nearest `most` of these spots, still in their order, so that a step does not send a whole layer anew.
+fn nearest_marks(o: Onlooker, spots: Vec<(i64, i64, u64)>, most: u64) -> Vec<u64> {
+    let by: Vec<(f64, u64)> = []
+    for (x, z, i) in spots { by.push((ic_core.hypot((x - o.x).to_f64(), (z - o.z).to_f64()), i)) }
+    if by.len() > most {
+        by.sort_by { a, b => a.0.cmp(b.0) }
+        by = by.slice(0, most)
+        by.sort_by { a, b => a.1.cmp(b.1) }
+    }
+    let out: Vec<u64> = []
+    for (_far, i) in by { out.push(i) }
+    out
+}
+
+fn shop_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if g.has_towns() { for p in g.realty.places.all { if p.kind == "car_dealer" { out.push(ic_site.Mark { id: "cars_${p.x}_${p.z}", name: "Car dealer", x: p.x, z: p.z, text: "Buy and sell cars." }) } } }
+    for s in g.trade.market.ship.stops { if s.kind == "market" { out.push(ic_site.Mark { id: "market_${s.x}_${s.z}", name: s.name.clone(), x: s.x, z: s.z, text: "Market." }) } }
+    let text = if ic_people.is_open(g.folk.people.t, "shop", g.folk.town.day_time, false) { "Open." } else { "Closed for the night." }
+    let spots: Vec<(i64, i64, u64)> = []
+    for i in 0..g.desk.stores.len() { spots.push((g.desk.stores[i].clerk.x, g.desk.stores[i].clerk.z, i)) }
+    for i in nearest_marks(o, spots, FOUND_MOST) {
+        let s = g.desk.stores[i]
+        let what = s.what.replace("a ", "")
+        out.push(ic_site.Mark { id: "store_$i", name: ic_site.nation_name(what.replace(" ", "_")), x: s.clerk.x, z: s.clerk.z, text: text.clone() })
+    }
+    out
+}
+
+fn yard_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let m = g.trade.market
+    let out: Vec<ic_site.Mark> = []
+    let job = m.haul_job(o.who.key)
+    for s in m.ship.stops {
+        if s.kind != "yard" { continue }
+        let text = "Firms load and unload here."
+        if job is .Some(i) {
+            let load = m.haul.active[i]
+            if s.x == load.x && s.z == load.z { text = "Deliver your load of ${load.goods.lower()} here." }
+            else if load.state == ic_market.WAITS && s.x == load.x0 && s.z == load.z0 { text = "Pick up your load of ${load.goods.lower()} here." }
+        }
+        out.push(ic_site.Mark { id: "haul_${s.name}", name: s.name.clone(), x: s.x, z: s.z, text: text })
+    }
+    for p in g.waters.company.atlas.places { if p.kind == .Yard { out.push(ic_site.Mark { id: "cargo_${p.id}", name: p.name.clone(), x: p.x, z: p.z, text: "Loads from ${p.issuer}" }) } }
+    out
+}
+
+fn shipyard_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.realty.open { return out }
+    let land = g.realty.land
+    for d in g.waters.sea.docks {
+        let .Some(lot) = land.lot_named(d.id) else { continue }
+        let deed = land.deed_of(lot)
+        let own = deed is .Some(i) && land.deeds[i].shared_with(o.who)
+        let whose = if own { "Yours." } else if deed is .Some(_) { "Taken." } else { "${ic_core.money(land.price(g.realty.map, o.who, lot))}, buy it at its board or in the Buy land app." }
+        let (x, _y, z) = land.lots[lot].board
+        out.push(ic_site.Mark { id: "yard_${d.id}", name: d.name.clone(), x: x, z: z, ink: if own { 0x4ADE80 } else { 0 }, text: "${ic_site.nation_name(ic_sea.size_name(d.size))} shipyard. $whose" })
+    }
+    out
+}
+
+fn ground_mark(id: str, name: str, a: ic_site.Area, text: str) -> ic_site.Mark {
+    let (x, z) = a.middle()
+    ic_site.Mark { id: id.clone(), name: name.clone(), x: x, z: z, w: a.width(), d: a.depth(), text: text.clone() }
+}
+
+/// The lots nobody has bought, the nearest ones when there are more than a layer holds, and the blocks of the huge lands.
+fn sale_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.has_towns() { return out }
+    let land = g.realty.land
+    let sold: Map<u64, bool> = Map.new()
+    for d in land.deeds { if land.lot(d) is .Some(i) { sold.insert(i, true) } }
+    let free: Vec<(i64, i64, u64)> = []
+    for i in 0..land.lots.len() {
+        if sold.contains(i) { continue }
+        let (x, z) = land.lots[i].area.middle()
+        free.push((x, z, i))
+    }
+    for i in nearest_marks(o, free, ic_site.Layer.LandSale.most() - land.blocks.len()) {
+        let l = land.lots[i]
+        let price = ic_core.money(land.price(g.realty.map, o.who, i))
+        let name = if l.nation == "" { l.title(land.kinds) } else { "${l.title(land.kinds)}, ${ic_site.nation_name(l.nation)}" }
+        out.push(ground_mark("lot_${l.key}", name, l.area, if l.kind == "park_plot" { "Industrial park plot, $price." } else { "For sale: $price.\nPlot ${l.area.width()} x ${l.area.depth()} blocks. Buy it at its board or in the Buy land app." }))
+    }
+    // The rows of one land follow each other.
+    let nth: u64 = 0
+    for i in 0..land.blocks.len() {
+        let (name, area) = land.blocks[i]
+        nth = if i > 0 && land.blocks[i - 1].0 == name { nth + 1 } else { 1 }
+        out.push(ground_mark("block_$i", "$name block $nth", area, "Huge land: level within 2 blocks, any parcel size"))
+    }
+    out
+}
+
+fn huge_marks(g: Game) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.realty.open { return out }
+    let land = g.realty.land
+    for (name, area) in land.lands {
+        let pieces: u64 = 0
+        for b in land.blocks { if b.1.inside(area) { pieces += 1 } }
+        let (x, z) = area.middle()
+        out.push(ic_site.Mark { id: "land_$name", name: "Huge land for sale: $name", x: x, z: z,
+            text: "Flat building ground in $pieces pieces among the hills, with an airfield and a port.\nBuy it in the Buy land app; fly there from a main airport." })
+    }
+    out
+}
+
+fn own_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let land = g.realty.land
+    let out: Vec<ic_site.Mark> = []
+    for d in land.deeds {
+        // Oil plots have marks of their own.
+        if !d.shared_with(o.who) || d.what is .Oil { .. } { continue }
+        let name = if d.sign != "" { d.sign.clone() } else if d.what is .Lot { .. } { land.title(d) } else { "Your land" }
+        let whose = if d.company != "" { "Company: ${land.owner_label(d)}" } else if d.owner.key == o.who.key { "Yours." } else { "Owner: ${land.owner_label(d)}" }
+        let mark = ground_mark("deed_${d.id}", name, d.area, "$whose\nPlot ${d.area.width()} x ${d.area.depth()} blocks.")
+        if d.company != "" { mark.icon = .Some(.Hq) }
+        out.push(mark)
+    }
+    for k in g.campus.orders {
+        if !land.deeds.any({ d => d.id == k.deed && d.shared_with(o.who) }) { continue }
+        for i in 0..k.slots.len() {
+            let s = k.slots[i]
+            if s.step != .Building || s.state != .Done { continue }
+            let mark = ground_mark("bld_${k.id}_$i", ic_site.nation_name(s.piece), s.area, "Your building.")
+            mark.ink = 0xD1D5DB
+            out.push(mark)
+        }
+    }
+    out
+}
+
+/// What stands about the country, as far as anybody has been near it: launch sites, or works, markets and all the rest.
+fn found_marks(g: Game, o: Onlooker, launch: bool) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.has_towns() { return out }
+    let all = g.realty.places.all
+    let spots: Vec<(i64, i64, u64)> = []
+    for i in 0..all.len() {
+        if !g.maps.known.contains((all[i].x, all[i].z)) { continue }
+        let kind = all[i].kind.clone()
+        if launch && kind == "launch_facility" || !launch && FOUND.any({ k => k == kind }) { spots.push((all[i].x, all[i].z, i)) }
+    }
+    for i in nearest_marks(o, spots, FOUND_MOST) {
+        out.push(ic_site.Mark { id: "st_${all[i].x}_${all[i].z}", name: if all[i].kind == "oil_field" { "Oil Field" } else { all[i].name.clone() }, x: all[i].x, z: all[i].z, text: if launch { "A launch site." } else { "Found out in the country." } })
+    }
+    out
+}
+
+fn mine_marks(g: Game) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.realty.open { return out }
+    let t = g.grid.mines.t
+    let land = g.realty.land
+    for i in 0..t.mines.len() {
+        let m = t.mines[i]
+        let (free, all, price) = (0u64, 0u64, 0i64)
+        for pad in 0..t.pads.len() {
+            if t.pads[pad].mine != i { continue }
+            let .Some(lot) = pad_lot(g, pad) else { continue }
+            all += 1
+            price = land.lots[lot].price
+            if land.deed_of(lot) is .None { free += 1 }
+        }
+        out.push(ic_site.Mark { id: "mine_${m.id}", name: m.name.clone(), x: m.store.0, z: m.store.1,
+            text: "${if m.quarry { "Quarry" } else { "Mine" }}. Site access ${ic_core.money(m.access_price())} once, then a plot ${ic_core.money(price)} or ${ic_core.money(m.rent_price())} a day. $free of $all plots free." })
+    }
+    out
+}
+
+fn attack_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    for w in g.camp.war.warnings(o.who.key, g.lands.t) {
+        let (x, z) = w.area.middle()
+        out.push(ic_site.Mark { id: "warn_${w.site}", name: "Attack warning", x: x, z: z, w: w.area.x1 - w.area.x0 + 1, d: w.area.z1 - w.area.z0 + 1, text: w.words.clone() })
+    }
+    out
+}
+
+const HEAD_OFFICE: str = " headquarters"
+
+fn company_marks(g: Game) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.has_towns() { return out }
+    let all = g.realty.places.all
+    for p in all {
+        if p.kind != "company" { continue }
+        let head = p.name.ends_with(HEAD_OFFICE)
+        let land = if p.nation != "" { ic_site.nation_name(p.nation) } else if all.find_index({ a => a.kind == "area" && a.away(p.x, p.z) == 0 }) is .Some(i) { "the ${all[i].name.lower()}" } else { "no country" }
+        out.push(ic_site.Mark { id: "co_${p.x}_${p.z}", name: p.name.replace(HEAD_OFFICE, ""), x: p.x, z: p.z, icon: .Some(if head { .Hq } else { .Building }),
+            text: "${if head { "Head office" } else { "Branch" }} in $land: ${p.note}. Counter in front of the building." })
+    }
+    if !g.realty.open { return out }
+    let names = g.trade.market.p
+    for c in CAMPUSES {
+        let .Some(i) = names.co_id.find_index({ id => id == c.0 }) else { continue }
+        out.push(ic_site.Mark { id: "firm_${c.0}", name: "${names.co_name[i]}$HEAD_OFFICE", x: c.1, z: c.2, icon: .Some(.Hq), text: "A company's headquarters." })
+    }
+    out
+}
+
+fn launch_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out = found_marks(g, o, true)
+    if g.realty.open {
+        for p in g.realty.places.all {
+            if p.kind != "company" || p.note != "rockets" { continue }
+            out.push(ic_site.Mark { id: "co_${p.x}_${p.z}", name: p.name.clone(), x: p.x, z: p.z, w: p.high.0 - p.low.0 + 1, d: p.high.1 - p.low.1 + 1, text: "A rocket company's site." })
+        }
+        for i in 0..LAUNCH_GROUNDS.len() {
+            let r = LAUNCH_GROUNDS[i]
+            out.push(ic_site.Mark { id: "area_launch_$i", name: "Space Coast launch ground ${i + 1}", x: (r[0] + r[2]) / 2, z: (r[1] + r[3]) / 2, w: r[2] - r[0], d: r[3] - r[1], text: "Flat ground for launches" })
+        }
+    }
+    let m = g.trade.market
+    for p in g.cosmos.space.site.pieces {
+        if p.kind != .Mount || !belongs(m, p.owner, o.who.key) { continue }
+        out.push(ic_site.Mark { id: "pad_${p.pos.x}_${p.pos.y}_${p.pos.z}", name: "Launch mount", x: p.pos.x, z: p.pos.z, text: "Owner: ${owner_name(m, p.owner)}." })
+    }
+    out
+}
+
+fn robot_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    for i in 0..g.work.bots.len() {
+        let b = g.work.bots[i]
+        if b.owner != o.who.key || b.packed || b.dim != 0 { continue }
+        out.push(ic_site.Mark { id: "robot_${b.id}", name: "${g.work.t.robots[b.def.to_u64()].display} #${b.id}", x: whole(b.x), z: whole(b.z), text: g.work.bot_text(i) })
+    }
+    out
+}
+
+/// The player's shipments, freight, cargo vehicles, cars and rockets.
+fn vehicle_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    let m = g.trade.market
+    for s in m.ship.list {
+        if s.owner != o.who.key || s.stage != ic_market.TRANSIT { continue }
+        let part = std.f64.clamp((m.now - s.began).to_f64() / std.num.max(1, s.eta - s.began).to_f64(), 0.0, 1.0)
+        let left = std.num.max(0, (s.eta - m.now) / 20)
+        out.push(ic_site.Mark { id: "parcel_${s.id}", name: if s.title == "" { "Your shipment" } else { s.title.clone() },
+            x: s.x0 + whole((s.x - s.x0).to_f64() * part + 0.5), z: s.z0 + whole((s.z - s.z0).to_f64() * part + 0.5), route: [(s.x0, s.z0), (s.x, s.z)],
+            icon: .Some(if s.way == ic_market.BOAT { .Ship } else if s.way == ic_market.HELI || s.way == ic_market.DRONE || s.way == ic_market.AIR { .Plane } else { .Truck }),
+            text: "${ic_market.way_name(s.way)}${if s.to == "" { "" } else { " to ${s.to}" }}.\nArrives in ${if left >= 120 { "${left / 60} min" } else { "$left s" }}." })
+    }
+    if g.waters.sea.job_of(o.who.key) is .Some(i) {
+        let j = g.waters.sea.jobs[i]
+        out.push(ic_site.Mark { id: "freight", name: "Freight to ${j.dest_name}", x: j.dest.x, z: j.dest.z, icon: .Some(.Ship), route: [(j.from.x, j.from.z), (j.dest.x, j.dest.z)],
+            text: "Your harbour freight job: ${j.count} items, pays ${ic_core.money(j.reward)}." })
+    }
+    let c = g.waters.company
+    let accounts = ic_sea.accounts_of(m, o.who.key)
+    for v in c.vehicles {
+        if !accounts.contains(v.account) { continue }
+        let .Some(i) = c.trip_of(v.id) else { continue }
+        if c.trips[i].step != .Travel { continue }
+        let (x, z) = c.whereabouts(c.trips[i], m.now)
+        out.push(ic_site.Mark { id: "cargo_${v.id}", name: v.name(), x: whole(x), z: whole(z), text: c.sentence(c.trips[i], m.now),
+            icon: .Some(match ic_sea.RIDES[v.ride].mode { .Air => .Plane, .Sea => .Ship, .Truck => .Truck }) })
+    }
+    let garage = g.garage.m
+    for i in 0..garage.v.len() {
+        let v = garage.v[i]
+        if v.extra.owner != o.who.key || v.dim != 0 || v.removed != 0 { continue }
+        let name = ic_move.car_kind_label(garage, i)
+        out.push(ic_site.Mark { id: "car_${v.uid}", name: if name == "" { "Race car" } else { name }, x: whole(v.x), z: whole(v.z), text: "Your car." })
+    }
+    for f in g.cosmos.space.flights {
+        if !f.active() || !belongs(m, f.owner, o.who.key) { continue }
+        let at = f.pose(g.cosmos.catalog, 0, (g.cosmos.now - f.start).to_f64())
+        out.push(ic_site.Mark { id: "flight_${f.id}", name: "Your rocket", x: whole(at.x + 0.5), z: whole(at.z + 0.5), icon: .Some(.Rocket), text: if f.phase is .Countdown { "Counting down." } else { "In flight." } })
+    }
+    out
+}
+
+fn traffic_marks(g: Game) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    let net = g.rails.net
+    for l in net.lines {
+        if !l.runs() { continue }
+        let e = l.train.engine
+        let end = if e.dir > 0 { l.to } else { l.from }
+        let way: Vec<(i64, i64)> = []
+        for n in 0..TRAIN_WAY {
+            let (x, _y, z) = l.track.at(e.s + (end - e.s) * n.to_f64() / (TRAIN_WAY - 1).to_f64())
+            way.push((whole(x + 0.5), whole(z + 0.5)))
+        }
+        let title = if l.owner is .Some(who) { who.title.clone() } else { "" }
+        out.push(ic_site.Mark { id: "train_${l.id}", name: if title == "" { l.name.clone() } else { title }, x: way[0].0, z: way[0].1, route: way,
+            text: "Train${if e.state == ic_rail.DWELL { ", waiting. Next: " } else { " heading to " }}${net.name_of(l.bound_for())}." })
+    }
+    for v in g.waters.sea.visits { out.push(ic_site.Mark { id: "npcship_${v.id}", name: "Cargo ship", x: whole(v.x), z: whole(v.z), icon: .Some(.Ship), text: if v.phase == .Docked { "In port." } else { "At sea." } }) }
+    out
+}
+
+fn player_marks(o: Onlooker, crowd: Crowd) -> Vec<ic_site.Mark> needs { marrow.WorldRead } {
+    let out: Vec<ic_site.Mark> = []
+    for i in 0..crowd.count {
+        let id = crowd.ids[i]
+        if id == o.player || crowd.dims[i] != 0 || ic_host.unseen(id) { continue }
+        let name = ic_host.player_name(id)
+        out.push(ic_site.Mark { id: "p_$name", name: name, x: crowd.xs[i], z: crowd.zs[i], text: "Friend." })
+    }
+    out
+}
+
+fn hideout_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    for p in g.lands.realm.hideout_pins(g.lands.t, o.who.key) {
+        if p.gang == "" { out.push(ic_site.Mark { id: "syn_${p.x}_${p.z}", name: p.name.clone(), x: p.x, z: p.z, text: "A hideout you know of." }) }
+    }
+    for s in g.lands.realm.crime.sites {
+        if g.lands.realm.knows_stash(o.who.key, s.id) { out.push(ic_site.Mark { id: "uw_${s.id}", name: s.name.clone(), x: s.x, z: s.z, ink: gang_ink(g, s.faction), text: "A place you have found." }) }
+    }
+    out
+}
+
+fn oil_marks(g: Game, o: Onlooker) -> Vec<ic_site.Mark> {
+    let out: Vec<ic_site.Mark> = []
+    if !g.realty.open { return out }
+    let t = g.work.t
+    for row in 0..t.oil_plots.len() {
+        let id = t.oil_plots.text(row, 0).to_owned()
+        let land = ic_site.nation_name(t.oil_plots.text(row, 1))
+        let area = area_of(ic_work.plot_rect(t, row, "box"))
+        let field = area_of(ic_work.plot_rect(t, row, "field"))
+        let pad = area_of(ic_work.plot_rect(t, row, "pad"))
+        let facts = "Sure oil (rich) all over the pumpjack field, ${field.width()} x ${field.depth()} blocks. Refinery ground ${pad.width()} x ${pad.depth()}."
+        let mark = ground_mark(id, "Oil plot for sale, $land", area, "${ic_core.money(ic_work.PLOT_PRICE)}. $facts")
+        if g.work.plot_of(row) is .None { mark.button = "Buy this plot" } else if viewer(g.trade, g.work, row, o.who.key).member {
+            mark.name = "Your oil plot, $land"
+            mark.icon = .Some(.LandOwn)
+            mark.text = facts
+        } else {
+            mark.name = "Oil plot (sold), $land"
+            mark.ink = 0x6B7280
+            mark.text = "Already sold."
+        }
+        out.push(mark)
+        let ground = ground_mark("${id}_field", "Pumpjack field, ${field.width()} x ${field.depth()}", field, "Pumpjacks go anywhere in here. The rest of the plot is the refinery ground.")
+        ground.ink = 0x16A34A
+        out.push(ground)
+    }
+    out
+}
+
+fn area_of(r: [i64; 4]) -> ic_site.Area { ic_site.Area { x0: r[0], z0: r[1], x1: r[2], z1: r[3] } }
+
+/// The button of a mark: only oil plots have one, and the first press only asks.
+fn press_mark(mut g: Game, i: u64, layer: ic_site.Layer, id: str) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let gone = "That is no longer there."
+    let player = g.maps.lookers[i].player
+    let key = g.trade.account(player)
+    let row = g.work.t.oil_plots.row(id) ?? return gone
+    if layer != .OilPlots || key == 0 || !g.realty.open || g.work.plot_of(row) is .Some(_) { return gone }
+    if g.maps.lookers[i].sure is .Some((asked, until)) && asked == row && g.clock <= until {
+        let said = plot_act(mut g, player, plot_view(row), ic_ui.Action { screen: 0, verb: ic_work.DO_BUY_PLOT })
+        if g.work.plot_of(row) is .Some(_) { g.maps.lookers[i].sure = .None }
+        return said
+    }
+    g.maps.lookers[i].sure = .Some((row, g.clock + SURE_TICKS))
+    let m = g.trade.market
+    let payer = match m.payer(key) { .Some(at) => m.biz.list[at].name.clone(), .None => m.player_name(key) }
+    "Press Buy again: $payer pays ${ic_core.money(ic_work.PLOT_PRICE)}."
+}

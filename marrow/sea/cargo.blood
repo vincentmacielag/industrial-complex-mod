@@ -1,0 +1,901 @@
+namespace ic_sea
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The shipping company: vehicles with hired crews that carry the company's loads or the player's own goods between the
+// places of the atlas. What it has, who may use it, its stores and its money; trips.blood moves it.
+// An account is "p:" and a player's key or "b:" and a company's id, as in ic_market.
+
+const HOUR: i64 = 72000
+const DAY: i64 = 24000
+const BAY_STACKS: u64 = 54
+const RENTED_STACKS: u64 = 54
+pub const OWN_STACKS: u64 = 216
+const MOST_VEHICLES: u64 = 30
+const MOST_CREW: u64 = 40
+
+/// What hired crews may earn one person in a real hour with nothing owned, and the most it ever gets to.
+const CAP_BASE: i64 = 30000
+const CAP_MOST: i64 = 2000000
+pub const BERTH: i64 = 150000
+pub const STAND: i64 = 100000
+/// A vehicle bought at the desk sells for this part of its price, in percent, less repairs.
+const SELL_PERCENT: i64 = 50
+
+const CREW_NAMES: [str; 20] = ["Ada", "Bruno", "Carmen", "Dmitri", "Elena", "Femi", "Greta", "Hugo", "Ines", "Jonas", "Kaito", "Lena", "Marco", "Nadia", "Omar", "Petra", "Ravi", "Sofia", "Tomas", "Yara"]
+pub const ROLES: [str; 4] = ["driver", "loader", "captain", "pilot"]
+
+/// A Loading Bay, whichever is nearest.
+pub const ANY_BAY: u32 = u32.MAX
+
+// ---- what there is ----
+
+/// `loads` of the company's cargo or `stacks` of own goods, `speed` in blocks a second. A load pays `pay` and `pay_km`; a
+/// trip costs `wage` and `wage_min` for the crew and `run` a kilometre. `berth` is the fee for each call at a port.
+pub struct Ride {
+    pub id: str, pub label: str, pub item: str, pub mode: Mode
+    pub loads: i64, pub stacks: u64, pub speed: i64, pub pay: i64, pub pay_km: i64, pub wage: i64, pub wage_min: i64, pub run: i64, pub berth: i64
+    /// Its price at the desk, 0 when it is not sold there, and what it costs to make an own one fit for cargo.
+    pub price: i64, pub fit_out: i64
+    pub repair: i64
+    /// How much more hired crews may earn with one of these, and about what one earns in a busy hour.
+    pub cap: i64, pub hourly: i64
+}
+
+pub const RIDES: [Ride; 6] = [
+    Ride { id: "box_truck", label: "Box truck", item: "indcomplex:car_box_truck", mode: .Truck, loads: 4, stacks: 36, speed: 9, pay: 170, pay_km: 317, wage: 60, wage_min: 30, run: 120, berth: 0, price: 0, fit_out: 24000, repair: 60, cap: 20000, hourly: 14500 },
+    Ride { id: "semi", label: "18-wheeler", item: "", mode: .Truck, loads: 12, stacks: 108, speed: 9, pay: 180, pay_km: 338, wage: 200, wage_min: 100, run: 370, berth: 0, price: 250000, fit_out: 0, repair: 200, cap: 60000, hourly: 46000 },
+    Ride { id: "turboprop", label: "Turboprop freighter", item: "indcomplex:transport_aircraft", mode: .Air, loads: 20, stacks: 180, speed: 40, pay: 890, pay_km: 186, wage: 1500, wage_min: 750, run: 320, berth: 3000, price: 3500000, fit_out: 1200000, repair: 1500, cap: 470000, hourly: 350000 },
+    Ride { id: "jet", label: "Jet freighter", item: "indcomplex:airliner", mode: .Air, loads: 36, stacks: 324, speed: 60, pay: 970, pay_km: 135, wage: 2900, wage_min: 1450, run: 400, berth: 5000, price: 8000000, fit_out: 3200000, repair: 3000, cap: 890000, hourly: 662000 },
+    Ride { id: "coaster", label: "Coaster", item: "", mode: .Sea, loads: 24, stacks: 216, speed: 12, pay: 250, pay_km: 173, wage: 560, wage_min: 280, run: 390, berth: 1500, price: 1200000, fit_out: 600000, repair: 600, cap: 180000, hourly: 130000 },
+    Ride { id: "freighter", label: "Cargo freighter", item: "indcomplex:cargo_freighter", mode: .Sea, loads: 48, stacks: 432, speed: 12, pay: 470, pay_km: 328, wage: 2200, wage_min: 1100, run: 1500, berth: 4000, price: 5500000, fit_out: 2200000, repair: 2500, cap: 670000, hourly: 500000 },
+]
+
+pub fn ride_named(id: str) -> Option<u64> { RIDES.find_index({ r => r.id == id }) }
+
+pub fn Mode.crew(m: Mode) -> str { match m { .Truck => "driver", .Sea => "captain", .Air => "pilot" } }
+
+/// A stack in a store or on its way. `most` is how many lie on one stack; `note` is 0, or the place in `Cargo.notes` of all that is
+/// written on it when that is more than the marks here can say.
+@derive(Copy, Eq)
+pub struct Goods { pub item: u64 = 0, pub count: u32 = 0, pub most: u32 = 64, pub grade: i8 = -1, pub inspected: bool = false, pub wear: u16 = 0, pub paid: u32 = 0, pub brand: i32 = 0, pub build: u32 = 0, pub used: u8 = 0, pub note: u32 = 0 }
+
+/// Most stacks have nothing written on them, and a company can have thousands: what one has is told by its first byte.
+impl bind.Pack for Goods {
+    fn pack(g: Goods, mut out: buf<u8>) {
+        let more = g.brand != 0 || g.build != 0 || g.used != 0
+        out.push((if g.inspected { 1u8 } else { 0u8 }) | (if g.grade != -1 { 2u8 } else { 0u8 }) | (if g.wear != 0 { 4u8 } else { 0u8 }) | (if g.paid != 0 { 8u8 } else { 0u8 }) | (if more { 16u8 } else { 0u8 }) | (if g.note != 0 { 32u8 } else { 0u8 }))
+        bind.Pack.pack(g.item, mut out)
+        bind.Pack.pack(g.count, mut out)
+        bind.Pack.pack(g.most, mut out)
+        if g.grade != -1 { bind.Pack.pack(g.grade, mut out) }
+        if g.wear != 0 { bind.Pack.pack(g.wear, mut out) }
+        if g.paid != 0 { bind.Pack.pack(g.paid, mut out) }
+        if more {
+            bind.Pack.pack(g.brand, mut out)
+            bind.Pack.pack(g.build, mut out)
+            bind.Pack.pack(g.used, mut out)
+        }
+        if g.note != 0 { bind.Pack.pack(g.note, mut out) }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Goods fails { std.Malformed } {
+        let has = bind.byte(bytes, mut r)?
+        if has > 63 { fail std.Malformed { at: r.at } }
+        let g = Goods { inspected: has & 1 != 0 }
+        g.item = bind.Pack.unpack(bytes, mut r)?
+        g.count = bind.Pack.unpack(bytes, mut r)?
+        g.most = bind.Pack.unpack(bytes, mut r)?
+        if has & 2 != 0 { g.grade = bind.Pack.unpack(bytes, mut r)? }
+        if has & 4 != 0 { g.wear = bind.Pack.unpack(bytes, mut r)? }
+        if has & 8 != 0 { g.paid = bind.Pack.unpack(bytes, mut r)? }
+        if has & 16 != 0 {
+            g.brand = bind.Pack.unpack(bytes, mut r)?
+            g.build = bind.Pack.unpack(bytes, mut r)?
+            g.used = bind.Pack.unpack(bytes, mut r)?
+        }
+        if has & 32 != 0 { g.note = bind.Pack.unpack(bytes, mut r)? }
+        g
+    }
+}
+
+pub fn Goods.like(a: Goods, b: Goods) -> bool { a == Goods { count: a.count, most: a.most, ..b } }
+
+@derive(bind.Pack)
+pub struct Vehicle {
+    pub id: u32
+    pub account: str
+    pub ride: u64
+    pub place: u32
+    pub condition: i64 = 100
+    /// Repaired by itself after each trip.
+    pub mends: bool = true
+    pub hauls: bool = false
+    pub route: Vec<u32> = []
+    /// Goes on along its route when there is no cargo.
+    pub empty: bool = true
+    /// Who set the route or the hauling, and pays for it.
+    pub set_by: u64 = 0
+    pub paid: i64 = 0
+    /// Handed in as an item, and handed back as one.
+    pub own: bool = false
+    /// Why it does not set out by itself.
+    pub waits: str = ""
+}
+
+@derive(bind.Pack)
+pub struct Hand { pub id: u32, pub account: str, pub role: str, pub name: str }
+
+@derive(bind.Pack)
+pub struct Store { pub account: str, pub place: u32, pub slots: Vec<Goods> }
+
+/// Profit over the hourly limit, for the hour it is paid in; -1 when nobody was there to count it.
+@derive(bind.Pack)
+pub struct HeldPay { pub boss: u64, pub account: str, pub why: str, pub hour: i64, pub sum: i64 }
+
+@derive(Copy, bind.Pack)
+pub struct Earned { pub boss: u64, pub hour: i64, pub sum: i64 }
+
+/// A vehicle that was handed back: the next of its kind needs no fit-out, and is as worn as it was.
+@derive(bind.Pack)
+pub struct Fitted { pub account: str, pub ride: u64, pub condition: i64 }
+
+/// What trips have brought to a Loading Bay, for a warehouse round it to take in: only that much of the store there.
+@derive(bind.Pack)
+pub struct Landed { pub account: str, pub bay: u32, pub goods: Goods }
+
+/// Something to tell everybody of an account. `keep` is for those who are not in the game too.
+pub struct Word { pub account: str, pub text: str, pub keep: bool }
+
+/// Of one account while its people were away: the change of its balance, what trips earned, and the crews' wages.
+pub struct AwayBook { pub account: str, pub net: i64 = 0, pub earned: i64 = 0, pub wages: i64 = 0 }
+
+pub struct Cargo {
+    pub atlas: Atlas
+    pub next: u32 = 1
+    pub vehicles: Vec<Vehicle> = []
+    /// Trucks that hired drivers of the staff have out on a load. Not saved: whoever keeps those loads tells it.
+    pub lent: Vec<u32> = []
+    pub crew: Vec<Hand> = []
+    pub trips: Vec<Trip> = []
+    pub stores: Vec<Store> = []
+    pub landed: Vec<Landed> = []
+    /// What is written on named, worn and enchanted things, each text once, counted from 1. A save leaves out
+    /// what lies nowhere any more; "" is a free place.
+    pub notes: Vec<str> = []
+    pub berths: Vec<(str, u32)> = []
+    pub bays: Vec<(str, u32)> = []
+    /// Ports that players built, and the last day a line paid each person for calling at one.
+    pub ports: Vec<OwnPort> = []
+    pub next_port: u32 = 1
+    pub calls: Vec<(u64, i64)> = []
+    pub pads: Vec<Pad> = []
+    pub crates: Vec<AutoCrate> = []
+    /// The ferry harbours that have a ticket booth, and where its counter stands.
+    pub booths: Vec<(Pos, Pos)> = []
+    /// Of those in the air.
+    pub fares: Vec<Fare> = []
+    pub taken: Vec<Load> = []
+    pub earned: Vec<Earned> = []
+    pub held: Vec<HeldPay> = []
+    pub fitted: Vec<Fitted> = []
+    /// The owner of each company that has something here, for the day it is closed.
+    pub owners: Vec<(str, u64)> = []
+    /// Accounts with a Manager at work, who carries on while no owner or partner is in the game. Not saved: the caller tells it.
+    pub away: Vec<str> = []
+    /// How many trips waited for their owner since that person last came into the game.
+    pub waited: Vec<(u64, u64)> = []
+    /// What those businesses made since the caller last took it, and the parts of paid trips that are due to managers.
+    pub quiet: Vec<AwayBook> = []
+    pub shares: Vec<(str, i64)> = []
+    /// Planes that may not fly, with the reason, and accounts that have something elsewhere, as a hangar: the caller keeps both up to date.
+    pub grounded: Vec<(u32, str)> = []
+    pub elsewhere: Vec<str> = []
+    pub words: Vec<Word> = []
+    pub rng: ic_core.Rng
+}
+
+pub fn Cargo.new(move atlas: Atlas, seed: i64) -> Cargo { Cargo { atlas: atlas, rng: ic_core.Rng.new(seed) } }
+
+/// The number of a text for `Goods.note`, 0 for none.
+pub fn Cargo.note_of(mut c: Cargo, text: str) -> u32 {
+    if text == "" { return 0 }
+    if c.notes.find_index({ n => n == text }) is .Some(i) { return i.to_u32() + 1 }
+    if c.notes.find_index({ n => n == "" }) is .Some(i) {
+        c.notes[i] = text.clone()
+        return i.to_u32() + 1
+    }
+    c.notes.push(text.clone())
+    c.notes.len().to_u32()
+}
+
+pub fn Cargo.note(c: Cargo, n: u32) -> str { if n == 0 { "" } else { c.notes[n.to_u64() - 1].clone() } }
+
+/// The answer to an order: whether it was carried out, and one sentence.
+pub struct Answer { pub ok: bool, pub says: str }
+
+fn yes(says: str) -> Answer { Answer { ok: true, says: says.clone() } }
+fn no(says: str) -> Answer { Answer { ok: false, says: says.clone() } }
+
+// ---- accounts ----
+
+pub fn player_account(key: u64) -> str { "p:$key" }
+
+fn company_of(account: str) -> Option<str> { if account.starts_with("b:") { .Some(account[2..].clone()) } else { .None } }
+
+/// The player's part in an account, -1 when it is not theirs.
+pub fn role_in(m: ic_market.Market, account: str, who: u64) -> i64 {
+    let .Some(id) = company_of(account) else { return if account == player_account(who) { ic_market.OWNER } else { -1 } }
+    if m.biz_find(id) is .Some(at) { m.biz.list[at].role(who) } else { -1 }
+}
+
+/// Everybody of an account.
+pub fn people_of(m: ic_market.Market, account: str) -> Vec<u64> {
+    let .Some(id) = company_of(account) else { return [m.account_owner(account)] }
+    if m.biz_find(id) is .Some(at) { m.biz.list[at].members.map({ p => p.u }) } else { [] }
+}
+
+fn somebody_here(m: ic_market.Market, account: str) -> bool { people_of(m, account).any { p => m.here.contains(p) } }
+
+/// Whose hourly limit an account counts against: a company's is its first owner's.
+pub fn person_of(m: ic_market.Market, account: str, other: u64) -> u64 {
+    let who = m.account_owner(account)
+    if who == 0 { other } else { who }
+}
+
+pub fn account_name(m: ic_market.Market, account: str) -> str {
+    let .Some(id) = company_of(account) else {
+        let name = m.player_name(m.account_owner(account))
+        return if name == "" { "Your own money" } else { name }
+    }
+    if m.biz_find(id) is .Some(at) { m.biz.list[at].name.clone() } else { id }
+}
+
+pub fn account_balance(m: ic_market.Market, account: str) -> i64 {
+    let .Some(id) = company_of(account) else { return m.personal_balance(m.account_owner(account)) }
+    if m.biz_find(id) is .Some(at) { m.biz.list[at].balance } else { 0 }
+}
+
+/// Takes money from an account, or says why not.
+pub fn debit(mut m: ic_market.Market, account: str, who: u64, sum: i64, why: str) -> str {
+    if sum <= 0 { return "" }
+    let day = m.now / DAY
+    let .Some(id) = company_of(account) else {
+        let key = m.account_owner(account)
+        let have = m.personal_balance(key)
+        if have < sum { return "You need ${ic_core.money(sum)} and have ${ic_core.money(have)}." }
+        m.add_personal(key, -sum, why, day)
+        return ""
+    }
+    let .Some(at) = m.biz_find(id) else { return "That business is closed." }
+    if m.biz.list[at].role(who) < ic_market.PARTNER { return "Only owners and partners can spend ${m.biz.list[at].name}'s money on shipping." }
+    m.biz_spend(at, who, sum, why, day)
+}
+
+/// Money of a company that is no more goes to whoever owned it.
+pub fn Cargo.credit(c: Cargo, mut m: ic_market.Market, account: str, sum: i64, why: str) {
+    if sum <= 0 { return }
+    let day = m.now / DAY
+    if company_of(account) is .Some(id) {
+        if m.biz_find(id) is .Some(at) { m.biz_income(at, 0, sum, why, day) }
+        else if c.owner_known(account) is .Some(who) { m.pay(who, sum, why, day) }
+        return
+    }
+    m.pay(m.account_owner(account), sum, why, day)
+}
+
+/// Who had a company, also when it is closed.
+pub fn Cargo.owner_known(c: Cargo, account: str) -> Option<u64> {
+    for o in c.owners { if o.0 == account { return .Some(o.1) } }
+    .None
+}
+
+fn Cargo.tell(mut c: Cargo, account: str, text: str) { c.words.push(Word { account: account.clone(), text: text.clone(), keep: false }) }
+
+/// Whether an owner or partner is here. An employee gives no orders, so the Manager goes on beside one.
+fn boss_here(m: ic_market.Market, account: str) -> bool { people_of(m, account).any { p => m.here.contains(p) && role_in(m, account, p) >= ic_market.PARTNER } }
+
+/// Whether the account's Manager runs its business now because no owner or partner is here.
+fn Cargo.works_away(c: Cargo, m: ic_market.Market, account: str) -> bool { c.away.contains(account) && !boss_here(m, account) }
+
+// ---- money while away ----
+
+/// An account before money moves. While its Manager runs it, the lines of its history are put back afterwards: the next login
+/// tells the sum of them all.
+struct Before { quiet: bool, had: i64, log: Vec<str> = [], hist: Vec<ic_market.Hist> = [] }
+
+fn Cargo.before(c: Cargo, m: ic_market.Market, account: str) -> Before {
+    let b = Before { quiet: c.works_away(m, account), had: account_balance(m, account) }
+    if !b.quiet { return b }
+    if company_of(account) is .Some(id) { if m.biz_find(id) is .Some(at) { b.log = m.biz.list[at].log.clone() } } else { b.hist = m.acct.hist.clone() }
+    b
+}
+
+fn Cargo.after(mut c: Cargo, mut m: ic_market.Market, account: str, move b: Before) {
+    let net = account_balance(m, account) - b.had
+    m.away_count(account, net, m.now / HOUR)
+    if !b.quiet { return }
+    if company_of(account) is .Some(id) { if m.biz_find(id) is .Some(at) { m.biz.list[at].log = b.log.clone() } } else { m.acct.hist = b.hist.clone() }
+    c.note_away(AwayBook { account: account.clone(), net: net })
+}
+
+fn Cargo.note_away(mut c: Cargo, move add: AwayBook) {
+    if c.quiet.find_index({ b => b.account == add.account }) is .Some(at) {
+        c.quiet[at].net += add.net
+        c.quiet[at].earned += add.earned
+        c.quiet[at].wages += add.wages
+        return
+    }
+    c.quiet.push(add)
+}
+
+/// Money that trips bring in.
+fn Cargo.income(mut c: Cargo, mut m: ic_market.Market, account: str, sum: i64, why: str) {
+    if boss_here(m, account) {
+        c.credit(mut m, account, sum, why)
+        return
+    }
+    let b = c.before(m, account)
+    c.credit(mut m, account, sum, why)
+    c.after(mut m, account, move b)
+}
+
+/// Money that trips cost. "" when it is paid, else why not.
+fn Cargo.expense(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, sum: i64, why: str) -> str {
+    if !c.works_away(m, account) { return debit(mut m, account, who, sum, why) }
+    let b = c.before(m, account)
+    let poor = debit(mut m, account, who, sum, why)
+    c.after(mut m, account, move b)
+    poor
+}
+
+/// Why this player may not give orders for the account, "" when they may.
+pub fn may_order(m: ic_market.Market, account: str, who: u64) -> str {
+    if role_in(m, account, who) >= ic_market.PARTNER { return "" }
+    if company_of(account) is .None { "That is not your account." } else { "Only owners and partners can send, sell or take things out." }
+}
+
+fn note_company(mut seen: Vec<str>, account: str) { if account.starts_with("b:") && !seen.contains(account) { seen.push(account.clone()) } }
+
+/// Remembers who owns each company with something here. What one that was closed left goes to that owner.
+fn Cargo.watch_companies(mut c: Cargo, m: ic_market.Market) {
+    let seen: Vec<str> = []
+    for v in c.vehicles { note_company(mut seen, v.account) }
+    for h in c.crew { note_company(mut seen, h.account) }
+    for t in c.trips { note_company(mut seen, t.account) }
+    for s in c.stores { note_company(mut seen, s.account) }
+    for h in c.held { note_company(mut seen, h.account) }
+    for f in c.fares { note_company(mut seen, f.account) }
+    for b in c.berths { note_company(mut seen, b.0) }
+    for b in c.bays { note_company(mut seen, b.0) }
+    for a in c.elsewhere { note_company(mut seen, a) }
+    for p in c.ports { note_company(mut seen, c.atlas.places[p.place.to_u64()].owner) }
+    for account in seen {
+        let who = m.account_owner(account)
+        if who == 0 {
+            if c.owner_known(account) is .Some(heir) { c.hand_over(account, heir) }
+        } else if c.owner_known(account) != .Some(who) {
+            c.owners.retain { o => o.0 != account }
+            c.owners.push((account.clone(), who))
+        }
+    }
+}
+
+/// Everything of a closed company becomes its owner's. Stores may hold more than they have room for then, and of two ports one shuts.
+pub fn Cargo.hand_over(mut c: Cargo, account: str, heir: u64) {
+    let to = player_account(heir)
+    for v in mut c.vehicles {
+        if v.account != account { continue }
+        v.account = to.clone()
+        v.set_by = heir
+    }
+    for h in mut c.crew { if h.account == account { h.account = to.clone() } }
+    for t in mut c.trips {
+        if t.account != account { continue }
+        t.account = to.clone()
+        t.sender = heir
+    }
+    for h in mut c.held { if h.account == account { h.account = to.clone() } }
+    for f in mut c.fares { if f.account == account { f.account = to.clone() } }
+    for i in 0..c.ports.len() {
+        if c.port_owner(i) != account { continue }
+        let has = c.port_of(to)
+        c.atlas.places[c.ports[i].place.to_u64()].owner = to.clone()
+        if has is .Some(_) && c.port_open(i) { c.shut(i) }
+    }
+    c.owners.retain { o => o.0 != account }
+    for f in mut c.fitted { if f.account == account { f.account = to.clone() } }
+    for b in mut c.bays { if b.0 == account { b.0 = to.clone() } }
+    for b in c.berths.filter({ b => b.0 == account }) { if !c.owns(to, b.1) { c.berths.push((to.clone(), b.1)) } }
+    c.berths.retain { b => b.0 != account }
+    let left = c.stores.filter { s => s.account == account }
+    c.stores.retain { s => s.account != account }
+    for s in left { for g in s.slots { if g.count > 0 { let _ = c.insert(to, s.place, g, u64.MAX) } } }
+}
+
+// ---- places ----
+
+pub fn Cargo.name(c: Cargo, p: u32) -> str { c.atlas.places[p.to_u64()].name.clone() }
+fn Cargo.land(c: Cargo, p: u32) -> i64 { c.atlas.places[p.to_u64()].land }
+pub fn Cargo.is_bay(c: Cargo, p: u32) -> bool { p == ANY_BAY || c.atlas.is(p, .Bay) }
+fn Cargo.known(c: Cargo, p: u32) -> bool { p.to_u64() < c.atlas.places.len() }
+
+/// The account's Loading Bays that stand, in the order of their places.
+pub fn Cargo.bays_of(c: Cargo, account: str) -> Vec<u32> {
+    let out = [b.1 for b in c.bays if b.0 == account]
+    out.sort_by { a, b => {
+        let p = c.atlas.places[a.to_u64()]
+        let q = c.atlas.places[b.to_u64()]
+        if p.y != q.y { p.y.cmp(q.y) } else if p.z != q.z { p.z.cmp(q.z) } else { p.x.cmp(q.x) }
+    } }
+    out
+}
+
+pub fn Cargo.place_bay(mut c: Cargo, account: str, x: i64, y: i64, z: i64) {
+    let p = c.atlas.bay(x, y, z)
+    c.bays.retain { b => b.1 != p }
+    c.bays.push((account.clone(), p))
+}
+
+/// Whose Loading Bay stands here, and its place.
+pub fn Cargo.bay_at(c: Cargo, x: i64, y: i64, z: i64) -> Option<(str, u32)> {
+    let p = c.atlas.find(bay_id(x, y, z))?
+    for b in c.bays { if b.1 == p { return .Some((b.0.clone(), p)) } }
+    .None
+}
+
+pub fn Cargo.take_bay(mut c: Cargo, x: i64, y: i64, z: i64) {
+    let .Some(p) = c.atlas.find(bay_id(x, y, z)) else { return }
+    c.bays.retain { b => b.1 != p }
+    c.atlas.places[p.to_u64()].gone = true
+}
+
+/// The account's Loading Bay nearest to a place, one that a truck can reach before any other.
+pub fn Cargo.bay_for(c: Cargo, account: str, near: u32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let far: f64 = 1.0e300
+    for b in c.bays_of(account) {
+        let d = if c.known(near) { (if c.land(b) == c.land(near) { 0.0 } else { 1.0e12 }) + c.atlas.apart(b, near) } else { 0.0 }
+        if d < far {
+            far = d
+            best = .Some(b)
+        }
+    }
+    best
+}
+
+/// The same, but one with goods when that one has none.
+fn Cargo.bay_with(c: Cargo, account: str, near: u32) -> Option<u32> {
+    let best = c.bay_for(account, near)?
+    if c.used(account, best) > 0 { return .Some(best) }
+    for b in c.bays_of(account) { if c.used(account, b) > 0 { return .Some(b) } }
+    .Some(best)
+}
+
+/// An open port of their own, or a berth or stand they bought.
+pub fn Cargo.owns(c: Cargo, account: str, p: u32) -> bool {
+    c.known(p) && c.atlas.places[p.to_u64()].owner == account && !c.atlas.places[p.to_u64()].closed || c.berths.any { b => b.0 == account && b.1 == p }
+}
+
+// ---- stores ----
+
+/// All Loading Bays on an island share one store.
+pub fn Cargo.shares(c: Cargo, p: u32, q: u32) -> bool { p == q || c.is_bay(p) && c.is_bay(q) && c.land(p) == c.land(q) }
+
+pub fn Cargo.store(c: Cargo, account: str, p: u32) -> Option<u64> { c.stores.find_index({ s => s.account == account && c.shares(s.place, p) }) }
+
+/// Stacks in a store.
+pub fn Cargo.used(c: Cargo, account: str, p: u32) -> u64 {
+    if c.store(account, p) is .Some(s) { c.stores[s].slots.filter({ g => g.count > 0 }).len() } else { 0 }
+}
+
+pub fn Cargo.capacity(c: Cargo, account: str, p: u32) -> u64 {
+    // What a truck brings back to a mine only lies here until the mine has it again.
+    if c.atlas.is(p, .Mine) { return u64.MAX }
+    if c.is_bay(p) { BAY_STACKS } else if c.owns(account, p) { OWN_STACKS } else { RENTED_STACKS }
+}
+
+/// Puts what fits into a store of `cap` stacks and gives what is left.
+fn Cargo.insert(mut c: Cargo, account: str, p: u32, goods: Goods, cap: u64) -> u32 {
+    let at = c.store(account, p) ?? c.stores.len()
+    if at == c.stores.len() { c.stores.push(Store { account: account.clone(), place: p, slots: [] }) }
+    let left = goods.count
+    for i in 0..c.stores[at].slots.len() {
+        let there = c.stores[at].slots[i]
+        if left == 0 { return 0 }
+        if there.count == 0 || there.count >= there.most || !there.like(goods) { continue }
+        let n = std.num.min(left, there.most - there.count)
+        c.stores[at].slots[i].count += n
+        left -= n
+    }
+    for i in 0..c.stores[at].slots.len() {
+        if left == 0 { return 0 }
+        if c.stores[at].slots[i].count > 0 { continue }
+        let n = std.num.min(left, goods.most)
+        c.stores[at].slots[i] = Goods { count: n, ..goods }
+        left -= n
+    }
+    while left > 0 && c.stores[at].slots.len() < cap {
+        let n = std.num.min(left, goods.most)
+        c.stores[at].slots.push(Goods { count: n, ..goods })
+        left -= n
+    }
+    left
+}
+
+/// Stores a stack and says how much of it is left.
+pub fn Cargo.put(mut c: Cargo, m: ic_market.Market, account: str, who: u64, p: u32, goods: Goods) -> (Answer, u32) {
+    if role_in(m, account, who) < 0 { return (no("That is not your account."), goods.count) }
+    if goods.count == 0 { return (no("Hold the goods you want to store."), 0) }
+    let left = c.insert(account, p, goods, c.capacity(account, p))
+    let stored = goods.count - left
+    if stored == 0 { return (no("It is full there."), left) }
+    (yes(if left == 0 { "Stored $stored." } else { "Stored $stored, the rest does not fit." }), left)
+}
+
+pub fn Cargo.take(mut c: Cargo, m: ic_market.Market, account: str, who: u64, p: u32, slot: u64) -> (Answer, Goods) {
+    let why = may_order(m, account, who)
+    if why != "" { return (no(why), Goods {}) }
+    let .Some(at) = c.store(account, p) else { return (no("That slot is empty."), Goods {}) }
+    if slot >= c.stores[at].slots.len() || c.stores[at].slots[slot].count == 0 { return (no("That slot is empty."), Goods {}) }
+    let out = c.stores[at].slots[slot]
+    c.stores[at].slots[slot] = Goods {}
+    (yes("Taken out."), out)
+}
+
+fn Cargo.note_landed(mut c: Cargo, account: str, bay: u32, goods: Goods) {
+    if goods.count == 0 { return }
+    if c.landed.find_index({ d => d.bay == bay && d.account == account && d.goods.like(goods) }) is .Some(i) {
+        c.landed[i].goods.count += goods.count
+        return
+    }
+    c.landed.push(Landed { account: account.clone(), bay: bay, goods: goods })
+}
+
+/// How much of a delivery still lies in the store: some may have been taken or shipped on since.
+pub fn Cargo.still_there(c: Cargo, d: Landed) -> u32 {
+    let n: u32 = 0
+    if c.store(d.account, d.bay) is .Some(at) { for x in c.stores[at].slots { if x.count > 0 && x.like(d.goods) { n += x.count } } }
+    std.num.min(n, d.goods.count)
+}
+
+// ---- a Loading Bay in the hands of workers ----
+
+pub fn Cargo.slots(c: Cargo, account: str, p: u32) -> u64 { if c.store(account, p) is .Some(at) { c.stores[at].slots.len() } else { 0 } }
+
+/// What lies in a slot; nothing past the last one.
+pub fn Cargo.look(c: Cargo, account: str, p: u32, slot: u64) -> Goods {
+    let .Some(at) = c.store(account, p) else { return Goods {} }
+    if slot < c.stores[at].slots.len() { c.stores[at].slots[slot] } else { Goods {} }
+}
+
+/// How much of a stack a store would take.
+pub fn Cargo.room_for(c: Cargo, account: str, p: u32, goods: Goods) -> u32 {
+    let (room, held): (u32, u64) = (0, 0)
+    if c.store(account, p) is .Some(at) {
+        for there in c.stores[at].slots {
+            if there.count == 0 { continue }
+            held += 1
+            if there.count < there.most && there.like(goods) { room += there.most - there.count }
+        }
+    }
+    let cap = c.capacity(account, p)
+    if held < cap { room += (cap - held).to_u32() * goods.most }
+    std.num.min(room, goods.count)
+}
+
+/// Puts what fits into a store and says how much that was.
+pub fn Cargo.fill(mut c: Cargo, account: str, p: u32, goods: Goods) -> u32 { goods.count - c.insert(account, p, goods, c.capacity(account, p)) }
+
+pub fn Cargo.take_some(mut c: Cargo, account: str, p: u32, slot: u64, most: u32) -> u32 {
+    let .Some(at) = c.store(account, p) else { return 0 }
+    if slot >= c.stores[at].slots.len() { return 0 }
+    let there = c.stores[at].slots[slot].count
+    let n = std.num.min(there, most)
+    if n == there { c.stores[at].slots[slot] = Goods {} } else { c.stores[at].slots[slot].count -= n }
+    n
+}
+
+// ---- crews and vehicles ----
+
+pub fn Cargo.vehicle(c: Cargo, id: u32) -> Option<u64> { c.vehicles.find_index({ v => v.id == id }) }
+fn Cargo.mine(c: Cargo, account: str, id: u32) -> Option<u64> { c.vehicles.find_index({ v => v.id == id && v.account == account }) }
+
+/// The trip a vehicle is on, by its place in the list.
+pub fn Cargo.trip_of(c: Cargo, vehicle: u32) -> Option<u64> { if vehicle == 0 { .None } else { c.trips.find_index({ t => t.vehicle == vehicle }) } }
+/// Whether a vehicle is out, on a trip or with a hired driver.
+pub fn Cargo.is_out(c: Cargo, vehicle: u32) -> bool { c.lent.contains(vehicle) || c.trip_of(vehicle) is .Some(_) }
+/// The trip somebody of the crew is on.
+pub fn Cargo.trip_with(c: Cargo, hand: u32) -> Option<u64> { c.trips.find_index({ t => t.crew == hand || t.loader == hand }) }
+
+pub fn Cargo.free_hand(c: Cargo, account: str, role: str) -> Option<u32> {
+    for h in c.crew { if h.account == account && h.role == role && c.trip_with(h.id) is .None { return .Some(h.id) } }
+    .None
+}
+
+fn Cargo.new_id(mut c: Cargo) -> u32 {
+    c.next += 1
+    c.next - 1
+}
+
+pub fn lower(ride: u64) -> str { RIDES[ride].label.lower() }
+
+pub fn Cargo.hire(mut c: Cargo, m: ic_market.Market, account: str, who: u64, role: str) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    if ROLES.find_index({ r => r == role }) is .None { return no("Hire a driver, a loader, a captain or a pilot.") }
+    if c.crew.filter({ h => h.account == account }).len() >= MOST_CREW { return no("You have $MOST_CREW crew, which is the most.") }
+    let id = c.new_id()
+    let name = CREW_NAMES[id.to_u64() % CREW_NAMES.len()]
+    c.crew.push(Hand { id: id, account: account.clone(), role: role.clone(), name: name.clone() })
+    yes("Hired $name as $role. Paid per trip out of the trip costs, nothing while waiting.")
+}
+
+pub fn Cargo.fire(mut c: Cargo, m: ic_market.Market, account: str, who: u64, id: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(at) = c.crew.find_index({ h => h.id == id && h.account == account }) else { return no("No such crew member.") }
+    let name = c.crew[at].name.clone()
+    if c.trip_with(id) is .Some(_) { return no("$name is on a trip. Let go of them when it is over.") }
+    c.crew.retain { h => h.id != id }
+    yes("Let $name go.")
+}
+
+/// Of the places that `fit`, the one nearest to (x, z).
+fn Cargo.nearest_place(c: Cargo, x: i64, z: i64, fit: |u32| -> bool) -> Option<u32> {
+    let best: Option<u32> = .None
+    let far: f64 = 1.0e300
+    for i in 0..c.atlas.places.len() {
+        if !fit(i.to_u32()) { continue }
+        let d = ic_core.hypot((c.atlas.places[i].x - x).to_f64(), (c.atlas.places[i].z - z).to_f64())
+        if d < far {
+            far = d
+            best = .Some(i.to_u32())
+        }
+    }
+    best
+}
+
+/// Where a new vehicle stands: the place it can use that is nearest to the desk at (x, z).
+fn Cargo.first_place(c: Cargo, account: str, ride: u64, x: i64, z: i64) -> u32 {
+    let mode = RIDES[ride].mode
+    if mode == .Truck {
+        let (land, bays) = (c.atlas.land_at(x, z), c.bays_of(account))
+        let there = c.nearest_place(x, z, { p => c.land(p) == land && bays.contains(p) })
+        if there is .None { there = c.nearest_place(x, z, { p => c.land(p) == land && c.atlas.takes(account, p) && (c.atlas.is(p, .Yard) || c.atlas.is(p, .Port) || c.atlas.is(p, .Airport)) }) }
+        if there is .Some(p) { return p }
+        if bays.len() > 0 { return bays[0] }
+    }
+    let kind: PlaceKind = if mode == .Air { .Airport } else { .Port }
+    c.nearest_place(x, z, { p => c.atlas.is(p, kind) && c.atlas.takes(account, p) && c.atlas.places[p.to_u64()].hub is .None }) ?? c.home_port()
+}
+
+/// Where what has nowhere to go ends up.
+fn Cargo.home_port(c: Cargo) -> u32 { c.atlas.find("port:valemont") ?? 0 }
+
+fn Cargo.add_vehicle(mut c: Cargo, account: str, ride: u64, x: i64, z: i64) -> u64 {
+    let place = c.first_place(account, ride, x, z)
+    let id = c.new_id()
+    c.vehicles.push(Vehicle { id: id, account: account.clone(), ride: ride, place: place })
+    c.vehicles.len() - 1
+}
+
+/// Hangar spaces a kind of vehicle takes at a big airport.
+pub fn hangar_spaces(ride: u64) -> i64 { match RIDES[ride].id { "jet" => 2, "turboprop" => 1, _ => 0 } }
+
+/// A new plane goes to where its hangar is. What the desk said names that place from now on.
+pub fn Cargo.stand_at(mut c: Cargo, vehicle: u32, place: u32, says: str) -> str {
+    let .Some(at) = c.vehicle(vehicle) else { return says.clone() }
+    let old = c.name(c.vehicles[at].place)
+    c.vehicles[at].place = place
+    says.replace("It stands at $old.", "It stands at ${c.name(place)}.")
+}
+
+/// Why there is no room for one more vehicle, "" when there is.
+fn Cargo.full(c: Cargo, account: str) -> str {
+    if c.vehicles.filter({ v => v.account == account }).len() >= MOST_VEHICLES { "You have $MOST_VEHICLES vehicles, which is the most." } else { "" }
+}
+
+pub fn Cargo.buy(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, ride: u64, x: i64, z: i64) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    if ride >= RIDES.len() || RIDES[ride].price <= 0 { return no("That one is not sold at the desk: hand in your own.") }
+    let full = c.full(account)
+    if full != "" { return no(full) }
+    let price = RIDES[ride].price
+    let poor = debit(mut m, account, who, price, "Bought: ${lower(ride)}")
+    if poor != "" { return no(poor) }
+    let at = c.add_vehicle(account, ride, x, z)
+    c.vehicles[at].paid = price
+    yes("Bought: ${lower(ride)} for ${ic_core.money(price)}. It stands at ${c.name(c.vehicles[at].place)}.")
+}
+
+/// What making an own vehicle fit for cargo costs: nothing for one that was here before.
+pub fn Cargo.fit_out(c: Cargo, account: str, ride: u64) -> i64 {
+    if c.fitted.any({ f => f.account == account && f.ride == ride }) { 0 } else { RIDES[ride].fit_out }
+}
+
+/// An own vehicle joins the fleet. When it does, the caller takes the item.
+pub fn Cargo.register(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, ride: u64, x: i64, z: i64) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    if ride >= RIDES.len() || RIDES[ride].item == "" { return no("Hand in a box truck, a transport aircraft, an airliner or a cargo freighter.") }
+    let full = c.full(account)
+    if full != "" { return no(full) }
+    let price = c.fit_out(account, ride)
+    let poor = debit(mut m, account, who, price, "Cargo fit-out: ${lower(ride)}")
+    if poor != "" { return no(poor) }
+    let at = c.add_vehicle(account, ride, x, z)
+    c.vehicles[at].own = true
+    if c.fitted.find_index({ f => f.account == account && f.ride == ride }) is .Some(k) {
+        c.vehicles[at].condition = c.fitted[k].condition
+        let _ = c.fitted.try_remove(k)
+    }
+    let fee = if price > 0 { " (fit-out ${ic_core.money(price)})" } else { "" }
+    yes("${RIDES[ride].label} registered$fee. It stands at ${c.name(c.vehicles[at].place)}.")
+}
+
+/// Pays for taking a ship of this kind out of a dry dock into the fleet.
+pub fn Cargo.from_dock(c: Cargo, mut m: ic_market.Market, account: str, who: u64, ride: u64) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let full = c.full(account)
+    if full != "" { return no(full) }
+    let poor = debit(mut m, account, who, RIDES[ride].fit_out, "Cargo registration: ${lower(ride)}")
+    if poor != "" { return no(poor) }
+    yes("Launching (registration ${ic_core.money(RIDES[ride].fit_out)}). The ship joins your fleet when it has left the dock: stay near the yard.")
+}
+
+/// A ship built in a yard, when it has left the dock at (x, z).
+pub fn Cargo.launched(mut c: Cargo, m: ic_market.Market, account: str, ride: u64, x: i64, z: i64) {
+    let whose = account.clone()
+    if m.account_owner(account) == 0 && c.owner_known(account) is .Some(heir) { whose = player_account(heir) }
+    let at = c.add_vehicle(whose, ride, x, z)
+    if RIDES[ride].item == "" { c.vehicles[at].paid = RIDES[ride].fit_out } else { c.vehicles[at].own = true }
+    c.tell(whose, "Your ${lower(ride)} left the dock and is at ${c.name(c.vehicles[at].place)}.")
+}
+
+/// What it costs to repair.
+pub fn Vehicle.mending(v: Vehicle) -> i64 { (100 - v.condition) * RIDES[v.ride].repair }
+
+/// What selling it pays; 0 for one that is handed back as an item.
+pub fn Vehicle.worth(v: Vehicle) -> i64 { if v.own { 0 } else { std.num.max(0, v.paid * SELL_PERCENT / 100 - v.mending()) } }
+
+/// Sells a vehicle. An own one is handed back instead: then the kind of vehicle whose item the caller gives.
+pub fn Cargo.withdraw(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, id: u32) -> (Answer, Option<u64>) {
+    let why = may_order(m, account, who)
+    if why != "" { return (no(why), .None) }
+    let .Some(at) = c.mine(account, id) else { return (no("No such vehicle."), .None) }
+    if c.is_out(id) { return (no("It is on a trip. Turn it back or wait for it to finish."), .None) }
+    let (ride, own, price, condition) = (c.vehicles[at].ride, c.vehicles[at].own, c.vehicles[at].worth(), c.vehicles[at].condition)
+    let _ = c.vehicles.try_remove(at)
+    if !own {
+        c.credit(mut m, account, price, "Sold a used ${lower(ride)}")
+        return (yes("Sold for ${ic_core.money(price)}."), .None)
+    }
+    c.fitted.push(Fitted { account: account.clone(), ride: ride, condition: condition })
+    (yes("Your ${lower(ride)} is back with you."), .Some(ride))
+}
+
+pub fn Cargo.repair(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, id: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(at) = c.mine(account, id) else { return no("No such vehicle.") }
+    if c.is_out(id) { return no("It is on a trip. Repair it when it is back.") }
+    let price = c.vehicles[at].mending()
+    if price == 0 { return yes("It needs no repair.") }
+    let poor = debit(mut m, account, who, price, "Repair ${lower(c.vehicles[at].ride)}")
+    if poor != "" { return no(poor) }
+    c.vehicles[at].condition = 100
+    yes("Repaired for ${ic_core.money(price)}.")
+}
+
+/// A truck of the account that a hired driver can take, by its place in the list.
+pub fn Cargo.free_truck(c: Cargo, account: str) -> Option<u64> {
+    c.vehicles.find_index { v => v.account == account && RIDES[v.ride].mode == .Truck && v.condition > 0 && v.route.is_empty() && !c.is_out(v.id) }
+}
+
+pub fn Cargo.has_truck(c: Cargo, account: str) -> bool { c.vehicles.any { v => v.account == account && RIDES[v.ride].mode == .Truck } }
+
+/// A hired driver sets out with it.
+pub fn Cargo.lend(mut c: Cargo, at: u64) {
+    c.vehicles[at].condition = std.num.max(1, c.vehicles[at].condition - 2)
+    c.lent.push(c.vehicles[at].id)
+}
+
+pub fn Cargo.set_mends(mut c: Cargo, m: ic_market.Market, account: str, who: u64, id: u32, on: bool) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    let .Some(at) = c.mine(account, id) else { return no("No such vehicle.") }
+    c.vehicles[at].mends = on
+    yes(if on { "It is repaired by itself after each trip." } else { "Automatic repair is off." })
+}
+
+pub fn Cargo.buy_berth(mut c: Cargo, mut m: ic_market.Market, account: str, who: u64, p: u32) -> Answer {
+    let why = may_order(m, account, who)
+    if why != "" { return no(why) }
+    if !c.atlas.is(p, .Port) && !c.atlas.is(p, .Airport) { return no("Pick a port or an airport.") }
+    if c.atlas.private(p) { return no("That is a privately built port: nothing is for sale there.") }
+    if c.owns(account, p) { return yes("You already own that.") }
+    if c.atlas.unopened(p) { return no("That airport is not open yet.") }
+    let port = c.atlas.is(p, .Port)
+    let what = if port { "berth" } else { "cargo stand" }
+    let poor = debit(mut m, account, who, if port { BERTH } else { STAND }, "Own $what at ${c.name(p)}")
+    if poor != "" { return no(poor) }
+    c.berths.push((account.clone(), p))
+    yes("You own a $what at ${c.name(p)}: $OWN_STACKS stacks and no fee.")
+}
+
+// ---- the hourly limit ----
+
+/// How many of a kind raise the limit.
+fn cap_count(ride: u64) -> u64 { if RIDES[ride].mode == .Truck { 2 } else { 1 } }
+
+/// Whether a vehicle works for this person.
+fn Vehicle.works_for(v: Vehicle, m: ic_market.Market, boss: u64) -> bool { person_of(m, v.account, if v.set_by == 0 { boss } else { v.set_by }) == boss }
+
+/// What hired crews may earn this person in an hour.
+pub fn Cargo.cap_for(c: Cargo, m: ic_market.Market, boss: u64) -> i64 {
+    let cap = CAP_BASE
+    let counted: [u64; 6] = [0; 6]
+    for v in c.vehicles {
+        if !v.works_for(m, boss) || role_in(m, v.account, boss) < 0 { continue }
+        if counted[v.ride] < cap_count(v.ride) { cap += RIDES[v.ride].cap }
+        counted[v.ride] += 1
+    }
+    std.num.min(CAP_MOST, cap)
+}
+
+/// "", or why one more of these would not raise that limit.
+pub fn Cargo.cap_warning(c: Cargo, m: ic_market.Market, boss: u64, ride: u64) -> str {
+    let have = c.vehicles.filter { v => v.ride == ride && v.works_for(m, boss) }.len()
+    if have >= cap_count(ride) { return "You have $have: one more ${lower(ride)} does not raise your hired crews' hourly limit." }
+    if c.cap_for(m, boss) >= CAP_MOST { "Your hired crews are at the highest hourly limit already, so one more ${lower(ride)} adds no income." } else { "" }
+}
+
+fn Cargo.earned_in(c: Cargo, boss: u64, hour: i64) -> i64 {
+    for e in c.earned { if e.boss == boss && e.hour == hour { return e.sum } }
+    0
+}
+
+pub fn Cargo.earned_now(c: Cargo, m: ic_market.Market, boss: u64) -> i64 { c.earned_in(boss, m.now / HOUR) }
+
+/// Pay that is counted for later hours, or not counted yet.
+pub fn Cargo.waiting(c: Cargo, boss: u64) -> i64 {
+    let sum: i64 = 0
+    for h in c.held { if h.boss == boss { sum += h.sum } }
+    sum
+}
+
+/// Pays a profit in this hour as far as the limit lets it, the rest in the coming ones.
+fn Cargo.count(mut c: Cargo, mut m: ic_market.Market, boss: u64, account: str, profit: i64, why: str) {
+    let now = m.now / HOUR
+    c.earned.retain { e => e.boss != boss || e.hour >= now }
+    let cap = c.cap_for(m, boss)
+    let left = profit
+    let hour = now
+    while left > 0 {
+        let some = std.num.min(left, cap - c.earned_in(boss, hour))
+        if some > 0 {
+            if c.earned.find_index({ e => e.boss == boss && e.hour == hour }) is .Some(at) { c.earned[at].sum += some } else { c.earned.push(Earned { boss: boss, hour: hour, sum: some }) }
+            left -= some
+            if hour == now { c.pay_profit(mut m, account, some, why) } else { c.held.push(HeldPay { boss: boss, account: account.clone(), why: why.clone(), hour: hour, sum: some }) }
+        }
+        hour += 1
+    }
+}
+
+fn Cargo.pay_profit(mut c: Cargo, mut m: ic_market.Market, account: str, sum: i64, why: str) {
+    c.income(mut m, account, sum, why)
+    if !boss_here(m, account) { c.note_away(AwayBook { account: account.clone(), earned: sum }) }
+}
+
+/// Whether pay may be handed out now: somebody is here, or business goes on without them. Past the day's limit it goes on
+/// slower, and still pays.
+fn Cargo.pays_now(c: Cargo, m: ic_market.Market, account: str) -> bool { somebody_here(m, account) || c.works_away(m, account) }
+
+/// Pays what was held for this hour.
+fn Cargo.release(mut c: Cargo, mut m: ic_market.Market) {
+    let now = m.now / HOUR
+    if !c.held.any({ h => h.hour <= now }) { return }
+    let due = c.held.filter { h => h.hour <= now && c.pays_now(m, h.account) }
+    c.held = c.held.filter { h => h.hour > now || !c.pays_now(m, h.account) }
+    for h in due { if h.hour < 0 { c.count(mut m, h.boss, h.account, h.sum, h.why) } else { c.pay_profit(mut m, h.account, h.sum, h.why) } }
+}

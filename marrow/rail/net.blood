@@ -1,0 +1,446 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The railway of a world: its stations, its lines and the one train on each. Everything here is saved.
+
+pub const SAVE_VERSION: u16 = 1
+/// How fast a line lets its trains go, in metres a second.
+pub const LINE_SPEED: f64 = 26.0
+/// How far a train may stand from the middle of a station and still be in it.
+const IN_STATION: f64 = 4.0
+/// Nobody is told of an arrival, and nobody gets off, before the train has stood this many ticks.
+pub const DOORS: i64 = 50
+/// More than this in one tick is somebody setting the clock.
+const CLOCK_JUMP: i64 = 100
+
+@derive(bind.Pack)
+pub struct Station {
+    pub id: u32
+    pub name: str
+    pub nation: str
+    /// The middle of the track beside the platform; `y` is what one stands on there.
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    /// A step along the track, out into the line.
+    pub ux: i64
+    pub uz: i64
+    /// 1 when the platform is to the right of that, -1 to the left.
+    pub side: i64
+}
+
+/// A step from the track towards the platform.
+pub fn Station.across(s: Station) -> (i64, i64) { (-s.uz * s.side, s.ux * s.side) }
+
+/// The block `along` steps out of the station and `aside` steps to the platform's side.
+pub fn Station.spot(s: Station, along: i64, aside: i64) -> (i64, i64) {
+    let (lx, lz) = s.across()
+    (s.x + s.ux * along + lx * aside, s.z + s.uz * along + lz * aside)
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Crossing { pub at: u32, pub x: i64, pub y: i64, pub z: i64 }
+
+/// The player whose locomotive runs a line.
+@derive(bind.Pack)
+pub struct Owner { pub key: u64, pub name: str, pub paint: Option<u8>, pub title: str }
+
+@derive(bind.Pack)
+pub struct Train {
+    pub cars: Vec<u8>
+    pub engine: Engine
+    /// The trip of the timetable it is on, -1 before its first.
+    pub trip: i64 = -1
+    pub freight: bool = false
+    /// Minutes it left or came in too late.
+    pub late: f64 = 0.0
+    /// When it should come in, in minutes since the world began.
+    pub due: f64 = 0.0
+    /// Ticks since it came in, -1 when it never did.
+    pub stood: i64 = -1
+    /// A bit for each car that was robbed.
+    pub looted: u32 = 0
+    /// Who is at the throttle, and how long it is.
+    pub driver: Option<Driver> = .None
+    pub long: f64 = 0.0
+}
+
+@derive(bind.Pack)
+pub struct Line {
+    pub id: u32
+    pub name: str
+    pub track: Path
+    pub fastest: f64
+    /// The stations at either end, by their numbers, and where the middle of a train stands in them.
+    pub a: u32
+    pub b: u32
+    pub from: f64
+    pub to: f64
+    pub crossings: Vec<Crossing>
+    pub table: Timetable
+    pub train: Train
+    pub owner: Option<Owner>
+    /// How many points of the track are laid; trains run when all are.
+    pub laid: u64
+    limits: Limits
+}
+
+/// How fast trains may go at each point of a track. A save has nothing of it: it is found again.
+pub struct Limits { of: Vec<f64> }
+
+impl bind.Pack for Limits {
+    fn pack(_x: Limits, mut _out: buf<u8>) {}
+    fn unpack(_bytes: [u8], mut _r: bind.Reader) -> Limits fails { std.Malformed } { Limits { of: [] } }
+}
+
+@derive(bind.Pack)
+pub struct Net {
+    pub stations: Vec<Station>
+    pub lines: Vec<Line>
+    pub reminders: Vec<Reminder>
+    /// Names players gave their locomotives, so that an item can say which is its.
+    pub titles: Vec<str>
+    next_id: u32
+    /// What the world's clock showed last.
+    pub day: Option<i64>
+}
+
+/// Somebody who wants to be told before a train leaves.
+@derive(bind.Pack)
+pub struct Reminder { pub key: u64, pub line: u32, pub trip: i64, pub station: u32, pub at: f64, pub text: str }
+
+pub fn Net.new() -> Net { Net { stations: [], lines: [], reminders: [], titles: [], next_id: 1, day: .None } }
+
+pub fn Net.fresh_id(mut n: Net) -> u32 {
+    n.next_id += 1
+    n.next_id - 1
+}
+
+pub fn Net.station(n: Net, id: u32) -> Option<u64> {
+    for i in 0..n.stations.len() { if n.stations[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Net.line(n: Net, id: u32) -> Option<u64> {
+    for i in 0..n.lines.len() { if n.lines[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Net.name_of(n: Net, station: u32) -> str { match n.station(station) { .Some(i) => n.stations[i].name.clone(), .None => "the line" } }
+
+/// The nearest station to a place, no further than `far` blocks away.
+pub fn Net.nearest(n: Net, x: f64, z: f64, far: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = far
+    for i in 0..n.stations.len() {
+        if n.line_of(n.stations[i].id) is .None { continue }
+        let d = ic_core.hypot(n.stations[i].x.to_f64() - x, n.stations[i].z.to_f64() - z)
+        if d <= least {
+            least = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// The first line that ends at a station and runs.
+pub fn Net.line_of(n: Net, station: u32) -> Option<u64> {
+    for i in 0..n.lines.len() { if n.lines[i].runs() && (n.lines[i].a == station || n.lines[i].b == station) { return .Some(i) } }
+    .None
+}
+
+pub fn Line.new(id: u32, name: str, move track: Path, a: u32, b: u32) -> Line {
+    let to = track.length() - OVERRUN
+    Line { id: id, name: name.clone(), track: track, fastest: LINE_SPEED, a: a, b: b, from: OVERRUN, to: to, crossings: [], table: Timetable {},
+        train: Train { cars: CONSIST.to_vec(), engine: Engine { s: OVERRUN } }, owner: .None, laid: 0, limits: Limits { of: [] } }
+}
+
+pub fn Line.runs(l: Line) -> bool { l.laid > 0 && l.laid == l.track.len() }
+
+/// The whole track lies: from now on trains run, by a table that is made once.
+pub fn Line.open(mut l: Line) {
+    l.laid = l.track.len()
+    l.ready()
+}
+
+fn Line.ready(mut l: Line) {
+    l.train.long = train_length(l.train.cars)
+    l.limits.of = speed_limits(l.track, train_speed(l.train.cars, l.fastest))
+    if l.runs() && l.table.cycle == 0 { l.table = Timetable.make(l.track, l.id.to_i64(), l.fastest, l.from, l.to) }
+}
+
+/// Lets trains go this fast from now on, and makes a new table for that.
+pub fn Line.set_speed(mut l: Line, v: f64) {
+    l.fastest = v
+    l.table = Timetable {}
+    l.ready()
+}
+
+/// What a ticket costs.
+pub fn Line.fare(l: Line) -> i64 { std.f64.floor(40.0 + 0.04 * l.track.length() + 0.5).to_i64() }
+
+/// The number of the station a waiting train stands in.
+pub fn Line.stands_at(l: Line) -> Option<u32> {
+    let e = l.train.engine
+    if e.state != DWELL { return .None }
+    let at_a = e.s < (l.from + l.to) / 2.0
+    if std.f64.abs(e.s - (if at_a { l.from } else { l.to })) > IN_STATION { .None } else { .Some(if at_a { l.a } else { l.b }) }
+}
+
+pub fn Line.other_end(l: Line, station: u32) -> u32 { if l.a == station { l.b } else { l.a } }
+
+/// Where it is going, or went last.
+pub fn Line.bound_for(l: Line) -> u32 { if l.train.engine.dir > 0 { l.b } else { l.a } }
+
+pub fn Line.car(l: Line, k: u64) -> CarPlace { car_place(l.track, l.train.engine.s, l.train.cars, k) }
+
+/// The car in front on the way the train goes.
+pub fn Line.front(l: Line) -> u64 { if l.train.engine.dir > 0 { 0 } else { l.train.cars.len() - 1 } }
+
+/// Whether the lights of a crossing flash: from sixty metres before the train until its end has passed.
+pub fn Line.guards(l: Line, c: Crossing) -> bool {
+    let e = l.train.engine
+    let half = l.train.long / 2.0
+    let at = c.at.to_f64()
+    if e.v <= 0.5 || at < e.s - half - 60.0 || at > e.s + half + 60.0 { return false }
+    if e.dir > 0 { at > e.s - half - 10.0 } else { at < e.s + half + 10.0 }
+}
+
+/// What the world has to say to a train this tick.
+@derive(Copy)
+pub struct Sight {
+    /// `.None` when nobody looked ahead.
+    pub obstacle: Option<bool> = .None
+    /// No player is near enough to have put something on the rails.
+    pub alone: bool = true
+    pub forced: bool = false
+    /// The driver's keys: W and S, A and D.
+    pub along: f64 = 0.0
+    pub side: f64 = 0.0
+}
+
+/// What a train did in a tick.
+@derive(Copy)
+pub struct Step {
+    pub what: Moment = .None
+    pub cab: Cab = .Quiet
+    pub ticked: Ticked = Ticked {}
+    /// It is time to leave, and the driver has not opened the throttle.
+    pub waits: bool = false
+    /// How the driver did, when it came in with one.
+    pub run: Run = .TooShort
+}
+
+/// One tick of a line that runs. `day` is the world's clock, `now` counts ticks.
+pub fn Line.tick(mut l: Line, day: i64, now: i64, w: Sight) -> Step {
+    let out = Step {}
+    if l.train.driver is .Some(at_the_wheel) {
+        let d = at_the_wheel
+        out.cab = d.keys(w.along, w.side, now, l.train.engine)
+        l.train.driver = if out.cab == .HandedOver { .None } else { .Some(d) }
+    }
+    let may = false
+    if l.train.engine.state == DWELL {
+        if l.train.stood >= 0 { l.train.stood += 1 }
+        if !w.forced && l.is_due(day) {
+            may = true
+            if l.train.driver is .Some(at_the_wheel) {
+                let d = at_the_wheel
+                may = d.lets_go(now)
+                l.train.driver = .Some(d)
+            }
+            out.waits = !may
+        }
+    }
+    let before = l.train.engine.v
+    let was = l.train.engine.state
+    let o = Orders { from: l.from, to: l.to, fastest: train_speed(l.train.cars, l.fastest), obstacle: w.obstacle, alone: w.alone, may_leave: may, forced: w.forced,
+        notch: if l.train.driver is .Some(d) { d.notch } else { AUTO } }
+    out.ticked = l.train.engine.tick(l.train.long, l.limits.of, o)
+    out.what = out.ticked.what
+    if out.what == .Left { l.left(day, may) }
+    if l.train.driver is .Some(at_the_wheel) {
+        let d = at_the_wheel
+        if out.what == .Left { d.left() } else if was == RUN { d.drove(before, out.ticked) }
+        if out.what == .Arrived { out.run = d.arrived(std.f64.abs(l.to - l.from), minutes(day) - l.train.due) }
+        l.train.driver = .Some(d)
+    }
+    if out.what == .Arrived {
+        l.train.stood = 0
+        l.train.late = if l.train.due <= 0.0 { 0.0 } else { std.f64.max(0.0, minutes(day) - l.train.due) }
+    }
+    out
+}
+
+/// The timetable lets the waiting train go. Notes which trip that is.
+fn Line.is_due(mut l: Line, day: i64) -> bool {
+    if l.table.cycle <= 0 || (l.train.stood >= 0 && l.train.stood < SHORTEST_STAND) { return false }
+    let (trip, off) = l.table.next(l.train.engine.s < (l.from + l.to) / 2.0, clock(day))
+    if off > 0.0 { return false }
+    l.train.trip = trip
+    l.train.freight = l.table.is_freight(trip)
+    l.train.late = -off
+    true
+}
+
+fn Line.left(mut l: Line, day: i64, by_table: bool) {
+    if !by_table {
+        // Somebody sent it off: it is on the next trip, and not late.
+        let (trip, _off) = l.table.next(l.train.engine.dir > 0, clock(day))
+        l.train.trip = trip
+        l.train.freight = l.table.is_freight(trip)
+        l.train.late = 0.0
+    }
+    l.train.due = minutes(day) - l.train.late + l.table.run.to_f64()
+    l.train.looted = 0
+}
+
+/// Sends a waiting train off now.
+pub fn Line.send_off(mut l: Line) { if l.train.engine.state == DWELL { l.train.engine.timer = 0.0 } }
+
+/// The world's clock moves on. When somebody set it, trains on the way keep their place in the table.
+pub fn Net.clock_moves(mut n: Net, day: i64) {
+    if n.day is .Some(was) && std.num.max(day - was, was - day) > CLOCK_JUMP {
+        for l in mut n.lines { if l.train.engine.state != DWELL { l.train.due += (day - was).to_f64() * TICK_MINUTES } }
+    }
+    n.day = .Some(day)
+}
+
+/// The next freight train from one end of a line to the other: the tick of the day clock at which it leaves, its seconds on the
+/// way, and the minutes of the day its timetable names for both ends.
+@derive(Copy, Eq)
+pub struct FreightRun { pub leaves: i64, pub secs: i64, pub out: i64, pub due: i64 }
+
+pub fn Line.next_freight(l: Line, at_a: bool, day: i64) -> Option<FreightRun> {
+    if !l.runs() || l.table.cycle <= 0 { return .None }
+    let .Some((k, off)) = l.table.next_freight(at_a, clock(day)) else { return .None }
+    let run = std.f64.floor(l.table.run.to_f64() / TICK_MINUTES + 0.5).to_i64()
+    let out = l.table.leaves(at_a, k)
+    .Some(FreightRun { leaves: day + std.f64.floor(std.f64.max(0.0, off) / TICK_MINUTES + 0.5).to_i64(), secs: std.num.max(5, run / 20), out: out, due: (out + l.table.run) % DAY_MINUTES })
+}
+
+// ---- the departure board ----
+
+@derive(Copy)
+pub struct Departure { pub line: u64, pub to: u32, pub row: Row }
+
+/// The next `count` trains to leave a station, the first one first.
+pub fn Net.departures(n: Net, station: u32, day: i64, count: i64) -> Vec<Departure> {
+    let out: Vec<Departure> = []
+    for i in 0..n.lines.len() {
+        if !n.lines[i].runs() || n.lines[i].table.cycle <= 0 || (n.lines[i].a != station && n.lines[i].b != station) { continue }
+        let at_a = n.lines[i].a == station
+        let s = Service { table: n.lines[i].table, engine: n.lines[i].train.engine, a: n.lines[i].from, b: n.lines[i].to }
+        for k in 0..count { out.push(Departure { line: i, to: n.lines[i].other_end(station), row: s.row(at_a, clock(day), k) }) }
+    }
+    out.sort_by { a, b => if a.row.off < b.row.off { .Less } else if a.row.off > b.row.off { .Greater } else { .Equal } }
+    out.truncate(count.to_u64())
+    out
+}
+
+/// Asks to be told before a train leaves, or takes that back.
+pub fn Net.remind(mut n: Net, key: u64, station: u32, d: Departure, day: i64) -> str {
+    let line = n.lines[d.line].id
+    for i in 0..n.reminders.len() {
+        if n.reminders[i].key == key && n.reminders[i].line == line && n.reminders[i].trip == d.row.trip && n.reminders[i].station == station {
+            let _ = n.reminders.swap_remove(i) ?? return ""
+            return "Reminder removed."
+        }
+    }
+    let at = clock_text(d.row.minute.to_f64())
+    let to = n.name_of(d.to)
+    n.reminders.push(Reminder { key: key, line: line, trip: d.row.trip, station: station, at: minutes(day) + d.row.off, text: "$at to $to from ${n.name_of(station)}" })
+    "Reminder set: you get a message one game hour before the $at to $to."
+}
+
+/// Takes out the reminders that are due now of those who are in the world, with what to tell them.
+pub fn Net.reminders_due(mut n: Net, day: i64, here: Vec<u64>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if n.reminders.is_empty() { return out }
+    let now = minutes(day)
+    let left: Vec<Reminder> = []
+    for r in n.reminders {
+        // The clock was set back a long way: that train is of another day.
+        if now < r.at - 1500.0 { continue }
+        if now < r.at - 60.0 || !here.contains(r.key) {
+            left.push(r.clone())
+            continue
+        }
+        if now <= r.at + 20.0 { out.push((r.key, "Train reminder: the ${r.text} leaves in ${std.num.max(0, std.f64.floor(r.at - now + 0.5).to_i64())} game minutes.")) }
+    }
+    n.reminders = left
+    out
+}
+
+// ---- players' locomotives ----
+
+/// Sixteen bits an item can carry: the paint in five, the number of the name in eleven.
+pub fn Net.loco_note(mut n: Net, o: Owner) -> u16 {
+    let title: u64 = 0
+    if o.title != "" {
+        for i in 0..n.titles.len() { if n.titles[i] == o.title { title = i + 1 } }
+        if title == 0 && n.titles.len() < 2047 {
+            n.titles.push(o.title.clone())
+            title = n.titles.len()
+        }
+    }
+    (match o.paint { .Some(p) => p.to_u64() + 1, .None => 0 } | title << 5).to_u16()
+}
+
+/// The paint and the name a locomotive's item tells of.
+pub fn Net.loco_of(n: Net, note: u16) -> (Option<u8>, str) {
+    let paint = (note & 31).to_u8()
+    let title = (note >> 5).to_u64()
+    (if paint == 0 { .None } else { .Some(paint - 1) }, if title == 0 || title > n.titles.len() { "" } else { n.titles[title - 1].clone() })
+}
+
+/// The first 18 letters, not bytes: what fits on the side of a locomotive and in a row of the departure board.
+pub fn first_18(text: str) -> str {
+    let raw: [u8] = text
+    let letters: u64 = 0
+    for k in 0..raw.len() {
+        // every byte but the later ones of a longer letter
+        if raw[k] & 0xC0u8 != 0x80u8 { letters += 1 }
+        if letters > 18 { return text[0..k].clone() }
+    }
+    text.clone()
+}
+
+// ---- saving ----
+
+/// What a file of the mod holds after its version.
+fn read_packed<T: bind.Pack>(move data: Vec<u8>) -> T fails { ic_core.SaveError } {
+    let file = ic_core.SaveReader.new(move data, SAVE_VERSION)?
+    let raw = file.rest()
+    let bytes: [u8] = raw
+    try {
+        let r = bind.reader(bytes)?
+        let out: T = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        out
+    } catch { _ => fail .Short }
+}
+
+/// The file of lines the mod brings along.
+pub fn Net.load(move data: Vec<u8>) -> Net fails { ic_core.SaveError } {
+    let n: Net = read_packed(move data)?
+    if (try n.wakes()) is .Err(_) { fail .Short }
+    n
+}
+
+/// A railway that was read: refuses what the rules here cannot run on, and finds again what is not saved.
+pub fn Net.wakes(mut n: Net) fails { std.Malformed } {
+    for i in 0..n.lines.len() {
+        let l = n.lines[i]
+        if n.station(l.a) is .None || n.station(l.b) is .None || l.track.len() < 8 { fail std.Malformed { at: i } }
+        if l.train.cars.is_empty() || l.train.cars.any({ c => c.to_u64() >= CARS.len() }) { fail std.Malformed { at: i } }
+        n.lines[i].train.engine.dir = if n.lines[i].train.engine.dir < 0 { -1 } else { 1 }
+        n.lines[i].ready()
+    }
+}
+
+/// Adds the lines and stations of another railway, once.
+pub fn Net.join(mut n: Net, move other: Net) {
+    for s in other.stations { if n.station(s.id) is .None { n.stations.push(s.clone()) } }
+    for l in other.lines { if n.line(l.id) is .None { n.lines.push(l.clone()) } }
+    n.next_id = std.num.max(n.next_id, other.next_id)
+}

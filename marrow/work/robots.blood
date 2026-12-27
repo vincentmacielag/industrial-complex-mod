@@ -1,0 +1,1558 @@
+namespace ic_work
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Robots: they carry between stores, tend machines, and on Auto work the shop's orders by themselves.
+// One errand at a time, worked out from what is really in the stores, the machine and the grippers.
+
+pub const MODE_IDLE: u8 = 0
+pub const MODE_HAUL: u8 = 1
+pub const MODE_TEND: u8 = 2
+pub const MODE_FOLLOW: u8 = 3
+pub const MODE_DOCK: u8 = 4
+
+const S_IDLE: u8 = 0
+const S_MOVE: u8 = 1
+const S_WORK: u8 = 2
+const S_CHARGE: u8 = 3
+const S_STUCK: u8 = 4
+
+// What a robot does when it gets where it walks. Whatever it then holds, the next plan brings away.
+const E_NONE: u8 = 0
+const E_HAUL: u8 = 1
+const E_PUT: u8 = 2
+const E_PARTS: u8 = 3
+const E_WRONG: u8 = 4
+const E_STOCK: u8 = 5
+const E_LOAD: u8 = 6
+const E_UNLOAD: u8 = 7
+const E_SHIP: u8 = 8
+const E_WAIT: u8 = 9
+const E_FEED: u8 = 10
+
+const TRIP_SETS: u32 = 4
+const LONG_CYCLE: u32 = 600
+const STUCK_TICKS: i64 = 600
+const SKIP_TICKS: i64 = 6000
+const WALK_TRIES: u8 = 3
+const LONG_CHARGE: i64 = 2400
+const NEAR_HOME: i64 = 64
+const DOCK_REACH: i64 = 20
+const SEARCH: u64 = 4096
+const LOOK_AGAIN: i64 = 40
+const AUTO_REACH: i64 = 14
+
+const STOPPED: str = "You stopped this machine. Resume me to work on orders again."
+const NO_CONTROL: str = "That robot belongs to somebody else."
+
+@derive(Copy, Eq, bind.Pack)
+pub struct Errand { pub kind: u8 = 0, pub at: Pos = Pos { x: 0, y: 0, z: 0 }, pub mach: Pos = Pos { x: 0, y: 0, z: 0 }, pub order: u32 = 0, pub sets: u32 = 0 }
+
+/// A task a robot has: what the machine had made when it began, and whether it was started.
+@derive(bind.Pack)
+pub struct Hold { pub task: Task, pub base: i64, pub started: bool }
+
+@derive(Copy, bind.Pack)
+struct Skip { at: Pos, until: i64 }
+
+@derive(bind.Pack)
+pub struct Bot {
+    pub id: u32,
+    pub def: u8,
+    pub owner: u64,
+    pub owner_name: str,
+    /// Taken up as an item, which carries the robot's number; everything else stays as it was.
+    pub packed: bool = false,
+    pub dim: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f64 = 0.0,
+    pub home: Pos,
+    pub battery: i32,
+    pub charging: bool = false,
+    pub charge_since: i64 = 0,
+    pub mode: u8 = 0,
+    pub state: u8 = 0,
+    pub a: Option<Pos> = .None,
+    pub b: Option<Pos> = .None,
+    pub dock: Option<Pos> = .None,
+    pub berth: Option<Pos> = .None,
+    pub machines: Vec<Pos> = [],
+    /// Where it was switched to Auto: it works everything within reach of there.
+    pub auto_at: Option<Pos> = .None,
+    /// Set by hand to keep its chosen part running instead of working on orders.
+    pub keeps_part: bool = false,
+    pub carry: Vec<Stack>,
+    /// What it carries is material, not finished parts.
+    pub carry_stock: bool = false,
+    pub hold: Option<Hold> = .None,
+    /// Machines left running through a long cycle while it does something else.
+    pub aside: Vec<Hold> = [],
+    pub last_order: u32 = 0,
+    pub errand: Errand = Errand {},
+    pub skips: Vec<Skip> = [],
+    pub path: Vec<Pos> = [],
+    pub going: Option<Pos> = .None,
+    pub tries: u8 = 0,
+    pub search_at: i64 = 0,
+    pub work_until: i64 = 0,
+    pub rest_until: i64 = 0,
+    pub resting: bool = false,
+    pub stuck_since: i64 = 0,
+    pub ship_after: i64 = 0,
+    pub next: u64 = 0,
+    pub wait: str = "",
+    pub status: str = "",
+}
+
+pub fn Bot.block(b: Bot) -> Pos { Pos.new(std.f64.floor(b.x).to_i64(), std.f64.floor(b.y + 0.1).to_i64(), std.f64.floor(b.z).to_i64()) }
+fn Bot.carries(b: Bot) -> bool {
+    for s in b.carry { if !s.is_empty() { return true } }
+    false
+}
+fn Bot.on_orders(b: Bot) -> bool { !b.keeps_part }
+fn Bot.covers(b: Bot, p: Pos) -> bool { match b.auto_at { .Some(at) => at.dist_sqr(p) < RANGE * RANGE, .None => false } }
+fn Bot.works_alone(b: Bot) -> bool { !b.packed && b.auto_at is .Some(_) && b.mode == MODE_TEND && !b.keeps_part }
+fn Bot.long_charge(b: Bot, now: i64) -> bool { b.charging && now - b.charge_since > LONG_CHARGE }
+fn Bot.skips(b: Bot, p: Pos, now: i64) -> bool {
+    for s in b.skips { if s.at == p && now < s.until { return true } }
+    false
+}
+fn Bot.holds(b: Bot) -> Vec<Hold> {
+    let out = b.aside.clone()
+    if b.hold is .Some(h) { out.push(h.clone()) }
+    out
+}
+/// The dock it draws power from now.
+fn Bot.on_dock(b: Bot) -> Option<Pos> { if b.packed || b.state != S_CHARGE || b.berth != .Some(b.block()) { .None } else { b.berth } }
+/// What is seen of it: 1 it moves, 2 it carries something, 4 it charges.
+pub fn Bot.shows(b: Bot) -> u32 { (if b.state == S_MOVE { 1 } else { 0 }) | (if b.carries() { 2 } else { 0 }) | (if b.state == S_CHARGE { 4 } else { 0 }) | (if b.state == S_WORK { 8 } else { 0 }) }
+/// A cart, too wide for a door.
+pub fn RobotDef.wide(d: RobotDef) -> bool { d.max_machines == 1 }
+/// Blocks a tick: what the game's walking makes of a speed attribute.
+fn RobotDef.pace(d: RobotDef, empty: bool) -> f64 {
+    let s = if empty { d.speed * 0.4 } else { d.speed }
+    s * s / 0.454
+}
+
+pub fn Work.bot_def(w: Work, i: u64) -> RobotDef { w.t.robots[w.bots[i].def.to_u64()].clone() }
+
+pub fn Work.bot_at(w: Work, id: u32) -> Option<u64> {
+    for i in 0..w.bots.len() { if w.bots[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Which robot this item is, if it is one.
+pub fn Tables.robot_item(t: Tables, item: u32) -> Option<u8> {
+    for i in 0..t.robots.len() { if item > 0 && t.items.ids[item.to_u64()] == t.robots[i].id { return .Some(i.to_u8()) } }
+    .None
+}
+
+pub const HUMANOIDS_EACH: u64 = 2
+
+/// Whether this player has as many robots of the kind of `item` out as one owner may.
+pub fn Work.robots_full(w: Work, item: u32, who: u64) -> bool {
+    let def = w.t.robot_item(item) ?? return false
+    if w.t.robots[def.to_u64()].id != "humanoid_robot" { return false }
+    let n: u64 = 0
+    for b in w.bots { if !b.packed && b.def == def && b.owner == who { n += 1 } }
+    n >= HUMANOIDS_EACH
+}
+
+/// Puts a robot down; an item that was a robot before is that one again.
+pub fn Work.place_robot(mut w: Work, st: Stack, who: u64, name: str, dim: i32, at: Pos) -> Option<u32> {
+    let def = w.t.robot_item(st.id)?
+    let top = w.t.robots[def.to_u64()].battery_max
+    let y = at.y.to_f64() + if w.kind_at(dim, at, "DOCK") { 0.125 } else { 0.0 }
+    let i = w.bots.len()
+    if st.wear > 0 && w.bot_at(st.wear.to_u32()) is .Some(old) && w.bots[old].packed && w.bots[old].def == def {
+        i = old
+        if w.bots[i].owner != who || w.bots[i].dim != dim || w.bots[i].home.dist_sqr(at) > NEAR_HOME * NEAR_HOME {
+            w.bots[i].a = .None
+            w.bots[i].b = .None
+            w.bots[i].dock = .None
+            w.bots[i].machines = []
+            w.bots[i].mode = MODE_IDLE
+        }
+        w.bots[i].packed = false
+        w.bots[i].auto_at = .None
+        if w.bots[i].machines.len() == 0 && w.bots[i].mode == MODE_TEND { w.bots[i].mode = MODE_IDLE }
+    } else {
+        w.bot_next += 1
+        w.bots.push(Bot { id: w.bot_next, def: def, owner: who, owner_name: name.clone(), dim: dim, x: 0.0, y: 0.0, z: 0.0, home: at, battery: top, carry: empty_stacks(w.t.robots[def.to_u64()].carry_slots.to_u64()) })
+    }
+    w.bots[i].owner = who
+    w.bots[i].owner_name = name.clone()
+    w.bots[i].dim = dim
+    w.bots[i].home = at
+    w.bots[i].x = at.x.to_f64() + 0.5
+    w.bots[i].y = y
+    w.bots[i].z = at.z.to_f64() + 0.5
+    .Some(w.bots[i].id)
+}
+
+/// Takes a robot up: itself as an item, and what it carried.
+pub fn Work.pick_up(mut w: Work, i: u64) -> Vec<Stack> {
+    w.bot_drop(i)
+    let out: Vec<Stack> = [Stack { wear: w.bots[i].id.to_u16(), ..Stack.of(w.t.item(w.bot_def(i).id), 1) }]
+    for k in 0..w.bots[i].carry.len() {
+        if !w.bots[i].carry[k].is_empty() { out.push(w.bots[i].carry[k]) }
+        w.bots[i].carry[k] = Stack.empty()
+    }
+    w.unassign(w.bots[i].id)
+    if w.bots[i].on_dock() is .Some(at) { w.stale.push((w.bots[i].dim, at)) }
+    w.bots[i].packed = true
+    w.bots[i].charging = false
+    w.bot_halt(i)
+    out
+}
+
+fn Work.unassign(mut w: Work, id: u32) { for i in 0..w.orders.len() { if w.orders[i].bot == id { w.orders[i].bot = 0 } } }
+
+fn Work.bot_halt(mut w: Work, i: u64) {
+    w.bots[i].errand = Errand {}
+    w.bots[i].path = []
+    w.bots[i].going = .None
+    w.bots[i].tries = 0
+    w.bots[i].work_until = 0
+    w.bots[i].rest_until = 0
+    w.bots[i].stuck_since = 0
+    w.bots[i].resting = false
+    w.bots[i].wait = ""
+    w.bots[i].status = ""
+}
+
+pub fn Work.set_mode(mut w: Work, i: u64, mode: u8) {
+    if mode != MODE_TEND { w.bot_drop(i) }
+    w.bots[i].mode = mode
+    w.bot_halt(i)
+    if mode != MODE_DOCK && w.bots[i].battery * 100 > w.bot_def(i).battery_max * 15 { w.bots[i].charging = false }
+}
+
+/// It works the orders of everything within reach from here on. Says which stores it uses and what it lacks.
+pub fn Work.start_auto(mut w: Work, i: u64) -> str {
+    w.bot_drop(i)
+    let b = w.bots[i].clone()
+    let boxes: Vec<Pos> = []
+    // The crate only when there is nothing else.
+    for crates in [false, true] { for p in w.near_things(i, b.block(), false) {
+        if w.kind_at(b.dim, p, "CRATE") == crates && p.dist_sqr(b.block()) <= AUTO_REACH * AUTO_REACH { boxes.push(p) }
+    } }
+    let from: Option<Pos> = .None
+    for p in boxes { if from is .None && w.cell_at(b.dim, p) is .Some(c) { for st in w.containers[c.idx].items { if !st.is_empty() { from = .Some(p) } } } }
+    if from is .None && boxes.len() > 0 { from = .Some(boxes[0]) }
+    let to = from
+    for p in boxes { if to == from && from != .Some(p) { to = .Some(p) } }
+    w.bots[i].machines = []
+    w.bots[i].a = from
+    w.bots[i].b = to
+    w.bots[i].auto_at = .Some(b.block())
+    w.bots[i].keeps_part = false
+    w.set_mode(i, MODE_TEND)
+    let stores = if from is .Some(a) && to is .Some(z) {
+        if a == z { "Taking stock from and returning parts to the store at ${at_text(a)}. A second store would keep parts apart" } else { "Stock from ${at_text(a)}, parts to ${at_text(z)}" }
+    } else { "No store found: put one with material next to the machines and switch Auto off and on" }
+    let tip = if w.dock_of(i) is .None { ". Tip: place a Charging Dock near it" } else { "" }
+    "${w.bot_def(i).display} is on Auto: it takes one order at a time and does it all the way through, on any machine within ${RANGE} blocks. ${stores}${tip}."
+}
+
+pub fn Work.stop_auto(mut w: Work, i: u64) {
+    if w.bots[i].auto_at is .None { return }
+    w.bot_drop(i)
+    w.bots[i].auto_at = .None
+    w.unassign(w.bots[i].id)
+    w.set_mode(i, MODE_IDLE)
+}
+
+/// Machines, stores and order let go; what it carries goes to the crate or a store, else on the floor.
+pub fn Work.clear_bot(mut w: Work, i: u64) {
+    w.bot_drop(i)
+    let b = w.bots[i].clone()
+    w.unassign(b.id)
+    let crate_at: Option<Pos> = match w.view_of(b.owner) { .Some(v) => v.crate_at, .None => .None }
+    for k in 0..b.carry.len() {
+        let st = b.carry[k]
+        for to in if b.carry_stock { [b.a, b.b, crate_at] } else { [crate_at, b.b, b.a] } {
+            if to is .Some(p) && w.cell_at(b.dim, p) is .Some(c) { st = w.give(c, st, 0.0) }
+        }
+        if !st.is_empty() { w.dropped.push(Dropped { dim: b.dim, pos: b.block(), stack: st }) }
+        w.bots[i].carry[k] = Stack.empty()
+    }
+    w.bots[i].a = .None
+    w.bots[i].b = .None
+    w.bots[i].machines = []
+    w.bots[i].auto_at = .None
+    w.set_mode(i, MODE_IDLE)
+}
+
+// ---- machines from outside ----
+
+/// Starts a machine for an order. False when it cannot make that, or something else is in work.
+fn Machine.run_for(mut m: Machine, t: Tables, x: Task) -> bool {
+    let lab = is_lab_type(t, m.kind)
+    if x.wafer > 0 {
+        if !lab { return false }
+        m.inspect_id = x.wafer
+    } else {
+        if lab || !runs(t, m.kind, x.job) || m.in_process && m.job != x.job + 1 { return false }
+        m.job = x.job + 1
+    }
+    m.starts(if lab { -1 } else { x.sets.to_i32() })
+    true
+}
+
+/// Runs the job chosen, for so many cycles; -1 is without end.
+fn Machine.starts(mut m: Machine, cycles: i32) {
+    m.cycles_left = cycles
+    m.repeat = true
+    m.running = true
+    m.status = ST_WORKING
+    m.hand = 0
+    let _ = m.indicated()
+    m.dirty = true
+}
+
+fn Machine.does(m: Machine, x: Task) -> bool { if x.wafer > 0 { m.inspect_id == x.wafer } else { m.job == x.job + 1 } }
+
+/// The part in work is finished, nothing new starts.
+fn Machine.end_after(mut m: Machine) {
+    if m.in_process { m.cycles_left = 1 } else {
+        m.running = false
+        m.cycles_left = -1
+        m.status = ST_IDLE
+    }
+    m.hand = 0
+    m.dirty = true
+}
+
+fn Machine.batch_now(m: Machine) -> i64 { if !m.in_process { 0 } else if !m.inspecting.is_empty() { m.inspecting.count.to_i64() } else { m.batch.to_i64() } }
+fn Machine.per_cycle(m: Machine, t: Tables) -> u32 { std.num.max(brand_batch_for(t.brands[m.brand.to_u64()], t.machines[m.kind.to_u64()].batch.to_u32()), 1) }
+
+/// Sets still worth bringing to a machine that just runs: four cycles, fewer on a counted or single run.
+fn Machine.sets_wanted(m: Machine, t: Tables) -> u32 {
+    let busy: i32 = if m.in_process { 1 } else { 0 }
+    let cycles = if !m.repeat { 1 - busy } else if m.cycles_left > 0 { std.num.clamp(m.cycles_left - busy, 0, 4) } else { 4 }
+    cycles.to_u32() * m.per_cycle(t)
+}
+
+fn wants_stock(t: Tables, m: Machine, st: Stack) -> bool {
+    if is_lab_type(t, m.kind) { return st.grade >= 0 && !st.inspected && !t.items.unmeasured[st.id.to_u64()] }
+    ingredient(t, m, st) is .Some(_)
+}
+
+/// Why a machine stands, in words a player can act on.
+fn Work.machine_trouble(w: Work, m: u64) -> str {
+    let mach = w.machines[m]
+    let job = mach.job_of(w.t)
+    if mach.status != ST_NO_INPUT || job == u32.MAX { return if mach.status == ST_NO_INPUT { "Waiting for stock" } else { status_text(mach.status) } }
+    let out: Vec<str> = []
+    for inp in w.t.jobs[job.to_u64()].inputs {
+        let have = count_input(w.t, mach, inp)
+        if have < inp.count { out.push("${inp.count - have} more ${w.t.items.name(inp.alts[0])}") }
+    }
+    if out.len() == 0 { "Waiting for stock" } else { "Waiting for stock: ${std.text.join(out, ", ")}" }
+}
+
+// ---- carrying ----
+
+fn Work.bot_take(mut w: Work, i: u64, from: Cell, slot: u64, most: u32) -> u32 {
+    let st = w.on_offer(from, slot)
+    let n = std.num.min(std.num.min(st.count, most).to_u64(), vec_room(w.bots[i].carry, w.t, st)).to_u32()
+    if n == 0 { return 0 }
+    let got = w.draw(from, slot, n)
+    let _ = vec_insert(mut w.bots[i].carry, w.t, got)
+    n
+}
+
+/// How much of `st` this robot could take up now.
+fn Work.bot_room(w: Work, i: u64, st: Stack) -> u32 { std.num.min(vec_room(w.bots[i].carry, w.t, st), st.count.to_u64()).to_u32() }
+
+/// Takes from a store what the machine is short of for so many sets, and an insert when it has none. With `dry` it only
+/// says whether there is anything.
+fn Work.fetch(mut w: Work, i: u64, from: Cell, m: u64, sets: u32, dry: bool) -> bool {
+    let job = w.machines[m].job_of(w.t)
+    let lab = is_lab_type(w.t, w.machines[m].kind)
+    if !lab && job == u32.MAX { return false }
+    let level = if lab || !w.machines[m].slots[6].is_empty() { 0u8 } else { w.t.jobs[job.to_u64()].insert_level }
+    for c in w.bots[i].carry { if !c.is_empty() && w.t.items.is_insert[c.id.to_u64()] { level = 0 } }
+    let in_lab: u32 = 0
+    for k in 0..12 { in_lab += w.machines[m].slots[stock_slot(k)].count }
+    let (first, end) = w.outlets(from)
+    let any = false
+    for s in first..end {
+        let st = w.on_offer(from, s)
+        if st.is_empty() { continue }
+        let n: u32 = 0
+        if w.t.items.is_insert[st.id.to_u64()] { n = if level > 0 && w.t.items.ins_lvl[st.id.to_u64()] >= level { 1 } else { 0 } }
+        else if lab {
+            let asked = w.machines[m].inspect_id
+            if wants_stock(w.t, w.machines[m], st) && (asked == 0 || asked == st.id) && in_lab < sets { n = sets - in_lab }
+        } else if ingredient(w.t, w.machines[m], st) is .Some(k) {
+            let inp = w.t.jobs[job.to_u64()].inputs[k]
+            let have = count_input(w.t, w.machines[m], inp)
+            for c in w.bots[i].carry { if matches_input(w.t, inp, c) { have += c.count } }
+            n = if inp.count * sets > have { inp.count * sets - have } else { 0 }
+        }
+        n = std.num.min(n, w.bot_room(i, st))
+        if n > 0 { n = std.num.min(n, machine_takes(w.t, w.machines[m], st.with_count(n))) }
+        if n == 0 { continue }
+        if dry { return true }
+        if w.t.items.is_insert[st.id.to_u64()] { level = 0 }
+        in_lab += n
+        any = w.bot_take(i, from, s, n) > 0 || any
+    }
+    any
+}
+
+/// Stock slots with what the chosen part does not need (`wrong`), or with what it does, as far as `into` has room.
+fn Work.clear_stock(mut w: Work, i: u64, m: u64, into: Cell, wrong: bool, dry: bool) -> bool {
+    if w.machines[m].in_process || !is_lab_type(w.t, w.machines[m].kind) && w.machines[m].job_of(w.t) == u32.MAX { return false }
+    let any = false
+    for k in 0..12 {
+        let st = w.machines[m].slots[stock_slot(k)]
+        if st.is_empty() || wants_stock(w.t, w.machines[m], st) == wrong { continue }
+        let n = std.num.min(w.takes(into, st, 0.0), w.bot_room(i, st))
+        if n == 0 { continue }
+        if dry { return true }
+        any = w.bot_take(i, Cell { role: .Machine, idx: m }, stock_slot(k), n) > 0 || any
+    }
+    any
+}
+
+/// Finished parts of a machine that have somewhere to go.
+fn Work.collect(mut w: Work, i: u64, m: u64, dry: bool) -> bool {
+    let any = false
+    if !dry { w.bots[i].carry_stock = false }
+    for s in 10..16 {
+        let st = w.machines[m].slots[s]
+        if st.is_empty() || w.bot_room(i, st) == 0 || w.goes_to(i, st, false) is .None { continue }
+        if dry { return true }
+        any = w.bot_take(i, Cell { role: .Machine, idx: m }, s, st.count) > 0 || any
+    }
+    any
+}
+
+/// How many more of this stack the order's crate should get, or its Export Dock when `to` is none.
+fn Work.crate_wants(w: Work, o: ShopOrder, to: Option<Cell>, st: Stack) -> i64 {
+    if !o.waits() || !o.takes(st) || o.sea != to.is_none() { return 0 }
+    let .Some(c) = to else { return std.num.max(o.qty - o.held, 0) }
+    let here: i64 = 0
+    for s in w.containers[c.idx].items { if o.takes(s) { here += s.count.to_i64() } }
+    std.num.min(w.takes(c, st, 0.0).to_i64(), o.qty + std.num.max(o.skip, 0) - here)
+}
+
+fn Work.crate_of(w: Work, i: u64, owner: u64) -> Option<(Pos, Cell)> {
+    let v = w.views.get_view(owner)?
+    let at = v.crate_at?
+    if v.dim != w.bots[i].dim { return .None }
+    let c = w.cell_at(v.dim, at)?
+    .Some((at, c))
+}
+
+/// Where the finished goods of an order go: exports into the owner's Export Dock, all others into the crate.
+fn Work.target(w: Work, i: u64, o: ShopOrder) -> Option<(Pos, Option<Cell>)> {
+    if !o.sea {
+        let (at, c) = w.crate_of(i, o.owner)?
+        return .Some((at, .Some(c)))
+    }
+    let v = w.views.get_view(o.owner)?
+    let at = v.dock_at?
+    if v.dim != w.bots[i].dim || !w.docks.contains(cell_key(v.dim, at)) { return .None }
+    .Some((at, .None))
+}
+
+/// Puts what the robot carries into the Export Dock it stands at.
+fn Work.fill_dock(mut w: Work, i: u64, at: Pos) -> bool {
+    for k in 0..w.bots[i].carry.len() {
+        for x in 0..w.orders.len() {
+            let st = w.bots[i].carry[k]
+            let o = w.orders[x].clone()
+            if st.is_empty() || !o.sea || !w.same_side(w.bots[i].owner, o.owner) { continue }
+            let (to, c) = w.target(i, o) ?? continue
+            let n = std.num.min(w.crate_wants(o, c, st), st.count.to_i64()).to_u32()
+            if to != at || n == 0 { continue }
+            w.orders[x].held += n.to_i64()
+            w.dock_loads.push(DockLoad { owner: o.owner, dim: w.bots[i].dim, at: at, stack: st.with_count(n), bot: i })
+            w.bots[i].carry[k] = if st.count > n { st.with_count(st.count - n) } else { Stack.empty() }
+        }
+    }
+    true
+}
+
+/// Where a stack goes: an order's crate or dock, the robot's own store, else any of the owner's on this site.
+fn Work.goes_to(w: Work, i: u64, st: Stack, stock: bool) -> Option<Pos> {
+    let b = w.bots[i]
+    let now = w.time
+    if !stock { for o in w.orders {
+        if !w.same_side(b.owner, o.owner) { continue }
+        let (at, c) = w.target(i, o) ?? continue
+        if !b.skips(at, now) && w.crate_wants(o, c, st) > 0 { return .Some(at) }
+    } }
+    for to in if stock || b.b is .None { [b.a, b.b] } else { [b.b, b.a] } {
+        let p = to ?? continue
+        if !b.skips(p, now) && w.cell_at(b.dim, p) is .Some(c) && w.takes(c, st, 0.0) > 0 { return .Some(p) }
+    }
+    let spare: Option<Pos> = .None
+    for p in w.stores_near(i) {
+        let c = w.cell_at(b.dim, p) ?? continue
+        if b.skips(p, now) || w.takes(c, st, 0.0) == 0 { continue }
+        for s in w.containers[c.idx].items { if s.id == st.id { return .Some(p) } }
+        if spare is .None { spare = .Some(p) }
+    }
+    spare
+}
+
+/// The owner's stores a robot may put things into from where it is.
+fn Work.stores_near(w: Work, i: u64) -> Vec<Pos> {
+    let b = w.bots[i]
+    if w.views.get_view(b.owner) is .Some(v) && v.dim == b.dim && v.boxes.len() > 0 { return v.boxes.clone() }
+    let out: Vec<Pos> = []
+    for n in 0..w.containers.len() - w.lent {
+        let bin = w.containers[n]
+        let kind = w.t.machines[bin.at.kind.to_u64()].kind
+        if bin.at.dim == b.dim && bin.items.len() > 0 && kind != "CRATE" && kind != "PAD" && b.block().dist_sqr(bin.at.pos) < RANGE * RANGE && w.may_take(b.owner, b.dim, bin.at.pos) { out.push(bin.at.pos) }
+    }
+    out
+}
+
+// ---- the next errand ----
+
+fn Work.go(mut w: Work, i: u64, kind: u8, at: Pos, mach: Pos, order: u32, sets: u32) -> bool {
+    w.bots[i].errand = Errand { kind: kind, at: at, mach: mach, order: order, sets: sets }
+    true
+}
+
+fn Work.say(mut w: Work, i: u64, o: u64, step: str) { w.bots[i].status = "Order: ${w.orders[o].qty} ${w.t.items.name(w.orders[o].item)}, ${step}" }
+
+fn Work.note(mut w: Work, order: u32, text: str) { if w.order_at(order) is .Some(o) && !w.orders[o].over() { w.orders[o].note = text.clone() } }
+
+/// With a dial indicator and a magnetic base in its supply a robot trues up the lathes and mills it was given.
+fn Work.bot_trues_up(mut w: Work, i: u64) {
+    let .Some(a) = w.bots[i].a else { return }
+    let dim = w.bots[i].dim
+    let off: Vec<u64> = []
+    for p in w.bots[i].machines { if w.machine_at(dim, p) is .Some(m) && w.machines[m].trued() == 0 && w.machines[m].can_be_trued(w.t) { off.push(m) } }
+    if off.len() == 0 { return }
+    let .Some(supply) = w.cell_at(dim, a) else { return }
+    let (dial, foot) = (w.t.item("dial_indicator"), w.t.item("magnetic_base"))
+    let has_dial = false
+    let has_foot = false
+    let (first, end) = w.outlets(supply)
+    for s in first..end {
+        let st = w.on_offer(supply, s)
+        if st.is_empty() { continue }
+        if st.id == dial { has_dial = true }
+        if st.id == foot { has_foot = true }
+    }
+    if has_dial && has_foot { for m in off { w.machines[m].set_indicated(1) } }
+}
+
+/// Plans the next errand. False: nothing to do.
+fn Work.plan_bot(mut w: Work, i: u64) -> bool {
+    w.bots[i].errand = Errand {}
+    w.bots[i].wait = ""
+    w.bots[i].status = ""
+    let b = w.bots[i].clone()
+    if b.mode == MODE_HAUL {
+        let (.Some(a), .Some(z)) = (b.a, b.b) else { return false }
+        return w.go(i, if b.carries() { E_PUT } else { E_HAUL }, if b.carries() { z } else { a }, z, 0, 0)
+    }
+    w.bot_trues_up(i)
+    if b.carries() { return w.plan_deliver(i) }
+    if b.on_orders() && w.plan_orders(i) { return true }
+    // The machines it was given by hand: finished parts out, wrong stock back, then what they are short of.
+    for k in 0..b.machines.len() {
+        let p = b.machines[(b.next + k) % b.machines.len()]
+        let m = w.machine_at(b.dim, p) ?? continue
+        if w.machines[m].held_until > w.time || w.machines[m].damaged { continue }
+        let supply: Option<Cell> = match b.a { .Some(a) => w.cell_at(b.dim, a), .None => .None }
+        let e = if b.b is .Some(_) && w.collect(i, m, true) { E_PARTS }
+            else if supply is .Some(c) && w.clear_stock(i, m, c, true, true) { E_WRONG }
+            else if w.machines[m].running && !(b.on_orders() && w.has_orders(b.owner)) && supply is .Some(c) && w.fetch(i, c, m, w.lab_or(m, w.machines[m].sets_wanted(w.t)), true) { E_STOCK }
+            else { continue }
+        w.bots[i].next = (b.next + k + 1) % b.machines.len()
+        return w.go(i, e, if e == E_STOCK { b.a ?? p } else { p }, p, 0, if e == E_STOCK { w.lab_or(m, w.machines[m].sets_wanted(w.t)) } else { 0 })
+    }
+    false
+}
+
+// A lab takes whole stacks, up to four of them.
+fn Work.lab_or(w: Work, m: u64, sets: u32) -> u32 { if is_lab_type(w.t, w.machines[m].kind) { 256 } else { sets } }
+
+fn Work.has_orders(w: Work, who: u64) -> bool {
+    for o in w.orders { if o.owner == who && !o.over() && !o.still() { return true } }
+    false
+}
+
+fn Work.plan_deliver(mut w: Work, i: u64) -> bool {
+    let b = w.bots[i].clone()
+    w.bots[i].status = "Carrying parts"
+    if b.carry_stock {
+        let to = b.machines.clone()
+        if b.hold is .Some(h) { to = [h.task.pos] }
+        for p in to {
+            let m = w.machine_at(b.dim, p) ?? continue
+            if !w.machines[m].running || w.machines[m].damaged { continue }
+            for st in b.carry { if !st.is_empty() && machine_takes(w.t, w.machines[m], st) > 0 { return w.go(i, E_FEED, p, p, 0, 0) } }
+        }
+    }
+    let kept: Option<Pos> = .None
+    for st in b.carry {
+        if st.is_empty() { continue }
+        if w.goes_to(i, st, b.carry_stock) is .Some(p) { return w.go(i, E_PUT, p, p, 0, 0) }
+        // Nothing else: an order's crate keeps the parts.
+        if w.crate_of(i, b.owner) is .Some((at, c)) && w.takes(c, st, 0.0) > 0 { kept = .Some(at) }
+    }
+    if kept is .Some(p) { return w.go(i, E_PUT, p, p, 0, 0) }
+    w.bots[i].wait = "Waiting: no room to put the items down"
+    false
+}
+
+fn Work.plan_orders(mut w: Work, i: u64) -> bool {
+    if w.time >= w.bots[i].ship_after && w.plan_ship(i) { return true }
+    if w.bots[i].hold is .None { w.come_back(i) }
+    if w.bots[i].hold is .None && w.find_task(w.bots[i]) is .Some(x) { w.claim(i, x) }
+    if w.bots[i].hold is .None && w.bots[i].aside.len() > 0 { w.bots[i].hold = .Some(w.bots[i].aside.try_remove(0) ?? return false) }
+    if w.bots[i].hold is .Some(_) && w.plan_task(i) { return true }
+    w.plan_load(i)
+}
+
+fn Work.claim(mut w: Work, i: u64, x: Task) {
+    let m = w.machine_at(w.bots[i].dim, x.pos) ?? return
+    if w.order_at(x.order) is .Some(o) && w.orders[o].bot == 0 && w.bots[i].auto_at is .Some(_) { w.orders[o].bot = w.bots[i].id }
+    w.bots[i].last_order = x.order
+    w.bots[i].stuck_since = 0
+    w.bots[i].hold = .Some(Hold { task: x.clone(), base: w.machines[m].parts_made, started: false })
+    for k in 0..w.views.len() {
+        let who = w.views.keys_view()[k]
+        let v = w.views.lookup(who) ?? continue
+        v.tasks.retain({ y => !y.same(x) })
+        w.views.insert(who, v)
+    }
+}
+
+/// Lets a task go: the machine finishes the part in work, then stops, and is free again.
+fn Work.let_go(mut w: Work, dim: i32, h: Hold) {
+    let m = w.machine_at(dim, h.task.pos) ?? return
+    if h.started && w.machines[m].hand == 0 && w.machines[m].running && w.machines[m].does(h.task) { w.machines[m].end_after() }
+    if is_lab_type(w.t, w.machines[m].kind) { w.machines[m].inspect_id = 0 }
+    w.machines[m].held_until = 0
+}
+
+fn Work.bot_drop(mut w: Work, i: u64) {
+    let dim = w.bots[i].dim
+    for h in w.bots[i].holds() { w.let_go(dim, h) }
+    w.bots[i].hold = .None
+    w.bots[i].aside = []
+}
+
+/// Ends the task in hand and says why on its order; the robot looks for other work after a moment.
+fn Work.give_up_task(mut w: Work, i: u64, why: str) -> bool {
+    let .Some(h) = w.bots[i].hold.clone() else { return false }
+    w.let_go(w.bots[i].dim, h)
+    w.bots[i].hold = .None
+    if why.len() > 0 { w.note(h.task.order, why) }
+    w.bots[i].ship_after = w.time + 100
+    w.bots[i].stuck_since = 0
+    false
+}
+
+/// A machine left alone is done, or its order is: take it up again.
+fn Work.come_back(mut w: Work, i: u64) {
+    let k: u64 = 0
+    while k < w.bots[i].aside.len() {
+        let h = w.bots[i].aside[k].clone()
+        let gone = match w.order_at(h.task.order) { .Some(o) => w.orders[o].over(), .None => true }
+        let m = w.machine_at(w.bots[i].dim, h.task.pos)
+        if gone || m is .None {
+            w.let_go(w.bots[i].dim, h)
+            let _ = w.bots[i].aside.try_remove(k)
+        } else if m is .Some(at) && (!w.machines[at].running || !w.machines[at].in_process) {
+            let _ = w.bots[i].aside.try_remove(k)
+            w.bots[i].hold = .Some(h)
+            return
+        } else { k += 1 }
+    }
+}
+
+/// The task in hand: finished parts out, then what blocks the stock, then what is still missing, else wait there.
+fn Work.plan_task(mut w: Work, i: u64) -> bool {
+    let .Some(h) = w.bots[i].hold.clone() else { return false }
+    let x = h.task.clone()
+    let dim = w.bots[i].dim
+    let .Some(m) = w.machine_at(dim, x.pos) else { return w.give_up_task(i, "A machine for this order is gone") }
+    let live = match w.order_at(x.order) { .Some(o) => !w.orders[o].over() && !w.orders[o].still(), .None => false }
+    if !live {
+        // Taken away: the unused stock comes back first.
+        w.let_go(dim, h)
+        w.bots[i].hold = .None
+        if h.started && w.machines[m].does(x) { for p in w.stores_near(i) {
+            if w.cell_at(dim, p) is .Some(c) && w.clear_stock(i, m, c, false, true) {
+                w.bots[i].status = "Bringing unused stock back"
+                return w.go(i, E_UNLOAD, x.pos, p, 0, 0)
+            }
+        } }
+        return false
+    }
+    let o = w.order_at(x.order) ?? return false
+    if w.machines[m].damaged { return w.give_up_task(i, "A machine is damaged: repair it first") }
+    if w.machines[m].hand > 0 && (w.machines[m].running || w.machines[m].in_process) { return w.give_up_task(i, "A player is using this machine") }
+    w.machines[m].held_until = w.time + 100
+    let (_item, per) = x.makes(w.t)
+    let made = (w.machines[m].parts_made - h.base) / per.to_i64()
+    let parts = !w.machines[m].outputs_empty()
+    let lab = x.wafer > 0
+    w.say(i, o, if lab { "inspecting" } else { lower(w.t.machines[w.machines[m].kind.to_u64()].kind) })
+    if made >= x.sets.to_i64() {
+        w.let_go(dim, h)
+        if parts && w.collect(i, m, true) { return w.go(i, E_PARTS, x.pos, x.pos, 0, 0) }
+        if parts {
+            w.bots[i].wait = "Waiting: no room to take the parts"
+            return w.go(i, E_WAIT, x.pos, x.pos, 0, 0)
+        }
+        w.bots[i].hold = .None
+        return false
+    }
+    if h.started && !w.machines[m].does(x) { return w.give_up_task(i, "Somebody changed the part on a machine of this order") }
+    if w.machines[m].off_orders { return w.give_up_task(i, STOPPED) }
+    if h.started && !w.machines[m].running && !w.machines[m].in_process { return w.give_up_task(i, "A machine of this order was switched off") }
+    if !h.started {
+        if !w.machines[m].run_for(w.t, x) {
+            if !w.machines[m].in_process { return w.give_up_task(i, "A machine cannot make that part") }
+            w.say(i, o, "finishing another part first")
+            return w.go(i, E_WAIT, x.pos, x.pos, 0, 0)
+        }
+        h.started = true
+        w.bots[i].hold = .Some(h.clone())
+    }
+    if parts && w.collect(i, m, true) {
+        w.say(i, o, "collecting")
+        return w.go(i, E_PARTS, x.pos, x.pos, 0, 0)
+    }
+    let stores = w.stores_near(i)
+    for p in stores { if w.cell_at(dim, p) is .Some(c) && w.clear_stock(i, m, c, true, true) { return w.go(i, E_WRONG, x.pos, p, 0, 0) } }
+    let left = x.sets.to_i64() - made - w.machines[m].batch_now()
+    let sets = std.num.min(std.num.max(left, 0).to_u32(), TRIP_SETS * w.machines[m].per_cycle(w.t))
+    if left > 0 {
+        for p in w.sources(i) {
+            if p == x.pos || !w.same_site(dim, x.pos, p) || w.bots[i].skips(p, w.time) { continue }
+            if w.cell_at(dim, p) is .Some(c) && w.fetch(i, c, m, if lab { left.to_u32() } else { sets }, true) {
+                w.bots[i].stuck_since = 0
+                w.say(i, o, "fetching material")
+                return w.go(i, E_STOCK, p, x.pos, 0, if lab { left.to_u32() } else { sets })
+            }
+        }
+    }
+    let mach = w.machines[m]
+    let short = left > 0 && !mach.loaded(w.t)
+    if short { w.say(i, o, "waiting for material") }
+    if mach.in_process || !short && (mach.status == ST_WORKING || mach.status == ST_IDLE) {
+        w.bots[i].stuck_since = 0
+        let long = !lab && w.t.jobs[x.job.to_u64()].ticks >= LONG_CYCLE
+        if long && !short && mach.in_process && w.bots[i].auto_at is .Some(_) && w.find_task(w.bots[i]) is .Some(next) {
+            // It runs by itself for a while: do something else meanwhile.
+            w.bots[i].aside.push(h)
+            w.bots[i].hold = .None
+            w.claim(i, next)
+            return w.plan_task(i)
+        }
+        return w.go(i, E_WAIT, x.pos, x.pos, 0, 0)
+    }
+    let why = w.machine_trouble(m)
+    if w.bots[i].stuck_since == 0 { w.bots[i].stuck_since = w.time } else if w.time - w.bots[i].stuck_since > STUCK_TICKS { return w.give_up_task(i, why) }
+    w.bots[i].status = "${w.bots[i].status} (${why})"
+    w.go(i, E_WAIT, x.pos, x.pos, 0, 0)
+}
+
+fn lower(s: str) -> str { ascii_lower(s) }
+
+/// At least one set of everything is in the machine.
+fn Machine.loaded(m: Machine, t: Tables) -> bool {
+    let job = m.job_of(t)
+    if is_lab_type(t, m.kind) || job == u32.MAX { return !m.slots[0].is_empty() }
+    for inp in t.jobs[job.to_u64()].inputs { if count_input(t, m, inp) < inp.count { return false } }
+    t.jobs[job.to_u64()].insert_level == 0 || !m.slots[6].is_empty()
+}
+
+/// Everything an order's material may come from: its own store first, then the others, then finished parts in machines.
+fn Work.sources(w: Work, i: u64) -> Vec<Pos> {
+    let b = w.bots[i]
+    let out: Vec<Pos> = []
+    if b.a is .Some(p) { out.push(p) }
+    for p in w.stores_near(i) { if !out.contains(p) { out.push(p) } }
+    if w.views.get_view(b.owner) is .Some(v) && v.dim == b.dim { for p in v.outputs { if !out.contains(p) { out.push(p) } } }
+    out
+}
+
+/// Parts already made go to the crate or the dock.
+fn Work.plan_load(mut w: Work, i: u64) -> bool {
+    let b = w.bots[i].clone()
+    for k in 0..w.orders.len() {
+        let o = w.orders[k].clone()
+        if !o.waits() || !w.same_side(b.owner, o.owner) || !w.may_work(b, o) { continue }
+        let (at, c) = w.target(i, o) ?? continue
+        // One carrier at a time for each order.
+        let other = false
+        for x in w.bots { if x.id != b.id && x.errand.order == o.id && x.errand.kind == E_LOAD { other = true } }
+        if other || b.skips(at, w.time) { continue }
+        for p in w.sources(i) {
+            if b.skips(p, w.time) || !w.same_site(b.dim, at, p) { continue }
+            let from = w.cell_at(b.dim, p) ?? continue
+            let (first, end) = w.outlets(from)
+            for s in first..end {
+                if w.crate_wants(o, c, w.on_offer(from, s)) <= 0 { continue }
+                if b.auto_at is .Some(_) && o.bot == 0 { w.orders[k].bot = b.id }
+                w.say(i, k, "loading")
+                return w.go(i, E_LOAD, p, at, o.id, 0)
+            }
+        }
+    }
+    false
+}
+
+fn Work.plan_ship(mut w: Work, i: u64) -> bool {
+    let b = w.bots[i].clone()
+    for k in 0..w.orders.len() {
+        let o = w.orders[k].clone()
+        if o.contract == 0 || o.sea || o.state != O_LOADING || o.note != "Ready in the crate" || o.still() || w.time < o.ship_wait || !w.same_side(b.owner, o.owner) || !w.may_work(b, o) { continue }
+        if w.crate_of(i, o.owner) is .Some((at, _c)) && !b.skips(at, w.time) {
+            w.say(i, k, "shipping")
+            return w.go(i, E_SHIP, at, at, o.id, 0)
+        }
+    }
+    false
+}
+
+/// Does the errand it has walked to. False: it could not, look again in a while.
+fn Work.do_errand(mut w: Work, i: u64) -> bool {
+    let e = w.bots[i].errand
+    let dim = w.bots[i].dim
+    if e.kind == E_WAIT { return true }
+    if e.kind == E_SHIP {
+        w.ship_asked.push(e.order)
+        return true
+    }
+    let at = w.cell_at(dim, e.at)
+    let mach = w.machine_at(dim, e.mach)
+    if e.kind == E_PUT && w.docks.contains(cell_key(dim, e.at)) { return w.fill_dock(i, e.at) }
+    if e.kind == E_FEED || e.kind == E_PUT {
+        let .Some(c) = at else { return false }
+        let left = false
+        for k in 0..w.bots[i].carry.len() {
+            let st = w.bots[i].carry[k]
+            if st.is_empty() { continue }
+            // A crate gets no more of a part than its orders ask for, unless nothing else is left.
+            let n = if e.kind == E_PUT && w.kind_at(dim, e.at, "CRATE") && w.goes_to(i, st, w.bots[i].carry_stock) != .Some(e.at) && w.goes_to(i, st, w.bots[i].carry_stock) is .Some(_) { 0u32 } else { st.count }
+            if e.kind == E_PUT && w.kind_at(dim, e.at, "CRATE") && n > 0 { for o in w.orders { if o.takes(st) && w.crate_wants(o, .Some(c), st) > 0 { n = std.num.min(n.to_i64(), w.crate_wants(o, .Some(c), st)).to_u32() } } }
+            if n == 0 { continue }
+            let rest = w.give(c, st.with_count(n), 0.0)
+            let kept = st.count - n + rest.count
+            w.bots[i].carry[k] = if kept > 0 { st.with_count(kept) } else { Stack.empty() }
+            left = left || kept > 0
+        }
+        if left && e.kind == E_PUT { w.bots[i].wait = "Waiting: the ${w.title(c)} is full" }
+        return !left || e.kind == E_FEED
+    }
+    let .Some(from) = at else { return false }
+    if e.kind == E_HAUL {
+        w.bots[i].carry_stock = false
+        let to = w.cell_at(dim, e.mach)
+        let (first, end) = w.outlets(from)
+        for s in first..end {
+            let st = w.on_offer(from, s)
+            let n = if to is .Some(c) { w.takes(c, st, 0.0) } else { st.count }
+            if n > 0 { let _ = w.bot_take(i, from, s, n) }
+        }
+        if w.bots[i].carries() { return true }
+        w.bots[i].wait = "Waiting: the ${w.title(from)} is empty"
+        return false
+    }
+    if e.kind == E_LOAD {
+        w.bots[i].carry_stock = false
+        let o = w.order_at(e.order) ?? return false
+        let c = w.cell_at(dim, e.mach)
+        let (first, end) = w.outlets(from)
+        let got: i64 = 0
+        for s in first..end {
+            let n = w.crate_wants(w.orders[o], c, w.on_offer(from, s)) - got
+            if n > 0 { got += w.bot_take(i, from, s, n.to_u32()).to_i64() }
+        }
+        return got > 0
+    }
+    if e.kind == E_PARTS { return if from.role == .Machine { w.collect(i, from.idx, false) } else { false } }
+    w.bots[i].carry_stock = true
+    if e.kind == E_STOCK { return match mach { .Some(m) => w.fetch(i, from, m, e.sets, false), .None => false } }
+    // Wrong stock out, or what is left of a task that was taken away.
+    let into: Option<Cell> = if e.kind == E_UNLOAD || e.mach != e.at { w.cell_at(dim, e.mach) } else if w.bots[i].a is .Some(p) { w.cell_at(dim, p) } else { .None }
+    if from.role == .Machine && into is .Some(c) { return w.clear_stock(i, from.idx, c, e.kind == E_WRONG, false) }
+    false
+}
+
+// ---- walking ----
+
+fn Work.footprint(w: Work, dim: i32, p: Pos) -> Vec<Pos> {
+    let .Some(c) = w.cell_at(dim, p) else { return [p] }
+    let at = w.place_of(c)
+    let out = cells(w.t.machines[at.kind.to_u64()], at.pos, at.face)
+    out.retain({ x => x.y == at.pos.y })
+    out
+}
+
+/// Close enough to work on it.
+fn Work.bot_there(w: Work, i: u64, foot: Vec<Pos>) -> bool {
+    let b = w.bots[i]
+    let reach = if foot.len() > 1 { 1.9 } else { 2.7 }
+    for p in foot {
+        let (dx, dz) = (b.x - p.x.to_f64() - 0.5, b.z - p.z.to_f64() - 0.5)
+        if dx * dx + dz * dz <= reach * reach && std.num.max(b.y - p.y.to_f64(), p.y.to_f64() - b.y) <= 2.6 { return true }
+    }
+    false
+}
+
+/// What a robot meets in a block. A fence is too high to step on, an open door too narrow for a cart. A shut garage door
+/// comes with those who put it up, or with nobody where the ground says that all may use it.
+pub enum Way { Room, Solid, Fence, Doorway, Door, Gate, Garage(Vec<u64>) }
+
+/// A shut door or gate opens for a robot where its owner may open it: a member on a lot, else those who put it up.
+fn Work.lets_in(w: Work, who: u64, dim: i32, p: Pos, by: Vec<u64>) -> bool {
+    let lot = w.lot_at(dim, p)
+    if lot >= 0 { w.member(who, w.claims[lot.to_u64()].owner) } else { by.is_empty() || by.any({ k => w.same_side(who, k) }) }
+}
+
+fn Work.passes(w: Work, i: u64, p: Pos, wide: bool, free: (i32, Pos) -> Way) -> bool {
+    let (dim, who) = (w.bots[i].dim, w.bots[i].owner)
+    match free(dim, p) {
+        .Room => true,
+        .Solid => false,
+        .Fence => false,
+        .Doorway => !wide,
+        .Door => !wide && w.lets_in(who, dim, p, []),
+        .Gate => w.lets_in(who, dim, p, []),
+        .Garage(by) => w.lets_in(who, dim, p, by),
+    }
+}
+
+fn is_shut(way: Way) -> bool { way is .Door || way is .Gate || way is .Garage(_) }
+
+/// A robot's shortest way over the floor to any of `goals`, a step at a time, one block up or down.
+fn Work.way(w: Work, i: u64, goals: Vec<Pos>, wide: bool, free: (i32, Pos) -> Way) -> Vec<Pos> {
+    if goals.len() == 0 { return [] }
+    let (dim, from) = (w.bots[i].dim, w.bots[i].block())
+    let nodes: Vec<Pos> = [from]
+    let back: Vec<u64> = [0]
+    let seen: Map<Pos, bool> = Map.new()
+    seen.insert(from, true)
+    let head: u64 = 0
+    while head < nodes.len() && head < SEARCH {
+        let cur = nodes[head]
+        if goals.contains(cur) {
+            let out: Vec<Pos> = [cur]
+            let k = head
+            while k > 0 {
+                k = back[k]
+                out.push(nodes[k])
+            }
+            out.reverse()
+            return out
+        }
+        for d in FACING {
+            for up in [0i64, 1, -1] {
+                let p = cur.offset(d.x, up, d.z)
+                if seen.contains(p) { break }
+                // Room for a body, a floor under it, and headroom for the step.
+                if !w.passes(i, p, wide, free) || !w.passes(i, p.offset(0, 1, 0), wide, free) || !(free(dim, p.offset(0, -1, 0)) is .Solid) { continue }
+                if up == 1 && !w.passes(i, cur.offset(0, 2, 0), wide, free) || up == -1 && !w.passes(i, cur.offset(d.x, 1, d.z), wide, free) { continue }
+                seen.insert(p, true)
+                nodes.push(p)
+                back.push(head)
+                break
+            }
+        }
+        head += 1
+    }
+    []
+}
+
+/// Where a body can stand beside something.
+fn stands_by(foot: Vec<Pos>, dim: i32, free: (i32, Pos) -> Way) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    for c in foot { for d in FACING { for dy in [0i64, -1] {
+        let p = c.offset(d.x, dy, d.z)
+        if foot.contains(p) || !(free(dim, p) is .Room) || !(free(dim, p.offset(0, 1, 0)) is .Room) || !(free(dim, p.offset(0, -1, 0)) is .Solid) { continue }
+        if !out.contains(p) { out.push(p) }
+        break
+    } } }
+    out
+}
+
+const WALKING: u8 = 0
+const ARRIVED: u8 = 1
+const GAVE_UP: u8 = 2
+
+/// One tick on the way to a place.
+fn Work.walk(mut w: Work, i: u64, target: Pos, onto: bool, free: (i32, Pos) -> Way) -> u8 {
+    let foot: Vec<Pos> = if onto { [target] } else { w.footprint(w.bots[i].dim, target) }
+    let b = w.bots[i].clone()
+    let there = if onto { std.f64.abs(b.x - target.x.to_f64() - 0.5) < 0.1 && std.f64.abs(b.z - target.z.to_f64() - 0.5) < 0.1 && b.block().y == target.y } else { w.bot_there(i, foot) && b.path.len() == 0 }
+    if there {
+        w.bots[i].path = []
+        w.bots[i].going = .None
+        w.bots[i].tries = 0
+        return ARRIVED
+    }
+    if b.going != .Some(target) {
+        w.bots[i].going = .Some(target)
+        w.bots[i].path = []
+        w.bots[i].tries = 0
+        w.bots[i].search_at = 0
+    }
+    let wide = w.bot_def(i).wide()
+    if w.bots[i].path.len() == 0 {
+        // One search a tick for all robots: a hall full of them must not stop the game.
+        if w.time < w.bots[i].search_at || w.searched == w.time { return WALKING }
+        w.searched = w.time
+        let goals: Vec<Pos> = if onto { [target] } else { stands_by(foot, b.dim, free) }
+        let path = w.way(i, goals, wide, free)
+        if path.len() == 0 {
+            w.bots[i].tries += 1
+            w.bots[i].search_at = w.time + 20
+            return if w.bots[i].tries >= WALK_TRIES { GAVE_UP } else { WALKING }
+        }
+        path.reverse()
+        w.bots[i].path = path
+    }
+    let n = w.bots[i].path.len()
+    let next = w.bots[i].path[n - 1]
+    if next != b.block() {
+        if !w.passes(i, next, wide, free) {
+            // Something was put in the way: look for another.
+            w.bots[i].path = []
+            return WALKING
+        }
+        // Doors open while it is still two blocks away; it waits for one that takes longer.
+        for k in n - std.num.min(n, 2)..n { for up in 0..2i64 {
+            let p = w.bots[i].path[k].offset(0, up, 0)
+            if is_shut(free(b.dim, p)) && w.passes(i, p, wide, free) { w.knocks.push((b.dim, p)) }
+        } }
+        if is_shut(free(b.dim, next)) || is_shut(free(b.dim, next.offset(0, 1, 0))) { return WALKING }
+    }
+    let (dx, dz) = (next.x.to_f64() + 0.5 - b.x, next.z.to_f64() + 0.5 - b.z)
+    let far = std.f64.sqrt(dx * dx + dz * dz)
+    let step = w.bot_def(i).pace(b.battery <= 0)
+    if far > 0.001 { w.bots[i].yaw = ic_core.atan2(dx, -dz) / TAU }
+    if far <= step {
+        w.bots[i].x += dx
+        w.bots[i].z += dz
+        w.bots[i].y = next.y.to_f64() + if w.kind_at(b.dim, next, "DOCK") { 0.125 } else { 0.0 }
+        let _ = w.bots[i].path.pop() ?? next
+    } else {
+        w.bots[i].x += dx / far * step
+        w.bots[i].z += dz / far * step
+        if next.y > b.block().y && far < 0.7 { w.bots[i].y = next.y.to_f64() }
+    }
+    WALKING
+}
+
+/// No way there: back to the dock or where it was placed, and the owner hears which block it is.
+fn Work.lost(mut w: Work, i: u64, target: Pos, free: (i32, Pos) -> Way) {
+    let b = w.bots[i].clone()
+    let name = match w.cell_at(b.dim, target) { .Some(c) => w.title(c), .None => "place" }
+    let why = "Can't walk to the ${name} at ${at_text(target)}: clear a path to it."
+    if w.bot_def(i).wide() {
+        let foot = w.footprint(b.dim, target)
+        let goals = stands_by(foot, b.dim, free)
+        for p in w.way(i, goals, false, free) {
+            if !w.passes(i, p, true, free) {
+                why = "The cart is too wide for the door at ${at_text(p)}. Use a gate, a garage door or an open doorway 1 block wide, or a shop robot."
+                break
+            }
+        }
+    }
+    let to = w.dock_of(i) ?? b.home
+    if free(b.dim, to) is .Room && free(b.dim, to.offset(0, 1, 0)) is .Room {
+        w.bots[i].x = to.x.to_f64() + 0.5
+        w.bots[i].y = to.y.to_f64() + if w.kind_at(b.dim, to, "DOCK") { 0.125 } else { 0.0 }
+        w.bots[i].z = to.z.to_f64() + 0.5
+    }
+    if w.bots[i].y < target.y.to_f64() - 16.0 { why = "The robot fell down to ${at_text(b.block())}: pick it up." }
+    let now = w.time
+    w.bots[i].skips.retain({ s => s.until > now && s.at != target })
+    w.bots[i].skips.push(Skip { at: target, until: w.time + SKIP_TICKS })
+    let order = match b.hold { .Some(h) => h.task.order, .None => b.errand.order }
+    w.bot_drop(i)
+    w.bot_halt(i)
+    w.bots[i].wait = why.clone()
+    w.bots[i].rest_until = w.time + 200
+    w.bots[i].state = S_STUCK
+    if order > 0 { w.note(order, why) }
+    w.tell(b.owner, "[Robots] ${w.bot_def(i).display}: ${why}")
+}
+
+// ---- docks ----
+
+/// The robot's dock: the one it was given, else the nearest within 20 blocks.
+fn Work.dock_of(mut w: Work, i: u64) -> Option<Pos> {
+    let b = w.bots[i].clone()
+    if b.dock is .Some(p) && w.kind_at(b.dim, p, "DOCK") { return .Some(p) }
+    let at = b.block()
+    w.bots[i].dock = w.near_dock(i, at, { p => std.num.max(p.y - at.y, at.y - p.y) <= 5 })
+    w.bots[i].dock
+}
+
+fn Work.near_dock(w: Work, i: u64, at: Pos, ok: (Pos) -> bool) -> Option<Pos> {
+    let best: Option<Pos> = .None
+    for bin in w.containers {
+        let p = bin.at.pos
+        if bin.at.dim != w.bots[i].dim || w.t.machines[bin.at.kind.to_u64()].kind != "DOCK" || std.num.max(p.x - at.x, at.x - p.x) > DOCK_REACH || std.num.max(p.z - at.z, at.z - p.z) > DOCK_REACH || !w.may_use(w.bots[i].owner, bin.at.dim, p) || !ok(p) { continue }
+        let nearer = match best { .Some(q) => p.dist_sqr(at) < q.dist_sqr(at), .None => true }
+        if nearer { best = .Some(p) }
+    }
+    best
+}
+
+fn Work.dock_taken(w: Work, i: u64, p: Pos) -> bool {
+    for k in 0..w.bots.len() { if k != i && !w.bots[k].packed && w.bots[k].dim == w.bots[i].dim && w.bots[k].berth == .Some(p) && (w.bots[k].charging || w.bots[k].resting) { return true } }
+    false
+}
+
+/// The dock it stands on now: its own, or a free one of the same property while another robot is on that.
+fn Work.berth_of(mut w: Work, i: u64) -> Option<Pos> {
+    let home = w.dock_of(i)?
+    let dim = w.bots[i].dim
+    if w.bots[i].berth is .Some(p) && w.kind_at(dim, p, "DOCK") && (p == home || w.same_site(dim, home, p)) { return .Some(p) }
+    let best = home
+    if w.dock_taken(i, home) && w.near_dock(i, home, { p => p != home && w.same_site(dim, home, p) && !w.dock_taken(i, p) }) is .Some(p) { best = p }
+    w.bots[i].berth = .Some(best)
+    w.bots[i].berth
+}
+
+fn Work.charge(mut w: Work, i: u64, every: i64, by: i32) {
+    if (w.time + w.bots[i].id.to_i64()) % every == 0 { w.bots[i].battery = std.num.min(w.bots[i].battery + by, w.bot_def(i).battery_max) }
+}
+
+fn Work.do_charge(mut w: Work, i: u64, free: (i32, Pos) -> Way) -> u8 {
+    let top = w.bot_def(i).battery_max
+    let stay = w.bots[i].mode == MODE_DOCK
+    let dock = w.berth_of(i)
+    let to = dock ?? w.bots[i].home
+    let got = w.walk(i, to, true, free)
+    if got == WALKING { return S_MOVE }
+    if got == GAVE_UP {
+        // It cannot get there: a slow charge where it stands is better than none.
+        w.bots[i].tries = 0
+        w.bots[i].search_at = w.time + 100
+        w.bots[i].wait = if dock is .Some(p) { "Can't reach its dock at ${at_text(p)}: clear a path to it." } else { "" }
+    }
+    let on = dock is .Some(_) && got == ARRIVED
+    if on && w.time % 12 == 0 && dock is .Some(p) { w.heard(Noise { dim: w.bots[i].dim, pos: p, sound: .Quiet, puff: .Spark }) }
+    if on { w.charge(i, 4, 8) } else { w.charge(i, 16, 2) }
+    if !stay && w.bots[i].battery * 100 >= top * (if on { 95 } else { 30 }) {
+        w.bots[i].charging = false
+        w.bots[i].wait = ""
+        return S_IDLE
+    }
+    S_CHARGE
+}
+
+// ---- time ----
+
+/// One tick of every robot near a player. `who` gives where a player stands, `free` what is in a block.
+pub fn robots_tick(mut w: Work, near: (i32, Pos) -> bool, free: (i32, Pos) -> Way, who: (u64) -> Option<(i32, f64, f64, f64)>) {
+    orders_tick(mut w)
+    for i in 0..w.bots.len() {
+        if w.bots[i].packed || !near(w.bots[i].dim, w.bots[i].block()) { continue }
+        let was = (w.bots[i].x, w.bots[i].z)
+        let plugged = w.bots[i].on_dock()
+        w.bots[i].state = w.bot_step(i, free, who)
+        let now = w.bots[i].on_dock()
+        if plugged != now { for p in [plugged, now] { if p is .Some(at) { w.stale.push((w.bots[i].dim, at)) } } }
+        if (was.0 != w.bots[i].x || was.1 != w.bots[i].z) && w.time % 20 == 0 && w.bots[i].battery > 0 { w.bots[i].battery -= 1 }
+    }
+}
+
+fn Work.bot_step(mut w: Work, i: u64, free: (i32, Pos) -> Way, who: (u64) -> Option<(i32, f64, f64, f64)>) -> u8 {
+    let mode = w.bots[i].mode
+    let top = w.bot_def(i).battery_max
+    let low = w.bots[i].battery <= 0 || mode != MODE_IDLE && w.bots[i].battery * 100 < top * 15
+    if !w.bots[i].charging && (low || mode == MODE_DOCK) {
+        w.bots[i].charging = true
+        w.bots[i].charge_since = w.time
+        w.bots[i].path = []
+        if low { w.tell(w.bots[i].owner, "${w.bot_def(i).display}: battery low, going to charge${if w.dock_of(i) is .None { ". Place a Charging Dock: without one it charges slowly" } else { "" }}.") }
+    }
+    if mode == MODE_TEND { for h in w.bots[i].holds() { if w.machine_at(w.bots[i].dim, h.task.pos) is .Some(m) { w.machines[m].held_until = w.time + 100 } } }
+    if w.bots[i].charging { return w.do_charge(i, free) }
+    if !w.bots[i].resting { w.bots[i].berth = .None }
+    if mode == MODE_IDLE { return S_IDLE }
+    if mode == MODE_FOLLOW { return w.follow(i, free, who) }
+    if w.time < w.bots[i].work_until { return S_WORK }
+    if w.bots[i].errand.kind == E_NONE {
+        if w.time >= w.bots[i].rest_until {
+            if w.plan_bot(i) {
+                if w.bots[i].resting {
+                    w.bots[i].resting = false
+                    w.bots[i].path = []
+                }
+            } else { w.bots[i].rest_until = w.time + LOOK_AGAIN }
+        }
+        if w.bots[i].errand.kind == E_NONE { return if w.bots[i].carries() || mode == MODE_HAUL { S_IDLE } else { w.rest(i, free) } }
+    }
+    let e = w.bots[i].errand
+    let got = w.walk(i, e.at, false, free)
+    if got == WALKING { return S_MOVE }
+    if got == GAVE_UP {
+        w.lost(i, e.at, free)
+        return S_STUCK
+    }
+    let ok = w.do_errand(i)
+    w.bots[i].errand = Errand {}
+    let pause = if !ok { 50 } else if e.kind >= E_PARTS && e.kind != E_FEED || w.bots[i].hold is .Some(_) { 30 } else { w.bot_def(i).work_delay.to_i64() }
+    w.bots[i].work_until = w.time + pause
+    if !ok && mode == MODE_HAUL && e.kind == E_PUT {
+        // The other end has taken nothing for half a minute: the load goes back.
+        if w.bots[i].stuck_since == 0 { w.bots[i].stuck_since = w.time } else if w.time - w.bots[i].stuck_since > STUCK_TICKS && w.bots[i].a is .Some(a) {
+            let _ = w.go(i, E_PUT, a, a, 0, 0)
+            w.bots[i].stuck_since = 0
+        }
+    } else if ok && w.bots[i].hold is .None { w.bots[i].stuck_since = 0 }
+    S_WORK
+}
+
+/// Nothing to do: it waits on its dock.
+fn Work.rest(mut w: Work, i: u64, free: (i32, Pos) -> Way) -> u8 {
+    w.bots[i].resting = true
+    let dock = w.berth_of(i) ?? return S_IDLE
+    let got = w.walk(i, dock, true, free)
+    if got == WALKING { return if w.bots[i].path.len() > 0 { S_MOVE } else { S_IDLE } }
+    if got == GAVE_UP {
+        w.bots[i].tries = 0
+        w.bots[i].search_at = w.time + 600
+        return S_IDLE
+    }
+    if w.bots[i].battery >= w.bot_def(i).battery_max { return S_IDLE }
+    w.charge(i, 4, 8)
+    S_CHARGE
+}
+
+fn Work.follow(mut w: Work, i: u64, free: (i32, Pos) -> Way, who: (u64) -> Option<(i32, f64, f64, f64)>) -> u8 {
+    let b = w.bots[i].clone()
+    let (dim, x, y, z) = who(b.owner) ?? return S_IDLE
+    if dim != b.dim { return S_IDLE }
+    let to = Pos.new(std.f64.floor(x).to_i64(), std.f64.floor(y + 0.1).to_i64(), std.f64.floor(z).to_i64())
+    let far = ic_core.hypot(ic_core.hypot(b.x - x, b.y - y), b.z - z)
+    if far <= 3.4 {
+        w.bots[i].path = []
+        w.bots[i].going = .None
+        return S_IDLE
+    }
+    let beside = to.offset(1, 0, 1)
+    if far > 30.0 && free(dim, beside) is .Room && free(dim, beside.offset(0, -1, 0)) is .Solid {
+        w.bots[i].x = beside.x.to_f64() + 0.5
+        w.bots[i].y = beside.y.to_f64()
+        w.bots[i].z = beside.z.to_f64() + 0.5
+        w.bots[i].path = []
+        return S_IDLE
+    }
+    let old = b.going ?? to
+    if w.walk(i, if old.dist_sqr(to) > 4 && b.path.len() < 4 || b.path.len() == 0 { to } else { old }, true, free) == GAVE_UP {
+        w.bots[i].tries = 0
+        w.bots[i].search_at = w.time + 40
+    }
+    S_MOVE
+}
+
+// ---- words and screen ----
+
+/// Where its errand takes it, or that it is busy there.
+fn Work.bot_goes(w: Work, b: Bot) -> str {
+    if b.state != S_MOVE { return "Working" }
+    match w.cell_at(b.dim, b.errand.at) { .Some(c) => if c.role == .Machine { "Going to the machine" } else { "Going to ${w.title(c)}" }, .None => "Going to ?" }
+}
+
+/// What the robot is doing or waiting for, in plain words.
+pub fn Work.bot_text(w: Work, i: u64) -> str {
+    let b = w.bots[i]
+    let pct = b.battery * 100 / w.bot_def(i).battery_max
+    if b.charging {
+        return if b.wait.len() > 0 { b.wait.clone() } else if b.state == S_CHARGE { if b.dock is .None { "Charging slowly ${pct}%: it needs a Charging Dock" } else { "Charging ${pct}%" } } else { "Going to its dock (${pct}%)" }
+    }
+    if b.mode == MODE_IDLE { return "Idle, stopped: press Auto" }
+    if b.mode == MODE_FOLLOW { return "Following ${b.owner_name}" }
+    if b.mode == MODE_DOCK { return "Docked" }
+    if b.wait.len() > 0 { return b.wait.clone() }
+    if b.mode == MODE_HAUL {
+        if b.a is .None || b.b is .None { return "No task: set a pickup and a drop-off store" }
+        return w.bot_goes(b)
+    }
+    if b.auto_at is .None && (b.machines.len() == 0 || b.a is .None && b.b is .None) && !w.has_orders(b.owner) { return "No task: give it a machine and a store, or switch Auto on" }
+    if b.on_orders() && b.status.len() > 0 { return b.status.clone() }
+    if !b.resting { return w.bot_goes(b) }
+    for p in b.machines { if w.machine_at(b.dim, p) is .Some(m) {
+        if b.on_orders() && w.machines[m].off_orders { return STOPPED.clone() }
+        if !b.on_orders() && w.machines[m].running && w.machines[m].status != ST_WORKING { return "Waiting for an order (${w.machine_trouble(m)})" }
+    } }
+    if !b.on_orders() { return "Waiting for an order" }
+    for o in w.orders { if o.bot == b.id && o.state == O_BLOCKED { return "Stuck #${o.id}: ${o.note}" } }
+    "Idle, nothing to do: ${w.idle_why(b.owner)}"
+}
+
+const DO_AUTO: u32 = 60
+const DO_MODE: u32 = 61
+const DO_CLEAR: u32 = 62
+const DO_LINK: u32 = 63
+const DO_KEEP: u32 = 64
+pub const DO_PICK_UP: u32 = 65
+const DO_ORDER_NEW: u32 = 66
+const DO_ORDER_ITEM: u32 = 67
+const DO_ORDER_PAUSE: u32 = 68
+const DO_ORDER_CANCEL: u32 = 69
+pub const DO_SHOW_BOT: u32 = 70
+pub const DO_ALL_AUTO: u32 = 71
+const DO_ALL_OFF: u32 = 82
+const DO_ALL_CLEAR: u32 = 83
+const DO_HALT: u32 = 84
+const DO_USE_CRATE: u32 = 85
+const DO_USE_DOCK: u32 = 86
+pub const DO_ORDER_WAY: u32 = 87
+
+const NEAR_SPAN: i64 = 65
+
+fn far_code(b: Pos, p: Pos) -> i64 { ((p.y - b.y + 32) * NEAR_SPAN + p.z - b.z + 32) * NEAR_SPAN + p.x - b.x + 32 }
+fn far_place(b: Pos, code: i64) -> Pos { b.offset(code % NEAR_SPAN - 32, code / NEAR_SPAN / NEAR_SPAN - 32, code / NEAR_SPAN % NEAR_SPAN - 32) }
+
+/// Machines or stores around a place the robot may be given, the nearest first.
+fn Work.near_things(w: Work, i: u64, mid: Pos, machines: bool) -> Vec<Pos> {
+    let b = w.bots[i]
+    let out: Vec<Pos> = []
+    let role: Role = if machines { .Machine } else { .Store }
+    for k in 0..w.count_of(role) {
+        let c = Cell { role: role, idx: k }
+        let at = w.place_of(c)
+        if at.dim == b.dim && mid.dist_sqr(at.pos) < RANGE * RANGE && w.may_use(b.owner, at.dim, at.pos) && (machines || w.slot_count(c) > 0) { out.push(at.pos) }
+    }
+    out.sort_by({ p, q => {
+        let (x, y) = (mid.dist_sqr(p), mid.dist_sqr(q))
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    } })
+    out
+}
+
+/// A robot's own screen. `who` is the player looking at it.
+pub fn Work.bot_page(w: Work, i: u64, who: u64) -> ic_ui.Page {
+    let b = w.bots[i]
+    let def = w.bot_def(i)
+    let p = ic_ui.Page.new("${def.display} #${b.id}")
+    let why = if w.same_side(who, b.owner) { "" } else { NO_CONTROL }
+    p.row("Now", w.bot_text(i), if b.state == S_STUCK || b.wait.len() > 0 { .Warn } else { .Plain })
+    p.bar("Battery", b.battery.to_i64(), def.battery_max.to_i64(), if b.battery * 100 < def.battery_max * 15 { .Warn } else { .Accent })
+    p.row("Owner", b.owner_name, .Muted)
+    let carried: Vec<str> = []
+    for s in b.carry { if !s.is_empty() { carried.push("${s.count} ${w.t.items.name(s.id)}") } }
+    if carried.len() > 0 { p.row("Carries", std.text.join(carried, ", "), .Plain) }
+    if b.auto_at is .Some(at) { p.row("Auto", "works every machine within ${RANGE} blocks of ${at_text(at)}", .Good) }
+    // The lists below end at 32 blocks, links do not.
+    for (what, end) in [("Pickup", b.a), ("Drop-off", b.b), ("Dock", b.dock)] { if end is .Some(at) { p.row(what, at_text(at), .Muted) } }
+    p.button_if(DO_AUTO, 0, 0, if b.auto_at is .Some(_) { "Auto: on (press to stop)" } else { "Auto" }, why)
+    p.button_if(DO_CLEAR, 0, 0, "Clear", why)
+    p.button_if(DO_PICK_UP, 0, 0, "Pick up", if who == b.owner { "" } else { "Only ${b.owner_name} can pick this robot up." })
+    for (m, label, gap) in [
+        (MODE_HAUL, "Haul", if b.a is .None || b.b is .None { "Choose a pickup and a drop-off store first." } else { "" }),
+        (MODE_TEND, "Tend machines", if b.machines.len() == 0 { "Choose a machine first." } else if b.a is .None && b.b is .None { "Choose a store first." } else { "" }),
+        (MODE_FOLLOW, "Follow me", if who == b.owner { "" } else { "It follows only its owner." }), (MODE_DOCK, "Go to dock", ""), (MODE_IDLE, "Stop", ""),
+    ] {
+        let grey = if why.len() > 0 { why.clone() } else if b.mode == m && b.auto_at is .None { "It does that now." } else { gap.clone() }
+        p.button_if(DO_MODE, m.to_i64(), 0, label, grey)
+    }
+    p.button_if(DO_KEEP, 0, 0, if b.keeps_part { "Work on orders again" } else { "Only keep my parts running" }, why)
+    p.widgets.push(.Split { shares: [1, 1, 1] })
+    for (n, head) in [(0i64, "Machines (${b.machines.len()}/${def.max_machines})"), (1, "Pickup and supplies"), (2, "Drop-off for parts")] {
+        let lines: Vec<ic_ui.Line> = []
+        for at in w.near_things(i, b.home, n == 0) {
+            let c = w.cell_at(b.dim, at) ?? continue
+            let chosen = if n == 0 { b.machines.contains(at) } else if n == 1 { b.a == .Some(at) } else { b.b == .Some(at) }
+            lines.push(ic_ui.Line { a: far_code(b.home, at) * 3 + n, cells: [w.title(c), where_text(b.home, at)], chosen: chosen })
+        }
+        p.widgets.push(.List { verb: DO_LINK, heads: [head.clone(), ""], widths: [3, 2], lines: lines, show: 8 })
+        p.widgets.push(if n < 2 { .Next } else { .End })
+    }
+    p
+}
+
+pub fn Work.bot_act(mut w: Work, i: u64, who: u64, act: ic_ui.Action) -> str {
+    if !w.same_side(who, w.bots[i].owner) { return NO_CONTROL.clone() }
+    let max = w.bot_def(i).max_machines.to_u64()
+    if act.verb == DO_AUTO {
+        if w.bots[i].auto_at is .Some(_) {
+            w.stop_auto(i)
+            return "Stopped. Its order goes back to the queue."
+        }
+        return w.start_auto(i)
+    }
+    if act.verb == DO_CLEAR {
+        w.clear_bot(i)
+        return "Cleared: machines, stores and order let go."
+    }
+    if act.verb == DO_KEEP {
+        w.bot_drop(i)
+        w.stop_auto(i)
+        w.bots[i].keeps_part = !w.bots[i].keeps_part
+        w.unassign(w.bots[i].id)
+        if !w.bots[i].keeps_part { for p in w.bots[i].machines.clone() { if w.machine_at(w.bots[i].dim, p) is .Some(m) { w.machines[m].off_orders = false } } }
+        return if w.bots[i].keeps_part { "It keeps the chosen parts running." } else { "It works on orders." }
+    }
+    if act.verb == DO_MODE && act.a >= 0 && act.a <= MODE_DOCK.to_i64() {
+        w.stop_auto(i)
+        w.set_mode(i, act.a.to_u8())
+        return w.bot_text(i)
+    }
+    if act.verb != DO_LINK || act.a < 0 || act.a >= 3 * NEAR_SPAN * NEAR_SPAN * NEAR_SPAN { return "" }
+    let at = far_place(w.bots[i].home, act.a / 3)
+    let list = act.a % 3
+    let home = w.bots[i].home
+    if !w.near_things(i, home, list == 0).contains(at) { return "That is not there any more." }
+    w.bot_halt(i)
+    if list == 1 { w.bots[i].a = if w.bots[i].a == .Some(at) { .None } else { .Some(at) } }
+    else if list == 2 { w.bots[i].b = if w.bots[i].b == .Some(at) { .None } else { .Some(at) } }
+    else {
+        if !w.bots[i].machines.contains(at) && w.bots[i].machines.len() >= max && max > 1 { return "It tends at most ${max} machines. Take one off first." }
+        w.tend(i, at)
+    }
+    "Set."
+}
+
+/// Gives the robot a machine, or takes it off again. One that tends a single machine changes over to it.
+fn Work.tend(mut w: Work, i: u64, at: Pos) {
+    w.bot_drop(i)
+    let had = w.bots[i].machines.contains(at)
+    if had || w.bot_def(i).max_machines == 1 { w.bots[i].machines.retain({ p => had && p != at }) }
+    if !had { w.bots[i].machines.push(at) }
+    w.bots[i].auto_at = .None
+    w.unassign(w.bots[i].id)
+}
+
+/// The Task Tablet on a block at any distance: a dock becomes the robot's home, a machine one that it tends, and a store
+/// where it takes things `from` or else brings them. `chest` says that a chest of the game stands there.
+pub fn Work.bot_link(mut w: Work, i: u64, who: u64, at: Pos, from: bool, chest: bool) -> str {
+    if !w.same_side(who, w.bots[i].owner) { return NO_CONTROL.clone() }
+    let dim = w.bots[i].dim
+    let cell = w.cell_at(dim, at)
+    let p = match cell { .Some(c) => w.place_of(c).pos, .None => at }
+    if w.kind_at(dim, p, "DOCK") {
+        w.bot_halt(i)
+        w.bots[i].dock = .Some(p)
+        w.bots[i].berth = .None
+        return "Home dock: ${at_text(p)}"
+    }
+    if cell is .Some(c) && c.role == .Machine {
+        let max = w.bot_def(i).max_machines.to_u64()
+        if w.bots[i].machines.contains(p) { return "That machine is already linked." }
+        if w.bots[i].machines.len() >= max && max > 1 { return "This robot cannot tend any more machines." }
+        w.bot_halt(i)
+        w.tend(i, p)
+        return "Machine linked: ${at_text(p)} (${w.bots[i].machines.len()}/${max})"
+    }
+    if !(match cell { .Some(c) => w.slot_count(c) > 0, .None => chest }) { return "That block has no inventory." }
+    w.bot_halt(i)
+    if from {
+        w.bots[i].a = .Some(p)
+        return "Pick-up point A: ${at_text(p)}"
+    }
+    w.bots[i].b = .Some(p)
+    "Drop-off point B: ${at_text(p)}"
+}
+
+/// All of a player's robots and orders. `pick` is the item chosen for a new order.
+pub fn Work.shop_page(w: Work, who: u64, tab: u32, pick: u32) -> ic_ui.Page {
+    let p = ic_ui.Page.new("Robots and orders")
+    p.tabs = ["Robots", "Orders", "New order", "Offers", "Settings"]
+    p.tab = std.num.min(tab, 4)
+    // What the market offers is the host's to list.
+    if p.tab == 3 { return p }
+    if p.tab == 4 {
+        w.settings_page(who, mut p)
+        return p
+    }
+    if p.tab == 0 {
+        let lines: Vec<ic_ui.Line> = []
+        for i in 0..w.bots.len() {
+            let b = w.bots[i]
+            if !b.packed && w.same_side(who, b.owner) { lines.push(ic_ui.Line { a: b.id.to_i64(), cells: ["${w.bot_def(i).display} #${b.id}", at_text(b.block()), w.bot_text(i)], tone: if b.state == S_STUCK { .Warn } else { .Plain } }) }
+        }
+        p.button_if(DO_ALL_AUTO, 0, 0, "Put my robots on Auto and start", if lines.len() == 0 { "You have no robot in the world. Buy one and put it down." } else { "" })
+        p.button(DO_ALL_OFF, 0, 0, "All off")
+        p.button_ask(DO_ALL_CLEAR, 0, 0, "Clear all robots", "")
+        p.button(DO_STAFF, 0, 0, "Staff and supplies")
+        p.widgets.push(.List { verb: DO_SHOW_BOT, heads: ["Robot", "At", "Now"], widths: [2, 1, 4], lines: lines, show: 12 })
+        return p
+    }
+    if p.tab == 1 {
+        let any = false
+        let k = w.orders.len()
+        while k > 0 {
+            k -= 1
+            let o = w.orders[k]
+            if !w.same_side(who, o.owner) { continue }
+            any = true
+            let tone: ic_ui.Tone = if o.state == O_BLOCKED { .Warn } else if o.state == O_DONE { .Good } else if o.over() { .Muted } else { .Plain }
+            p.row("#${o.id} ${w.what(o)}", if o.rests() { "Paused" } else { ORDER_TEXT[o.state.to_u64()].clone() }, tone)
+            if !o.over() {
+                if o.note.len() > 0 { p.text(o.note, .Muted) }
+                p.button(DO_ORDER_PAUSE, o.id.to_i64(), 0, if o.paused { "Go on" } else { "Pause" })
+                p.button(DO_BUY_PARTS, o.id.to_i64(), 0, w.parts_label(o, who))
+                if o.contract > 0 && !o.sea && o.state != O_SHIPPING { p.button(DO_ORDER_WAY, o.id.to_i64(), 0, "Ships by: ${way_label(o.ship_by)}") }
+                p.button_ask(DO_ORDER_CANCEL, o.id.to_i64(), 0, "Cancel", "")
+            }
+        }
+        if !any { p.text("No orders. Won contracts open one by themselves; or have something made for the crate.", .Muted) }
+        return p
+    }
+    let lines: Vec<ic_ui.Line> = []
+    let seen: Vec<u32> = []
+    for m in w.machines {
+        if !w.may_use(who, m.dim, m.pos) { continue }
+        for j in w.t.machines[m.kind.to_u64()].jobs {
+            let item = w.t.jobs[j.to_u64()].output
+            if seen.contains(item) || !orderable(w.t, item) || !runs(w.t, m.kind, j) { continue }
+            seen.push(item)
+            lines.push(ic_ui.Line { a: item.to_i64(), cells: [w.t.items.name(item), w.t.machines[m.kind.to_u64()].display.clone()], item: w.t.items.hashes[item.to_u64()], chosen: item == pick })
+        }
+    }
+    if lines.len() == 0 { p.text("You have no machine that makes anything yet.", .Warn) }
+    p.widgets.push(.List { verb: DO_ORDER_ITEM, heads: ["Part", "Made on"], widths: [3, 2], lines: lines, show: 10 })
+    let why = if pick == 0 { "Choose a part first." } else { "" }
+    for n in [1i64, 8, 16, 64] { p.button_if(DO_ORDER_NEW, pick.to_i64(), n, "Make ${n}", why) }
+    if pick != 0 { p.field(DO_ORDER_NEW, pick.to_i64(), "Another number, 1 to ${MAX_ORDER}", "", 3) }
+    p
+}
+
+pub fn Work.shop_act(mut w: Work, who: u64, act: ic_ui.Action) -> str {
+    if act.verb == DO_ALL_AUTO {
+        let n: u64 = 0
+        for i in 0..w.bots.len() { if !w.bots[i].packed && w.same_side(who, w.bots[i].owner) && w.bots[i].auto_at is .None {
+            let _ = w.start_auto(i)
+            n += 1
+        } }
+        return if n == 0 { "All your robots are on Auto already." } else { "${n} on Auto." }
+    }
+    if act.verb == DO_ALL_OFF || act.verb == DO_ALL_CLEAR { return w.robots_off(who, act.verb == DO_ALL_CLEAR) }
+    if act.verb >= DO_HALT && act.verb <= DO_USE_DOCK { return w.settings_act(who, act) }
+    if act.verb == DO_ORDER_NEW && act.a > 0 && act.a < w.t.items.ids.len().to_i64() {
+        let why = w.order_new(who, act.a.to_u32(), if act.text == "" { act.b } else { std.num.parse_i64(act.text.trim()) ?? 0 })
+        return if why.len() > 0 { why } else { "Ordered." }
+    }
+    if act.verb != DO_ORDER_PAUSE && act.verb != DO_ORDER_CANCEL && act.verb != DO_ORDER_WAY || act.a <= 0 || act.a > u32.MAX.to_i64() { return "" }
+    let .Some(o) = w.order_at(act.a.to_u32()) else { return "That order is gone." }
+    if !w.same_side(who, w.orders[o].owner) { return "That order isn't yours." }
+    if act.verb == DO_ORDER_PAUSE {
+        w.orders[o].paused = !w.orders[o].paused
+        return if w.orders[o].paused { "Paused" } else { "Going on" }
+    }
+    if act.verb == DO_ORDER_WAY {
+        let k = SHIP_WAYS.find_index({ x => x.0 == w.orders[o].ship_by }) ?? 0
+        w.order_by(o, SHIP_WAYS[(k + 1) % SHIP_WAYS.len()].0)
+        return "Ships by: ${way_label(w.orders[o].ship_by)}"
+    }
+    w.order_cancel(o)
+}
+
+/// What the screen's click on a part means: the item it shows from now on.
+pub fn picked_item(act: ic_ui.Action) -> Option<u32> { if act.verb == DO_ORDER_ITEM && act.a > 0 && act.a <= u32.MAX.to_i64() { .Some(act.a.to_u32()) } else { .None } }

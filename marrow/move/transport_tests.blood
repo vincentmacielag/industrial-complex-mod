@@ -1,0 +1,918 @@
+namespace ic_move
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+priv fn tp_file_text(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() > 0 { return text }
+    std.sys.Fs.read_text("../../../$path") ?? text
+}
+
+priv fn tp_oracle(name: str) -> ic_core.Table needs { std.sys.Fs } {
+    ic_core.Table.parse(tp_file_text("ic/data/oracle/$name"))
+}
+
+priv fn tp_f32_bits(table: ic_core.Table, row: u64, col: u64) -> f64 {
+    std.f32.from_bits(table.int(row, col).to_u32()).to_f64()
+}
+
+priv fn tp_f64_bits(table: ic_core.Table, row: u64, col: u64) -> f64 {
+    std.f64.from_bits(table.int(row, col).to_u64())
+}
+
+priv fn assert_eq(label: str, got: str, want: str) needs { std.test.Asserts } {
+    if got != want { std.test.assert_eq("${label} (got '${got}' want '${want}')", got, want) }
+}
+
+priv fn tp_f32_hex(value: f64) -> u32 {
+    std.f32.to_bits(value.to_f32())
+}
+
+fn tp_all_vehicles() -> Move needs { std.sys.Fs } {
+    let moves = Move.new(move test_tables())
+    for profile in 0..moves.t.ids.len() {
+        let _ = moves.add(profile.to_u32(), 0.0, 64.0, 0.0)
+    }
+    moves
+}
+
+test "oracle: transport profiles and seat offsets match original" {
+    provide { std.sys.SystemFs } {
+        let profiles = tp_oracle("transport_profiles.tsv")
+        assert profiles.len() == 37
+        let t = test_tables()
+        // Not in the dump: the Moon rover, nine seats of the train, the coaster car and the five mounted guns.
+        assert t.transport.len() == 38 && t.seat_offsets.len() == 152
+        for r in 0..profiles.len() {
+            let id = profiles.text(r, 0).to_owned()
+            let profile = t.profile_id(id).to_u64()
+            let slots = profiles.int(r, 1).to_u64()
+            let kind = profiles.text(r, 2).to_owned()
+            let lift_bits = profiles.int(r, 3).to_u64()
+            let cushion = profiles.int(r, 4) != 0
+            let boardable = profiles.int(r, 5) != 0
+            let label = "transport profile ${id}"
+            assert_eq(label, "${transport_storage_slots(t, profile.to_u32())}", "${slots}")
+            assert_eq("${label} kind", transport_storage_kind(t, profile.to_u32()), kind)
+            assert_eq("${label} seat lift", "${std.f64.to_bits(transport_seat_lift(t, profile.to_u32()))}",
+                "${lift_bits}")
+            assert_eq("${label} cushion", "${transport_seat_cushion(t, profile.to_u32())}", "${cushion}")
+            assert_eq("${label} boardable", "${transport_boardable(t, profile.to_u32())}", "${boardable}")
+        }
+        let seats = tp_oracle("transport_seats.tsv")
+        assert seats.len() == 135
+        let moves = tp_all_vehicles()
+        for r in 0..seats.len() {
+            let id = seats.text(r, 0).to_owned()
+            let seat = seats.int(r, 1).to_u32()
+            let profile = moves.t.profile_id(id).to_u64()
+            let (x, y, z) = seat_local(moves.t, moves.v[profile].profile, seat)
+            let where = "seat ${id} ${seat}"
+            assert_eq("${where} x", "${std.f64.to_bits(x)}", "${seats.int(r, 2).to_u64()}")
+            assert_eq("${where} y", "${std.f64.to_bits(y)}", "${seats.int(r, 3).to_u64()}")
+            assert_eq("${where} z", "${std.f64.to_bits(z)}", "${seats.int(r, 4).to_u64()}")
+        }
+    }
+}
+
+test "seats hold several players, keep order and clear inputs when empty" {
+    provide { std.sys.SystemFs } {
+    let moves = Move.new(move test_tables())
+    let airliner = moves.t.profile_id("passenger_airliner")
+    let idx = moves.add(airliner, 0.0, 64.0, 0.0)
+    assert vehicle_max_seats(moves, idx) == 30
+    moves.v[idx].flags = 32
+    moves.v[idx].in_flags = 12
+    for player in 1..31u64 {
+        let seat = vehicle_add_passenger(mut moves, idx, player * 7u64)
+        assert seat == (player - 1).to_i64()
+    }
+    assert vehicle_can_add_passenger(moves, idx) == false
+    assert vehicle_add_passenger(mut moves, idx, 999u64) == -1
+    assert vehicle_add_passenger(mut moves, idx, 70u64) == 9
+    assert vehicle_passenger_seat(moves, idx, 70u64) == 9
+    assert vehicle_remove_passenger(mut moves, idx, 70u64)
+    assert vehicle_passenger_seat(moves, idx, 70u64) == -1
+    assert vehicle_passenger_seat(moves, idx, 147u64) == 19
+    for player in 1..31u64 {
+        if player != 10u64 {
+            let _ = vehicle_remove_passenger(mut moves, idx, player * 7u64)
+        }
+    }
+    assert moves.v[idx].extra.passengers.len() == 0
+    assert moves.v[idx].flags == 0 && moves.v[idx].in_flags == 0
+    let car = moves.t.profile_id("car_sedan")
+    let car_idx = moves.add(car, 0.0, 64.0, 0.0)
+    moves.v[car_idx].extra.display = true
+    assert vehicle_add_passenger(mut moves, car_idx, 5u64) == -1
+    }
+}
+
+test "cargo containers, forklift and pickup bed follow profile storage rules" {
+    provide { std.sys.SystemFs } {
+    let moves = tp_all_vehicles()
+    let pickup = moves.t.profile_id("pickup_truck").to_u64()
+    assert moves.v[pickup].extra.cargo.len() == 18
+    assert vehicle_cargo_used_slots(moves, pickup) == 0
+    assert vehicle_cargo_empty(moves, pickup)
+    moves.v[pickup].extra.cargo[0] = CargoStack { item: 7, count: 5 }
+    moves.v[pickup].extra.cargo[17] = CargoStack { item: 8, count: 2 }
+    assert vehicle_cargo_used_slots(moves, pickup) == 2
+    moves.v[pickup].extra.cargo[0] = CargoStack {}
+    assert vehicle_cargo_used_slots(moves, pickup) == 1
+    let car = moves.t.profile_id("car_box_truck").to_u64()
+    assert moves.v[car].extra.cargo.len() == 54
+    assert moves.v[moves.t.profile_id("armored_truck").to_u64()].extra.cargo.len() == 27
+    assert moves.v[moves.t.profile_id("cargo_freighter").to_u64()].extra.cargo.len() == 54
+    let forklift = moves.t.profile_id("forklift").to_u64()
+    assert moves.v[forklift].extra.cargo.len() == 0
+    moves.v[forklift].in_flags = IN_UP
+    for _i in 0..100 { forklift_tick_fork(mut moves, forklift, true, 0.0) }
+    assert moves.v[forklift].extra.fork == 1.0
+    moves.v[forklift].in_flags = IN_DOWN
+    forklift_tick_fork(mut moves, forklift, true, 0.0)
+    assert moves.v[forklift].extra.fork < 1.0
+    forklift_tick_fork(mut moves, forklift, false, 1.0)
+    let before_fork = moves.v[forklift].extra.fork
+    forklift_tick_fork(mut moves, forklift, false, 1.0)
+    assert moves.v[forklift].extra.fork > before_fork
+    assert forklift_allowed(false, 1.5, false, false, true)
+    assert !forklift_allowed(true, 1.5, false, false, true)
+    assert !forklift_allowed(false, -1.0, false, false, true)
+    assert !forklift_allowed(false, 12.1, false, false, true)
+    assert !forklift_allowed(false, 1.5, true, false, true)
+    assert !forklift_allowed(false, 1.5, false, true, true)
+    assert !forklift_allowed(false, 1.5, false, false, false)
+    forklift_pickup(mut moves, forklift, "minecraft:stone", "")
+    assert forklift_has_cargo(moves, forklift)
+    }
+}
+
+fn tp_check_pump(mut moves: Move, rows: ic_core.Table, row: u64) -> (bool, str) {
+    // returns (ok, failure detail) without assertion dependency for reuse in the loop
+    let kind = rows.text(row, 0).to_owned()
+    let now: i64 = 100000i64
+    let elapsed = rows.int(row, 5)
+    let creative = rows.int(row, 6) != 0
+    let own_barrel = rows.int(row, 7) != 0
+    let charge_ok = rows.int(row, 8) != 0
+    let price_config = tp_f64_bits(rows, row, 9)
+    let aviation_price_config = tp_f64_bits(rows, row, 10)
+    let pump = FuelPump.new()
+    pump.last_pump = now - elapsed
+    pump.session = if kind == "fillcan" || elapsed == 40 || elapsed == 41 { 5.0 } else { 0.0 }
+    pump.session_cost = if kind == "fillcan" || elapsed == 40 || elapsed == 41 { 9.0 } else { 0.0 }
+    pump.aim_yaw = 0.0
+    pump.aim_dist = 1.5
+    pump.placed_by_player = own_barrel
+    let can_out: u32 = 0u32
+    let outcome: PumpOutcome = PumpOutcome { ran: false, fuel_out: 0.0, msg: "", red: false,
+        free: false, cost: 0i64, cost_applied: false, pumped: 0.0, sound_fill: false,
+        sound_note: false }
+    if kind == "fillcan" {
+        let can_in = rows.int(row, 21).to_u32()
+        let result = fuel_pump_fill_can(mut pump, can_in, now, creative, own_barrel,
+            if rows.int(row, 2) != 0 { aviation_price_config } else { price_config }, charge_ok, 30.0)
+        can_out = result.0
+        outcome = result.1
+    } else {
+        let vehicle_id = rows.text(row, 1).to_owned()
+        let profile = moves.t.profile_id(vehicle_id).to_u64()
+        let cap = moves.t.fuel_cap[profile]
+        let fuel_start = tp_f32_bits(rows, row, 4)
+        let out = fuel_pump_pump(mut pump, fuel_start, cap, now, creative, own_barrel,
+            price_config, charge_ok, 1.0, 1.0, true, rows.int(row, 2) != 0)
+        outcome = out
+    }
+    let where = "pump row ${row} ${kind}"
+    if kind == "fillcan" {
+        let want_can = rows.int(row, 22).to_u32()
+        if can_out != want_can { return (false, "${where} can_out ${can_out} want ${want_can}") }
+    } else {
+        let want_fuel = tp_f32_bits(rows, row, 11)
+        if tp_f32_hex(outcome.fuel_out) != rows.int(row, 11).to_u32() {
+            return (false, "${where} fuel bits ${tp_f32_hex(outcome.fuel_out)} want ${rows.int(row, 11)} wantval ${want_fuel}")
+        }
+    }
+    let want_session = rows.int(row, 12).to_u32()
+    let want_cost = rows.int(row, 13).to_u32()
+    let want_last = rows.int(row, 14)
+    let want_yaw = rows.int(row, 15).to_u32()
+    let want_dist = rows.int(row, 16).to_u32()
+    let want_price = rows.int(row, 17).to_u32()
+    if tp_f32_hex(pump.session) != want_session {
+        return (false, "${where} session bits ${tp_f32_hex(pump.session)} want ${want_session}")
+    }
+    if tp_f32_hex(pump.session_cost) != want_cost {
+        return (false, "${where} session_cost bits ${tp_f32_hex(pump.session_cost)} want ${want_cost}")
+    }
+    if pump.last_pump - now != want_last {
+        return (false, "${where} last_delta ${pump.last_pump - now} want ${want_last}")
+    }
+    if tp_f32_hex(pump.aim_yaw) != want_yaw {
+        return (false, "${where} aim_yaw bits ${tp_f32_hex(pump.aim_yaw)} want ${want_yaw}")
+    }
+    if tp_f32_hex(pump.aim_dist) != want_dist {
+        return (false, "${where} aim_dist bits ${tp_f32_hex(pump.aim_dist)} want ${want_dist}")
+    }
+    if tp_f32_hex(pump.price) != want_price {
+        return (false, "${where} price bits ${tp_f32_hex(pump.price)} want ${want_price}")
+    }
+    if outcome.msg != rows.text(row, 18) {
+        return (false, "${where} msg '${outcome.msg}' want '${rows.text(row, 18)}'")
+    }
+    let want_called = rows.int(row, 19) != 0
+    if want_called != (outcome.cost > 0) {
+        return (false, "${where} charge_called ${want_called} cost ${outcome.cost}")
+    }
+    if want_called && outcome.cost != rows.int(row, 20) {
+        return (false, "${where} charged ${outcome.cost} want ${rows.int(row, 20)}")
+    }
+    (true, "")
+}
+
+test "oracle: jerrycan pour and fuel pump match original bits and messages" {
+    provide { std.sys.SystemFs } {
+        let jerry = tp_oracle("transport_jerrycan.tsv")
+        assert jerry.len() == 120
+        let moves = tp_all_vehicles()
+        for row in 0..jerry.len() {
+            let vehicle = jerry.text(row, 0).to_owned()
+            let scenario = jerry.text(row, 1).to_owned()
+            let profile = moves.t.profile_id(vehicle)
+            let idx = profile.to_u64()
+            let fuel_start = tp_f32_bits(jerry, row, 3)
+            moves.v[idx].fuel = fuel_start
+            moves.v[idx].extra.locked = false
+            moves.v[idx].extra.faction = ""
+            moves.v[idx].extra.owned = false
+            moves.v[idx].extra.stolen = false
+            moves.v[idx].flags = 0
+            if scenario == "locked" {
+                moves.v[idx].extra.faction = "valemont"
+            } else if scenario == "burning" {
+                moves.v[idx].flags = 64
+            }
+            let creative = jerry.int(row, 5) != 0
+            let can_in = jerry.int(row, 4).to_u32()
+            let outcome = jerrycan_pour(mut moves, idx, can_in, creative)
+            let where = "jerrycan row ${row} ${vehicle} ${scenario}"
+            let want_handled = jerry.int(row, 8) != 0
+            assert_eq("${where} handled", "${outcome.handled}", "${want_handled}")
+            if outcome.handled {
+                assert_eq("${where} fuel bits", "${tp_f32_hex(outcome.fuel)}",
+                    "${jerry.int(row, 9).to_u32()}")
+                assert_eq("${where} can", "${outcome.can}", "${jerry.int(row, 10)}")
+                assert_eq("${where} msg", outcome.msg, jerry.text(row, 11).to_owned())
+            }
+        }
+        let pump_rows = tp_oracle("transport_pump.tsv")
+        assert pump_rows.len() == 49
+        let pump_moves = tp_all_vehicles()
+        for row in 0..pump_rows.len() {
+            let (ok, detail) = tp_check_pump(mut pump_moves, pump_rows, row)
+            if !ok { std.test.assert_eq(detail, "ok", "failed") }
+        }
+    }
+}
+
+test "oracle: damage hit tables and repair state machine" {
+    provide { std.sys.SystemFs } {
+    // Ownership, hotwire, break-in and wrench rules are exercised here; oracle rows
+    // generated from the server cover state transitions through the same helpers.
+    let moves = tp_all_vehicles()
+    let car = moves.t.profile_id("car_sedan").to_u64()
+    let pickup = moves.t.profile_id("pickup_truck").to_u64()
+    let tank = moves.t.profile_id("tank").to_u64()
+    let forklift = moves.t.profile_id("forklift").to_u64()
+    assert car_has_key(moves, car, 11u64, false, false)
+    car_set_owner(mut moves, car, 11u64)
+    assert car_has_key(moves, car, 11u64, false, false)
+    assert car_has_key(moves, car, 22u64, false, false)
+    moves.v[car].extra.trusted.push(22u64)
+    assert car_has_key(moves, car, 22u64, false, false)
+    assert car_has_key(moves, car, 33u64, false, false)
+    car_toggle_lock(mut moves, car)
+    assert !car_has_key(moves, car, 33u64, false, false)
+    assert car_has_key(moves, car, 33u64, true, false)
+    assert car_has_key(moves, car, 33u64, false, true)
+    moves.v[car].extra.display = true
+    assert !car_has_key(moves, car, 11u64, false, false)
+    assert !vehicle_boardable(moves, car)
+    let out = vehicle_board(mut moves, car, 55u64, false, true, 1.0, 64.0, 2.0, 20.0, 100i64)
+    assert out.code == 0
+    moves.v[car].extra.display = false
+    moves.v[car].extra.owner = 0u64
+    moves.v[car].extra.locked = false
+    assert car_has_key(moves, car, 55u64, false, false)
+    let locked_car = vehicle_board(mut moves, car, 55u64, false, true, 1.0, 64.0, 2.0, 20.0, 100i64)
+    assert locked_car.code == 1
+    assert vehicle_passenger_seat(moves, car, 55u64) == 0
+    let _ = vehicle_remove_passenger(mut moves, car, 55u64)
+    moves.v[car].extra.locked = true
+    let started = vehicle_board(mut moves, car, 55u64, false, true, 1.0, 64.0, 2.0, 20.0, 100i64)
+    assert started.code == 3 && moves.v[car].extra.breaker == 55u64
+    for tick in 0..80u16 {
+        let res = break_in_tick(mut moves, car, 55u64, true, 1.0, 64.0, 2.0, 20.0,
+            true, 0.0, 50i64, 100i64 + tick.to_i64())
+        assert res.ok >= 1u8
+    }
+    assert !moves.v[car].extra.locked && moves.v[car].extra.hot && moves.v[car].extra.stolen
+    assert vehicle_passenger_seat(moves, car, 55u64) == 0
+    assert break_in_tick(mut moves, car, 55u64, true, 1.0, 64.0, 2.0, 20.0, false, 0.0,
+        50i64, 200i64).ok == 0u8
+
+    assert !vehicle_is_locked(moves, pickup)
+    moves.v[pickup].extra.faction = "valemont"
+    assert vehicle_is_locked(moves, pickup)
+    assert vehicle_faction_name(moves, pickup) == "Valemont"
+    moves.v[pickup].extra.faction = "salt_marsh"
+    assert vehicle_faction_name(moves, pickup) == "Salt marsh"
+    moves.v[pickup].extra.stolen = true
+    assert !vehicle_is_locked(moves, pickup)
+    moves.v[pickup].extra.stolen = false
+    moves.v[pickup].extra.faction = ""
+    let packed = vehicle_pack_up(mut moves, pickup, true)
+    assert packed.handled && packed.removed
+    moves.v[pickup].removed = 0
+    moves.v[pickup].extra.passengers.push(5u64)
+    let busy_pack = vehicle_pack_up(mut moves, pickup, true)
+    assert !busy_pack.handled
+    moves.v[pickup].extra.passengers = []
+    moves.v[pickup].extra.faction = "tarnfell"
+    let hot_pack = vehicle_pack_up(mut moves, pickup, true)
+    assert hot_pack.handled && !hot_pack.removed && hot_pack.msg == "Hotwire it first"
+    moves.v[pickup].extra.stolen = true
+    let stolen_pack = vehicle_pack_up(mut moves, pickup, true)
+    assert stolen_pack.msg == "Shake them off first"
+    moves.v[pickup].extra.faction = ""
+    moves.v[pickup].extra.stolen = false
+    moves.v[pickup].extra.cargo[0] = CargoStack { item: 7, count: 1 }
+    let full_pack = vehicle_pack_up(mut moves, pickup, true)
+    assert full_pack.msg == "Empty the storage first"
+    moves.v[pickup].extra.cargo = []
+    moves.v[pickup].extra.passengers = []
+    moves.v[forklift].extra.fork_cargo = "minecraft:stone"
+    let fork_pack = vehicle_pack_up(mut moves, forklift, true)
+    assert fork_pack.msg == "Empty the storage first"
+    let tank_pack = vehicle_pack_up(mut moves, tank, true)
+    assert tank_pack.handled && tank_pack.removed
+    let _ = vehicle_strip_paint(mut moves, pickup)
+
+    // Wrench hull repair, part repair, plate repairs.
+    moves.v[pickup].health = 10.0
+    moves.v[pickup].dmg = 0
+    moves.v[pickup].extra.wrench_progress = 0
+    moves.v[pickup].extra.wrench_last = 0
+    let wrench_now: i64 = 100i64
+    let plate_used = false
+    for _call in 0..12 {
+        let res = vehicle_wrench(mut moves, pickup, wrench_now, true, false)
+        assert res.handled
+        if res.plate_used { plate_used = true }
+        wrench_now += 1i64
+    }
+    assert plate_used && moves.v[pickup].health > 10.0
+    moves.v[pickup].dmg = 4
+    moves.v[pickup].health = 60.0
+    moves.v[pickup].extra.wrench_progress = 0
+    moves.v[pickup].extra.wrench_bit = 0
+    moves.v[pickup].extra.wrench_last = 0
+    for _call in 0..16 {
+        let res = vehicle_wrench(mut moves, pickup, wrench_now, true, false)
+        assert res.handled
+        wrench_now += 1i64
+    }
+    assert moves.v[pickup].dmg == 0
+    moves.v[pickup].dmg = 4
+    let no_plate = vehicle_wrench(mut moves, pickup, 500i64, false, false)
+    assert no_plate.handled && no_plate.red && no_plate.msg.contains("Needs a steel plate")
+    assert veh_wrench_gap_resets(mut moves, pickup)
+
+    let _ = vehicle_plate_repair(mut moves, pickup, false, false)
+    assert moves.v[pickup].health == 60.0
+    moves.v[pickup].health = 10.0
+    let repaired = vehicle_plate_repair(mut moves, pickup, false, false)
+    assert repaired.0 && repaired.1 == "Repaired: 25/60" && repaired.2
+    moves.v[tank].health = 100.0
+    let tank_plate = vehicle_plate_repair(mut moves, tank, true, false)
+    assert tank_plate.0 && tank_plate.1 == "Repaired: 340/600"
+    let wrong_plate = vehicle_plate_repair(mut moves, pickup, true, false)
+    assert !wrong_plate.0
+    assert vehicle_wreck_stack_health(moves, pickup) == 15.0
+    let hurt_rng_one = ic_core.Rng.new(1)
+    assert vehicle_hurt(mut moves, pickup, 100.0, true, false, false, false, 0.0, 0.0,
+        0.0, false, mut hurt_rng_one).accepted == false
+    moves.v[pickup].health = 60.0
+    moves.v[pickup].dmg = 0
+    moves.v[pickup].flags = 0
+    let hurt_rng_two = ic_core.Rng.new(1)
+    let hurt_out = vehicle_hurt(mut moves, pickup, 100.0, false, false, false, false, 0.0,
+        0.0, 0.0, false, mut hurt_rng_two)
+    assert hurt_out.accepted && hurt_out.health == 0.0 && (hurt_out.flags & 64) != 0
+    }
+}
+
+fn veh_wrench_gap_resets(mut moves: Move, index: u64) -> bool {
+    moves.v[index].dmg = 0
+    moves.v[index].health = 50.0
+    moves.v[index].extra.wrench_progress = 0
+    moves.v[index].extra.wrench_bit = 0
+    moves.v[index].extra.wrench_last = 0
+    let first = vehicle_wrench(mut moves, index, 10i64, true, true)
+    let progress = moves.v[index].extra.wrench_progress
+    let second = vehicle_wrench(mut moves, index, 20i64, true, true)
+    let reset = moves.v[index].extra.wrench_progress == 4
+    first.handled && second.handled && progress == 4 && reset
+}
+
+test "transport extras save and load bit for bit with several players and cargo" {
+    provide { std.sys.SystemFs } {
+    let moves = tp_all_vehicles()
+    let pickup = moves.t.profile_id("pickup_truck").to_u64()
+    let car = moves.t.profile_id("car_sedan").to_u64()
+    moves.v[pickup].extra.owner = 77u64
+    moves.v[pickup].extra.owned = true
+    moves.v[pickup].extra.locked = true
+    moves.v[pickup].extra.hot = true
+    moves.v[pickup].extra.display = true
+    moves.v[pickup].extra.stolen = true
+    moves.v[pickup].extra.faction = "valemont"
+    moves.v[pickup].extra.trusted.push(11u64)
+    moves.v[pickup].extra.trusted.push(22u64)
+    moves.v[pickup].extra.cargo[0] = CargoStack { item: 7, count: 7 }
+    moves.v[pickup].extra.cargo[17] = CargoStack { item: 8, count: 1 }
+    moves.v[pickup].extra.fork = 0.375
+    moves.v[pickup].extra.fork_cargo = "minecraft:chest"
+    moves.v[pickup].extra.fork_tag = "{Items:[]}"
+    moves.v[pickup].extra.wrench_progress = 12
+    moves.v[pickup].extra.wrench_bit = 4
+    moves.v[pickup].extra.wrench_last = 98765i64
+    moves.v[pickup].extra.hotwirer = 33u64
+    moves.v[pickup].extra.hotwire_ticks = 41
+    moves.v[pickup].extra.hotwire_x = 1.25
+    moves.v[pickup].extra.hotwire_y = 64.5
+    moves.v[pickup].extra.hotwire_z = -3.5
+    moves.v[pickup].extra.hotwire_hp = 18.5
+    moves.v[pickup].extra.escape_ticks = 120
+    moves.v[pickup].extra.thief = 44u64
+    moves.v[pickup].extra.theft_x = 9.0
+    moves.v[pickup].extra.theft_y = 65.0
+    moves.v[pickup].extra.theft_z = 8.0
+    moves.v[pickup].extra.breaker = 55u64
+    moves.v[pickup].extra.break_ticks = 17
+    moves.v[pickup].extra.break_x = 3.0
+    moves.v[pickup].extra.break_y = 64.0
+    moves.v[pickup].extra.break_z = 4.0
+    moves.v[pickup].extra.break_hp = 19.0
+    moves.v[pickup].extra.alarm_until = 123456i64
+    moves.v[pickup].extra.idle_ticks = 42
+    moves.v[pickup].extra.passengers.push(101u64)
+    moves.v[pickup].extra.passengers.push(202u64)
+    moves.v[car].extra.owner = 77u64
+    moves.v[car].extra.trusted.push(303u64)
+    moves.v[car].extra.cargo[5] = CargoStack { item: 7, count: 3 }
+    let raw = moves.save()
+    let loaded = Move.load(move test_tables(), raw)?
+    assert loaded.save() == raw
+    assert loaded.v[pickup].extra.owner == 77u64 && loaded.v[pickup].extra.owned &&
+        loaded.v[pickup].extra.locked && loaded.v[pickup].extra.hot && loaded.v[pickup].extra.display &&
+        loaded.v[pickup].extra.stolen && loaded.v[pickup].extra.faction == "valemont"
+    assert loaded.v[pickup].extra.trusted.len() == 2 && loaded.v[pickup].extra.trusted[1] == 22u64
+    assert vehicle_cargo_used_slots(loaded, pickup) == 2
+    assert loaded.v[pickup].extra.cargo[0].item == 7 &&
+        loaded.v[pickup].extra.cargo[0].count == 7
+    assert loaded.v[pickup].extra.fork == 0.375 &&
+        loaded.v[pickup].extra.fork_cargo == "minecraft:chest" &&
+        loaded.v[pickup].extra.fork_tag == "{Items:[]}"
+    assert loaded.v[pickup].extra.wrench_progress == 12 && loaded.v[pickup].extra.wrench_last == 98765i64
+    assert loaded.v[pickup].extra.hotwire_ticks == 41 && loaded.v[pickup].extra.hotwire_hp == 18.5
+    assert loaded.v[pickup].extra.escape_ticks == 120 && loaded.v[pickup].extra.thief == 44u64
+    assert loaded.v[pickup].extra.breaker == 55u64 && loaded.v[pickup].extra.break_ticks == 17
+    assert loaded.v[pickup].extra.alarm_until == 123456i64 && loaded.v[pickup].extra.idle_ticks == 42
+    assert loaded.v[pickup].extra.passengers.len() == 2 &&
+        loaded.v[pickup].extra.passengers[1] == 202u64
+    }
+}
+
+test "parked transport state costs nothing when no vehicle is driven" {
+    provide { std.sys.SystemFs } {
+        let moves = Move.new(move test_tables())
+        for i in 0..1200 {
+            let profile = moves.t.profile_id("car_sedan")
+            let idx = moves.add(profile, i.to_f64(), 64.0, 0.0)
+            moves.v[idx].extra.owner = 1u64
+            moves.v[idx].extra.cargo[0] = CargoStack { item: 7, count: 1 }
+            moves.set_input(idx, 1.0, 0.0, 0, 0.5, true)
+        }
+        for _i in 0..200 {
+            assert tick_land(mut moves, { _x, _y, _z => Ground { grounded: true, in_water: false } }) == 0
+        }
+        assert moves.v[0].extra.owner == 1u64 && vehicle_cargo_used_slots(moves, 0) == 1
+    }
+}
+
+fn tp_reset_vehicle(mut moves: Move, index: u64) {
+    let profile = moves.v[index].profile
+    moves.v[index].extra = new_vehicle_extra(moves.t, profile)
+    moves.v[index].flags = 0
+    moves.v[index].removed = 0
+    moves.v[index].health = moves.t.max_health[profile.to_u64()]
+    moves.v[index].dmg = 0
+    moves.v[index].in_flags = 0
+}
+
+test "oracle: keys, locks and pack-up rules match original" {
+    provide { std.sys.SystemFs } {
+        let moves = tp_all_vehicles()
+        let car = moves.t.profile_id("car_sedan").to_u64()
+        let keys = tp_oracle("transport_keys.tsv")
+        assert keys.len() == 10
+        let player_a: u64 = 101u64
+        let player_b: u64 = 202u64
+        let player_c: u64 = 303u64
+        for row in 0..keys.len() {
+            tp_reset_vehicle(mut moves, car)
+            let case_name = keys.text(row, 0).to_owned()
+            let player = player_a
+            let creative = false
+            let partner = false
+            if case_name == "locked" {
+                moves.v[car].extra.locked = true
+            } else if case_name == "owner" {
+                moves.v[car].extra.owner = player_a
+            } else if case_name == "owner_locked" {
+                moves.v[car].extra.owner = player_a
+                moves.v[car].extra.locked = true
+            } else if case_name == "trusted" {
+                moves.v[car].extra.owner = player_a
+                moves.v[car].extra.trusted.push(player_b)
+                moves.v[car].extra.locked = true
+                player = player_b
+            } else if case_name == "untrusted" {
+                moves.v[car].extra.owner = player_a
+                moves.v[car].extra.locked = true
+                player = player_b
+            } else if case_name == "partner" {
+                moves.v[car].extra.owner = player_a
+                moves.v[car].extra.locked = true
+                player = player_c
+                partner = true
+            } else if case_name == "display" {
+                moves.v[car].extra.owner = player_a
+                moves.v[car].extra.locked = true
+                moves.v[car].extra.display = true
+            } else if case_name == "creative" {
+                moves.v[car].extra.owner = player_a
+                moves.v[car].extra.locked = true
+                player = player_b
+                creative = true
+            } else if case_name == "display_owner" {
+                moves.v[car].extra.owner = player_a
+                moves.v[car].extra.display = true
+                creative = true
+            }
+            let got = car_has_key(moves, car, player, creative, partner)
+            assert_eq("key ${case_name}", "${got}", "${keys.int(row, 8) != 0}")
+        }
+        let locks = tp_oracle("transport_locks.tsv")
+        assert locks.len() == 5
+        let pickup = moves.t.profile_id("pickup_truck").to_u64()
+        for row in 0..locks.len() {
+            tp_reset_vehicle(mut moves, pickup)
+            moves.v[pickup].extra.faction = locks.text(row, 1).to_owned()
+            moves.v[pickup].extra.owned = locks.int(row, 2) != 0
+            moves.v[pickup].extra.stolen = locks.int(row, 3) != 0
+            assert_eq("lock ${row}", "${vehicle_is_locked(moves, pickup)}", "${locks.int(row, 4) != 0}")
+            assert_eq("faction ${row}", vehicle_faction_name(moves, pickup), locks.text(row, 5).to_owned())
+        }
+        let packs = tp_oracle("transport_pack.tsv")
+        assert packs.len() == 11
+        for row in 0..packs.len() {
+            let scenario = packs.text(row, 0).to_owned()
+            let index = if scenario.starts_with("pickup") {
+                pickup
+            } else if scenario.starts_with("forklift") {
+                moves.t.profile_id("forklift").to_u64()
+            } else if scenario == "armored" {
+                moves.t.profile_id("armored_truck").to_u64()
+            } else if scenario == "car" {
+                car
+            } else if scenario == "tank" {
+                moves.t.profile_id("tank").to_u64()
+            } else {
+                moves.t.profile_id("helicopter").to_u64()
+            }
+            tp_reset_vehicle(mut moves, index)
+            if scenario == "pickup_bed" {
+                moves.v[pickup].extra.cargo[1] = CargoStack { item: 8, count: 3 }
+            } else if scenario == "forklift_cargo" {
+                moves.v[index].extra.fork_cargo = "minecraft:stone"
+            } else if scenario == "pickup_passenger" {
+                moves.v[index].extra.passengers.push(55u64)
+            } else if scenario == "pickup_locked" {
+                moves.v[index].extra.faction = "tarnfell"
+            } else if scenario == "pickup_stolen" {
+                moves.v[index].extra.faction = "tarnfell"
+                moves.v[index].extra.stolen = true
+            }
+            let out = vehicle_pack_up(mut moves, index, true)
+            assert_eq("pack ${scenario} handled", "${out.handled}", "${packs.int(row, 2) != 0}")
+            assert_eq("pack ${scenario} removed", "${out.removed}", "${packs.int(row, 3) != 0}")
+            assert_eq("pack ${scenario} msg", out.msg, packs.text(row, 4).to_owned())
+        }
+    }
+}
+
+test "oracle: hotwire and break-in state machines match original" {
+    provide { std.sys.SystemFs } {
+        let moves = tp_all_vehicles()
+        let pickup = moves.t.profile_id("pickup_truck").to_u64()
+        let player: u64 = 777u64
+        let hot = tp_oracle("transport_hotwire.tsv")
+        assert hot.len() == 287
+        for row in 0..hot.len() {
+            let scenario = hot.text(row, 0).to_owned()
+            let tick = hot.int(row, 1)
+            if tick == 0 {
+                tp_reset_vehicle(mut moves, pickup)
+                moves.v[pickup].x = 0.0
+                moves.v[pickup].y = 0.0
+                moves.v[pickup].z = 0.0
+                moves.v[pickup].extra.faction = "valemont"
+                moves.v[pickup].extra.owned = false
+                moves.v[pickup].extra.stolen = false
+                if scenario == "escape" {
+                    moves.v[pickup].x = 1000.5
+                    moves.v[pickup].extra.hotwire_ticks = 80
+                    moves.v[pickup].extra.stolen = true
+                    moves.v[pickup].extra.theft_x = 0.5
+                    moves.v[pickup].extra.theft_y = 0.0
+                    moves.v[pickup].extra.theft_z = 0.5
+                    moves.v[pickup].extra.escape_ticks = 0
+                } else {
+                    moves.v[pickup].extra.hotwirer = player
+                    moves.v[pickup].extra.hotwire_ticks = 0
+                    moves.v[pickup].extra.hotwire_x = 0.0
+                    moves.v[pickup].extra.hotwire_y = 0.0
+                    moves.v[pickup].extra.hotwire_z = 0.0
+                    moves.v[pickup].extra.hotwire_hp = 20.0
+                }
+            }
+            let where = "hotwire ${scenario} ${tick}"
+            if scenario == "escape" {
+                let out = stolen_escape_tick(mut moves, pickup, 20u32, false)
+                assert_eq("${where} stolen", "${out.stolen}", "${hot.int(row, 6) != 0}")
+                assert_eq("${where} owned", "${out.owned}", "${hot.int(row, 7) != 0}")
+                assert_eq("${where} escape", "${out.escape_ticks}", "${hot.int(row, 8)}")
+            } else {
+                if scenario == "unlock" && tick >= 5 {
+                    moves.v[pickup].extra.faction = ""
+                }
+                let dx = tp_f64_bits(hot, row, 2)
+                let player_hp = tp_f32_bits(hot, row, 3)
+                let out = hotwire_tick(mut moves, pickup, player, true, dx, 0.0, 0.0, player_hp)
+                assert_eq("${where} active", "${moves.v[pickup].extra.hotwirer != 0}",
+                    "${hot.int(row, 4) != 0}")
+                assert_eq("${where} ticks", "${moves.v[pickup].extra.hotwire_ticks}",
+                    "${hot.int(row, 5)}")
+                assert_eq("${where} stolen", "${moves.v[pickup].extra.stolen}",
+                    "${hot.int(row, 6) != 0}")
+                assert_eq("${where} owned", "${moves.v[pickup].extra.owned}",
+                    "${hot.int(row, 7) != 0}")
+                assert_eq("${where} escape", "${moves.v[pickup].extra.escape_ticks}",
+                    "${hot.int(row, 8)}")
+                assert_eq("${where} msg", out.msg, hot.text(row, 9).to_owned())
+            }
+        }
+        let car = moves.t.profile_id("car_sedan").to_u64()
+        let breaker: u64 = 888u64
+        let break_rows = tp_oracle("transport_breakin.tsv")
+        assert break_rows.len() == 98
+        let now: i64 = 100000i64
+        for row in 0..break_rows.len() {
+            let scenario = break_rows.text(row, 0).to_owned()
+            let tick = break_rows.int(row, 1)
+            if tick == 0 {
+                tp_reset_vehicle(mut moves, car)
+                moves.v[car].extra.locked = true
+                moves.v[car].extra.breaker = breaker
+                moves.v[car].extra.break_ticks = 0
+                moves.v[car].extra.break_x = 0.0
+                moves.v[car].extra.break_y = 0.0
+                moves.v[car].extra.break_z = 0.0
+                moves.v[car].extra.break_hp = 20.0
+                moves.v[car].extra.alarm_until = 0
+            }
+            let dx = tp_f64_bits(break_rows, row, 2)
+            let player_hp = tp_f32_bits(break_rows, row, 3)
+            let out = break_in_tick(mut moves, car, breaker, true, dx, 0.0, 0.0, player_hp,
+                true, 1.0, 50i64, now)
+            let where = "break-in ${scenario} ${tick}"
+            assert_eq("${where} locked", "${moves.v[car].extra.locked}",
+                "${break_rows.int(row, 4) != 0}")
+            assert_eq("${where} hot", "${moves.v[car].extra.hot}",
+                "${break_rows.int(row, 5) != 0}")
+            assert_eq("${where} stolen", "${moves.v[car].extra.stolen}",
+                "${break_rows.int(row, 6) != 0}")
+            assert_eq("${where} ticks", "${moves.v[car].extra.break_ticks}",
+                "${break_rows.int(row, 8)}")
+            let alarm_delta = if moves.v[car].extra.alarm_until == 0 { -1i64 }
+                else { moves.v[car].extra.alarm_until - now }
+            assert_eq("${where} alarm", "${alarm_delta}", "${break_rows.int(row, 9)}")
+            assert_eq("${where} msg", out.msg, break_rows.text(row, 10).to_owned())
+        }
+        let chance = tp_oracle("transport_breakin_chance.tsv")
+        assert chance.len() == 1
+        assert_eq("break-in chance 50",
+            "${std.f64.to_bits(car_break_in_chance(50i64))}",
+            "${chance.int(0, 2).to_u64()}")
+    }
+}
+
+test "oracle: wrench, plate repair and damage hit tables match original" {
+    provide { std.sys.SystemFs } {
+        let moves = tp_all_vehicles()
+        let pickup = moves.t.profile_id("pickup_truck").to_u64()
+        let tank = moves.t.profile_id("tank").to_u64()
+        let wrench_rows = tp_oracle("transport_wrench.tsv")
+        assert wrench_rows.len() == 70
+        for row in 0..wrench_rows.len() {
+            tp_reset_vehicle(mut moves, pickup)
+            let scenario = wrench_rows.text(row, 0).to_owned()
+            let call = wrench_rows.int(row, 1)
+            let now = wrench_rows.int(row, 2)
+            let creative = wrench_rows.int(row, 4) != 0
+            let plates_in = wrench_rows.int(row, 5).to_u32()
+            moves.v[pickup].health = tp_f32_bits(wrench_rows, row, 6)
+            moves.v[pickup].dmg = wrench_rows.int(row, 7).to_u8()
+            moves.v[pickup].extra.wrench_progress = wrench_rows.int(row, 8).to_i32()
+            moves.v[pickup].extra.wrench_bit = wrench_rows.int(row, 9).to_i32()
+            moves.v[pickup].extra.wrench_last = wrench_rows.int(row, 10)
+            let out = vehicle_wrench(mut moves, pickup, now, plates_in > 0, creative)
+            let where = "wrench ${scenario} ${call}"
+            assert_eq("${where} handled", "${out.handled}",
+                "${wrench_rows.int(row, 11) != 0}")
+            assert_eq("${where} health",
+                "${std.f32.to_bits(moves.v[pickup].health.to_f32())}",
+                "${wrench_rows.int(row, 12).to_u32()}")
+            assert_eq("${where} dmg", "${moves.v[pickup].dmg}", "${wrench_rows.int(row, 13)}")
+            assert_eq("${where} progress", "${moves.v[pickup].extra.wrench_progress}",
+                "${wrench_rows.int(row, 14)}")
+            assert_eq("${where} bit", "${moves.v[pickup].extra.wrench_bit}",
+                "${wrench_rows.int(row, 15)}")
+            assert_eq("${where} last", "${moves.v[pickup].extra.wrench_last}",
+                "${wrench_rows.int(row, 16)}")
+            let plates_out = plates_in.to_i64() - (if out.plate_used { 1 } else { 0 })
+            assert_eq("${where} plates", "${plates_out}", "${wrench_rows.int(row, 17)}")
+            assert_eq("${where} plate used", "${out.plate_used}",
+                "${wrench_rows.int(row, 18) != 0}")
+            assert_eq("${where} msg", out.msg, wrench_rows.text(row, 19).to_owned())
+        }
+        let plate_rows = tp_oracle("transport_plate.tsv")
+        assert plate_rows.len() == 7
+        for row in 0..plate_rows.len() {
+            let scenario = plate_rows.text(row, 0).to_owned()
+            let index = if scenario.starts_with("tank") { tank } else { pickup }
+            tp_reset_vehicle(mut moves, index)
+            moves.v[index].health = tp_f32_bits(plate_rows, row, 4)
+            let titanium = plate_rows.int(row, 2) != 0
+            let creative = plate_rows.int(row, 3) != 0
+            let plates_in = plate_rows.int(row, 5)
+            let out = vehicle_plate_repair(mut moves, index, titanium, creative)
+            let where = "plate ${scenario}"
+            assert_eq("${where} handled", "${out.0}", "${plate_rows.int(row, 6) != 0}")
+            assert_eq("${where} health",
+                "${std.f32.to_bits(moves.v[index].health.to_f32())}",
+                "${plate_rows.int(row, 7).to_u32()}")
+            let plates_out = plates_in - (if out.2 { 1 } else { 0 })
+            assert_eq("${where} plates", "${plates_out}", "${plate_rows.int(row, 8)}")
+            assert_eq("${where} msg", out.1, plate_rows.text(row, 9).to_owned())
+        }
+        let damage_rows = tp_oracle("transport_damage.tsv")
+        assert damage_rows.len() == 576
+        for row in 0..damage_rows.len() {
+            let vehicle_id = damage_rows.text(row, 0).to_owned()
+            let index = moves.t.profile_id(vehicle_id).to_u64()
+            let seed = damage_rows.int(row, 2)
+            let has_source = damage_rows.int(row, 4) != 0
+            let rel_x = tp_f64_bits(damage_rows, row, 8)
+            let rel_y = tp_f64_bits(damage_rows, row, 9)
+            let rel_z = tp_f64_bits(damage_rows, row, 10)
+            moves.v[index].health = tp_f32_bits(damage_rows, row, 11)
+            moves.v[index].dmg = damage_rows.int(row, 12).to_u8()
+            moves.v[index].yaw = 0.0
+            let effect = tp_f32_bits(damage_rows, row, 13)
+            let rng = ic_core.Rng.new(seed)
+            let (hit_part, msg) = vehicle_on_hit(mut moves, index, effect, rel_x, rel_y, rel_z,
+                has_source, mut rng)
+            let where = "damage ${vehicle_id} ${row}"
+            assert_eq("${where} dmg", "${moves.v[index].dmg}", "${damage_rows.int(row, 14)}")
+            assert_eq("${where} msg", msg, damage_rows.text(row, 15).to_owned())
+            let _ = hit_part
+        }
+    }
+}
+
+test "oracle: forklift allowed, fork motion and cargo cell match original" {
+    provide { std.sys.SystemFs } {
+        let moves = tp_all_vehicles()
+        let forklift = moves.t.profile_id("forklift").to_u64()
+        let allowed_rows = tp_oracle("transport_forklift.tsv")
+        assert allowed_rows.len() == 16
+        for row in 0..allowed_rows.len() {
+            let air = allowed_rows.int(row, 2) != 0
+            let speed = tp_f64_bits(allowed_rows, row, 3)
+            let fluid = allowed_rows.int(row, 4) != 0
+            let indcomplex_be = allowed_rows.int(row, 5) != 0
+            let can_build = allowed_rows.int(row, 6) != 0
+            let got = forklift_allowed(air, speed, fluid, indcomplex_be, can_build)
+            assert_eq("forklift allowed ${row}", "${got}", "${allowed_rows.int(row, 7) != 0}")
+        }
+        let motion = tp_oracle("transport_forklift_motion.tsv")
+        assert motion.len() == 30
+        for row in 0..motion.len() {
+            let scenario = motion.text(row, 0).to_owned()
+            moves.v[forklift].extra.fork = tp_f32_bits(motion, row, 2)
+            moves.v[forklift].in_flags = motion.int(row, 4).to_u32()
+            let pitch = tp_f32_bits(motion, row, 3)
+            let controlled = scenario.starts_with("input")
+            forklift_tick_fork(mut moves, forklift, controlled, pitch)
+            assert_eq("forklift motion ${scenario} ${row}",
+                "${std.f32.to_bits(moves.v[forklift].extra.fork.to_f32())}",
+                "${motion.int(row, 5).to_u32()}")
+        }
+        let cell_rows = tp_oracle("transport_forklift_cell.tsv")
+        assert cell_rows.len() == 15
+        moves.v[forklift].x = 0.5
+        moves.v[forklift].y = 62.0
+        moves.v[forklift].z = 0.5
+        for row in 0..cell_rows.len() {
+            moves.v[forklift].extra.fork = tp_f32_bits(cell_rows, row, 0)
+            moves.v[forklift].yaw = tp_f32_bits(cell_rows, row, 1)
+            let cell = forklift_cargo_cell(moves, forklift)
+            assert_eq("cell x ${row}", "${cell.0}", "${cell_rows.int(row, 2)}")
+            assert_eq("cell y ${row}", "${cell.1}", "${cell_rows.int(row, 3)}")
+            assert_eq("cell z ${row}", "${cell.2}", "${cell_rows.int(row, 4)}")
+        }
+    }
+}
+
+test "oracle: kart charging and hurt tables match original" {
+    provide { std.sys.SystemFs } {
+        let moves = tp_all_vehicles()
+        let kart_rows = tp_oracle("transport_kart.tsv")
+        assert kart_rows.len() == 32
+        for row in 0..kart_rows.len() {
+            let vehicle_id = kart_rows.text(row, 0).to_owned()
+            let index = moves.t.profile_id(vehicle_id).to_u64()
+            moves.v[index].fuel = tp_f32_bits(kart_rows, row, 1)
+            moves.v[index].flags = if kart_rows.int(row, 2) != 0 { 64u8 } else { 0u8 }
+            // Whether it charges at all is the garage's to say; what one second gives is counted here.
+            if kart_rows.int(row, 6) == 0 { continue }
+            let msg = charge_step(mut moves, index, KART_CHARGE_DIVISOR)
+            let where = "kart charge ${row}"
+            assert_eq("${where} fuel",
+                "${std.f32.to_bits(moves.v[index].fuel.to_f32())}",
+                "${kart_rows.int(row, 7).to_u32()}")
+            if kart_rows.int(row, 4) != 0 { assert_eq("${where} msg", msg, kart_rows.text(row, 8).to_owned()) }
+        }
+        let hurt_rows = tp_oracle("transport_hurt.tsv")
+        assert hurt_rows.len() == 224
+        for row in 0..hurt_rows.len() {
+            let vehicle_id = hurt_rows.text(row, 0).to_owned()
+            let scenario = hurt_rows.text(row, 1).to_owned()
+            let index = moves.t.profile_id(vehicle_id).to_u64()
+            tp_reset_vehicle(mut moves, index)
+            moves.v[index].health = tp_f32_bits(hurt_rows, row, 3)
+            moves.v[index].dmg = hurt_rows.int(row, 4).to_u8()
+            let burning = hurt_rows.int(row, 5) != 0
+            if burning { moves.v[index].flags = 64u8 }
+            moves.v[index].burn_ticks = 0
+            moves.v[index].removed = 0
+            let amount = tp_f32_bits(hurt_rows, row, 2)
+            let invulnerable = hurt_rows.int(row, 6) != 0
+            let creative = hurt_rows.int(row, 7) != 0
+            let tank_bullet = hurt_rows.int(row, 8) != 0
+            let seed = hurt_rows.int(row, 9)
+            let has_source = hurt_rows.int(row, 10) != 0
+            let rel_x = tp_f64_bits(hurt_rows, row, 11)
+            let rel_y = tp_f64_bits(hurt_rows, row, 12)
+            let rel_z = tp_f64_bits(hurt_rows, row, 13)
+            let rng = ic_core.Rng.new(seed)
+            let out = vehicle_hurt(mut moves, index, amount, invulnerable, burning, creative,
+                tank_bullet, rel_x, rel_y, rel_z, has_source, mut rng)
+            let where = "hurt ${vehicle_id} ${scenario} ${row}"
+            assert_eq("${where} accepted", "${out.accepted}",
+                "${hurt_rows.int(row, 14) != 0}")
+            assert_eq("${where} health",
+                "${std.f32.to_bits(moves.v[index].health.to_f32())}",
+                "${hurt_rows.int(row, 15).to_u32()}")
+            assert_eq("${where} dmg", "${moves.v[index].dmg}", "${hurt_rows.int(row, 16)}")
+            assert_eq("${where} flags", "${moves.v[index].flags}", "${hurt_rows.int(row, 17)}")
+            assert_eq("${where} burn ticks", "${moves.v[index].burn_ticks}",
+                "${hurt_rows.int(row, 18)}")
+            assert_eq("${where} removed", "${moves.v[index].removed != 0}",
+                "${hurt_rows.int(row, 19) != 0}")
+            assert_eq("${where} msg", out.msg, hurt_rows.text(row, 20).to_owned())
+        }
+    }
+}

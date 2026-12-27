@@ -1,0 +1,825 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// ---- off the Earth
+
+const ST_MOON: i32 = 5
+const ST_ORBIT: i32 = 6
+const ST_BLOCKS: [str; 28] = [
+    "minecraft:glass", "minecraft:sea_lantern", "minecraft:water", "minecraft:farmland[moisture=7]", "indcomplex:cabin_hull", "indcomplex:cabin_panel",
+    "indcomplex:lander_descent", "indcomplex:moon_ship_shell", "indcomplex:moon_regolith", "indcomplex:moon_rock", "indcomplex:lunar_ice",
+    "indcomplex:moon_hull", "indcomplex:moon_hull_window", "indcomplex:moon_lamp", "indcomplex:moon_solar", "indcomplex:moon_pad", "indcomplex:moon_airlock",
+    "indcomplex:moon_robot", "indcomplex:moon_console[facing=south]", "indcomplex:moon_station_core", "indcomplex:first_footprint",
+    "indcomplex:moon_fitting[kind_bunk=bunk]", "indcomplex:moon_fitting[kind_bunk=locker]", "indcomplex:moon_fitting[kind_bunk=table]", "minecraft:stone",
+    "indcomplex:company_flag", "indcomplex:lunar_lab", "indcomplex:moon_oxygen_plant",
+]
+
+fn st_moon_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = st_sim()
+    for i in 0..ST_BLOCKS.len() { marrow.sim_register_block_state(sim, 100 + i.to_u32(), ST_BLOCKS[i], true, 0, 1.0, []) }
+    sim
+}
+
+/// Chunks of the Moon around the landing plain, as the game would make them.
+fn st_plain(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, wide: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for cx in 6250 - wide..6250 + wide {
+        for cz in 6250 - wide..6250 + wide {
+            marrow.sim_set_chunk_loaded(sim, ST_MOON, cx, cz, true)
+            grow_moon(ST_MOON, cx, cz)
+        }
+    }
+}
+
+fn st_is(dim: i32, x: i64, y: i64, z: i64, block: str) -> bool needs { marrow.WorldRead } {
+    ic_host.state_like(block) == .Some(there(dim, ic_space.Pos { x: x, y: y, z: z }))
+}
+
+fn st_wear(g: Game, player: u32, on: bool) needs { marrow.WorldWrite } {
+    for i in 0..SUIT.len() { assert ic_host.set_player_stack_meta(player, (WORN + i).to_u16(), item_bits(SUIT[i])[0], if on { 1 } else { 0 }, 0) }
+}
+
+fn st_told(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, player: u32, needle: str) -> bool {
+    for m in marrow.sim_player_messages(sim) { if m.player_id == player && m.text.contains(needle) { return true } }
+    false
+}
+
+fn st_dim(player: u32) -> i32 needs { marrow.WorldRead } { match ic_host.server_player_pose(player) { .Some(p) => p.0, .None => -9 } }
+
+test "a chunk of the Moon has the blocks its rules say, and the generator's own rock below them" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        for cx in [6250i32, 6237, -3] {
+            grow_moon(ST_MOON, cx, 6244)
+            for x in cx * 16..cx * 16 + 16 {
+                for z in 99_904i32..99_920 {
+                    let top = ic_space.moon_height(x.to_i64(), z.to_i64())
+                    let ice = ic_space.moon_ice(x.to_i64(), z.to_i64())
+                    for y in ROCK_LAID.to_i64() + 1..90 {
+                        let block = match ic_space.moon_block(y, top, ice) {
+                            .Air => "",
+                            .Bedrock => "minecraft:bedrock",
+                            .Rock => "indcomplex:moon_rock",
+                            .Regolith => "indcomplex:moon_regolith",
+                            .Ice => "indcomplex:lunar_ice",
+                        }
+                        let at = there(ST_MOON, ic_space.Pos { x: x.to_i64(), y: y, z: z.to_i64() })
+                        assert if block == "" { at == 0 } else { ic_host.state_like(block) == .Some(at) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn st_attribute(player: u32, name: str) -> f64 needs { marrow.WorldRead } { marrow.WorldRead.entity_attr_value(marrow.player_entity(player), std.hash.xxh64(name, 0)) ?? -1.0 }
+
+/// How heavy a player is, how far they fall unhurt, and how much a fall hurts.
+fn st_weight(player: u32) -> (f64, f64, f64) needs { marrow.WorldRead } {
+    (st_attribute(player, "minecraft:gravity"), st_attribute(player, "minecraft:safe_fall_distance"), st_attribute(player, "minecraft:fall_damage_multiplier"))
+}
+
+fn st_like(a: (f64, f64, f64), b: (f64, f64, f64)) -> bool {
+    (a.0 - b.0).abs() < 0.000001 && (a.1 - b.1).abs() < 0.000001 && (a.2 - b.2).abs() < 0.000001
+}
+
+/// What dying or coming back does to a player's attributes.
+fn st_plain_body(player: u32) needs { marrow.WorldWrite } { for pull in PULLS { ic_host.unmodify(player, pull.attribute, pull.name) } }
+
+fn st_off(mut g: Game, ship: Option<u64>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.cosmos.space.away.push(ic_space.Traveller { player: g.trade.account(1), phase: .Moon, gantry: ic_space.NOWHERE,
+        home: ic_space.Pos { x: 8, y: 64, z: 8 }, flight: 0, ship: ship })
+}
+
+/// A bed the player has slept in.
+fn st_bed(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, dim: i32) {
+    marrow.sim_set_player_respawn(sim, 1, marrow.PlayerRespawn { dim: dim, x: -20, y: 64, z: -21, yaw: 0.0, pitch: 0.0, forced: false })
+}
+
+test "weight follows a player to the Moon and orbit, through death and leaving, and is set only then" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    let earth: (f64, f64, f64) = (0.08, 3.0, 1.0)
+    let moon: (f64, f64, f64) = (0.0136, 17.6, 0.17)
+    provide { marrow.SimHost(sim) } {
+        marrow.sim_set_entity_attr_base(sim, marrow.player_entity(1), std.hash.xxh64("minecraft:gravity", 0), earth.0)
+        marrow.sim_set_entity_attr_base(sim, marrow.player_entity(1), std.hash.xxh64("minecraft:safe_fall_distance", 0), earth.1)
+        marrow.sim_set_entity_attr_base(sim, marrow.player_entity(1), std.hash.xxh64("minecraft:fall_damage_multiplier", 0), earth.2)
+        st_run(sim, mut g, 25)
+        assert st_like(st_weight(1), earth)
+        st_off(mut g, .None)
+        assert ic_host.teleport(1, ST_MOON, 99_990.5, 65.0, 99_990.5)
+        st_run(sim, mut g, 2)
+        assert st_like(st_weight(1), moon)
+        // nothing asks again while nobody moves
+        st_plain_body(1)
+        st_run(sim, mut g, 45)
+        assert st_like(st_weight(1), earth)
+        // rose there, under the same number: home, and light again only on the way there
+        g.rose(1, ST_MOON)
+        st_run(sim, mut g, 1)
+        assert st_like(st_weight(1), moon) && st_dim(1) == 0
+        st_run(sim, mut g, 1)
+        assert st_like(st_weight(1), earth) && !st_told(sim, 1, "Your trip ended")
+        // left on the Moon and came back: home, and no ship waited
+        st_off(mut g, .Some(77))
+        assert ic_host.teleport(1, ST_MOON, 99_990.5, 65.0, 99_990.5)
+        st_run(sim, mut g, 2)
+        assert g.cosmos.space.crew_aboard(77)
+        g.leave(1)
+        assert !g.cosmos.space.crew_aboard(77)
+        st_plain_body(1)
+        st_run(sim, mut g, 2)
+        assert st_dim(1) == 0 && st_like(st_weight(1), earth) && st_told(sim, 1, "Your trip ended when you left") && g.cosmos.space.away.is_empty()
+        st_off(mut g, .None)
+        assert ic_host.teleport(1, ST_ORBIT, 0.5, 129.0, 0.5)
+        st_run(sim, mut g, 2)
+        assert st_like(st_weight(1), (0.012, 3.0, 1.0))
+        // A hit that would kill up there flies them home instead.
+        g.cosmos.space.away[0].phase = .Orbit
+        marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 4.0, max_health: 20.0, ..marrow.player_vitals_empty() }))
+        assert !g.moon_saves(1, 3.0) && st_dim(1) == ST_ORBIT && g.moon_saves(1, 9.0) && st_dim(1) == 0
+        assert st_told(sim, 1, "You blacked out and were flown home. You still have everything you carried.") && g.cosmos.space.away.is_empty()
+        assert ic_host.teleport(1, 0, 0.5, 64.0, 0.5)
+        st_run(sim, mut g, 2)
+        assert st_like(st_weight(1), earth)
+    }
+}
+
+test "a player boards a Heron, sees orbit from the cabin, lands on the Moon, breathes, and is rescued without a suit" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        g.trade.market.pay(key, 10_000_000, "test", 0)
+        let mount = st_block(1, "launch_mount", 2, 64, 2)
+        let gantry = st_block(1, "crew_gantry", 6, 64, 2)
+        for ev in [mount, gantry, st_block(1, "landing_pad", 42, 64, 2), st_block(1, "flight_console", 10, 64, 6), st_block(1, "tracking_dish", 10, 64, 8),
+            st_block(1, "propellant_tank", 10, 64, 10), st_block(1, "propellant_tank", 12, 64, 10), st_block(1, "flame_deflector", 2, 63, 4)] { g.place(ev) }
+        // The stranger may not touch it.
+        let _ = g.use_block(st_block(2, "crew_gantry", 6, 64, 2))
+        assert st_told(sim, 2, "This belongs to") && !g.cosmos.space.gantries.is_empty()
+        assert g.use_block(mount)
+        assert gt_do(mut g, 1, ic_ui.VERB_TAB, 1, 0)
+        for part in [ic_space.KitPart.Body, ic_space.KitPart.Upper] {
+            let needs_of = g.cosmos.catalog.kit(.Heron, part).to_vec()
+            for need in needs_of {
+                st_give(g, 1, need.item, need.count)
+                assert st_press(mut g, 1, ic_space.DO_DELIVER).starts_with("Delivered")
+            }
+        }
+        let _ = st_press(mut g, 1, ic_space.DO_BUILD)
+        let heron = g.cosmos.space.rockets[0].kind
+        assert heron == .Heron
+        for _i in 0..60 { if !g.cosmos.space.rockets[0].built { st_run(sim, mut g, 200) } }
+        assert g.cosmos.space.rockets[0].built
+        let (oxygen, fuel, fuel_item) = (g.cosmos.catalog.rocket(.Heron).oxygen, g.cosmos.catalog.rocket(.Heron).fuel, g.cosmos.catalog.rocket(.Heron).fuel_item.clone())
+        for _i in 0..20 {
+            if g.cosmos.space.rockets[0].oxygen >= oxygen && g.cosmos.space.rockets[0].fuel >= fuel { break }
+            st_give(g, 1, "liquid_oxygen", 64)
+            st_give(g, 1, fuel_item, 64)
+            let _ = st_press(mut g, 1, ic_space.DO_FUEL)
+        }
+        assert g.use_block(gantry)
+        st_give(g, 1, "crew_capsule", 1)
+        st_give(g, 1, "moon_lander", 1)
+        // With the fuel research a quarter less is loaded, and that is enough to leave.
+        g.trade.market.fact_add(key, "node_l4b", 1)
+        let left = tt_count(g, 1, "liquid_oxygen")
+        if left < 180 { st_give(g, 1, "liquid_oxygen", 180 - left) }
+        st_give(g, 1, "liquid_methane", 50)
+        for button in [1i64, 2, 3, 4] { let _ = tt_click(mut g, 1, ic_space.DO_GANTRY, button, 0, "") }
+        assert g.cosmos.space.gantries[0].seats.len() == 1 && g.cosmos.space.gantries[0].oxygen == 135 && g.cosmos.space.gantries[0].methane == 37
+        assert g.use_block(mount)
+        g.cosmos.space.rockets[0].fired = true
+        let _ = st_press(mut g, 1, ic_space.DO_GO)
+        assert g.cosmos.space.flights.len() == 1
+        g.cosmos.space.flights[0].fault = ic_space.Fault {}
+        g.cosmos.space.flights[0].prepare(g.cosmos.catalog)
+        for _i in 0..60 { if st_dim(1) == 0 { st_run(sim, mut g, 20) } }
+        assert st_dim(1) == ST_ORBIT && st_is(ST_ORBIT, 3, 129, 0, "indcomplex:cabin_panel") && st_is(ST_ORBIT, 0, 128, 0, "minecraft:glass")
+        // What is on the gantry stays while its crew is away.
+        assert g.break_block(gantry)
+        // Who goes up sees the launch by itself. The cabin cannot be taken apart or filled.
+        assert g.cosmos.viewers.any { v => v.0 == 1 }
+        assert g.moon_forbids(ic_host.Event { dim: ST_ORBIT, ..st_block(1, "cabin_hull", 0, 128, 0) }, true) && g.moon_forbids(ic_host.Event { dim: ST_ORBIT, ..st_block(1, "cabin_hull", 0, 130, 0) }, false)
+        st_run(sim, mut g, 4200)
+        assert g.cosmos.space.away[0].phase is .Orbit
+        assert g.use_block(ic_host.Event { dim: ST_ORBIT, ..st_block(1, "cabin_panel", 3, 129, 0) })
+        let bare = st_press(mut g, 1, ic_space.DO_MOON)
+        assert bare.contains("moon suit pieces")
+        // In creative nobody needs one. That departure is taken back, for the one with the suit on.
+        let body = marrow.WorldRead.player_vitals(1)
+        let before = g.cosmos.space.clone()
+        marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, game_mode: marrow.GAME_MODE_CREATIVE, ..marrow.player_vitals_empty() }))
+        let _ = st_press(mut g, 1, ic_space.DO_MOON)
+        assert g.cosmos.space.away[0].phase is .Transit
+        marrow.sim_set_player_vitals(sim, 1, body)
+        g.cosmos.space = before.clone()
+        assert g.use_block(ic_host.Event { dim: ST_ORBIT, ..st_block(1, "cabin_panel", 3, 129, 0) })
+        st_wear(g, 1, true)
+        let _ = st_press(mut g, 1, ic_space.DO_MOON)
+        st_plain(sim, 2)
+        st_run(sim, mut g, 40)
+        assert marrow.sim_is_chunk_ticketed_ticking(sim, ST_MOON, 6250, 6250) && gt_chat_has(sim, "To the Moon: ")
+        st_run(sim, mut g, 800)
+        assert st_dim(1) == ST_MOON && gt_chat_has(sim, "Touchdown on the Moon")
+        for _i in 0..400 { marrow.sim_advance_frame(sim) }
+        st_run(sim, mut g, 40)
+        assert !marrow.sim_is_chunk_ticketed_ticking(sim, ST_MOON, 6250, 6250)
+        assert st_is(ST_MOON, 100_004, 65, 100_000, "indcomplex:lander_descent") && st_is(ST_MOON, 100_007, 70, 100_000, "indcomplex:moon_ship_shell")
+        assert gt_chat_has(sim, "Your first footprint is marked beside you.") && g.cosmos.space.marks.len() == 1
+        let shown = false
+        for body in g.cosmos.space.bodies_away(g.cosmos.now) { if body.model == "moon_lander" { shown = true } }
+        assert shown
+        // By the hatch there is air; away from it the suit's runs down, and without a suit fifteen seconds are left.
+        assert ic_host.teleport(1, ST_MOON, 100_000.5, 65.0, 100_020.5)
+        st_run(sim, mut g, 200)
+        assert (g.cosmos.airs.lookup(key) ?? ic_space.Air {}).left == ic_space.AIR_MAX - 200
+        st_wear(g, 1, false)
+        st_run(sim, mut g, 280)
+        assert st_dim(1) == ST_MOON && gt_chat_has(sim, "No pressure suit!")
+        st_bed(sim, 0)
+        st_run(sim, mut g, 40)
+        assert st_dim(1) == 0 && gt_chat_has(sim, "You blacked out.") && g.cosmos.space.away.is_empty()
+        // In their own bed, not at the gantry they left from.
+        let pose = ic_host.server_player_pose(1) ?? (9, 0.0, 0.0, 0.0, 0.0)
+        assert pose.1 == -19.5 && pose.2 == 65.0 && pose.3 == -20.5
+    }
+}
+
+test "a base goes up block by block while its people are near, with air inside, and strangers build and break nothing there" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        let other = g.trade.account(2)
+        st_plain(sim, 4)
+        st_wear(g, 1, true)
+        st_wear(g, 2, true)
+        let at = g.cosmos.space.base(g.cosmos.catalog, "p:$key")
+        g.cosmos.space.bases[at].slot = .Some(0)
+        g.cosmos.space.bases[at].robots = 2
+        g.cosmos.space.bases[at].kits = [2, 1, 1, 0, 0]
+        for kind in [0u64, 1, 0] { let _ = g.cosmos.space.bases[at].build(g.cosmos.catalog, kind) }
+        for player in [key, other] {
+            g.cosmos.space.away.push(ic_space.Traveller { player: player, phase: .Moon, gantry: ic_space.NOWHERE, home: ic_space.NOWHERE, flight: 0 })
+        }
+        assert ic_host.teleport(1, ST_MOON, 100_000.5, 65.0, 99_990.5) && ic_host.teleport(2, ST_MOON, 100_030.5, 65.0, 99_990.5)
+        st_run(sim, mut g, 700)
+        assert g.cosmos.space.bases[at].ground == .Some(64) && g.cosmos.space.bases[at].modules[0].placed == 1
+        assert st_is(ST_MOON, 99_996, 64, 99_978, "indcomplex:moon_hull") && st_is(ST_MOON, 100_005, 65, 99_986, "indcomplex:moon_robot")
+        // Something of a player's stays where it stands.
+        ic_host.set_block(ST_MOON, 99_996, 67, 99_978, ic_host.state_like("minecraft:stone") ?? 0)
+        assert ic_host.teleport(1, ST_MOON, 100_000.5, 65.0, 99_990.5)
+        for module in mut g.cosmos.space.bases[at].modules { module.ticks = ic_space.MODULE_TICKS }
+        st_run(sim, mut g, 100)
+        assert st_is(ST_MOON, 99_996, 67, 99_978, "minecraft:stone") && st_is(ST_MOON, 100_004, 68, 99_986, "indcomplex:moon_hull")
+        assert there(ST_MOON, ic_space.Pos { x: 100_005, y: 65, z: 99_986 }) == 0
+        assert st_is(ST_MOON, 100_006, 67, 99_982, "indcomplex:moon_lamp") || st_is(ST_MOON, 100_006, 67, 99_983, "indcomplex:moon_hull")
+        assert st_is(ST_MOON, 100_004, 65, 99_982, "indcomplex:moon_airlock")
+        assert has_air(g, ic_space.Pos { x: 100_006, y: 65, z: 99_982 }) && !has_air(g, ic_space.Pos { x: 100_006, y: 65, z: 99_990 })
+        // Technicians stand in a base that has a hired crew, power and a habitat.
+        g.cosmos.space.bases[at].crew = 2
+        st_run(sim, mut g, 40)
+        assert [m.name.clone() for m in g.folk.cast.members if m.area == Area.Space.number()] == ["Base technician", "Base technician"]
+        // Each of them once: space draws nothing where they stand.
+        let twice: u64 = 0
+        for id in g.cosmos.shown {
+            if g.scene.get(id) is .Some(p) && p.dim == ST_MOON && std.f64.abs(p.x - 100_000.5) < 3.0 && std.f64.abs(p.z - 99_983.5) < 2.0 { twice += 1 }
+        }
+        assert twice == 0
+        // They are there as soon as a habitat is ordered.
+        let clock = g.clock
+        for module in mut g.cosmos.space.bases[at].modules { if module.kind == 0 { module.ticks = 0 } }
+        g.clock = clock / 40 * 40 + 19
+        show_space_people(mut g)
+        assert [m.id for m in g.folk.cast.members if m.area == Area.Space.number()].len() == 2
+        for module in mut g.cosmos.space.bases[at].modules { module.ticks = ic_space.MODULE_TICKS }
+        g.clock = clock
+        g.cosmos.space.bases[at].crew = 0
+        let stone = ic_host.Event { dim: ST_MOON, player_id: 2, x: 100_010, y: 65, z: 99_990, block_hash: 1, ..ic_host.event() }
+        assert g.moon_forbids(stone, true) && !g.moon_forbids(ic_host.Event { player_id: 1, ..stone }, true)
+        assert !g.moon_forbids(ic_host.Event { x: 100_200, ..stone }, false)
+        assert g.moon_forbids(ic_host.Event { dim: ST_MOON, ..st_block(1, "moon_hull", 99_996, 64, 99_978) }, true)
+        // A hit that would kill wakes them up in their habitat.
+        marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 4.0, max_health: 20.0, ..marrow.player_vitals_empty() }))
+        assert !g.moon_saves(1, 3.0) && g.moon_saves(1, 9.0)
+        let pose = ic_host.server_player_pose(1) ?? (0, 0.0, 0.0, 0.0, 0.0)
+        assert pose.0 == ST_MOON && pose.1 == 100_000.5 && pose.3 == 99_982.5
+    }
+}
+
+test "a station module goes up whole, holds air, and comes back once to whoever set it up; the lab and the plant keep what is in them" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        st_plain(sim, 2)
+        g.cosmos.space.away.push(ic_space.Traveller { player: key, phase: .Moon, gantry: ic_space.NOWHERE, home: ic_space.NOWHERE, flight: 0 })
+        assert marrow.WorldWrite.player_teleport(1, ST_MOON, marrow.Vec3d { x: 100_000.5, y: 65.0, z: 100_000.5 }, 0.0, 0.0)
+        st_run(sim, mut g, 20)
+        let hand = ic_host.selected_slot(1)
+        assert ic_host.set_player_stack_meta(1, hand, item_bits("space_station_module")[0], 1, 0)
+        let click = ic_host.Event { dim: ST_MOON, x: 100_000, y: 64, z: 100_005, ..tt_use(1, "space_station_module") }
+        ic_host.set_block(ST_MOON, 100_000, 65, 100_010, ic_host.state_like("minecraft:stone") ?? 0)
+        assert tt_count(g, 1, "space_station_module") == 1
+        assert g.use_item(click)
+        assert g.cosmos.space.rooms.is_empty()
+        assert gt_chat_has(sim, "No room")
+        // Grass gives way.
+        marrow.sim_register_block_state(sim, 44999, "minecraft:short_grass", true, marrow.BLOCK_REPLACEABLE, 0.0, [])
+        ic_host.set_block(ST_MOON, 100_000, 65, 100_010, 44999)
+        assert g.use_item(click) && g.cosmos.space.rooms.len() == 1 && tt_count(g, 1, "space_station_module") == 0
+        assert st_is(ST_MOON, 100_000, 66, 100_006, "indcomplex:moon_airlock") && st_is(ST_MOON, 100_000, 66, 100_013, "indcomplex:moon_station_core")
+        assert st_is(ST_MOON, 100_005, 67, 100_010, "indcomplex:moon_solar") && has_air(g, ic_space.Pos { x: 100_001, y: 66, z: 100_009 })
+        let core = ic_host.Event { dim: ST_MOON, ..st_block(1, "moon_station_core", 100_000, 66, 100_013) }
+        let _ = g.use_block(core)
+        assert g.cosmos.space.rooms.len() == 1
+        marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, flags: marrow.PLAYER_FLAG_SNEAKING, ..marrow.player_vitals_empty() }))
+        let _ = g.use_block(core)
+        let _ = g.use_block(core)
+        assert g.cosmos.space.rooms.is_empty() && tt_count(g, 1, "space_station_module") == 1
+        assert there(ST_MOON, ic_space.Pos { x: 100_000, y: 66, z: 100_013 }) == 0
+        // On their own land the owner packs up what others set down. It goes back to those, now or when they come back.
+        g.realty.asked = true
+        g.realty.land.deeds.push(st_deed(1, key, -8, 8))
+        for who in [g.trade.account(2), 77u64] {
+            g.cosmos.space.rooms.push(ic_space.Room { place: .Earth, at: spot(0, 64, -4), to: spot(0, 0, 1), placer: who })
+            assert pack_room(mut g, st_block(1, "moon_station_core", 0, 65, 3), key, .Earth) == g.cosmos.catalog.say("room_back", [])
+        }
+        assert tt_count(g, 1, "space_station_module") == 1 && tt_count(g, 2, "space_station_module") == 1
+        assert g.cosmos.space.rooms_back.len() == 1 && g.cosmos.space.rooms_back[0] == 77
+        g.realty.land.deeds.clear()
+        g.realty.asked = false
+        // One sample from a chunk, five minutes in the lab, one report.
+        let ground = ic_host.Event { dim: ST_MOON, x: 100_003, y: 64, z: 100_003, ..tt_use(1, "sample_kit") }
+        assert g.use_item(ground) && g.use_item(ground) && tt_count(g, 1, "lunar_sample") == 1 && gt_chat_has(sim, "already been sampled")
+        let lab = ic_host.Event { dim: ST_MOON, ..st_block(1, "lunar_lab", 100_002, 65, 100_002) }
+        let slot = tt_slot(g, 1, "lunar_sample")
+        assert ic_host.set_player_stack_meta(1, slot.to_u16(), 0, 0, 0) && ic_host.set_player_stack_meta(1, hand, item_bits("lunar_sample")[0], 1, 0)
+        let _ = g.use_block(lab)
+        assert tt_count(g, 1, "lunar_sample") == 0 && g.cosmos.space.labs.len() == 1
+        st_run(sim, mut g, 6001)
+        let _ = g.use_block(lab)
+        assert tt_count(g, 1, "sample_report") == 1 && g.cosmos.space.labs.is_empty()
+        // On the Earth not on a stranger's land, in any world.
+        marrow.sim_set_chunk_loaded(sim, 0, 6, 0, true)
+        ic_host.set_block(0, 100, 64, 0, ic_host.state_like("minecraft:stone") ?? 0)
+        g.realty.asked = true
+        g.realty.land.deeds.push(st_deed(1, key + 1, 90, 110))
+        assert set_room(mut g, ic_host.Event { dim: 0, x: 100, z: 0, ..click }, key, .Earth) == "You can't build on all of that ground."
+        g.realty.land.deeds = []
+        g.realty.asked = false
+        // Weapons and combat vehicles do nothing up here, not even those another area would set down.
+        let car = ic_host.Event { dim: ST_MOON, x: 100_002, y: 64, z: 100_002, at: .Some((100_002.5, 65.0, 100_002.5)), ..tt_use(1, "car_sedan") }
+        assert ic_host.set_player_stack_meta(1, hand, item_bits("car_sedan")[0], 1, 0)
+        assert g.use_item(car) && g.garage.stands.is_empty() && tt_count(g, 1, "car_sedan") == 1
+        for item in ["tank", "forklift", "minigun", "manpads", "recon_quadcopter", "dynamite_stick", "mg_30cal", "sentry_50"] { assert banned_off_earth(item) }
+        assert !banned_off_earth("planetary_rover") && !banned_off_earth("rover_charger") && !banned_off_earth("coaster_car") && !banned_off_earth("")
+        // The click was a good one: its own area would have set the car down.
+        assert move_item(mut g, car) && g.garage.stands.len() == 1
+        // Whoever breaks the core in creative takes the whole module down with it.
+        assert ic_host.set_player_stack_meta(1, hand, item_bits("space_station_module")[0], 1, 0) && g.use_item(click)
+        assert g.cosmos.space.rooms.len() == 1 && has_air(g, ic_space.Pos { x: 100_001, y: 66, z: 100_009 })
+        marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 20.0, max_health: 20.0, game_mode: marrow.GAME_MODE_CREATIVE, ..marrow.player_vitals_empty() }))
+        let _ = g.break_block(core)
+        assert g.cosmos.space.rooms.is_empty() && !has_air(g, ic_space.Pos { x: 100_001, y: 66, z: 100_009 })
+        assert !st_is(ST_MOON, 100_005, 67, 100_010, "indcomplex:moon_solar")
+    }
+}
+
+test "a company's Heron flies every twenty to thirty minutes while somebody is near, with a word of warning, and its mount is nobody else's" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let mount = ic_space.Pos { x: 300, y: 64, z: 2 }
+        g.company_site("Orbital Launch Services", mount, ic_space.Pos { x: 340, y: 64, z: 2 })
+        g.company_site("Orbital Launch Services", mount, ic_space.Pos { x: 340, y: 64, z: 2 })
+        assert g.cosmos.space.companies.len() == 1
+        st_run(sim, mut g, 40)
+        assert g.scene.get(company_prop(0)) is .Some(_)
+        // A console of a site that is not known yet is the company's too: its block says so.
+        marrow.sim_register_block_state(sim, 9040, "indcomplex:flight_console[company=true,facing=north]", true, 0, 1.0, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+        marrow.sim_set_chunk_loaded(sim, 0, 0, 0, true)
+        ic_host.set_block(0, 4, 64, 4, 9040)
+        let desk = st_block(1, "flight_console", 4, 64, 4)
+        let _ = g.use_block(desk)
+        assert piece_at(g, spot(4, 64, 4)) is .None && gt_chat_has(sim, "Company property: it is not yours to use or take.") && g.break_block(desk)
+        let block = st_block(1, "launch_mount", 300, 64, 2)
+        let _ = g.use_block(block)
+        assert piece_at(g, mount) is .None && g.break_block(block) && marrow.sim_event_cancelled(sim)
+        st_run(sim, mut g, 9000)
+        assert gt_chat_has(sim, "Orbital Launch Services launches a Heron in 2 minutes, 300 m east") && g.cosmos.space.companies[0].flown == 1
+        assert !(g.cosmos.space.companies[0].phase is .Standing)
+    }
+}
+
+test "of four hundred company launch sites only the one beside a player costs anything, and each is looked at once a second" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        for i in 0..400i64 { g.company_site("Orbital Launch Services", spot(100_000 + i.to_i32() * 600, 64, 0), spot(99_962 + i.to_i32() * 600, 64, 23)) }
+        g.company_site("Orbital Launch Services", spot(200, 64, 0), spot(162, 64, 23))
+        st_run(sim, mut g, 40)
+        // Its mount, pad, two consoles, dish and four tanks; of the others only the rockets, which stand still.
+        assert g.cosmos.awake == [400u64] && g.cosmos.shown.len() == 9 && g.scene.get(company_prop(0)) is .Some(_)
+        for i in 0..400u64 { assert g.cosmos.space.companies[i].next == 0 && g.cosmos.space.companies[i].flown == 0 }
+        assert blast_proof(g, [200, 64, 0]) && blast_proof(g, [213, 64, 28]) && !blast_proof(g, [214, 64, 28])
+        let all: u64 = 0
+        for _i in 0..20 {
+            g.clock += 1
+            let looks = company_launches(mut g)
+            assert looks <= 21
+            all += looks
+        }
+        assert all == 401
+    }
+}
+
+/// What a bullet leaves of itself after armor and the Moon have had their say.
+fn st_shot(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, amount: f32) -> f32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    marrow.sim_set_player_vitals(sim, 1, .Some(marrow.PlayerVitals { health: 4.0, max_health: 20.0, ..marrow.player_vitals_empty() }))
+    marrow.sim_set_damage_out(sim, amount)
+    marrow.sim_set_combat_info(sim, marrow.CombatEventInfo { target_id: marrow.player_entity(1).bits, damage_in: amount,
+        flags: marrow.COMBAT_FLAG_DIRECT | marrow.COMBAT_FLAG_PROJECTILE, ..marrow.combat_event_info_empty() })
+    assert !g.player_hit()
+    marrow.sim_damage_out(sim)
+}
+
+test "nobody is shot dead on the Moon, with armor or without; armor first takes its part of the bullet" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let key = g.trade.account(1)
+        st_plain(sim, 2)
+        st_bed(sim, 0)
+        let up = ic_space.Traveller { player: key, phase: .Moon, gantry: ic_space.NOWHERE, home: ic_space.Pos { x: 2, y: 65, z: 2 }, flight: 0 }
+        for armed in [false, true] {
+            g.cosmos.space.away.clear()
+            g.cosmos.space.away.push(up.clone())
+            assert ic_host.teleport(1, ST_MOON, 100_000.5, 65.0, 100_000.5)
+            st_run(sim, mut g, 20)
+            let set = ["tactical_helmet", "tactical_carrier", "tactical_pants", "tactical_boots"]
+            for i in 0..4u64 { assert ic_host.set_player_stack_meta(1, body_slot(i), item_bits(set[i])[0], if armed { 1 } else { 0 }, 0) }
+            assert g.combat.worn(1).any() == armed
+            assert st_shot(sim, mut g, 3.0) > 0.0 && st_dim(1) == ST_MOON
+            if armed {
+                // Six would kill; what the armor lets through does not.
+                let through = st_shot(sim, mut g, 6.0)
+                assert through > 0.0 && through < 4.0 && st_dim(1) == ST_MOON
+            }
+            assert st_shot(sim, mut g, if armed { 20.0 } else { 6.0 }) == 0.0
+            assert st_dim(1) != ST_MOON && g.cosmos.space.traveller(key).is_none()
+        }
+    }
+}
+
+test "the air gauge shows what the server told last, turns red, and goes away without news" {
+    let v = SpaceView.new()
+    assert v.gauge() is .None
+    let news: SpaceNews = .Air { left: 11_980, suit: true }
+    let .Some(.Air { left, suit }) = space_news_unpack(space_news_pack(news)) else { assert false }
+    v.air = left
+    v.suit = suit
+    v.told = v.ticks + AIR_ENDS
+    let .Some((words, part, low)) = v.gauge() else { assert false }
+    assert words == "AIR 9:59" && part > 0.99 && !low
+    v.suit = false
+    v.air = 59
+    let .Some((bare, _rest, red)) = v.gauge() else { assert false }
+    assert bare == "NO SUIT 0:02" && red
+    for _i in 0..AIR_ENDS { v.tick() }
+    assert v.gauge() is .None
+    assert space_news_unpack([9u8, 9, 9]) is .None
+}
+
+test "a webcast runs, stops, goes back and forth, and only whoever asked for it sees it" {
+    let catalog = ic_space.Catalog.new(space_table, { _item => 0 }, { item => item.clone() })
+    let flight = ic_space.Flight { id: 5, owner: "p:1", plan: .Hop, start: 0, mount: ic_space.Pos { x: 0, y: 64, z: 0 }, pad: ic_space.Pos { x: 40, y: 64, z: 0 }, launcher: 0, kind: .Cricket, rockets: [], odds: ic_space.Odds {}, fault: ic_space.Fault {} }
+    flight.prepare(catalog)
+    let news: SpaceNews = .Cast { film: flight.film(), owner: "Me", tick: 100, first: true }
+    let .Some(.Cast { film, owner, tick, first }) = space_news_unpack(space_news_pack(news)) else { assert false }
+    let v = CastView.new()
+    v.hear(film, owner, tick, false, 10.0)
+    assert !v.on()
+    v.hear(film, owner, tick, first, 10.0)
+    assert v.on() && v.time(12.0) == 140.0
+    // Nobody stops a live picture; news that fit do not make it jump, and others do.
+    let space = ic_host.Press { key: 32 }
+    assert v.swallows(space, 12.0) && v.time(13.0) == 160.0
+    v.hear(film, owner, 162, false, 13.0)
+    assert v.time(13.0) == 160.0
+    v.hear(film, owner, 300, false, 13.0)
+    assert v.time(13.0) == 300.0
+    // Once it is over it is a replay: again from the start, stopped, five seconds on, at double speed.
+    assert v.time(100.0) == 840.0
+    assert v.swallows(ic_host.Press { key: 82 }, 100.0) && v.time(100.0) == -100.0 && v.time(101.0) == -80.0
+    assert v.swallows(space, 101.0) && v.time(109.0) == -80.0
+    assert v.swallows(ic_host.Press { key: 262 }, 110.0) && v.time(115.0) == 20.0
+    assert v.swallows(ic_host.Press { key: 32, again: true }, 115.0) && v.time(116.0) == 20.0
+    assert v.swallows(space, 116.0) && v.swallows(ic_host.Press { key: 88 }, 116.0) && v.time(117.0) == 60.0
+    // The chat stays the player's, and Escape ends it.
+    assert !v.swallows(ic_host.Press { key: 84 }, 117.0) && v.swallows(ic_host.Press { key: 87 }, 117.0)
+    assert v.swallows(ic_host.Press { key: 256 }, 117.0) && !v.on() && !v.swallows(space, 118.0)
+}
+
+test "the buttons of a webcast do what the keys do, and a live one has only cameras" {
+    let catalog = ic_space.Catalog.new(space_table, { _item => 0 }, { item => item.clone() })
+    let flight = ic_space.Flight { id: 5, owner: "p:1", plan: .Hop, start: 0, mount: ic_space.Pos { x: 0, y: 64, z: 0 }, pad: ic_space.Pos { x: 40, y: 64, z: 0 }, launcher: 0, kind: .Cricket, rockets: [], odds: ic_space.Odds {}, fault: ic_space.Fault {} }
+    flight.prepare(catalog)
+    let v = CastView.new()
+    assert v.buttons(0.0).is_empty()
+    v.hear(flight.film(), "Me", 100, true, 10.0)
+    assert v.buttons(12.0).len() == 5 && v.buttons(12.0)[0].0 == "AUTO" && v.buttons(12.0)[0].1
+    v.press(v.buttons(12.0)[1].2, 12.0)
+    assert v.buttons(12.0)[1].1 && !v.buttons(12.0)[0].1
+    let replay = v.buttons(100.0)
+    assert replay.len() == 10 && replay[5].0 == "|<" && replay[7].0 == "PAUSE" && replay[9].0 == "1x"
+    v.press(replay[5].2, 100.0)
+    v.press(replay[7].2, 101.0)
+    assert v.time(109.0) == -80.0 && v.buttons(109.0)[7].0 == "PLAY"
+    v.press(replay[8].2, 109.0)
+    v.press(replay[9].2, 109.0)
+    assert v.time(110.0) == 20.0 && v.buttons(110.0)[9].0 == "2x"
+}
+
+fn st_flight(catalog: ic_space.Catalog, plan: ic_space.Plan, kind: ic_space.Kind) -> ic_space.Flight {
+    let flight = ic_space.Flight { id: 5, owner: "p:1", plan: plan, start: 0, mount: ic_space.Pos { x: 0, y: 64, z: 0 }, pad: ic_space.Pos { x: 40, y: 64, z: 0 }, launcher: 0, kind: kind, rockets: [], odds: ic_space.Odds {}, fault: ic_space.Fault {} }
+    flight.prepare(catalog)
+    flight
+}
+
+/// The golden name above the speed in a webcast, and how many engines are drawn burning and dark.
+fn st_cast_says(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, flight: ic_space.Flight, camera: Option<ic_space.Camera>, tick: f64) -> str needs { marrow.Ui, marrow.Input } {
+    let v = CastView.new()
+    v.hear(flight.film(), "Me", tick.to_i32(), true, 10.0)
+    v.press(.Camera(camera), 10.0)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| -> () {
+        st.glyphs.clear()
+        st.surfaces.clear()
+    })
+    v.draw_hud(10.0)
+    std.sync.Shared.with_mutex<marrow.SimState, str>(sim, |mut st: marrow.SimState| -> str {
+        let name = ""
+        for d in st.glyphs { if d.x == 6.0f32 && d.rgba == CAST_GOLD { name = d.content.clone() } }
+        // An engine is two rectangles, which make it round.
+        let burning = st.surfaces.count({ d => d.2.rgba0 == 0xFFE9A8FFu32 }) / 2
+        let dark = st.surfaces.count({ d => d.2.rgba0 == 0x46505AFFu32 }) / 2
+        "$name $burning $dark"
+    })
+}
+
+/// Where the engines of the last picture stand, from the middle of their ring.
+fn st_engines(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<str>>(sim, |mut st: marrow.SimState| -> Vec<str> {
+        let out: Vec<str> = []
+        let (cx, cy) = (st.viewport_w - 34, st.viewport_h - 34)
+        // The wider one of the two rectangles of each.
+        for d in st.surfaces { if (d.2.rgba0 == 0xFFE9A8FFu32 || d.2.rgba0 == 0x46505AFFu32) && d.1.w == 6.0f32 { out.push("${(d.1.x + 3.0f32).to_i32() - cx},${(d.1.y + 2.0f32).to_i32() - cy}") } }
+        out
+    })
+}
+
+test "a webcast names the stage it shows and draws its engines, the burning ones bright" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let catalog = ic_space.Catalog.new(space_table, { _item => 0 }, { item => item.clone() })
+    let heron = st_flight(catalog, .Orbit, .Heron)
+    let anvil = st_flight(catalog, .Ascent, .Anvil)
+    let home = st_flight(catalog, .Return, .Argosy)
+    let upper = (heron.tick_of(catalog, "upper_ignition") ?? 0.0) + 5.0
+    let landing = (heron.tick_of(catalog, "landing_burn") ?? 0.0) + 10.0
+    provide { marrow.SimHost(sim) } {
+        std.test.assert_eq("a whole Heron before ignition", st_cast_says(sim, heron, .Some(.Pad), -40.0), " 0 9")
+        std.test.assert_eq("a whole Heron", st_cast_says(sim, heron, .Some(.Pad), 60.0), " 9 0")
+        assert st_engines(sim) == ["0,0", "11,0", "8,8", "0,11", "-8,8", "-11,0", "-8,-8", "0,-11", "8,-8"]
+        std.test.assert_eq("its booster lands", st_cast_says(sim, heron, .Some(.Booster), landing), "BOOSTER 1 8")
+        std.test.assert_eq("its upper stage", st_cast_says(sim, heron, .Some(.Chase), upper), " 1 0")
+        std.test.assert_eq("a whole Anvil", st_cast_says(sim, anvil, .Some(.Pad), 500.0), " 33 0")
+        std.test.assert_eq("the Anvil lands", st_cast_says(sim, anvil, .Some(.Booster), 2400.0), "BOOSTER 13 20")
+        std.test.assert_eq("its ship flies on", st_cast_says(sim, anvil, .Some(.Chase), 2400.0), "SHIP 6 0")
+        std.test.assert_eq("the ship comes home", st_cast_says(sim, home, .None, 1800.0), "SHIP 3 3")
+        // Three in the middle, and the three around them turned by half a step.
+        let six = st_engines(sim)
+        assert six.len() == 6 && six[0] == "4,0" && six[1] == "-2,3" && six[2] == "-2,-3" && six[4] == "-11,0"
+        // By itself the picture goes to and fro between both halves, and says which one it is.
+        assert heron.shot(catalog, upper).split && heron.shot(catalog, upper + 160.0).split
+        assert st_cast_says(sim, heron, .None, upper).starts_with("UPPER STAGE ") && st_cast_says(sim, heron, .None, upper + 160.0).starts_with("BOOSTER ")
+        heron.seen.engine = 3
+        std.test.assert_eq("one engine out", st_cast_says(sim, heron, .Some(.Pad), 60.0), " 8 1")
+    }
+}
+
+/// What the page says that a click on a telescope opens.
+fn st_telescope(mut g: Game, dim: i32, x: i32, y: i32, z: i32) -> Vec<str> needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let _ = g.use_block(ic_host.Event { dim: dim, ..st_block(1, "space_telescope", x, y, z) })
+    let page = gt_seen(g, 1)
+    assert page.title == "Space telescope"
+    let lines: Vec<str> = []
+    for w in page.widgets { if w is .Text { text, .. } { lines.push(text.clone()) } }
+    lines
+}
+
+test "a telescope needs a clear night on Earth and none on the Moon, and counts flights and bases" {
+    let sim = st_moon_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        st_run(sim, mut g, 30)
+        let info = marrow.WorldRead.world_info(0) ?? marrow.world_info_empty()
+        info.day_time = 3 * DAY + 6000
+        info.rain = 1.0
+        marrow.sim_set_world_info(sim, 0, info)
+        ic_host.set_block(0, 3, 80, 2, ic_host.state_like("minecraft:stone") ?? 0)
+        assert st_telescope(mut g, 0, 3, 65, 2) == ["It needs open sky above it."]
+        ic_host.set_block(0, 3, 80, 2, 0)
+        assert st_telescope(mut g, 0, 3, 65, 2) == ["Cloud. Wait for the weather to clear."]
+        info.rain = 0.0
+        marrow.sim_set_world_info(sim, 0, info)
+        assert st_telescope(mut g, 0, 3, 65, 2) == ["Too bright. Look again after dark."]
+        info.day_time = 3 * DAY + 18000
+        marrow.sim_set_world_info(sim, 0, info)
+        let night = st_telescope(mut g, 0, 3, 65, 2)
+        assert night.len() == 4 && night[0] == "The moon is waning crescent." && night[1] == "No rockets in flight tonight." && night[2] == "No lights on the moon yet." && night[3] == "A spiral galaxy, two arms resolved."
+        // The next night it finds something else.
+        info.day_time += DAY
+        marrow.sim_set_world_info(sim, 0, info)
+        assert st_telescope(mut g, 0, 3, 65, 2)[3] == "A star nursery glowing pink and teal."
+        let hop = st_flight(g.cosmos.catalog, .Hop, .Cricket)
+        g.cosmos.space.flights.push(hop)
+        g.cosmos.space.bases.push(ic_space.Base { owner: "p:1", ground: .Some(65), kits: [] })
+        info.day_time = 6000
+        info.rain = 1.0
+        marrow.sim_set_world_info(sim, 0, info)
+        assert ic_host.teleport(1, ST_MOON, 100_000.5, 65.0, 100_000.5)
+        let far = st_telescope(mut g, ST_MOON, 100_002, 65, 100_000)
+        assert far.len() == 4 && far[0] == "Home hangs fixed in the black sky." && far[1] == "1 rocket flight(s) being tracked." && far[2] == "1 lit base(s) on the moon." && far[3] == "A blue-green disc, very faint and very far."
+    }
+}
+
+test "the Argosy opens its slot in orbit, lets eight satellites out one by one and shuts it" {
+    let catalog = ic_space.Catalog.new(space_table, { _item => 0 }, { item => item.clone() })
+    let flight = ic_space.Flight { id: 5, owner: "p:1", plan: .Ascent, start: 0, mount: ic_space.Pos { x: 0, y: 64, z: 0 }, pad: ic_space.Pos { x: 40, y: 64, z: 0 }, launcher: 0, kind: .Anvil, rockets: [], odds: ic_space.Odds {}, fault: ic_space.Fault {} }
+    flight.prepare(catalog)
+    let .Some(at) = flight.tick_of(catalog, "deploy") else { assert false }
+    for (after, count, waiting, open) in [(-100.0f64, 1u64, 0u32, 0.0f64), (0.0, 1, 3, 0.125), (25.0, 2, 3, 0.125), (135.0, 7, 2, 0.125), (300.0, 9, 0, 0.0)] {
+        let seen = payload_props(flight, catalog, at + after)
+        std.test.assert_eq("$after ticks after", "${seen.len()} ${seen[0].1.look} ${seen[0].1.aim_pitch}", "$count $waiting $open")
+    }
+    // They drift away from the ship, the first the farthest, and unfold.
+    let last = payload_props(flight, catalog, at + 300.0)
+    assert last[1].1.aim_pitch == 0.25
+    for i in 1..8u64 { assert last[i].0 != last[i + 1].0 && ic_core.hypot(last[i].1.x - last[i + 1].1.x, last[i].1.z - last[i + 1].1.z) + std.f64.abs(last[i].1.y - last[i + 1].1.y) > 1.0 }
+    flight.capsule = true
+    assert payload_props(flight, catalog, at).is_empty()
+}
+
+test "a picture on a wall reaches the client, and goes when the screen is gone" {
+    let news: SpaceNews = .Wall { x: 10, y: 64, z: -3, quarter: 2, wide: 4, tall: 3, lines: ["NO LAUNCH"], marks: [WallMark { x: 3.5, y: 8.0, tone: 2 }] }
+    let .Some(.Wall { x, wide, lines, marks, .. }) = space_news_unpack(space_news_pack(news)) else { assert false }
+    assert x == 10 && wide == 4 && lines == ["NO LAUNCH"] && marks[0].y == 8.0
+    assert mark_colour(2, 9) == MARK_COLOURS[2] && mark_colour(2, 10) == MARK_COLOURS[1] && mark_colour(3, 10) == MARK_COLOURS[3]
+    let v = SpaceView.new()
+    v.walls.push(WallView { x: 10, y: 64, z: -3, quarter: 2, wide: 4, tall: 3, lines: [], marks: [], until: WALL_ENDS })
+    // Facing south, one reads from west to east on the front of the panel.
+    let (left, right) = (v.walls[0].spot(0.0, 0.0), v.walls[0].spot(256.0, 192.0))
+    assert left.0 == 10.0 && right.0 == 14.0 && left.1 == 67.0 && right.1 == 64.0 && left.2 > -2.8125 && left.2 < -2.8
+    for _i in 0..WALL_ENDS { v.tick() }
+    assert v.walls.is_empty()
+}
+
+test "every block that is a piece of a launch site is one in the world too" {
+    let kinds: Vec<ic_space.PieceKind> = []
+    for id in SPACE_PIECES {
+        let .Some(kind) = ic_space.piece_named(id) else { assert false }
+        assert !kinds.contains(kind) && space_block(content.id_hash(NS, id)) == id
+        kinds.push(kind)
+    }
+    assert kinds.contains(.Screen) && kinds.contains(.Arm)
+}
+
+test "the webcast says events in capitals" { assert capitals("Max-Q: greatest air pressure") == "MAX-Q: GREATEST AIR PRESSURE" && capitals("") == "" }
+
+test "a webcast from afar has land in the middle of the site and concrete under both ends" {
+    let floor = cast_floor(ic_space.Pos { x: 0, y: 64, z: 0 }, ic_space.Pos { x: 40, y: 66, z: 0 })
+    assert floor.len() == 3 && floor[0].x == 20.5 && floor[0].y < 64.0 && !floor[0].paved
+    assert floor[1].paved && floor[1].x == 0.5 && floor[2].x == 40.5 && floor[2].y > 65.9
+}
+
+fn mt_body(part: u64, model: str, look: u32) -> (u64, ic_scene.Prop) {
+    (ic_scene.prop_id(Area.Space.number(), 16 + part), ic_scene.Prop { model: ic_scene.model_key(model), look: look, x: 30.0, y: 40.0, z: 0.0 })
+}
+
+test "only rockets that burn shake the view, a small one half as hard and a big one from farther away" {
+    let stage = ic_scene.Stage.new()
+    // A rocket that stands, and the arms of a tower, whose number is their length.
+    stage.set([mt_body(8, "heron_stack", 0), mt_body(9, "tower_arms", 160)])
+    assert launch_shakes(stage, (0.0, 0.0, 0.0), 1.0).is_empty()
+    stage.set([mt_body(0, "heron_stack", 511)])
+    assert launch_shakes(stage, (0.0, 0.0, 0.0), 1.0) == [(50.0, 64.0, 0.42)]
+    stage.set([mt_body(0, "cricket", 1)])
+    assert launch_shakes(stage, (0.0, 0.0, 0.0), 1.0) == [(50.0, 64.0, 0.21)]
+    stage.set([mt_body(1, "anvil_booster", 7)])
+    assert launch_shakes(stage, (0.0, 0.0, 0.0), 1.0) == [(50.0, 64.0, 0.42), (50.0, 160.0, 0.77)]
+}
+
+const ST_CHARGER: u32 = 704
+
+test "a rover drives on its battery, crawls when it is empty, fills beside a charger and gives air" {
+    let sim = mt_sim(16)
+    defer marrow.sim_close(move sim)
+    marrow.sim_register_block_state(sim, ST_CHARGER, "indcomplex:rover_charger", true, 0, 2.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+    provide { marrow.SimHost(sim) } {
+        mt_floor(120, MT_STONE)
+        let g = Game.new()
+        let i = mt_aboard(sim, mut g.garage, mut g.scene, mut g.clock, "planetary_rover", 0.5, 64.0, 0.5)
+        let .Some(r) = ic_host.rider(1) else { assert false; return }
+        assert g.garage.m.v[i].extra.cargo.len() == 27 && g.garage.m.v[i].fuel == 12_000.0
+        assert in_rover(g, r.key) && !in_rover(g, r.key + 1)
+        // It stands: nothing is used.
+        for _t in 0..40 { mt_run(mut g.garage, mut g.scene, mut g.clock, 1); rovers(mut g) }
+        assert g.garage.m.v[i].fuel == 12_000.0
+        mt_keys(sim, 1, 0, false)
+        for _t in 0..60 { mt_run(mut g.garage, mut g.scene, mut g.clock, 1); rovers(mut g) }
+        let speed = ic_core.hypot(g.garage.m.v[i].vx, g.garage.m.v[i].vz)
+        assert speed > 0.2 && g.garage.m.v[i].fuel < 11_970.0 && g.garage.m.v[i].fuel >= 11_940.0
+        g.garage.m.v[i].fuel = 0.0
+        for _t in 0..40 { mt_run(mut g.garage, mut g.scene, mut g.clock, 1); rovers(mut g) }
+        let slow = ic_core.hypot(g.garage.m.v[i].vx, g.garage.m.v[i].vz)
+        assert slow > 0.01 && slow <= 0.0601 && g.garage.m.v[i].fuel == 0.0
+        // Eight blocks to the side is near enough. A fortieth every second, less what the wheels use.
+        mt_keys(sim, 0, 0, false)
+        let (x, z) = (cell(g.garage.m.v[i].x).to_i32(), cell(g.garage.m.v[i].z).to_i32())
+        ic_host.set_block(0, x + 9, 64, z, ST_CHARGER)
+        for _t in 0..20 { mt_run(mut g.garage, mut g.scene, mut g.clock, 1); rovers(mut g) }
+        assert g.garage.m.v[i].fuel == 0.0
+        ic_host.set_block(0, x + 8, 64, z, ST_CHARGER)
+        for _t in 0..40 { mt_run(mut g.garage, mut g.scene, mut g.clock, 1); rovers(mut g) }
+        assert g.garage.m.v[i].fuel > 560.0 && g.garage.m.v[i].fuel <= 600.0 && g.garage.m.v[i].speed_cap == 1.0
+        // Only whoever set it down takes it along.
+        g.garage.m.v[i].extra.passengers = []
+        assert !in_rover(g, r.key)
+        g.garage.m.v[i].extra.owner = r.key + 1
+        g.garage.pack_up(mut g.scene, i, r)
+        assert g.garage.m.len() == 1
+        g.garage.m.v[i].extra.owner = r.key
+        g.garage.pack_up(mut g.scene, i, r)
+        assert g.garage.m.len() == 0
+    }
+}
+
+test "who comes home without a flight lands at the world's spawn, and who has no bed on the Earth too" {
+    let sim = st_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        g.realty.open = false
+        g.realty.map.spawn = (-300, -40, 72)
+        take_there(mut g, 1, .Home(ic_space.NOWHERE))
+        g.realty.open = true
+        take_there(mut g, 1, .Home(ic_space.NOWHERE))
+        assert g.cosmos.commands.len() == 2
+        assert g.cosmos.commands[0].contains("spreadplayers 0 0 0 8 ") && g.cosmos.commands[1].contains("spreadplayers -300 -40 0 8 ")
+        // The world's spawn goes before both. A bed in the Nether is none, and without a flight no bed counts.
+        marrow.sim_set_world_spawn(sim, marrow.WorldSpawn { dim: 0, x: -70, y: 70, z: 90, yaw: 0.0, pitch: 0.0 })
+        take_there(mut g, 1, .Bed)
+        st_bed(sim, -1)
+        take_there(mut g, 1, .Bed)
+        st_bed(sim, 0)
+        take_there(mut g, 1, .Home(ic_space.NOWHERE))
+        assert g.cosmos.commands.len() == 5
+        for i in 2..5u64 { assert g.cosmos.commands[i].contains("spreadplayers -70 90 0 8 ") }
+        take_there(mut g, 1, .Bed)
+        assert g.cosmos.commands.len() == 5
+        // Once the ground there is loaded they stand beside the bed, not on it and not over the lava.
+        marrow.sim_register_block_state(sim, 910, "minecraft:stone", true, marrow.BLOCK_FULL_CUBE, 1.5, [0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0])
+        marrow.sim_register_block_state(sim, 911, "minecraft:red_bed", true, 0, 0.2, [0.0f32, 0.0, 0.0, 1.0, 0.5625, 1.0])
+        marrow.sim_register_block_state(sim, 912, "minecraft:lava", true, marrow.BLOCK_FLUID_ANY, 100.0, [])
+        marrow.sim_set_chunk_loaded(sim, 0, -2, -2, true)
+        for x in -23..-16i32 { for z in -24..-17i32 { ic_host.set_block(0, x, 63, z, 910) } }
+        ic_host.set_block(0, -20, 64, -21, 911)
+        ic_host.set_block(0, -21, 63, -22, 912)
+        settle_arrivals(mut g)
+        assert ic_host.server_player_pose(1) is .Some(beside) && beside.1 == -20.5 && beside.2 == 64.0 && beside.3 == -20.5 && g.cosmos.arrivals.is_empty()
+        // Whoever left from where lava is now comes down next to it.
+        take_there(mut g, 1, .Home(spot(-21, 64, -22)))
+        assert ic_host.server_player_pose(1) is .Some(dry) && dry.1 == -21.5 && dry.2 == 64.0 && dry.3 == -22.5
+        // A bed that is gone is none.
+        ic_host.set_block(0, -20, 64, -21, 0)
+        take_there(mut g, 1, .Bed)
+        assert g.cosmos.commands.len() == 6
+    }
+}

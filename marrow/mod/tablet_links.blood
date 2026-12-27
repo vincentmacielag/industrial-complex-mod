@@ -1,0 +1,195 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The Task Tablet in the hand: a click picks a robot or an arm, clicks on blocks then link it, and dotted lines show its links.
+
+pub const CH_LINKS: str = "indcomplex:links"
+/// The line on the tablet says what it holds, and is where that is kept.
+const LINKED: str = "Linked: "
+const ARM_NAME: str = "Robot arm "
+const LINK_TICKS: u64 = 8
+const LINK_LONGEST: f64 = 40.0
+const DOT_GAP: f64 = 0.7
+/// Pickup, drop-off, machine and dock.
+const LINK_COLORS: [u32; 4] = [0x33FF4CFF, 0x4D99FFFF, 0xFF991AFF, 0xFFF233FF]
+const TABLET_HINT: str = "Click a robot or robot arm to select it. Hold the Tablet to see its links as coloured lines."
+
+@derive(Copy)
+enum Picked { Nothing, Bot(u32), Arm(ic_work.Pos) }
+
+@derive(Copy, Eq, bind.Pack)
+pub struct LinkEnd { pub x: f64, pub y: f64, pub z: f64, pub kind: u8 }
+
+/// Lines from the first of `ends` to all others.
+@derive(Eq, bind.Pack)
+pub struct LinkLines { pub ends: Vec<LinkEnd> }
+
+// ---- the server's half ----
+
+fn is_task_tablet(g: Game, bits: u64) -> bool { bits == g.work.t.items.hashes[g.work.t.item("task_tablet").to_u64()] }
+
+/// The tablet in a hand and where it is.
+fn tablet_held(g: Game, player: u32) -> Option<(u16, ic_host.StackInfo)> needs { marrow.WorldRead } {
+    for slot in [ic_host.selected_slot(player), OFF_HAND] {
+        let st = ic_host.player_stack_get(player, slot)
+        if st.count > 0 && is_task_tablet(g, st.bits) { return .Some((slot, st)) }
+    }
+    .None
+}
+
+fn picked_by(g: Game, player: u32) -> Picked needs { marrow.WorldRead } {
+    let .Some((_slot, st)) = tablet_held(g, player) else { return .Nothing }
+    for line in ic_host.stack_about(st.meta) {
+        if !line.starts_with(LINKED) { continue }
+        let name = line.replace(LINKED, "")
+        if name.starts_with(ARM_NAME) {
+            let at: Vec<i64> = []
+            for n in name.replace(ARM_NAME, "").split(" ") { at.push(std.num.parse_i64(n) ?? 0) }
+            return if at.len() == 3 { .Arm(ic_work.Pos.new(at[0], at[1], at[2])) } else { .Nothing }
+        }
+        let parts = name.split("#")
+        return .Bot((std.num.parse_u64(parts[parts.len() - 1]) ?? 0).to_u32())
+    }
+    .Nothing
+}
+
+fn tablet_picks(g: Game, player: u32, name: str) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if tablet_held(g, player) is .Some((slot, st)) { let _ = ic_host.set_item_about(player, slot, st, if name == "" { "" } else { "$LINKED$name" }) }
+}
+
+/// A click on a robot with the tablet in the hand.
+fn tablet_picks_bot(g: Game, player: u32, id: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.work.bot_at(id) else { return }
+    if g.work.same_side(g.trade.accounts.lookup(player) ?? 0, g.work.bots[i].owner) { tablet_picks(g, player, "${g.work.t.robots[g.work.bots[i].def.to_u64()].display} #$id") }
+}
+
+/// A click on a block with the tablet, which never opens the block itself. Sneaking means where things are taken from.
+fn tablet_on_block(mut g: Game, ev: ic_host.Event) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let (player, from) = (ev.player_id, ev.flags & ic_host.FLAG_SNEAK != 0)
+    let key = g.trade.account(player)
+    let at = ic_work.Pos.new(ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    let cell = g.work.cell_at(ev.dim, at)
+    if !g.work.may_use(key, ev.dim, at) {
+        let _ = ic_host.hint(player, "This is not yours to use here.")
+        return
+    }
+    if cell is .Some(c) && c.role == .Arm {
+        tablet_picks(g, player, "$ARM_NAME${at.x} ${at.y} ${at.z}")
+        let _ = ic_host.hint(player, "Arm selected. Shift-click = source, click = target.")
+        return
+    }
+    let said = match picked_by(g, player) {
+        .Nothing => TABLET_HINT.clone(),
+        .Arm(p) => {
+            let arm = g.work.cell_at(ev.dim, p)
+            if arm is .Some(c) && c.role == .Arm {
+                arm_looks(mut g, c.idx)
+                let why = g.work.arm_link(c.idx, at, from)
+                arm_looked(mut g)
+                why
+            } else {
+                tablet_picks(g, player, "")
+                "That arm is gone."
+            }
+        },
+        .Bot(id) => {
+            let bot = g.work.bot_at(id)
+            if bot is .Some(i) && !g.work.bots[i].packed && g.work.bots[i].dim == ev.dim {
+                g.work.bot_link(i, key, at, from, ic_host.chest_at(ev.dim, ev.x, ev.y, ev.z) is .Some(_))
+            } else {
+                tablet_picks(g, player, "")
+                "That robot is gone."
+            }
+        },
+    }
+    let _ = ic_host.hint(player, said)
+}
+
+/// The tablet used in the air: on a robot, else it opens the one it holds; sneaking lets go of that.
+fn tablet_in_air(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let player = ev.player_id
+    if bot_in_sight(g, player) is .Some(id) {
+        tablet_picks_bot(g, player, id)
+        return g.open(player, bot_view(id))
+    }
+    if ev.flags & ic_host.FLAG_SNEAK != 0 {
+        tablet_picks(g, player, "")
+        return ic_host.hint(player, "Tablet cleared.")
+    }
+    if picked_by(g, player) is .Bot(id) {
+        if g.work.bot_at(id) is .Some(i) && !g.work.bots[i].packed { return g.open(player, bot_view(id)) }
+        return ic_host.hint(player, "That robot is gone.")
+    }
+    let _ = ic_host.hint(player, TABLET_HINT)
+    g.open(player, View { area: .Work, kind: APP_SHOP, anchored: false })
+}
+
+fn link_end(p: ic_work.Pos, up: f64, kind: u8) -> LinkEnd { LinkEnd { x: p.x.to_f64() + 0.5, y: p.y.to_f64() + 0.5 + up, z: p.z.to_f64() + 0.5, kind: kind } }
+
+/// The links of what a player's tablet holds; empty for nothing to draw.
+fn links_of(g: Game, player: u32, dim: i32) -> LinkLines needs { marrow.WorldRead } {
+    let ends: Vec<LinkEnd> = []
+    let links: Vec<(Option<ic_work.Pos>, u8)> = []
+    match picked_by(g, player) {
+        .Nothing => {},
+        .Arm(p) => {
+            if g.work.cell_at(dim, p) is .Some(c) && c.role == .Arm {
+                ends.push(link_end(p, 0.6, 0))
+                links.push((g.work.arms[c.idx].src, 0u8))
+                links.push((g.work.arms[c.idx].tgt, 1u8))
+            }
+        },
+        .Bot(id) => {
+            if g.work.bot_at(id) is .Some(i) && !g.work.bots[i].packed && g.work.bots[i].dim == dim {
+                let b = g.work.bots[i].clone()
+                ends.push(LinkEnd { x: b.x, y: b.y + 0.9, z: b.z, kind: 0 })
+                links.push((b.a, 0u8))
+                links.push((b.b, 1u8))
+                links.push((b.dock, 3u8))
+                for m in b.machines { links.push((.Some(m), 2u8)) }
+            }
+        },
+    }
+    for (at, kind) in links { if at is .Some(p) { ends.push(link_end(p, 0.0, kind)) } }
+    LinkLines { ends: ends }
+}
+
+fn show_links(g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.Net } {
+    if g.clock % LINK_TICKS != 0 { return }
+    for i in 0..crowd.count {
+        let lines = links_of(g, crowd.ids[i], crowd.dims[i])
+        if lines.ends.len() < 2 { continue }
+        let out = std.buf.new<u8>()
+        lines.pack(mut out)
+        let _ = ic_host.send_player(crowd.ids[i], ic_host.channel_hash(CH_LINKS), out.view_of())
+    }
+}
+
+// ---- the client's half ----
+
+pub fn links_unpack(raw: [u8]) -> Option<LinkLines> {
+    try {
+        let r = bind.reader(raw)?
+        let l: LinkLines = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(l)
+    } catch { _ => .None }
+}
+
+/// The dots of one line: every 0.7 blocks, and four round its end. None on a line that is very short or long.
+fn link_dots(a: LinkEnd, b: LinkEnd) -> Vec<[f64; 3]> {
+    let out: Vec<[f64; 3]> = []
+    let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z)
+    let far = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if far < 0.8 || far > LINK_LONGEST { return out }
+    let n = std.num.min(40, (far / DOT_GAP).to_i64())
+    for i in 1..n + 1 {
+        let f = i.to_f64() / (n + 1).to_f64()
+        out.push([a.x + dx * f, a.y + dy * f, a.z + dz * f])
+    }
+    for (x, z) in [(0.2f64, 0.0f64), (-0.2, 0.0), (0.0, 0.2), (0.0, -0.2)] { out.push([b.x + x, b.y + 0.7, b.z + z]) }
+    out
+}
+
+fn links_draw(l: LinkLines) needs { marrow.Gpu } {
+    for i in 1..l.ends.len() { for at in link_dots(l.ends[0], l.ends[i]) { ic_host.my_dust(at, LINK_COLORS[std.num.min(l.ends[i].kind, 3).to_u64()]) } }
+}

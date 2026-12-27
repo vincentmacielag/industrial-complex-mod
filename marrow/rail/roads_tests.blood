@@ -1,0 +1,179 @@
+namespace ic_rail
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The road map of the nations world beside the original's own (tools\\dump\\RoadsOracle.java).
+
+fn real_f32(t: ic_core.Table, r: u64, name: str) -> f32 { std.f32.from_bits((whole(t, r, name) & 0xFFFF_FFFF).to_u32()) }
+
+fn nations_roads() -> Roads needs { std.sys.Fs } {
+    let r = Roads.new()
+    let raw = std.sys.Fs.read("ic/data/rail/roads.bin") ?? (std.sys.Fs.read("../../../ic/data/rail/roads.bin") ?? [])
+    if (try read_packed<Vec<Road>>(move raw)) is .Ok(saved) { r.load(saved) }
+    assert r.roads.len() == 567
+    r
+}
+
+/// A way as one number, as the oracle wrote it.
+fn mark(p: Path) -> f64 {
+    let m = 0.0f64
+    for i in 0..p.len() {
+        let n = (i + 1).to_f64()
+        m += p.x[i] * n + p.y[i] * 3.0 * n + p.z[i] * 7.0 * n
+    }
+    m
+}
+
+test "oracle: where roads meet, and the nearest road" {
+    provide { std.sys.SystemFs } {
+        let r = nations_roads()
+        assert r.metres() == 230663.0
+        let t = oracle("roads_links")
+        let n: u64 = 0
+        for road in 0..r.roads.len() { n += r.links(road) }
+        assert n == t.len()
+        for i in 0..t.len() {
+            let l = r.roads[whole(t, i, "road").to_u64()].links[whole(t, i, "nr").to_u64()]
+            assert l.other.to_i64() == whole(t, i, "other")
+            same(l.d, real(t, i, "d"), "d", i)
+            same(l.other_d, real(t, i, "other_d"), "other_d", i)
+            same(l.gap, real(t, i, "gap"), "gap", i)
+        }
+        let near = oracle("roads_near")
+        for i in 0..near.len() {
+            let h = r.nearest(real(near, i, "x"), real(near, i, "z"), real(near, i, "far"))
+            let road = whole(near, i, "road")
+            if h is .Some(h) {
+                assert h.road.to_i64() == road
+                same(h.d, real(near, i, "d"), "d", i)
+                same(h.dist, real(near, i, "dist"), "dist", i)
+                same(h.y, real(near, i, "y"), "y", i)
+            } else { assert road == -1 }
+        }
+        let on = oracle("roads_ahead")
+        for i in 0..on.len() {
+            let to = r.ahead(real(on, i, "x"), real(on, i, "z"), real_f32(on, i, "yaw"), 80.0)
+            if to is .Some(b) { assert whole(on, i, "found") == 1 && b == (whole(on, i, "bx"), whole(on, i, "by"), whole(on, i, "bz")) } else { assert whole(on, i, "found") == 0 }
+        }
+    }
+}
+
+test "oracle: ways at random and the shortest way between two places" {
+    provide { std.sys.SystemFs } {
+        let r = nations_roads()
+        let t = oracle("roads_ways")
+        for i in 0..t.len() {
+            let rng = ic_core.Rng.new(whole(t, i, "seed"))
+            let w = r.wander(whole(t, i, "road").to_u64(), real(t, i, "d"), whole(t, i, "up") == 1, 450.0, mut rng)
+            same_int(w.len().to_i64(), whole(t, i, "points"), "points", i)
+            same(w.length(), real(t, i, "length"), "length", i)
+            same(mark(w), real(t, i, "mark"), "mark", i)
+            assert rng.next_int(1000000).to_i64() == whole(t, i, "after")
+        }
+        let s = oracle("roads_routes")
+        let found: u64 = 0
+        for i in 0..s.len() {
+            if r.route(real(s, i, "x1"), real(s, i, "z1"), real(s, i, "x2"), real(s, i, "z2"), 120.0) is .Some(w) {
+                assert whole(s, i, "found") == 1
+                same_int(w.len().to_i64(), whole(s, i, "points"), "points", i)
+                same(w.length(), real(s, i, "length"), "length", i)
+                same(mark(w), real(s, i, "mark"), "mark", i)
+                found += 1
+            } else { assert whole(s, i, "found") == 0 }
+        }
+        assert found > 60
+    }
+}
+
+test "oracle: cars drive on by themselves, are held up, flee and turn round" {
+    provide { std.sys.SystemFs } {
+        let r = nations_roads()
+        let t = oracle("roads_cars")
+        let row: u64 = 0
+        while row < t.len() {
+            let kind = whole(t, row, "kind")
+            let first = ic_core.Rng.new(100 + kind)
+            let way = r.wander(whole(t, row, "road").to_u64(), real(t, row, "d"), whole(t, row, "up") == 1, 450.0, mut first)
+            let c = Car.new(r, 1, kind.to_u8(), 0, move way, real(t, row, "own"))
+            let rng = ic_core.Rng.new(500 + kind)
+            for tick in 0..2400i64 {
+                if row >= t.len() || whole(t, row, "kind") != kind { break }
+                let held = tick >= 600 && tick < 1200 && kind % 2 == 0
+                c.v.gap = if held { std.f64.max(1.0, 40.0 - (tick - 600).to_f64() * 0.5) } else { 999.0 }
+                c.v.gap_is_living = held
+                if c.v.horn_cd > 0 { c.v.horn_cd -= 1 }
+                c.v.flee_ticks = if tick >= 1500 && tick < 1700 { 5 } else { 0 }
+                let news = c.drive(mut r, mut rng)
+                if whole(t, row, "tick") != tick { continue }
+                assert (news == .Gone) == (whole(t, row, "gone") == 1)
+                if news != .Gone {
+                    same(c.v.s, real(t, row, "s"), "s", row)
+                    same(c.v.speed, real(t, row, "speed"), "speed", row)
+                    same(c.v.x, real(t, row, "x"), "x", row)
+                    same(c.v.y, real(t, row, "y"), "y", row)
+                    same(c.v.z, real(t, row, "z"), "z", row)
+                    assert std.f32.to_bits(c.v.yaw) == std.f32.to_bits(real_f32(t, row, "yaw"))
+                    assert c.v.blocked.to_i64() == whole(t, row, "blocked")
+                }
+                row += 1
+            }
+        }
+    }
+}
+
+test "oracle: convoys that players see and that nobody sees" {
+    provide { std.sys.SystemFs } {
+        let r = nations_roads()
+        let t = oracle("roads_convoys")
+        let k = Column { c: Convoy.new(1, "ostrand", "", "", "", true), way: Path.new() }
+        for i in 0..t.len() {
+            if whole(t, i, "tick") == 0 {
+                k = Column { c: Convoy.new(1, "ostrand", "", "", "", true), way: Path.new() }
+                r.along(mut k.way, whole(t, i, "road").to_u64(), 0.0, r.roads[whole(t, i, "road").to_u64()].path.length())
+                k.c.s = 4.0
+            }
+            k.c.gap = real(t, i, "gap")
+            let _ = k.drive(r.mth, 0, whole(t, i, "ticks"))
+            same(k.c.s, real(t, i, "s"), "s", i)
+            same(k.c.speed, real(t, i, "speed"), "speed", i)
+        }
+    }
+}
+
+test "recorded roads, war and peace, and what a save keeps" {
+    let r = Roads.new()
+    let main: Vec<(f64, f64, f64, u8)> = [(0.5, 64.0, 0.5, 0), (100.5, 64.0, 0.5, 0)]
+    let side: Vec<(f64, f64, f64, u8)> = [(50.5, 65.0, 60.5, 0), (50.5, 65.0, 10.5, 0)]
+    assert r.add(HIGHWAY, "ostrand", "main", 3.0, main) == .Some(0) && r.add(STREET, "ostrand", "side", 3.0, side) == .Some(1)
+    // laid twice it is still one road
+    assert r.add(HIGHWAY, "ostrand", "main", 3.0, main) == .Some(0) && r.roads.len() == 2 && r.roads[0].path.len() == 18
+    assert r.links(0) == 1 && r.roads[0].links[0].d == 50.0 && r.roads[0].links[0].gap == 10.0
+    assert r.route(0.0, 0.0, 50.0, 60.0, 20.0) is .Some(w) && std.f64.abs(w.length() - 110.0) < 0.6
+    let rng = ic_core.Rng.new(3)
+    let f = Fronts.new()
+    assert !f.tick(1000, "a/b/9", "a", "b", mut rng) && f.next_convoy >= 2800 && f.next_convoy < 4600
+    assert f.tick(5000, "a/b/9", "a", "b", mut rng) && f.supply.supply_of("a") < 0.99 && f.supply.supply_of("c") == 1.0 && !f.tick(5200, "a/b/9", "a", "b", mut rng)
+    let k = Column.new(f.next_id, "a", "b", "Aton", "Bridge", r.route(0.0, 0.0, 50.0, 60.0, 20.0) ?? Path.new(), false, mut rng)
+    assert k.c.trucks() >= 2 && k.c.kind[0] == 7 && k.c.units() == k.c.trucks() + 1 && k.place(1) == k.c.s - 13.0
+    f.columns.push(move k)
+    let q = Roads.new()
+    q.load(read_packed(packed(r.roads))?)
+    assert packed(q.roads) == packed(r.roads)
+    let back: Fronts = read_packed(packed(f))?
+    back.wakes()?
+    assert packed(back) == packed(f) && back.columns[0].way.x == f.columns[0].way.x && back.columns[0].c.hp == f.columns[0].c.hp
+    // a vehicle without its health is refused
+    let _ = back.columns[0].c.hp.pop()?
+    assert (try back.wakes()) is .Err(_)
+    // Peace brings it back.
+    assert !f.tick(200000, "", "", "", mut rng) && f.supply.supply_of("a") == 1.0 && f.war == ""
+}
+
+test "roads laid in a world lie on top of the map that comes with it, and only they are saved" {
+    let (map, own) = (Roads.new(), Roads.new())
+    assert map.add(HIGHWAY, "ostrand", "main", 3.0, [(0.5, 64.0, 0.5, 0u8), (100.5, 64.0, 0.5, 0u8)]) == .Some(0)
+    assert own.add(STREET, "", "plot road 7", 9.0, [(50.5, 65.0, 60.5, 0u8), (50.5, 65.0, 10.5, 0u8)]) == .Some(0)
+    let all = Roads.with_own(Roads.of_map(packed(map.roads))?, own)
+    assert all.brought == 1 && all.roads.len() == 2 && all.links(0) == 1 && all.links(1) == 1
+    let saved = ic_core.SaveWriter.new(SAVE_VERSION).finish()
+    all.save(mut saved.items, all.brought)
+    assert saved == packed(own.roads)
+}

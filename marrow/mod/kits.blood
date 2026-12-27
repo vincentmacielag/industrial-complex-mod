@@ -1,0 +1,159 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Kits in the world: is the ground good enough, may the player build there, and the crew at work, a little each tick.
+
+const LOOK_UP: i64 = 24
+const LOOK_DOWN: i64 = 8
+const MAX_STEEP: i64 = 3
+const COLUMNS_A_TICK: u64 = 4
+const GIVE_UP: u64 = 2400
+
+/// Looks at every column of the yard; why nothing can be built there, or "".
+fn look_at_ground(mut y: ic_work.Yard, mut known: ic_build.Sense, t: ic_work.Tables) -> str needs { marrow.Data, marrow.WorldRead } {
+    let (wide, deep, _high) = t.kit_size(y.kit)
+    let (water, built, steep) = (0u64, 0u64, 0u64)
+    let (low, top) = (i64.MAX, i64.MIN)
+    for u in 0..wide {
+        for v in 0..deep {
+            let p = y.pos(u, v, 0)
+            if !ic_host.is_loaded(y.dim, p.x.to_i32(), p.z.to_i32()) { return "part of the site isn't loaded yet: stand closer and try again" }
+            let h = p.y + LOOK_UP
+            // Through flowers and whatever else stops nobody, as the original does.
+            while h > p.y - LOOK_DOWN && (ic_host.is_open(y.dim, p.x.to_i32(), h.to_i32(), p.z.to_i32()) || ic_host.block_name(y.dim, p.x.to_i32(), h.to_i32(), p.z.to_i32()).contains("_leaves")) { h -= 1 }
+            if ic_host.block_name(y.dim, p.x.to_i32(), h.to_i32(), p.z.to_i32()).starts_with("minecraft:water") { water += 1 }
+            else if !grew_there(mut known, ic_host.get_block(y.dim, p.x.to_i32(), h.to_i32(), p.z.to_i32())) || !grew_there(mut known, ic_host.get_block(y.dim, p.x.to_i32(), h.to_i32() - 1, p.z.to_i32())) { built += 1 }
+            if h > p.y + MAX_STEEP || h < p.y - MAX_STEEP { steep += 1 }
+            low = std.num.min(low, h)
+            top = std.num.max(top, h)
+            y.tops.push(h)
+        }
+    }
+    if water > 0 { "there is water on the site (${water} wet columns): pick dry land" }
+    else if built > 0 { "the site is blocked by buildings or roads (${built} columns): pick open ground ${wide} x ${deep} blocks" }
+    else if steep > 0 { "the ground is too steep or uneven (varies ${top - low} blocks, max ${MAX_STEEP} from where you clicked): pick flatter ground" }
+    else { "" }
+}
+
+fn may_build_yard(g: Game, y: ic_work.Yard) -> bool needs { marrow.WorldRead } {
+    if !g.realty.asked || y.dim != 0 { return true }
+    let (wide, deep, _high) = g.work.t.kit_size(y.kit)
+    let who = who_is(g, y.player, y.key)
+    for u in 0..wide {
+        for v in 0..deep {
+            if (u % 2 != 0 || v % 2 != 0) && u != wide - 1 && v != deep - 1 { continue }
+            let p = y.pos(u, v, 1)
+            if g.realty.land.refuses(who, p.x, p.z).len() > 0 { return false }
+        }
+    }
+    true
+}
+
+/// A click on the ground with a kit in the hand; false when it is none.
+fn kit_click(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let slot = ic_host.selected_slot(ev.player_id)
+    let held = stack_of(g, ic_host.player_stack_get(ev.player_id, slot))
+    if held.is_empty() { return false }
+    let kit = match g.work.t.kit_of(held.id) { .Some(k) => k, .None => return false }
+    let key = g.trade.account(ev.player_id)
+    if key == 0 { return true }
+    if ev.face != 1 {
+        let _ = ic_host.tell(ev.player_id, "Click the top of the ground where the yard should start.")
+        return true
+    }
+    let title = g.work.t.kit_title(kit)
+    let y = ic_work.Yard.new(g.work.t, kit, place_in(ev), face_of(ev.player_id), ev.dim, ev.player_id, key)
+    let why = look_at_ground(mut y, mut g.campus.sense, g.work.t)
+    if why.len() == 0 && !may_build_yard(g, y) { why = "this isn't your land: part of the site is on someone else's property or protected ground" }
+    let near = (ev.x.to_i64(), ev.z.to_i64())
+    if why.len() == 0 { why = g.work.yard_oil(mut y, { t, x, z => biome_worth(t, x, z, near) }) }
+    if why.len() > 0 {
+        let _ = ic_host.tell(ev.player_id, "Can't build the ${title}: ${why}. The kit is kept.")
+        return true
+    }
+    if !take_stack(ev.player_id, slot.to_u64(), 1) { return true }
+    let (wide, deep, _high) = g.work.t.kit_size(kit)
+    let _ = ic_host.tell(ev.player_id, "Crew is building your ${title} (${wide} x ${deep})... stay nearby, about 20 seconds.")
+    g.work.yards.push(move y)
+    true
+}
+
+fn put_named(dim: i32, p: ic_work.Pos, name: str) needs { marrow.WorldRead, marrow.WorldWrite } { let _ = ic_host.set_named_block(dim, p.x.to_i32(), p.y.to_i32(), p.z.to_i32(), name) }
+
+/// Levels one column: dirt up to the ground, gravel on it, nothing over it.
+fn level_column(y: ic_work.Yard, i: u64, deep: i64, high: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let p = y.pos(i.to_i64() / deep, i.to_i64() % deep, 0)
+    for h in std.num.min(y.tops[i] + 1, p.y - 1)..p.y { put_named(y.dim, p.offset(0, h - p.y, 0), "minecraft:dirt") }
+    put_named(y.dim, p, if (p.x * 31 + p.z * 17) & 7 < 2 { "minecraft:coarse_dirt" } else { "minecraft:gravel" })
+    for h in 1..high + 1 { if ic_host.get_block(y.dim, p.x.to_i32(), (p.y + h).to_i32(), p.z.to_i32()) != 0 { put_named(y.dim, p.offset(0, h, 0), "minecraft:air") } }
+}
+
+fn put_part(mut g: Game, dim: i32, key: u64, part: ic_work.YardPart) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    for p in part.cells {
+        let .Some(kind) = part.ours else {
+            put_named(dim, p, part.block)
+            continue
+        }
+        if !place_machine(mut g, kind, p, part.face, dim) { continue }
+        g.work.belongs(dim, p, key)
+        if !part.load.is_empty() && g.work.cell_at(dim, p) is .Some(c) { g.work.set_slot(c, 0, part.load) }
+    }
+}
+
+/// The crew works on one yard at a time.
+fn kits_go(mut g: Game) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    if g.work.yards.len() == 0 { return }
+    let y = g.work.yards.remove(0) ?? return
+    let (wide, deep, high) = g.work.t.kit_size(y.kit)
+    let mid = y.pos(wide / 2, deep / 2, 0)
+    if !ic_host.is_loaded(y.dim, mid.x.to_i32(), mid.z.to_i32()) {
+        y.stall += 1
+        if y.stall <= GIVE_UP { g.work.yards.insert(0, move y) ?? return }
+        return
+    }
+    let columns = (wide * deep).to_u64()
+    if y.step < columns {
+        let end = std.num.min(y.step + COLUMNS_A_TICK, columns)
+        for i in y.step..end { level_column(y, i, deep, high) }
+        y.step = end
+    } else {
+        let rows = g.work.t.kit_plan_t.len()
+        while y.step < columns + rows {
+            y.step += 1
+            if y.part(g.work.t, y.step - 1 - columns) is .Some(part) {
+                put_part(mut g, y.dim, y.key, part)
+                break
+            }
+        }
+        if y.step >= columns + rows {
+            let _ = ic_host.tell(y.player, "Your ${g.work.t.kit_title(y.kit)} is finished${y.note(g.work.t)}.")
+            return
+        }
+    }
+    g.work.yards.insert(0, move y) ?? return
+}
+
+// ---- backpacks ----
+
+const APP_BAG: u32 = 5
+
+/// Is this backpack still on the player?
+fn has_bag(g: Game, player: u32, id: i64) -> bool needs { marrow.WorldRead } {
+    for s in 0..OWN_SLOTS {
+        let st = stack_of(g, ic_host.player_stack_get(player, s.to_u16()))
+        if st.wear.to_i64() == id && g.work.t.is_bag(st.id) { return true }
+    }
+    false
+}
+
+/// Opens the backpack in the hand; a new one gets its number now. False when it is none.
+fn bag_open(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let slot = ic_host.selected_slot(ev.player_id)
+    let held = stack_of(g, ic_host.player_stack_get(ev.player_id, slot))
+    if held.count != 1 || !g.work.t.is_bag(held.id) { return false }
+    let .Some(id) = g.work.bag(held) else { return true }
+    if id != held.wear {
+        let h = held_of(g, ic_work.Stack { wear: id, ..held })
+        if !ic_host.set_player_stack_meta(ev.player_id, slot, h.bits, h.count, h.meta) { return true }
+    }
+    g.open(ev.player_id, View { area: .Work, kind: APP_BAG, id: id.to_i64(), anchored: false })
+}

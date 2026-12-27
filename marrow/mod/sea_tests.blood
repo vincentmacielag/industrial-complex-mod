@@ -1,0 +1,217 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// A standard port on Marrow's pretend server: its origin at 0, 63, 10, open to the east.
+
+const WT_DESK: u32 = 9101
+const WT_DOCK: u32 = 9102
+const WT_PORT: ic_sea.Layout = ic_sea.Layout { origin: ic_sea.Pos { x: 0, y: 63, z: 10 }, sea: .East }
+
+fn wt_sim() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = gt_sim()
+    let whole: [f32; 6] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+    marrow.sim_register_block_state(sim, WT_DESK, "indcomplex:harbor_master[facing=east]", true, 0, 1.0, whole)
+    marrow.sim_register_block_state(sim, WT_DOCK, "indcomplex:export_dock[facing=east]", true, 0, 1.0, whole)
+    marrow.sim_register_block_state(sim, MT_WATER, "minecraft:water", true, marrow.BLOCK_FLUID_WATER, 100.0, [])
+    marrow.sim_set_chunks_loaded(sim, 0, -2, -1, 2, 2, true)
+    marrow.sim_set_chunk_loaded(sim, 0, 56, 0, true)
+    sim
+}
+
+fn wt_build() needs { marrow.WorldWrite } {
+    marrow.WorldWrite.set_block(0, -15, 64, 0, WT_DESK)
+    marrow.WorldWrite.set_block(0, 5, 64, 16, WT_DOCK)
+    marrow.WorldWrite.set_block(0, 900, 64, 0, WT_DESK)
+    marrow.WorldWrite.fill_box(0, 10, 62, 0, 30, 62, 20, MT_WATER)
+}
+
+fn wt_time(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, now: i64) {
+    marrow.sim_set_world_info(sim, 0, marrow.WorldInfo { game_time: now, day_time: now, ..marrow.world_info_empty() })
+}
+
+fn wt_event(player: u32, id: str, x: i32, z: i32) -> ic_host.Event needs { marrow.Core } {
+    ic_host.Event { player_id: player, block_hash: our(id), x: x, y: 64, z: z, ..ic_host.event() }
+}
+
+fn wt_ticks(mut g: Game, n: u64) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } { for _i in 0..n { g.tick() } }
+
+/// The first seconds of a world: the chunks that loaded are looked at, as the server's hook has it.
+fn wt_begin(mut g: Game) needs { marrow.Core, marrow.Assets, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    for _i in 0..60 {
+        g.build_map()
+        g.tick()
+    }
+}
+
+/// Whoever has no health is not in the game for the garage and all who ask it.
+fn wt_alive(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, player: u32) {
+    marrow.sim_set_player_vitals(sim, player, .Some(marrow.PlayerVitals { health: 20.0f32, max_health: 20.0f32, game_mode: 0, ..marrow.player_vitals_empty() }))
+}
+
+/// "" when the first player was told this, else the last things they were told, for the test to show.
+fn wt_unsaid(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, needle: str) -> str {
+    if gt_chat_has(sim, needle) { return "" }
+    let said: Vec<str> = []
+    for m in marrow.sim_player_messages(sim) { if m.player_id == 1 { said.push(m.text.clone()) } }
+    let from = if said.len() > 8 { said.len() - 8 } else { 0 }
+    "not said: $needle. Last: ${std.text.join(said.slice(from, said.len()), " | ")}"
+}
+
+/// An export of the first player's, loaded onto the dock at this z; the port's own is at 16.
+fn wt_export(mut g: Game, id: u64, z: i32) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let key = g.trade.account(1)
+    g.trade.market.open_order(ic_market.Contract { id: id, kind: 3, state: 1, qty: 20, min_grade: -1, item: "steel_ingot", issuer: "bluewater_shipping", budget: 900,
+        deliver_by: 2000000, winner: key, winner_name: "P", win_bid: 800 })
+    g.trade.give(1, ic_market.Gift { item: "steel_ingot", count: 20, piece: ic_market.Piece {} })
+    assert g.use_block(wt_event(1, EXPORT_DOCK, 5, z)) && tt_count(g, 1, "steel_ingot") == 0
+}
+
+/// How many props the first ship has: its hull, two cranes and the sides one can touch.
+fn wt_hull(g: Game) -> u64 {
+    let n: u64 = 0
+    for k in 0..ic_sea.CRANES.len() + 1 { if g.scene.get(ship_prop(1) + k) is .Some(_) { n += 1 } }
+    for k in 0..ic_sea.TOUCHES { if g.scene.get(touch_prop(1, k)) is .Some(_) { n += 1 } }
+    n
+}
+
+test "a container ship comes to a port that stands there, is worked by the cranes and pays exports as it leaves" {
+    let sim = wt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        wt_build()
+        gt_move(1, 0, -14.0)
+        gt_move(2, 0, 5000.0)
+        let hour = ic_sea.ship_hour(WT_PORT.origin)
+        wt_time(sim, hour - 1)
+        let g = Game.new()
+        wt_begin(mut g)
+        // The far desk has no dock beside it: no port of ours until somebody uses it.
+        assert g.waters.sea.ports.len() == 1 && g.waters.sea.ports[0].layout == .Some(WT_PORT) && g.waters.sea.visits.len() == 0
+        wt_export(mut g, 90001, 16)
+        let before = tt_money(g, 1)
+        wt_time(sim, hour)
+        wt_ticks(mut g, 45)
+        assert g.waters.sea.visits.len() == 1 && wt_hull(g) == 1 + ic_sea.TOUCHES
+        let ticks: u64 = 0
+        while g.waters.sea.visits[0].phase != .Docked && ticks < 3000 {
+            g.tick()
+            ticks += 1
+        }
+        g.tick()
+        let v = g.waters.sea.visits[0]
+        let (bx, bz) = WT_PORT.berth()
+        assert v.phase == .Docked && ic_core.hypot(v.x - bx, v.z - bz) < 0.2 && wt_hull(g) == 3 + ic_sea.TOUCHES
+        // On the water of the basin, with the draught of the ship.
+        wt_ticks(mut g, 40)
+        assert ic_move.abs_f64(g.waters.sea.visits[0].y + ic_sea.CONTAINER_SHIP.draft - 62.0 - WATER_TOP) < 0.01
+        // The world is left and opened again while it lies there.
+        let data = area_save(g, .Sea)
+        assert (try area_load(mut g, .Sea, data.clone())) is .Ok(_)
+        assert area_save(g, .Sea) == data && wt_hull(g) == 0
+        g.waters.sea.visits[0].timer = 3
+        g.tick()
+        assert wt_hull(g) == 3 + ic_sea.TOUCHES && tt_money(g, 1) == before
+        wt_ticks(mut g, 3)
+        assert g.waters.sea.visits[0].phase == .Unmoor && tt_money(g, 1) == before + 800 && wt_hull(g) == 1 + ic_sea.TOUCHES
+        // Nobody is left to watch it go.
+        gt_move(1, 0, 3000.0)
+        wt_ticks(mut g, 25)
+        assert g.waters.sea.visits.len() == 0 && wt_hull(g) == 0
+        // A dock of the player's own 64 blocks from the port's is served too, one farther off is not.
+        wt_export(mut g, 90002, 80)
+        wt_export(mut g, 90004, 81)
+        // It takes the goods along even when that dock was taken away since.
+        let docks = g.work.dock_places().len()
+        let _ = g.break_block(wt_event(1, EXPORT_DOCK, 5, 80))
+        assert g.work.dock_places().len() == docks - 1
+        wt_time(sim, 24000 + hour)
+        wt_ticks(mut g, 45)
+        // The guide pays $200 for the first contract.
+        assert g.waters.sea.visits.len() == 0 && tt_money(g, 1) == before + 1600 + 200
+        // Once a day.
+        wt_export(mut g, 90003, 16)
+        wt_ticks(mut g, 85)
+        assert tt_money(g, 1) == before + 1600 + 200
+    }
+}
+
+fn wt_hold(g: Game, item: str) -> i64 { hold_count(g.garage.m.v[0].extra.cargo, item_bits(item)) }
+
+test "freight is loaded at one port, paid at the other, and a cancel takes back only what is there" {
+    let sim = wt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        wt_build()
+        gt_move(1, 0, 899.0)
+        wt_time(sim, 100)
+        let g = Game.new()
+        wt_begin(mut g)
+        let (home, away) = (wt_event(1, HARBOR_DESK, -15, 0), wt_event(1, HARBOR_DESK, 900, 0))
+        // Using the far desk makes its port known to the first.
+        assert g.use_block(away) && g.waters.sea.ports.len() == 2
+        gt_move(1, 0, -14.0)
+        assert g.use_block(home) && gt_seen(g, 1).title == "Harbor Master - ${ic_sea.port_name(WT_PORT.origin)}"
+        let day = g.waters.sea.days.day
+        let offer = g.waters.sea.offers(0)[2]
+        assert tt_click(mut g, 1, ic_sea.DO_LOAD, 2, day, "").starts_with("Bring a cargo freighter")
+        let ship = g.garage.add(g.garage.m.t.profile_id(FREIGHTER), 0, 10.0, 60.0, 0.0, 0.0)
+        // Nothing goes onto the ship of somebody else.
+        g.garage.m.v[ship].extra.owner = 77
+        assert tt_click(mut g, 1, ic_sea.DO_LOAD, 2, day, "") == ic_sea.STRANGER && wt_hold(g, offer.item) == 0 && g.waters.sea.jobs.is_empty()
+        g.garage.m.v[ship].extra.owner = g.trade.account(1)
+        let _ = tt_click(mut g, 1, ic_sea.DO_PICK, 2, 0, "")
+        assert tt_button(gt_seen(g, 1), ic_sea.DO_LOAD) == (2, day)
+        assert tt_click(mut g, 1, ic_sea.DO_LOAD, 2, day - 1, "").starts_with("The jobs have changed")
+        assert tt_click(mut g, 1, ic_sea.DO_LOAD, 2, day, "").starts_with("Loaded ${offer.count}x")
+        assert wt_hold(g, offer.item) == offer.count && tt_click(mut g, 1, ic_sea.DO_LOAD, 2, day, "").starts_with("You already have")
+        // Given back whole: nothing to pay.
+        let money = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_sea.DO_CANCEL, 0, offer.count, "").starts_with("Freight job cancelled. ${offer.count} cargo items went back")
+        assert wt_hold(g, offer.item) == 0 && tt_money(g, 1) == money && g.waters.sea.jobs.len() == 0
+        // Taken again; most of it goes missing, which costs more than a new player has.
+        let _ = tt_click(mut g, 1, ic_sea.DO_LOAD, 2, day, "")
+        assert hold_take(mut g.garage.m.v[ship].extra.cargo, item_bits(offer.item), offer.count - 1) == offer.count - 1
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 0, 0, "")
+        let (cost, back) = tt_button(gt_seen(g, 1), ic_sea.DO_CANCEL)
+        assert cost > 0 && back == 1
+        assert tt_click(mut g, 1, ic_sea.DO_CANCEL, 0, back, "").starts_with("Cancelling takes back 1") && g.waters.sea.jobs.len() == 1
+        g.trade.market.add_personal(g.trade.account(1), cost - money - 1, "test", 0)
+        assert tt_click(mut g, 1, ic_sea.DO_CANCEL, cost, back, "").starts_with("The job stays open") && wt_hold(g, offer.item) == 1
+        g.trade.market.add_personal(g.trade.account(1), 1, "test", 0)
+        assert tt_click(mut g, 1, ic_sea.DO_CANCEL, cost, back, "").contains("You paid") && tt_money(g, 1) == 0 && wt_hold(g, offer.item) == 0
+        // Taken a third time and sailed over.
+        let _ = tt_click(mut g, 1, ic_sea.DO_LOAD, 2, day, "")
+        let data = area_save(g, .Sea)
+        assert (try area_load(mut g, .Sea, data.clone())) is .Ok(_) && g.waters.sea.jobs.len() == 1
+        assert tt_click(mut g, 1, ic_sea.DO_DELIVER, 0, 0, "").starts_with("This is not")
+        gt_move(1, 0, 899.0)
+        assert g.use_block(away) && tt_click(mut g, 1, ic_sea.DO_DELIVER, 0, 0, "").starts_with("Bring your freighter")
+        // Nor is the same cargo taken off it, though it lies nearer.
+        let other = g.garage.add(g.garage.m.t.profile_id(FREIGHTER), 0, 900.0, 60.0, 15.0, 0.0)
+        g.garage.m.v[other].extra.owner = 77
+        hold_put(mut g.garage.m.v[other].extra.cargo, item_bits(offer.item), offer.count)
+        assert tt_click(mut g, 1, ic_sea.DO_DELIVER, 0, 0, "") == ic_sea.STRANGER && g.waters.sea.jobs.len() == 1
+        g.garage.m.v[ship].x = 920.0
+        assert tt_click(mut g, 1, ic_sea.DO_DELIVER, 0, 0, "").starts_with("Cargo delivered! +${ic_core.money(offer.reward)}")
+        assert tt_money(g, 1) == offer.reward && wt_hold(g, offer.item) == 0 && g.waters.sea.jobs.len() == 0
+        assert hold_count(g.garage.m.v[other].extra.cargo, item_bits(offer.item)) == offer.count
+        // The desk goes, and its screen with it.
+        marrow.WorldWrite.set_block(0, 900, 64, 0, 0)
+        wt_ticks(mut g, 5)
+        let i = g.session(1)
+        assert g.sessions[i].view is .None
+    }
+}
+
+test "missing freight is priced from the same two prices as in the original" {
+    let t = provide { std.sys.Host } { ic_core.Table.parse(std.sys.Fs.read_text("ic/data/oracle/sea_missing.tsv") ?? (std.sys.Fs.read_text("../../../ic/data/oracle/sea_missing.tsv") ?? "")) }
+    assert t.len() == 150
+    let g = Game.new()
+    for row in 0..t.len() {
+        let item = t.text(row, 1).to_owned()
+        g.waters.sea.jobs = [ic_sea.Job { player: 7, item: item, count: t.int(row, 3), from: WT_PORT.origin, dest: WT_PORT.origin, dest_name: "", reward: 0, ship: 1 }]
+        g.trade.market.now = t.int(row, 2) * DAY
+        let pier = pier_of(mut g, 7, [])
+        assert pier.shop == t.int(row, 5)
+        assert std.f64.max(pier.list, 1.0) == t.num(row, 4)
+    }
+}

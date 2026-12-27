@@ -1,0 +1,389 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Roller coasters: players lay the track and set cars on it. How cars run and how track joins up are ic_rail's rules.
+
+const COASTER_BIT: u64 = 1 << 49
+/// Beside cars, the rings of loops are props too.
+const RING_BIT: u64 = 1 << 50
+/// Cars run while a player is this near, as the game's own carts do.
+const COASTER_BLOCKS: f64 = 144.0
+const RING_FAR: f64 = 128.0
+/// So much damage takes a car off the track; it wears off by one a tick.
+const COASTER_DAMAGE: f64 = 40.0
+/// Behind a train there has to be track for one more car, whichever way it winds.
+const BEHIND: i64 = 9
+const COASTER_PIECES: [str; 6] = ["coaster_track", "coaster_lift", "coaster_station", "coaster_brake", "coaster_support", "coaster_loop"]
+const NOT_YOURS: str = "This coaster belongs to someone else."
+
+/// A piece somebody laid. `facing` is a loop's, 255 for other pieces.
+@derive(Copy, bind.Pack)
+struct LaidPiece { dim: i32, x: i32, y: i32, z: i32, owner: u64, facing: u8 }
+
+/// A piece that still has to join its neighbours; `way` is where its builder looked: 0 south, 1 west, 2 north, 3 east.
+@derive(Copy)
+struct Fresh { dim: i32, x: i32, y: i32, z: i32, way: u8 }
+
+pub struct Coasters {
+    next: u32
+    trains: Vec<ic_rail.Coaster>
+    /// Which of them stand in the scene, and the damage each has taken.
+    shown: Vec<bool>
+    dents: Vec<f64>
+    laid: Vec<LaidPiece>
+    fresh: Vec<Fresh>
+    /// What each block state met so far is.
+    pieces: Map<u32, ic_rail.Piece>
+    car: u32
+    /// 0 while there is no model of the ring.
+    ring: u32
+}
+
+fn coaster_model() -> u32 { ic_scene.model_key(if has_model("coaster_car") { "coaster_car" } else { "go_kart" }) }
+
+fn Coasters.new() -> Coasters {
+    Coasters { next: 1, trains: [], shown: [], dents: [], laid: [], fresh: [], pieces: Map.new(), car: coaster_model(),
+        ring: if has_model("coaster_loop") { ic_scene.model_key("coaster_loop") } else { 0 } }
+}
+
+/// The front car rumbles as the game's carts do: the faster the louder, and higher the longer it rolls.
+fn Coasters.rumble(mut k: Coasters, i: u64, fast: f64, clock: u64) needs { marrow.WorldWrite } {
+    let on = fast >= 0.01
+    if !on && k.trains[i].rumble == 0.0 { return }
+    k.trains[i].rumble = if on { std.f64.min(1.0, k.trains[i].rumble + 0.0025) } else { 0.0 }
+    if on && clock % HUM_TICKS != 0 { return }
+    ic_host.hum(ic_host.hash_of("minecraft:entity.minecart.riding"), 0x2D00_0000 + k.trains[i].id.to_u64(), k.trains[i].dim, k.trains[i].x, k.trains[i].y, k.trains[i].z,
+        0.7 * std.f64.min(fast, 0.5), std.f64.max(0.5, k.trains[i].rumble), !on)
+}
+
+fn coaster_prop(train: u32, car: u64) -> u64 { ic_scene.prop_id(Area.Rail.number(), COASTER_BIT | train.to_u64() << 8 | car) }
+
+fn ring_prop(p: LaidPiece) -> u64 {
+    let spot = (p.x.to_i64() & 0xFF_FFFF).to_u64() << 24 | (p.z.to_i64() & 0xFF_FFFF).to_u64()
+    ic_scene.prop_id(Area.Rail.number(), RING_BIT | (spot ^ (p.y.to_i64() & 0xFFF).to_u64() << 12 ^ (p.dim.to_i64() & 0xFF).to_u64() << 40))
+}
+
+/// The train and the car a prop of ours is.
+fn Coasters.car_of(k: Coasters, prop: u64) -> Option<(u64, u64)> {
+    if (prop >> 56).to_u8() != Area.Rail.number() || prop & COASTER_BIT == 0 { return .None }
+    for i in 0..k.trains.len() { if k.trains[i].id == ((prop >> 8) & 0xFFFF_FFFF).to_u32() && prop & 255 < k.trains[i].cars { return .Some((i, prop & 255)) } }
+    .None
+}
+
+fn Coasters.laid_at(k: Coasters, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0..k.laid.len() { if k.laid[i].x == x && k.laid[i].z == z && k.laid[i].y == y && k.laid[i].dim == dim { return .Some(i) } }
+    .None
+}
+
+/// What a block is to a car.
+fn Coasters.piece(mut k: Coasters, state: u32) -> ic_rail.Piece needs { marrow.WorldRead } {
+    if state == 0 || state == ic_host.UNLOADED { return ic_rail.Piece {} }
+    if k.pieces.lookup(state) is .Some(p) { return p }
+    let boxes: [f32; 6] = [0.0; 6]
+    let p = ic_rail.Piece.named(ic_host.state_name(state), ic_host.block_shape(state, mut boxes).1 > 0)
+    k.pieces.insert(state, p)
+    p
+}
+
+/// The pieces of a box of blocks, to the east, then south, then up.
+fn Coasters.look(mut k: Coasters, dim: i32, x: i64, y: i64, z: i64, wide: i64, high: i64) -> Option<Vec<ic_rail.Piece>> needs { marrow.WorldRead } {
+    let states = Vec.filled<u32>((wide * wide * high).to_u64(), 0)
+    if !ic_host.get_blocks(dim, x.to_i32(), y.to_i32(), z.to_i32(), wide.to_u32(), high.to_u32(), mut states) { return .None }
+    let out: Vec<ic_rail.Piece> = Vec.with_capacity<ic_rail.Piece>(states.len())
+    for s in states { out.push(k.piece(s)) }
+    .Some(out)
+}
+
+/// The blocks right around a car.
+fn Coasters.near(mut k: Coasters, i: u64) -> Option<ic_rail.Near> needs { marrow.WorldRead } {
+    let (x, y, z) = ic_rail.near_corner(k.trains[i].x, k.trains[i].y, k.trains[i].z)
+    let states: [u32; 36] = [0; 36]
+    if !ic_host.get_blocks(k.trains[i].dim, x.to_i32(), y.to_i32(), z.to_i32(), 3, 4, mut states) { return .None }
+    let n = ic_rail.Near { x: x, y: y, z: z, pieces: [ic_rail.Piece {}; 36] }
+    for s in 0..36u64 { n.pieces[s] = k.piece(states[s]) }
+    .Some(n)
+}
+
+// ---- the track ----
+
+fn is_coaster_piece(block: u64) -> bool {
+    for p in COASTER_PIECES { if block == content.id_hash("indcomplex", p) { return true } }
+    false
+}
+
+/// Which way somebody looks: 0 south, 1 west, 2 north, 3 east.
+fn way_of_yaw(yaw: f64) -> u8 { (std.f64.floor(yaw / 90.0 + 0.5).to_i64() & 3).to_u8() }
+
+fn coaster_place(mut g: Game, ev: ic_host.Event) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    if !is_coaster_piece(ev.block_hash) { return }
+    let way: u8 = 0
+    if ic_host.rider(ev.player_id) is .Some(r) { way = way_of_yaw(r.yaw.to_f64()) }
+    let loops = ev.block_hash == content.id_hash("indcomplex", "coaster_loop")
+    let (x, y, z) = (ev.x.to_i64(), ev.y.to_i64(), ev.z.to_i64())
+    if loops && g.coasters.look(ev.dim, x - 4, y, z - 4, 9, 8) is .Some(room) {
+        if !ic_rail.loop_fits(x, y, z, way, { a, b, c => fills(room, a - x + 4, b - y, c - z + 4) }) {
+            refuse(mut g)
+            ic_host.say_bar(ev.player_id, "No room for the loop: it needs 6 blocks of height and 3 blocks each way.")
+            return
+        }
+    }
+    if g.coasters.laid_at(ev.dim, ev.x, ev.y, ev.z) is .Some(i) { let _ = g.coasters.laid.swap_remove(i) ?? return }
+    g.coasters.laid.push(LaidPiece { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, owner: g.trade.account(ev.player_id), facing: if loops { way } else { 255 } })
+    if ev.block_hash != content.id_hash("indcomplex", "coaster_support") { g.coasters.fresh.push(Fresh { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, way: way }) }
+}
+
+/// Whether something solid lies in a box of nine by nine blocks, eight high.
+fn fills(room: Vec<ic_rail.Piece>, a: i64, b: i64, c: i64) -> bool {
+    if a < 0 || a > 8 || b < 0 || b > 7 || c < 0 || c > 8 { return false }
+    room[((b * 9 + c) * 9 + a).to_u64()].part == .Solid
+}
+
+/// True when the piece stays because it is somebody else's.
+fn coaster_break(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.coasters.laid_at(ev.dim, ev.x, ev.y, ev.z) else { return false }
+    let p = g.coasters.laid[i]
+    if p.owner != 0 && ic_host.rider(ev.player_id) is .Some(r) && r.key != p.owner && !r.creative {
+        ic_host.cancel()
+        ic_host.say_bar(r.id, NOT_YOURS)
+        return true
+    }
+    if p.facing != 255 { g.scene.remove(ring_prop(p)) }
+    let _ = g.coasters.laid.swap_remove(i) ?? return false
+    false
+}
+
+/// Whether a blast leaves this block: a piece of track that somebody laid.
+fn coaster_stays(g: Game, dim: i32, at: [i64; 3], state: u32) -> bool needs { marrow.WorldRead } {
+    if g.coasters.laid.is_empty() || !is_coaster_piece(content.canonical_parse_hash(ic_host.block_kind(state).name)) { return false }
+    g.coasters.laid_at(dim, at[0].to_i32(), at[1].to_i32(), at[2].to_i32()) is .Some(i) && g.coasters.laid[i].owner != 0
+}
+
+/// Joins the pieces laid since the last tick to their neighbours.
+fn Coasters.join_fresh(mut k: Coasters) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if k.fresh.is_empty() { return }
+    for f in std.mem.take(mut k.fresh) {
+        let state = ic_host.get_block(f.dim, f.x, f.y, f.z)
+        let piece = k.piece(state)
+        if !piece.is_track() { continue }
+        let (x, y, z) = (f.x.to_i64() - ic_rail.PATCH_WIDE / 2, f.y.to_i64() - ic_rail.PATCH_HIGH / 2, f.z.to_i64() - ic_rail.PATCH_WIDE / 2)
+        let .Some(around) = k.look(f.dim, x, y, z, ic_rail.PATCH_WIDE, ic_rail.PATCH_HIGH) else { continue }
+        let patch = ic_rail.Patch.new(x, y, z, move around)
+        for (a, b, c, now) in patch.join(f.way & 1) {
+            let (bx, by, bz) = (a.to_i32(), b.to_i32(), c.to_i32())
+            let was = ic_host.get_block(f.dim, bx, by, bz)
+            let to = if bx == f.x && by == f.y && bz == f.z { ic_rail.Piece { facing: f.way, ..now } } else { now }
+            let name = ic_rail.state_with(ic_host.state_name(was), to)
+            if ic_host.state_id(name) is .Some(id) && id != was { ic_host.set_block(f.dim, bx, by, bz, id) }
+        }
+    }
+}
+
+// ---- cars ----
+
+/// A click with something in hand on a piece of track; true when it was a car.
+fn coaster_use(mut g: Game, ev: ic_host.Event) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(r) = ic_host.rider(ev.player_id) else { return false }
+    if ev.flags & OFF_HAND_USE != 0 || r.watching || g.trade.name_of(ic_host.player_stack_get(r.id, r.slot).bits) != "coaster_car" { return false }
+    let p = g.coasters.piece(ic_host.get_block(ev.dim, ev.x, ev.y, ev.z))
+    if !p.is_track() { return false }
+    let id = g.coasters.next
+    g.coasters.next += 1
+    let c = ic_rail.Coaster.new(id, ev.dim, g.trade.account(r.id), ev.x.to_f64() + 0.5, ev.y.to_f64() + ic_rail.TRACK_TOP + (if p.climbs() { 0.5 } else { 0.0 }), ev.z.to_f64() + 0.5)
+    c.yaw = p.yaw_for(r.yaw.to_f64())
+    g.coasters.trains.push(move c)
+    g.coasters.shown.push(false)
+    g.coasters.dents.push(0.0)
+    if !r.creative { let _ = take_stack(r.id, r.slot.to_u64(), 1) }
+    true
+}
+
+/// Where somebody looks, as far as it goes along the ground.
+fn flat_look(r: ic_host.Rider) -> (f64, f64) {
+    let (sin, cos) = ic_core.sin_cos(r.yaw.to_f64() * 0.017453292519943295)
+    let level = ic_core.cos(r.pitch.to_f64() * 0.017453292519943295)
+    (-sin * level, cos * level)
+}
+
+/// A right click on a car: another car in hand is linked on, otherwise one gets in.
+fn click_coaster(mut g: Game, i: u64, car: u64, r: ic_host.Rider) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.trade.name_of(ic_host.player_stack_get(r.id, r.slot).bits) != "coaster_car" {
+        let _ = g.garage.board(coaster_prop(g.coasters.trains[i].id, car), r, g.clock)
+        return ""
+    }
+    let owner = g.coasters.trains[i].owner
+    if owner != 0 && owner != r.key && !r.creative { return NOT_YOURS }
+    let (x, y, z) = (cell(g.coasters.trains[i].x) - BEHIND, cell(g.coasters.trains[i].y) - BEHIND, cell(g.coasters.trains[i].z) - BEHIND)
+    let wide = BEHIND * 2 + 1
+    let .Some(room) = g.coasters.look(g.coasters.trains[i].dim, x, y, z, wide, wide) else { return "" }
+    let said = g.coasters.trains[i].couple(flat_look(r), { a, b, c => piece_in(room, a - x, b - y, c - z, wide) })
+    if said != "" { return said }
+    if !r.creative { let _ = take_stack(r.id, r.slot.to_u64(), 1) }
+    g.show_coaster(i, 0.0)
+    "Car added: ${g.coasters.trains[i].cars} in the train. You face the way it will go."
+}
+
+fn piece_in(room: Vec<ic_rail.Piece>, a: i64, b: i64, c: i64, wide: i64) -> ic_rail.Piece {
+    if a < 0 || a >= wide || b < 0 || b >= wide || c < 0 || c >= wide { return ic_rail.Piece {} }
+    room[((b * wide + c) * wide + a).to_u64()]
+}
+
+/// Puts the cars of a train into the scene. `slope` is the front car's, in degrees.
+fn Game.show_coaster(mut g: Game, i: u64, slope: f64) {
+    let id = g.coasters.trains[i].id
+    for k in 0..g.coasters.trains[i].cars {
+        let .Some(c) = g.coasters.trains[i].car(k) else { continue }
+        let prop = coaster_prop(id, k)
+        g.scene.put(prop, ic_scene.Prop { model: g.coasters.car, dim: g.coasters.trains[i].dim, x: c.x, y: c.y, z: c.z, yaw: c.yaw / 360.0,
+            pitch: (if k == 0 { slope } else { c.pitch }) / -360.0, roll: c.bank / 360.0, far: CAR_FAR })
+        g.garage.long_bench(prop, "coaster_car", LongBench { seats: 1 })
+        // upside down in a loop the front rider hangs under the car
+        if k == 0 { g.garage.sink(prop, if g.coasters.trains[i].looping is .Some(_) { (1.0 - ic_core.sin_cos(c.pitch * 0.017453292519943295).1) * 0.7 } else { 0.0 }) }
+    }
+    g.coasters.shown[i] = true
+}
+
+fn coaster_tick(mut g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite } {
+    g.coasters.join_fresh()
+    if g.coasters.ring != 0 && g.clock % 40 == 0 {
+        for p in g.coasters.laid {
+            if p.facing != 255 && g.scene.get(ring_prop(p)) is .None {
+                g.scene.put(ring_prop(p), ic_scene.Prop { model: g.coasters.ring, dim: p.dim, x: p.x.to_f64() + 0.5, y: p.y.to_f64(), z: p.z.to_f64() + 0.5, yaw: p.facing.to_f64() / 4.0, far: RING_FAR })
+            }
+        }
+    }
+    for i in 0..g.coasters.trains.len() {
+        g.coasters.dents[i] = std.f64.max(0.0, g.coasters.dents[i] - 1.0)
+        let near = false
+        for p in 0..crowd.count {
+            let (dx, dz) = (crowd.xs[p].to_f64() - g.coasters.trains[i].x, crowd.zs[p].to_f64() - g.coasters.trains[i].z)
+            if crowd.dims[p] == g.coasters.trains[i].dim && dx * dx + dz * dz < COASTER_BLOCKS * COASTER_BLOCKS { near = true }
+        }
+        if near { run_coaster(mut g, i) } else { g.coasters.rumble(i, 0.0, g.clock) }
+    }
+}
+
+fn run_coaster(mut g: Game, i: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(near) = g.coasters.near(i) else { return }
+    let id = g.coasters.trains[i].id
+    let who = ic_rail.Aboard {}
+    let front: u32 = 0
+    for k in 0..g.coasters.trains[i].cars {
+        let key = g.garage.first_aboard(coaster_prop(id, k))
+        if key == 0 { continue }
+        let .Some(r) = g.garage.rider_of(key) else { continue }
+        who.anyone = true
+        let leans = ic_host.stick(r.id).forward > 0.0
+        if k == 0 {
+            who.rider = true
+            who.leans = leans
+            who.look = flat_look(r)
+            front = r.id
+        }
+        if leans && !who.start {
+            who.start = true
+            who.start_look = flat_look(r)
+        }
+    }
+    let was = (g.coasters.trains[i].x, g.coasters.trains[i].y, g.coasters.trains[i].z, g.coasters.trains[i].bank)
+    if g.coasters.trains[i].tick(g.streets.roads.mth, near, who) == .TooSlow && front != 0 { ic_host.say_bar(front, "Too slow for the loop: add a station or a drop before it.") }
+    let now = (g.coasters.trains[i].x, g.coasters.trains[i].y, g.coasters.trains[i].z, g.coasters.trains[i].bank)
+    g.coasters.rumble(i, ic_core.hypot(now.0 - was.0, now.2 - was.2), g.clock)
+    if was == now && g.coasters.shown[i] { return }
+    let slope = g.coasters.trains[i].slope(near)
+    g.show_coaster(i, slope)
+}
+
+/// Hits add up until the car comes off the track. Only its owner takes it apart.
+fn hurt_coaster(mut g: Game, i: u64, car: u64, h: ic_host.Hurt) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let owner = g.coasters.trains[i].owner
+    let by = ic_host.rider(h.player)
+    let creative = by is .Some(r) && r.creative
+    if owner != 0 && !creative {
+        let .Some(r) = by else { return }
+        if r.key != owner {
+            ic_host.say_bar(r.id, NOT_YOURS)
+            return
+        }
+    }
+    g.coasters.dents[i] += h.amount * 10.0
+    if !creative && g.coasters.dents[i] <= COASTER_DAMAGE { return }
+    g.coasters.dents[i] = 0.0
+    let at = g.coasters.trains[i].car(car)
+    g.drop_coaster_car(i, car)
+    if !creative && at is .Some(c) { ic_host.drop_item_meta(h.dim, cell(c.x).to_i32(), cell(c.y).to_i32(), cell(c.z).to_i32(), item_bits("coaster_car")[0], 1, 0) }
+}
+
+/// Takes a car out of its train. The ones behind it close up; without the front car each stands for itself.
+fn Game.drop_coaster_car(mut g: Game, i: u64, car: u64) needs { marrow.WorldWrite } {
+    let id = g.coasters.trains[i].id
+    let cars = g.coasters.trains[i].cars
+    for k in car..cars {
+        let key = g.garage.first_aboard(coaster_prop(id, k))
+        if key != 0 { g.garage.put_off(coaster_prop(id, k), key, g.clock) }
+    }
+    g.scene.remove(coaster_prop(id, cars - 1))
+    if car > 0 {
+        g.coasters.trains[i].cars -= 1
+        g.coasters.shown[i] = false
+        return
+    }
+    g.coasters.rumble(i, 0.0, g.clock)
+    for k in 0..cars { g.scene.remove(coaster_prop(id, k)) }
+    for k in 1..cars {
+        let .Some(c) = g.coasters.trains[i].car(k) else { continue }
+        let alone = ic_rail.Coaster.new(g.coasters.next, g.coasters.trains[i].dim, g.coasters.trains[i].owner, c.x, c.y, c.z)
+        g.coasters.next += 1
+        alone.yaw = c.yaw
+        g.coasters.trains.push(move alone)
+        g.coasters.shown.push(false)
+        g.coasters.dents.push(0.0)
+    }
+    let _ = g.coasters.trains.remove(i) ?? return
+    let _ = g.coasters.shown.remove(i) ?? return
+    let _ = g.coasters.dents.remove(i) ?? return
+}
+
+// ---- the client's side ----
+
+const RIDE_VOICE: u64 = 0x4D10_0000
+
+/// What a player hears of the coaster car they sit in, on top of the rumble that everybody near hears: which car, where it was
+/// a tick ago, and whether it sounds.
+pub struct RideSound { car: u32, prop: u64, x: f64, z: f64, on: bool }
+
+pub fn RideSound.new() -> RideSound { RideSound { car: coaster_model(), prop: 0, x: 0.0, z: 0.0, on: false } }
+
+/// One tick of the player's client. As in the game's own carts it is the louder the faster the car goes.
+pub fn RideSound.tick(mut s: RideSound, stage: ic_scene.Stage, now: f64) needs { marrow.WorldRead, marrow.Ui } {
+    let me = ic_host.my_eyes()
+    let sound = ic_host.hash_of("minecraft:entity.minecart.inside")
+    let fast = 0.0f64
+    let mine: Option<u64> = .None
+    if ic_host.riding() {
+        // the nearest one, for they hang one behind the other
+        let best = 3.0f64
+        for i in 0..stage.len() {
+            if stage.model(i) != s.car { continue }
+            let p = stage.at(i, now)
+            let far = ic_core.hypot(ic_core.hypot(p.x - me[0], p.z - me[2]), p.y - me[1])
+            if far >= best { continue }
+            best = far
+            mine = .Some(i)
+        }
+    }
+    let was = s.prop
+    s.prop = 0
+    if mine is .Some(i) {
+        let p = stage.at(i, now)
+        s.prop = stage.id(i)
+        if s.prop == was { fast = ic_core.hypot(p.x - s.x, p.z - s.z) }
+        s.x = p.x
+        s.z = p.z
+    }
+    if fast < 0.01 {
+        if s.on { let _ = ic_host.my_voice(sound, RIDE_VOICE, me, 0.0, .Stop, .Neutral) }
+        s.on = false
+        return
+    }
+    let loud = (0.75 * std.f64.min(fast, 1.0)).to_f32()
+    if !s.on || !ic_host.my_voice(sound, RIDE_VOICE, me, loud, .Keep, .Neutral) { s.on = ic_host.my_voice(sound, RIDE_VOICE, me, loud, .Start, .Neutral) }
+}

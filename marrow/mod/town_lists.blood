@@ -1,0 +1,150 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// What belongs to a place of the nation map besides its blocks: who lives and works there, its police station, what is worth a robbery,
+// who guards it. In an ordinary world the lists everybody reads hold the copied places only, moved like their blocks.
+
+const SETTLEMENTS: [str; 4] = ["capital", "town", "estate", "outpost"]
+
+/// The lists as the map has them, where a row is copied from.
+struct MapLists { folk: ic_people.TownList, heists: str, sites: Vec<ic_site.NatSite>, posts: Vec<ic_realm.Post>, camps: Vec<ic_realm.ArmyCamp>, cars: Vec<CarSpot>, places: ic_site.Places }
+
+/// Whether this world has towns with people: the nations world, or an ordinary one as soon as a place stands there.
+pub fn Game.has_towns(g: Game) -> bool { g.realty.open || (g.towns.listed ?? 0) > 0 }
+
+/// The middle of the spawn town as x, y, z; .None in a world without it.
+pub fn Game.town_middle(g: Game) -> Option<(i64, i64, i64)> {
+    if !g.realty.open && !(g.has_towns() && g.built.twins[0].name == SPAWN_TOWN) { return .None }
+    .Some((g.realty.map.spawn.0, g.realty.map.spawn.2, g.realty.map.spawn.1))
+}
+
+/// Fills the lists of an ordinary world from its places. New places come last, so every row keeps its number.
+fn list_places(mut g: Game) {
+    let map = std.mem.replace(mut g.towns.map, .None) ?? MapLists { folk: g.folk.people.t.towns.clone(), heists: g.realty.heist_sites.text.clone(), sites: g.realty.map.sites.clone(),
+        posts: g.regions.posts.clone(), camps: g.regions.camps.clone(), cars: g.streets.park.spots.clone(), places: ic_site.Places { all: g.realty.places.all.clone() } }
+    let twins = g.built.twins.clone()
+    // what stands by itself brings nothing but people, soldiers, cars and its mark on the map
+    let listed = g.towns.listed ?? 0
+    let had: Option<ic_people.TownList> = .None
+    if listed == 0 || twins[listed..twins.len()].any({ t => !t.wild }) {
+        had = .Some(list_settled(mut g, map, twins.filter { t => !t.wild }))
+        listed = 0
+    }
+    let staffed = g.settings.on(ic_core.WORLD_STRUCTURE_NPCS)
+    for t in twins[listed..twins.len()] {
+        if staffed || !t.wild { g.folk.people.t.towns.settle(map.folk, t) }
+        post_army(mut g, map, t)
+        g.streets.park.settle(map.cars, t)
+        settle_substations(mut g, t)
+        if !t.wild {
+            let of = match g.realty.map.sites.find_index({ s => t.has(s.x, s.z) }) { .Some(i) => g.realty.map.sites[i].nation.clone(), .None => "" }
+            g.realty.land.settle(g.realty.left, t, of)
+        }
+        for p in map.places.moved(t) {
+            // a settlement has the name the plan gave it
+            let site: Option<u64> = if SETTLEMENTS.any({ k => k == p.kind }) { g.realty.map.sites.find_index({ s => s.kind == p.kind && t.has(s.x, s.z) }) } else { .None }
+            g.realty.places.all.push(match site { .Some(i) => ic_site.Place { name: g.realty.map.sites[i].name.clone(), nation: g.realty.map.sites[i].nation.clone(), ..p.clone() }, .None => p.clone() })
+        }
+    }
+    if had is .Some(old) {
+        // the first time the dead are those of a save, whose rows are this list's already
+        let from = if g.towns.listed is .None { g.folk.people.t.towns.clone() } else { old.clone() }
+        g.folk.list_stands(from)
+    }
+    g.lands.realm.regions.places = map_places(g.realty.places.all)
+    g.maps.sights = map_sights(g.lands.t, g.realty.places.all)
+    g.desk.stores = []
+    g.towns.listed = .Some(twins.len())
+    g.towns.map = .Some(map)
+}
+
+/// Begins the lists anew, with all that only the spawn town and the places of the plan have. Gives the people's list as it was.
+fn list_settled(mut g: Game, map: MapLists, twins: [ic_site.Twin]) -> ic_people.TownList {
+    if twins.is_empty() { g.realty.map.spawn = (0, 0, 0) } else {
+        let (x, y, z) = twins[0].here(0, 72, 0)
+        g.realty.map.spawn = (x, z, y)
+    }
+    g.list_sites(map.sites, twins)
+    let had = g.folk.list_ends()
+    g.regions.posts = []
+    g.regions.camps = []
+    g.streets.park.spots = []
+    g.realty.places.all = []
+    g.garage.dealers = []
+    g.garage.dealers_known = false
+    g.realty.stations = ic_site.Stations.parse(ic_site.moved_rows(site_table("world/stations.tsv"), twins))
+    g.lands.stationed = false
+    g.realty.heist_sites = ic_core.Table.parse(ic_site.moved_rows(map.heists, twins))
+    heist_sites(mut g)
+    g.lands.t.crime_shops = ic_core.Table.parse(ic_site.moved_rows(realm_table("law/crime_shops.tsv"), twins))
+    g.lands.t.ledger_places = ic_core.Table.parse(ic_site.moved_rows(realm_table("law/ledger_places.tsv"), twins))
+    g.combat.towns = []
+    // fences and syndicate houses are told of again; those it knows stay as they are
+    g.builders.contacts.placed = false
+    had
+}
+
+fn spot_here(t: ic_site.Twin, p: (i32, i32, i32)) -> (i32, i32, i32) {
+    let (x, y, z) = t.here(p.0.to_i64(), p.1.to_i64(), p.2.to_i64())
+    (x.to_i32(), y.to_i32(), z.to_i32())
+}
+
+/// The soldiers on the land of a place, and its outpost with all that belongs to it.
+fn post_army(mut g: Game, map: MapLists, t: ic_site.Twin) {
+    let numbers: Map<u64, u64> = Map.new()
+    for i in 0..map.camps.len() {
+        let at = spot_here(t, map.camps[i].at)
+        if !t.has(at.0.to_i64(), at.2.to_i64()) { continue }
+        let c = map.camps[i].clone()
+        let odd = t.turn & 1 == 1
+        // every vehicle keeps its number, which comes after all others
+        let row: u64 = 0
+        for o in g.regions.camps { row += o.cars.len() }
+        let cars: Vec<ic_realm.Parked> = []
+        for p in c.cars {
+            let spot = spot_here(t, (p.x, p.y, p.z))
+            cars.push(ic_realm.Parked { row: (row + cars.len()).to_u32(), x: spot.0, y: spot.1, z: spot.2, yaw: t.yaw(p.yaw), ..p.clone() })
+        }
+        numbers.insert(i, g.regions.camps.len())
+        g.regions.camps.push(ic_realm.ArmyCamp { at: at, wide: if odd { c.deep } else { c.wide }, deep: if odd { c.wide } else { c.deep }, low: c.low + t.up.to_i32(), high: c.high + t.up.to_i32(),
+            cars: cars, ground: spot_here(t, c.ground), air: spot_here(t, c.air), alarms: c.alarms.map { p => spot_here(t, p) }, floods: c.floods.map { p => spot_here(t, p) },
+            shut: c.shut.map { p => spot_here(t, p) }, open: c.open.map { p => spot_here(t, p) }, ..c.clone() })
+    }
+    for p in map.posts {
+        let at = spot_here(t, (p.x, p.y, p.z))
+        let camp: Option<u64> = .None
+        if p.camp is .Some(c) {
+            camp = numbers.lookup(c)
+            if camp is .None { continue }
+        } else if !t.has(at.0.to_i64(), at.2.to_i64()) { continue }
+        g.regions.posts.push(ic_realm.Post { x: at.0, y: at.1, z: at.2, camp: camp, ..p.clone() })
+    }
+}
+
+/// The sites of the map are those that stand here, the places of the plan with its names, and its lines the planned roads.
+fn Game.list_sites(mut g: Game, sites: [ic_site.NatSite], twins: [ic_site.Twin]) {
+    let places = g.lands.realm.planning.places.clone()
+    // the spawn town and what belongs to it come before the plan
+    let first = std.num.max(twins.len(), places.len()) - places.len()
+    g.realty.map.sites = []
+    for i in 0..twins.len() {
+        for s in sites {
+            let (x, y, z) = twins[i].here(s.x, s.y, s.z)
+            if !twins[i].has(x, z) { continue }
+            let odd = twins[i].turn & 1 == 1
+            // all on one piece of land, as far as anybody knows
+            let here = ic_site.NatSite { x: x, y: y, z: z, w: if odd { s.d } else { s.w }, d: if odd { s.w } else { s.d }, rot: ((s.rot.to_i64() + twins[i].turn) & 3).to_u8(), landmass: MAIN_LAND, harbour: .None, ..s.clone() }
+            if i >= first && SETTLEMENTS.any({ k => k == s.kind }) {
+                here.id = "place_${i - first}"
+                here.name = places[i - first].name.clone()
+                here.nation = places[i - first].nation.clone()
+            }
+            g.realty.map.sites.push(here)
+        }
+    }
+    g.realty.map.lines = []
+    for i in 0..g.lands.realm.planning.roads.len() {
+        let road = g.lands.realm.planning.roads[i].clone()
+        let (from, to) = g.lands.realm.road_ends(road)
+        g.realty.map.lines.push(ic_site.NatLine.new("road_$i", places[road.from].nation, "road", "place_${road.from}", "place_${road.to}", [(from.x, from.z), (to.x, to.z)]))
+    }
+}

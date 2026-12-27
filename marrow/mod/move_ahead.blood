@@ -1,0 +1,234 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Driving without waiting for the server. The driver's client sends the controls of every tick with a number and at
+// once drives its own copy of the vehicle by them, with the server's own rules. The server uses each number once and in
+// order, so both end up in the same place; now and then it tells the driver how the vehicle really is.
+
+pub const CH_TRUTH: str = "indcomplex:truth"
+const KEY_SCALE: f64 = 0.98
+const TICK_SECONDS: f64 = 0.05
+
+/// The controls of one tick.
+@derive(Copy, Eq, bind.Pack)
+pub struct Frame {
+    pub seq: u32 = 0
+    pub fwd: i8 = 0
+    pub left: i8 = 0
+    /// `ic_move.IN_*`
+    pub flags: u8 = 0
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+}
+
+const FRAME_VERSION: u8 = 1
+
+pub fn frame_pack(f: Frame) -> Vec<u8> {
+    let out = std.buf.new<u8>()
+    FRAME_VERSION.pack(mut out)
+    f.pack(mut out)
+    out.view_of().to_vec()
+}
+
+pub fn frame_unpack(raw: [u8]) -> Option<Frame> {
+    let got: Option<Frame> = try {
+        let r = bind.reader(raw)?
+        bind.expect_header(raw, mut r, [], FRAME_VERSION)?
+        let f: Frame = bind.Pack.unpack(raw, mut r)?
+        bind.finished(raw, r)?
+        .Some(f)
+    } catch { _ => .None }
+    let .Some(f) = got else { return .None }
+    let looks = f.yaw - f.yaw == 0.0 && f.pitch - f.pitch == 0.0
+    if f.fwd < -1 || f.fwd > 1 || f.left < -1 || f.left > 1 || !looks { .None } else { .Some(f) }
+}
+
+/// Puts a driver's controls into the rules.
+fn hold(mut m: ic_move.Move, i: u64, f: Frame) {
+    let kind = m.t.hot[m.v[i].profile.to_u64()].kind
+    let flags = f.flags.to_u32()
+    if kind == 2 && flags & ic_move.IN_BRAKE != 0 { flags |= ic_move.IN_UP }
+    let throttle = m.v[i].in_throttle
+    if kind == 3 { throttle = ic_move.round_f32(ic_move.clamp_f64(throttle + (if f.fwd > 0 { 0.02 } else if f.fwd < 0 { -0.03 } else { 0.0 }), 0.0, 1.0)) }
+    m.set_input(i, f.fwd.to_f64() * KEY_SCALE, f.left.to_f64() * KEY_SCALE, flags, throttle, true)
+    m.v[i].in_look_yaw = f.yaw.to_f64()
+    m.v[i].in_look_pitch = f.pitch.to_f64()
+}
+
+/// What a vehicle is about to do in one tick, with the blocks around it in `Terrain.near`.
+@derive(Copy)
+struct Step { wanted: ic_move.Wanted, needed: ic_move.Solid, old_yaw: f64, fell: bool }
+
+/// The first half of a tick of driving; `Move.go` is the other. `.None` where the world is not loaded.
+fn set_out(mut m: ic_move.Move, mut t: Terrain, i: u64) -> Option<Step> needs { marrow.WorldRead } {
+    // On a helicopter's hook nothing drives.
+    if m.v[i].slung != 0 { return .None }
+    let (dim, x, y, z, yaw) = (m.v[i].dim, m.v[i].x, m.v[i].y, m.v[i].z, m.v[i].yaw)
+    let body = m.body(i)
+    let step = m.step_of(i)
+    let hot = m.t.hot[m.v[i].profile.to_u64()]
+    let kind = hot.kind
+    // A little more than this tick can need, so the blocks are read once. A bike at speed looks a block further, for
+    // what may throw its riders off.
+    let area = ic_move.reach(body, [m.v[i].vx, m.v[i].vy, m.v[i].vz], step)
+    let more: f64 = if is_bike(hot.ride) && std.num.min(m.v[i].extra.ride.past1, m.v[i].extra.ride.past2) > 0.3 { 1.0 } else { 0.3 }
+    for a in 0..3 {
+        area.lo[a] -= more
+        area.hi[a] += more
+    }
+    if !t.look(dim, area) { return .None }
+    let place = ic_move.Place { wet: t.wet(body) }
+    let fell = false
+    if hot.ride != 0 {
+        place.soft = t.soft(body)
+        fell = is_bike(hot.ride) && ic_move.bike_falls(mut m, i, t.near)
+        if fell { m.set_input(i, 0.0, 0.0, 0, m.v[i].in_throttle, false) }
+    }
+    if kind == JET_SKI { place.float_y = t.surface(dim, x, y - 1.0, z) }
+    if kind == SUB { place.float_y = t.surface_over(dim, x, y, z) }
+    if kind == 3 { place.floor = cell(ic_host.floor_below(dim, x, y + 0.5, z, 96.0) ?? (y - 96.0)) }
+    if kind == 4 {
+        let at = ic_move.ship_samples(m, i)
+        let water: [f64; 3] = [0.0; 3]
+        for k in 0..3 { water[k] = t.surface(dim, at[k].0, y, at[k].1) }
+        place.float_y = ic_move.ship_keel(m, i, water)
+    }
+    let wanted = m.want(i, place)
+    let needed = ic_move.reach(body, [wanted.vx, wanted.vy, wanted.vz], step)
+    if !area.holds(needed) && !t.look(dim, needed) { return .None }
+    .Some(Step { wanted: wanted, needed: needed, old_yaw: yaw, fell: fell })
+}
+
+// ---- the server's side ----
+
+/// The controls a driver sent that are still to be used.
+struct Pad { player: u32, waiting: Vec<Frame>, done: u32, budget: u32, heard: u64 }
+
+/// A client that lags may catch up by this many ticks.
+const CATCH_UP: u32 = 6
+/// Without a word for this long the vehicle rolls on by itself.
+const SILENT_TICKS: u64 = 10
+
+fn Pad.take(mut p: Pad, f: Frame, clock: u64) {
+    if f.seq <= p.done || p.waiting.len() >= 40 { return }
+    if p.waiting.len() > 0 && f.seq <= p.waiting[p.waiting.len() - 1].seq { return }
+    p.waiting.push(f)
+    p.heard = clock
+}
+
+/// How many of the waiting ticks may be driven now.
+fn Pad.due(mut p: Pad) -> u64 {
+    p.budget = std.num.min(p.budget + 1, CATCH_UP)
+    let n = std.num.min(p.budget.to_u64(), p.waiting.len())
+    p.budget -= n.to_u32()
+    n
+}
+
+fn Pad.next(mut p: Pad) -> Frame {
+    let f = p.waiting.remove(0) ?? Frame { seq: p.done }
+    p.done = f.seq
+    f
+}
+
+/// What the driver is told: up to which number their controls were used, and the vehicle after that.
+fn truth_pack(done: u32, vehicle: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [(done & 255).to_u8(), (done >> 8 & 255).to_u8(), (done >> 16 & 255).to_u8(), (done >> 24).to_u8()]
+    for b in vehicle { out.push(b) }
+    out
+}
+
+// ---- the driver's side ----
+
+pub struct Ahead {
+    m: ic_move.Move
+    terrain: Terrain
+    seq: u32
+    /// Sent, but not yet in what the server told.
+    sent: Vec<Frame>
+    /// What the last corrections moved, fading away.
+    off: [f64; 3]
+    from: ic_scene.Prop
+    to: ic_scene.Prop
+    when: f64
+}
+
+pub fn Ahead.new() -> Ahead {
+    Ahead { m: ic_move.Move.new(ic_move.Tables.load_text(move_table)), terrain: Terrain.new(), seq: 0, sent: [], off: [0.0; 3],
+        from: ic_scene.Prop {}, to: ic_scene.Prop {}, when: 0.0 }
+}
+
+pub fn Ahead.driving(a: Ahead) -> bool { a.m.len() > 0 }
+
+/// Whether the driver knows first where it is: not while it hangs under a helicopter.
+fn Ahead.leads(a: Ahead) -> bool { a.m.len() > 0 && a.m.v[0].slung == 0 }
+
+pub fn Ahead.stop(mut a: Ahead) {
+    a.m.v.clear()
+    a.sent.clear()
+}
+
+fn Ahead.step(mut a: Ahead, f: Frame) needs { marrow.WorldRead } {
+    hold(mut a.m, 0, f)
+    let .Some(s) = set_out(mut a.m, mut a.terrain, 0) else { return }
+    a.m.go(0, a.terrain.near, s.wanted, s.old_yaw, 0)
+}
+
+/// A ship is driven, which has a horn key of its own.
+fn Ahead.is_ship(a: Ahead) -> bool { a.m.len() > 0 && a.m.t.hot[a.m.v[0].profile.to_u64()].kind == 4 }
+
+fn Ahead.pose(a: Ahead) -> ic_scene.Prop {
+    let p = prop_of(a.m, 0, a.to.model)
+    ic_scene.Prop { x: p.x + a.off[0], y: p.y + a.off[1], z: p.z + a.off[2], spin: 0.0, ..p }
+}
+
+/// The server's word on the vehicle. True when it is one we did not drive before.
+pub fn Ahead.told(mut a: Ahead, raw: [u8], now: f64) -> bool needs { marrow.Core, marrow.WorldRead } {
+    if raw.len() < 5 { return false }
+    let done = raw[0].to_u32() | (raw[1].to_u32() << 8) | (raw[2].to_u32() << 16) | (raw[3].to_u32() << 24)
+    let .Some(v) = ic_move.read_glimpse(raw[4..raw.len()]) else {
+        ic_host.warn("dropped the server's word on the vehicle: ${raw.len()} bytes")
+        return false
+    }
+    if v.profile.to_u64() >= a.m.t.ids.len() { return false }
+    let fresh = a.m.len() == 0 || a.m.v[0].uid != v.uid
+    let was: [f64; 3] = if fresh { [v.x, v.y, v.z] } else { [a.m.v[0].x, a.m.v[0].y, a.m.v[0].z] }
+    a.m.v = [move v]
+    if fresh {
+        a.sent.clear()
+        a.seq = done
+        a.off = [0.0; 3]
+        a.to = ic_scene.Prop { model: model_of(a.m.t.ids[a.m.v[0].profile.to_u64()]) }
+        a.to = a.pose()
+        a.from = a.to
+        a.when = now
+        return true
+    }
+    let keep: Vec<Frame> = []
+    for f in a.sent { if f.seq > done { keep.push(f) } }
+    a.sent = keep
+    for k in 0..a.sent.len() { a.step(a.sent[k]) }
+    let new: [f64; 3] = [a.m.v[0].x, a.m.v[0].y, a.m.v[0].z]
+    let far = 0.0
+    for k in 0..3 {
+        a.off[k] += was[k] - new[k]
+        far = std.num.max(far, ic_move.abs_f64(a.off[k]))
+    }
+    // Put somewhere else, not merely driven differently.
+    if far > 6.0 { a.off = [0.0; 3] }
+    false
+}
+
+/// One tick with these controls; what comes back is for the server.
+pub fn Ahead.drive(mut a: Ahead, fwd: i8, left: i8, flags: u8, yaw: f32, pitch: f32, now: f64) -> Frame needs { marrow.WorldRead } {
+    a.seq += 1
+    let f = Frame { seq: a.seq, fwd: fwd, left: left, flags: flags, yaw: yaw, pitch: pitch }
+    // A server that does not answer for two seconds is not worth guessing on.
+    if a.sent.len() < 40 {
+        a.sent.push(f)
+        a.step(f)
+    }
+    for k in 0..3 { a.off[k] *= 0.8 }
+    a.from = a.to
+    a.to = a.pose()
+    a.when = now
+    f
+}

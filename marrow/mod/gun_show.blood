@@ -1,0 +1,263 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The gun that turns on the page of the gunsmith bench. The game draws no models inside a screen, so it is drawn here
+// into a picture of its own, with the size, speed and light it has in the original. `tools/assets/gun_show.py` packs the
+// models, and draws the same in Python as a check.
+
+pub const SHOW_FILE: str = "assets/indcomplex/data/fight/gun_show.bin"
+pub const SHOW_W: u64 = 384
+pub const SHOW_H: u64 = 200
+const SHOW_SKIN: u64 = 256
+/// Pixels of the picture for one of a model: 135 of the screen's to a block, and two of the picture for each of those.
+const SHOW_SCALE: f32 = 0.92 / 2.9 / 16.0 * 135.0 * 2.0
+/// One turn takes ten seconds.
+const SHOW_MS_A_DEGREE: f64 = 28.0
+const SHOW_EVERY: f64 = 0.03
+/// What lies behind it, the same as other wells of a page.
+const SHOW_GROUND: [u8; 3] = [0x12, 0x16, 0x1D]
+/// Where the light of things in a screen comes from: right, down and out of the screen.
+const SHOW_LIGHTS: [[f32; 3]; 2] = [[-0.93344, -0.26269, -0.2443], [-0.10357, -0.97661, 0.18845]]
+/// Behind everything.
+const SHOW_BEHIND: f32 = -1000000.0
+
+@derive(Copy)
+struct ShowBox { from: [f32; 3], to: [f32; 3], lean: (f32, f32), about: [f32; 3], skin: [u8; 24] }
+
+struct ShowPart { name: str, from: u64, end: u64 }
+
+pub struct GunShow {
+    parts: Vec<ShowPart>
+    boxes: Vec<ShowBox>
+    skin: Vec<u8>
+    /// What is drawn: a part and how far it is moved.
+    shown: Vec<(u64, [f32; 3])>
+    look: (i32, u32)
+    pixels: Vec<u8>
+    deep: Vec<f32>
+    /// The rows with something in them.
+    rows: (u64, u64)
+    pub picture: u32
+    read: bool
+    /// When the page was opened, and when the gun was drawn last.
+    since: f64
+    last: f64
+}
+
+pub fn GunShow.new() -> GunShow {
+    GunShow { parts: [], boxes: [], skin: [], shown: [], look: (-1, 0), pixels: [], deep: [], rows: (0, 0), picture: 0, read: false, since: -1.0, last: 0.0 }
+}
+
+/// Two bytes, the low one first; 0 behind the end.
+fn show_word(raw: [u8], at: u64) -> u64 { if at + 2 > raw.len() { 0 } else { raw[at].to_u64() | raw[at + 1].to_u64() << 8 } }
+fn show_int(raw: [u8], at: u64) -> f32 {
+    let v = show_word(raw, at).to_i64()
+    (if v >= 32768 { v - 65536 } else { v }).to_f32()
+}
+fn milli_at(raw: [u8], at: u64) -> f32 { show_int(raw, at) / 1000.0 }
+
+/// Takes in the packed models; without them the page simply has no gun.
+fn GunShow.load(mut s: GunShow, raw: [u8]) -> bool {
+    s.parts.clear()
+    s.boxes.clear()
+    s.skin.clear()
+    let count = show_word(raw, 0)
+    let at = 4u64
+    for _i in 0..count {
+        if at + 3 > raw.len() { return false }
+        let long = raw[at].to_u64()
+        if at + 3 + long > raw.len() { return false }
+        let name = std.text.from_utf8(raw[at + 1..at + 1 + long].to_vec()) ?? ""
+        let n = show_word(raw, at + 1 + long)
+        at += 3 + long
+        if at + n * 44 > raw.len() { return false }
+        let first = s.boxes.len()
+        for _k in 0..n {
+            let lean = show_int(raw, at + 12) * 0.5 * 0.017453292
+            let skin: [u8; 24] = [0; 24]
+            for f in 0..24u64 { skin[f] = raw[at + 20 + f] }
+            s.boxes.push(ShowBox { from: [milli_at(raw, at), milli_at(raw, at + 2), milli_at(raw, at + 4)], to: [milli_at(raw, at + 6), milli_at(raw, at + 8), milli_at(raw, at + 10)],
+                lean: (std.f32.cos(lean), std.f32.sin(lean)), about: [milli_at(raw, at + 14), milli_at(raw, at + 16), milli_at(raw, at + 18)], skin: skin })
+            at += 44
+        }
+        s.parts.push(ShowPart { name: name, from: first, end: s.boxes.len() })
+    }
+    if at + SHOW_SKIN * SHOW_SKIN * 3 != raw.len() { return false }
+    s.skin = raw[at..raw.len()].to_vec()
+    s.pixels = Vec.filled<u8>(SHOW_W * SHOW_H * 4, 255)
+    s.deep = Vec.filled<f32>(SHOW_W * SHOW_H, SHOW_BEHIND)
+    s.wipe(0, SHOW_H)
+    true
+}
+
+fn GunShow.wipe(mut s: GunShow, from: u64, end: u64) {
+    for i in from * SHOW_W..end * SHOW_W {
+        s.deep[i] = SHOW_BEHIND
+        for c in 0..3u64 { s.pixels[i * 4 + c] = SHOW_GROUND[c] }
+    }
+}
+
+/// Puts the gun together; gives how many of its parts there is no model for.
+fn GunShow.dress(mut s: GunShow, g: GunShape, name: str, h: ic_fight.HeldGun) -> u64 {
+    s.shown.clear()
+    let lost = 0u64
+    for (_kind, part, off) in gun_part_names(g, name, h) {
+        let found = false
+        for i in 0..s.parts.len() {
+            if s.parts[i].name == part {
+                s.shown.push((i, off))
+                found = true
+            }
+        }
+        if !found { lost += 1 }
+    }
+    lost
+}
+
+/// From the model's directions to the picture's: right, down and towards who looks. It is seen a little from below.
+@derive(Copy)
+struct ShowTurn { c: f32, s: f32 }
+
+const SHOW_TILT: (f32, f32) = (0.9781476, -0.20791169)
+
+fn ShowTurn.way(t: ShowTurn, p: [f32; 3]) -> [f32; 3] {
+    let z = t.c * p[2] - t.s * p[0]
+    [(t.c * p[0] + t.s * p[2]) * SHOW_SCALE, (z * SHOW_TILT.1 - p[1] * SHOW_TILT.0) * SHOW_SCALE, (p[1] * SHOW_TILT.1 + z * SHOW_TILT.0) * SHOW_SCALE]
+}
+
+fn leant(b: ShowBox, p: [f32; 3]) -> [f32; 3] { [p[0] * b.lean.0 - p[1] * b.lean.1, p[0] * b.lean.1 + p[1] * b.lean.0, p[2]] }
+
+/// A side of a box: the corner its skin starts at, the ways along and down the skin, and the way it faces.
+fn box_side(b: ShowBox, side: u64) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
+    let (w, h, d) = (b.to[0] - b.from[0], b.to[1] - b.from[1], b.to[2] - b.from[2])
+    let no: f32 = 0.0
+    let one: f32 = 1.0
+    match side {
+        0 => ([b.to[0], b.to[1], b.from[2]], [-w, no, no], [no, -h, no], [no, no, -one]),
+        1 => ([b.from[0], b.to[1], b.to[2]], [w, no, no], [no, -h, no], [no, no, one]),
+        2 => ([b.from[0], b.to[1], b.from[2]], [no, no, d], [no, -h, no], [-one, no, no]),
+        3 => ([b.to[0], b.to[1], b.to[2]], [no, no, -d], [no, -h, no], [one, no, no]),
+        4 => ([b.from[0], b.to[1], b.from[2]], [w, no, no], [no, no, d], [no, one, no]),
+        _ => ([b.from[0], b.from[1], b.to[2]], [w, no, no], [no, no, -d], [no, -one, no]),
+    }
+}
+
+/// The first and last whole pixel, and one more, that a stretch of a line may touch.
+fn reach_of(at: f32, a: f32, b: f32, most: u64) -> (u64, u64) {
+    let low = at + std.f32.min(a, 0.0) + std.f32.min(b, 0.0)
+    let high = at + std.f32.max(a, 0.0) + std.f32.max(b, 0.0)
+    let m = most.to_f32()
+    (std.f32.clamp(std.f32.floor(low), 0.0, m).to_u64(), std.f32.clamp(std.f32.ceil(high) + 1.0, 0.0, m).to_u64())
+}
+
+/// Draws the gun turned by so many degrees.
+fn GunShow.draw_turned(mut s: GunShow, degrees: f64) {
+    let old = s.rows
+    s.wipe(old.0, old.1)
+    s.rows = (SHOW_H, 0)
+    // The item itself is turned a quarter in a frame.
+    let a = ((degrees - 90.0) * 0.017453292519943295).to_f32()
+    let turn = ShowTurn { c: std.f32.cos(a), s: std.f32.sin(a) }
+    for k in 0..s.shown.len() {
+        let (part, off) = s.shown[k]
+        for i in s.parts[part].from..s.parts[part].end {
+            let b = s.boxes[i]
+            for side in 0..6u64 { s.draw_side(b, side, off, turn) }
+        }
+    }
+    if s.rows.0 > s.rows.1 { s.rows = (0, 0) }
+}
+
+fn GunShow.draw_side(mut s: GunShow, b: ShowBox, side: u64, off: [f32; 3], turn: ShowTurn) {
+    let (corner, along, down, face) = box_side(b, side)
+    let n = turn.way(leant(b, face))
+    if n[2] <= 0.0 { return }
+    let c = leant(b, [corner[0] - b.about[0], corner[1] - b.about[1], corner[2]])
+    let o = turn.way([c[0] + b.about[0] + off[0] - 8.0, c[1] + b.about[1] + off[1] - 8.0, c[2] + off[2] - 8.0])
+    let (u, v) = (turn.way(leant(b, along)), turn.way(leant(b, down)))
+    let det = u[0] * v[1] - u[1] * v[0]
+    if std.f32.abs(det) < 0.0001 { return }
+    let light: f32 = 0.4
+    for l in SHOW_LIGHTS { light += 0.6 * std.f32.max(0.0, (l[0] * n[0] + l[1] * n[1] + l[2] * n[2]) / SHOW_SCALE) }
+    if light > 1.0 { light = 1.0 }
+    let (ox, oy) = (o[0] + SHOW_W.to_f32() * 0.5, o[1] + SHOW_H.to_f32() * 0.5)
+    let (x0, x1) = reach_of(ox, u[0], v[0], SHOW_W)
+    let (y0, y1) = reach_of(oy, u[1], v[1], SHOW_H)
+    if x0 >= x1 || y0 >= y1 { return }
+    s.rows = (std.num.min(s.rows.0, y0), std.num.max(s.rows.1, y1))
+    let (left, top) = (b.skin[side * 4].to_u64(), b.skin[side * 4 + 1].to_u64())
+    let (wide, high) = (b.skin[side * 4 + 2].to_f32(), b.skin[side * 4 + 3].to_f32())
+    // How far along and down the skin a step to the right goes.
+    let (p_step, q_step) = (v[1] / det, -u[1] / det)
+    for y in y0..y1 {
+        let dy = y.to_f32() + 0.5 - oy
+        let dx = x0.to_f32() + 0.5 - ox
+        let p0 = (dx * v[1] - dy * v[0]) / det
+        let q0 = (dy * u[0] - dx * u[1]) / det
+        for x in x0..x1 {
+            let steps = (x - x0).to_f32()
+            let (p, q) = (p0 + steps * p_step, q0 + steps * q_step)
+            if p < 0.0 || p >= 1.0 || q < 0.0 || q >= 1.0 { continue }
+            let i = y * SHOW_W + x
+            let near = o[2] + p * u[2] + q * v[2]
+            if near <= s.deep[i] { continue }
+            s.deep[i] = near
+            let from = ((top + (q * high).to_u64()) * SHOW_SKIN + left + (p * wide).to_u64()) * 3
+            for k in 0..3u64 { s.pixels[i * 4 + k] = (s.skin[from + k].to_f32() * light).to_u8() }
+        }
+    }
+}
+
+/// Whether the page has room for the gun in the hand.
+fn shows_gun(s: ic_ui.Screen) -> bool {
+    if !s.open { return false }
+    for w in s.page.widgets { if w is .HeldGun { return true } }
+    false
+}
+
+/// Draws the gun anew while a page shows it.
+pub fn GunShow.paint(mut s: GunShow, v: GunView, screen: ic_ui.Screen, now: f64) needs { marrow.Core, marrow.Gpu, marrow.Assets } {
+    if !shows_gun(screen) || v.held.gun < 0 {
+        s.since = -1.0
+        return
+    }
+    if !s.read {
+        s.read = true
+        if s.load(read_asset_file(SHOW_FILE) ?? []) { s.picture = ic_host.picture_new(SHOW_W.to_u32(), SHOW_H.to_u32()) }
+        if s.picture == 0 { ic_host.warn("the gunsmith bench shows no gun: its models or the room for a picture are missing") } else { let _ = s.send(0, SHOW_H) }
+    }
+    if s.picture == 0 { return }
+    if s.since < 0.0 { s.since = now } else if now - s.last < SHOW_EVERY { return }
+    s.last = now
+    let look = gun_look(v.held.gun, v.held)
+    if look != s.look {
+        s.look = look
+        let i = v.held.gun.to_u64()
+        let _ = s.dress(v.shapes[i], shape_id(v.t, i), v.held)
+    }
+    let was = s.rows
+    s.draw_turned((now - s.since) * 1000.0 / SHOW_MS_A_DEGREE % 360.0)
+    // What was there before has to go as well.
+    let _ = s.send(if was.1 > was.0 { std.num.min(was.0, s.rows.0) } else { s.rows.0 }, std.num.max(was.1, s.rows.1))
+}
+
+fn GunShow.send(s: GunShow, from: u64, end: u64) -> bool needs { marrow.Gpu } {
+    if from >= end { return true }
+    ic_host.picture_write(s.picture, 0, from.to_u32(), SHOW_W.to_u32(), (end - from).to_u32(), s.pixels[from * SHOW_W * 4..end * SHOW_W * 4])
+}
+
+/// Puts the picture into the room the page keeps for it.
+pub fn GunShow.draw(s: GunShow, screen: ic_ui.Screen) needs { marrow.Ui } {
+    if s.picture == 0 || s.since < 0.0 { return }
+    for i in 0..screen.windows() {
+        let w = screen.window(i)
+        if !(screen.page.widgets[w.widget] is .HeldGun) { continue }
+        let top = std.f32.max(w.box.y, screen.body.y)
+        let end = std.f32.min(w.box.y + w.box.h, screen.body.y + screen.body.h)
+        if end <= top { continue }
+        let k = std.f32.min(1.0, std.f32.min(w.box.w / (SHOW_W / 2).to_f32(), w.box.h / (SHOW_H / 2).to_f32()))
+        let (wide, high) = ((SHOW_W / 2).to_f32() * k, (SHOW_H / 2).to_f32() * k)
+        ic_host.clip(ic_host.box(w.box.x, top, w.box.w, end - top))
+        ic_host.picture_draw(s.picture, ic_host.box(w.box.x + (w.box.w - wide) * 0.5, w.box.y + (w.box.h - high) * 0.5, wide, high), (0.0, 0.0, 1.0, 1.0), 0xFFFFFFFF)
+        ic_host.unclip()
+    }
+}

@@ -1,0 +1,226 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The armored cash truck: every ten minutes, or as the settings say, one leaves the town while somebody is near, drives to its end, waits, and
+// goes home. The driving is decided by `Trip` in ic_move's crew.blood. Who robs it goes through `truck_robbed`.
+
+const TRUCK: str = "armored_truck"
+/// It goes to a port no farther from the town than this, or just somewhere.
+const PORT_NEAR: f64 = 700.0
+/// Nobody was near for so long: it is taken off the road.
+const TRUCK_ALONE: u32 = 1200
+
+/// So far away a road may be from where the truck starts or goes.
+const ROAD_NEAR: f64 = 120.0
+const ROAD_STEP: f64 = 6.0
+
+/// The truck on the road; there is one at most.
+struct Convoy {
+    uid: u32
+    trip: ic_move.Trip
+    alone: u32
+    /// Who has shot at it so far.
+    robbers: Vec<u32>
+}
+
+/// A player shot at the truck, the `first` one to do so, or blew up its back doors when `opened`.
+@derive(Copy)
+pub struct Robbery { pub player: u32, pub uid: u32, pub at: ic_fight.Spot, pub first: bool, pub opened: bool }
+
+fn truck_tick(mut g: Game, crowd: Crowd) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let every = g.settings.whole(ic_core.VEHICLES_CONVOY_INTERVAL_SECONDS).to_u64() * 20
+    if g.settings.on(ic_core.VEHICLES_CONVOYS_ENABLED) && g.clock % every == every / 2 {
+        for p in 0..crowd.count {
+            if crowd.dims[p] != 0 || crowd.xs[p] * crowd.xs[p] + crowd.zs[p] * crowd.zs[p] >= 150 * 150 { continue }
+            // From the east road, not out of the fountain in the middle of the plaza.
+            let to = truck_goal(mut g, (24.0, -17.0))
+            let _ = send_truck(mut g, (24.0, -17.0), to)
+            break
+        }
+    }
+    for (at, player, guards) in std.mem.take(mut g.garage.alarms) { raise_alarm(mut g, at, player, 64, true, 2, if guards { "you broke into an Ironclad Security vehicle" } else { "you broke into an army vehicle" }) }
+    g.drive_truck()
+    while g.garage.robberies.len() > 0 {
+        let r = g.garage.robberies.pop() ?? return
+        truck_robbed(mut g, r)
+    }
+}
+
+fn truck_goal(mut g: Game, from: (f64, f64)) -> (f64, f64) {
+    if g.waters.sea.nearest(ic_sea.Pos { x: from.0.to_i64(), y: 0, z: from.1.to_i64() }, PORT_NEAR) is .Some(k) {
+        let at = g.waters.sea.ports[k].pos
+        return (at.x.to_f64(), at.z.to_f64())
+    }
+    let (sin, cos) = ic_core.sin_cos(g.garage.rng.next_f64() * 6.283185307179586)
+    let far = 140.0 + g.garage.rng.next_f64() * 80.0
+    (from.0 + cos * far, from.1 + sin * far)
+}
+
+/// Told once for each player who shoots at it and once for the doors. The place for whatever else a robbery sets off.
+fn truck_robbed(mut g: Game, r: Robbery) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // The guards get out before the alarm, so that they hear it.
+    if r.first { g.guards_out(r) }
+    raise_alarm(mut g, r.at, r.player, 48, true, 2, "you attacked a cash truck")
+    if r.opened { truck_story(mut g, r.player, r.at) }
+}
+
+/// One gets out on each side. They are `fight`'s from then on: they shoot at whoever robs the truck, and go home later.
+fn Game.guards_out(mut g: Game, r: Robbery) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let .Some(i) = g.garage.m.find(r.uid) else { return }
+    let (sin, cos) = ic_core.sin_cos(g.garage.m.v[i].yaw * 0.017453292519943295)
+    for side in [2.6f64, -2.6] {
+        let (x, z) = (cell(g.garage.m.v[i].x + cos * side).to_i32(), cell(g.garage.m.v[i].z + sin * side).to_i32())
+        let y = free_column(r.at.dim, x, r.at.y, z, 2) ?? r.at.y
+        g.combat.guards.sent.push(Sent { key: g.combat.guards.next, from: ic_people.block(r.at.dim, x, y, z) })
+        g.combat.guards.next += 1
+    }
+    show_fighters(mut g)
+}
+
+/// Sends an armored truck with two guards from one place of the overworld to another; 0 when one is on the road
+/// already, the places are nearer than 20 blocks, or nobody has loaded the land there.
+pub fn send_truck(mut g: Game, from: (f64, f64), to: (f64, f64)) -> u32 needs { marrow.WorldRead } {
+    let (dx, dz) = (to.0 - from.0, to.1 - from.1)
+    let far = ic_core.hypot(dx, dz)
+    if g.garage.haul.len() > 0 || far < 20.0 { return 0 }
+    let (x, z) = (from.0 + dx / far * 3.0, from.1 + dz / far * 3.0)
+    let .Some(ground) = ic_host.ground_top(0, cell(x).to_i32(), cell(z).to_i32()) else { return 0 }
+    let i = g.garage.add(g.garage.m.t.profile_id(TRUCK), 0, x, ground.to_f64() + 1.1, z, ic_core.atan2(-dx, dz) * 57.29577951308232)
+    let uid = g.garage.m.v[i].uid
+    // Three to six bundles wherever they fell; one may land on another.
+    let n = 3 + g.garage.rng.next_int(4)
+    for _k in 0..n {
+        let slot = g.garage.rng.next_int(g.garage.m.v[i].extra.cargo.len())
+        g.garage.m.v[i].extra.cargo[slot] = ic_move.CargoStack { item: our("cash_bundle"), count: 4 + g.garage.rng.next_int(13).to_u32() }
+    }
+    g.garage.stands[i].hand = Hand { on: true }
+    g.garage.haul.push(Convoy { uid: uid, trip: ic_move.Trip.new(g.truck_way(from, to), to), alone: 0, robbers: [] })
+    uid
+}
+
+/// Where the truck is and whether its doors are open, `.None` when none is on the road.
+pub fn Garage.truck_place(g: Garage) -> Option<(ic_fight.Spot, bool)> {
+    if g.haul.len() == 0 { return .None }
+    match g.m.find(g.haul[0].uid) { .Some(i) => .Some((g.spot_of(i), g.m.v[i].flags & DOORS_OPEN != 0)), .None => .None }
+}
+
+fn Garage.spot_of(g: Garage, i: u64) -> ic_fight.Spot { ic_fight.Spot { dim: g.m.v[i].dim, x: cell(g.m.v[i].x).to_i32(), y: cell(g.m.v[i].y).to_i32(), z: cell(g.m.v[i].z).to_i32() } }
+
+/// Along the roads where some lead there, or else straight on.
+fn Game.truck_way(mut g: Game, from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+    let .Some(road) = g.streets.roads.route(from.0, from.1, to.0, to.1, ROAD_NEAR) else { return straight_way(from, to) }
+    let out: Vec<(f64, f64)> = []
+    let s = 0.0
+    while s < road.length() {
+        let p = road.at(s)
+        out.push((p.0, p.2))
+        s += ROAD_STEP
+    }
+    if out.len() < 2 { return straight_way(from, to) }
+    let end = road.at(road.length())
+    out.push((end.0, end.2))
+    out
+}
+
+/// A place every 18 blocks and the end.
+fn straight_way(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+    let (dx, dz) = (to.0 - from.0, to.1 - from.1)
+    let far = ic_core.hypot(dx, dz)
+    let out: Vec<(f64, f64)> = []
+    let d = 18.0
+    while d < far {
+        out.push((from.0 + dx / far * d, from.1 + dz / far * d))
+        d += 18.0
+    }
+    out.push(to)
+    out
+}
+
+/// A player did something to vehicle `i`; the truck's guards take it badly.
+fn Garage.robbed(mut g: Garage, i: u64, player: u32, opened: bool) {
+    if g.haul.len() == 0 || g.haul[0].uid != g.m.v[i].uid { return }
+    // Each player's shots count once, or every bullet would call the guards anew.
+    let known = g.haul[0].robbers.contains(player)
+    if known && !opened { return }
+    if !known { g.haul[0].robbers.push(player) }
+    let first = !g.haul[0].trip.provoked
+    g.haul[0].trip.provoked = true
+    if opened { g.haul[0].trip.wait = std.num.max(g.haul[0].trip.wait, 600) }
+    g.robberies.push(Robbery { player: player, uid: g.haul[0].uid, at: g.spot_of(i), first: first, opened: opened })
+}
+
+fn Game.drive_truck(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.garage.haul.len() == 0 { return }
+    let .Some(i) = g.garage.m.find(g.garage.haul[0].uid) else {
+        g.garage.haul.clear()
+        return
+    }
+    if g.garage.m.v[i].flags & 64 != 0 || g.garage.m.v[i].wrecked != 0 {
+        g.garage.stands[i].hand = Hand {}
+        return
+    }
+    if g.garage.stands[i].entity == 0 {
+        g.garage.haul[0].alone += 1
+        if g.garage.haul[0].alone > TRUCK_ALONE { g.off_the_road(i) }
+        return
+    }
+    g.garage.haul[0].alone = 0
+    let (x, z, yaw) = (g.garage.m.v[i].x, g.garage.m.v[i].z, g.garage.m.v[i].yaw)
+    let doors = g.garage.m.v[i].flags & DOORS_OPEN != 0
+    let top = g.garage.m.t.hot[g.garage.m.v[i].profile.to_u64()].max_speed
+    let wet = g.garage.haul[0].trip.wait == 0 && g.garage.water_ahead(i)
+    let step = g.garage.haul[0].trip.step(g.combat.rules.t.mth, x, z, yaw.to_f32(), g.garage.m.v[i].vx, g.garage.m.v[i].vz, top, doors, wet)
+    let hand = Hand { on: true }
+    match step {
+        .Drive { fwd, steer } => {
+            hand.fwd = fwd.to_f64()
+            hand.steer = steer.to_f64()
+        },
+        // It knows no other way: at the end of this one it stops.
+        .AskWay => if g.garage.haul[0].trip.at >= g.garage.haul[0].trip.way.len() { g.garage.haul[0].trip.goal = .None },
+        .Stuck { diff } => if !g.garage.nudge(i) { g.garage.haul[0].trip.back_off(diff) },
+        .Over => {
+            g.off_the_road(i)
+            return
+        },
+    }
+    g.garage.stands[i].hand = hand
+}
+
+fn Game.off_the_road(mut g: Game, i: u64) needs { marrow.WorldWrite } {
+    g.garage.haul.clear()
+    g.garage.remove(mut g.scene, i)
+}
+
+fn Garage.water_ahead(g: Garage, i: u64) -> bool needs { marrow.WorldRead } {
+    let (sin, cos) = ic_core.sin_cos(g.m.v[i].yaw * 0.017453292519943295)
+    let (x, y, z) = (cell(g.m.v[i].x - sin * 3.0).to_i32(), cell(g.m.v[i].y).to_i32(), cell(g.m.v[i].z + cos * 3.0).to_i32())
+    for d in 0..2i32 {
+        let state = ic_host.get_block(g.m.v[i].dim, x, y - d, z)
+        if state != 0 && ic_host.block_kind(state).name == "minecraft:water" { return true }
+    }
+    false
+}
+
+/// A short push ahead, only where the whole truck fits all the way and there is ground under it.
+fn Garage.nudge(mut g: Garage, i: u64) -> bool needs { marrow.WorldRead } {
+    let (sin, cos) = ic_core.sin_cos(g.m.v[i].yaw * 0.017453292519943295)
+    let body = g.m.body(i)
+    if !g.terrain.look(g.m.v[i].dim, ic_move.reach(body, [-sin * 1.5, 0.0, cos * 1.5], 1.0)) { return false }
+    for k in 1..7 {
+        let d = k.to_f64() * 0.25
+        if g.terrain.blocked(moved(body, -sin * d, 0.05, cos * d)) { return false }
+    }
+    if !g.terrain.blocked(moved(body, -sin * 1.5, -0.6, cos * 1.5)) { return false }
+    g.m.v[i].x -= sin * 1.5
+    g.m.v[i].y += 0.05
+    g.m.v[i].z += cos * 1.5
+    true
+}
+
+fn moved(s: ic_move.Solid, x: f64, y: f64, z: f64) -> ic_move.Solid {
+    ic_move.Solid { lo: [s.lo[0] + x, s.lo[1] + y, s.lo[2] + z], hi: [s.hi[0] + x, s.hi[1] + y, s.hi[2] + z] }
+}
+
+fn Garage.saved_haul(g: Garage) -> Vec<(u32, ic_move.Trip)> {
+    [(h.uid, ic_move.Trip { age: 0, moved_on: 0, stuck: 0, back: 0, back_side: 1.0, last_x: 0.0, last_z: 0.0, ..h.trip.clone() }) for h in g.haul]
+}

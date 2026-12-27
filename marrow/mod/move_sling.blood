@@ -1,0 +1,117 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// The heavy-lift helicopter's winch: the pilot's action key hooks the vehicle below and lets it go again. What hangs there
+// goes along under the helicopter and does not drive. As in the original no save remembers a hook.
+
+const CABLE: f64 = 3.0
+/// How far to each side and below the helicopter the hook finds something.
+const HOOK_SIDE: f64 = 4.5
+const HOOK_DEPTH: f64 = 18.0
+
+/// Which vehicle hangs under which, and how it is turned against it.
+@derive(Copy)
+struct Sling { heli: u32, load: u32, turn: f64 }
+
+/// Whether the hook takes it: what stands empty, but no aircraft that flies itself, ship, display car or manned vehicle.
+fn Garage.slingable(g: Garage, i: u64) -> bool {
+    let v = g.m.v[i]
+    let hot = g.m.t.hot[v.profile.to_u64()]
+    let id = g.m.t.ids[v.profile.to_u64()]
+    v.extra.passengers.len() == 0 && v.slung == 0 && v.removed == 0 && !v.extra.display && !g.stands[i].hand.on && !g.stands[i].crew.on
+        && g.stands[i].entity != 0 && hot.kind != 2 && hot.kind != 4 && id != "fighter_jet" && id != "stealth_jet"
+}
+
+/// What the hook of helicopter `h` would take, the nearest to the line straight down.
+fn Garage.under_hook(g: Garage, h: u64) -> Option<u64> {
+    let v = g.m.v[h]
+    let zone = ic_move.Solid { lo: [v.x - HOOK_SIDE, v.y - HOOK_DEPTH, v.z - HOOK_SIDE], hi: [v.x + HOOK_SIDE, v.y - 0.5, v.z + HOOK_SIDE] }
+    let best: Option<u64> = .None
+    let near = 1.0e9
+    for i in 0..g.m.len() {
+        if i == h || g.m.v[i].dim != v.dim || !g.slingable(i) || !g.m.body(i).meets(zone) { continue }
+        let far = ic_core.hypot(g.m.v[i].x - v.x, g.m.v[i].z - v.z)
+        if far < near {
+            near = far
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// The winch key of helicopter `h`; what to tell its pilot.
+fn Garage.winch(mut g: Garage, h: u64) -> str needs { marrow.WorldRead } {
+    let uid = g.m.v[h].uid
+    for k in 0..g.slings.len() {
+        if g.slings[k].heli != uid { continue }
+        g.let_go(k)
+        return "Load released"
+    }
+    let .Some(i) = g.under_hook(h) else { return "Nothing under the hook - hover above a vehicle or crate" }
+    g.slings.push(Sling { heli: uid, load: g.m.v[i].uid, turn: degrees_between(g.m.v[h].yaw, g.m.v[i].yaw) })
+    g.m.v[h].hooked = 1
+    g.m.v[i].slung = 1
+    "Load hooked"
+}
+
+/// Opens hook `k`. A load that was let down into the ground comes to stand on it.
+fn Garage.let_go(mut g: Garage, k: u64) needs { marrow.WorldRead } {
+    let s = g.slings.swap_remove(k) ?? return
+    if g.m.find(s.heli) is .Some(h) { g.m.v[h].hooked = 0 }
+    let .Some(i) = g.m.find(s.load) else { return }
+    g.m.v[i].slung = 0
+    g.m.v[i].on_ground = 0
+    let body = g.m.body(i)
+    let all = body
+    all.hi[1] += CABLE
+    if !g.terrain.look(g.m.v[i].dim, all) { return }
+    for up in 0..13 {
+        let there = body
+        there.lo[1] += up.to_f64() * 0.25 + 0.01
+        there.hi[1] += up.to_f64() * 0.25
+        if g.terrain.blocked(there) { continue }
+        if up > 0 { g.m.v[i].y += up.to_f64() * 0.25 }
+        return
+    }
+}
+
+/// Helicopter and load of a hook, while both are there.
+fn Garage.hanging(g: Garage, s: Sling) -> Option<(u64, u64)> {
+    let .Some(h) = g.m.find(s.heli) else { return .None }
+    let .Some(i) = g.m.find(s.load) else { return .None }
+    if g.stands[h].entity == 0 || g.stands[i].entity == 0 || g.m.v[h].dim != g.m.v[i].dim || g.m.v[h].wrecked != 0 { return .None }
+    .Some((h, i))
+}
+
+/// Once a tick, after all have moved: keys, and every load to its place under its helicopter.
+fn Garage.swing_loads(mut g: Garage, mut scene: ic_scene.Scene) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pressed = std.mem.take(mut g.winch_keys)
+    for uid in pressed {
+        let .Some(h) = g.m.find(uid) else { continue }
+        if g.m.v[h].extra.passengers.len() == 0 { continue }
+        let .Some(r) = g.rider_of(g.m.v[h].extra.passengers[0]) else { continue }
+        ic_host.say_bar(r.id, g.winch(h))
+    }
+    let k: u64 = 0
+    while k < g.slings.len() {
+        let s = g.slings[k]
+        let .Some((h, i)) = g.hanging(s) else {
+            g.let_go(k)
+            continue
+        }
+        let (x, y, z) = (g.m.v[h].x, g.m.v[h].y - 0.3 - CABLE - g.m.t.height[g.m.v[i].profile.to_u64()], g.m.v[h].z)
+        let yaw = g.m.v[h].yaw + s.turn
+        if g.m.v[i].x != x || g.m.v[i].y != y || g.m.v[i].z != z || g.m.v[i].yaw != yaw {
+            g.m.v[i].x = x
+            g.m.v[i].y = y
+            g.m.v[i].z = z
+            g.m.v[i].yaw = yaw
+            g.pose(i)
+            g.draw(mut scene, i)
+        }
+        g.m.v[i].vx = 0.0
+        g.m.v[i].vy = 0.0
+        g.m.v[i].vz = 0.0
+        g.m.v[i].on_ground = 0
+        k += 1
+    }
+}

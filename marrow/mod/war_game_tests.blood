@@ -1,0 +1,887 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Sites, guards and attacks in the simulated world: player 1 owns the chunk they stand in.
+
+const WT_SITE: u64 = 1
+
+fn wt_world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let sim = pt_world()
+    for x in -10..25i32 { for z in -10..11i32 { marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES, x, z, 64) } }
+    sim
+}
+
+/// The player has an account, a tablet, money and the land.
+fn wt_start(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game, money: i64) -> u64 needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    pt_run(sim, mut g, 45)
+    let me = g.trade.account(1)
+    // the other player is no guest there, and guards mind strangers
+    gt_move(2, 0, -30.5)
+    g.trade.market.add_personal(me, money, "Gift", 0)
+    g.realty.land.deeds.push(ic_site.Deed { id: WT_SITE, what: .Chunk, area: ic_site.Area { x0: 0, z0: 0, x1: 15, z1: 15 }, owner: ic_site.Person { key: me, name: "Ann" },
+        company: "", paid: 300, sign: "", partners: [], heirs: [], heirs_of: "" })
+    me
+}
+
+/// The ids of the shown people of the war: guards, or those who fight.
+fn wt_shown(g: Game, fighters: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in g.folk.cast.members { if m.area == Area.War.number() && (m.key % 2 == FIGHTER) == fighters { out.push(m.id) } }
+    out
+}
+
+/// Until the first wave of an ordered attack is there: a minute of warning, five seconds at the site, and the way in.
+fn wt_wave(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut g: Game) needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    pt_run(sim, mut g, 1240)
+    for _i in 0..20 { if wt_shown(g, true).is_empty() { pt_run(sim, mut g, 40) } }
+}
+
+test "a guard is hired in the Security app, comes, answers their boss, dies and is replaced" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 5000)
+        tb_app(mut g, 1, "Security")
+        assert gt_seen(g, 1).title == "Security"
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 1, 0, "")
+        let money = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_war.DO_HIRE, WT_SITE.to_i64(), 0, "").contains("is hired and paid") && tt_money(g, 1) == money - 1500
+        pt_run(sim, mut g, 80)
+        let all = wt_shown(g, false)
+        assert all.len() == 1 && gt_chat_has(sim, "reported for duty")
+        let post = g.camp.war.book.guards[0].post
+        assert post.y == 64 && post.x >= 0 && post.x <= 15 && post.z >= 0 && post.z <= 10
+        // They hold a gun, take no harm from their boss, and bring up the app when clicked.
+        assert (look_of_person(g.folk, all[0]) >> 17u32) & 31u32 != 0u32
+        let a = pt_actor(g, all[0])
+        assert area_hurt(mut g, ic_host.Hurt { player: 1, ..pt_hurt(a.x, a.y, a.z) }) && !area_hurt(mut g, ic_host.Hurt { player: 2, ..pt_hurt(a.x, a.y, a.z) })
+        assert pt_click(mut g, 1, a.x, a.y, a.z) && gt_seen(g, 1).title == "Security" && g.camp.looks[g.camp.look(me)].guard == g.camp.war.book.guards[0].id
+        assert tt_click(mut g, 1, ic_war.DO_FOLLOW, 0, 0, "") == "1 guard follows you."
+        // A save keeps them.
+        let data = area_save(g, .War)
+        let back = Game.new()
+        assert (try area_load(mut back, .War, data.clone())) is .Ok(_) && area_save(back, .War) == data && back.camp.war.book.guards.len() == 1
+        assert (try area_load(mut back, .War, data[0..data.len() - 2].to_vec())) is .Err(_)
+        g.folk.cast.died(mut g.folk.crowd, all[0])
+        pt_run(sim, mut g, 40)
+        assert wt_shown(g, false).len() == 0 && gt_chat_has(sim, "(guard) was killed")
+        g.lands.realm.now += 6000
+        pt_run(sim, mut g, 80)
+        // The replacement costs 450; the guide paid 200 meanwhile for the land they own.
+        assert gt_chat_has(sim, "[Guide] Done: Buy a property")
+        assert wt_shown(g, false).len() == 1 && tt_money(g, 1) == money - 1500 - 450 + 200
+        assert g.camp.war.book.guards[0].post == post && g.camp.war.book.guards[0].task == .Post && g.camp.fresh.is_empty()
+    }
+}
+
+test "a fight is over two seconds after its owner has left" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        let b = war_boss(mut g, 1, me)
+        war_places(mut g, 1, me, b)
+        let _ = g.lands.realm.crime_add_standing(g.lands.t, me, "black_ledger", -60, "for the tale")
+        let turn = ic_war.Turn.new(realm_clock(g))
+        assert g.camp.war.act(b, .Declare, "black_ledger", mut g.lands.realm, g.lands.t, mut g.trade.market, mut turn).starts_with("You are at war")
+        // somebody who is not in the game
+        g.camp.war.raids[0].owner = 4242
+        pt_run(sim, mut g, 20)
+        assert g.camp.war.raids.any({ r => r.owner == 4242 })
+        pt_run(sim, mut g, 30)
+        assert !g.camp.war.raids.any({ r => r.owner == 4242 })
+    }
+}
+
+test "guards who are all sent to one place get a spot each" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        mt_vitals(sim, 0, 20.0)
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 7.5, y: 64.0, z: 7.5 }, 0.0, 0.0)
+        for n in 0..4u64 { wf_guard(mut g, 101 + n, me, 0, 2, 2) }
+        tb_app(mut g, 1, "Security")
+        assert tt_click(mut g, 1, ic_war.DO_POST, 0, 0, "") == "4 guards keep this post."
+        for a in g.camp.war.book.guards {
+            assert a.post.y == 64 && std.num.max((a.post.x - 7).abs(), (a.post.z - 7).abs()) <= 1
+            assert !g.camp.war.book.guards.any({ o => o.id != a.id && o.post == a.post })
+        }
+    }
+}
+
+test "an attack somebody stands up to is fought by people who walk in, and beaten when they are down" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        assert g.command(1, "indc war nobody", 4) is .Some(no) && no.starts_with("Unknown source")
+        assert g.command(1, "indc war black_ledger", 4) is .Some(yes) && yes.contains("on its way") && gt_chat_has(sim, "Your defence 0 against their")
+        assert g.camp.war.waits(me) > 0
+        // the button in the chat and what it types
+        assert gt_chat_has(sim, "[{\"text\":\"[Pay them off: $") && gt_chat_has(sim, "\"command\":\"/indcthreat pay\"")
+        assert g.command(1, "indcthreat", 0) == .Some("") && gt_chat_has(sim, "Damaged machines: 0. Held stacks: 0.")
+        wt_wave(sim, mut g)
+        assert gt_chat_has(sim, "Hold them off!")
+        let r = g.camp.war.raid(me) ?? 99
+        let walk: u64 = 0
+        for u in g.camp.war.raids[r].units { if u.vehicle == "" { walk += 1 } }
+        assert wt_shown(g, true).len() == walk && walk >= 4
+        for id in wt_shown(g, true) { g.folk.cast.died(mut g.folk.crowd, id) }
+        // Those who came in a vehicle are beaten when it is a wreck.
+        for u in g.camp.war.raids[r].units { if g.garage.m.find(u.ride) is .Some(v) { g.garage.m.v[v].wrecked = 100 } }
+        pt_run(sim, mut g, 40)
+        assert g.camp.war.raid(me) is .None && gt_chat_has(sim, "Raid defeated.") && wt_shown(g, true).len() == 0
+        assert g.camp.war.book.harm.len() == 0
+    }
+}
+
+test "a loaded sentry counts for the defence and fires at whoever attacks, not at the guards" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunks_loaded(sim, 0, -3, -3, 3, 3, true)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 50000)
+        g.place(ic_host.broken_event(0, [7, 64, 7], "indcomplex:sentry_heavy", 1))
+        assert g.combat.posts.all.len() == 1
+        tb_app(mut g, 1, "Security")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 1, 0, "")
+        assert tt_click(mut g, 1, ic_war.DO_HIRE, WT_SITE.to_i64(), 0, "").contains("is hired and paid")
+        pt_run(sim, mut g, 80)
+        // Player 2 has a boss as well, without land.
+        let boss = g.camp.war.boss(me) ?? 99
+        assert g.camp.war.bosses[boss].places[0].guns == 0
+        assert g.combat.posts.all[0].s.load(g.combat.rules.t, .Rifle, 64, 64) > 0
+        assert g.command(1, "indc war black_ledger", 4) is .Some(yes) && yes.contains("on its way") && g.camp.war.bosses[boss].places[0].guns == 3
+        wt_wave(sim, mut g)
+        assert wt_shown(g, true).len() > 0
+        pt_run(sim, mut g, 400)
+        let left = g.combat.posts.all[0].s.rounds(g.combat.rules.t)
+        assert left < 64
+        // The guard stands right beside it and has all their health.
+        for a in g.folk.actors { if wt_shown(g, false).contains(a.id) { assert ft_health(a.entity) > 0.0 } }
+    }
+}
+
+test "a runner carries ammo from the dump to an empty sentry, and a guard walks the round of the radio" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 50000)
+        g.place(ic_host.broken_event(0, [7, 64, 7], "indcomplex:sentry_heavy", 1))
+        let dump = ic_host.broken_event(0, [3, 64, 3], "indcomplex:ammo_dump", 1)
+        g.place(dump)
+        assert ic_host.set_player_stack_meta(1, 9, item_hash("rifle_ammo"), 50, 0) && ic_host.set_player_stack_meta(1, 10, item_hash("shaft"), 5, 0)
+        assert g.use_block(dump) && gt_seen(g, 1).title == "Ammo dump"
+        assert tt_click(mut g, 1, ic_war.DO_STORE, 0, 0, "") == "Stored 50."
+        assert ic_host.player_stack_get(1, 9).count == 0 && ic_host.player_stack_get(1, 10).count == 5
+        tb_app(mut g, 1, "Security")
+        let _ = tt_click(mut g, 1, ic_ui.VERB_TAB, 1, 0, "")
+        assert tt_click(mut g, 1, ic_war.DO_HIRE, WT_SITE.to_i64(), ic_war.RUNNER, "").contains("(ammo runner) is hired and paid")
+        assert tt_click(mut g, 1, ic_war.DO_HIRE, WT_SITE.to_i64(), 0, "").contains("(Rookie guard) is hired and paid")
+        pt_run(sim, mut g, 700)
+        assert g.combat.posts.all[0].s.rounds(g.combat.rules.t) == 50
+        assert g.camp.war.book.dumps[0].total() == 0 && g.camp.war.book.guards[0].moved == 50
+
+        assert g.combat.guards.radio_point(me, ic_people.block(0, 12, 64, 2)) == 1 && g.combat.guards.radio_point(me, ic_people.block(0, 12, 64, 12)) == 2
+        let guard = g.camp.war.book.guards[1].id
+        assert war_radio(mut g, 1, guard * 2)
+        assert g.camp.war.book.guards[1].task == .Patrol && radio_route(g, me).is_empty()
+        let legs: Vec<u64> = []
+        for _n in 0..40 {
+            pt_run(sim, mut g, 20)
+            if !legs.contains(g.camp.war.book.guards[1].leg) { legs.push(g.camp.war.book.guards[1].leg) }
+        }
+        assert legs.len() == 2
+        // What the dump holds falls out when it is taken down.
+        assert g.camp.war.book.dumps[0].put("rifle_ammo", 100) == 100
+        let _ = g.break_block(dump)
+        assert g.camp.war.book.dumps.len() == 0 && g.camp.war.guard(guard) is .Some(_) && me != 0
+    }
+}
+
+/// The same click while sneaking.
+fn sneaking(ev: ic_host.Event) -> ic_host.Event { ic_host.Event { flags: ev.flags | ic_host.FLAG_SNEAK, ..ev } }
+
+test "an engine is bolted in and fired for a certificate, and a missile on a target passes the range" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 5000)
+        ft_state(sim, 40, "indcomplex:engine_test_stand[facing=south]")
+        ic_host.set_block(0, 5, 64, 5, 40)
+        let stand = ic_host.broken_event(0, [5, 64, 5], "indcomplex:engine_test_stand", 1)
+        g.place(stand)
+        assert g.use_block(stand) && gt_seen(g, 1).title == "Engine Test Stand"
+        let v = View { area: .War, kind: ic_war.PAGE_STAND, dim: 0, x: 5, y: 64, z: 5 }
+        let engine = ic_host.StackInfo { bits: item_hash("rocket_engine"), count: 1, meta: ic_host.stack_meta_write(0, true, 0) }
+        assert area_slots(g, v) == 1 && area_room(g, 1, v, 0, engine) == 1 && area_room(g, 1, v, 0, plain_stack("orbital_rocket")) == 0
+        assert tt_click(mut g, 1, ic_war.DO_BURN, 0, 0, "") == "Bolt a rocket engine into the stand first."
+        area_set(mut g, 1, v, 0, engine)
+        assert area_get(g, 1, v, 0).bits == engine.bits && area_get(g, 1, v, 0).meta == engine.meta
+        assert tt_click(mut g, 1, ic_war.DO_BURN, 0, 0, "") == ""
+        pt_run(sim, mut g, 180)
+        assert g.camp.war.book.stands[0].thrust > 170 && !g.combat.rules.perk_has(me, "cert_engine")
+        // Its model holds the engine and burns, and tells the client to shake at full strength.
+        let burning = wt_model(g, 5, 64, 5)
+        assert burning.model == ic_scene.model_key("engine_test_stand") && burning.look == 1 && burning.flags == ic_mesh.MF_ENGINE | ic_mesh.MF_AB && burning.aim_yaw > 0.24
+        pt_run(sim, mut g, 90)
+        assert g.combat.rules.perk_has(me, "cert_engine") && g.camp.war.book.stands[0].thrust == 0
+        assert wt_model(g, 5, 64, 5).flags == 0
+
+        let desk = ic_host.broken_event(0, [2, 64, 2], "indcomplex:range_console", 1)
+        g.place(desk)
+        g.place(ic_host.broken_event(0, [12, 64, 9], "indcomplex:range_target", 1))
+        assert g.use_block(sneaking(desk)) && g.camp.war.book.desks[0].trial is .Hot { .. }
+        pt_run(sim, mut g, 10)
+        // Its lamp counts, the board stands.
+        assert wt_model(g, 2, 64, 2).flags == 1 && wt_model(g, 12, 64, 9).flags == 0 && wt_model(g, 12, 64, 9).aim_pitch == 0.0
+        g.combat.launch_tactical(0, 1, ic_fight.vec3(-60.0, 70.0, 9.5), ic_fight.vec3(12.5, 64.0, 9.5))
+        // The console forgets the hits at every full 600 ticks, so look as soon as the test is over.
+        for _i in 0..400 { if !g.combat.rules.perk_has(me, "cert_missile_1") { pt_run(sim, mut g, 1) } }
+        assert g.combat.rules.perk_has(me, "cert_missile_1") && g.camp.war.book.desks[0].trial is .Passed && g.camp.war.book.desks[0].hits.len() == 1
+        pt_run(sim, mut g, 16)
+        assert wt_model(g, 12, 64, 9).flags == HIT_PART && wt_model(g, 12, 64, 9).aim_pitch > 0.21
+        // Taking the stand down gives the engine back, once.
+        let _ = g.break_block(stand)
+        assert g.camp.war.book.stands.len() == 0 && wt_model(g, 5, 64, 5).model == 0
+    }
+}
+
+/// What a player sees of ours at a block.
+fn wt_model(g: Game, x: i64, y: i64, z: i64) -> ic_scene.Prop { g.scene.get(proving_prop(ic_war.Spot { x: x, y: y, z: z })) ?? ic_scene.Prop {} }
+
+/// The welding robot at 12, 64, 3 or the assembly robot beside it, as work draws it.
+fn wt_robot(g: Game, welds: bool) -> ic_scene.Prop {
+    let x: i64 = if welds { 12 } else { 13 }
+    g.scene.get(ic_scene.block_prop_id(Area.Work.number(), 0, x, 64, 3)) ?? ic_scene.Prop {}
+}
+
+test "radar, gun and launcher are seen where they stand, and a rocket is seen until it is in orbit" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = wt_start(sim, mut g, 5000)
+        let dish = ic_host.broken_event(0, [3, 64, 3], "indcomplex:radar_dish", 1)
+        g.place(dish)
+        g.place(ic_host.broken_event(0, [6, 64, 3], "indcomplex:aa_gun", 1))
+        // A command put this one down, so it is seen from its first use, which opens no page.
+        let _ = g.use_block(ic_host.broken_event(0, [9, 64, 3], "indcomplex:sam_launcher", 1))
+        pt_run(sim, mut g, 11)
+        assert wt_model(g, 3, 64, 3).spin > 0.3 && wt_model(g, 6, 64, 3).model == ic_scene.model_key("aa_gun") && wt_model(g, 9, 64, 3).look == 4
+        assert g.camp.war.book.barracks.len() == 0 && g.camp.war.book.shown.len() == 3
+        let arm = ic_host.broken_event(0, [12, 64, 3], "indcomplex:welding_robot", 1)
+        g.place(arm)
+        let _ = g.use_block(arm)
+        assert rt_told(sim, 1, "Welding Robot: no machine within 7 blocks")
+        pt_run(sim, mut g, 10)
+        // Work draws it, and war does not draw it a second time.
+        assert wt_robot(g, true).model == ic_scene.model_key("welding_robot") && wt_robot(g, true).flags == 0 && wt_robot(g, true).yaw == 0.0
+        assert wt_model(g, 12, 64, 3).model == 0
+        let rivets = ic_host.broken_event(0, [13, 64, 3], "indcomplex:aircraft_assembly_robot", 1)
+        g.place(rivets)
+        pt_run(sim, mut g, 10)
+        assert wt_robot(g, false).model == ic_scene.model_key("aircraft_assembly_robot") && wt_robot(g, false).yaw == 0.0 && wt_model(g, 13, 64, 3).model == 0
+        // Beside a machine of its kind an arm moves and lights up while that works, and stands still again when it does not.
+        for welds in [true, false] {
+            let id = if welds { "robot_weld_cell" } else { "pharma_clean_room" }
+            let z: i64 = if welds { 7 } else { -3 }
+            let kind = g.work.t.machine(id)
+            let m = g.work.put(ic_work.Place { dim: 0, kind: kind, pos: ic_work.Pos.new(12, 64, z), face: 0 }).idx
+            g.work.machines[m].job = g.work.t.machines[kind.to_u64()].jobs[0] + 1
+            // A robot looks at its machine every 20 ticks, and is drawn at most 4 later.
+            pt_run(sim, mut g, 24)
+            assert wt_robot(g, true).flags == 0 && wt_robot(g, false).flags == 0
+            g.work.machines[m].total = 100000
+            g.work.machines[m].running = true
+            g.work.machines[m].in_process = true
+            pt_run(sim, mut g, 24)
+            assert wt_robot(g, welds).flags == ic_mesh.MF_ENGINE && wt_robot(g, !welds).flags == 0
+            g.work.machines[m].in_process = false
+            pt_run(sim, mut g, 24)
+            assert wt_robot(g, welds).flags == 0
+            assert work_break(mut g, 0, ic_work.Pos.new(12, 64, z))
+        }
+        let _ = g.break_block(rivets)
+        assert wt_robot(g, false).model == 0 && wt_robot(g, true).model != 0
+        // Blocks of a building nobody put up are shown by their state alone, and nothing of them is kept.
+        let kept = g.camp.war.save()
+        assert show_block(mut g, 0, 14, 64, 3, "indcomplex:range_radar[facing=west]") && show_block(mut g, 0, 15, 64, 3, "sam_launcher")
+        assert wt_model(g, 14, 64, 3).yaw == 0.25 && wt_model(g, 15, 64, 3).look == 4
+        assert !show_block(mut g, 0, 16, 64, 3, "minecraft:stone") && g.camp.war.save() == kept
+        let _ = g.break_block(ic_host.broken_event(0, [14, 64, 3], "indcomplex:range_radar", 1))
+        assert wt_model(g, 14, 64, 3).model == 0
+        let _ = g.break_block(arm)
+        let _ = g.break_block(dish)
+        assert wt_robot(g, true).model == 0 && wt_model(g, 3, 64, 3).model == 0 && g.camp.war.book.shown.len() == 2
+
+        g.camp.war.book.climbs.push(ic_war.Climb { id: 7, x: 8.5, y: 67.5, z: 8.5, from: 67.5, age: 0, payload: .None, by: 0 })
+        pt_run(sim, mut g, 60)
+        let up = g.scene.get(climb_prop(7)) ?? ic_scene.Prop {}
+        assert up.model == ic_scene.model_key("proving_rocket") && up.look == 1 && up.y > 70.0
+        for _i in 0..400 { if g.camp.war.book.climbs.len() > 0 { pt_run(sim, mut g, 1) } }
+        assert g.camp.war.book.climbs.len() == 0 && g.scene.get(climb_prop(7)) is .None
+
+        // A satellite works for its owner wherever perks are asked for: the uplink, shops and the map.
+        let me = g.trade.account(1)
+        assert g.combat.rules.perk_list(me).is_empty()
+        g.camp.war.book.climbs.push(ic_war.Climb { id: 8, x: 8.5, y: 406.0, z: 8.5, from: 67.5, age: 200, payload: .Some(.Recon), by: me })
+        pt_run(sim, mut g, 2)
+        assert g.combat.rules.perk_list(me) == ["recon"]
+        assert g.trade.market.news.stories.count({ s => s.kind == "space" && s.big && s.headline.ends_with(" puts a ${g.trade.market.item_name("recon_satellite")} into orbit") }) == 1
+    }
+}
+
+/// The same click with a Network Key in the hand.
+fn with_key(ev: ic_host.Event) -> ic_host.Event { ic_host.Event { item_hash: item_hash("network_key"), ..ev } }
+
+test "a Network Key links an iron door to the console, and the lockdown switch shuts it and sounds the siren" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 5000)
+        for (i, name) in [(30u32, "command_console[facing=south,half_main=main]"), (31, "command_console[facing=south,half_main=side]"), (32, "alarm_siren[active=false,facing=north]"), (33, "alarm_siren[active=true,facing=north]")] {
+            ft_state(sim, i, "indcomplex:$name")
+        }
+        ft_state(sim, 34, "minecraft:iron_door[half=lower,open=false]")
+        ft_state(sim, 35, "minecraft:iron_door[half=upper,open=false]")
+        ft_state(sim, 36, "minecraft:iron_door[half=lower,open=true]")
+        ft_state(sim, 37, "minecraft:iron_door[half=upper,open=true]")
+        // As in the game: the hook comes before the block.
+        let desk = ic_host.broken_event(0, [3, 64, 3], "indcomplex:command_console", 1)
+        g.place(desk)
+        ic_host.set_block(0, 3, 64, 3, 30)
+        pt_run(sim, mut g, 1)
+        assert ic_host.get_block(0, 4, 64, 3) == 31 && g.camp.war.book.consoles.len() == 1
+        ic_host.set_block(0, 8, 64, 8, 36)
+        ic_host.set_block(0, 8, 65, 8, 37)
+        ic_host.set_block(0, 9, 66, 9, 32)
+        g.place(ic_host.broken_event(0, [9, 66, 9], "indcomplex:alarm_siren", 1))
+        let button = ic_host.broken_event(0, [2, 65, 2], "indcomplex:lockdown_switch", 1)
+        g.place(button)
+
+        // The right half of the desk answers as well. Without power it only says so.
+        assert g.use_block(ic_host.broken_event(0, [4, 64, 3], "indcomplex:command_console", 1)) && gt_seen(g, 1).title == "Command Console"
+        assert gt_seen(g, 1).tabs.len() == 0
+        g.work.claims.push(ic_work.Claim { key: "home", owner: "Ann", holder: "Ann", x0: 0, z0: 0, x1: 15, z1: 15 })
+        assert ic_host.set_player_stack_meta(1, ic_host.selected_slot(1), item_hash("network_key"), 1, 0)
+        let door = ic_host.broken_event(0, [8, 65, 8], "minecraft:iron_door", 1)
+        assert g.use_block(with_key(door)) && g.camp.war.book.consoles[0].links.len() == 0
+        assert g.use_block(with_key(desk)) && g.use_block(with_key(door))
+        assert g.use_block(with_key(ic_host.broken_event(0, [9, 66, 9], "indcomplex:alarm_siren", 1))) && g.use_block(with_key(button))
+        assert g.camp.war.book.consoles[0].links.len() == 2 && g.camp.war.book.consoles[0].links[0].at.y == 64
+        assert g.camp.war.book.buttons[0].console == g.camp.war.book.consoles[0].id
+
+        // Two panels side by side show the site to whoever is near; a click on one puts up the next.
+        ft_state(sim, 38, "indcomplex:video_wall_panel[facing=south]")
+        let screen = ic_host.broken_event(0, [5, 65, 1], "indcomplex:video_wall_panel", 1)
+        for x in [5i32, 6] {
+            g.place(ic_host.Event { x: x, ..screen })
+            ic_host.set_block(0, x, 65, 1, 38)
+        }
+        pt_run(sim, mut g, 1)
+        assert !g.use_block(screen)
+        pt_run(sim, mut g, 41)
+        let seen: Vec<BoardView> = []
+        wall_boards(g, 0, 5, 5, mut seen)
+        assert seen.len() == 1 && seen[0].name == "Not set to a console" && seen[0].turn == WALL_BOARD && seen[0].rows[0].time == "2"
+        for x in [5i32, 6] { assert g.use_block(with_key(ic_host.Event { x: x, ..screen })) }
+        pt_run(sim, mut g, 41)
+        let shown: Vec<BoardView> = []
+        wall_boards(g, 0, 5, 5, mut shown)
+        // The claim is on the town's grid.
+        assert shown.len() == 1 && shown[0].name == "Ann at 3, 3"
+        let grounds = ic_war.grounds(g.realty.land, ic_war.Spot { x: 3, y: 64, z: 3 }, .None)
+        let dark = wall_board(g.camp.war.book.panels[0], 2, 1, ic_war.Picture { off: "No power" })
+        assert dark.name == "No power" && dark.rows[0].tone == 2
+        // It goes to the client whole, which writes it onto the panels.
+        let full = wall_board(g.camp.war.book.panels[0], 2, 1, g.camp.war.picture(0, grounds, ic_war.Status { on: true, town: true }))
+        assert full.name == "Ann at 3, 3" && full.rows.any({ r => r.to == "Doors" && r.time == "1" }) && full.rows.any({ r => r.tone == WALL_SPOT })
+        let packet: Vec<u8> = [2]
+        board_pack(mut packet, full)
+        board_pack(mut packet, shown[0])
+        let there = boards_unpack(packet) ?? []
+        assert there.len() == 2 && there[0].rows.len() == full.rows.len()
+        // what a client knows of the ground
+        for x in 0..16i32 { for z in 0..16i32 { marrow.sim_set_heightmap_y(sim, 0, marrow.HEIGHTMAP_MOTION_BLOCKING, x, z, 64) } }
+        let words = ic_host.FloatWords.new()
+        let lands: Vec<WallGround> = []
+        for b in there { wall_draw(b, mut lands, mut words, 100.0) }
+        // Both show the same site, whose ground is looked at once in ten seconds.
+        assert lands.len() == 1 && lands[0].whole == ic_site.Area { x0: 0, z0: 0, x1: 15, z1: 15 } && lands[0].areas.len() == 1 && lands[0].runs.len() > 0
+        lands[0].runs = []
+        for (now, again) in [(109.0f64, false), (110.0, true)] {
+            wall_draw(there[0], mut lands, mut words, now)
+            assert !lands[0].runs.is_empty() == again
+        }
+        // A panel off the town's grid stays dark although the console has power.
+        let town = std.mem.replace(mut g.work.claims, [])
+        assert !war_powered(g, g.camp.war.book.panels[0].at) && wall_picture(g, g.camp.war.book.panels[0]).off == "No power"
+        g.work.claims = town
+
+        assert g.use_block(button) && g.camp.war.book.consoles[0].lock == .Whole
+        assert ic_host.get_block(0, 8, 64, 8) == 34 && ic_host.get_block(0, 8, 65, 8) == 35
+        pt_run(sim, mut g, 40)
+        assert g.combat.fixtures.security.sirens[0].active && ic_host.get_block(0, 9, 66, 9) == 33
+        // The owner lets themselves out through the iron door; it shuts again.
+        assert ic_host.set_player_stack_meta(1, ic_host.selected_slot(1), 0, 0, 0)
+        assert g.use_block(door) && ic_host.get_block(0, 8, 64, 8) == 36
+        pt_run(sim, mut g, 80)
+        assert ic_host.get_block(0, 8, 64, 8) == 36
+        pt_run(sim, mut g, 60)
+        assert ic_host.get_block(0, 8, 64, 8) == 34
+        // Taking the desk away ends it, and both halves go.
+        let _ = g.break_block(desk)
+        assert g.camp.war.book.consoles.len() == 0 && ic_host.get_block(0, 4, 64, 3) == 0 && me != 0
+        pt_run(sim, mut g, 80)
+        assert !g.combat.fixtures.security.sirens[0].active
+    }
+}
+
+test "the clerk of a defense company opens its orders, and shuts at night" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        // The clerks are people of the nation map; an ordinary world has only those of its towns.
+        g.folk.people.t.towns = people_tables().towns.clone()
+        let row: u64 = 0
+        for i in 0..g.folk.people.t.towns.rows.len() { if g.folk.people.t.towns.rows[i].company == "mesa_ordnance" { row = i } }
+        let at = ic_war.Spot { x: 3, y: 64, z: 3 }
+        g.folk.show(.People, [ic_people.Part { key: row, ..war_part(0, "Clerk", "clerk", "", at, at) }])
+        let id = g.folk.cast.id_of(Area.People.number(), row) ?? 0
+        assert id != 0 && people_click(mut g, 1, 0, id) is .None
+        let l = g.camp.look(me)
+        assert g.camp.looks[l].company == "mesa_ordnance" && g.camp.looks[l].visit is .Some(_) && gt_seen(g, 1).title == "Defense"
+        // Every defense company has somebody there.
+        for c in g.camp.war.t.companies { assert g.folk.people.t.towns.rows.any({ r => r.company == c.id }) }
+    }
+}
+
+test "paper in the hand of somebody who sneaks opens the gun runs at the back-room table, but not to the wanted" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = wt_start(sim, mut g, 0)
+        let bare = rt_block(1, "dealer_table", -3, -5)
+        let ask = ic_host.Event { flags: ic_host.FLAG_SNEAK, item_hash: content.id_hash("minecraft", "paper"), ..bare }
+        assert g.use_block(ask) && gt_seen(g, 1).title == "Defense" && gt_seen(g, 1).tab == ic_war.TAB_RUNS
+        for other in [bare, ic_host.Event { flags: 0, ..ask }, ic_host.Event { item_hash: 0, ..ask }] { assert g.use_block(other) && gt_seen(g, 1).title == "Back-room table" }
+        let _ = g.command(1, "indc wanted 2", 4)
+        assert g.use_block(ask) && gt_seen(g, 1).title == "Back-room table"
+    }
+}
+
+test "the crate of a gun run is called an unmarked one and is still known at the drop" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        assert g.use_block(ic_host.Event { flags: ic_host.FLAG_SNEAK, item_hash: content.id_hash("minecraft", "paper"), ..rt_block(1, "dealer_table", -3, -5) })
+        assert tt_click(mut g, 1, ic_war.DO_RUN, 0, 0, "").contains("an unmarked crate") && tt_count(g, 1, "contraband_crate") == 1
+        let i = g.camp.war.dealer(me)
+        let job = g.camp.war.book.arms.dealers[i].jobs[0].clone()
+        let crate = ic_host.player_stack_get(1, tt_slot(g, 1, "contraband_crate").to_u16())
+        assert ic_host.title_on(crate.meta) == "§7Unmarked crate" && ic_host.stack_about(crate.meta) == ["Pays $$${job.pays} on delivery"].to_vec()
+        // the buyer stands where the player is, and takes the crate whether or not they are caught
+        g.camp.war.book.arms.dealers[i].jobs[0] = ic_war.Job { x: 0, z: 0, night: false, ..job }
+        pt_run(sim, mut g, 45)
+        assert g.camp.war.book.arms.dealers[i].jobs.is_empty() && tt_count(g, 1, "contraband_crate") == 0
+    }
+}
+
+test "the raid horn and its warning reach whom they are for, and nobody beside them" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        gt_move(2, 0, 1.5)
+        let turn = ic_war.Turn.new(realm_clock(g))
+        turn.says.push(ic_war.Say { to: me, voice: .Horn, text: "[War] ATTACK: at your gate", title: "ATTACK" })
+        war_settle(mut g, turn)
+        assert rt_told(sim, 1, "at your gate") && !rt_told(sim, 2, "at your gate")
+        assert rt_alone(sim, HORN) == [(1u32, 64.0f32, 1.0f32)] && rt_sounds(sim, HORN).is_empty()
+        // The game takes no more sounds this tick: the warning is still written.
+        for _ in 0..127 { ic_host.sound_to(2, HORN, 1.0, 1.0, .Hostile) }
+        turn.says[0].text = "[War] ATTACK: once more"
+        war_settle(mut g, turn)
+        assert rt_told(sim, 1, "once more") && rt_alone(sim, HORN).filter({ s => s.0 == 1 }).len() == 1
+    }
+}
+
+test "a steel door opens and shuts with both halves, under the names the game has for them" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        ft_state(sim, 40, "indcomplex:steel_door[facing=north,half=lower,hinge=left,open=false,powered=false]")
+        ft_state(sim, 41, "indcomplex:steel_door[facing=north,half=upper,hinge=left,open=false,powered=false]")
+        ft_state(sim, 42, "indcomplex:steel_door[facing=north,half=lower,hinge=left,open=true,powered=false]")
+        ft_state(sim, 43, "indcomplex:steel_door[facing=north,half=upper,hinge=left,open=true,powered=false]")
+        ic_host.set_block(0, 8, 64, 8, 42)
+        ic_host.set_block(0, 8, 65, 8, 43)
+        let foot = ic_war.Spot { x: 8, y: 64, z: 8 }
+        assert door_foot(ic_war.Spot { x: 8, y: 65, z: 8 }) == foot && door_foot(foot) == foot
+        war_set_door(mut g, foot, false)
+        assert ic_host.get_block(0, 8, 64, 8) == 40 && ic_host.get_block(0, 8, 65, 8) == 41
+        war_set_door(mut g, foot, true)
+        assert ic_host.get_block(0, 8, 64, 8) == 42 && ic_host.get_block(0, 8, 65, 8) == 43
+    }
+}
+
+test "the Machines page tells the seconds left, what is paused or waits, and what was seen last where nothing is loaded" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let g = bt_game(sim)
+        let me = g.trade.account(1)
+        g.realty.land.deeds.push(ic_site.Deed { id: WT_SITE, what: .Chunk, area: ic_site.Area { x0: -16, z0: -16, x1: 15, z1: 15 }, owner: ic_site.Person { key: me, name: "Ann" },
+            company: "", paid: 300, sign: "", partners: [], heirs: [], heirs_of: "" })
+        let desk = ic_war.Spot { x: 0, y: 65, z: 6 }
+        g.camp.war.add_console(desk, ic_war.Spot { x: 1, ..desk }, me)
+        let grounds = war_grounds(g, 1, me, 0)
+        let kind = g.work.t.machines.find_index({ d => d.role == .Machine }) ?? 9999
+        let m = g.work.put(ic_work.Place { dim: 0, kind: kind.to_u32(), pos: ic_work.Pos { x: -5, y: 65, z: -4 }, face: 0 }).idx
+        let name = g.work.t.machines[kind].display.clone()
+        g.work.machines[m].job = 1
+        g.work.machines[m].running = true
+        g.work.machines[m].in_process = true
+        g.work.machines[m].total = 400
+        g.work.machines[m].progress = 95
+        let job = job_name(g.work.t, 0)
+        let seen = ic_war.Status {}
+        war_tell_machines(g, grounds, mut seen)
+        // 305 ticks are 15 seconds and a quarter
+        assert seen.machines[0].text == "$name: making $job (15 s left)" && seen.busy == 1
+        g.folk.people.commerce.owners.push(ic_people.PlayerMachines { player: me, machines: [ic_people.Machine { key: "0|-5|65|-4", pos: ic_people.place(-5, 65, -4), owner: me, paused: true, upg: false,
+            type_id: "", job_name: "", queue: ["a:1", "b:1"] }] })
+        let held = ic_war.Status {}
+        war_tell_machines(g, grounds, mut held)
+        assert held.machines[0].text == "$name: paused, 2 queued"
+        g.work.machines[m].pos = ic_work.Pos { x: 5000, y: 65, z: -4 }
+        g.realty.land.deeds[0].area = ic_site.Area { x0: 4992, z0: -16, x1: 5007, z1: -1 }
+        let far = ic_war.Status {}
+        war_tell_machines(g, ic_war.grounds(g.realty.land, ic_war.Spot { x: 5000, y: 65, z: -8 }, .None), mut far)
+        assert far.machines[0].text == "$name: making $job (15 s left) (not loaded, last seen)" && far.machines[0].tone == .Muted
+    }
+}
+
+test "a garage door linked to the console shuts in a lockdown, for everybody but its owner" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHost(sim) } {
+        let g = bt_game(sim)
+        let me = g.trade.account(1)
+        g.realty.land.deeds.push(ic_site.Deed { id: WT_SITE, what: .Chunk, area: ic_site.Area { x0: -16, z0: -16, x1: 15, z1: 15 }, owner: ic_site.Person { key: me, name: "Ann" },
+            company: "", paid: 300, sign: "", partners: [], heirs: [], heirs_of: "" })
+        let desk = ic_war.Spot { x: 0, y: 65, z: 6 }
+        g.camp.war.add_console(desk, ic_war.Spot { x: 1, ..desk }, me)
+        let grounds = war_grounds(g, 1, me, 0)
+        // Any panel leads to the same door.
+        let at = door_place(g, ic_war.Spot { x: 5, y: 67, z: 1 })
+        assert at == door_place(g, ic_war.Spot { x: 5, y: 65, z: 0 }) && war_door(g, at) == .Shut
+        assert g.camp.war.key_link(0, grounds, at, .Door, "Bay") != "" && g.camp.war.book.consoles[0].links.len() == 1
+        assert g.use_block(st_event(1, 5, "garage_door_steel"))
+        pt_run(sim, mut g, 30)
+        assert war_door(g, at) == .Open
+        // Whoever stands under it keeps it from shutting, which the console knows.
+        assert war_status(g, me, 0, grounds).stuck.is_empty()
+        let cow = marrow.sim_add_entity(sim, "minecraft:cow", 0, marrow.Vec3d { x: at.x.to_f64() + 0.5, y: 65.0, z: at.z.to_f64() + 0.5 }, 0.9, 1.4, 10.0)
+        assert war_status(g, me, 0, grounds).stuck == [(0, "Something is in the way.")]
+        ic_host.remove_person(cow.bits)
+        let turn = ic_war.Turn.new(realm_clock(g))
+        let _ = g.camp.war.lock(0, grounds, ic_war.Status { on: true, town: true, doors: [.Open] }, "Ann", mut turn)
+        war_settle(mut g, turn)
+        pt_run(sim, mut g, 30)
+        assert war_door(g, at) == .Shut && garage_at(g, at) is .Some(d) && garage_held(g, d)
+        // The owner gets out, and it shuts again.
+        assert g.use_block(st_event(1, 5, "garage_door_steel")) && bt_bar(sim, 1, "Your door. It shuts again in a few seconds.")
+        pt_run(sim, mut g, 30)
+        assert war_door(g, at) == .Open
+        pt_run(sim, mut g, 160)
+        assert war_door(g, at) == .Shut
+    }
+}
+
+test "the machines on a player's land are found without a look at all others, also when one went and another came" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        let last = g.realty.land.deeds.len() - 1
+        g.realty.land.deeds[last].area = ic_site.Area { x0: -16, z0: 0, x1: 15, z1: 15 }
+        let stand = [-8i64, 8, 2].to_vec()
+        for k in 0..300i64 { stand.push(1000 + k * 4) }
+        for x in stand {
+            let _ = gt_put(mut g, "manual_lathe", x, 0)
+            g.trade.owned.push(Owned { owner: me, dim: 0, x: x, y: 64, z: 0 })
+        }
+        let b = war_boss(mut g, 1, me)
+        war_places(mut g, 1, me, b)
+        std.test.assert_eq("on the land", wt_machines(g, b), "-8 8 2")
+        let before = g.trade.yards.looked
+        assert before >= 303
+        war_places(mut g, 1, me, b)
+        assert g.trade.yards.looked == before + 3
+        let .Some(gone) = g.work.cell_at(0, gt_at(8)) else { assert false; return }
+        let _ = g.work.take_down(gone)
+        market_forgets(mut g)
+        let _ = gt_put(mut g, "manual_lathe", 5, 0)
+        g.trade.owned.push(Owned { owner: me, dim: 0, x: 5, y: 64, z: 0 })
+        war_places(mut g, 1, me, b)
+        std.test.assert_eq("one went, one came", wt_machines(g, b), "-8 2 5")
+        assert g.trade.yards.looked == before + 7
+    }
+}
+
+/// Where the machines of the boss's first place stand, in its order.
+fn wt_machines(g: Game, b: u64) -> str {
+    let out: Vec<str> = []
+    for m in g.camp.war.bosses[b].places[0].machines { out.push("${m.at.x}") }
+    std.text.join(out, " ")
+}
+
+test "raiders break a machine and rob a chest while nobody is there, and both come back for money" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 100000)
+        let lathe = gt_lathe(mut g, 5, 64)
+        g.trade.owned.push(Owned { owner: me, dim: 0, x: 5, y: 64, z: 0 })
+        pt_chest(sim, 8)
+        assert pt_put(g, 8, "shaft", 60) == 60
+        assert g.command(1, "indc war black_ledger", 4) is .Some(yes) && yes.contains("on its way")
+        // Away, but not so far that the land is forgotten.
+        gt_move(1, 0, 900.5)
+        pt_run(sim, mut g, 1500)
+        assert gt_chat_has(sim, "Site raided") && g.work.machines[lathe].damaged
+        let gone = 60 - pt_count(g, 8, "shaft").to_i64()
+        assert gone > 0 && gone <= 3
+        gt_move(1, 0, 0.5)
+        let hit = ic_host.Event { player_id: 1, block_hash: content.id_hash("indcomplex", "manual_lathe"), x: 5, y: 64, z: 0, ..ic_host.event() }
+        assert g.break_block(hit) && g.work.cell_at(0, ic_work.Pos.new(5, 64, 0)) is .Some(_)
+        tb_app(mut g, 1, "War Room")
+        let money = tt_money(g, 1)
+        assert tt_click(mut g, 1, ic_war.DO_BUY, 0, 0, "").starts_with("Bought back") && tt_count(g, 1, "shaft") == gone && tt_money(g, 1) < money
+        assert tt_click(mut g, 1, ic_war.DO_REPAIR_ALL, 0, 0, "").starts_with("Repaired 1 machine")
+        assert !g.work.machines[lathe].damaged
+        // Not a hand but a rocket took the block of a damaged one: no machine stays behind without its block.
+        g.work.machines[lathe].damaged = true
+        g.camp.marked.push(ic_war.Spot { x: 5, y: 64, z: 0 })
+        assert g.break_block(hit) && g.work.cell_at(0, ic_work.Pos.new(5, 64, 0)) is .Some(_)
+        assert g.break_block(ic_host.Event { flags: ic_host.FLAG_GONE, ..hit }) && g.work.cell_at(0, ic_work.Pos.new(5, 64, 0)) is .None
+    }
+}
+
+/// A storage of 27 slots with a chest around it.
+fn wt_chest(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, y: i32, z: i32) needs { marrow.WorldWrite } {
+    ic_host.set_block(0, x, y, z, CHEST)
+    marrow.sim_add_storage_port(sim, 0, x, y, z, 63, 255, 27, 64)
+}
+
+fn wt_held(x: i32, y: i32, z: i32) -> i64 needs { marrow.WorldRead } {
+    let sum: i64 = 0
+    for s in 0..27u16 { sum += ic_host.storage_get(0, x, y, z, s).count.to_i64() }
+    sum
+}
+
+test "raiders search the whole chunk, on the land alone, take what the War Room lists, and leave an unopened loot chest" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 0)
+        let bread = content.id_hash("minecraft", "bread")
+        // something the machines do not know, but the shops do
+        assert g.item_of.lookup(bread) is .None && g.trade.name_of(bread) != ""
+        wt_chest(sim, 15, 100, 15)
+        wt_chest(sim, 12, 64, 3)
+        ic_host.set_block(0, 2, 64, 2, CHEST)
+        marrow.sim_set_container(sim, 0, 2, 64, 2, 27, 0, "minecraft:chests/simple_dungeon")
+        assert ic_host.storage_put(0, 15, 100, 15, ic_host.StackInfo { bits: bread, count: 64, meta: 0 }, false) == 64
+        assert ic_host.storage_put(0, 12, 64, 3, ic_host.StackInfo { bits: bread, count: 64, meta: 0 }, false) == 64
+        // the far corner, high up, is theirs; the strip with the other chest is not
+        let land: Vec<ic_site.Area> = [ic_site.Area { x0: 0, z0: 0, x1: 15, z1: 1 }, ic_site.Area { x0: 0, z0: 10, x1: 15, z1: 15 }, ic_site.Area { x0: 0, z0: 2, x1: 5, z1: 9 }]
+        let loss = ic_war.Loss { owner: me, source: "black_ledger", lead: "Lost.", land: land, around: ic_war.Spot { x: 8, y: 64, z: 8 }, near: [], stacks: 3, money: -1, share: false }
+        g.camp.searches.push(Search { loss: loss, chunks: [(0, 0)], until: 0 })
+        war_search(mut g)
+        assert wt_held(12, 64, 3) == 64 && ic_host.is_unopened(0, 2, 64, 2) && g.camp.searches.len() == 0
+        let gone = 64 - wt_held(15, 100, 15)
+        let listed: i64 = 0
+        for f in g.camp.war.book.fronts { for h in f.held { listed += h.count } }
+        assert gone == 16 && listed == gone
+    }
+}
+
+test "the Stock page counts what lies in chests, and leaves out shulker boxes and unopened loot" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = wt_start(sim, mut g, 0)
+        marrow.sim_register_block_state(sim, 50, "minecraft:red_shulker_box[facing=up]", true, marrow.BLOCK_ENTITY, 2.0, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        let iron = ic_host.StackInfo { bits: content.id_hash("minecraft", "iron_ingot"), count: 37, meta: 0 }
+        wt_chest(sim, 3, 64, 3)
+        wt_chest(sim, 5, 64, 3)
+        ic_host.set_block(0, 5, 64, 3, 50)
+        wt_chest(sim, 20, 64, 3)
+        for x in [3i32, 5, 20] { assert ic_host.storage_put(0, x, 64, 3, iron, false) == 37 }
+        ic_host.set_block(0, 2, 64, 2, CHEST)
+        marrow.sim_set_container(sim, 0, 2, 64, 2, 27, 0, "minecraft:chests/simple_dungeon")
+        let grounds = ic_war.grounds(g.realty.land, ic_war.Spot { x: 3, y: 64, z: 3 }, .None)
+        let (boxes, have) = war_stock(g, grounds)
+        assert boxes == 1 && have.len() == 1 && have[0].1 == 37 && have[0].0.contains("Iron")
+        assert ic_host.is_unopened(0, 2, 64, 2)
+        // It is counted again only after a while, not every time the page is drawn.
+        g.camp.war.add_console(ic_war.Spot { x: 8, y: 64, z: 8 }, ic_war.Spot { x: 9, y: 64, z: 8 }, 0)
+        let first = ic_war.Status {}
+        war_tell_stock(mut g, 1, 0, grounds, mut first)
+        assert ic_host.storage_put(0, 3, 64, 3, iron, false) == 37
+        let second = ic_war.Status {}
+        war_tell_stock(mut g, 1, 0, grounds, mut second)
+        assert first.stock == second.stock && first.stock[0].1 == 37
+        g.lands.realm.now += STOCK_TICKS
+        war_tell_stock(mut g, 1, 0, grounds, mut second)
+        assert second.stock[0].1 == 74 && second.boxes == 1 && g.camp.stored.len() == 1
+    }
+}
+
+test "a command post opens the War Room, and is what raiders go for" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let _ = wt_start(sim, mut g, 0)
+        let post = ic_host.Event { player_id: 1, block_hash: content.id_hash("indcomplex", "command_post"), x: 3, y: 64, z: 3, ..ic_host.event() }
+        g.place(post)
+        g.place(post)
+        assert g.camp.war.book.posts.len() == 1 && gt_chat_has(sim, "raiders go for this block")
+        assert g.use_block(post) && gt_seen(g, 1).title == "War Room"
+        let _ = g.break_block(post)
+        assert g.camp.war.book.posts.len() == 0
+        let safe = ic_host.Event { player_id: 1, block_hash: content.id_hash("indcomplex", "data_safe"), x: -5, y: 64, z: -3, ..ic_host.event() }
+        let _ = g.place(safe)
+        assert g.camp.war.book.safes == [ic_war.Spot { x: -5, y: 64, z: -3 }].to_vec()
+        let _ = g.break_block(safe)
+        assert g.camp.war.book.safes.is_empty()
+    }
+}
+
+test "a rocket stands on the middle of its pad, whichever way that looks" {
+    let g = Game.new()
+    let pad = g.work.t.machine("launch_pad")
+    for face in 0u8..4 {
+        let at = ic_work.Pos.new(100, 64, 200)
+        let middle = ic_work.cell_pos(g.work.t.machines[pad.to_u64()], at, face, 7, 0, 7)
+        assert pad_base(ic_work.Place { kind: pad, pos: at, face: face, dim: 0 }) == (middle.x.to_f64() + 0.5, 67.5, middle.z.to_f64() + 0.5)
+    }
+}
+test "the console lists the open robot orders of whoever looks, and warns of a stuck one" {
+    let g = Game.new()
+    let shaft = g.work.t.item("shaft")
+    g.work.orders.push(ic_work.ShopOrder { id: 1, owner: 5, item: shaft, qty: 8, state: ic_work.O_MAKING })
+    g.work.orders.push(ic_work.ShopOrder { id: 2, owner: 5, item: shaft, qty: 3, state: ic_work.O_BLOCKED, note: "No steel" })
+    g.work.orders.push(ic_work.ShopOrder { id: 3, owner: 5, item: shaft, qty: 3, state: ic_work.O_DONE })
+    g.work.orders.push(ic_work.ShopOrder { id: 4, owner: 6, item: shaft, qty: 3 })
+    let s = ic_war.Status {}
+    war_tell_orders(g, 5, mut s)
+    assert s.orders.len() == 2 && s.orders[0].text.starts_with("#1  8 x ") && s.orders[0].text.ends_with(": making")
+    assert s.orders[1].text.ends_with(": blocked (No steel)") && s.alerts.len() == 1 && s.alerts[0] == "Order 2 is stuck: No steel"
+}
+test "a mounted gun is put up, loaded, manned and packed up with its rounds, and falls when its ground is dug away" {
+    let sim = wt_world()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        let me = wt_start(sim, mut g, 5000)
+        mt_vitals(sim, 0, 20.0)
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 5.5, y: 64.0, z: 3.0 }, 90.0, 0.0)
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("heavy_mg_50cal"), 1, 0)
+        let ground = ic_host.Event { x: 5, y: 63, z: 5, face: 1, ..mt_use(item_hash("heavy_mg_50cal"), 0, .Some((5.5, 64.0, 5.5))) }
+        assert g.use_item(ic_host.Event { face: 3, ..ground }) && g.camp.war.book.guns.is_empty()
+        assert g.use_item(ground) && g.camp.war.book.guns.len() == 1 && g.camp.war.book.guns[0].owner == me && ic_host.player_stack_get(1, 0).count == 0
+        let at = ic_war.Spot { x: 5, y: 64, z: 5 }
+        assert wt_model(g, 5, 64, 5).model == ic_scene.model_key("mount_mg50") && wt_model(g, 5, 64, 5).yaw == 0.25 && wt_model(g, 5, 64, 5).look == 0
+        pt_run(sim, mut g, 12)
+        let seat = rt_seat(g, proving_prop(at))
+        assert seat != 0
+        // A can of 150 goes in from the hand, the rounds in the bag from its screen.
+        assert ic_host.set_player_stack_meta(1, 0, item_hash("ammo_can_50"), 3, 0) && ic_host.set_player_stack_meta(1, 5, item_hash("bmg_ammo"), 20, 0)
+        assert g.use_item(mt_use(item_hash("ammo_can_50"), seat, .None)) && g.camp.war.book.guns[0].rounds == 450 && ic_host.player_stack_get(1, 0).count == 0
+        assert g.use_item(rt_click(seat, true)) && gt_seen(g, 1).title == "M2 .50 cal"
+        assert tt_click(mut g, 1, ic_war.DO_LOAD, 0, 0, "") == "Loaded: 470 rounds." && ic_host.player_stack_get(1, 5).count == 0
+        // It follows the eyes of whoever mans it, 60 degrees to each side.
+        assert g.use_item(rt_click(seat, false)) && g.garage.first_aboard(proving_prop(at)) == me
+        mt_vitals(sim, seat, 20.0)
+        assert marrow.WorldWrite.player_teleport(1, 0, marrow.Vec3d { x: 5.5, y: 64.0, z: 5.0 }, 180.0, -36.0)
+        pt_run(sim, mut g, 2)
+        assert std.f64.abs(wt_model(g, 5, 64, 5).aim_yaw - 60.0 / 360.0) < 0.001 && std.f64.abs(wt_model(g, 5, 64, 5).aim_pitch - 35.0 / 360.0) < 0.001
+        assert tt_click(mut g, 1, ic_war.DO_PACK, 0, 0, "") == "Somebody mans it."
+        mt_vitals(sim, 0, 20.0)
+        pt_run(sim, mut g, 60)
+        assert g.garage.first_aboard(proving_prop(at)) == 0
+        let _ = tt_click(mut g, 1, ic_war.DO_PACK, 0, 0, "")
+        // It lies somewhere in the bag; into the hand with it.
+        let slot: u16 = 99
+        for s in 0..36u16 { if is_item(ic_host.player_stack_get(1, s).bits, item_hash("heavy_mg_50cal")) { slot = s } }
+        assert "${g.camp.war.book.guns.len()} guns, packed ${slot < 36}" == "0 guns, packed true" && g.scene.get(proving_prop(at)) is .None
+        let back = ic_host.player_stack_get(1, slot)
+        if slot != 0 { assert ic_host.set_player_stack_meta(1, 0, back.bits, 1, back.meta) && ic_host.set_player_stack_meta(1, slot, 0, 0, 0) }
+        assert g.use_item(ground) && g.camp.war.book.guns[0].rounds == 470
+        ic_host.set_block(0, 5, 63, 5, 0)
+        pt_run(sim, mut g, 21)
+        assert g.camp.war.book.guns.is_empty() && g.scene.get(proving_prop(at)) is .None
+    }
+}
+
+test "a courier caught with guns, or let go on the way, is not busy for ever" {
+    let sim = gt_sim()
+    defer marrow.sim_close(move sim)
+    let g = Game.new()
+    provide { marrow.SimHost(sim) } {
+        for _i in 0..25 { g.tick() }
+        let me = g.trade.account(1)
+        g.trade.market.add_personal(me, 5000, "test", 0)
+        g.trade.give(1, ic_market.Gift { item: "tablet", count: 1, piece: ic_market.Piece {} })
+        assert g.use_item(tt_use(1, "task_tablet")) && gt_do(mut g, 1, ic_work.DO_STAFF, 0, 0)
+        assert gt_do(mut g, 1, 72, ic_work.COURIER.to_i64(), 0)
+        let hire = g.work.staff_of("p:${me}", ic_work.COURIER)[0].0
+        let b = war_boss(mut g, 1, me)
+        assert g.camp.war.bosses[b].sends && g.camp.war.bosses[b].couriers.len() == 1
+        let i = g.camp.war.dealer(me)
+        let job = ic_war.Job { key: "a", side: "ostrand", source: "valemont", crate_id: 0, goods: [], x: 900, z: 0, pays: 2400, value: 2000, until: 0, night: false, seen: 0.0, looks: 1, lands: [], patrols: 2, nagged: 0 }
+        let tries: i64 = 0
+        while g.camp.war.book.arms.dealers[i].caught == 0 && tries < 500 {
+            tries += 1
+            let turn = ic_war.Turn.new(realm_clock(g))
+            turn.errands.push((hire, true))
+            war_settle(mut g, turn)
+            assert g.work.courier_run(hire) == .Some(ic_work.RUN_GUNS) && !g.work.courier_go(hire, ic_work.RUN_FENCE)
+            let _ = war_boss(mut g, 1, me)
+            assert g.camp.war.bosses[b].sends && g.camp.war.bosses[b].couriers.is_empty()
+            g.camp.war.book.arms.dealers[i].trips.push(ic_war.Trip { hire: hire, name: "Ines", job: job.clone(), left: 0 })
+            pt_run(sim, mut g, 21)
+            assert g.work.courier_run(hire) == .Some(ic_work.RUN_FREE)
+        }
+        assert g.camp.war.book.arms.dealers[i].caught == 1
+        // The trip got lost, as after a crash between two saves: free again when the player comes back.
+        assert g.work.courier_go(hire, ic_work.RUN_GUNS)
+        g.camp.war.bosses = []
+        let _ = war_boss(mut g, 1, me)
+        assert g.work.courier_run(hire) == .Some(ic_work.RUN_FREE)
+    }
+}

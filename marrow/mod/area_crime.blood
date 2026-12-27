@@ -1,0 +1,515 @@
+namespace ic_mod
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Dying and coming back, fast travel, the officer at the front desk, and what the paper hears of. The rules are in
+// ic_realm (rules.blood, travel.blood, news.blood); here they meet players, blocks and the other areas.
+
+/// Whose people struck a blow. `Sentry` is one that guards the land the player is on: the protection after a death does
+/// not help there.
+@derive(Eq)
+pub enum From { Nobody, Police, Nation { id: str }, Sentry }
+
+/// A blow at a player that an area decided on inside the tick. The hooks for hits and deaths cannot reach the game then,
+/// so it lands after the tick: armor, protection and what a death costs count for it like for any other. `by` is the
+/// player who gets the kill, 0 for none; `who` names anybody else for the line about the death.
+pub struct Blow { pub player: u32, pub kind: str, pub amount: f32, pub from: From, pub by: u32 = 0, pub who: str = "" }
+
+fn Blow.land(b: Blow) needs { marrow.WorldWrite } { ic_host.hurt(ic_host.player_body(b.player), b.kind, b.amount, b.by) }
+
+/// What a player's screen was last told of the law; the times are ticks, 0 for none.
+@derive(Copy, Eq)
+struct LawTold { stars: i64, fades: i64, alarm: i64, free: i64, rows: u8 }
+
+pub struct CrimeDesk {
+    pub blows: Vec<Blow>
+    /// The blows that land right now.
+    landing: Vec<Blow>
+    /// Who was arrested since the screens were last told.
+    pub busted: Vec<u32>
+    /// When to see whether a player who came in has a Tablet; stays here afterwards.
+    came: Vec<(u32, i64)>
+    told: Vec<(u32, LawTold)>
+    /// The newest story the players' screens know of.
+    story: Option<u64>
+    /// Who was told the price of what lies in a display case, and until when it holds.
+    offers: Vec<(u32, ic_fight.Spot, i64)>
+    stores: Vec<Store>
+    /// Tables whose dealer died, and when there is another.
+    dealers_out: Vec<(u64, i64)>
+    dealers: Vec<ic_people.Part>
+    crooks: Crooks
+}
+
+pub fn CrimeDesk.new() -> CrimeDesk { CrimeDesk { blows: [], landing: [], busted: [], came: [], told: [], story: .None, offers: [], stores: [], dealers_out: [], dealers: [], crooks: Crooks.new() } }
+
+pub fn CrimeDesk.blows_due(mut d: CrimeDesk) -> Vec<Blow> {
+    d.landing = std.mem.take(mut d.blows)
+    d.landing.clone()
+}
+
+const LOGIN_TICKS: i64 = 60
+const RULES_TICKS: i64 = 10
+const ARREST_REACH: i32 = 30
+/// Where /spawn leads: in front of the Market Hall, on whatever ground is there.
+const PLAZA: (i64, i64) = (0, 0)
+const ON_GROUND: f64 = -1000.0
+
+// ---- death ----
+
+/// The name of a body, and what it holds.
+fn armed(g: Game, body: u64) -> str needs { marrow.WorldRead } {
+    let name = ic_host.body_name(body)
+    if g.item_of.lookup(ic_host.held_by(body).bits) is .Some(id) { "$name using ${g.work.t.items.name(id)}" } else { name }
+}
+
+/// The line about a death. The game names a weapon only when somebody renamed it, and nobody whom a blow does not tell it.
+fn death_line(g: Game, ev: marrow.PlayerDeathEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let shot = ev.damage_type_hash == marrow.damage_type_hash("indcomplex:bullet")
+    let known = ev.attacker != ai.ENTITY_NULL
+    if !shot && (known || ev.damage_type_hash != marrow.damage_type_hash("minecraft:mob_attack")) || ic_host.death_text().contains(" using ") { return }
+    let who = if known { armed(g, ev.attacker.bits) } else { "" }
+    for b in g.desk.landing { if who == "" && b.player == ev.player_id && marrow.damage_type_hash(b.kind) == ev.damage_type_hash { who = b.who.clone() } }
+    let _ = marrow.WorldWrite.death_event_set_text(marrow.DEATH_TEXT_PLAIN, "${ic_host.player_name(ev.player_id)} was ${if shot { "shot" } else { "slain" }}${if who == "" { "" } else { " by $who" }}")
+}
+
+/// Before the player's things drop.
+fn crime_death(mut g: Game, ev: marrow.PlayerDeathEvent) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let player = ev.player_id
+    let key = g.trade.account(player)
+    if key == 0 { return }
+    // one new one comes with the respawn, so nobody can pick up a second
+    if !ev.keep_inventory { for s in g.trade.on_body(player) { if s.item == "tablet" { let _ = take_stack(player, s.slot, s.count) } } }
+    let (x, z) = (whole(ev.pos.x), whole(ev.pos.z))
+    if ev.dim == 0 { g.desk.crooks.deaths.push((x, z, g.lands.realm.now)) }
+    let land = nation_at(mut g, ev.dim, x, z)
+    for b in g.desk.landing {
+        if b.player != player || marrow.damage_type_hash(b.kind) != ev.damage_type_hash { continue }
+        let (nation, who) = match b.from {
+            .Nobody | .Sentry => ("", ""),
+            .Police => (land.clone(), "police"),
+            .Nation { id } => (id.clone(), "soldiers"),
+        }
+        let safe = ev.dim == 0 && ic_realm.in_spawn_area(x, z, 0, 0)
+        if g.lands.realm.rule_death_standing(g.lands.t, key, nation, who, safe, market_day(g)) is .Some(line) { let _ = ic_host.tell(player, line) }
+        break
+    }
+    g.combat.fixtures.security.forget(key)
+    for f in mut g.combat.guards.angry { f.g.forgive(key) }
+    for c in mut g.combat.police.cops { c.o.forgive(player.to_u64()) }
+}
+
+/// Up again after a death.
+fn crime_rose(mut g: Game, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    if key == 0 { return }
+    g.lands.realm.clear_stars(key)
+    g.combat.fixtures.security.forget(key)
+    let r = g.lands.realm.rule_respawn(g.lands.t, key, g.lands.realm.now)
+    if r.message != "" { let _ = ic_host.tell(player, r.message) }
+    give_tablet(g, player)
+}
+
+fn give_tablet(g: Game, player: u32) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if g.trade.on_body(player).any({ s => s.item == "tablet" }) { return }
+    g.trade.give(player, ic_market.Gift { item: "tablet", count: 1, piece: ic_market.Piece {} })
+    let _ = ic_host.tell(player, "[Tablet] Your Tablet is back in your inventory.")
+}
+
+/// True when the protection after a death stops the hit. Hitting somebody ends one's own.
+fn hit_spared(mut g: Game, hit: ic_host.HitInfo) -> bool {
+    if g.trade.accounts.lookup(hit.player) is .Some(key) {
+        let guarded = g.desk.landing.any({ b => b.from == .Sentry && b.player == hit.player && b.by == hit.by })
+        let state = ic_realm.DamageState { spared: g.lands.realm.rule_is_spared(key, g.lands.realm.now), environment: hit.natural, by_player: hit.by != 0, guard_sentry: guarded }
+        if !ic_realm.rule_damage_allowed(state) { return true }
+    }
+    if hit.by != hit.player { end_spare(mut g, hit.by) }
+    false
+}
+
+fn end_spare(mut g: Game, player: u32) {
+    if g.trade.accounts.lookup(player) is .Some(key) { let _ = g.lands.realm.rule_attacker_breaks_spare(key, 0) }
+}
+
+/// Whose soldier that is.
+fn army_of(g: Game, id: u32) -> From {
+    let .Some(m) = g.folk.cast.find(id) else { return .Nobody }
+    if g.folk.cast.members[m].area == Area.Regions.number() {
+        for s in g.regions.soldiers { if s.key == g.folk.cast.members[m].key && ic_realm.nation_exists(g.lands.t, s.nation) { return .Nation { id: s.nation.clone() } } }
+    }
+    if g.folk.cast.members[m].area != Area.People.number() { return .Nobody }
+    let man = g.folk.people.t.towns.rows[g.folk.cast.members[m].key]
+    if man.role == "soldier" && ic_realm.nation_exists(g.lands.t, man.nation) { .Nation { id: man.nation.clone() } } else { .Nobody }
+}
+
+// ---- time ----
+
+fn crime_tick(mut g: Game, who: Crowd, players: [u32]) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite, marrow.Net } {
+    let now = g.lands.realm.now
+    for player in std.mem.take(mut g.combat.hitters) { end_spare(mut g, player) }
+    for (i, player) in std.mem.take(mut g.garage.thefts) {
+        army_vehicle_stolen(mut g, i, player)
+        story_theft(mut g, i, player)
+    }
+    car_thieves(mut g)
+    travel_step(mut g, players)
+    mend_tick(mut g)
+    doors_at_night(mut g)
+    dealers_tick(mut g, players)
+    crooks_tick(mut g, who, players)
+    for i in 0..players.len() {
+        let player = players[i]
+        let .Some(key) = g.trade.accounts.lookup(player) else { continue }
+        if tablet_due(mut g.desk, player, now) { give_tablet(g, player) }
+        if (now + i.to_i64()) % RULES_TICKS == 5 { rules_look(mut g, player, key) }
+        if g.desk.busted.contains(player) || (now + i.to_i64()) % SECOND == 0 { tell_law(mut g, player, key) }
+    }
+    g.desk.busted.clear()
+    tell_breaking(mut g, players)
+}
+
+/// A car that was broken into costs stars and standing, a lock that held calls the police, and they know a stolen car.
+fn car_thieves(mut g: Game) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for (i, player, opened) in std.mem.take(mut g.garage.break_ins) {
+        let (dim, x, y, z) = (g.garage.m.v[i].dim, g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+        let key = g.trade.account(player)
+        wanted_for(mut g, player, if opened { 1 } else { 2 }, 0, if opened { "you stole a car" } else { "you tried to steal a car" })
+        if !opened {
+            raise_alarm(mut g, spot_in(ic_fight.vec3(x, y, z), dim), player, 48, true, 2)
+            continue
+        }
+        let nation = nation_at(mut g, dim, std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64())
+        if nation != "" { nation_standing(mut g, key, nation, -4, "stole a car") }
+    }
+    g.garage.strict.clear()
+    for i in 0..g.garage.m.v.len() {
+        let (breaker, hot) = (g.garage.m.v[i].extra.breaker, g.garage.m.v[i].extra.hot)
+        if breaker == 0 && !hot { continue }
+        let (dim, x, y, z) = (g.garage.m.v[i].dim, g.garage.m.v[i].x, g.garage.m.v[i].y, g.garage.m.v[i].z)
+        if breaker != 0 {
+            let nation = nation_at(mut g, dim, std.f64.floor(x).to_i64(), std.f64.floor(z).to_i64())
+            if nation != "" { g.garage.strict.push((g.garage.m.v[i].uid, ic_realm.policy_of(g.lands.t, nation).police)) }
+        }
+        if !hot || dim != 0 || g.lands.realm.now % SECOND != 0 || g.garage.m.v[i].extra.passengers.is_empty() { continue }
+        let .Some(r) = g.garage.rider_of(g.garage.m.v[i].extra.passengers[0]) else { continue }
+        if !police_by(g, ic_fight.vec3(x, y, z)) { continue }
+        let key = g.trade.account(r.id)
+        if g.lands.realm.stars(key) < 3 { ic_host.say_bar(r.id, "Police: that car was reported stolen!") }
+        wanted_for(mut g, r.id, 3, 0, "police saw you in a stolen car")
+    }
+}
+
+/// A police car within 40 blocks, or an officer there who can see the place.
+fn police_by(g: Game, at: ic_fight.Vec3) -> bool needs { marrow.WorldRead } {
+    for c in g.combat.police.cars { if near_car(c.c.at, at) { return true } }
+    for c in g.combat.police.cops {
+        let .Some(b) = g.folk.cast.body_of(g.folk.crowd, Area.Fight.number(), c.key) else { continue }
+        let body = g.folk.crowd.bodies[b]
+        let feet = ic_fight.vec3(body.x, body.y, body.z)
+        if near_car(feet, at) && eyes_meet(ic_fight.vec_add3(feet, 0.0, OFFICER_EYES, 0.0), [at.x, at.y + 1.2, at.z]) { return true }
+    }
+    false
+}
+
+/// 40 blocks from the hull of a car, measured along each axis as the game's boxes do.
+fn near_car(a: ic_fight.Vec3, at: ic_fight.Vec3) -> bool { std.f64.abs(a.x - at.x) < 41.0 && std.f64.abs(a.y - at.y) < 41.0 && std.f64.abs(a.z - at.z) < 41.0 }
+
+/// Once for each player, three seconds after they came in: the first Tablet has been handed out by then.
+fn tablet_due(mut d: CrimeDesk, player: u32, now: i64) -> bool {
+    for c in mut d.came {
+        if c.0 != player { continue }
+        if now < c.1 { return false }
+        c.1 = std.i64.MAX
+        return true
+    }
+    d.came.push((player, now + LOGIN_TICKS))
+    false
+}
+
+/// The arrest a guard at spawn threatened with, and the end of the protection.
+fn rules_look(mut g: Game, player: u32, key: u64) needs { marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    bag_searched(mut g, player, key)
+    if g.lands.realm.rule_spare_over(key, now) { let _ = ic_host.hint(player, "Respawn protection over.") }
+    if !g.lands.realm.rule_arrest_due(key, now) { return }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let at = spot_in(ic_fight.vec3(x, y, z), dim)
+    if !in_spawn(at) || !ic_host.plays_along(player) || g.lands.realm.jail_of(key) is .Some(_) { return }
+    if guard_near(g, at) { let _ = arrest_player(mut g, player) } else { let _ = ic_host.tell(player, "[Security] You got away this time.") }
+}
+
+/// An officer, a soldier, a police car or helicopter with a player close by and in sight looks into the bag, sometimes.
+fn bag_searched(mut g: Game, player: u32, key: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !ic_host.plays_along(player) || !law_watches(g, player) { return }
+    let c = ic_realm.contraband(g.lands.t, g.trade.held(player))
+    if c.takes.is_empty() { return }
+    let .Some((dim, x, _y, z, _yaw)) = ic_host.server_player_pose(player) else { return }
+    let nation = nation_at(mut g, dim, whole(x), whole(z))
+    let escorts: i64 = 0
+    for id in g.trade.accounts.keys_view() {
+        if id == player { continue }
+        if ic_host.server_player_pose(id) is .Some((d, ox, _oy, oz, _oyaw)) { if d == dim && (ox - x) * (ox - x) + (oz - z) * (oz - z) < 576.0 { escorts += 1 } }
+    }
+    let state = ic_realm.FriskState { night: ic_people.is_night(g.folk.town.day_time, false), escorts: escorts, riding: match ic_host.aim(player) { .Some(a) => a.vehicle != 0, .None => false } }
+    let now = g.lands.realm.now
+    let had = g.lands.realm.stars(key)
+    let .Some(f) = g.lands.realm.frisk(g.lands.t, mut g.trade.market, key, ic_host.player_name(player), nation, c.value, state, now, market_day(g), mut g.lands.rng) else { return }
+    for t in c.takes { let _ = take_stack(player, t.0, t.1) }
+    tell_wanted(g, player, key, had, "police found stolen goods on you")
+    let _ = ic_host.tell(player, f.say)
+    let at = stands_at(player)
+    let _ = g.trade.market.news_post(ic_market.NewsDraft { kind: "crime", headline: f.news, detail: "", nation: nation, players: ic_host.player_name(player), flags: 2, x: at.0, y: at.1, z: at.2, key: "", amount: 0 }, g.trade.market.now)
+}
+
+fn law_watches(g: Game, player: u32) -> bool needs { marrow.WorldRead } {
+    let .Some(a) = ic_host.aim(player) else { return false }
+    if a.dim != 0 || !a.alive { return false }
+    for c in g.combat.police.cars { if searches(c.c.at, 1.05, 1.7, 1.445, a.eye) { return true } }
+    for c in g.combat.police.copters { if searches(c.h.at, 1.5, 3.0, 2.55, a.eye) { return true } }
+    for m in g.folk.cast.members {
+        let law = if m.area == Area.Fight.number() { !m.guard } else { m.area == Area.People.number() && g.folk.people.t.towns.rows[m.key].role == "soldier" }
+        if !law { continue }
+        let .Some(b) = g.folk.crowd.find(m.id) else { continue }
+        let p = body_at(g.folk.crowd.bodies[b])
+        if g.folk.crowd.bodies[b].dim == 0 && searches(p, 0.3, 1.95, OFFICER_EYES, a.eye) { return true }
+    }
+    false
+}
+
+/// Whoever is `half` wide to each side, `high` and looks from `eyes` above the ground at `p` is within 7 blocks of the
+/// player with these eyes, hull to hull, and sees them.
+fn searches(p: ic_fight.Vec3, half: f64, high: f64, eyes: f64, eye: [f64; 3]) -> bool needs { marrow.WorldRead } {
+    let up = p.y - eye[1]
+    (p.x - eye[0]).abs() < 7.3 + half && (p.z - eye[2]).abs() < 7.3 + half && up < 7.18 && up > -8.62 - high && eyes_meet(ic_fight.vec3(p.x, p.y + eyes, p.z), eye)
+}
+
+fn guard_near(g: Game, at: ic_fight.Spot) -> bool {
+    for m in g.folk.cast.members {
+        if !m.guard { continue }
+        let .Some(b) = g.folk.crowd.find(m.id) else { continue }
+        let p = spot_in(body_at(g.folk.crowd.bodies[b]), g.folk.crowd.bodies[b].dim)
+        if p.dim == at.dim && (p.x - at.x).abs() <= ARREST_REACH && (p.y - at.y).abs() <= ARREST_REACH && (p.z - at.z).abs() <= ARREST_REACH && !in_den(g, p) { return true }
+    }
+    false
+}
+
+fn crime_leave(mut g: Game, player: u32) {
+    if g.trade.accounts.lookup(player) is .Some(key) { g.lands.realm.travel_logout(key) }
+    g.desk.came.retain({ c => c.0 != player })
+    g.desk.told.retain({ t => t.0 != player })
+}
+
+// ---- /spawn and /back ----
+
+fn travel_ask(mut g: Game, player: u32, back: bool) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    let key = g.trade.account(player)
+    let .Some(a) = ic_host.aim(player) else { return "" }
+    let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { return "" }
+    if key == 0 { return "" }
+    let state = ic_realm.TravelStartState { back: back, wanted: g.lands.realm.stars(key) > 0, in_vehicle: a.vehicle != 0 }
+    let r = g.lands.realm.travel_start(g.lands.t, key, g.lands.realm.now, state, x, y, z, dim.to_i64())
+    if r.started { let _ = ic_host.hint(player, r.actionbar) }
+    r.message
+}
+
+fn travel_harmed(mut g: Game, player: u32) needs { marrow.WorldWrite } {
+    let .Some(key) = g.trade.accounts.lookup(player) else { return }
+    let line = g.lands.realm.travel_hurt(key)
+    if line == "" { return }
+    let _ = ic_host.hint(player, line)
+    let _ = ic_host.tell(player, line)
+}
+
+fn travel_step(mut g: Game, players: [u32]) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let now = g.lands.realm.now
+    for p in g.lands.realm.travel.pending.clone() {
+        let .Some(player) = player_among(g, players, p.player) else { continue }
+        let .Some(a) = ic_host.aim(player) else { continue }
+        let .Some((dim, x, y, z, _yaw)) = ic_host.server_player_pose(player) else { continue }
+        let state = ic_realm.TravelTickState { alive: a.alive, wanted: g.lands.realm.stars(p.player) > 0, in_vehicle: a.vehicle != 0 }
+        let t = g.lands.realm.travel_tick(g.lands.t, p.player, now, state, dim.to_i64(), x, y, z, a.yaw.to_f64(), a.pitch.to_f64(), PLAZA.0, PLAZA.1, ON_GROUND)
+        if t.message != "" { let _ = ic_host.hint(player, t.message) }
+        if t.system != "" { let _ = ic_host.tell(player, t.system) }
+        if !t.complete { continue }
+        let c = g.lands.realm.calm_move(g.lands.t, p.player, t.dest_dim, t.x, t.y, t.z, t.yaw, t.pitch, now, ground_ready(t.dest_dim, t.x, t.y, t.z))
+        if c.waiting { let _ = ic_host.hint(player, c.message) } else { arrive(player, t.dest_dim, t.x, t.y, t.z, t.yaw, t.pitch) }
+    }
+    for c in g.lands.realm.travel.calms.clone() {
+        // Who logs out on the way back is taken there when they return; a trip to the plaza is off.
+        let .Some(player) = player_among(g, players, c.player) else {
+            if c.y == ON_GROUND { g.lands.realm.calm_clear(c.player) }
+            continue
+        }
+        let .Some(a) = ic_host.aim(player) else { continue }
+        let ready = ground_ready(c.dim, c.x, c.y, c.z)
+        if !ready { hold_ground(c.dim, c.x, c.z) }
+        let m = g.lands.realm.calm_tick(c.player, now, ic_realm.CalmTickState { alive: a.health > 0.0, ready: ready })
+        if m.active { continue }
+        if m.moved { arrive(player, m.dim, m.x, m.y, m.z, m.yaw, m.pitch) }
+    }
+}
+
+fn ground_ready(dim: i64, x: f64, y: f64, z: f64) -> bool needs { marrow.WorldRead } {
+    ic_host.loaded(dim.to_i32(), x, z) && ic_host.loaded_ring(dim.to_i32(), x, z, 1) == 1 && landing(dim, x, y, z).is_some()
+}
+
+/// The height to arrive at. The land can count as loaded before the game knows how high the ground is.
+fn landing(dim: i64, x: f64, y: f64, z: f64) -> Option<f64> needs { marrow.WorldRead } {
+    if y != ON_GROUND { return .Some(y) }
+    .Some(ic_host.ground_top(dim.to_i32(), whole(x).to_i32(), whole(z).to_i32())?.to_f64() + 1.0)
+}
+
+/// Nobody stands there yet who would load the land.
+fn hold_ground(dim: i64, x: f64, z: f64) needs { marrow.WorldWrite } {
+    let (cx, cz) = ((whole(x) >> 4).to_i32(), (whole(z) >> 4).to_i32())
+    for dx in -1..2i32 { for dz in -1..2i32 { ic_host.keep_chunk(dim.to_i32(), cx + dx, cz + dz) } }
+}
+
+fn arrive(player: u32, dim: i64, x: f64, y: f64, z: f64, yaw: f64, pitch: f64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    // Better to stay than to fall out of the sky.
+    let .Some(top) = landing(dim, x, y, z) else { return }
+    let _ = ic_host.teleport_facing(player, dim.to_i32(), [x, top, z], yaw.to_f32(), pitch.to_f32())
+}
+
+// ---- the front desk ----
+
+/// The officer at a station's desk opens its page; the others have other things to do.
+fn officer_click(g: Game, m: u64) -> Option<View> {
+    if g.folk.cast.members[m].area != Area.Fight.number() { return .None }
+    for c in g.combat.police.cops {
+        if c.key != g.folk.cast.members[m].key || c.station < 0 { continue }
+        for s in g.lands.realm.police.stations {
+            if s.id == c.station && s.desk is .Some(d) { return .Some(View { area: .Realm, kind: REALM_FRONT_DESK, x: d.x.to_i32(), y: d.y.to_i32(), z: d.z.to_i32() }) }
+        }
+    }
+    .None
+}
+
+// ---- what the screens are told ----
+
+fn tell_law(mut g: Game, player: u32, key: u64) needs { marrow.WorldRead, marrow.Net } {
+    let now = g.lands.realm.now
+    let jail = g.lands.realm.jail_of(key)
+    let stars = g.lands.realm.stars(key)
+    let alarm = g.combat.fixtures.security.alert_until(key) - g.clock.to_i64()
+    let t = LawTold { stars: stars, fades: if stars > 0 { now + g.lands.realm.fade_left(key) } else { 0 }, alarm: if stars > 0 && alarm > 0 { now + alarm } else { 0 },
+        free: match jail { .Some(j) => j.release, .None => 0 }, rows: if stars > 0 { ic_host.icon_rows(player) } else { 0 } }
+    let ch = ic_host.channel_hash(CH_LAW)
+    if jail is .Some(j) && g.desk.busted.contains(player) {
+        for s in g.lands.realm.police.stations {
+            if s.id == j.station { let _ = ic_host.send_player(player, ch, law_pack(.Busted { stars: j.stars.to_u8(), station: s.name.clone() })) }
+        }
+    }
+    let old: Option<LawTold> = .None
+    for o in g.desk.told { if o.0 == player { old = .Some(o.1) } }
+    if old == .Some(t) { return }
+    let sent = ic_host.send_player(player, ch, law_pack(.Stars { stars: stars.to_u8(), fade: seconds_to(t.fades, now), alarm: seconds_to(t.alarm, now), rows: t.rows }))
+    let bail = match jail { .Some(j) => ic_realm.bail_amount(g.lands.t, j.stars), .None => 0 }
+    if !ic_host.send_player(player, ch, law_pack(.Jail { secs: seconds_to(t.free, now), bail: bail.to_u32() })) || !sent { return }
+    g.desk.told.retain({ o => o.0 != player })
+    g.desk.told.push((player, t))
+}
+
+fn seconds_to(at: i64, now: i64) -> u16 { std.num.clamp((at - now) / 20, 0, 65535).to_u16() }
+
+/// Every big story that is new goes over all screens. One that only grew does not come again.
+fn tell_breaking(mut g: Game, players: [u32]) needs { marrow.Net } {
+    let news = g.trade.market.news
+    let seen = g.desk.story ?? news.next_id - 1
+    g.desk.story = .Some(news.next_id - 1)
+    if seen + 1 == news.next_id { return }
+    for s in news.stories {
+        if s.id <= seen || !s.big { continue }
+        let raw = law_pack(.Breaking { label: g.trade.market.news_kind_label(s.kind), headline: s.headline.clone(), color: ((s.color & 0xFFFFFF) << 8 | 255).to_u32() })
+        for player in players { let _ = ic_host.send_player(player, ic_host.channel_hash(CH_LAW), raw) }
+    }
+}
+
+// ---- stories ----
+
+fn stands_at(player: u32) -> (i64, i64, i64) needs { marrow.WorldRead } {
+    match ic_host.server_player_pose(player) { .Some((_dim, x, y, z, _yaw)) => (whole(x), whole(y), whole(z)), .None => (0, 0, 0) }
+}
+
+/// After a spin that the machine took: the reels are decided, though they still turn.
+fn jackpot_told(mut g: Game, player: u32, v: View, now: i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    for t in g.lands.realm.casino.tables {
+        if t.id.to_i64() != v.id || t.kind != "slot" || t.t0 != now || t.v[3] != 2 { continue }
+        let name = ic_host.player_name(player)
+        let _ = ic_realm.news_jackpot(mut g.trade.market, name, t.pay_amt, v.x.to_i64(), v.y.to_i64(), v.z.to_i64(), g.trade.market.now)
+        tell_all("[Casino] $name hit the ${ic_core.money(t.pay_amt)} JACKPOT at the Golden Spindle!")
+        return
+    }
+}
+
+fn story_orbit(mut g: Game, key: u64, payload: str) needs { marrow.WorldRead } {
+    if key == 0 { return }
+    let at: (i64, i64, i64) = (0, 0, 0)
+    for id in g.trade.accounts.keys_view() { if g.trade.accounts.lookup(id) == .Some(key) { at = stands_at(id) } }
+    let _ = ic_realm.news_orbited(mut g.trade.market, g.trade.market.player_name(key), payload, at.0, at.1, at.2, g.trade.market.now)
+}
+
+fn story_sale(mut g: Game, player: u32, lot: u64) needs { marrow.WorldRead } {
+    let name = ic_host.player_name(player)
+    let l = g.realty.land.lots[lot]
+    let label = g.realty.land.kinds.kind_label(l.kind).lower()
+    let title = l.title(g.realty.land.kinds)
+    // A lot of the home park goes by its name, without a place.
+    let what = if l.nation == "" { title } else if l.bare || l.kind.ends_with("_claim") { "a plot of $label land" } else { "a ${title.lower()}" }
+    let (buyer, paid) = (name.clone(), l.price)
+    for d in g.realty.land.deeds {
+        if g.realty.land.lot(d) != .Some(lot) { continue }
+        paid = d.paid
+        if d.company != "" { buyer = g.realty.land.firms.lookup(d.company) ?? name.clone() }
+    }
+    let sale = ic_realm.PropertySale { player_name: name, buyer: buyer, what: what, place_region: if l.nation == "" { "" } else { ic_realm.nation_name(g.lands.t, l.nation) } }
+    let at = stands_at(player)
+    let _ = ic_realm.news_property_sold(mut g.trade.market, sale, paid, at.0, at.1, at.2, g.trade.market.now)
+}
+
+fn story_theft(mut g: Game, i: u64, player: u32) needs { marrow.WorldRead } {
+    let kind = g.garage.m.t.ids[g.garage.m.v[i].profile.to_u64()].clone()
+    let nation = g.garage.m.v[i].extra.faction.clone()
+    let at = stands_at(player)
+    let _ = ic_realm.news_vehicle_stolen(mut g.trade.market, g.lands.t, nation, kind, ic_host.player_name(player), at.0, at.1, at.2, g.trade.market.now)
+}
+
+// ---- /indc ----
+
+/// Stars and standing of the sender, the paper, and what is still to be mended.
+fn law_command(mut g: Game, player: u32, words: Vec<str>) -> str needs { marrow.WorldRead, marrow.WorldWrite } {
+    if words[1] == "mend" {
+        if words.len() > 2 && words[2] == "now" {
+            g.lands.realm.rules.mending.hurry(g.lands.realm.now)
+            return "Everything that waits to be mended is due now."
+        }
+        return "${g.lands.realm.rules.mending.len()} blocks wait to be mended, in ${g.combat.towns.len()} towns and public places"
+    }
+    if words[1] == "news" {
+        if words.len() < 5 {
+            let lines: Vec<str> = []
+            let stories = g.trade.market.news.stories
+            let i = stories.len()
+            while i > 0 && lines.len() < 25 {
+                i -= 1
+                lines.push("#${stories[i].id} [${stories[i].kind}] ${stories[i].headline} (${(g.trade.market.now - stories[i].time) / 1200} min ago)")
+            }
+            lines.push("${stories.len()} stories kept.")
+            return std.text.join(lines, "\n")
+        }
+        let text = std.text.join(words.slice(4, words.len()), " ")
+        let at = stands_at(player)
+        let id = g.trade.market.news_post(ic_market.NewsDraft { kind: words[3].clone(), headline: text, detail: if words[2] == "post" { "Posted from the console." } else { "" }, flags: if words[2] == "breaking" { 3 } else { 2 }, x: at.0, y: at.1, z: at.2 }, g.trade.market.now)
+        return "Posted story #$id"
+    }
+    let key = if player == 0 { 0 } else { g.trade.account(player) }
+    if key == 0 { return "Only a player can do that." }
+    let value = std.num.parse_i64(words[words.len() - 1]) ?? -1000
+    if words[1] == "wanted" {
+        if value < 0 || value > 5 { return "A level from 0 to 5, please." }
+        g.lands.realm.clear_stars(key)
+        let _ = g.lands.realm.raise_stars(key, value, 0)
+        return "Wanted level $value"
+    }
+    if words.len() < 4 || value < -100 || value > 100 || !ic_realm.nation_exists(g.lands.t, words[2]) { return "A nation and a value from -100 to 100, please." }
+    let _ = g.lands.realm.set_standing(key, words[2], value)
+    "${ic_realm.nation_name(g.lands.t, words[2])} standing = $value"
+}

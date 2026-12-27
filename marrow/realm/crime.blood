@@ -1,0 +1,520 @@
+namespace ic_realm
+// Industrial Complex, created by Vincent Macielag (github.com/vincentmacielag, x.com/JoyfulDynamics). Copyright (C) 2026 Vincent Macielag. Changed: ported to Blood by Bagel, see NOTICE. SPDX-License-Identifier: LGPL-3.0-only
+// Crime groups: what each thinks of a player, the goods stolen from them, their hidden sites with the
+// crates in them, and the street events that start now and then.
+
+const LEDGER: str = "black_ledger"
+const HOSTILE: i64 = -50
+const TRUSTED: i64 = 30
+const MADE: i64 = 70
+/// Above this heat a fence sends a player away, and from the second one on the guards come for them.
+const TOO_HOT: i64 = 80
+const HUNTED: i64 = 60
+/// Medicine found in a drug lab, with what it is worth there.
+const STREET: [(str, i64); 3] = [("street_adrenaline", 310), ("combat_stims", 420), ("black_tar", 520)]
+
+/// How one group sees one player: standing from -100 to 100, heat from 0 to 100. Heat cools down by itself.
+@derive(bind.Pack)
+pub struct GangTie { pub player: u64, pub gang: str, pub standing: i64, pub heat: i64 }
+
+@derive(Copy, bind.Pack)
+pub struct GangKnown { pub player: u64, pub site_id: i64 }
+
+@derive(Copy, bind.Pack)
+pub struct UwCrate { pub at: Spot3, pub cash: bool, pub looted: bool }
+
+/// A stash house, a warehouse, a compound or a drug lab of a crime group.
+@derive(bind.Pack)
+pub struct UwSite {
+    pub id: i64
+    pub faction: str
+    pub tier: i64
+    pub kind: str
+    pub name: str
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    pub radius: i64
+    pub guards: i64
+    pub city: bool
+    pub goods_pot: i64
+    pub cash_pot: i64
+    pub next_restock: i64
+    pub crates: Vec<UwCrate>
+}
+
+/// A robbery ordered by one group against another.
+@derive(bind.Pack)
+pub struct UwJob { pub player: u64, pub faction: str, pub target: str, pub deadline: i64, pub pay: i64 }
+
+/// Storage a player has placed on land of their own.
+@derive(Copy, bind.Pack)
+pub struct PlacedChest { pub at: Spot3, pub placer: u64 }
+
+@derive(bind.Pack)
+pub struct CrimeState {
+    pub ties: Vec<GangTie>
+    pub known: Vec<GangKnown>
+    pub sites: Vec<UwSite>
+    pub jobs: Vec<UwJob>
+    /// What the Black Ledger thinks of a player, 0 to 100.
+    pub ledger: Map<u64, i64>
+    /// When a fence last gave a player a tip, and when they were last told that guards are coming.
+    pub tips: Map<u64, i64>
+    pub warned: Map<u64, i64>
+    pub trips: Vec<Trip>
+    pub placed: Vec<PlacedChest>
+    pub next_site_id: i64
+    pub next_event_at: i64
+    pub event: Option<CrimeEvent>
+    pub next_crook: u64
+    /// Shops an operator named, beside those of the map.
+    pub shops: Vec<CrimeShop>
+    /// Until when a crime shop is left alone, by its place.
+    pub shops_hit: Map<i64, i64>
+}
+
+pub fn CrimeState.new() -> CrimeState {
+    CrimeState {
+        ties: [], known: [], sites: [], jobs: [], ledger: Map.new(), tips: Map.new(), warned: Map.new(), trips: [], placed: [],
+        next_site_id: 1, next_event_at: -1, event: .None, next_crook: 0, shops: [], shops_hit: Map.new(),
+    }
+}
+
+/// What came of dealing with a crime group: lines for the player, stacks to take from and give to them, and the sites
+/// whose guards now go for them.
+pub struct Deal {
+    pub said: Vec<str>
+    pub takes: Vec<(u64, i64)>
+    pub gifts: Vec<ic_market.Gift>
+    pub guards: Vec<i64>
+}
+
+fn Deal.new() -> Deal { Deal { said: [], takes: [], gifts: [], guards: [] } }
+
+// ---- the groups ----
+
+pub fn gang_exists(tables: Tables, id: str) -> bool { tables.gangs.row(id) is .Some(_) }
+
+pub fn gang_field(tables: Tables, id: str, column: u64) -> str {
+    if tables.gangs.row(id) is .Some(row) { tables.gangs.text(row, column).to_owned() } else { "" }
+}
+
+pub fn gang_name(tables: Tables, id: str) -> str { gang_field(tables, id, 1) }
+
+/// The colour its people's names are written in, red first and how solid it is last.
+pub fn gang_color(tables: Tables, id: str) -> u32 {
+    let rgb = if gang_exists(tables, id) { (std.num.parse_i64(gang_field(tables, id, 2)) ?? 0) & 0xFFFFFF } else { 0xAAAAAA }
+    (rgb * 256 + 255).to_u32()
+}
+
+const GANG_NAMES: [str; 14] = ["Vic", "Tony", "Marco", "Sal", "Nico", "Dante", "Rocco", "Lou", "Gino", "Fritz", "Mara", "Ines", "Kade", "Rook"]
+
+/// What one of a group's own people is called: a first name, and whom they belong to.
+pub fn gang_member(tables: Tables, id: str, who: u64) -> str {
+    let rng = ic_core.Rng.new(who.to_i64())
+    "${GANG_NAMES[rng.next_int(GANG_NAMES.len())]} (${gang_name(tables, id)})"
+}
+
+fn gang_list(tables: Tables, id: str, column: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in gang_field(tables, id, column).split("|") { out.push(part.clone()) }
+    out
+}
+
+/// The countries it comes from, the first one first.
+pub fn gang_homes(tables: Tables, id: str) -> Vec<str> { gang_list(tables, id, 5) }
+
+pub fn gang_rivals(tables: Tables, id: str) -> Vec<str> { gang_list(tables, id, 6) }
+
+pub fn gang_rival_of(tables: Tables, id: str, other: str) -> bool {
+    for rival in gang_rivals(tables, id) { if rival == other { return other != "" } }
+    false
+}
+
+pub fn gang_want(tables: Tables, id: str, good: str) -> f64 {
+    let t = tables.gang_wants
+    for row in 0..t.len() { if t.text(row, 0) == id && t.text(row, 1) == good { return table_num(t, row, 2) } }
+    0.9
+}
+
+fn gang_tier_row(tables: Tables, standing: i64) -> u64 {
+    let t = tables.gang_standing
+    for row in 0..t.len() { if standing <= table_int(t, row, 2) { return row } }
+    t.len() - 1
+}
+
+pub fn gang_tier(tables: Tables, standing: i64) -> str { tables.gang_standing.text(gang_tier_row(tables, standing), 0).to_owned() }
+
+pub fn gang_standing_mult(tables: Tables, standing: i64) -> f64 { table_num(tables.gang_standing, gang_tier_row(tables, standing), 3) }
+
+/// The number stolen goods carry to tell whom they were taken from, 0 for nobody; and back.
+pub fn gang_mark(tables: Tables, id: str) -> i64 { if tables.gangs.row(id) is .Some(row) { row.to_i64() + 1 } else { 0 } }
+
+pub fn gang_marked(tables: Tables, mark: i64) -> str {
+    if mark < 1 || mark > tables.gangs.len().to_i64() { "" } else { tables.gangs.text((mark - 1).to_u64(), 0).to_owned() }
+}
+
+// ---- standing and heat ----
+
+pub fn Realm.ledger_rep(realm: Realm, player: u64) -> i64 { realm.crime.ledger.lookup(player) ?? 0 }
+
+pub fn Realm.set_ledger_rep(mut realm: Realm, player: u64, rep: i64) { realm.crime.ledger.insert(player, std.num.clamp(rep, 0, 100)) }
+
+fn Realm.tie(realm: Realm, player: u64, gang: str) -> Option<u64> {
+    for i in 0..realm.crime.ties.len() { if realm.crime.ties[i].player == player && realm.crime.ties[i].gang == gang { return .Some(i) } }
+    .None
+}
+
+fn Realm.tie_made(mut realm: Realm, player: u64, gang: str) -> u64 {
+    if realm.tie(player, gang) is .Some(i) { return i }
+    realm.crime.ties.push(GangTie { player: player, gang: gang.clone(), standing: 0, heat: 0 })
+    realm.crime.ties.len() - 1
+}
+
+pub fn Realm.crime_stored_standing(realm: Realm, player: u64, gang: str) -> i64 {
+    if realm.tie(player, gang) is .Some(i) { realm.crime.ties[i].standing } else { 0 }
+}
+
+/// What counts: with the Black Ledger half of the player's name there comes on top.
+pub fn Realm.crime_standing(realm: Realm, player: u64, gang: str) -> i64 {
+    let extra = if gang == LEDGER { realm.ledger_rep(player) / 2 } else { 0 }
+    std.num.clamp(realm.crime_stored_standing(player, gang) + extra, -100, 100)
+}
+
+/// Gives the line that tells the player.
+pub fn Realm.crime_add_standing(mut realm: Realm, tables: Tables, player: u64, gang: str, delta: i64, why: str) -> Option<str> {
+    if delta == 0 || !gang_exists(tables, gang) { return .None }
+    let before = gang_tier(tables, realm.crime_standing(player, gang))
+    let i = realm.tie_made(player, gang)
+    realm.crime.ties[i].standing = std.num.clamp(realm.crime.ties[i].standing + delta, -100, 100)
+    let after = realm.crime_standing(player, gang)
+    let tier = gang_tier(tables, after)
+    let was = if tier == before { "" } else { "  <- was $before" }
+    .Some("${gang_name(tables, gang)} standing ${signed(delta)} ($why): $after $tier$was")
+}
+
+pub fn Realm.crime_heat(realm: Realm, player: u64, gang: str) -> i64 {
+    if realm.tie(player, gang) is .Some(i) { realm.crime.ties[i].heat } else { 0 }
+}
+
+pub fn Realm.crime_add_heat(mut realm: Realm, player: u64, gang: str, delta: i64) {
+    let i = realm.tie_made(player, gang)
+    realm.crime.ties[i].heat = std.num.clamp(realm.crime.ties[i].heat + delta, 0, 100)
+}
+
+/// Once a minute.
+pub fn Realm.crime_heat_decay(mut realm: Realm, amount: i64) {
+    for i in 0..realm.crime.ties.len() { realm.crime.ties[i].heat = std.num.max(realm.crime.ties[i].heat - amount, 0) }
+}
+
+// ---- stolen goods ----
+
+/// The row of an item in the table of stolen goods.
+pub fn hot_row(tables: Tables, item: str) -> Option<u64> {
+    for row in 0..tables.hot_goods.len() { if tables.hot_goods.text(row, 1) == item { return .Some(row) } }
+    .None
+}
+
+fn hot_gift(tables: Tables, kind: str, count: i64, from: str) -> ic_market.Gift {
+    let row = tables.hot_goods.row(kind) ?? 0
+    ic_market.Gift { item: tables.hot_goods.text(row, 1).to_owned(), count: count, piece: ic_market.Piece { paid: gang_mark(tables, from) } }
+}
+
+fn hot_unit(tables: Tables, item: str) -> i64 { if hot_row(tables, item) is .Some(row) { table_int(tables.hot_goods, row, 3) } else { 0 } }
+
+/// Goods worth about `value`, most of them of the kinds the group deals in.
+pub fn hot_roll(tables: Tables, gang: str, value: i64, mut rng: ic_core.Rng) -> Vec<ic_market.Gift> {
+    let out: Vec<ic_market.Gift> = []
+    let usual = gang_list(tables, gang, 8)
+    let left = value
+    for _ in 0..80 {
+        if left <= 1500 || out.len() >= 27 { break }
+        let kind = usual[rng.next_int(usual.len())].clone()
+        if rng.next_int(5) == 0 { kind = tables.hot_goods.text(rng.next_int(tables.hot_goods.len()), 0).to_owned() }
+        let unit = table_int(tables.hot_goods, tables.hot_goods.row(kind) ?? 0, 3)
+        let n = std.num.max(1, std.num.min(left / unit, 1 + rng.next_int(4).to_i64()))
+        if (unit * n).to_f64() > left.to_f64() * 1.3 { n = 1 }
+        out.push(hot_gift(tables, kind, n, gang))
+        left -= unit * n
+    }
+    out
+}
+
+/// What lies in the crates of a drug lab.
+pub fn lab_loot(tables: Tables, gang: str, value: i64, mut rng: ic_core.Rng) -> Vec<ic_market.Gift> {
+    let out: Vec<ic_market.Gift> = []
+    let sum: i64 = 0
+    for _ in 0..9 {
+        if sum >= value { break }
+        let roll = rng.next_int(10)
+        if roll < 5 {
+            let med = STREET[rng.next_int(3)]
+            let n = 1 + rng.next_int(3).to_i64()
+            out.push(ic_market.Gift { item: med.0.clone(), count: n, piece: ic_market.Piece {} })
+            sum += med.1 * n
+        } else if roll < 8 {
+            let n = 1 + rng.next_int(2).to_i64()
+            out.push(hot_gift(tables, "rx_stock", n, gang))
+            sum += 1800 * n
+        } else {
+            out.push(hot_gift(tables, "pharma", 1, gang))
+            sum += 4800
+        }
+    }
+    if out.len() == 0 { out.push(hot_gift(tables, "rx_stock", 1, gang)) }
+    out
+}
+
+// ---- their sites ----
+
+fn Realm.stash_row(realm: Realm, id: i64) -> Option<u64> {
+    for i in 0..realm.crime.sites.len() { if realm.crime.sites[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The nearest site no more than `reach` away.
+pub fn Realm.stash_near(realm: Realm, at: Spot3, reach: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best = reach * reach
+    for i in 0..realm.crime.sites.len() {
+        let s = realm.crime.sites[i]
+        let far = (s.x - at.x) * (s.x - at.x) + (s.z - at.z) * (s.z - at.z)
+        if far <= best && (s.y - at.y).abs() < 24 { best = far; found = .Some(i) }
+    }
+    found
+}
+
+fn Realm.stash_crate(realm: Realm, at: Spot3) -> Option<(u64, u64)> {
+    for i in 0..realm.crime.sites.len() {
+        for k in 0..realm.crime.sites[i].crates.len() { if realm.crime.sites[i].crates[k].at == at { return .Some((i, k)) } }
+    }
+    .None
+}
+
+pub fn Realm.knows_stash(realm: Realm, player: u64, id: i64) -> bool {
+    for k in realm.crime.known { if k.player == player && k.site_id == id { return true } }
+    false
+}
+
+/// Puts the site in row `i` on the player's map.
+pub fn Realm.find_stash(mut realm: Realm, tables: Tables, mut d: Deal, player: u64, i: u64) {
+    let id = realm.crime.sites[i].id
+    if realm.knows_stash(player, id) { return }
+    realm.crime.known.push(GangKnown { player: player, site_id: id })
+    let s = realm.crime.sites[i]
+    let who = gang_name(tables, s.faction)
+    if who.starts_with("The ") { who = who[4..].clone() }
+    let a = if ["A", "E", "I", "O", "U"].any({ v => who.starts_with(v) }) { "an" } else { "a" }
+    d.said.push("You found $a $who site at ${s.x} ${s.z}. It is now on your map.")
+}
+
+/// Once a second for a player who walks about: sites come into view, and those who hate them send their guards.
+pub fn Realm.stash_walk(mut realm: Realm, tables: Tables, player: u64, at: Spot3, now: i64) -> Deal {
+    let d = Deal.new()
+    for i in 0..realm.crime.sites.len() {
+        let dx = realm.crime.sites[i].x - at.x
+        let dz = realm.crime.sites[i].z - at.z
+        let far = dx * dx + dz * dz
+        let r = realm.crime.sites[i].radius
+        if far > 80 * 80 || (realm.crime.sites[i].y - at.y).abs() > 24 { continue }
+        if far <= (r + 18) * (r + 18) { realm.find_stash(tables, mut d, player, i) }
+        if far > (r + 26) * (r + 26) { continue }
+        let gang = realm.crime.sites[i].faction.clone()
+        if realm.crime_standing(player, gang) > HOSTILE && realm.crime_heat(player, gang) < HUNTED { continue }
+        d.guards.push(realm.crime.sites[i].id)
+        if realm.crime.warned.lookup(player) is .Some(last) { if now - last <= 600 { continue } }
+        realm.crime.warned.insert(player, now)
+        d.said.push("${gang_name(tables, gang)} know your face. Guards are coming for you.")
+    }
+    d
+}
+
+/// Fills the crates again whose time has come, at sites within 140 blocks of a player. Gives the rows of these sites.
+pub fn Realm.stash_restock(mut realm: Realm, x: f64, y: f64, z: f64, now: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..realm.crime.sites.len() {
+        let s = realm.crime.sites[i]
+        let (dx, dy, dz) = (s.x.to_f64() - x, s.y.to_f64() - y, s.z.to_f64() - z)
+        if dx * dx + dy * dy + dz * dz > 19600.0 || s.next_restock <= 0 || now < s.next_restock { continue }
+        for k in 0..realm.crime.sites[i].crates.len() { realm.crime.sites[i].crates[k].looted = false }
+        realm.crime.sites[i].next_restock = 0
+        out.push(i)
+    }
+    out
+}
+
+/// A crate or a safe is cut open with bolt cutters or a thermal drill.
+pub fn Realm.crime_crack(mut realm: Realm, tables: Tables, mut market: ic_market.Market, player: u64, at: Spot3, now: i64, day: i64,
+    mut rng: ic_core.Rng) -> Deal {
+    let d = Deal.new()
+    let .Some((i, k)) = realm.stash_crate(at) else {
+        d.said.push("Empty. This crate belongs to no one.")
+        return d
+    }
+    realm.find_stash(tables, mut d, player, i)
+    let site = realm.crime.sites[i].clone()
+    if site.crates[k].looted {
+        d.said.push("Already emptied. They restock in about ${std.num.max(1, (site.next_restock - now) / MINUTE)} min.")
+        return d
+    }
+    realm.crime.sites[i].crates[k].looted = true
+    if site.next_restock <= now { realm.crime.sites[i].next_restock = now + 36000 + rng.next_int(36000).to_i64() }
+    let luck = ic_core.Rng.new(rng.next_long())
+    let cash = site.crates[k].cash
+    let share = std.num.max(1, site.crates.filter { c => c.cash == cash }.len()).to_f64()
+    let pot = (if cash { site.cash_pot } else { site.goods_pot }).to_f64()
+    let haul = (pot / share * (0.85 + luck.next_f64() * 0.3) + 0.5).to_i64()
+    let name = gang_name(tables, site.faction)
+    if cash {
+        market.deposit(player, haul, "Stash safe: $name", day, "")
+        d.said.push("Safe cracked: ${ic_core.money(haul)} clean cash.")
+    } else {
+        let loot = if site.kind == "drug_lab" { lab_loot(tables, site.faction, haul, mut luck) } else { hot_roll(tables, site.faction, haul, mut luck) }
+        haul = 0
+        for g in loot { haul += hot_unit(tables, g.item) * g.count }
+        d.said.push("Stash cracked: ${loot.len()} stacks of hot goods (about ${ic_core.money(haul)}). Take them to a fence that is not $name.")
+        d.gifts = loot
+    }
+    if realm.crime_add_standing(tables, player, site.faction, -10, "robbed their stash") is .Some(line) { d.said.push(line) }
+    for rival in gang_rivals(tables, site.faction) {
+        if realm.crime_add_standing(tables, player, rival, 3, "you hit their rival") is .Some(line) { d.said.push(line) }
+    }
+    realm.crime_add_heat(player, site.faction, 25)
+    d.guards.push(site.id)
+    if haul > 20000 {
+        let _ = realm_news_post_draft(mut market, NewsText { kind: "crime", headline: "$name stash robbed: about ${ic_core.money(haul)} gone", detail: "", nation: "", players: "" },
+            false, true, site.x, site.y, site.z, "", 0, now)
+    }
+    if realm.job_of(player) is .Some(j) {
+        let job = realm.crime.jobs[j].clone()
+        if job.target != site.faction || job.deadline <= now { return d }
+        market.deposit(player, job.pay, "Underworld job", day, "")
+        if realm.crime_add_standing(tables, player, job.faction, 15, "job done") is .Some(line) { d.said.push(line) }
+        d.said.push("Job done: ${ic_core.money(job.pay)} from ${gang_name(tables, job.faction)}.")
+        realm.drop_job(player)
+    }
+    d
+}
+
+// ---- settings and street events ----
+
+pub fn config_int(tables: Tables, area: str, key: str, fallback: i64) -> i64 {
+    for row in 0..tables.law_config.len() {
+        if tables.law_config.text(row, 0) == area && tables.law_config.text(row, 2) == key {
+            return table_int(tables.law_config, row, 3)
+        }
+    }
+    fallback
+}
+
+pub fn config_bool(tables: Tables, area: str, key: str, fallback: bool) -> bool {
+    for row in 0..tables.law_config.len() {
+        if tables.law_config.text(row, 0) == area && tables.law_config.text(row, 2) == key {
+            return tables.law_config.text(row, 3) == "true"
+        }
+    }
+    fallback
+}
+
+pub fn stash_site_plan(tables: Tables, tier: i64) -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) {
+    for row in 0..tables.stash_sites.len() {
+        if table_int(tables.stash_sites, row, 0) == tier {
+            let w = table_int(tables.stash_sites, row, 3)
+            let d = table_int(tables.stash_sites, row, 4)
+            let span = (if w > d { w } else { d }) / 2 + 2
+            let radius = if span < 9 { 9 } else { span }
+            return (
+                w, d,
+                table_int(tables.stash_sites, row, 6), table_int(tables.stash_sites, row, 7),
+                table_int(tables.stash_sites, row, 8), table_int(tables.stash_sites, row, 9),
+                table_int(tables.stash_sites, row, 10), table_int(tables.stash_sites, row, 11),
+                radius, table_int(tables.stash_sites, row, 5),
+            )
+        }
+    }
+    (15, 13, 4, 1, 36000, 49999, 4000, 6999, 9, 3)
+}
+
+pub fn crime_event_pick_kind(tables: Tables, desert: bool, roll: f64) -> str {
+    let cumulative = 0.0
+    for row in 0..tables.crime_events.len() {
+        let chance = if desert { table_num(tables.crime_events, row, 1) }
+            else { table_num(tables.crime_events, row, 2) }
+        cumulative += chance
+        if roll < cumulative { return tables.crime_events.text(row, 0).to_owned() }
+    }
+    if tables.crime_events.len() > 0 {
+        tables.crime_events.text(tables.crime_events.len() - 1, 0).to_owned()
+    } else { "ambush" }
+}
+
+/// A jewelry, pawn or electronics shop, or a syndicate house, by the place in front of its door.
+@derive(bind.Pack)
+pub struct CrimeShop { pub kind: str, pub at: Spot3 }
+
+/// The nearest shop within `far` that had no visit lately and that `fits`; `towns` is whether the towns of the map stand here.
+pub fn Realm.shop_to_hit(realm: Realm, tables: Tables, towns: bool, x: f64, z: f64, far: f64, now: i64, fits: (Spot3) -> bool) -> Option<CrimeShop> {
+    let all = realm.crime.shops.clone()
+    let t = tables.crime_shops
+    for r in 0..if towns { t.len() } else { 0u64 } { all.push(CrimeShop { kind: t.text(r, 0).to_owned(), at: Spot3 { x: table_int(t, r, 1), y: table_int(t, r, 2), z: table_int(t, r, 3) } }) }
+    let least = far
+    let best: Option<CrimeShop> = .None
+    for s in all {
+        let (dx, dz) = (s.at.x.to_f64() - x, s.at.z.to_f64() - z)
+        let d = std.f64.sqrt(dx * dx + dz * dz)
+        if d >= least || s.kind == "syndicate" || (realm.crime.shops_hit.lookup(pack_pos(s.at.x, s.at.y, s.at.z)) ?? 0) > now || !fits(s.at) { continue }
+        least = d
+        best = .Some(s.clone())
+    }
+    best
+}
+
+/// A block an event put down, and what it is.
+@derive(bind.Pack)
+pub struct EventBlock { pub at: Spot3, pub name: str }
+
+/// The crime going on near somebody.
+@derive(bind.Pack)
+pub struct CrimeEvent {
+    pub kind: str
+    pub label: str
+    pub at: Spot3
+    pub start: i64
+    pub end: i64
+    /// Those still alive, and how many there were.
+    pub crooks: Vec<Crook>
+    pub sent: i64
+    /// Players who hit one of them.
+    pub fighters: Vec<u64>
+    pub blocks: Vec<EventBlock>
+    /// What the crew took out of display cases.
+    pub loot: Vec<str>
+    pub flee: Option<Spot3>
+    /// When the bounty was paid, 0 before.
+    pub paid_at: i64
+}
+
+/// Whether to try to start an event now. The first wait is half as long.
+pub fn Realm.crime_event_due(mut realm: Realm, tables: Tables, now: i64, mut rng: ic_core.Rng) -> bool {
+    if realm.crime.event is .Some(_) || !config_bool(tables, "crime", "eventsEnabled", true) { return false }
+    if realm.crime.next_event_at < 0 {
+        let half = std.num.max(1, config_int(tables, "crime", "minMinutesBetweenEvents", 20) / 2)
+        realm.crime.next_event_at = now + 1200 * (half + rng.next_int(half.to_u64()).to_i64())
+    }
+    now >= realm.crime.next_event_at
+}
+
+/// After a try: with `begun` the full wait, else another go in a minute.
+pub fn Realm.crime_event_tried(mut realm: Realm, tables: Tables, now: i64, move begun: Option<CrimeEvent>, mut rng: ic_core.Rng) {
+    let least = config_int(tables, "crime", "minMinutesBetweenEvents", 20)
+    let span = std.num.max(1, config_int(tables, "crime", "maxMinutesBetweenEvents", 40) - least + 1)
+    realm.crime.next_event_at = now + 1200 * (if begun is .Some(_) { least + rng.next_int(span.to_u64()).to_i64() } else { 1 })
+    realm.crime.event = begun
+}
+
+pub fn crime_event_ticks(tables: Tables) -> i64 { config_int(tables, "crime", "eventCleanupMinutes", 6) * 1200 }
+
+pub fn parse_int(text: str, fallback: i64) -> i64 {
+    std.num.parse_i64(text) ?? fallback
+}
