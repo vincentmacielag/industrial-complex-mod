@@ -13,7 +13,9 @@ What the original added in 0.4.0 to 0.4.3 is not in it, such as the new companie
 To play:
 
 - Minecraft Java Edition 26.4.1, [PrismLauncher](https://prismlauncher.org) and Java 25 (a JDK)
-- Marrow 0.3.18. Windows, in PowerShell: `irm https://marrowmc.com/install.ps1 | iex`. macOS and Linux: `curl -fsSL https://marrowmc.com/install.sh | sh`
+- Marrow 0.3.18, the version this was tested on. It also builds with 0.3.19, but has not been played on it yet.
+  - Windows, in PowerShell: `$env:MARROW_VERSION='v0.3.18'; irm https://marrowmc.com/install.ps1 | iex`
+  - macOS and Linux: `curl -fsSL https://marrowmc.com/install.sh | MARROW_VERSION=v0.3.18 sh`
 
 To build it from this folder, also:
 
@@ -21,21 +23,19 @@ To build it from this folder, also:
 - Python 3 with numpy and Pillow: `python -m pip install numpy pillow`
 - About 10 GB of free memory. The build took about 15 minutes on the PC it was made on.
 
-Only Windows has been tried so far.
+It has been built on Windows and Linux, and played only on Windows.
 
 ## Build and play
 
 There is no ready-made file in this repository, so build it once. In a terminal, in this folder (`marrow`):
 
 ```sh
-marrow sdk install
 python tools/stage.py
 marrow fuse --compile out/pack-stage -o out/indcomplex.clot --mc 26.4.1
 ```
 
-1. `marrow sdk install` fetches what mods are built with. You need it once.
-2. `stage.py` writes the generated tables and puts the mod and its packages into one folder, `out/pack-stage/indcomplex`.
-3. `marrow fuse` compiles that folder into one file, `out/indcomplex.clot`, of about 90 MB.
+1. `stage.py` writes the generated tables and puts the mod and its packages into one folder, `out/pack-stage/indcomplex`.
+2. `marrow fuse` compiles that folder into one file, `out/indcomplex.clot`, of about 90 MB.
 
 Then make a new PrismLauncher instance with it. Put the **full path** of the file after `--clot`, because the instance loads it from there. Do not move or delete the file afterwards.
 
